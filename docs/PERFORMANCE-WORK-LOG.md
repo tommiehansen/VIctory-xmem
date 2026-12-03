@@ -141,3 +141,10 @@ fixed streaming route, then #312 with synchronization logging. Finally use
 the rebuilt driver for #311 and run the combined 30–60 minute stability test.
 Confirm native 1080p on RX 9060 XT 16 GB and native 1440p on RX 9070 XT,
 with RT on and frame generation off.
+
+The #310 review update requires complete discovery of the known bounded
+bake layout before bypassing the broad pass and prepares candidates at most
+once. The #313 review update samples presents with streaming alone, walks
+the slot queue incrementally, and charges scans and preparation to a 1–4 ms
+background window. These switches remain independent. Check the bake
+fallback before comparing both simultaneously on a streaming route.

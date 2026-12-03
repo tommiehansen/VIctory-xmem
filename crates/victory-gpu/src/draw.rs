@@ -176,15 +176,24 @@ pub(crate) fn texture_stream_present(interval: std::time::Duration) {
 }
 
 fn texture_stream_micros(interval: u64, pending: usize, room: bool) -> u64 {
-    if !room || interval >= 33_333 {
-        2_000
-    } else if (1..=20_000).contains(&interval) && pending >= 1024 {
-        8_000
-    } else if interval >= 25_000 {
+    if !room {
+        1_000
+    } else if (1..=18_000).contains(&interval) && pending >= 1024 {
         4_000
+    } else if pending >= 1024 || interval < 25_000 {
+        3_000
     } else {
-        6_000
+        2_000
     }
+}
+
+fn texture_stream_spent(frame: u64, previous: (u64, u64), limit: u64) -> Option<u64> {
+    let spent = if frame == previous.0 { previous.1 } else { 0 };
+    (frame >= previous.0 && spent < limit).then_some(spent)
+}
+
+fn background_texture_pass(explicit_budget: bool, baking: bool, adaptive: bool) -> bool {
+    !explicit_budget && !baking && adaptive
 }
 
 /// One optional queue pass at a time. Never wait here. Material requests
@@ -193,42 +202,88 @@ struct TextureStreamPass {
     budget: std::sync::MutexGuard<'static, (u64, u64)>,
     started: crate::clock::Instant,
     limit: u64,
+    pending: usize,
+    remaining: usize,
+    selected: usize,
+    overdue: u64,
 }
 
 impl TextureStreamPass {
     fn start(frame: u64, pending: usize, room: bool) -> Option<Self> {
         static BUDGET: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
         let mut budget = BUDGET.try_lock().ok()?;
-        if budget.0 > frame {
-            return None;
-        }
-        if budget.0 != frame {
-            *budget = (frame, 0);
-        }
         let limit = texture_stream_micros(STREAM_PRESENT_US.load(Ordering::Relaxed), pending, room);
-        (budget.1 < limit).then(|| Self { budget, started: crate::clock::Instant::now(), limit })
+        let spent = texture_stream_spent(frame, *budget, limit)?;
+        *budget = (frame, spent);
+        Some(Self {
+            budget, started: crate::clock::Instant::now(), limit,
+            pending, remaining: pending, selected: 0, overdue: 0,
+        })
     }
 
     fn expired(&self) -> bool {
         self.budget.1.saturating_add(self.started.elapsed().as_micros() as u64) >= self.limit
     }
+
+    fn next(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        frame: u64,
+        wanted: &[(u32, u64)],
+    ) -> Option<(u32, u64)> {
+        while self.remaining != 0 && !self.expired() {
+            let (candidate, visited) = host.texture_stream_next(frame, self.remaining)?;
+            if visited == 0 {
+                self.remaining = 0;
+                break;
+            }
+            self.remaining -= visited;
+            if let Some((slot, write, age)) = candidate
+                && !wanted.iter().any(|&(i, stamp)| i == slot && write <= stamp)
+            {
+                // This work is indivisible: check before scanning the next
+                // candidate instead of repeatedly deferring a ready slot.
+                self.selected += 1;
+                self.overdue = self.overdue.max(age);
+                return Some((slot, write));
+            }
+        }
+        None
+    }
 }
 
 impl Drop for TextureStreamPass {
     fn drop(&mut self) {
-        self.budget.1 = self.budget.1.saturating_add(self.started.elapsed().as_micros() as u64);
+        let elapsed_us = self.started.elapsed().as_micros() as u64;
+        self.budget.1 = self.budget.1.saturating_add(elapsed_us);
+        if self.budget.0.is_multiple_of(60) {
+            tracing::debug!(
+                frame = self.budget.0, elapsed_us, spent_us = self.budget.1, limit_us = self.limit,
+                queued = self.pending, scanned = self.pending - self.remaining,
+                unvisited = self.remaining, selected = self.selected, oldest_selected_due_frames = self.overdue,
+                "background texture streaming"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 #[test]
 fn background_texture_budget_stays_bounded_as_demand_and_pressure_change() {
-    assert_eq!(texture_stream_micros(0, 4096, true), 6_000);
-    assert_eq!(texture_stream_micros(16_667, 2048, true), 8_000);
-    assert_eq!(texture_stream_micros(16_667, 12, true), 6_000);
-    assert_eq!(texture_stream_micros(27_000, 2048, true), 4_000);
-    assert_eq!(texture_stream_micros(36_000, 2048, true), 2_000);
-    assert_eq!(texture_stream_micros(16_667, 2048, false), 2_000);
+    assert_eq!(texture_stream_micros(0, 4096, true), 3_000);
+    assert_eq!(texture_stream_micros(16_667, 2048, true), 4_000);
+    assert_eq!(texture_stream_micros(16_667, 12, true), 3_000);
+    assert_eq!(texture_stream_micros(36_000, 2048, true), 3_000);
+    assert_eq!(texture_stream_micros(36_000, 12, true), 2_000);
+    assert_eq!(texture_stream_micros(16_667, 2048, false), 1_000);
+    assert_eq!(texture_stream_spent(50, (50, 3999), 4000), Some(3999));
+    assert_eq!(texture_stream_spent(50, (50, 4000), 4000), None);
+    assert_eq!(texture_stream_spent(51, (50, 9000), 4000), Some(0));
+    assert_eq!(texture_stream_spent(49, (50, 9000), 4000), None);
+    assert!(background_texture_pass(false, false, true));
+    assert!(!background_texture_pass(true, false, true));
+    assert!(!background_texture_pass(false, true, true));
+    assert!(!background_texture_pass(false, false, false));
 }
 
 /// Frames ahead the pass before a bake takes slots from that are due only
@@ -256,10 +311,75 @@ fn bake_sources_only() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_BAKE_SOURCES_ONLY"))
 }
 
+const BAKE_READ_FAILED: u8 = 1;
+const BAKE_TRUNCATED: u8 = 2;
+const BAKE_SOURCE_OVERFLOW: u8 = 4;
+const BAKE_UNSUPPORTED_LAYOUT: u8 = 8;
+
+struct BakeDiscovery {
+    slots: Vec<u32>,
+    issues: u8,
+}
+
+fn bake_read_words(
+    address: u64,
+    len: u64,
+    words: &mut Vec<u32>,
+    read: impl FnOnce(u64, &mut [u8]) -> bool,
+) -> u8 {
+    const MOST_BYTES: u64 = 64 << 10;
+    let bounded = len.min(MOST_BYTES) & !3;
+    let mut issues = if bounded != len { BAKE_TRUNCATED } else { 0 };
+    if bounded == 0 || address.checked_add(bounded).is_none() {
+        return issues | BAKE_READ_FAILED;
+    }
+    let mut bytes = vec![0u8; bounded as usize];
+    if read(address, &mut bytes) {
+        words.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+    } else {
+        issues |= BAKE_READ_FAILED;
+    }
+    issues
+}
+
 /// Keep the broad pass when there is no candidate set or its preparation
 /// couldn't account for every named source.
 fn bake_sources_ready(n: [u64; BAKE_SOURCE_COUNTS]) -> bool {
     n[1] != 0 && n[8] == 0 && n[1] == n[2] + n[3] + n[4] + n[5] + n[7]
+}
+
+fn skip_bake_pass(issues: u8, prepared: Option<[u64; BAKE_SOURCE_COUNTS]>) -> bool {
+    issues == 0 && prepared.is_some_and(bake_sources_ready)
+}
+
+#[cfg(test)]
+#[test]
+fn adaptive_streaming_leaves_bake_fallback_and_scoped_preparation_uncapped() {
+    let prepared = Some([1, 1, 1, 0, 0, 0, 0, 0, 0]);
+    assert!(skip_bake_pass(0, prepared));
+    assert!(!skip_bake_pass(BAKE_TRUNCATED, None));
+    assert!(!background_texture_pass(false, true, true));
+    assert!(!background_texture_pass(true, true, true));
+    assert!(background_texture_pass(false, false, true));
+}
+
+fn note_bake_fast_path(frame: u64, issues: u8, skipped: bool, candidates: usize, us: u64) {
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK: AtomicU64 = AtomicU64::new(0);
+    static PREP_US: AtomicU64 = AtomicU64::new(0);
+    (if skipped { &SKIPPED } else { &FALLBACK }).fetch_add(1, Ordering::Relaxed);
+    PREP_US.fetch_add(us, Ordering::Relaxed);
+    if (AT.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+        tracing::info!(
+            frame, issues, candidates, us, skipped,
+            skipped_passes = SKIPPED.load(Ordering::Relaxed),
+            fallback_passes = FALLBACK.load(Ordering::Relaxed),
+            total_preparation_us = PREP_US.load(Ordering::Relaxed),
+            due_at_last_queue_scan = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
+            "decoration bake source preparation"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +390,27 @@ fn bake_sources_only_requires_every_candidate_to_be_prepared() {
     assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 1, 1, 0]));
     assert!(!bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 1]));
     assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 0, 1, 0]));
+    let prepared = Some([1, 4, 1, 1, 0, 1, 0, 1, 0]);
+    assert!(skip_bake_pass(0, prepared));
+    assert!(!skip_bake_pass(0, None));
+    for issue in [BAKE_TRUNCATED, BAKE_READ_FAILED, BAKE_SOURCE_OVERFLOW, BAKE_UNSUPPORTED_LAYOUT] {
+        assert!(!skip_bake_pass(issue, prepared));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bake_discovery_reports_short_reads_and_candidate_overflow() {
+    let mut words = Vec::new();
+    assert_eq!(bake_read_words(8, 8, &mut words, |_, _| false), BAKE_READ_FAILED);
+    assert!(words.is_empty());
+    assert_eq!(bake_read_words(8, 65_540, &mut words, |_, b| b.len() == 65_536), BAKE_TRUNCATED);
+    assert_eq!(words.len(), 16_384);
+    assert_eq!(bake_read_words(8, 7, &mut words, |_, b| b.len() == 4), BAKE_TRUNCATED);
+    let (slots, overflow) = bake_candidates((1..=1025).collect(), |_| true);
+    assert!(overflow);
+    assert_eq!(slots.len(), 1024);
+    assert!(!bake_candidates((1..=1024).chain([1, 0]).collect(), |_| true).1);
 }
 
 /// The records of its decorations a bake reads ([`State::bake_sources`]),
@@ -287,14 +428,17 @@ fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
 /// The slot numbers among `words` (each once, in the order they come: the
 /// constants' first, at most 1,024): those not 0 that `names_texture` says
 /// hold a texture view.
-fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> Vec<u32> {
+fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> (Vec<u32>, bool) {
     const MOST_SOURCES: usize = 1024;
     let mut seen = std::collections::HashSet::new();
-    words
+    let mut slots: Vec<_> = words
         .into_iter()
         .filter(|&w| w != 0 && seen.insert(w) && names_texture(w))
-        .take(MOST_SOURCES)
-        .collect()
+        .take(MOST_SOURCES + 1)
+        .collect();
+    let overflow = slots.len() > MOST_SOURCES;
+    slots.truncate(MOST_SOURCES);
+    (slots, overflow)
 }
 
 /// Adds one bake's counts to [`BAKE_SOURCES`] and says them: every bake
@@ -3211,48 +3355,58 @@ impl State {
     /// first 64 KiB. A word that is a slot number by chance costs one look
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
-    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
-        const MOST_BYTES: u64 = 64 << 10;
-        let read = |address: u64, len: u64, words: &mut Vec<u32>| {
-            let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
-            if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
-                words.extend(
-                    bytes
-                        .chunks_exact(4)
-                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
-                );
-            }
+    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> BakeDiscovery {
+        let read = |address, len, words: &mut Vec<u32>| {
+            bake_read_words(address, len, words, |at, bytes| {
+                crate::host::read_into(at as *const u8, bytes)
+            })
         };
         let roots = self.roots_ref(false);
         let entry = |slot: u8, dwords: u32| -> Option<View> {
             let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
             };
-            crate::descriptor::view(table + u64::from(dwords) * 4)
+            crate::descriptor::view(table.checked_add(u64::from(dwords) * 4)?)
         };
         let mut words = Vec::new();
+        let mut issues = 0;
         // (Vertex or mesh stage, then the pixel stage: the one that samples.)
         let last = p.stages.len().saturating_sub(1);
         for (i, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
+            if (i == last && !stage.shader.bake)
+                || (i != last && t.used.iter().any(|u| u.root == RootType::ResourceHeap))
+                || (i == last && t.used.iter().any(|u| u.root == RootType::Descriptor
+                    && matches!(u.kind, ResourceType::Cbv | ResourceType::Srv)))
+            {
+                issues |= BAKE_UNSUPPORTED_LAYOUT;
+            }
             // Constants first: they say which records the buffers' are.
             let mut range = None;
+            let mut cbvs = 0;
             for u in t
                 .used
                 .iter()
                 .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv)
             {
+                cbvs += 1;
                 let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords)
                 else {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
                     continue;
                 };
+                if i == last && u.slot != 1 {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
+                }
                 let from = words.len();
-                read(address, u64::from(size), &mut words);
+                issues |= read(address, u64::from(size), &mut words);
                 range = bake_record_range(&words[from..]).or(range);
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
                 if let Some(Root::Constants(constants)) = roots.get(usize::from(u.slot)) {
                     words.extend_from_slice(constants);
+                } else {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
                 }
             }
             // The pixel stage's buffers alone: a mesh stage's are vertices and
@@ -3260,33 +3414,53 @@ impl State {
             if i != last {
                 continue;
             }
+            let mut srvs = 0;
             for u in t
                 .used
                 .iter()
                 .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv)
             {
+                srvs += 1;
                 let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
                     .as_ref()
                     .and_then(crate::descriptor::host::buffer_range)
                 else {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
                     continue;
                 };
                 let stride = u64::from(u.stride);
+                if u.slot != 1 || stride != 304 {
+                    issues |= BAKE_UNSUPPORTED_LAYOUT;
+                }
                 match range {
                     Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
                         let at = u64::from(first) * stride;
-                        read(address + at, u64::from(end - first) * stride, &mut words);
+                        if let Some(start) = address.checked_add(at) {
+                            issues |= read(start, u64::from(end - first) * stride, &mut words);
+                        } else {
+                            issues |= BAKE_READ_FAILED;
+                        }
                     }
-                    _ => read(address, len, &mut words),
+                    _ => {
+                        issues |= BAKE_UNSUPPORTED_LAYOUT;
+                        issues |= read(address, len, &mut words);
+                    }
                 }
             }
+            if cbvs != 1 || srvs != 1 || range.is_none() {
+                issues |= BAKE_UNSUPPORTED_LAYOUT;
+            }
         }
-        bake_candidates(words, |w| {
+        let (slots, overflow) = bake_candidates(words, |w| {
             heap.handle(w)
                 .and_then(crate::descriptor::view)
                 .as_ref()
                 .is_some_and(crate::descriptor::host::is_texture_view)
-        })
+        });
+        if overflow {
+            issues |= BAKE_SOURCE_OVERFLOW;
+        }
+        BakeDiscovery { slots, issues }
     }
 
     /// Before a draw of the title's bake: every slot it can pick a texture from
@@ -3305,20 +3479,20 @@ impl State {
     fn bring_bake_sources(
         &self,
         list: &HostList,
-        p: &HostPipeline,
+        slots: &[u32],
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-    ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
+    ) -> [u64; BAKE_SOURCE_COUNTS] {
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        for &index in slots {
+            n[1] += 1;
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
             let Some(view) = crate::descriptor::view(handle) else {
                 continue;
             };
-            n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_deref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -3336,6 +3510,10 @@ impl State {
                     // texture either.
                     n[6] += 1;
                     continue;
+                }
+                if mapped < len {
+                    // Still prepare available bytes on the fallback path.
+                    n[8] += 1;
                 }
                 there = Some(mapped).filter(|&m| m >= len);
             }
@@ -3396,7 +3574,7 @@ impl State {
                 n[8] += 1;
             }
         }
-        Some(n)
+        n
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -3442,16 +3620,22 @@ impl State {
             }
         });
         let began = crate::clock::Instant::now();
-        // The exact preparation records uploads on this list, ahead of the
-        // bake. Leave the unrelated queue for the ordinary frame pass.
-        let sources = if budget.is_some() && is_bake && bake_sources_only() {
+        // Discover without touching host resources. Incomplete discovery
+        // keeps the broad pass first. A failed early preparation also
+        // keeps the broad pass, but its source work isn't repeated.
+        let discovery = (budget.is_some() && is_bake && bake_sources_only())
+            .then(|| self.bake_sources(p, heap));
+        let sources = if let Some(found) = &discovery && found.issues == 0 && !found.slots.is_empty() {
             crate::texture::BAKING.set(true);
-            self.bring_bake_sources(list, p, heap, host)
-                .filter(|&n| bake_sources_ready(n))
+            Some(self.bring_bake_sources(list, &found.slots, heap, host))
         } else {
             None
         };
-        let budget = budget.filter(|_| sources.is_none());
+        let skip = discovery.as_ref().is_some_and(|found| skip_bake_pass(found.issues, sources));
+        if let Some(found) = &discovery {
+            note_bake_fast_path(frame, found.issues, skip, found.slots.len(), began.elapsed().as_micros() as u64);
+        }
+        let budget = budget.filter(|_| !skip);
         crate::texture::BAKING.set(bake);
         if let Some(budget) = budget {
             let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
@@ -3475,7 +3659,12 @@ impl State {
         // Whatever the pass got to: the slots this very draw picks from are
         // what title memory holds.
         crate::texture::BAKING.set(is_bake);
-        if is_bake && let Some(n) = sources.or_else(|| self.bring_bake_sources(list, p, heap, host)) {
+        if is_bake {
+            let n = sources.unwrap_or_else(|| {
+                let found = discovery.filter(|found| found.issues == 0)
+                    .unwrap_or_else(|| self.bake_sources(p, heap));
+                self.bring_bake_sources(list, &found.slots, heap, host)
+            });
             note_bake_sources(frame, n);
         }
         crate::texture::BAKING.set(false);
@@ -3649,8 +3838,16 @@ impl State {
         if !baking {
             host.wake_texture_stream(frame, room, &wanted);
         }
-        let (mut due, census) = phase(&mut measure, 0, || {
-            host.texture_slots_wanted(frame, if baking { 1 << 16 } else { 4096 }, &wanted)
+        let adaptive = background_texture_pass(PASS_BUDGET.get().is_some(), baking, adaptive_texture_stream());
+        let (mut due, census, pending) = phase(&mut measure, 0, || {
+            if adaptive {
+                let (priority, queued) = host.texture_stream_priority(frame, &wanted);
+                (priority, None, queued)
+            } else {
+                let (due, census) = host.texture_slots_wanted(frame, if baking { 1 << 16 } else { 4096 }, &wanted);
+                let pending = due.len();
+                (due, Some(census), pending)
+            }
         });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -3670,10 +3867,15 @@ impl State {
                     .filter(|(index, _)| !known.contains(index)),
             );
         }
-        HEAP_TEXTURES_OVERDUE_PEAK.fetch_max(census[6], Ordering::Relaxed);
-        HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
-        for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
-            count.store(now, Ordering::Relaxed);
+        if let Some(census) = census {
+            HEAP_TEXTURES_OVERDUE_PEAK.fetch_max(census[6], Ordering::Relaxed);
+            HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+            for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+                count.store(now, Ordering::Relaxed);
+            }
+        } else {
+            HEAP_TEXTURES_WAITING.store(pending as u64, Ordering::Relaxed);
+            HEAP_TEXTURES_QUEUE[0].store(pending as u64, Ordering::Relaxed);
         }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
@@ -3713,7 +3915,7 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains.
-        let (per_frame, span) = if on_time >= 1024 {
+        let (per_frame, span) = if pending >= 1024 {
             (per_frame * 3, span * 3)
         } else {
             (per_frame, span)
@@ -3741,25 +3943,28 @@ impl State {
         let began = crate::clock::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        let priority = (PASS_BUDGET.get().is_none() && adaptive_texture_stream()).then(|| {
-            let priority: std::collections::HashSet<_> = wanted.iter().map(|&(slot, _)| slot).collect();
-            due.sort_by_key(|&(slot, _)| !priority.contains(&slot));
-            priority
-        });
+        let mut due = due.into_iter();
         let mut stream = None;
-        for (index, write) in due {
+        loop {
+            let next = if let Some(next) = due.next() {
+                Some(next)
+            } else if adaptive && pending != 0
+                && SPENT.load(Ordering::Relaxed) < bytes_at_most && began.elapsed() <= span
+            {
+                if stream.is_none() {
+                    stream = TextureStreamPass::start(frame, pending, room);
+                    if stream.is_none() && frame.is_multiple_of(60) {
+                        tracing::debug!(frame, queued = pending, "background texture pass deferred before scanning");
+                    }
+                }
+                stream.as_mut().and_then(|pass| pass.next(host, frame, &wanted))
+            } else {
+                None
+            };
+            let Some((index, write)) = next else { break };
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
-            }
-            if priority.as_ref().is_some_and(|p| !p.contains(&index)) {
-                if stream.is_none() {
-                    stream = TextureStreamPass::start(frame, on_time, room);
-                }
-                if stream.as_ref().is_none_or(TextureStreamPass::expired) {
-                    served = false;
-                    break;
-                }
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -4319,6 +4524,7 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        drop(stream);
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
