@@ -50,3 +50,44 @@ report, include the exact branch SHA and which flags were exercised.
 
 No game execution, GPU timing, image comparison or FPS measurement was
 available on the development host.
+
+## Phase 2
+
+| Task | Implementation and evidence | Remaining work |
+|---|---|---|
+| A | Merged LOCKhart07's [#306](https://github.com/lobomfz/VIctory-xmem/pull/306) at `9bba82d`, including [#262](https://github.com/lobomfz/VIctory-xmem/pull/262) at `2b2151a`, into the Phase 1 integration. The independent translator namespace preserves the RayQuery and earlier optimization cache switches. BLAS table entries carry the piece owner. TLAS stays dedicated. Existing send-buffer tests passed against extracted source. | Run pool lifetime, placement parity, device-loss and HW RT arena A/B tests on hardware. |
+| B | `9271c96` penalizes recent CPU accesses only among eligible hot promotion candidates. Physical pool instances own the expiring observations. The shadow choice leaves migrations on the original ranking and reports promoted/deferred differences. Portable ranking test and both Windows-target modes passed. | Profile quick returns, alias/remap activity, residency, readback bytes and P99 with captures. |
+| C | `4f94db0` shares a lookup for up to eight consecutive same-page loads within 256 bytes. Failed proofs leave byte-identical DXIL in the rejection fixtures. Sparse fixtures use disjoint requested runs. The separate branch passed 283 shader tests. | Measure real corpus coverage and validate DXIL, SPIR-V, ISA and VGPR use. Runtime page checks remain deferred. |
+| D | `a54a88e` samples physical and DXGI headroom and adjusts the guest migration cap with bounded steps and a deadband. Existing allocator telemetry already reports resting bytes and largest free spans. Synthetic 12/16/24 GiB traces and Windows-target checks passed. | Correlate pressure traces with AS and texture telemetry before extending compaction or changing default policy. |
+| E | Deferred. The imported RayQuery path changes which software traversal shaders run. | Capture the active shaders and establish exact FP16 behavior with the target compiler before narrowing arithmetic. |
+| F | `f987adb` implements a [replay comparator](RT-PARITY.md); synthetic input verifies masks, order, acceptance, distance tolerance and mismatch handling. | Export matching GPU traces and implement a bounded first-invalid-transition capture. Existing reports continue unchanged. |
+| G | The refresh-plan audit found that production in-place step edits only coalesce two copies. Refresh and upload steps append or splice, changing the length used for fallback. Reset discards the summary. | Scope known writes only after accounting for alias generation and mapping stability. Opaque callbacks retain the existing broad invalidation. |
+| H | Combined source includes all 19 earlier PRs. 293 portable shader tests passed, with two ignored. The application and GPU crate passed both Windows-target modes. Mesa 26.3.1 patch rechecked on pinned source files. | Hardware execution, game image parity, real workload shader coverage, and full driver builds are NOT RUN. |
+
+### Linux test matrix
+
+Compare upstream `842767a8`, the standalone RayQuery stack `9bba82db`, and
+the Phase 2 integration branch with its experiments unset. On the combined
+branch enable the switches one at a time. Use the same save, warm fixed scene
+and streaming route on both cards. Alternate at least three baseline and
+variant runs and record a 30–60 minute stability run. Confirm the internal
+render size and RT in the capture; the output-size option alone does not
+establish native resolution.
+
+```sh
+# On RX 9060 XT 16 GB
+size=1920x1080
+# On RX 9070 XT use size=2560x1440
+./run.sh play "VICTORY_OUTPUT=$size" CONSOLE=series-x VICTORY_BVH_BUILDER=1 \
+  VICTORY_FSR_HOST=0 VICTORY_FSR_4K= VICTORY_FIDELITYFX_FRAMEGEN=0 \
+  VICTORY_FRAME_INTERVAL_MS=0 VICTORY_PRESENT_TIMING=1
+```
+
+For RayQuery cases add `VICTORY_HW_RT=1` and compare
+`VICTORY_HW_RT_ARENA=0` vs `1`. For the new policies compare
+`VICTORY_POOL_ACCESS_RANK=shadow` and `1`, then
+`VICTORY_CLUSTER_GUEST_LOADS=1` and `VICTORY_POOL_PRESSURE_BUDGET=1`
+independently. Enable debug logging for the policy traces in separate
+diagnostic runs. Record exact commits and driver versions, rendered FPS,
+P95/P99 and 1% lows, migration returns, VRAM and AS pool pressure, and visual
+and traversal parity. Keep native and upscaled results separate.

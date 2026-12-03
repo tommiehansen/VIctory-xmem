@@ -57,7 +57,8 @@ choices or the accepted range.
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
-| `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping adjacent global loads with a shared guard and a proven common directory page |
+| `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
+| `VICTORY_POOL_PRESSURE_BUDGET` | unset | 0, 1 | Opt in to a bounded guest VRAM cap using driver headroom and the existing process VRAM budget override. A missing sample uses the fixed cap |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
@@ -65,6 +66,7 @@ choices or the accepted range.
 | `VICTORY_PAGES_SEEN` | unset | 0, 1 | Also moves pages that were shown but never read hot to the GPU. Off by default because they filled VRAM at 8 MB/s (empirical) |
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_POOL_ACCESS` | `0` | 0, 1 | Diagnostics build. Count physical pages per pool generation with observed CPU access, GPU heat hints, both, or neither. Hints cover only instrumented paths |
+| `VICTORY_POOL_ACCESS_RANK` | unset | 0, shadow, 1 | Deprioritize eligible hot pages recently accessed by the CPU when promotion slots are scarce. `shadow` logs changes to the proposed promotion set at debug level and uses the original order |
 
 `VICTORY_CARD_PULL`:
 

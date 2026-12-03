@@ -27,8 +27,8 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-// Dedicated namespace for the combined performance test build.
-pub const TRANSLATOR_VERSION: u32 = 1_000_018;
+// Dedicated namespace for the Phase 2 combined performance build.
+pub const TRANSLATOR_VERSION: u32 = 1_000_019;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
