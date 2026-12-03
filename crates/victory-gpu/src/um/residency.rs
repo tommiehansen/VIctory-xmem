@@ -473,21 +473,47 @@ fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
     runs
 }
 
+const MIB: u64 = 1 << 20;
+const LIFT_ROOM: u64 = 1024 * MIB;
+const CUT_ROOM: u64 = 2048 * MIB;
+
+fn pressure_budget_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_PRESSURE_BUDGET"))
+}
+
+/// A hint for guest migration only. Independent physical and process
+/// headroom estimates must both allow growth. Their usage is never added.
+fn next_room(base: u64, old: u64, live: u64, free: u64) -> u64 {
+    let floor = base.saturating_sub(CUT_ROOM).max(base.min(256 * MIB));
+    let ceiling = base.saturating_add(LIFT_ROOM);
+    let room = if free < RESERVE {
+        let target = live.saturating_sub(RESERVE - free).min(old);
+        old.saturating_sub(256 * MIB).max(target)
+    } else if free >= RESERVE + LIFT_ROOM && live >= old.saturating_sub(128 * MIB) {
+        old.saturating_add(64 * MIB)
+    } else {
+        old
+    };
+    room.clamp(floor, ceiling)
+}
+
 fn govern() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     let mut ticks = 0u64;
+    let mut room_limit = None;
     let mut budget = most();
     loop {
         std::thread::sleep(TICK);
         ticks += 1;
-        tick(ticks, &mut budget);
+        tick(ticks, &mut budget, &mut room_limit);
     }
 }
 
-fn tick(ticks: u64, budget: &mut usize) {
+fn tick(ticks: u64, budget: &mut usize, room_limit: &mut Option<u64>) {
     let pools: Vec<(usize, Arc<Paged>)> = POOLS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -550,15 +576,32 @@ fn tick(ticks: u64, budget: &mut usize) {
     let Some(um) = get() else {
         return;
     };
-    let Some((_, room)) = um.vram else {
+    let Some((_, baseline_room)) = um.vram else {
         return;
     };
     let Some((total, used)) = um.usage() else {
         return;
     };
-    let free = total.saturating_sub(used);
-    COUNTS[FREE_MB].store(free >> 20, Ordering::Relaxed);
+    let pass = ticks.is_multiple_of(wave());
     let live = LIVE_VRAM.load(Ordering::Relaxed);
+    let physical_free = total.saturating_sub(used);
+    let mut free = physical_free;
+    if pass && baseline_room != 0 && pressure_budget_on() {
+        let sample = crate::host::made_host()
+            .and_then(|host| host.video_memory())
+            .filter(|&[budget, usage, ..]| budget != 0 && usage != 0 && total != 0);
+        *room_limit = sample.map(|[budget, usage, ..]| {
+            free = physical_free.min(budget.saturating_sub(usage));
+            let room = next_room(baseline_room, room_limit.unwrap_or(baseline_room), live, free);
+            tracing::debug!(
+                budget, usage, physical_free, guest_live = live, guest_limit = room,
+                "guest VRAM pressure budget"
+            );
+            room
+        });
+    }
+    let room = room_limit.unwrap_or(baseline_room);
+    COUNTS[FREE_MB].store(free >> 20, Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
     let mut reached: Vec<Move> = Vec::new();
     // Below the heat: pages the card has asked for by address (`lazy::want`,
@@ -566,7 +609,6 @@ fn tick(ticks: u64, budget: &mut usize) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let pass = ticks.is_multiple_of(wave());
     let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
@@ -818,6 +860,31 @@ fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_room_adjustment_is_bounded_and_stable_between_thresholds() {
+        for total in [12, 16, 24].map(|gib| gib * 1024 * MIB) {
+            let base = total.saturating_sub(12 * 1024 * MIB);
+            let mut room = base;
+            for _ in 0..64 {
+                room = next_room(base, room, room, RESERVE + LIFT_ROOM);
+            }
+            assert_eq!(room, base + LIFT_ROOM);
+            let lifted = room;
+            for _ in 0..16 {
+                for free in [RESERVE, RESERVE + 512 * MIB] {
+                    room = next_room(base, room, room, free);
+                }
+            }
+            assert_eq!(room, lifted);
+            for _ in 0..64 {
+                let next = next_room(base, room, room, 0);
+                assert!(room >= next && room - next <= 256 * MIB);
+                room = next;
+            }
+            assert_eq!(room, base.saturating_sub(CUT_ROOM).max(base.min(256 * MIB)));
+        }
+    }
 
     #[test]
     fn limits_expensive_passes_and_recovers_gradually() {
