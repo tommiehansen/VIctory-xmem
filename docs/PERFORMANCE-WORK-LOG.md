@@ -91,3 +91,53 @@ independently. Enable debug logging for the policy traces in separate
 diagnostic runs. Record exact commits and driver versions, rendered FPS,
 P95/P99 and 1% lows, migration returns, VRAM and AS pool pressure, and visual
 and traversal parity. Keep native and upscaled results separate.
+
+## Phase 3 cross-fork changes
+
+Source base `842767a8`. The combined branch extends the Phase 2 test tree
+`f1642314` including the native RayQuery stack at `9bba82db`. Benchmark
+figures below are from the authors' workloads and do not predict xmem FPS.
+
+| Upstream review | Behavior in xmem | Source measurement and limitations |
+|---|---|---|
+| [#310](https://github.com/lobomfz/VIctory-xmem/pull/310) | `VICTORY_BAKE_SOURCES_ONLY=1` prepares named decoration-bake sources and skips the broad queue pass after complete preparation. | [foxhound #525](https://github.com/readmet3xt-lab/foxhound/pull/525) reported 154–322 ms of broad-pass time and 1–4 ms total per bake in a later run. Xmem uses heuristic source discovery. Validate baked textures and skin with matched captures. |
+| [#311](https://github.com/lobomfz/VIctory-xmem/pull/311) | Pinned RADV reuses an exact repeated CPU-unmapped, hidden alias in retain-mappings mode. Visible and audited mappings take the existing path. | [MiniVI #328](https://github.com/Androtim/MiniVI/pull/328) reported 12.39 → 15.73 mean FPS for a broader Windows remap change with DLSS. Xmem already skips redundant shown PTE updates and only removes a hidden alias-tree replacement here. |
+| [#312](https://github.com/lobomfz/VIctory-xmem/pull/312) | `VICTORY_ASK_AHEAD_SCOPED=1` holds the union of standalone kernel query ranges through journal publication. Whole-submission queries keep their full-range hold. | [MiniVI #324](https://github.com/Androtim/MiniVI/pull/324) reported 13.61 → 16.54 average FPS in one world run and virtually unchanged FPS in a GPU-bound 4K run. The xmem scope is narrower. |
+| [#313](https://github.com/lobomfz/VIctory-xmem/pull/313) | `VICTORY_TEXTURE_STREAM_FRAME=1` adapts a shared background CPU budget. Bakes and material priorities use the existing limits. | [Mandy #3291](https://github.com/ProjectLeonida/mandy/pull/3291) cites 39.4 → 47.0 FPS in Darner and reported a much smaller gain plus longer outliers in its own run. Deferred work may contribute to those outliers. Compare texture queue age and P99 as well as mean FPS. |
+
+Targeted local tests exercised missing and refused bake sources, protection
+of queried page gaps, streaming-budget bounds, and the exact C alias
+predicate. The combined Mesa patch was regenerated from the pinned 26.3.1
+source with the earlier RADV changes retained. GPU timing, game image parity,
+and a full Linux driver build were unavailable. The combined source passed
+293 shader tests with two ignored, and both Windows-target modes.
+
+### Deliberately deferred
+
+- [MiniVI #302](https://github.com/Androtim/MiniVI/pull/302) reports
+  5.8 → 6.6 FPS for a Windows texture drain that reloads title memory. The
+  existing xmem `VICTORY_POOL_MOVE` already has that strategy. Asynchronous
+  GPU copies need a plan to transition source states across active queues,
+  order descriptor publication after copies and retire both resources after
+  their last readers. No additional copy protocol was introduced.
+- Xmem already encodes constant views and placed addresses in records,
+  interns normalized placed shapes and frees resource-backed entries by
+  generation. [Vesper #25](https://github.com/monte-alt/vesper/pull/25) and
+  [ReVIctory #26](https://github.com/ReTerryDavis/ReVIctory/pull/26) target a
+  different view table. The reported Vesper gain has no matching xmem
+  measurement. Recency alone cannot prove a copied xmem record is dead.
+- [foxhound #354](https://github.com/readmet3xt-lab/foxhound/pull/354) fixes a
+  dependency check in its `card_steps` planner. Xmem's placed-flight
+  planner and hazard accounting differ. Forward-porting the removed wait
+  requires evidence of the equivalent false dependency.
+- [#274](https://github.com/lobomfz/VIctory-xmem/pull/274) can intentionally
+  skip a builder operation whose guest size result is then unavailable.
+  Leave it out of the combined fidelity baseline pending evidence of
+  complete coverage. #262 and #306 remain in the test stack.
+
+For hardware validation, start with the Phase 2 branch and its existing
+test matrix. Compare #310 alone during loading and bakes, then #313 on a
+fixed streaming route, then #312 with synchronization logging. Finally use
+the rebuilt driver for #311 and run the combined 30–60 minute stability test.
+Confirm native 1080p on RX 9060 XT 16 GB and native 1440p on RX 9070 XT,
+with RT on and frame generation off.
