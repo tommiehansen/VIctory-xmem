@@ -1,0 +1,66 @@
+name: Upstream merge policy audit
+on:
+  push:
+    branches: [audit/pr-merge-policy-20261204]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: 1
+            revisions: '217:9afefccfa8e4c1333cd4705cddf59d325c962f4e 222:e7fdab6145a1028bbaea8b8b1ee5d4a2c7d3f64e 303:5ae52b37add8cdd52e3a0fdc965dd23d92c232ac 308:b88c697787bd4f4607352a6f4010ecfbf4b209a4 312:31a6bd57c590d6e7758baf0d1b6158c82de258d5'
+          - group: 2
+            revisions: '313:721061a15eca94973fc682b891b4125952705751 351:1dd0c125ee735c486dc1d9d98757249871eeb5ac 352:25a11376ea1eade215584ca9fb4e78d326446c4d 356:1aaf0304bf81ec31ca2dbe5aa7500c0b79058267 381:4634589b6be95cc5f67336663f64109042a13170'
+          - group: 3
+            revisions: '399:526d8160499a1c6532b933dca6e6622653ee3b1e 402:4b33fe65beecbc75f378b71f4888a7d994a788f2 404:f1dd4c8d147091f2f93cd7488068568774d3ec3b 408:7a516fed95ea9cf464ef8ae2f4316e4f992b8c51 429:750e9b7441eceda2c54409e409d03c9ee7d5e7c6'
+          - group: 4
+            revisions: '452:c8edd2f74d4e48133f84c4f6c6955104fe5a2411 467:fb36b971861681053c90e90ac89de65f0ce2dd73 469:61a10f575609a89ac565657ea141077bddbc92e4'
+    name: Merge policy group ${{ matrix.group }}
+    env:
+      AUDIT_REVISIONS: ${{ matrix.revisions }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check generated upstream merge snapshots
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          upstream=https://github.com/lobomfz/VIctory-xmem.git
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/policy-target"
+          for entry in $AUDIT_REVISIONS; do
+            pr="${entry%%:*}"
+            head="${entry#*:}"
+            echo "::group::PR $pr at $head"
+            if ! git fetch --no-tags --depth=2 "$upstream" "refs/pull/$pr/merge"; then
+              echo "::error::PR $pr merge ref unavailable"
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+            merge="$(git rev-parse FETCH_HEAD)"
+            parents="$(git show -s --format=%P "$merge")"
+            if [[ "$parents" != *" $head" ]] || ! git checkout --detach "$merge"; then
+              echo "::error::PR $pr merge ref does not contain the pinned head as second parent"
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+            echo "merge=$merge parents=$parents"
+            policy=pass
+            switches=pass
+            cargo xtask policy || { policy=fail; failed=1; }
+            cargo test --locked -p xtask -- switches || { switches=fail; failed=1; }
+            echo "PR $pr: asset_policy=$policy switch_policy=$switches" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
+          exit "$failed"
