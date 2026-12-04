@@ -165,4 +165,39 @@ class ReleaseGate(unittest.TestCase):
 			self.assertEqual(auto_pr.comparable_env(generated,out/'quick','base',generated),generated)
 			self.assertNotEqual(auto_pr.comparable_env(generated+['VICTORY_MESH_OPT=0'],out/'quick','base',[]),auto_pr.comparable_env(generated+['VICTORY_MESH_OPT=3'],out/'quick','base',[]))
 
+
+	def test_portable_report_keeps_fixture_scope_and_pins_evidence(self):
+		with tempfile.TemporaryDirectory() as d:
+			folder=Path(d);native=raw([row()]);base=native['pr_info']['base_sha'];head=native['pr_info']['head_sha']
+			bench.atomic_json(folder/'results.json',native)
+			root=folder/'portable-root-uav-test'/'comparison'
+			(root/'comparison').mkdir(parents=True)
+			(root/'base.spv').write_bytes(b'same shader');(root/'candidate.spv').write_bytes(b'same shader')
+			sha=bench.digest(root/'base.spv');guest='c'*64
+			device={'name':'test device','software':True};timing={'classification':'identical_spirv_control'}
+			provenance={'fixture':'portable-root_uav','converter_id':'b540c8a2484eecc7c2155994c806bbd8a8706f41','guest_sha256':guest,'manifest_sha256':'d'*64,'oracle_data_sha256':{'0/input':'e'*64},'arms':{side:{'revision':rev,'spirv_sha256':sha,'guest_sha256':guest,'export_blake3_verified':True} for side,rev in (('base',base),('candidate',head))}}
+			identity={'base_revision':base,'candidate_revision':head,'base':{'sha256':sha},'candidate':{'sha256':sha},'fixture_sha256':provenance['manifest_sha256'],'data_sha256':provenance['oracle_data_sha256'],'device':device}
+			evidence={'correctness':'exact_bytes_against_manifest_oracle','evidence':'software_execution','identical_spirv':True,'timestamp_comparison':timing}
+			summary={**evidence,'status':'complete','fixture':'portable-root_uav','base_revision':base,'candidate_revision':head,'base_sha256':sha,'candidate_sha256':sha,'device':device}
+			bench.atomic_json(root/'production-provenance.json',provenance)
+			bench.atomic_json(root/'comparison'/'results.json',{**evidence,'identity':identity})
+			bench.atomic_json(root/'ai-summary.json',summary)
+			compact=auto_pr.summarize(folder/'results.json')
+			self.assertEqual(compact['verdict'],auto_pr.compact(native)['verdict'])
+			self.assertEqual(compact['portable_gpu']['code_comparison'],'identical_control')
+			self.assertEqual(compact['portable_gpu']['activation'],'not_established_for_pr')
+			self.assertIn('mesh, RT and gameplay coverage not established',auto_pr.public_comment(compact))
+			summary['candidate_revision']='f'*40;bench.atomic_json(root/'ai-summary.json',summary)
+			self.assertEqual(auto_pr.summarize(folder/'results.json')['portable_gpu']['status'],'incomplete_or_invalid')
+			summary['candidate_revision']=head;bench.atomic_json(root/'ai-summary.json',summary)
+			(root/'candidate.spv').write_bytes(b'changed')
+			self.assertEqual(auto_pr.summarize(folder/'results.json')['portable_gpu']['status'],'incomplete_or_invalid')
+
+	def test_portable_evidence_absent_or_ambiguous(self):
+		with tempfile.TemporaryDirectory() as d:
+			p=Path(d)
+			self.assertEqual(auto_pr.portable_evidence(p,{})['status'],'not_run')
+			(p/'portable-root-uav-1').mkdir();(p/'portable-root-uav-2').mkdir()
+			self.assertEqual(auto_pr.portable_evidence(p,{})['status'],'invalid')
+
 if __name__=='__main__':unittest.main()
