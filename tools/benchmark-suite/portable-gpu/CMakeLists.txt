@@ -11,12 +11,12 @@ else()
 endif()
 
 # Opt-in actual renderer gate; never a dependency of the original Rust CPU suite.
-option(VICTORY_ENABLE_VULKAN_SELFTEST "Run real positive and negative Vulkan controls via CTest" OFF)
-set(VICTORY_VULKAN_SELFTEST_MODE "auto" CACHE STRING "auto, hardware, or software")
-if(VICTORY_ENABLE_VULKAN_SELFTEST)
+option(BENCH_ENABLE_VULKAN_SELFTEST "Run real positive and negative Vulkan controls via CTest" OFF)
+set(BENCH_VULKAN_SELFTEST_MODE "auto" CACHE STRING "auto, hardware, or software")
+if(BENCH_ENABLE_VULKAN_SELFTEST)
 	find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 	enable_testing()
 	add_test(NAME victory_vulkan_controls COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ci_smoke.py"
-		--runner "$<TARGET_FILE:victory-vk-bench>" --mode "${VICTORY_VULKAN_SELFTEST_MODE}")
+		--runner "$<TARGET_FILE:victory-vk-bench>" --mode "${BENCH_VULKAN_SELFTEST_MODE}")
 	set_tests_properties(victory_vulkan_controls PROPERTIES TIMEOUT 65)
 endif()

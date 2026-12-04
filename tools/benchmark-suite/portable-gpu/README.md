@@ -76,7 +76,7 @@ export BENCH_VULKAN_RUNNER=/path/to/victory-vk-bench
 ./tools/benchmark-suite/run --pr 469
 ```
 
-Put `spirv-val` and `b3sum` on `PATH`, or use the Python `blake3` package for the digest check. On Windows, set the same variables in PowerShell and invoke `victory-bench.exe --repo-root . --pr 469`. `BENCH_VULKAN_MODE` selects `hardware` (default), `software` or `auto`. The sidecar only runs when the selected suites include shader exports. `--cpu-only` disables it entirely. Its `portable-root-uav-*/comparison/ai-summary.json` and HTML retain independent output verification, device provenance and conservative timing verdicts. The sidecar does not establish PR-specific mesh or RT coverage, and the original D3D12 coverage and `--require-gpu` gates are preserved.
+Put `spirv-val` and `b3sum` on `PATH`, or use the Python `blake3` package for the digest check. On Windows, set the same variables in PowerShell and invoke `victory-bench.exe --repo-root . --pr 469`. `BENCH_VULKAN_MODE` selects `auto` (default), `hardware` or `software`. Automatic mode prefers a physical device that meets the shader’s Vulkan version, then a software renderer. The sidecar only runs when the selected suites include shader exports. `--cpu-only` disables it entirely. Its `portable-root-uav-*/comparison/ai-summary.json` and HTML retain independent output verification, device provenance and conservative timing verdicts. The sidecar does not establish PR-specific mesh or RT coverage, and the original D3D12 coverage and `--require-gpu` gates are preserved.
 
 The existing `run --pr N` interface stays intact. The optional wrapper builds the Rust harness once, runs Quick then Standard using the cached PR metadata, preserves raw reports, creates compact JSON and a draft GitHub comment. It stops on nonzero Quick exit or explicit correctness/compatibility failure, and reports missing comparable workloads as `needs_coverage` (exit 5); it does not reject a GPU optimization solely on CPU timing. `--quick-only` is useful for iterations. `--trust-pr` is required because Cargo build scripts and tested revisions execute code. Do not run untrusted forks without actual sandbox isolation.
 
@@ -104,12 +104,12 @@ This invokes the existing benchmark suite on the remote checkout; it does not up
 ## Opt-in CTest gate
 
 ```sh
-cmake -S tools/benchmark-suite/portable-gpu -B tools/benchmark-suite/portable-gpu/build -DCMAKE_BUILD_TYPE=Release -DVICTORY_ENABLE_VULKAN_SELFTEST=ON
+cmake -S tools/benchmark-suite/portable-gpu -B tools/benchmark-suite/portable-gpu/build -DCMAKE_BUILD_TYPE=Release -DBENCH_ENABLE_VULKAN_SELFTEST=ON
 cmake --build tools/benchmark-suite/portable-gpu/build --config Release
 ctest --test-dir tools/benchmark-suite/portable-gpu/build -C Release --output-on-failure
 ```
 
-Set `-DVICTORY_VULKAN_SELFTEST_MODE=hardware` or `software` to require a specific renderer class. CTest fails if the requested renderer is unavailable. Use the actual SDK and driver for each target; no SDK files are bundled.
+Set `-DBENCH_VULKAN_SELFTEST_MODE=hardware` or `software` to require a specific renderer class. CTest fails if the requested renderer is unavailable. Supply an SDK and driver for each target.
 
 ## V4 reliability and reports
 

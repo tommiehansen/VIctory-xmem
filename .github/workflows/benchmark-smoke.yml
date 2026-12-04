@@ -103,7 +103,7 @@ jobs:
         run: python3 -m unittest discover -s tools/benchmark-suite/portable-gpu/tests -v
       - name: Build and verify the Vulkan controls on lavapipe
         run: |
-          cmake -S tools/benchmark-suite/portable-gpu -B "$RUNNER_TEMP/victory-vk" -DCMAKE_BUILD_TYPE=Release -DVICTORY_ENABLE_VULKAN_SELFTEST=ON -DVICTORY_VULKAN_SELFTEST_MODE=software
+          cmake -S tools/benchmark-suite/portable-gpu -B "$RUNNER_TEMP/victory-vk" -DCMAKE_BUILD_TYPE=Release -DBENCH_ENABLE_VULKAN_SELFTEST=ON -DBENCH_VULKAN_SELFTEST_MODE=software
           cmake --build "$RUNNER_TEMP/victory-vk" --config Release
           ctest --test-dir "$RUNNER_TEMP/victory-vk" -C Release --output-on-failure
 
