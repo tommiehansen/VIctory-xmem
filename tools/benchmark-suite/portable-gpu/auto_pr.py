@@ -159,8 +159,68 @@ def compact(report):
 	return result
 
 
+def portable_evidence(folder, result):
+	"""Attach scope-limited sidecar evidence, without upgrading the native verdict."""
+	folder=Path(folder)
+	roots=sorted(p for p in folder.glob('portable-root-uav-*') if p.is_dir())
+	if not roots:return {'status':'not_run'}
+	if len(roots)!=1:return {'status':'invalid','reason':'multiple portable sidecars'}
+	root=roots[0]/'comparison'
+	try:
+		summary=json.loads((root/'ai-summary.json').read_text(encoding='utf-8'))
+		raw=json.loads((root/'comparison'/'results.json').read_text(encoding='utf-8'))
+		provenance=json.loads((root/'production-provenance.json').read_text(encoding='utf-8'))
+		identity=raw['identity']
+		if summary['status']!='complete' or summary['fixture']!='portable-root_uav' or provenance['fixture']!=summary['fixture']:
+			raise ValueError('incomplete or unexpected portable fixture')
+		if provenance['converter_id']!='b540c8a2484eecc7c2155994c806bbd8a8706f41':
+			raise ValueError('unexpected converter revision')
+		for side,revision_key,report_key in (('base','base_revision','base_sha'),('candidate','candidate_revision','head_sha')):
+			arm=provenance['arms'][side]
+			if not re.fullmatch(r'[0-9a-f]{40}',result.get(report_key) or ''):
+				raise ValueError('missing pinned native revision')
+			if not result[report_key]==summary[revision_key]==identity[revision_key]==arm['revision']:
+				raise ValueError('portable and native revisions differ')
+			shader=summary[side+'_sha256']
+			if not re.fullmatch(r'[0-9a-f]{64}',shader) or not shader==identity[side]['sha256']==arm['spirv_sha256'] or digest(root/(side+'.spv'))!=shader:
+				raise ValueError('portable shader identity differs')
+			if arm['export_blake3_verified'] is not True or arm['guest_sha256']!=provenance['guest_sha256']:
+				raise ValueError('portable export provenance mismatch')
+		if identity['fixture_sha256']!=provenance['manifest_sha256'] or identity['data_sha256']!=provenance['oracle_data_sha256']:
+			raise ValueError('portable oracle identity differs')
+		for key in ('correctness','evidence','identical_spirv','timestamp_comparison'):
+			if summary[key]!=raw[key]:raise ValueError('portable summary disagrees with raw report')
+		if summary['correctness']!='exact_bytes_against_manifest_oracle':
+			raise ValueError('missing exact output oracle')
+		identical=summary['base_sha256']==summary['candidate_sha256']
+		if summary['identical_spirv'] is not identical or summary['device']!=identity['device']:
+			raise ValueError('portable code or device identity differs')
+		if summary['evidence'] not in ('native_device_execution','software_execution','unknown_device_execution'):
+			raise ValueError('unknown portable execution kind')
+		return {'status':'reported_fixture_pass','fixture':summary['fixture'],
+			'execution_kind':summary['evidence'],'device':summary['device'],
+			'code_comparison':'identical_control' if identical else 'different_spirv',
+			'activation':'not_established_for_pr','reported_timing_classification':summary['timestamp_comparison']['classification'],
+			'coverage':'one compute fixture only; no mesh, ray tracing or gameplay coverage',
+			'report':(root/'comparison'/'results.json').relative_to(folder).as_posix(),
+			'provenance':(root/'production-provenance.json').relative_to(folder).as_posix()}
+	except (OSError,ValueError,TypeError,KeyError,AttributeError) as e:
+		return {'status':'incomplete_or_invalid','reason':str(e)}
+
+
+def portable_note(result):
+	p=result.get('portable_gpu')
+	if not p:return ''
+	if p['status']!='reported_fixture_pass':
+		return 'Portable GPU: '+p['status']+'. No portable GPU evidence included.'
+	return ('Portable GPU: '+p['fixture']+'; '+p['execution_kind']+'; '+p['code_comparison']+
+		'; reported timing: '+p['reported_timing_classification']+
+		'. One compute fixture only; PR activation, mesh, RT and gameplay coverage not established.')
+
+
 def summarize(path,exit_code=None):
 	r=compact(json.loads(Path(path).read_text(encoding='utf-8')))
+	r['portable_gpu']=portable_evidence(Path(path).parent,r)
 	if exit_code is not None:
 		r['exit_code']=exit_code
 		if exit_code:
@@ -340,6 +400,7 @@ def public_comment(r):
 	decision=r.get('verdict') or verdict.pr_verdict(r)
 	lines=['## Synthetic benchmark results','',f'**{clean(decision["headline"])}**','',f'Base `{clean(r["base_sha"])}` → candidate `{clean(r["head_sha"])}`.',f'Host: {clean(r["host"].get("os"))} / {clean(r["host"].get("arch"))}; {clean(r["host"].get("cpu_model"))}; GPU: {clean(r["host"].get("gpu_device"))}.','',f'Completed comparison blocks: {r["rounds"]}; coverage: {clean(r["coverage"].get("status"))}.',f'Counts: {clean(decision["counts"])}.',f'Baseline switches: {clean(r.get("base_env",[]))}; candidate switches: {clean(r.get("candidate_env",[]))}.',f'Driver: {clean(r["host"].get("driver_info"))}; fixed ABBA schedule (possible position bias).','', '| Workload | Scope | Base (ms) | Candidate (ms) | Change | 95% CI | Equivalence | Verdict |','|---|---|---:|---:|---:|---|---|---|']
 	lines.extend('| '+' | '.join(map(clean,row))+' |' for row in presentation_rows(r))
+	if note:=portable_note(r):lines+=['',clean(note)]
 	lines+=['','Negative duration changes are faster. No detected difference is not proof of equivalence. Synthetic benchmark only; no gameplay FPS inference. Review flags, coverage and oracle limits before posting.','']
 	return '\n'.join(lines)
 
@@ -347,6 +408,7 @@ def public_comment(r):
 def write_review_report(r,folder):
 	d=r['verdict']
 	meta=[f'Base {r["base_sha"]} → candidate {r["head_sha"]}',f'{r["host"].get("os")} / {r["host"].get("arch")} • {r["host"].get("cpu_model")} • {r["host"].get("gpu_device")}',f'Coverage: {r["coverage"].get("status")} • paired blocks: {r["rounds"]}',str(d['counts']),f'Baseline switches: {r.get("base_env",[])}; candidate switches: {r.get("candidate_env",[])}',f'Driver: {r["host"].get("driver_info")} • fixed ABBA schedule']
+	if note:=portable_note(r):meta.append(note)
 	Path(folder,'review.html').write_text(verdict.render_html('PR benchmark review',d['headline'],meta,['Workload','Scope','Base (ms)','Candidate (ms)','Change','95% CI','Equivalence','Verdict'],presentation_rows(r),['Negative duration changes are faster. Structurally valid but semantically unverified results are not confirmed wins.','Synthetic workloads only; no gameplay FPS inference. See the original report.html and results.json for full evidence.']),encoding='utf-8')
 
 
