@@ -131,6 +131,14 @@ def choose_device(items, mode, index=None):
 	return sorted(valid, key=lambda d: (not d['software'], d['timestamp_bits'] > 0, d['device_type'] == 2), reverse=True)[0]
 
 
+def binding_key(binding, set_index=0):
+	return f'{set_index}-{binding}' if set_index else str(binding)
+
+
+def manifest_binding_key(binding):
+	return binding_key(binding['binding'], binding.get('set', 0))
+
+
 def inspect_spirv(path):
 	"""Conservative buffer-only interface check; not a replacement for spirv-val."""
 	if Path(path).stat().st_size>MAX_BUFFER_BYTES:
@@ -141,8 +149,9 @@ def inspect_spirv(path):
 	words = struct.unpack(f'<{len(data)//4}I', data)
 	if words[0] != 0x07230203:
 		raise ValueError('invalid SPIR-V magic')
-	if words[1] > 0x00010300:
-		raise ValueError('Vulkan 1.1 runner accepts SPIR-V up to 1.3')
+	if words[1] > 0x00010600:
+		raise ValueError('runner accepts SPIR-V up to 1.6')
+	target_env = 'vulkan1.3' if words[1] > 0x00010300 else 'vulkan1.1'
 	capabilities, entries, sizes, variables, pointers, decorations = [], [], {}, {}, {}, {}
 	counts = {}
 	i = 5
@@ -177,8 +186,9 @@ def inspect_spirv(path):
 		i += wc
 	if len(entries) != 1 or entries[0][0] != 5 or entries[0][1] not in sizes:
 		raise ValueError('one compute entry with fixed LocalSize is required')
-	if set(capabilities) - {0, 1}:
-		raise ValueError(f'advanced SPIR-V capabilities unsupported: {sorted(set(capabilities)-{0,1})}')
+	unsupported = set(capabilities) - {0, 1, 5345}  # Matrix, Shader, VulkanMemoryModel
+	if unsupported:
+		raise ValueError(f'advanced SPIR-V capabilities unsupported: {sorted(unsupported)}')
 	bindings = {}
 	for var, (pointer, storage) in variables.items():
 		if storage not in (0, 2, 9, 12):
@@ -186,8 +196,8 @@ def inspect_spirv(path):
 		if storage in (0, 9):
 			raise ValueError('images/samplers or push constants are unsupported')
 		d = decorations.get(var, {})
-		if d.get(34) != (0,) or 33 not in d or len(d[33]) != 1:
-			raise ValueError('only explicit set 0 buffer bindings are supported')
+		if d.get(34) not in ((0,), (1,)) or 33 not in d or len(d[33]) != 1:
+			raise ValueError('only explicit set 0 or 1 buffer bindings are supported')
 		pointee = pointers[pointer][1]
 		tags = decorations.get(pointee, {})
 		if storage == 12 and 2 in tags or storage == 2 and 3 in tags:
@@ -196,11 +206,11 @@ def inspect_spirv(path):
 			kind = 'uniform'
 		else:
 			raise ValueError('descriptor arrays or non-buffer resources unsupported')
-		binding = str(d[33][0])
+		binding = binding_key(d[33][0], d[34][0])
 		if binding in bindings:
 			raise ValueError('duplicate shader binding')
 		bindings[binding] = kind
-	return {'entry': entries[0][2], 'local_size': sizes[entries[0][1]], 'bindings': bindings,
+	return {'entry': entries[0][2], 'local_size': sizes[entries[0][1]], 'bindings': bindings, 'target_env': target_env,
 		'bytes': len(data), 'instructions_total': sum(counts.values()), 'opcode_counts': {str(k): v for k,v in sorted(counts.items())}, 'sha256': digest(path)}
 
 
@@ -223,8 +233,11 @@ def validate_manifest(path):
 	files = {}
 	total_bytes = 0
 	for b in m['bindings']:
-		binding = b['binding']
-		if type(binding) is not int or not 0 <= binding <= 1024 or binding in seen or b['type'] not in ('storage','uniform'):
+		index, set_index = b['binding'], b.get('set', 0)
+		if type(index) is not int or not 0 <= index <= 1024 or type(set_index) is not int or set_index not in (0, 1):
+			raise ValueError('invalid buffer set or binding')
+		binding = binding_key(index, set_index)
+		if binding in seen or b['type'] not in ('storage','uniform'):
 			raise ValueError('invalid or duplicate buffer binding')
 		seen.add(binding)
 		for key in ('input', 'expected'):
@@ -241,7 +254,7 @@ def validate_manifest(path):
 			raise ValueError('invalid buffer size or oracle length')
 		if b['type'] == 'uniform' and files[f'{binding}/input'] != files[f'{binding}/expected']:
 			raise ValueError('uniform buffer must remain unchanged')
-	if all(files[f'{b["binding"]}/input'] == files[f'{b["binding"]}/expected'] for b in m['bindings']):
+	if all(files[f'{key}/input'] == files[f'{key}/expected'] for key in seen):
 		raise ValueError('all outputs equal initial contents; no positive write oracle')
 	return m, files
 
@@ -251,7 +264,7 @@ def prepare_shader(path, manifest, validator, deadline=float('inf')):
 	info = inspect_spirv(p)
 	if info['entry'] != manifest.get('entry','main') or info['local_size'] != manifest['local_size']:
 		raise ValueError('shader entry point or local size mismatch')
-	bindings = {str(b['binding']): b['type'] for b in manifest['bindings']}
+	bindings = {manifest_binding_key(b): b['type'] for b in manifest['bindings']}
 	if info['bindings'] != bindings:
 		raise ValueError(f'shader bindings {info["bindings"]} != manifest {bindings}')
 	known_control = p.read_bytes() in (control_fixture.affine_spirv(), control_fixture.affine_spirv(control_fixture.INCREMENT+1), control_fixture.affine_spirv(extra_rounds=control_fixture.SLOW_ROUNDS))
@@ -260,7 +273,7 @@ def prepare_shader(path, manifest, validator, deadline=float('inf')):
 	if validator is None:
 		if not known_control: raise ValueError('external spirv-val required for non-control shaders')
 	else:
-		execute([validator, '--target-env', 'vulkan1.1', p], timeout=remaining(deadline,20))
+		execute([validator, '--target-env', info['target_env'], p], timeout=remaining(deadline,20))
 	if digest(p)!=info['sha256']: raise ValueError('shader changed during validation')
 	return p, info
 
@@ -363,7 +376,7 @@ def run_arm(runner, shader, manifest, device, args, folder, deadline):
 	for b in manifest['bindings']:
 		if 'input_sha256' in b and digest(b['input']) != b['input_sha256']:
 			raise ValueError('staged buffer input changed')
-		cmd.extend([b['binding'],b['type'],b['input']])
+		cmd.extend([manifest_binding_key(b),b['type'],b['input']])
 	left = deadline - time.monotonic()
 	if left <= 0:
 		raise TimeoutError('overall time budget exhausted')
@@ -378,10 +391,11 @@ def run_arm(runner, shader, manifest, device, args, folder, deadline):
 	if any(type(x) not in (int,float) or not math.isfinite(x) or x < 0 for key in ('timestamp_ms','submit_wall_ms') for x in r[key]):
 		raise RuntimeError('invalid timing samples')
 	for b in manifest['bindings']:
-		p = folder / f'{b["binding"]}.bin'
+		key = manifest_binding_key(b)
+		p = folder / f'{key}.bin'
 		if digest(p) != (b['expected_sha256'] if 'expected_sha256' in b else digest(b['expected'])):
-			raise ValueError(f'correctness failure: binding {b["binding"]} differs from independent oracle')
-	r['output_sha256'] = {str(b['binding']):digest(folder / f'{b["binding"]}.bin') for b in manifest['bindings']}
+			raise ValueError(f'correctness failure: binding {key} differs from independent oracle')
+	r['output_sha256'] = {key:digest(folder / f'{key}.bin') for key in map(manifest_binding_key, manifest['bindings'])}
 	r['correctness'] = 'exact_bytes'
 	r['shader_sha256']=digest(shader)
 	validate_runner_metrics(r,manifest)
@@ -404,12 +418,13 @@ def stage_inputs(args, directory, manifest, hashes):
 	base=directory/'base.spv'; candidate=directory/'candidate.spv'
 	snapshot_file(args.base,base);snapshot_file(args.candidate,candidate)
 	for b in manifest['bindings']:
+		binding = manifest_binding_key(b)
 		for key in ('input','expected'):
-			path=directory/f'{b["binding"]}-{key}.bin'
-			snapshot_file(b[key],path,hashes[f'{b["binding"]}/{key}'])
+			path=directory/f'{binding}-{key}.bin'
+			snapshot_file(b[key],path,hashes[f'{binding}/{key}'])
 			b[key]=str(path)
-		b['expected_sha256']=hashes[f'{b["binding"]}/expected']
-		b['input_sha256']=hashes[f'{b["binding"]}/input']
+		b['expected_sha256']=hashes[f'{binding}/expected']
+		b['input_sha256']=hashes[f'{binding}/input']
 	return base,candidate
 
 
@@ -422,7 +437,7 @@ def validate_checkpoint(checkpoint, identity, manifest, device, args, output_roo
 	blocks=checkpoint['blocks']
 	if not isinstance(blocks,list) or len(blocks)>args.blocks:
 		raise ValueError('invalid checkpoint block count')
-	expected={str(b['binding']):b['expected_sha256'] for b in manifest['bindings']}
+	expected={manifest_binding_key(b):b['expected_sha256'] for b in manifest['bindings']}
 	seen_artifacts=set()
 	for block_index,block in enumerate(blocks):
 		if not isinstance(block,list) or len(block)!=4:
@@ -717,8 +732,8 @@ def convert(args):
 		if digest(staged)!=source_sha or digest(converter)!=converter_sha:
 			raise ValueError('converter or staged DXIL changed during conversion')
 		validator=find_tool('spirv-val')
-		execute([validator,'--target-env','vulkan1.1',converted],timeout=remaining(deadline,20))
 		inspection=inspect_spirv(converted)
+		execute([validator,'--target-env',inspection['target_env'],converted],timeout=remaining(deadline,20))
 		meta={'source_dxil_sha256':source_sha,'spirv_sha256':inspection['sha256'],'converter_argv_template':cmd,'converter_sha256':converter_sha,'inspection':inspection}
 		# publish exclusively; do not overwrite existing output
 		f=output_path.open('xb')

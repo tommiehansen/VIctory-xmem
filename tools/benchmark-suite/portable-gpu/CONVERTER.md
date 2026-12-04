@@ -15,7 +15,7 @@ python3 bench.py convert --dxil /path/to/fixture.dxil --out /path/to/fixture.spv
   /absolute/path/to/dxil-spirv '{input}' --output '{output}' --validate --ssbo-uav --ssbo-srv --no-bda
 ```
 
-The CLI default direct bindings map D3D register space/index to Vulkan set/binding; its global heap path instead uses a bindless heap, and SRV/UAV namespaces can collide. These arguments do not automatically solve the xmem guest descriptor/page-directory/root-constant ABI. Inspect emitted SPIR-V and the real host binding code. Use explicit remapping or extend the runner, not fake resources or bypass SPIR-V validation. The starter runner deliberately rejects advanced capabilities and SPIR-V newer than 1.3. Newer generated SPIR-V requires feature/version-aware support, not editing the header version. No claim that this command can already execute any existing guest fixture.
+The CLI default direct bindings map D3D register space/index to Vulkan set/binding. The global heap path uses bindless descriptors and SRV/UAV namespaces can collide. The executing `portable-root_uav` fixture uses explicit sets 0 and 1. Its SPIR-V 1.6 requires Vulkan 1.3 and device support for the Vulkan memory model. Both shader variants must pass `spirv-val` and the byte oracle. Features needed by other guest shaders require their own checked bindings and oracle.
 
 Export a single fixture from exact revisions (use separate absolute output directories and pass BENCH_EXPORT_DXIL_FIXTURE on both arms):
 

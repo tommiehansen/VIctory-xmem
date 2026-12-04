@@ -72,7 +72,10 @@ struct instance_state {
 			if(std::strcmp(p.extensionName, "VK_KHR_get_physical_device_properties2") == 0) extensions.push_back("VK_KHR_get_physical_device_properties2");
 		}
 		VkApplicationInfo app{}; app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-		app.pApplicationName = "victory-portable-gpu"; app.apiVersion = VK_API_VERSION_1_1;
+		uint32_t api_version = VK_API_VERSION_1_0;
+		check(vkEnumerateInstanceVersion(&api_version), "query Vulkan loader version");
+		app.pApplicationName = "victory-portable-gpu";
+		app.apiVersion = std::min(api_version, VK_API_VERSION_1_3);
 		VkInstanceCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 		ci.pApplicationInfo = &app; ci.flags = flags;
 		ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size()); ci.ppEnabledExtensionNames = extensions.data();
@@ -128,6 +131,7 @@ static void device_json(VkPhysicalDevice device, uint32_t index){
 		<< ",\"groups_x\":" << p.limits.maxComputeWorkGroupCount[0] << "}}";
 }
 struct buffer_state {
+	uint32_t set = 0;
 	uint32_t binding = 0;
 	VkDescriptorType type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bytes initial;
@@ -140,7 +144,7 @@ struct buffer_state {
 };
 struct run_state {
 	VkDevice device = VK_NULL_HANDLE;
-	VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+	std::array<VkDescriptorSetLayout, 2> layouts{};
 	VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
 	VkShaderModule shader = VK_NULL_HANDLE;
 	VkPipeline pipeline = VK_NULL_HANDLE;
@@ -159,7 +163,7 @@ struct run_state {
 		if(shader) vkDestroyShaderModule(device, shader, nullptr);
 		if(pipeline_layout) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
 		if(descriptor_pool) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
-		if(layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
+		for(auto layout : layouts) if(layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
 		for(auto& b : buffers){
 			if(b.mapped) vkUnmapMemory(device, b.memory);
 			if(b.buffer) vkDestroyBuffer(device, b.buffer, nullptr);
@@ -185,10 +189,14 @@ static void run(instance_state& instance, int argc, char** argv){
 	if(props.apiVersion < VK_API_VERSION_1_1) throw std::runtime_error("Vulkan 1.1 physical device required");
 	// validate the single fixed LocalSize against the actual device limits
 	std::array<uint32_t,3> local{}; uint32_t local_modes = 0;
+	bool vulkan_memory_model = false;
+	if(words[1] > 0x00010600 || (words[1] > 0x00010300 && props.apiVersion < VK_API_VERSION_1_3))
+		throw std::runtime_error("SPIR-V 1.4 through 1.6 requires a Vulkan 1.3 device");
 	for(size_t at=5; at<words.size();){
 		uint32_t count=words[at]>>16, op=words[at]&0xffff;
 		if(!count || count>words.size()-at) throw std::runtime_error("invalid SPIR-V instruction");
 		if(op==16 && count==6 && words[at+2]==17){ local={words[at+3],words[at+4],words[at+5]}; ++local_modes; }
+		if(op==17 && count==2 && words[at+1]==5345) vulkan_memory_model = true;
 		at+=count;
 	}
 	if(local_modes!=1) throw std::runtime_error("one fixed LocalSize required");
@@ -199,10 +207,15 @@ static void run(instance_state& instance, int argc, char** argv){
 	}
 	if(invocations>props.limits.maxComputeWorkGroupInvocations) throw std::runtime_error("local invocation count exceeds device limit");
 	if(groups > props.limits.maxComputeWorkGroupCount[0]) throw std::runtime_error("dispatch too large");
-	run_state s; std::set<uint32_t> seen; uint64_t input_bytes = 0;
+	run_state s; std::set<std::pair<uint32_t, uint32_t>> seen; uint64_t input_bytes = 0;
+	uint32_t set_count = 1;
 	for(int i=9; i<argc; i+=3){
-		buffer_state b; b.binding = number(argv[i], 1024);
-		if(!seen.insert(b.binding).second) throw std::runtime_error("duplicate binding");
+		buffer_state b;
+		std::string binding(argv[i]);
+		if(binding.rfind("1-", 0) == 0) { b.set = 1; binding.erase(0, 2); }
+		b.binding = number(binding.c_str(), 1024);
+		set_count = std::max(set_count, b.set + 1);
+		if(!seen.emplace(b.set, b.binding).second) throw std::runtime_error("duplicate binding");
 		std::string type(argv[i+1]);
 		if(type == "uniform") b.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 		else if(type != "storage") throw std::runtime_error("unsupported descriptor type");
@@ -213,6 +226,7 @@ static void run(instance_state& instance, int argc, char** argv){
 		s.buffers.push_back(std::move(b));
 	}
 	if(s.buffers.size() > 8) throw std::runtime_error("at most eight buffer bindings supported");
+	if(set_count > props.limits.maxBoundDescriptorSets) throw std::runtime_error("descriptor set count exceeds device limit");
 	float priority = 1;
 	VkDeviceQueueCreateInfo qi{}; qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO; qi.queueFamilyIndex = family; qi.queueCount = 1; qi.pQueuePriorities = &priority;
 	uint32_t n = 0; check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr), "device extensions count");
@@ -220,11 +234,23 @@ static void run(instance_state& instance, int argc, char** argv){
 	std::vector<const char*> extensions;
 	for(const auto& e : ep) if(std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) extensions.push_back("VK_KHR_portability_subset");
 	VkDeviceCreateInfo dc{}; dc.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO; dc.queueCreateInfoCount = 1; dc.pQueueCreateInfos = &qi;
+	VkPhysicalDeviceVulkanMemoryModelFeatures memory_model{};
+	if(vulkan_memory_model) {
+		if(props.apiVersion < VK_API_VERSION_1_2) throw std::runtime_error("Vulkan memory model requires Vulkan 1.2");
+		memory_model.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+		VkPhysicalDeviceFeatures2 features{}; features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		features.pNext = &memory_model;
+		vkGetPhysicalDeviceFeatures2(physical, &features);
+		if(!memory_model.vulkanMemoryModel) throw std::runtime_error("Vulkan memory model unsupported on the device");
+		memory_model.vulkanMemoryModelDeviceScope = VK_FALSE;
+		memory_model.vulkanMemoryModelAvailabilityVisibilityChains = VK_FALSE;
+		dc.pNext = &memory_model;
+	}
 	dc.enabledExtensionCount = static_cast<uint32_t>(extensions.size()); dc.ppEnabledExtensionNames = extensions.data();
 	check(vkCreateDevice(physical, &dc, nullptr, &s.device), "create logical device");
 	VkQueue queue; vkGetDeviceQueue(s.device, family, 0, &queue);
 	VkPhysicalDeviceMemoryProperties mem{}; vkGetPhysicalDeviceMemoryProperties(physical, &mem);
-	std::vector<VkDescriptorSetLayoutBinding> bindings; uint32_t storage_count = 0, uniform_count = 0; uint64_t allocated = 0;
+	std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> bindings; uint32_t storage_count = 0, uniform_count = 0; uint64_t allocated = 0;
 	for(auto& b : s.buffers){
 		VkBufferCreateInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO; bi.size = b.initial.size();
 		bi.usage = b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -249,28 +275,31 @@ static void run(instance_state& instance, int argc, char** argv){
 		b.allocation = req.size; allocated += req.size;
 		check(vkBindBufferMemory(s.device, b.buffer, b.memory, 0), "bind buffer");
 		check(vkMapMemory(s.device, b.memory, 0, req.size, 0, &b.mapped), "map buffer");
-		bindings.push_back({b.binding, b.type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+		bindings[b.set].push_back({b.binding, b.type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
 		if(b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ++storage_count; else ++uniform_count;
 	}
 	if(storage_count>props.limits.maxPerStageDescriptorStorageBuffers || storage_count>props.limits.maxDescriptorSetStorageBuffers ||
 		uniform_count>props.limits.maxPerStageDescriptorUniformBuffers || uniform_count>props.limits.maxDescriptorSetUniformBuffers ||
 		storage_count+uniform_count>props.limits.maxPerStageResources) throw std::runtime_error("descriptor count exceeds device limit");
-	VkDescriptorSetLayoutCreateInfo li{}; li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO; li.bindingCount = static_cast<uint32_t>(bindings.size()); li.pBindings = bindings.data();
-	check(vkCreateDescriptorSetLayout(s.device, &li, nullptr, &s.layout), "create descriptor layout");
-	VkPipelineLayoutCreateInfo pli{}; pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO; pli.setLayoutCount = 1; pli.pSetLayouts = &s.layout;
+	for(uint32_t set=0; set<set_count; ++set) {
+		VkDescriptorSetLayoutCreateInfo li{}; li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		li.bindingCount = static_cast<uint32_t>(bindings[set].size()); li.pBindings = bindings[set].data();
+		check(vkCreateDescriptorSetLayout(s.device, &li, nullptr, &s.layouts[set]), "create descriptor layout");
+	}
+	VkPipelineLayoutCreateInfo pli{}; pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO; pli.setLayoutCount = set_count; pli.pSetLayouts = s.layouts.data();
 	check(vkCreatePipelineLayout(s.device, &pli, nullptr, &s.pipeline_layout), "create pipeline layout");
 	std::vector<VkDescriptorPoolSize> sizes;
 	if(storage_count) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_count});
 	if(uniform_count) sizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_count});
-	VkDescriptorPoolCreateInfo dpi{}; dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO; dpi.maxSets = 1; dpi.poolSizeCount = static_cast<uint32_t>(sizes.size()); dpi.pPoolSizes = sizes.data();
+	VkDescriptorPoolCreateInfo dpi{}; dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO; dpi.maxSets = set_count; dpi.poolSizeCount = static_cast<uint32_t>(sizes.size()); dpi.pPoolSizes = sizes.data();
 	check(vkCreateDescriptorPool(s.device, &dpi, nullptr, &s.descriptor_pool), "create descriptor pool");
-	VkDescriptorSetAllocateInfo dsa{}; dsa.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO; dsa.descriptorPool = s.descriptor_pool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &s.layout;
-	VkDescriptorSet set; check(vkAllocateDescriptorSets(s.device, &dsa, &set), "allocate descriptor set");
+	VkDescriptorSetAllocateInfo dsa{}; dsa.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO; dsa.descriptorPool = s.descriptor_pool; dsa.descriptorSetCount = set_count; dsa.pSetLayouts = s.layouts.data();
+	std::array<VkDescriptorSet, 2> sets{}; check(vkAllocateDescriptorSets(s.device, &dsa, sets.data()), "allocate descriptor sets");
 	std::vector<VkDescriptorBufferInfo> infos; infos.reserve(s.buffers.size());
 	std::vector<VkWriteDescriptorSet> writes;
 	for(auto& b : s.buffers){
 		infos.push_back({b.buffer, 0, b.initial.size()});
-		VkWriteDescriptorSet w{}; w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = set; w.dstBinding = b.binding; w.descriptorCount = 1; w.descriptorType = b.type; w.pBufferInfo = &infos.back(); writes.push_back(w);
+		VkWriteDescriptorSet w{}; w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = sets[b.set]; w.dstBinding = b.binding; w.descriptorCount = 1; w.descriptorType = b.type; w.pBufferInfo = &infos.back(); writes.push_back(w);
 	}
 	vkUpdateDescriptorSets(s.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 	double init_ms = elapsed_ms(start); auto compile_start = clock_type::now();
@@ -303,7 +332,7 @@ static void run(instance_state& instance, int argc, char** argv){
 		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr);
 		if(s.query_pool) vkCmdResetQueryPool(cmd, s.query_pool, 0, 2);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline_layout, 0, 1, &set, 0, nullptr);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline_layout, 0, set_count, sets.data(), 0, nullptr);
 		if(s.query_pool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.query_pool, 0);
 		vkCmdDispatch(cmd, groups, 1, 1);
 		if(s.query_pool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.query_pool, 1);
@@ -335,7 +364,8 @@ static void run(instance_state& instance, int argc, char** argv){
 		}
 	}
 	for(size_t j=0; j<s.buffers.size(); ++j){
-		std::ofstream f(out_dir / (std::to_string(s.buffers[j].binding)+".bin"), std::ios::binary);
+		const auto& b = s.buffers[j];
+		std::ofstream f(out_dir / ((b.set ? "1-" : "")+std::to_string(b.binding)+".bin"), std::ios::binary);
 		if(!f.write(reinterpret_cast<const char*>(first_output[j].data()), static_cast<std::streamsize>(first_output[j].size()))) throw std::runtime_error("cannot write output");
 	}
 	auto array = [](const std::vector<double>& values){ std::cout << '['; for(size_t i=0;i<values.size();++i){ if(i) std::cout << ','; std::cout << values[i]; } std::cout << ']'; };

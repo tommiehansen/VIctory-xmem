@@ -49,6 +49,25 @@ class PortableTests(unittest.TestCase):
 			words.append(0);p.write_bytes(struct.pack(f'<{len(words)}I',*words))
 			with self.assertRaisesRegex(ValueError,'instruction length'): bench.inspect_spirv(p)
 
+	def test_vulkan13_preserves_binding_numbers_across_sets(self):
+		words = [0x07230203, 0x00010600, 0, 20, 0]
+		def op(n, *args):
+			words.extend([((len(args) + 1) << 16) | n, *args])
+		op(17, 1); op(17, 5345); op(15, 5, 1, 0x6e69616d, 0); op(16, 1, 17, 32, 1, 1)
+		op(71, 3, 2); op(32, 4, 12, 3)
+		for var, set_index in [(5, 0), (6, 1)]:
+			op(71, var, 34, set_index); op(71, var, 33, 0); op(59, 4, var, 12)
+		with tempfile.TemporaryDirectory() as d:
+			path = Path(d) / 'parser.spv'
+			path.write_bytes(struct.pack(f'<{len(words)}I', *words))
+			info = bench.inspect_spirv(path)
+			self.assertEqual(info['target_env'], 'vulkan1.3')
+			self.assertEqual(info['bindings'], {'0': 'storage', '1-0': 'storage'})
+			op(17, 5346)  # VulkanMemoryModelDeviceScope stays outside the runner contract.
+			path.write_bytes(struct.pack(f'<{len(words)}I', *words))
+			with self.assertRaisesRegex(ValueError, 'advanced SPIR-V capabilities'):
+				bench.inspect_spirv(path)
+
 	def test_oracle_mismatch(self):
 		with tempfile.TemporaryDirectory() as d:
 			p=Path(d); (p/'i').write_bytes(b'1234');(p/'o').write_bytes(b'4321')

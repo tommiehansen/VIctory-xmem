@@ -34,7 +34,7 @@ Provide trusted SPIR-V generated for the same fixture, with identical descriptor
 }
 ```
 
-Files are relative to the manifest. Use an expected output that actually differs from the initialized contents. Uniform buffers must remain unchanged. Supported: set 0, one to eight explicit uniform/storage buffer bindings, fixed local size, SPIR-V <= 1.3, baseline shader capabilities. Unsupported: descriptor indexing/arrays, images, samplers, push constants, non-baseline capabilities including subgroup operations, mesh shaders, acceleration structures and ray queries. Do not remove interface checks to make unsupported shaders appear to pass. Use only trusted shaders whose dispatch and memory bounds you have verified. This is not a GPU sandbox.
+Files are relative to the manifest. Uniform buffers must remain unchanged and at least one storage output must differ from its initial contents. The runner accepts up to eight explicit uniform or storage bindings from sets 0 and 1, with a fixed local size. Omit `set` for set 0. SPIR-V above 1.3 requires Vulkan 1.3. Vulkan memory model support is checked on the selected device. Descriptor arrays, images, samplers, push constants, subgroup operations, mesh shaders and ray queries are outside this runner's contract. Run trusted shaders with verified dispatch and memory bounds.
 
 ```sh
 python3 tools/benchmark-suite/portable-gpu/bench.py compare \
@@ -112,3 +112,11 @@ Final release: native review validates complete raw ABBA schedules, recomputes p
 The runner built for ARM64 with CMake and the official MoltenVK 1.4.2 headers and runtime. The hardware CTest passed, including exact-byte output and deliberate oracle failure. The extracted package passed all 67 Python tests, and the installed payload passed 66 with the installer-only test skipped.
 
 The 1,024-group Standard A/A control measured 17.313 and 17.334 µs median device intervals. Both sensitivity directions produced the expected sign but failed the drift gate. Treat these timings as inconclusive. The runs cover explicit synthetic buffer shaders; production DXIL and the automatic Rust CLI backend await separate validation.
+
+## Production root UAV smoke
+
+`portable-root_uav` goes through the normal xmem translator. The pinned dxil-spirv converter emits the root-data uniform buffer at set 0 binding 0 and the raw UAV at set 1 binding 0. The portable runner checks both buffers against an independent oracle. The oracle uses a nonzero view bias and checks canaries on both sides of the written region.
+
+Generate the manifest with `python3 tools/benchmark-suite/portable-gpu/root_uav_fixture.py PATH/portable-root_uav.guest.bin NEW_ORACLE_DIR`. Follow the paired export and conversion commands in [CONVERTER.md](CONVERTER.md), selecting `portable-root_uav` and the manifest from that directory. Run both arms from clean source at the verified revisions.
+
+The Apple M5 Standard run compared `VICTORY_SHADER_OPT=0` and the default on `90214a0`. The exported DXIL and converted SPIR-V differed. Both arms matched all oracle bytes. The device interval medians were 10.208 and 11.021 µs; the drift gate marked timing inconclusive. A separate run with one deliberately wrong UAV byte failed on set 1 binding 0. Coverage is one synthetic compute fixture executed through the production translator and pinned converter.
