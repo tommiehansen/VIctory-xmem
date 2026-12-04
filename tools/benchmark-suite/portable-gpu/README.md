@@ -93,6 +93,8 @@ python3 tools/benchmark-suite/portable-gpu/auto_pr.py --pr 469 --trust-pr --host
 
 This invokes the existing benchmark suite on the remote checkout; it does not upload code, retrieve artifacts, start gameplay or automatically bind a Vulkan production fixture. Copy the remote `ai-summary.json` and reports back via SSH/SCP. Use the existing Wine/D3D12 GPU setup on Bazzite or explicitly invoke `bench.py` there for the new Vulkan fixture. No comments are posted automatically. The generated `pr-comment.md` is a draft to review against the actual head before posting. The original CPU checkpoint files remain intact; resumable native Rust orchestration is not implemented here.
 
+The Quick/Standard wrapper serializes PR orchestration independently of the portable renderer. When the portable sidecar is configured, its child owns the renderer lock, avoiding nested acquisition. CPU/native-only wrapper runs still take the renderer lock. The generated per-phase export destination is not a shader switch; only the internal artifact path is normalized between Quick and Standard. Explicit export paths and all actual switches must still match. Direct native GPU commands and unrelated GPU processes are not serialized by these locks; use an otherwise idle machine.
+
 ## Remaining integration work
 
 - Validate the current portable runner build and controls on Linux and Windows. The package recorded SwiftShader controls using a temporary Linux x86-64 Vulkan ABI declaration subset. The native macOS ARM64 runner now has full-header CMake/CTest and production execution evidence.
