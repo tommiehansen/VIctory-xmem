@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run existing #322 Quick/Standard profiles without reading long logs."""
 import argparse
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -226,14 +227,40 @@ def run_pr(a):
 	state={'status':'running','quick':None,'standard':None}
 	try:
 		atomic_json(out/'ai-summary.json',state)
-		with renderer_lock():
-			return run_pr_inner(a,root,out,deadline,state)
+		# The portable sidecar takes the renderer lock in its own child process.
+		# Keep wrappers serialized, but do not hold that same lock across the child.
+		portable_enabled=not a.cpu_only and bool(os.environ.get('BENCH_DXIL_SPIRV'))
+		with renderer_lock(scope='orchestration'):
+			with nullcontext() if portable_enabled else renderer_lock():
+				return run_pr_inner(a,root,out,deadline,state)
 	except (OSError,ValueError,RuntimeError,TimeoutError,subprocess.TimeoutExpired,KeyboardInterrupt) as e:
 		state.update(status='incomplete_or_failed',reason=str(e))
 		atomic_json(out/'ai-summary.json',state)
 		raise
 	finally:
 		lock.unlink(missing_ok=True)
+
+
+def comparable_env(flags, folder, arm, explicit):
+	# Only normalize the generated artifact destination, never actual shader
+	# switches, fixture selection or an explicitly supplied export directory.
+	if any(flag.split('=',1)[0]=='BENCH_EXPORT_DXIL_DIR' for flag in explicit):
+		return flags
+	if 'BENCH_EXPORT_DXIL_FIXTURE=portable-root_uav' not in flags:
+		return flags
+	result=[]
+	for flag in flags:
+		key,sep,value=flag.partition('=')
+		if key=='BENCH_EXPORT_DXIL_DIR' and sep:
+			try:
+				relative=Path(value).resolve().relative_to(Path(folder).resolve())
+			except (ValueError,OSError):
+				pass
+			else:
+				if len(relative.parts)==2 and relative.parts[0].startswith('portable-root-uav-') and relative.parts[1]==arm:
+					flag=f'{key}=<portable-artifact-dir>/{arm}'
+		result.append(flag)
+	return result
 
 
 def run_pr_inner(a,root,out,deadline,state):
@@ -286,8 +313,10 @@ def run_pr_inner(a,root,out,deadline,state):
 		raise RuntimeError('PR revision changed between profiles; report is not comparable')
 	if standard and standard['host']!=quick['host']:
 		raise RuntimeError('host or driver changed between profiles')
-	if standard and (standard['base_env'],standard['candidate_env']) != (quick['base_env'],quick['candidate_env']):
-		raise RuntimeError('feature switches changed between profiles')
+	if standard:
+		for key,arm,explicit in (('base_env','base',a.base_env),('candidate_env','candidate',a.cand_env)):
+			if comparable_env(standard[key],out/'standard',arm,explicit)!=comparable_env(quick[key],out/'quick',arm,explicit):
+				raise RuntimeError('feature switches changed between profiles')
 	standard_verdict=assess(standard)
 	valid=standard_code==0 and standard_verdict=='comparable'
 	state.update(status='complete' if valid else 'standard_failed',standard_exit_code=standard_code,standard=standard,standard_verdict=standard_verdict)
