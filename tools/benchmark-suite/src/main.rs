@@ -325,6 +325,8 @@ fn build_compare_opts(
     })
 }
 
+mod portable_gpu;
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if !cli.max_regression_pct.is_finite() || cli.max_regression_pct < 0.0 {
@@ -344,7 +346,8 @@ fn main() -> Result<()> {
             .out
             .clone()
             .unwrap_or_else(|| default_out_dir(&repo_root, &format!("pr-{pr_num}")));
-        let copts = build_compare_opts(&cli, suites, profile, None, false, &out_dir)?;
+        let mut copts = build_compare_opts(&cli, suites, profile, None, false, &out_dir)?;
+        let portable = portable_gpu::Plan::configure(&repo_root, &out_dir, &mut copts)?;
         let comp = if let Some(base) = cli.base_commit.as_deref() {
             victory_benchmark_suite::compare::compare_pr_with_base(
                 &repo_root,
@@ -359,6 +362,9 @@ fn main() -> Result<()> {
         };
         print_comparison_summary(&comp);
         write_comparison_artifacts(&out_dir, &comp)?;
+        if let Some(portable) = portable {
+            portable.report(&comp)?;
+        }
         println!("\nArtifacts written to {}", out_dir.display());
         enforce_comparison_status(&comp, &cli);
         return Ok(());

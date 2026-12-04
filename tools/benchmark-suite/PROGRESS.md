@@ -387,3 +387,11 @@ Six portable unit tests in `crates/victory-gpu/src/hwrt/remap.rs`, Windows MSVC 
 - `--base-commit` accepts a verified full strict ancestor of the PR head. Native HWRT files select the ray-tracing suite and portable module workloads report their execution limits.
 - On Apple M5, `cargo check --locked -p victory-benchmark-suite` and 31 targeted unit, correctness and smoke tests passed. Windows MSVC cross-check passed with the local check-only allocator shim and portable BLAKE3.
 - A CPU Quick run on upstream #469 resolved baseline `0fd7614` and head `0ddf76c`. The seven shader CPU workload digests matched, timing was inconclusive and GPU execution reported unsupported.
+
+## Portable Vulkan follow-up
+
+- The optional payload, exporter and execution work are in [fork PR #6](https://github.com/tommiehansen/VIctory-xmem/pull/6), stacked above the branch for upstream #322.
+- CMake/CTest passed on native Apple M5 with MoltenVK 1.4.2, including deliberate incorrect-output rejection. The package passed 67 Python tests. The extended, installed payload passed 67 tests with its installer-only test skipped. The Standard control sensitivity runs were inconclusive under the existing drift gate.
+- `portable-root_uav` runs actual xmem DXIL through pinned dxil-spirv `b540c8a`, external `spirv-val` and physical Vulkan. Two different SPIR-V arms passed exact output and canary checks. The Standard timing medians were 10.208 and 11.021 µs; the timing verdict was inconclusive. An incorrect word at set 1 binding 0 was rejected.
+- `--pr 469 --quick --suite shaders --base-commit 0fd7614bf0b5507e4d0dfb98b73cf8036b3ff641` now exercises the separate portable artifact when the documented tools are provisioned. The exact upstream pair produced identical root UAV SPIR-V and verified bytes. This fixture provides no performance coverage of the mesh changes. `--cpu-only` and the existing D3D12 coverage gates retain their behavior.
+- Resume with [the optional backend setup](portable-gpu/README.md). Extend production interfaces and independent oracles before claiming coverage for descriptor arrays, mesh or ray tracing. Windows and Linux execution of the expanded production fixture remains unverified.

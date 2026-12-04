@@ -67,6 +67,17 @@ Use the exact project's pinned dxil-spirv library and a reviewed binding remappe
 
 ## Run PR comparisons from any OS
 
+After provisioning the optional runner and pinned converter, the original CLI can run an additional production-compute comparison automatically:
+
+```sh
+export BENCH_DXIL_SPIRV=/path/to/dxil-spirv
+export BENCH_DXIL_SPIRV_ID=b540c8a2484eecc7c2155994c806bbd8a8706f41
+export BENCH_VULKAN_RUNNER=/path/to/victory-vk-bench
+./tools/benchmark-suite/run --pr 469
+```
+
+Put `spirv-val` and `b3sum` on `PATH`, or use the Python `blake3` package for the digest check. On Windows, set the same variables in PowerShell and invoke `victory-bench.exe --repo-root . --pr 469`. `BENCH_VULKAN_MODE` selects `hardware` (default), `software` or `auto`. The sidecar only runs when the selected suites include shader exports. `--cpu-only` disables it entirely. Its `portable-root-uav-*/comparison/ai-summary.json` and HTML retain independent output verification, device provenance and conservative timing verdicts. The sidecar does not establish PR-specific mesh or RT coverage, and the original D3D12 coverage and `--require-gpu` gates are preserved.
+
 The existing `run --pr N` interface stays intact. The optional wrapper builds the Rust harness once, runs Quick then Standard using the cached PR metadata, preserves raw reports, creates compact JSON and a draft GitHub comment. It stops on nonzero Quick exit or explicit correctness/compatibility failure, and reports missing comparable workloads as `needs_coverage` (exit 5); it does not reject a GPU optimization solely on CPU timing. `--quick-only` is useful for iterations. `--trust-pr` is required because Cargo build scripts and tested revisions execute code. Do not run untrusted forks without actual sandbox isolation.
 
 ```sh
@@ -84,11 +95,10 @@ This invokes the existing benchmark suite on the remote checkout; it does not up
 
 ## Remaining integration work
 
-- Compile and validate this prototype on macOS ARM64, Linux and Windows; add CI jobs. The actual runner passed SwiftShader controls and CTest locally using a temporary Linux x86-64 Vulkan ABI declaration subset. Full SDK, Rust, and target-platform validation are still required; see the package validation record.
-- Build the production DXIL converter with the pinned dxil-spirv version, map resources and produce an independent oracle for a minimal actual guest compute fixture; connect it to `shaders/gpu_execute` only after passing. Keep the existing `unsupported` result otherwise.
+- Validate the current portable runner build and controls on Linux and Windows. The package recorded SwiftShader controls using a temporary Linux x86-64 Vulkan ABI declaration subset. The native macOS ARM64 runner now has full-header CMake/CTest and production execution evidence.
 - Add feature-gated subgroup/mesh/ray-query and image fixtures with real backend support queries; report individual missing capabilities. Avoid a dependency on Linux for macOS/Windows.
 - Add RGA offline or RADV/ACO compiler-only adapters for AMD GFX10/11/12, as optional separate evidence. RGA is available for Linux and Windows, not native macOS; a remote host can run it without AMD hardware. See https://gpuopen.com/rga/ and the installed version's `rga -s vk-offline-spv -h` (mode aliases vary by version). Pin compiler and architecture; output ISA, VGPR/SGPR/LDS/scratch and any occupancy estimate separately. Never call it measured RADV performance if compiled by RGA. No RGA execution code is included yet.
-- Integrate optional native GPU backend into the original Rust protocol and CLI; keep software results distinct and add coverage-aware `--require-gpu` behavior. Avoid mandatory Python/CMake/SDK dependencies for existing CPU commands. Consider porting the C++ prototype to the project's Rust conventions after functional validation.
+- Extend production fixture selection and coverage-aware GPU acceptance once more shader interfaces have verified oracles. The current CLI keeps the sidecar distinct from D3D12 coverage and software timing distinct from hardware timing.
 - Native CPU checkpoint resume, persistent compatible-result cache, truly adaptive per-workload promotion, full profiling counters, automatic safe publication and gameplay automation remain follow-ups. Do not use global synthetic scores to predict FPS.
 
 ## Opt-in CTest gate
@@ -111,7 +121,7 @@ Final release: native review validates complete raw ABBA schedules, recomputes p
 
 The runner built for ARM64 with CMake and the official MoltenVK 1.4.2 headers and runtime. The hardware CTest passed, including exact-byte output and deliberate oracle failure. The extracted package passed all 67 Python tests, and the installed payload passed 66 with the installer-only test skipped.
 
-The 1,024-group Standard A/A control measured 17.313 and 17.334 µs median device intervals. Both sensitivity directions produced the expected sign but failed the drift gate. Treat these timings as inconclusive. The runs cover explicit synthetic buffer shaders; production DXIL and the automatic Rust CLI backend await separate validation.
+The 1,024-group Standard A/A control measured 17.313 and 17.334 µs median device intervals. Both sensitivity directions produced the expected sign but failed the drift gate. These control timings are inconclusive.
 
 ## Production root UAV smoke
 
