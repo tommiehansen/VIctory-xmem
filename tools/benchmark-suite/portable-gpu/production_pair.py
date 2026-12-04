@@ -102,7 +102,7 @@ def convert_pair(a,deadline,out):
 	bench.compare(args)
 	# provenance is separate from the generic runner report; do not imply broad PR coverage
 	report=json.loads((args.out/'ai-summary.json').read_text())
-	report['production_provenance']='../production-provenance.json';report['fixture']=a.fixture
+	report['production_provenance']='production-provenance.json';report['fixture']=a.fixture
 	report['coverage']='one exported production-translator compute fixture; independent oracle supplied by caller'
 	bench.atomic_json(out/'ai-summary.json',report)
 
