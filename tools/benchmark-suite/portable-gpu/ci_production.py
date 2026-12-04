@@ -80,7 +80,7 @@ def main():
 		'--base-revision', revision, '--candidate-revision', revision, '--runner', runner,
 		'--profile', 'quick', '--mode', a.mode, '--out', negative, '--budget', '45'], repo, env, check=False)
 	attempt = json.loads((negative/'attempt.json').read_text())
-	if result.returncode == 0 or attempt.get('status') != 'incomplete_or_failed' or 'oracle' not in json.dumps(attempt).lower():
+	if result.returncode == 0 or attempt.get('status') != 'incomplete_or_failed' or 'correctness failure: binding ' not in attempt.get('reason', '') or 'differs from independent oracle' not in attempt.get('reason', ''):
 		raise RuntimeError('deliberately wrong production output was not explicitly rejected')
 	negative_summary = json.loads((negative/'ai-summary.json').read_text())
 	if (negative/'results.json').exists() or negative_summary.get('status') != 'incomplete_or_failed' or negative_summary.get('timing_verdict') is not None:
