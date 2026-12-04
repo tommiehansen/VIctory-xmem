@@ -80,9 +80,10 @@ def main():
 		'--base-revision', revision, '--candidate-revision', revision, '--runner', runner,
 		'--profile', 'quick', '--mode', a.mode, '--out', negative, '--budget', '45'], repo, env, check=False)
 	attempt = json.loads((negative/'attempt.json').read_text())
-	if result.returncode == 0 or attempt.get('status') != 'failed' or 'oracle' not in json.dumps(attempt).lower():
+	if result.returncode == 0 or attempt.get('status') != 'incomplete_or_failed' or 'oracle' not in json.dumps(attempt).lower():
 		raise RuntimeError('deliberately wrong production output was not explicitly rejected')
-	if (negative/'results.json').exists() or (negative/'ai-summary.json').exists():
+	negative_summary = json.loads((negative/'ai-summary.json').read_text())
+	if (negative/'results.json').exists() or negative_summary.get('status') != 'incomplete_or_failed' or negative_summary.get('timing_verdict') is not None:
 		raise RuntimeError('negative control left success artifacts')
 	bench.atomic_json(out/'validation.json', {'status':'passed', 'revision':revision, 'fixture':FIXTURE,
 		'evidence':expected_evidence, 'distinct_spirv':True, 'negative_oracle_rejected':True,
