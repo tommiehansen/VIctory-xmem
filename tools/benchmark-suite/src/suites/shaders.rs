@@ -618,6 +618,7 @@ fn export_portable_dxil(ctx: &RunCtx<'_>, root: &std::path::Path) -> anyhow::Res
     for (label, container) in synthetic_shader_corpus().items {
         add("corpus", label, &container)?;
     }
+    add("portable", "root_uav", &crate::fixtures::portable_root_uav())?;
     for (group, items) in [
         ("cluster-eligible", guest_load_cluster_qualifying_containers()),
         ("cluster-rejected", guest_load_cluster_rejected_containers()),

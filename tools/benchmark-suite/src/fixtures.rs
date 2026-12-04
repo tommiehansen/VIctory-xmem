@@ -71,6 +71,24 @@ pub fn build_fspx_compute_container_full(
     sampler_sgpr: Option<u8>,
     root_constants: Option<(u8, u8)>,
 ) -> Vec<u8> {
+    build_fspx_compute_with_root_uav(
+        words, user_sgprs, wave64, table_sgpr, srv_table_offset_dwords,
+        uav_table_offset_dwords, sampler_sgpr, root_constants, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fspx_compute_with_root_uav(
+    words: &[u32],
+    user_sgprs: u8,
+    wave64: bool,
+    table_sgpr: Option<u8>,
+    srv_table_offset_dwords: Option<u32>,
+    uav_table_offset_dwords: Option<u32>,
+    sampler_sgpr: Option<u8>,
+    root_constants: Option<(u8, u8)>,
+    root_uav: Option<u8>,
+) -> Vec<u8> {
     const FSPX_VERSION: u32 = 1;
     const FSPX_HEADER: usize = 0x10;
     const FSPX_PACKET: u32 = 0;
@@ -135,6 +153,9 @@ pub fn build_fspx_compute_container_full(
     if let Some((sgpr, dwords)) = root_constants {
         push_rec(&mut records, 2, 0, 0, 0, 0, dwords, sgpr, 2);
     }
+    if let Some(sgpr) = root_uav {
+        push_rec(&mut records, 3, 1, 0, 0, 1, 4, sgpr, 0);
+    }
 
     let mut metadata = vec![0u8; FSPX_RECORDS];
     metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
@@ -175,6 +196,25 @@ pub fn build_fspx_compute_container_full(
     fspx[12..16].copy_from_slice(&total_size.to_le_bytes());
 
     dxbc::build(&[(FourCC(*b"ACCC"), &fspx)])
+}
+
+/// Writes lane + 1 at each of 32 consecutive dwords of a raw root UAV.
+pub(crate) fn portable_root_uav() -> Vec<u8> {
+    let words = [
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0x4A02_0081, // v_add_nc_u32 v1, 1, v0
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xE070_1000, 0x8000_0102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    build_fspx_compute_with_root_uav(&words, 2, false, None, None, None, None, None, Some(0))
+}
+
+#[test]
+fn portable_root_uav_uses_the_production_root_view_abi() {
+    let shader = victory_shader::emit::translate(&portable_root_uav()).unwrap();
+    assert_eq!(shader.root_uavs, [0]);
 }
 
 pub struct SyntheticShaderCorpus {
