@@ -95,6 +95,8 @@ This invokes the existing benchmark suite on the remote checkout; it does not up
 
 The Quick/Standard wrapper serializes PR orchestration independently of the portable renderer. When the portable sidecar is configured, its child owns the renderer lock, avoiding nested acquisition. CPU/native-only wrapper runs still take the renderer lock. The generated per-phase export destination is not a shader switch; only the internal artifact path is normalized between Quick and Standard. Explicit export paths and all actual switches must still match. Direct native GPU commands and unrelated GPU processes are not serialized by these locks; use an otherwise idle machine.
 
+The wrapper includes a separate `portable_gpu` section in its compact summary and review report when a sidecar exists. It checks matching revisions, SPIR-V bytes and recorded converter/oracle identities against the original sidecar report. It does not rerun or independently recompute GPU results, and it never promotes the native PR verdict or claims that different SPIR-V proves activation. Missing, invalid and identical-control evidence are explicit.
+
 ## Remaining integration work
 
 - Validate the current portable runner build and controls on Linux and Windows. The package recorded SwiftShader controls using a temporary Linux x86-64 Vulkan ABI declaration subset. The native macOS ARM64 runner now has full-header CMake/CTest and production execution evidence.
