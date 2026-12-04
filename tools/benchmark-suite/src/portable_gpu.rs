@@ -111,18 +111,8 @@ impl Plan {
         if !root.join("base").is_dir() && !root.join("candidate").is_dir() {
             return Ok(false); // The automatically selected suite did not export a shader.
         }
-        let export = |arm: &str| -> Result<PathBuf> {
-            let mut candidates =
-                std::fs::read_dir(root.join(arm))?.collect::<Result<Vec<_>, _>>()?;
-            candidates.sort_by_key(|file| file.file_name());
-            candidates
-                .into_iter()
-                .map(|file| file.path())
-                .find(|path| path.join("index.tsv").is_file())
-                .with_context(|| format!("missing verified {arm} shader export"))
-        };
-        let base = export("base")?;
-        let candidate = export("candidate")?;
+        let base = select_export(&root.join("base"), &pr.base_sha)?;
+        let candidate = select_export(&root.join("candidate"), &pr.head_sha)?;
         let oracle = root.join("oracle");
         let budget = self.deadline.map_or(120, |deadline| {
             deadline
@@ -197,5 +187,114 @@ impl RunChecked for Command {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
         Ok(())
+    }
+}
+
+/* Export directories are created afresh for each comparison. Standard/Full
+ * runs may produce several directories per arm. Never let a random tempfile
+ * name decide which shader or provenance enters a GPU comparison. */
+fn select_export(root: &Path, revision: &str) -> Result<PathBuf> {
+    let mut candidates = std::fs::read_dir(root)
+        .with_context(|| format!("reading exports in {}", root.display()))?
+        .collect::<Result<Vec<_>, _>>()?;
+    candidates.sort_by_key(|entry| entry.file_name());
+    let mut selected: Option<(PathBuf, Vec<blake3::Hash>)> = None;
+    let guest = format!("{FIXTURE}.guest.bin");
+    let dxil = format!("{FIXTURE}.dxil");
+    let files = [
+        "revision.txt",
+        "seed.txt",
+        "source-evidence.txt",
+        "shader-switches.txt",
+        "index.tsv",
+        guest.as_str(),
+        dxil.as_str(),
+    ];
+    for entry in candidates {
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() || !path.join("index.tsv").is_file() {
+            continue;
+        }
+        let actual = std::fs::read_to_string(path.join("revision.txt"))?;
+        anyhow::ensure!(
+            actual.trim() == revision,
+            "unexpected export revision in {}",
+            path.display()
+        );
+        let hashes = files
+            .iter()
+            .map(|file| {
+                let file = path.join(file);
+                let bytes = std::fs::read(&file)
+                    .with_context(|| format!("reading export {}", file.display()))?;
+                Ok(blake3::hash(&bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((previous, expected)) = &selected {
+            anyhow::ensure!(
+                hashes == *expected,
+                "divergent repeated shader exports: {} and {}",
+                previous.display(),
+                path.display()
+            );
+        } else {
+            selected = Some((path, hashes));
+        }
+    }
+    selected
+        .map(|(path, _)| path)
+        .with_context(|| format!("missing complete shader export in {}", root.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_export(root: &Path, name: &str, revision: &str, dxil: &[u8]) -> PathBuf {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        for (file, bytes) in [
+            ("revision.txt".to_owned(), revision.as_bytes()),
+            ("seed.txt".to_owned(), b"322".as_slice()),
+            ("source-evidence.txt".to_owned(), b"harness_pinned_clean_snapshot".as_slice()),
+            ("shader-switches.txt".to_owned(), b"VICTORY_SHADER_OPT=1".as_slice()),
+            ("index.tsv".to_owned(), b"complete".as_slice()),
+            (format!("{FIXTURE}.guest.bin"), b"guest".as_slice()),
+            (format!("{FIXTURE}.dxil"), dxil),
+        ] {
+            std::fs::write(path.join(file), bytes).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn identical_exports_select_deterministically() {
+        let root = tempfile::tempdir().unwrap();
+        let revision = "a".repeat(40);
+        write_export(root.path(), "dxil-z", &revision, b"shader");
+        let first = write_export(root.path(), "dxil-a", &revision, b"shader");
+        std::fs::create_dir(root.path().join("dxil-incomplete")).unwrap();
+        assert_eq!(select_export(root.path(), &revision).unwrap(), first);
+    }
+
+    #[test]
+    fn divergent_export_or_provenance_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let revision = "a".repeat(40);
+        write_export(root.path(), "dxil-a", &revision, b"shader");
+        let second = write_export(root.path(), "dxil-b", &revision, b"different");
+        assert!(select_export(root.path(), &revision).unwrap_err().to_string().contains("divergent"));
+        std::fs::write(second.join(format!("{FIXTURE}.dxil")), b"shader").unwrap();
+        std::fs::write(second.join("seed.txt"), b"999").unwrap();
+        assert!(select_export(root.path(), &revision).unwrap_err().to_string().contains("divergent"));
+    }
+
+    #[test]
+    fn missing_or_wrong_revision_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let revision = "a".repeat(40);
+        assert!(select_export(root.path(), &revision).is_err());
+        write_export(root.path(), "dxil-a", &"b".repeat(40), b"shader");
+        assert!(select_export(root.path(), &revision).unwrap_err().to_string().contains("unexpected export revision"));
     }
 }
