@@ -27,7 +27,7 @@ jobs:
       - name: Check documented switches
         run: cargo test -p xtask -- switches
       - name: Run benchmark suite unit and smoke tests
-        run: cargo test -p victory-benchmark-suite --lib --test correctness --test smoke
+        run: cargo test -p victory-benchmark-suite --lib --bin victory-bench --test correctness --test smoke
       - name: Verify controlled benchmark sensitivity
         run: cargo test -p victory-benchmark-suite --release --test sensitivity
       - name: Run quick CPU-only benchmark suite
@@ -51,7 +51,7 @@ jobs:
       - name: Lint native Windows benchmark targets
         run: cargo clippy --locked -p victory-benchmark-suite --all-targets --no-deps -- -D clippy::needless_return
       - name: Run benchmark suite unit and smoke tests
-        run: cargo test --locked -p victory-benchmark-suite --lib --test correctness --test smoke
+        run: cargo test --locked -p victory-benchmark-suite --lib --bin victory-bench --test correctness --test smoke
       - name: Build native Windows runner
         run: cargo build --locked --release -p victory-benchmark-suite
       - name: Run quick CPU-only benchmark suite
@@ -85,7 +85,7 @@ jobs:
       - name: Run native ARM64 CPU and protocol tests
         run: |
           test "$(uname -m)" = arm64
-          cargo test --locked -p victory-benchmark-suite --lib --test correctness --test smoke
+          cargo test --locked -p victory-benchmark-suite --lib --bin victory-bench --test correctness --test smoke
 
   portable-vulkan-smoke:
     name: Vulkan Software Correctness
