@@ -1,0 +1,49 @@
+name: Launcher switch policy regression
+on:
+  push:
+    branches: [audit/shell-switch-policy-20261204]
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm baseline failure
+        run: |
+          git checkout --detach b581f7e0a8086158953a64068ba29305d5450d68
+          set +e
+          cargo test --locked -p xtask -- switches::documented_switches_are_read > "$RUNNER_TEMP/before.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/before.log"
+          test "$rc" -ne 0
+          for name in VICTORY_GPU_GUARD VICTORY_GPU_GUARD_PERCENT VICTORY_RAM_GUARD_STALL VICTORY_STEAMDECK; do
+            grep -F "$name (named in docs/SETTINGS.md)" "$RUNNER_TEMP/before.log"
+          done
+      - name: Verify fixed revision
+        run: |
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git f289c1e6a6f015d009c9ec2621e7b66ddad205a8
+          git checkout --detach f289c1e6a6f015d009c9ec2621e7b66ddad205a8
+          cargo test --locked -p xtask -- switches
+          cargo xtask policy
+      - name: Verify fix against upstream merge snapshots
+        run: |
+          git config user.name "CI"
+          git config user.email "ci@example.invalid"
+          for pr in 217 222 303 308 312 313 351 352 356 381 399 402 404 408 429 452 467 469; do
+            git fetch --no-tags --depth=2 https://github.com/lobomfz/VIctory-xmem.git "refs/pull/$pr/merge"
+            git checkout --detach FETCH_HEAD
+            merge="$(git rev-parse HEAD)"
+            git cherry-pick f289c1e6a6f015d009c9ec2621e7b66ddad205a8
+            echo "::group::PR $pr merge $merge plus policy fix"
+            cargo xtask policy
+            cargo test --locked -p xtask -- switches
+            echo "PR $pr merge $merge: policy and switches PASS" >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
