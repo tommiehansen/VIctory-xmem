@@ -134,4 +134,35 @@ class ReleaseGate(unittest.TestCase):
 		s=auto_pr.compact(r);t=auto_pr.public_comment(s)
 		self.assertIn('VICTORY_TEST=1',t);self.assertIn('fixed ABBA',t)
 
+
+	def test_portable_orchestration_lock_is_distinct(self):
+		with tempfile.TemporaryDirectory() as d:
+			with patch.object(bench.tempfile,'gettempdir',return_value=d):
+				with bench.renderer_lock(scope='orchestration'):
+					with bench.renderer_lock():
+						with self.assertRaises(RuntimeError):
+							with bench.renderer_lock():pass
+					with self.assertRaises(RuntimeError):
+						with bench.renderer_lock(scope='orchestration'):pass
+
+	def test_portable_wrapper_ignores_only_its_generated_export_paths(self):
+		with tempfile.TemporaryDirectory() as d:
+			p=Path(d);binary=p/'fake';binary.write_bytes(b'fake');out=p/'out';out.mkdir()
+			a=SimpleNamespace(binary=str(binary),pr=469,pr_repo='lobomfz/VIctory-xmem',cpu_only=False,base_commit=None,suite=None,no_auto_flags=False,base_env=[],cand_env=[],offline=False,quick_only=False)
+			def fake(cmd,cwd,log,deadline):
+				profile=cmd[cmd.index('--profile')+1];folder=Path(cmd[cmd.index('--out')+1])
+				r=raw([row()],rounds=1 if profile=='quick' else 4)
+				for side,arm in (('baseline','base'),('candidate','candidate')):
+					r[side]['profile']=profile
+					r[side+'_env']=['BENCH_EXPORT_DXIL_DIR='+str(folder/('portable-root-uav-'+profile)/arm),'BENCH_EXPORT_DXIL_FIXTURE=portable-root_uav','VICTORY_MESH_OPT=3']
+				bench.atomic_json(folder/'results.json',r);return 0
+			with patch.object(auto_pr,'run_logged',fake):
+				self.assertEqual(auto_pr.run_pr_inner(a,p,out,bench.time.monotonic()+120,{}),0)
+			self.assertTrue((out/'pr-comment.md').is_file())
+			flags=['BENCH_EXPORT_DXIL_DIR='+str(p/'external'),'BENCH_EXPORT_DXIL_FIXTURE=portable-root_uav','VICTORY_MESH_OPT=3']
+			self.assertEqual(auto_pr.comparable_env(flags,out/'quick','base',[]),flags)
+			generated=['BENCH_EXPORT_DXIL_DIR='+str(out/'quick'/'portable-root-uav-quick'/'base'),'BENCH_EXPORT_DXIL_FIXTURE=portable-root_uav']
+			self.assertEqual(auto_pr.comparable_env(generated,out/'quick','base',generated),generated)
+			self.assertNotEqual(auto_pr.comparable_env(generated+['VICTORY_MESH_OPT=0'],out/'quick','base',[]),auto_pr.comparable_env(generated+['VICTORY_MESH_OPT=3'],out/'quick','base',[]))
+
 if __name__=='__main__':unittest.main()
