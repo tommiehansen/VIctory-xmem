@@ -115,8 +115,8 @@ def devices(runner, deadline=float('inf')):
 	return json.loads(execute([runner, 'probe'], timeout=remaining(deadline,20)))['devices']
 
 
-def choose_device(items, mode, index=None):
-	valid = [d for d in items if d['queue_family'] >= 0 and d.get('api_version',0x401000)>=0x401000]
+def choose_device(items, mode, index=None, min_api=0x401000):
+	valid = [d for d in items if d['queue_family'] >= 0 and d.get('api_version',0x401000)>=min_api]
 	if index is not None:
 		valid = [d for d in valid if d['index'] == index]
 	if mode == 'hardware':
@@ -531,7 +531,6 @@ def compare(args):
 
 def compare_locked(args,out,staging,deadline):
 	runner = find_runner(args.runner)
-	device = choose_device(devices(runner,deadline), args.mode, args.device)
 	manifest_sha=digest(args.manifest)
 	manifest, files = validate_manifest(args.manifest)
 	if digest(args.manifest)!=manifest_sha:
@@ -543,6 +542,8 @@ def compare_locked(args,out,staging,deadline):
 		validator=None
 	base, bi = prepare_shader(base, manifest, validator,deadline)
 	cand, ci = prepare_shader(cand, manifest, validator,deadline)
+	min_api = 0x403000 if 'vulkan1.3' in (bi['target_env'], ci['target_env']) else 0x401000
+	device = choose_device(devices(runner,deadline), args.mode, args.device, min_api)
 	verify_expected_inputs(args,manifest_sha,files,bi['sha256'],ci['sha256'])
 	requested={'blocks':args.blocks,'samples':args.samples,'warmup':args.warmup}
 	# identical device code has no optimization-specific timing evidence; do not burn a Standard/Full budget

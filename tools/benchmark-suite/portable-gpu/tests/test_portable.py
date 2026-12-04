@@ -19,6 +19,10 @@ class PortableTests(unittest.TestCase):
 		self.assertEqual(bench.choose_device(devices,'software')['index'],0)
 		self.assertEqual(bench.choose_device(devices,'hardware')['index'],1)
 		with self.assertRaises(RuntimeError): bench.choose_device(devices,'hardware',0)
+		devices[0]['api_version'] = 0x403000
+		self.assertEqual(bench.choose_device(devices, 'auto', min_api=0x403000)['index'], 0)
+		with self.assertRaises(RuntimeError):
+			bench.choose_device(devices, 'hardware', min_api=0x403000)
 
 	def test_statistics(self):
 		block=[{'timestamp_ms':[x]} for x in (100,70,70,100)]

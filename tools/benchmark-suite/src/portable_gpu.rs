@@ -47,7 +47,7 @@ impl Plan {
         }) {
             return Ok(None);
         }
-        let mode = std::env::var("BENCH_VULKAN_MODE").unwrap_or_else(|_| "hardware".into());
+        let mode = std::env::var("BENCH_VULKAN_MODE").unwrap_or_else(|_| "auto".into());
         if !matches!(mode.as_str(), "hardware" | "software" | "auto") {
             bail!("BENCH_VULKAN_MODE must be hardware, software or auto");
         }

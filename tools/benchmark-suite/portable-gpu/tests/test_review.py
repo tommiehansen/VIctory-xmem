@@ -101,7 +101,7 @@ class ReviewTests(unittest.TestCase):
 			(p/'a.spv').write_bytes(b'a');(p/'b.spv').write_bytes(b'b')
 			device={'index':0,'queue_family':0,'software':True,'device_type':4,'timestamp_bits':64,'timestamp_period_ns':1,'device':'mock'}
 			a=SimpleNamespace(runner=p/'runner',mode='auto',device=None,manifest=p/'m.json',base=p/'a.spv',candidate=p/'b.spv',out=p/'out',samples=2,warmup=0,profile='quick',blocks=1,budget=60,arm_timeout=30,resume=False,base_revision='a'*40,candidate_revision='b'*40)
-			def prepared(path,manifest,validator,deadline): return path,{'sha256':bench.digest(path)}
+			def prepared(path,manifest,validator,deadline): return path,{'sha256':bench.digest(path),'target_env':'vulkan1.1'}
 			def fake(cmd,timeout=60,cwd=None):
 				if cmd[1]=='--version': return 'mock validator'
 				(Path(cmd[8])/'0.bin').write_bytes(b'efgh')
