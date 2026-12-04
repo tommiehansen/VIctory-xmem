@@ -472,12 +472,15 @@ def validate_checkpoint(checkpoint, identity, manifest, device, args, output_roo
 
 
 @contextmanager
-def renderer_lock(path=None):
+def renderer_lock(path=None, *, scope='renderer'):
 	# prevent two copies of our harness on one host from benchmarking simultaneously
 	# OS locks release automatically even when the owner is terminated
 	if path is None:
 		uid=str(os.getuid()) if hasattr(os,'getuid') else hashlib.sha256(os.environ.get('USERNAME','default').encode()).hexdigest()[:16]
-		path=Path(tempfile.gettempdir())/f'victory-vulkan-bench-{uid}.lock'
+		if scope not in ('renderer','orchestration'):
+			raise ValueError('unknown benchmark lock scope')
+		name='victory-vulkan-bench' if scope=='renderer' else 'victory-pr-bench'
+		path=Path(tempfile.gettempdir())/f'{name}-{uid}.lock'
 	with Path(path).open('a+b') as f:
 		if f.tell()==0:f.write(b'0');f.flush()
 		f.seek(0)
