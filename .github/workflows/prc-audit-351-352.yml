@@ -1,0 +1,87 @@
+name: "PRC guest load reconciliation"
+on:
+  push:
+    branches: [prc/audit-351-352-20261205]
+permissions:
+  contents: read
+jobs:
+  exact:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - pr: '351'
+            head: '4fcb8769f47d316107f1b0125e0328ec84b284b8'
+            test: guest_load_clusters_accept_shifted_multiplied_and_saddr_addresses
+          - pr: '352'
+            head: '376aa905bd68c4fee3fc0ace6258f7ebf218512f'
+            test: wide_smem_and_uniform_shifted_guest_loads
+        pr: ['351','352']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.head }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pinned scoped and complete shader tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.head }}"
+          cargo test --locked -p victory-shader --lib "${{ matrix.test }}" -- --nocapture 2>&1 | tee focused.txt
+          grep -q 'test result: ok. 1 passed' focused.txt
+          cargo test --locked -p victory-shader --lib -- --test-threads=1
+          cargo check --locked -p victory-shader --lib --tests --examples
+      - name: Current production cache integration
+        if: runner.os == 'Windows'
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-${{ matrix.pr }}-${{ matrix.os }}
+          path: focused.txt
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: '351'
+            head: '4fcb8769f47d316107f1b0125e0328ec84b284b8'
+            flags: 'VICTORY_CLUSTER_GUEST_LOADS=1 VICTORY_REUSE_GUEST_PAGES=1'
+          - pr: '352'
+            head: '376aa905bd68c4fee3fc0ace6258f7ebf218512f'
+            flags: 'VICTORY_UNIFORM_GUEST_LOADS=1 VICTORY_CLUSTER_GUEST_LOADS=1 VICTORY_REUSE_GUEST_PAGES=1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 53e7ddc
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Standard current-base paired CPU translation
+        shell: bash
+        env:
+          HEAD_REV: ${{ matrix.head }}
+          FLAGS: ${{ matrix.flags }}
+        run: |
+          set -euo pipefail
+          BASE=8c4e6633098326b94873f86140974306824b0cce
+          for sha in "$BASE" "$HEAD_REV"; do
+            git fetch --no-tags origin "$sha"
+            test "$(git rev-parse "$sha^{commit}")" = "$sha"
+          done
+          args=()
+          for f in $FLAGS; do args+=(--base-env "$f" --cand-env "$f"); done
+          ./tools/benchmark-suite/run compare "$BASE" "$HEAD_REV" --cpu-only --suite shaders --profile standard --blocks 4 --time-limit 1200 --out "$RUNNER_TEMP/paired" "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr-${{ matrix.pr }}-standard
+          path: |
+            ${{ runner.temp }}/paired/results.json
+            ${{ runner.temp }}/paired/*.md
+          if-no-files-found: warn
