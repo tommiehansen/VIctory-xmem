@@ -26,10 +26,9 @@ assert re.findall(r'OpDecorate\s+%\S+\s+Binding\s+(\d+)',s)==['0']
 assert re.search(r'OpVariable\s+%\S+\s+StorageBuffer',s)
 assert 'OpEntryPoint GLCompute' in s and '"main"' in s
 PY
-    for target in navi31 gfx1200 gfx1201; do
-      # deviceName must contain the requested architecture (Navi31 == gfx1100).
-      arch="$target"
-      if [ "$target" = navi31 ]; then arch=gfx1100; fi
+    for target in navi31 gfx1201 gfx1200; do
+      # GFX1100 is reported as NAVI31 by RADV.
+      arch="${target^^}"
       env LD_PRELOAD="$shim" AMDGPU_GPU_ID="$target" VK_DRIVER_FILES="$out/icd.json" MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats timeout 60 "$out/compile" "$stem.spv" "$words" "$wave" "$arch" 2>&1 | tee "$stem-$target.log"
       grep -qx ACO_COMPILE_ONLY_OK "$stem-$target.log"
     done

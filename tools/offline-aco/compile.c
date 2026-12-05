@@ -1,4 +1,5 @@
 /* Compile only. Never record, submit or time a command under DRM shim. */
+#define _GNU_SOURCE
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +37,15 @@ int main(int argc, char **argv)
     VkPhysicalDeviceProperties2 props={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext=&driver};
     vkGetPhysicalDeviceProperties2(physical,&props);
     REQUIRE(props.properties.vendorID==0x1002 && driver.driverID==VK_DRIVER_ID_MESA_RADV);
-    REQUIRE(strstr(props.properties.deviceName,argv[4]) != NULL);
+    // The DRM shim reports RADV's family name, not LLVM's gfx alias.
+    unsigned expected_id = !strcmp(argv[4],"NAVI31") ? 0x744c :
+                           !strcmp(argv[4],"GFX1200") ? 0x7590 :
+                           !strcmp(argv[4],"GFX1201") ? 0x7550 : 0;
+    fprintf(stderr,"ACO_IDENTITY name=%s device=0x%04x driver=%s expected=%s\n",
+            props.properties.deviceName,props.properties.deviceID,driver.driverInfo,argv[4]);
+    REQUIRE(expected_id && props.properties.deviceID == expected_id);
+    char family[64]; snprintf(family,sizeof(family),"RADV %s",argv[4]);
+    REQUIRE(strcasestr(props.properties.deviceName,family) != NULL);
     REQUIRE(wave>=sub.minSubgroupSize && wave<=sub.maxSubgroupSize && (sub.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT));
     printf("ACO_DEVICE %s driver=%s requested_wave=%u\n",props.properties.deviceName,driver.driverInfo,wave);
     uint32_t nq=0;
