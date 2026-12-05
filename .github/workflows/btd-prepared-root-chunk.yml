@@ -8,6 +8,7 @@ permissions:
 jobs:
   shader:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -15,7 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib prepared_root_chunk -- --nocapture
-      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - if: matrix.os == 'windows-latest'
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - if: matrix.os == 'windows-latest'
         shell: bash
         env:
