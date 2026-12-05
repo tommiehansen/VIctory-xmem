@@ -100,6 +100,25 @@ class PortableTests(unittest.TestCase):
 				with self.subTest(invalid=invalid),self.assertRaisesRegex(ValueError,'incompatible duplicate shader binding'):
 					bench.inspect_spirv(p)
 
+	def test_scalar_storage_descriptor_aliases(self):
+		def module(second_storage=12):
+			words=[0x07230203,0x00010500,0,40,0]
+			def op(n,*args): words.extend([((len(args)+1)<<16)|n,*args])
+			op(17,1);op(15,5,1,0x6e69616d,0);op(16,1,17,32,1,1)
+			op(71,3,2);op(71,4,2);op(32,7,12,3);op(32,8,second_storage,4)
+			for var,ptr,storage in ((9,7,12),(10,8,second_storage)):
+				op(71,var,34,1);op(71,var,33,254);op(59,ptr,var,storage)
+			return struct.pack(f'<{len(words)}I',*words)
+		with tempfile.TemporaryDirectory() as d:
+			p=Path(d)/'parser.spv';p.write_bytes(module())
+			info=bench.inspect_spirv(p)
+			self.assertEqual(info['bindings'],{'1-254':'storage'})
+			self.assertEqual(info['descriptor_arrays'],{})
+			self.assertEqual(info['descriptor_aliases'],{'1-254':2})
+			p.write_bytes(module(2))
+			with self.assertRaisesRegex(ValueError,'incompatible duplicate shader binding'):
+				bench.inspect_spirv(p)
+
 	def test_oracle_mismatch(self):
 		with tempfile.TemporaryDirectory() as d:
 			p=Path(d); (p/'i').write_bytes(b'1234');(p/'o').write_bytes(b'4321')
