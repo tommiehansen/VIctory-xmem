@@ -1665,6 +1665,14 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == victory_shader::emit::USER_ROOT_CHUNK {
+            // Diagnostics only: actual binding uses the resolved root below.
+            let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) => address,
+                _ => 0,
+            };
+            return victory_shader::emit::root_chunk_words(address)[dword as usize & 1];
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2183,9 +2191,27 @@ impl State {
                         &mut more
                     }
                 };
+                let mut prepared_root = None::<(u8, [u32; 2])>;
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
-                        use victory_shader::emit::USER_ROOT_ADDRESS;
+                        use victory_shader::emit::{USER_ROOT_ADDRESS, USER_ROOT_CHUNK};
+                        if kind == USER_ROOT_CHUNK {
+                            let words = match prepared_root {
+                                Some((slot, words)) if slot == u.slot => words,
+                                _ => {
+                                    let writable = t.used.iter().any(|v| {
+                                        v.slot == u.slot && v.root == RootType::Descriptor
+                                            && v.kind == ResourceType::Uav
+                                    });
+                                    let address = self.root_title_address(list, compute, u.slot, writable);
+                                    let words = victory_shader::emit::root_chunk_words(address);
+                                    prepared_root = Some((u.slot, words));
+                                    words
+                                }
+                            };
+                            values[u.index as usize] = words[u.dword as usize & 1];
+                            continue;
+                        }
                         values[u.index as usize] =
                             if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
                                 self.root_word(
@@ -2393,6 +2419,17 @@ impl State {
         slot: u8,
         writable: bool,
     ) -> u32 {
+        let address = self.root_title_address(list, compute, slot, writable);
+        if low { address as u32 } else { (address >> 32) as u32 }
+    }
+
+    fn root_title_address(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        slot: u8,
+        writable: bool,
+    ) -> u64 {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return 0;
         };
@@ -2415,11 +2452,7 @@ impl State {
                 })
             })
         };
-        if low {
-            address as u32
-        } else {
-            (address >> 32) as u32
-        }
+        address
     }
 
     fn root_writes(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool) {

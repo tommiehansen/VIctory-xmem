@@ -136,6 +136,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v3");
         }
+        if victory_shader::emit::prepared_root_chunks() {
+            bytes.extend_from_slice(b"prepared root chunk binding v1");
+        }
         if victory_shader::emit::reuse_guest_pages() {
             bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
         }

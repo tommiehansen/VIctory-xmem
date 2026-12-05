@@ -12727,9 +12727,24 @@ impl<'a> Lower<'a> {
         if let Some(&h) = self.root_views.get(&key) {
             return h;
         }
-        let lo = self.host_word(RootType::Other(USER_ROOT_ADDRESS), slot, 0);
-        let hi = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), slot, 0);
-        let h = self.address_handle(lo, hi, None, false, if written { 0x1000 } else { 0 });
+        let h = if super::prepared_root_chunks() {
+            use super::shader::{USER_ROOT_CHUNK, RECORDS_CHUNKS};
+            let chunk = self.host_word(RootType::Other(USER_ROOT_CHUNK), slot, 0);
+            let base = self.host_word(RootType::Other(USER_ROOT_CHUNK), slot, 1);
+            let c = self.cur;
+            let first = self.s.m.i32(super::shader::records() + if written { RECORDS_CHUNKS } else { 0 });
+            let index = self.s.m.bin(c, Bin::Add, first, chunk);
+            let access = if written { 0x1000 } else { 0 };
+            // The binder clamps the mirror number exactly as address_view.
+            // Keep the existing descriptor, bounds and based-offset semantics.
+            let h = self.s.heap_handle_at(c, index, false, false, (11 | access, 0), true);
+            self.based.insert(h, (base, None));
+            h
+        } else {
+            let lo = self.host_word(RootType::Other(USER_ROOT_ADDRESS), slot, 0);
+            let hi = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), slot, 0);
+            self.address_handle(lo, hi, None, false, if written { 0x1000 } else { 0 })
+        };
         self.root_views.insert(key, h);
         h
     }
