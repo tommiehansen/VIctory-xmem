@@ -1,0 +1,184 @@
+name: Pinned open PR Vulkan queue
+on:
+  push:
+    branches: [audit/pr-vulkan-queue-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record queue scope
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          q = json.loads(Path('tools/audit/pr-vulkan-queue.json').read_text())
+          assert len(q['upstream']) == 26 and len(q['fork']) == 8
+          for repo in ('upstream', 'fork'):
+              for p in q[repo]:
+                  print(repo, p['pr'], p['head'], p['route'], p['scope'])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: queue-scope
+          path: tools/audit/pr-vulkan-queue.json
+  shader:
+    name: Shader PR ${{ matrix.pr }} (software Vulkan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - pr: '351'
+            head: 'a7cccd128d002f1be1cef9d48b897fe60171baf3'
+            base_flags: 'VICTORY_CLUSTER_GUEST_LOADS=1'
+            candidate_flags: 'VICTORY_CLUSTER_GUEST_LOADS=1'
+          - pr: '352'
+            head: '602f4ee56a5b42ea3d55fafd0f67dfd29aa36ca9'
+            base_flags: 'VICTORY_UNIFORM_GUEST_LOADS=1 VICTORY_CLUSTER_GUEST_LOADS=1'
+            candidate_flags: 'VICTORY_UNIFORM_GUEST_LOADS=1 VICTORY_CLUSTER_GUEST_LOADS=1'
+          - pr: '399'
+            head: '6c77cd26175778eb3e94b3b6ce36b0904c5fc959'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '402'
+            head: 'e4391d3a3c2238e6c074910755b58f537f2eec22'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '404'
+            head: '481ed08485a37514d3367cb2bcf7f8ed85a0331c'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '545'
+            head: 'ccfd8463fef495ec0629b4814cb9fa0dce324765'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '546'
+            head: '201e3166e905dc5b5ad849673bc5d48463b8a2e5'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '547'
+            head: '54395407391a6f49ff8d666bfbd9e8e8c6f44c72'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '467'
+            head: '013d6a3cb133ded9996f8c6011aff3349dbfa26e'
+            base_flags: 'VICTORY_REUSE_GUEST_PAGES=0'
+            candidate_flags: 'VICTORY_REUSE_GUEST_PAGES=1'
+          - pr: '469'
+            head: '9469e2a82fdecc53e77e99c8a2de492e652a359e'
+            base_flags: 'VICTORY_MESH_OPT=0'
+            candidate_flags: 'VICTORY_MESH_OPT=3'
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PR: ${{ matrix.pr }}
+      HEAD_SHA: ${{ matrix.head }}
+      BASE_SHA: 'b581f7e0a8086158953a64068ba29305d5450d68'
+      BASE_FLAGS: ${{ matrix.base_flags }}
+      CAND_FLAGS: ${{ matrix.candidate_flags }}
+      BENCH_VULKAN_MODE: software
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b538c2fc85762339dc6180ea8873432428a1861a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify reviewed PR metadata and fetch exact objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/bench-prs/lobomfz/victory-xmem
+          metadata="target/bench-prs/lobomfz/victory-xmem/$PR.json"
+          gh api "repos/lobomfz/VIctory-xmem/pulls/$PR" > "$metadata"
+          python3 - "$metadata" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          p = json.loads(Path(sys.argv[1]).read_text())
+          assert p['number'] == int(os.environ['PR'])
+          assert p['user']['login'] == 'tommiehansen'
+          assert p['head']['repo']['full_name'].lower() == 'tommiehansen/victory-xmem'
+          assert p['base']['repo']['full_name'].lower() == 'lobomfz/victory-xmem'
+          assert p['head']['sha'] == os.environ['HEAD_SHA'], 'queue head changed; refresh reviewed pin'
+          PY
+          metadata_base="$(jq -er '.base.sha' "$metadata")"
+          for sha in "$BASE_SHA" "$HEAD_SHA" "$metadata_base"; do
+            git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git "$sha"
+            test "$(git rev-parse "$sha^{commit}")" = "$sha"
+          done
+          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+          test "$BASE_SHA" != "$HEAD_SHA"
+      - name: Install software Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools glslang-tools b3sum cmake ninja-build
+      - name: Warm locked dependencies for offline pinned comparisons
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            folder="$RUNNER_TEMP/deps-$sha"
+            git worktree add --detach "$folder" "$sha"
+            (cd "$folder" && cargo fetch --locked)
+            git worktree remove "$folder"
+          done
+      - name: Build verified portable tools
+        run: python3 tools/benchmark-suite/portable-gpu/nextgen/setup_tools.py --repo . --cache "$RUNNER_TEMP/nextgen-tools" --fetch --jobs 2 --budget 1800
+      - name: Run Quick then Standard using pinned offline metadata
+        env:
+          BENCH_VULKAN_TOOLS: ${{ runner.temp }}/nextgen-tools/tools.json
+        run: |
+          set -euo pipefail
+          args=()
+          for f in $BASE_FLAGS; do args+=(--base-env "$f"); done
+          for f in $CAND_FLAGS; do args+=(--cand-env "$f"); done
+          out="$RUNNER_TEMP/pr-evidence"
+          set +e
+          python3 tools/benchmark-suite/portable-gpu/auto_pr.py --repo . --pr "$PR" --pr-repo lobomfz/VIctory-xmem --base-commit "$BASE_SHA" --suite shaders --no-auto-flags --offline --trust-pr --budget 1800 --out "$out" "${args[@]}"
+          result=$?
+          set -e
+          python3 - "$out" "$result" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          report = json.loads((out/'ai-summary.json').read_text())
+          phases = {}
+          for name in ('quick', 'standard'):
+              r = report.get(name)
+              if not r:
+                  continue
+              assert r['base_sha'] == os.environ['BASE_SHA']
+              assert r['head_sha'] == os.environ['HEAD_SHA']
+              assert r['pr'] == int(os.environ['PR'])
+              p = r.get('portable_gpu') or {}
+              phases[name] = {k:p.get(k) for k in ('status','fixture','execution_kind','verified_raw_arms','code_comparison','activation','coverage')}
+              if p.get('status') == 'reported_fixture_pass':
+                  assert p['execution_kind'] == 'software_execution'
+                  assert p['verified_raw_arms'] >= (4 if name == 'quick' else 16)
+          result = {'pr':int(os.environ['PR']), 'base':os.environ['BASE_SHA'], 'head':os.environ['HEAD_SHA'],
+                    'native_status':report.get('status'), 'process_exit':int(sys.argv[2]), 'phases':phases,
+                    'gameplay_fps':None, 'physical_gpu_performance':None}
+          (out/'queue-result.json').write_text(json.dumps(result, indent=2)+'\n')
+          print(json.dumps(result, indent=2))
+          if int(sys.argv[2]) != 0:
+              raise SystemExit(int(sys.argv[2]))
+          assert report.get('status') == 'complete', 'comparison incomplete'
+          for phase in ('quick', 'standard'):
+              assert phases.get(phase,{}).get('status') == 'reported_fixture_pass', 'portable coverage missing'
+          PY
+      - name: Retain evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-${{ matrix.pr }}-vulkan-evidence
+          path: |
+            ${{ runner.temp }}/pr-evidence/
+            ${{ runner.temp }}/nextgen-tools/tools.json
+          if-no-files-found: warn

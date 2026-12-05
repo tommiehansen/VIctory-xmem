@@ -1,0 +1,243 @@
+{
+  "schema": 1,
+  "harness_revision": "b538c2fc85762339dc6180ea8873432428a1861a",
+  "scope": "Open PRs at queue creation; no historical or physical GPU coverage implied.",
+  "upstream": [
+    {
+      "pr": 217,
+      "head": "52b3ad4f443dd3030b7a9a2cc7346ad7ec3b85d4",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "RADV model; physical AMD driver"
+    },
+    {
+      "pr": 222,
+      "head": "268c1737520d004154d46241c22218f7ebd6c79e",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "RADV model; physical AMD driver"
+    },
+    {
+      "pr": 303,
+      "head": "0d36619b720ad447f8bb8d40e2656945695cb0a9",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU residency; live device"
+    },
+    {
+      "pr": 308,
+      "head": "8904c820e8b8178fe7e181246a20823987fe48d1",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU front planning; native submission"
+    },
+    {
+      "pr": 312,
+      "head": "d34f1cb433b891a84f6740ac2b644a8c7dedc916",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU synchronization; native write-watch"
+    },
+    {
+      "pr": 313,
+      "head": "8627a990a489e3ccc62879868d30d5662197df54",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU streaming; live texture upload"
+    },
+    {
+      "pr": 322,
+      "head": "cde5334d1976e57824369d0a852ccf24c9360ede",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "tool integration; #568 alternative"
+    },
+    {
+      "pr": 351,
+      "head": "a7cccd128d002f1be1cef9d48b897fe60171baf3",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "VICTORY_CLUSTER_GUEST_LOADS=1",
+      "candidate_flags": "VICTORY_CLUSTER_GUEST_LOADS=1",
+      "route": "paired_shader_software_vulkan",
+      "scope": "guest-load activation unverified"
+    },
+    {
+      "pr": 352,
+      "head": "602f4ee56a5b42ea3d55fafd0f67dfd29aa36ca9",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "VICTORY_UNIFORM_GUEST_LOADS=1 VICTORY_CLUSTER_GUEST_LOADS=1",
+      "candidate_flags": "VICTORY_UNIFORM_GUEST_LOADS=1 VICTORY_CLUSTER_GUEST_LOADS=1",
+      "route": "paired_shader_software_vulkan",
+      "scope": "uniform SMEM activation unverified"
+    },
+    {
+      "pr": 356,
+      "head": "7be46b2cdadc5b843fbd8bcf53b25a3b25199a90",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU controller; live telemetry"
+    },
+    {
+      "pr": 381,
+      "head": "f66910f888999fc362a73b11fa7df368783eb535",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU bitmap; native write-watch"
+    },
+    {
+      "pr": 399,
+      "head": "6c77cd26175778eb3e94b3b6ce36b0904c5fc959",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "",
+      "candidate_flags": "",
+      "route": "paired_shader_software_vulkan",
+      "scope": "production compute control"
+    },
+    {
+      "pr": 402,
+      "head": "e4391d3a3c2238e6c074910755b58f537f2eec22",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "",
+      "candidate_flags": "",
+      "route": "paired_shader_software_vulkan",
+      "scope": "production compute control"
+    },
+    {
+      "pr": 404,
+      "head": "481ed08485a37514d3367cb2bcf7f8ed85a0331c",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "",
+      "candidate_flags": "",
+      "route": "paired_shader_software_vulkan",
+      "scope": "production compute control"
+    },
+    {
+      "pr": 408,
+      "head": "79ab07813d4365f833b3e152db88c1aec81dab5a",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU barrier planning; native device barriers"
+    },
+    {
+      "pr": 429,
+      "head": "750e9b7441eceda2c54409e409d03c9ee7d5e7c6",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "same-head CPU A/B; requires actual HWRT foundation/device"
+    },
+    {
+      "pr": 452,
+      "head": "c8edd2f74d4e48133f84c4f6c6955104fe5a2411",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "same-head CPU A/B; requires actual HWRT foundation/device"
+    },
+    {
+      "pr": 467,
+      "head": "013d6a3cb133ded9996f8c6011aff3349dbfa26e",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "VICTORY_REUSE_GUEST_PAGES=0",
+      "candidate_flags": "VICTORY_REUSE_GUEST_PAGES=1",
+      "route": "paired_shader_software_vulkan",
+      "scope": "guest paging; generic CPU equivalence can fail"
+    },
+    {
+      "pr": 469,
+      "head": "9469e2a82fdecc53e77e99c8a2de492e652a359e",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "VICTORY_MESH_OPT=0",
+      "candidate_flags": "VICTORY_MESH_OPT=3",
+      "route": "paired_shader_software_vulkan",
+      "scope": "compute regression control only, not mesh execution"
+    },
+    {
+      "pr": 528,
+      "head": "f289c1e6a6f015d009c9ec2621e7b66ddad205a8",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "switch policy, not GPU workload"
+    },
+    {
+      "pr": 539,
+      "head": "05d8bb6c7497d30f9eebbaa3d20e10a6cf8d6d83",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "asset policy, not GPU workload"
+    },
+    {
+      "pr": 545,
+      "head": "ccfd8463fef495ec0629b4814cb9fa0dce324765",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "",
+      "candidate_flags": "",
+      "route": "paired_shader_software_vulkan",
+      "scope": "production compute control"
+    },
+    {
+      "pr": 546,
+      "head": "201e3166e905dc5b5ad849673bc5d48463b8a2e5",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "",
+      "candidate_flags": "",
+      "route": "paired_shader_software_vulkan",
+      "scope": "production compute control"
+    },
+    {
+      "pr": 547,
+      "head": "54395407391a6f49ff8d666bfbd9e8e8c6f44c72",
+      "base": "b581f7e0a8086158953a64068ba29305d5450d68",
+      "base_flags": "",
+      "candidate_flags": "",
+      "route": "paired_shader_software_vulkan",
+      "scope": "production compute control"
+    },
+    {
+      "pr": 565,
+      "head": "5ae3c1b26f715a039482bff5202e0c08c205bd9e",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "CPU BC7; full decode/streaming required"
+    },
+    {
+      "pr": 568,
+      "head": "b538c2fc85762339dc6180ea8873432428a1861a",
+      "route": "separate_existing_or_required_coverage",
+      "scope": "already validated upstream Vulkan integration; no new performance claim"
+    }
+  ],
+  "fork": [
+    {
+      "pr": 6,
+      "head": "db1ef304c17a6492cf009ddc1c3183bf0d681f89",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    },
+    {
+      "pr": 7,
+      "head": "0d0140bcf359290623809b609cee2673ed9717fa",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    },
+    {
+      "pr": 8,
+      "head": "0c4eab0d048e9f437a132bc51d3a6a41d1653d05",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    },
+    {
+      "pr": 9,
+      "head": "a4c1ca556dd7683d32fd75cf2313f0774e05ccba",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    },
+    {
+      "pr": 10,
+      "head": "bcf7c9c979664c555b27c667d1b586e6a15dd0d1",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    },
+    {
+      "pr": 11,
+      "head": "f5c0ebce49175f9ae5d2db035daa93ccad88188e",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    },
+    {
+      "pr": 12,
+      "head": "21615c669bc543fabff7ca1b7bf015b32507c623",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    },
+    {
+      "pr": 13,
+      "head": "cf40ea3f3a4e0de75a1161c960fc30856dd883e7",
+      "route": "stacked_tool_integration",
+      "scope": "#568 consolidates these changes; no new exact-head verification by this queue"
+    }
+  ]
+}
