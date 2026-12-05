@@ -1,0 +1,40 @@
+name: "PRC 565 current SIMD audit"
+on:
+  push:
+    branches: [prc/audit-565-current-simd-20261205]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        blocks: [4, 8]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PRC_BC7_BLOCKS: '${{ matrix.blocks }}'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Current upstream native correctness
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-formats --lib bcpack -- --test-threads=1
+      - name: Paired SIMD versus BMI2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-formats --lib prc_bc7_current_simd_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee paired.txt
+          test "$(grep -c 'PRC_BC7_PAIRED scope=' paired.txt)" -eq "$((9 * PRC_BC7_BLOCKS))"
+          grep -Eq 'test result: ok\. 1 passed' paired.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bc7-${{ matrix.os }}-${{ matrix.blocks }}
+          path: paired.txt
