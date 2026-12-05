@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint words[]; } src;
+layout(set=0,binding=1,std430) readonly buffer Config { uint n; uint stride; uint mode; uint pad; } cfg;
+layout(set=0,binding=2,std430) buffer Work { uint words[]; } work;
+uint decode(uint x){return (x&65535u)*17u+(x>>16)*31u;}
+uint visibility(uint x){return (x&255u)<117u?1u:0u;}
+uint material(uint x){return (x^(x>>7))*2654435761u;}
+uint join(uint v,uint m){return v!=0u?m^0x83a6f2d1u:0u;}
+void main(){
+    uint i=gl_GlobalInvocationID.x;if(i>=cfg.n)return;
+#if STAGE==0
+    work.words[i]=decode(src.words[i]);
+#elif STAGE==1
+    work.words[cfg.stride+i]=visibility(work.words[i]);
+#elif STAGE==2
+    work.words[2*cfg.stride+i]=material(work.words[i]);
+#elif STAGE==3
+    uint j=cfg.mode==2u?max(i,1u)-1u:i;
+    work.words[3*cfg.stride+i]=join(work.words[cfg.stride+j],work.words[2*cfg.stride+i]);
+#elif STAGE==4
+    uint x=decode(src.words[i]);
+    work.words[3*cfg.stride+i]=join(visibility(x),material(x));
+#endif
+}
