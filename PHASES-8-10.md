@@ -19,7 +19,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 9.P0.3 Synchronous memory stalls | RESEARCH | — |
 | 9.P0.4 Hybrid GPU-local cache | PROTOTYPE | — |
 | 9.P1.1 Mesh dispatch fusion | RESEARCH | — |
-| 9.P1.2 Direct GPU addressing | PROTOTYPE | [#467](https://github.com/lobomfz/VIctory-xmem/pull/467) |
+| 9.P1.2 Direct GPU addressing | PROTOTYPE (page reuse merged) | [#467](https://github.com/lobomfz/VIctory-xmem/pull/467) |
 | 9.P1.3 Asynchronous GPU execution | RESEARCH | — |
 | 10.P0.1 Submission-resolved descriptors | PUBLISHED | [#601](https://github.com/lobomfz/VIctory-xmem/pull/601) |
 | 10.P0.2 Direct descriptor indexing | PROTOTYPE | — |
@@ -39,10 +39,10 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 11.P1.2 GPU-resident mip streaming | NOT STARTED | — |
 | 11.P1.3 Individual pipeline cache blobs | PRODUCTION | CI passed; no benefit yet |
 
-| 12.P0.1 Descriptor-induced register spilling and canonical hints | PROTOTYPE | — |
+| 12.P0.1 Descriptor-induced register spilling and canonical hints | PUBLISHED | #606 draft |
 | 12.P0.2 Pathological shader execution and redundant iterations | RESEARCH | — |
-| 12.P0.3 Native RDNA execution | RESEARCH | — |
-| 12.P0.4 Event-driven GPU ownership / migration elimination | RESEARCH | — |
+| 12.P0.3 Native RDNA execution | PROTOTYPE | RADV build passed; execution pending |
+| 12.P0.4 Event-driven GPU ownership / migration elimination | PUBLISHED (dirty queue only) | #608 draft |
 
 ## 8.P0.1 — Parallel list translation
 
@@ -488,3 +488,11 @@ Audit all upstream/fork open PRs, newer CI jobs and actual logs; immediately pub
 - Audit: 45 open upstream author PRs (9 drafts before #608, now 46/10), 8 open fork drafts. Reviewed nine upstream draft descriptions/heads, latest CI and priority results; did not finish exhaustive historical comments/artifact review or resolve all fork drafts. #429/#452/#602 unchanged. #606/#604/#601/#595/#585/#598/#586/#584/#574/#608 remain drafts: respectively actual ACO/net cost, AMD detile net, production binding/lifetime, mixed BLAS net, mapped copy evidence, structural gains, actual packed FP16 and exceptional values, targeted fold execution, subgroup execution, dense queue regression. Fork #6–13 tooling drafts need exact supersession/dependency and latest CI review; avoid duplicate PRs. No qualifying new ready transition demonstrated. No upstream merges, force pushes or gameplay claims.
 
 Latest follow-up: #585 [47547263862](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47547263862) passed 96 actual mapped-copy samples and byte-exact oracle. Dominant 296.60→264.60 us, median paired −4.63% (6/8); balanced 487.20→484.80 us, −3.92% (7/8); clean 67.25→71.40 us, +8.02% (3/8), priority cannot activate in clean control. Noisy controls/modest absolute benefit; #368/#308 interaction outstanding, retain draft. Description updated. Native CI 47547663410 assembled/disassembled both gfx1100/gfx1101 but stopped at unavailable cmp in minimal Fedora container; strict binary comparison moved to Python in f6df4ce167f13b75c2378ca4ad0891afb5c6e333. [CI 47547900537](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47547900537) in_progress. Driver compilation and execution not established. Hourly automation update returned success; schedule preserved.
+
+
+### 2026-12-05 — upstream and CNF architecture continuation
+- Current upstream main `49f5f9e8fb498aa017b7b081ad4778dc833b72e0`; #467 merged as `83ccd7fd8af4fb486e459f2a23ab3eb348bf08d6`. Use current merged page-reuse code as baseline for future incremental addressing work, not a duplicate PR. #399/#545/#546/#572 also merged. Inspected recent merges, first page of open upstream PRs, fork open PRs and existing phase branches. Full historical review not completed. #429/#452/#602 untouched.
+- 8.P0.3 / #595: actual production mixed BLAS fixture on validated combined HWRT stack, audit `5c73b868c16d826a5e66b980c78e5d3281dbf3c4` branch `audit/phase8-quant24-blas-net-20261205`. Eight geometries from 3 to 49152 vertices, 0/4/8 refits, same production prepare/execute path, synchronous fence, 8 ABBA/BAAB blocks per workload, activation/build/refit counters, independent analytic RayQuery hit/miss/primitive/distance oracle. Small geometry CPU fallback included. [CI 47548814056](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47548814056) running; DXR skip is not net evidence. PR description updated; draft until verified net benefit.
+- 12.P0.4 / #608: extended existing PR, head `fe17d1f361d4a45e93b27ef8f0552897917d5ed4`, adaptive bounded weak queue (max(4, registry/8)), dense scan and next-epoch publication, dedup and ordering; original disabled path preserved. Production-path benchmark 64/256/1024 shadows, 1/quarter/all dirty, actual upload prelude, fences and exact full readback, four submissions per sample. [CI 47549087814](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47549087814) running. Earlier dense model regressions remain unresolved until measured. Updated PR description with revision and CNF attribution. No immutable placement or migration elimination implemented yet.
+- 12.P0.3: [CI 47547900537](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47547900537), `f6df4ce167f13b75c2378ca4ad0891afb5c6e333`, passed GFX1100/GFX1101 assembly/disassembly, exact code comparison, reference SPIR-V interface and complete pinned Mesa 26.3.1 RADV compile/link. Physical execution and title integration remain unverified; no default enablement.
+- Existing tracks 11.P0.1/2/3, 10.P0.1/3 and 12.P0.1/4: inspected CNF/Larp source by gamingwithhomie at [85b5b41](https://github.com/gamingwithhomie/larp/commit/85b5b41a99d7685823ce43854b5f524f3109f536): finals.rs, streamed.rs, bufobj.rs, tablefill.rs, draw.rs, heapfeed.rs, shaders/replace/README.md. Adopt independently implemented principles, not assets. Immutable ranges require placement/release and lock lifecycle, not merely storage completion; invalidate on layer writes, alias/remap, reuse and GPU writes. Use diagnostics checksum/differential proof before skipping refresh. Prepared tables require transient fill/bind identity or persistent descriptor-copy generation and correct original fallback (never CNF-style unknown-draw omission). Direct CBV access requires actual range/offset/alignment and fence-held lease, not hardcoded heap indices. Coordinate #368/#596/#562 and #601/#606/#352 with merged #467. No new phase or duplicate tracks. #601 broader production binding, #606 ACO metrics and #585 interactions remain open; generic hints/packed indexing parked. No new ready transition or gameplay FPS claim.
