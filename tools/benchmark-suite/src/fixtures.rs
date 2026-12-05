@@ -224,9 +224,9 @@ pub(crate) fn portable_guest_pages(crosses_page: bool) -> Vec<u8> {
     let mut words = vec![
         0x7E02_0200, // v_mov_b32 v1, s0 (workgroup X)
         0x4A02_0281, // v_add_nc_u32 v1, 1, v1 (leave room for the preceding page)
-        0x3402_0290, // v_lshlrev_b32 v1, 16, v1 (page offset)
-        0x3404_0086, // v_lshlrev_b32 v2, 6, v0 (lane offset)
-        0x3804_0302, // v_or_b32 v2, v2, v1
+        0x3402_028A, // v_lshlrev_b32 v1, 10, v1 (records per page)
+        0x3804_0300, // v_or_b32 v2, v0, v1 (record index)
+        0x3404_0486, // v_lshlrev_b32 v2, 6, v2 (byte offset)
         0x7E06_0284, // v_mov_b32 v3, 4 (upper guest address bits)
     ];
     let offsets = [0, if crosses_page { -4 } else { 8 }, 24, 8];
