@@ -15,18 +15,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 930af985ba9ae6a6cb8eb6e8e5c8d16931239bfd
+          ref: ec40736e85deff3e4f0f8e2a76150bd24285d2b9
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: GPU lookup Quick with exact CPU oracle
         shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib records::direct::tests -- --test-threads=1 --nocapture 2>&1 | tee protocol.txt
+          grep -Eq 'test result: ok\. 3 passed' protocol.txt
           cargo test --locked --release -p victory-gpu --features diagnostics --lib phase10_record_lookup_execution -- --ignored --test-threads=1 --nocapture 2>&1 | tee phase10.txt
-          test "$(grep -Ec '^(test host::rtbench::record_lookup::phase10_record_lookup_execution \.\.\. )?PHASE10_RECORD .* oracle=exact' phase10.txt)" -eq 384
+          test "$(grep -Ec '^(test host::rtbench::record_lookup::phase10_record_lookup_execution \.\.\. )?PHASE10_RECORD .* oracle=exact' phase10.txt)" -eq 512
           grep -Eq 'test result: ok\. 1 passed' phase10.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: descriptor-quick
-          path: phase10.txt
+          path: |
+            phase10.txt
+            protocol.txt
