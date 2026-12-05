@@ -1,0 +1,51 @@
+name: RT index composite-key screen
+on:
+  push:
+    branches: [audit/rt-index-composite-screen-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  screen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Materialize exact production source and test all revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rt-screen"
+          cp .github/rt-index-composite-screen.rs "$RUNNER_TEMP/rt-screen/main.rs"
+          path=crates/victory-gpu/src/hwrt/freed.rs
+          for pair in original:750e9b7441eceda2c54409e409d03c9ee7d5e7c6 address_hash:2eb4706ec25c43ee41dacc263146de018ed82def fold:2aaa2fc51a741f5e270c3d1dd4b6af31a1a83c91; do
+            name="${pair%:*}"
+            sha="${pair#*:}"
+            git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$sha"
+            test "$(git rev-parse "$sha")" = "$sha"
+            git show "$sha:$path" > "$RUNNER_TEMP/rt-screen/$name.rs"
+            echo "$name $sha"
+          done
+          cd "$RUNNER_TEMP/rt-screen"
+          rustc --version
+          for name in original address_hash fold; do
+            rustc --edition=2024 --test -O "$name.rs" -o "$name-tests" 2> "$name-warnings.txt"
+            "./$name-tests" --test-threads=1
+          done
+      - name: Quick paired screen on actual production map code
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rt-screen"
+          rustc --edition=2024 -C opt-level=3 -C codegen-units=1 main.rs -o screen
+          ./screen | tee screen.txt
+          test "$(grep -c 'RT_SCREEN .* oracle=exact' screen.txt)" -eq 72
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rt-index-composite-screen
+          path: ${{ runner.temp }}/rt-screen/*.txt
