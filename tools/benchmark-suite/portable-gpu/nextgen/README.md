@@ -14,6 +14,8 @@ The compute extension supports scoped subgroup operations and bounded, fully pop
 
 ## Production guest paging
 
+After provisioning, set `BENCH_VULKAN_TOOLS=/absolute/path/bench-tools/tools.json` and run `./tools/benchmark-suite/run --pr 467` (or use the native Windows benchmark executable with the same environment variable). The normal PR command verifies and locks the local cache, then routes upstream #467 to the within-page production fixture. Other PRs keep their existing sidecar selection. The cache option initiates no provisioning or downloads. CPU-only runs ignore it. The explicit two-case workflow below also checks the page crossing and records activation.
+
 Export the same fixture from two clean shader revisions using the benchmark harness. The fixture names are `portable-guest_pages` and `portable-guest_pages_crossing`. For [#467](https://github.com/lobomfz/VIctory-xmem/pull/467), the pinned baseline is `0fd7614bf0b5507e4d0dfb98b73cf8036b3ff641` and the candidate is `fb36b971861681053c90e90ac89de65f0ce2dd73`. Enable the optimization on the candidate only with the opt-in switch documented in #467. Supply per-arm `BENCH_EXPORT_DXIL_FIXTURE` and `BENCH_EXPORT_DXIL_DIR` with `compare --base-env` and `--cand-env`. A broader CPU-suite equivalence failure remains visible independently of the portable fixture.
 
 ```sh

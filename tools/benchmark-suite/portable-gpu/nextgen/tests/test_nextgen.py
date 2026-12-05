@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 HERE=Path(__file__).resolve().parents[1]
@@ -30,6 +31,7 @@ import mesh_export
 import native_mesh
 import feature_report
 import guest_page_oracle
+import launch_cached
 import advanced_oracles
 import smoke_evidence
 import run_pr
@@ -42,6 +44,18 @@ def spv(stage=5,cap=1,extra=()):
 
 
 class Basic(unittest.TestCase):
+	def test_cached_launch_preserves_arguments_and_clears_its_trigger(self):
+		argv = ['launch_cached', '--repo', '.', '--tools', 'tools.json', '--binary',
+			'victory-bench', '--budget', '5', '--', '--pr', '467', '--out', 'result dir']
+		env = {'BENCH_VULKAN_TOOLS': 'tools.json', 'BENCH_DXIL_SPIRV': 'verified-converter'}
+		with patch.object(sys, 'argv', argv), \
+				patch.object(launch_cached, 'cache_session', return_value=nullcontext(({}, env))) as cache, \
+				patch.object(launch_cached, 'process', return_value=(7, None)) as run:
+			self.assertEqual(launch_cached.main(), 7)
+		cache.assert_called_once_with(Path('tools.json'), Path('.'))
+		self.assertEqual(run.call_args.args[0], [Path('victory-bench'), '--pr', '467', '--out', 'result dir'])
+		self.assertEqual(run.call_args.kwargs['env'], {'BENCH_DXIL_SPIRV': 'verified-converter'})
+
 	def test_spirv_counts_direct_page_directory_load_sites(self):
 		# Two loads use the directory. A third load uses unrelated storage.
 		words = (
