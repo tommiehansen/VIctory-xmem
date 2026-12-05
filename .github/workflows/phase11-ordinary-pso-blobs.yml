@@ -1,0 +1,37 @@
+name: Phase 11 ordinary host PSO blobs
+on:
+  push:
+    branches: [perf/phase11-ordinary-pso-blobs-20261205]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Corruption and identity gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib ordinary_blob_roundtrip_rejects_corruption -- --nocapture 2>&1 | tee blob.txt
+          grep -q 'test result: ok. 1 passed' blob.txt
+      - name: Native cache restore and paired driver creation cost
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib ordinary_host_blob_native_roundtrip -- --ignored --nocapture --test-threads=1 2>&1 | tee native.txt
+          grep -q PHASE11_PSO_RESTORED_AND_CORRUPTION_FALLBACK_OK native.txt
+          test "$(grep -c 'PHASE11_PSO_CREATE block=' native.txt)" -eq 8
+          grep -q 'test result: ok. 1 passed' native.txt
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ordinary-host-blob-evidence
+          path: |
+            blob.txt
+            native.txt
+          if-no-files-found: warn
