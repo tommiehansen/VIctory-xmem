@@ -1235,12 +1235,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires explicit native WARP validation"]
+    #[ignore = "requires explicit WARP or physical AMD validation"]
     fn gpudetile_production_prepared_copy_exact_and_paired() {
         use std::time::Instant;
         assert!(enabled(), "run with VICTORY_GPU_DETILE=1");
-        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        let amd = std::env::var("VICTORY_GPU_DETILE_TEST_AMD").as_deref() == Ok("1");
+        let warp = std::env::var("VICTORY_D3D12_WARP").as_deref() == Ok("1");
+        assert_ne!(amd, warp, "select exactly one explicit backend");
         let host = crate::host::host().expect("native host");
+        let id = host.adapter_id();
+        let vendor = u32::from_le_bytes(id[..4].try_into().unwrap());
+        if amd { assert_eq!(vendor, 0x1002, "expected physical AMD adapter"); }
+        println!("GPU_DETILE_BACKEND amd={amd} adapter={id:02x?} driver={}", host.driver());
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d, width: 1024, height: 512, depth: 1,
             mips: 1, element_bytes: 4, block: 1, samples: 1,
