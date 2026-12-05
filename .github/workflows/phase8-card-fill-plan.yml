@@ -1,0 +1,22 @@
+name: Phase 8 placed fill planner
+on:
+  push:
+    branches: [audit/phase8-card-fill-plan-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 27627e3630e852b9fb1a65c936593ea34cc413f6
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib card_fill_requires_full_ordered_coverage -- --test-threads=1 --nocapture 2>&1 | tee parity.txt
+          grep -Eq 'test result: ok\. 1 passed' parity.txt
