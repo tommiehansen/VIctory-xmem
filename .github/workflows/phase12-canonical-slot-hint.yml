@@ -1,0 +1,55 @@
+name: Phase 12 canonical slot hint validation
+on:
+  push:
+    branches: [perf/phase12-canonical-slot-hint-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: quick
+            standard: "0"
+            rows: 640
+            prep: 16
+          - profile: standard
+            standard: "1"
+            rows: 1280
+            prep: 32
+    name: ${{ matrix.profile }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_PHASE10_STANDARD: ${{ matrix.standard }}
+      CARGO_INCREMENTAL: "0"
+      EXPECT_ROWS: ${{ matrix.rows }}
+      EXPECT_PREP: ${{ matrix.prep }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Protocol and actual execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib records::direct::tests -- --test-threads=1 --nocapture 2>&1 | tee protocol.txt
+          grep -Eq 'test result: ok\. 3 passed' protocol.txt
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib phase10_record_lookup_execution -- --ignored --test-threads=1 --nocapture 2>&1 | tee phase12.txt
+          test "$(grep -Ec 'PHASE10_RECORD base=.* oracle=exact$' phase12.txt)" -eq "$EXPECT_ROWS"
+          test "$(grep -Ec 'PHASE10_SLOT_ORACLE mixed=.* oracle=exact$' phase12.txt)" -eq 12
+          test "$(grep -Ec 'PHASE10_PREP mixed=.* oracle=exact$' phase12.txt)" -eq "$EXPECT_PREP"
+          grep -Eq 'test result: ok\. 1 passed' phase12.txt
+          cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase12-hint-${{ matrix.profile }}
+          path: |
+            protocol.txt
+            phase12.txt
