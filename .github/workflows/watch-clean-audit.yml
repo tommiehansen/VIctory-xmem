@@ -31,11 +31,17 @@ jobs:
           from pathlib import Path
           p = Path(os.environ['RUNNER_TEMP']) / 'paired' / 'results.json'
           r = json.loads(p.read_text())
-          for arm in ('baseline', 'candidate'):
-              for name in ('write_watch_clean_ranges', 'write_watch_mixed_ranges'):
-                  found = [b for b in r[arm]['benchmarks'] if b['name'] == name]
+          for name in ('sync/write_watch_clean_ranges', 'sync/write_watch_mixed_ranges'):
+              digests = []
+              for arm, implementation in (('baseline', 'count_set_bits'), ('candidate', 'check_bitmap_words')):
+                  found = [b for b in r[arm]['benchmarks'] if b['name'] == name and b['suite'] == 'sync']
                   assert len(found) == 1, (arm, name, found)
-                  assert found[0]['status'] == 'passed', (arm, name, found[0])
+                  row = found[0]
+                  assert row['status'] == 'passed' and row['correctness_ok'] is True, (arm, name, row)
+                  assert row['extra']['implementation'] == implementation, (arm, name, row)
+                  assert row['correctness_digest'], (arm, name)
+                  digests.append(row['correctness_digest'])
+              assert digests[0] == digests[1], (name, digests)
           PY
       - name: Retain numeric report
         if: always()
