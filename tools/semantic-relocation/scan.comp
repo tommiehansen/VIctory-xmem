@@ -1,0 +1,78 @@
+#version 450
+// independent algorithm prototype, generated heap fixtures only
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Nodes { uvec4 nodes[]; };
+layout(std430,binding=1) readonly buffer Jobs { uvec4 jobs[]; };
+layout(std430,binding=2) buffer Results { uint output_words[]; };
+const uint END=0xffffffffu;
+const uint STRIDE=2051u; // count, cursor, visited, 1024 pairs
+shared uint cursor;
+shared uint count;
+shared uint visited;
+shared uint found[64];
+shared uint following[64];
+
+uint step(uint node, bool reverse) {
+    return node == END ? END : (reverse ? nodes[node].y : nodes[node].x);
+}
+bool qualifies(uint node, bool reverse) {
+    if (node == END) return false;
+    bool used = (nodes[node].z & 1u) != 0u;
+    return reverse ? used : (!used && nodes[node].w >= 2u);
+}
+void emit_pair(uint base, uint slot, uint node) {
+    output_words[base+3u+slot*2u] = node;
+    output_words[base+4u+slot*2u] = nodes[node].z;
+}
+void main() {
+    uint g=gl_WorkGroupID.x, lane=gl_LocalInvocationID.x;
+    uvec4 job=jobs[g];
+    bool reverse=(g&1u)!=0u;
+    uint base=g*STRIDE;
+#ifdef SINGLE_WALK
+    if(lane!=0u) return;
+    uint pos=job.x, total=0u, seen=0u;
+    for(uint round=0u; round<job.z && pos!=END && total<job.y; ++round) {
+        // preserve round boundaries even when the output fills mid-round
+        for(uint k=0u; k<64u && pos!=END; ++k) {
+            if(qualifies(pos,reverse)) {
+                if(total<job.y) emit_pair(base,total,pos);
+                ++total;
+            }
+            ++seen;
+            pos=step(pos,reverse);
+        }
+    }
+    output_words[base]=min(total,job.y);
+    output_words[base+1u]=pos;
+    output_words[base+2u]=seen;
+#else
+    if(lane==0u) { cursor=job.x; count=0u; visited=0u; }
+    barrier();
+    for(uint round=0u; round<job.z && cursor!=END && count<job.y; ++round) {
+        uint p=cursor;
+        // every lane independently repeats the prefix walk
+        for(uint k=0u; k<lane && p!=END; ++k) p=step(p,reverse);
+        found[lane]=p;
+        following[lane]=step(p,reverse);
+        barrier();
+        if(lane==0u) {
+            for(uint k=0u;k<64u && found[k]!=END;++k) {
+                uint node=found[k];
+                if(qualifies(node,reverse)) {
+                    if(count<job.y) emit_pair(base,count,node);
+                    ++count;
+                }
+                ++visited;
+            }
+            cursor=following[63];
+        }
+        barrier();
+    }
+    if(lane==0u) {
+        output_words[base]=min(count,job.y);
+        output_words[base+1u]=cursor;
+        output_words[base+2u]=visited;
+    }
+#endif
+}
