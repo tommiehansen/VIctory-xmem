@@ -1,0 +1,38 @@
+name: Phase 10 resolved descriptor validation
+on:
+  push:
+    branches: [perf/phase10-resolved-cost-oracle-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  standard:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_PHASE10_STANDARD: "1"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Protocol and Standard benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib records::direct::tests -- --test-threads=1 --nocapture 2>&1 | tee protocol.txt
+          grep -Eq 'test result: ok\. 3 passed' protocol.txt
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib phase10_record_lookup_execution -- --ignored --test-threads=1 --nocapture 2>&1 | tee phase10.txt
+          test "$(grep -Ec 'PHASE10_RECORD base=.* oracle=exact$' phase10.txt)" -eq 1024
+          test "$(grep -Ec 'PHASE10_SLOT_ORACLE mixed=.* oracle=exact$' phase10.txt)" -eq 10
+          test "$(grep -Ec 'PHASE10_PREP mixed=.* oracle=exact$' phase10.txt)" -eq 32
+          grep -Eq 'test result: ok\. 1 passed' phase10.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase10-standard
+          path: |
+            protocol.txt
+            phase10.txt
