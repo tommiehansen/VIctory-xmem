@@ -21,7 +21,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 9.P1.1 Mesh dispatch fusion | RESEARCH | — |
 | 9.P1.2 Direct GPU addressing | PROTOTYPE | [#467](https://github.com/lobomfz/VIctory-xmem/pull/467) |
 | 9.P1.3 Asynchronous GPU execution | RESEARCH | — |
-| 10.P0.1 Submission-resolved descriptors | PRODUCTION | — |
+| 10.P0.1 Submission-resolved descriptors | PUBLISHED | [#601](https://github.com/lobomfz/VIctory-xmem/pull/601) |
 | 10.P0.2 Direct descriptor indexing | PROTOTYPE | — |
 | 10.P0.3 Top-50 shader superoptimization | RESEARCH | — |
 | 10.P0.4 General mesh output counts | PRODUCTION | [#469](https://github.com/lobomfz/VIctory-xmem/pull/469) |
@@ -62,12 +62,12 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 ## 8.P1.1 — Structural shader optimization
 
 - Status: PUBLISHED
-- Branch / revision: [perf/phase8-exact-loop-hoist-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-exact-loop-hoist-20261205) / [`5fa06d925dc87b3b5118aa6e8539cea31539d918`](https://github.com/tommiehansen/VIctory-xmem/commit/5fa06d925dc87b3b5118aa6e8539cea31539d918)
+- Branch / revision: [perf/phase8-exact-loop-hoist-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-exact-loop-hoist-20261205) / [`4dc433fef9c260c93753f23bf0221790851b9f26`](https://github.com/tommiehansen/VIctory-xmem/commit/4dc433fef9c260c93753f23bf0221790851b9f26)
 - Scope / production activation: Opt-in exact integer LICM for reducible natural multi-block loops with unique dedicated preheader, dominance and inner-first order; IR activation
 - Correctness / benchmark: 17 optimizer tests passed; lib/tests/examples checks pass; all-targets guard_runs E0603 reproduced on both base and head; [CI 47535356125](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47535356125); no actual shader execution timing
 - Upstream: [#598](https://github.com/lobomfz/VIctory-xmem/pull/598)
 - Remaining work / blockers: Descriptor-load hoisting, guard coalescing, SimplifyCFG and actual shader execution not yet implemented/validated
-- Next concrete action: Independent exact execution and paired shader timing; separate descriptor hoisting, guard coalescing and SimplifyCFG
+- Next concrete action: Actual DXIL fixture uses production LICM on a multi-block loop, independent 4096-word oracle, 32 paired dispatch timestamp arms; [CI 47537322843](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47537322843). Read result; separate descriptor hoisting, guard coalescing and SimplifyCFG
 
 ## 8.P1.2 — GPU-resident buffer fills
 
@@ -161,13 +161,13 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## 10.P0.1 — Submission-resolved descriptors
 
-- Status: PRODUCTION
+- Status: PUBLISHED
 - Branch / revision: [perf/phase10-resolved-production-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase10-resolved-production-20261205) / [`bb6b9c3fc50cafcaa8eb0ce13b124a820bba03e6`](https://github.com/tommiehansen/VIctory-xmem/commit/bb6b9c3fc50cafcaa8eb0ce13b124a820bba03e6)
 - Scope / production activation: Opt-in static compute SRV, copied tables only; host canonical lease plus fence-held 16 MiB subarena, ordinary lookup on exhaustion; actual draw binding activation not proven
 - Correctness / benchmark: Standard 1024 exact WARP rows, 10 slot oracles; 16 steps mixed divergent 59.321→19.220 ms, CPU prep 0.519–0.613 ms/256 KiB; unchanged structural assertion (0,1), record key test and production compile passed at bcda336; [CI 47535701868](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47535701868) passed 9/9 exact WARP outputs for original, updated and unknown generation, resolved and fallback, plus record oracle and compile at 6d64f21; native AMD skipped; [CI 47533874361](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47533874361)
-- Upstream: not published
+- Upstream: [#601](https://github.com/lobomfz/VIctory-xmem/pull/601) (draft)
 - Remaining work / blockers: Production output/lifetime/late update/fallback and root-signature validation; true submission snapshot not yet generalized
-- Next concrete action: Read [CI 47536982279](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536982279) for pinned table allocator, compile and WARP oracle; then actual host binding activation and net cost. Publish experimental draft; ready only with evidence.
+- Next concrete action: Read [CI 47536982279](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536982279) for pinned table allocator, compile and WARP oracle; then actual host binding activation and net cost. Draft #601 published; ready only with evidence.
 
 ## 10.P0.2 — Direct descriptor indexing
 
