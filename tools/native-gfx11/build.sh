@@ -12,8 +12,8 @@ for target in gfx1100 gfx1101; do
   "$LLVM_OBJCOPY" -O binary --only-section=.text "$out/$target.o" "$out/$target.bin"
   "$LLVM_OBJDUMP" -d --mcpu="$target" --mattr=+wavefrontsize32 "$out/$target.o" > "$out/$target.dis"
   cat "$out/$target.dis"
-  grep -q buffer_load_dword "$out/$target.dis"
-  grep -q buffer_store_dword "$out/$target.dis"
+  grep -Eq 'buffer_load_(dword|b32)' "$out/$target.dis"
+  grep -Eq 'buffer_store_(dword|b32)' "$out/$target.dis"
   grep -q s_endpgm "$out/$target.dis"
 done
 cmp "$out/gfx1100.bin" "$out/gfx1101.bin"
