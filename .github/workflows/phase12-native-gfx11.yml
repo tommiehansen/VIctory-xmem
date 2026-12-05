@@ -1,0 +1,32 @@
+name: Phase 12 GFX11 native compute
+on:
+  push:
+    branches: [perf/phase12-native-gfx11-first-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 45
+    steps:
+      - name: Dependencies
+        run: dnf install -y git gcc gcc-c++ llvm clang python3 meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Assemble GFX11 and validate reference interface
+        run: bash tools/native-gfx11/build.sh native-out
+      - name: Compile experimental RADV integration on the pinned Mesa tag
+        run: |
+          git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa-src
+          git -C mesa-src rev-parse HEAD | tee native-out/mesa-revision.txt
+          python3 tools/native-gfx11/inject.py mesa-src native-out/gfx1100.bin native-out/reference.spv
+          meson setup mesa-build mesa-src --buildtype release -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers= -Dtools=
+          ninja -C mesa-build -j 2 src/amd/vulkan/libvulkan_radeon.so
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gfx11-assembly-and-build-evidence
+          path: native-out/

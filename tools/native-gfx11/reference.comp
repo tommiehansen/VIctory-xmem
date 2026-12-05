@@ -1,0 +1,19 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430) readonly buffer Input { uint x[]; };
+layout(buffer_reference, std430) writeonly buffer Output { uint x[]; };
+layout(buffer_reference, std430) readonly buffer User {
+    uvec2 table_address;
+    uint mask;
+    uint pad;
+    uvec2 input_address;
+    uvec2 output_address;
+};
+layout(push_constant) uniform Push { uvec2 user_data; } pc;
+void main() {
+    User u = User(pc.user_data);
+    uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    Output(u.output_address).x[i] = Input(u.input_address).x[i] ^ u.mask;
+}
