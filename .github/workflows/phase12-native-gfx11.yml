@@ -1,4 +1,4 @@
-name: Phase 12 GFX11 native compute
+name: Phase 12 GFX11 and GFX12 native compute
 on:
   push:
     branches: [perf/phase12-native-prepared-abi-20261205]
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Assemble GFX11 and validate reference interface
+      - name: Assemble GFX11/GFX12 and validate reference interface
         run: bash tools/native-gfx11/build.sh native-out
       - name: Compile experimental RADV integration on the pinned Mesa tag
         run: |
@@ -28,5 +28,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gfx11-assembly-and-build-evidence
+          name: native-rdna-assembly-and-build-evidence
           path: native-out/

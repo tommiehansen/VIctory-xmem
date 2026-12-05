@@ -27,6 +27,22 @@ def main():
     here = Path(__file__).resolve().parent
     (root / "victory_native_gfx11.inc").write_text(
         array("victory_test_code", args.code) + array("victory_test_spirv", args.spirv))
+    # Each complete GFX12 program is independently assembled for both chips.
+    variants = []
+    for mode in ("inline", "indirect"):
+        for lo in range(15):
+            if mode == "indirect" and lo % 2:
+                continue
+            name = f"victory_gfx12_{mode}_{lo}"
+            code = args.code.parent / f"gfx1200-{mode}-{lo}.bin"
+            variants.append((mode, lo, name, array(name, code)))
+    header = "".join(v[3] for v in variants)
+    header += "struct victory_gfx12_variant { unsigned mode, lo; const uint8_t *code; size_t size; };\n"
+    header += "static const struct victory_gfx12_variant victory_gfx12_variants[] = {\n"
+    for mode, lo, name, _ in variants:
+        header += f"   {{{int(mode == 'indirect')}, {lo}, {name}, sizeof({name})}},\n"
+    header += "};\n"
+    (root / "victory_native_gfx12.inc").write_text(header)
     anchor = "struct radv_shader_binary *\nradv_shader_nir_to_asm("
     replace_once(root / "radv_shader.c", anchor, (here / "radv_native.c.inc").read_text() + anchor)
     anchor = "void radv_shader_dump_asm("
