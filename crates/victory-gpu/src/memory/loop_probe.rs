@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::emit::loop_probe::{
     BASE, CAPPED, FIRST, LAST, LOOPS, MISSING, NODE, NODE_WORDS, RING, RING_ADDRESS, RING_SLOTS,
-    RING_WORDS, STARTED, VISITS, WORDS, named,
+    RING_WORDS, STARTED, VISITS, WORDS, MILESTONES, milestone_word, named,
 };
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -12,11 +12,71 @@ use crate::pipeline::host::HostPipeline;
 
 const N: usize = WORDS as usize;
 
-pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
+// A dedicated pair belongs to the recording, rather than a wrapping
+// global query ring. Only the selected diagnostic shader allocates it.
+pub(crate) struct DispatchStamp {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    frequency: u64,
+}
+
+fn selected(pipeline: &HostPipeline) -> bool {
     let name = named();
-    if name.is_empty() || !pipeline.stages[0].shader.hash.starts_with(name) {
+    !name.is_empty() && pipeline.stages.first()
+        .is_some_and(|s| s.shader.hash.starts_with(name))
+}
+
+pub(crate) fn before_dispatch(list: &HostList, pipeline: &HostPipeline) -> Option<DispatchStamp> {
+    if !selected(pipeline) {
+        return None;
+    }
+    let h = host()?;
+    let frequency = crate::host::rtstamps::probe_frequency()?;
+    if frequency == 0 { return None; }
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    unsafe {
+        h.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+        }, &mut heap).ok()?;
+    }
+    let heap = heap?;
+    let back = h.read_back_buffer(16)?;
+    list.keep(&heap);
+    list.keep(&back);
+    unsafe { list.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+    Some(DispatchStamp { heap, back, frequency })
+}
+
+pub(crate) fn finish_dispatch(list: &HostList, stamp: Option<DispatchStamp>) -> Option<DispatchStamp> {
+    let stamp = stamp?;
+    unsafe {
+        list.list.EndQuery(&stamp.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        list.list.ResolveQueryData(&stamp.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamp.back, 0);
+    }
+    Some(stamp)
+}
+
+impl DispatchStamp {
+    fn gpu_ns(&self) -> Option<f64> {
+        let mut data = std::ptr::null_mut();
+        unsafe {
+            let range = D3D12_RANGE { Begin: 0, End: 16 };
+            self.back.Map(0, Some(&range), Some(&mut data)).ok()?;
+            let ticks = std::ptr::NonNull::new(data).map(|p| p.cast::<[u64; 2]>().read());
+            self.back.Unmap(0, Some(&D3D12_RANGE::default()));
+            let [start, end] = ticks?;
+            (start != 0 && end >= start)
+                .then(|| (end - start) as f64 * 1e9 / self.frequency as f64)
+        }
+    }
+}
+
+pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline, stamp: Option<DispatchStamp>) {
+    if !selected(pipeline) {
         return;
     }
+    let shader = pipeline.stages[0].shader.hash.to_string();
+    let name = named();
     static NTH: AtomicU64 = AtomicU64::new(0);
     static SAMPLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let sample = *SAMPLE.get_or_init(|| crate::switch::on("VICTORY_PAGE_SAMPLE"));
@@ -40,6 +100,13 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
             .filter(|&i| delta(i) != 0)
             .map(|i| (i - CAPPED, delta(i)))
             .collect();
+        let milestones: Vec<(u32, u32, u32)> = (0..LOOPS)
+            .flat_map(|i| MILESTONES.into_iter().enumerate().map(move |(m, threshold)| (i, m, threshold)))
+            .filter_map(|(i, m, threshold)| {
+                let count = delta(milestone_word(i, m as u32));
+                (count != 0).then_some((i, threshold, count))
+            }).collect();
+        let gpu_ns = stamp.as_ref().and_then(DispatchStamp::gpu_ns);
         if sample && nth.is_multiple_of(64) {
             let latest = now[VISITS as usize];
             let previous = before[VISITS as usize];
@@ -60,11 +127,14 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
                     vram = crate::um::dedicated_vram(page as usize, 1), "BVH page access sample");
             }
         }
-        if !capped.is_empty() || delta(MISSING) != 0 || nth.is_multiple_of(1000) {
+        if !capped.is_empty() || !milestones.is_empty() || delta(MISSING) != 0 || nth.is_multiple_of(1000) {
             let word = |i: u32| now[i as usize];
             tracing::info!(
                 target: "victory_gpu::trace",
-                frame, nth,
+                frame, nth, shader = %shader, ?gpu_ns,
+                // shared cumulative counter deltas can include concurrent work
+                // and are not an isolated per-dispatch lane histogram.
+                ?milestones,
                 started = delta(STARTED),
                 missing = delta(MISSING),
                 first = format_args!("{:#x}", u64::from(word(FIRST)) | u64::from(word(FIRST + 1)) << 32),

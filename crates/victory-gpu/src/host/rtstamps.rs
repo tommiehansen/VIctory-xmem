@@ -84,6 +84,10 @@ struct Sums {
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
 
+pub(crate) fn probe_frequency() -> Option<u64> {
+    super::host()?.queue.GetTimestampFrequency().ok()
+}
+
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1"))

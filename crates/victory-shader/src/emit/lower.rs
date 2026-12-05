@@ -18950,7 +18950,7 @@ impl<'a> Lower<'a> {
     }
 
     fn loop_probe_capped(&mut self, to: usize) {
-        use super::loop_probe::{CAPPED, LOOPS};
+        use super::loop_probe::{CAPPED, LOOPS, MILESTONES, milestone_word};
         let nth = self.counters.keys().filter(|&&k| k < to).count() as u32;
         let (phi, _) = self.counters[&to];
         let last = self.s.m.i32(self.iteration_limit() - 1);
@@ -18958,6 +18958,18 @@ impl<'a> Lower<'a> {
         let stopping = self.begin_guarded(Some(capped));
         self.loop_probe_count(CAPPED + nth.min(LOOPS - 1));
         self.end_guarded(stopping, &[]);
+        // Probe builds only: count the lanes reaching each latch threshold.
+        // Do not change the original exit predicate or iteration cap.
+        for (i, threshold) in MILESTONES.into_iter().enumerate() {
+            if threshold > self.iteration_limit() {
+                continue;
+            }
+            let at = self.s.m.i32(threshold - 1);
+            let reached = self.s.m.cmp(self.cur, pred::EQ, phi, at);
+            let guarded = self.begin_guarded(Some(reached));
+            self.loop_probe_count(milestone_word(nth, i as u32));
+            self.end_guarded(guarded, &[]);
+        }
         self.tail[self.cur_ir] = Some(self.cur);
     }
 

@@ -4482,7 +4482,11 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        #[cfg(feature = "diagnostics")]
+        let loop_stamp = crate::memory::loop_probe::before_dispatch(list, p);
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        let loop_stamp = crate::memory::loop_probe::finish_dispatch(list, loop_stamp);
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4503,14 +4507,14 @@ impl State {
         }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::memory::loop_probe::after_dispatch(list, p, loop_stamp);
         self.after_dispatch(list, p);
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
         #[cfg(feature = "diagnostics")]
         crate::memory::ray_probe::after_dispatch(list, p);
-        #[cfg(feature = "diagnostics")]
-        crate::memory::loop_probe::after_dispatch(list, p);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -5905,6 +5909,10 @@ impl State {
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
         );
+        #[cfg(feature = "diagnostics")]
+        let loop_stamp = if kind == DISPATCH {
+            crate::memory::loop_probe::before_dispatch(list, p)
+        } else { None };
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -5915,6 +5923,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        let loop_stamp = crate::memory::loop_probe::finish_dispatch(list, loop_stamp);
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -5931,6 +5941,8 @@ impl State {
             self.buffers_written();
             #[cfg(feature = "diagnostics")]
             self.follow(list, true, "after");
+            #[cfg(feature = "diagnostics")]
+            crate::memory::loop_probe::after_dispatch(list, p, loop_stamp);
             self.after_dispatch(list, p);
         } else {
             self.drew(list, Some(p));

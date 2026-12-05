@@ -13,7 +13,15 @@ pub const RING: u32 = NODE + NODE_WORDS;
 pub const RING_SLOTS: u32 = 64;
 pub const RING_ADDRESS: u32 = 12;
 pub const RING_WORDS: u32 = 14;
-pub const WORDS: u32 = RING + RING_SLOTS * RING_WORDS;
+// Each counter counts latch visits at a specific threshold, not completed
+// iterations. The last loop bucket can contain multiple loop sites.
+pub const MILESTONES: [u32; 5] = [16, 64, 256, 1024, 4096];
+pub const MILESTONE_BASE: u32 = RING + RING_SLOTS * RING_WORDS;
+pub const MILESTONE_STRIDE: u32 = MILESTONES.len() as u32;
+pub const WORDS: u32 = MILESTONE_BASE + LOOPS * MILESTONE_STRIDE;
+pub fn milestone_word(loop_index: u32, milestone: u32) -> u32 {
+    MILESTONE_BASE + loop_index.min(LOOPS - 1) * MILESTONE_STRIDE + milestone
+}
 pub const BASE: u32 = super::shader::MEMORY_FAULTS + super::ray_probe::WORDS;
 
 pub fn named() -> &'static str {
@@ -54,5 +62,22 @@ pub fn applies_to(container: &[u8]) -> bool {
 }
 
 pub fn revision() -> String {
-    format!("victory loop probe 4 {}", named())
+    format!("victory loop probe 5 {}", named())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn milestone_layout_is_disjoint_from_ring_and_tags() {
+        assert_eq!(milestone_word(0, 0), RING + RING_SLOTS * RING_WORDS);
+        assert_eq!(milestone_word(LOOPS - 1, MILESTONE_STRIDE - 1) + 1, TAGS);
+        assert_eq!(milestone_word(LOOPS + 9, 0), milestone_word(LOOPS - 1, 0));
+        for n in 0..LOOPS {
+            for m in 0..MILESTONE_STRIDE {
+                assert!(milestone_word(n, m) < WORDS);
+            }
+        }
+        assert!(MILESTONES.windows(2).all(|p| p[0] < p[1]));
+    }
 }
