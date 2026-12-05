@@ -1,7 +1,7 @@
-name: RT address hash and folded traversal audit
+name: Verified RT index and remap stack audit
 on:
   push:
-    branches: [audit/rt-index-address-hash-20261205]
+    branches: [audit/rt-remap-verified-index-20261205]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,13 +15,13 @@ jobs:
       max-parallel: 4
       matrix:
         include:
-          - name: pr429-address-hash
-            head: 2eb4706ec25c43ee41dacc263146de018ed82def
+          - name: stack-freed
+            head: 1a2d16f518f6bab39ba05cda243bd1e3bafccb7c
             tests: hwrt::freed::tests
             benchmark: ''
-          - name: pr429-fold-visit
-            head: 2aaa2fc51a741f5e270c3d1dd4b6af31a1a83c91
-            tests: hwrt::freed::tests
+          - name: stack-remap
+            head: 1a2d16f518f6bab39ba05cda243bd1e3bafccb7c
+            tests: hwrt::remap::tests
             benchmark: ''
     steps:
       - uses: actions/checkout@v4
@@ -63,42 +63,30 @@ jobs:
       max-parallel: 4
       matrix:
         include:
-          - name: hash-vs-flat-same-head
-            base: 2eb4706ec25c43ee41dacc263146de018ed82def
+          - name: original-flat-vs-verified-hash
+            base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
             head: 2eb4706ec25c43ee41dacc263146de018ed82def
             suite: raytracing
             base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-          - name: fold-vs-flat-same-head
-            base: 2aaa2fc51a741f5e270c3d1dd4b6af31a1a83c91
-            head: 2aaa2fc51a741f5e270c3d1dd4b6af31a1a83c91
-            suite: raytracing
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-          - name: compact-index-vs-hash
-            base: 4fbc8c9c2bfefca10f2737eacb7132f8f3eba4ee
+          - name: original-index-vs-verified-hash
+            base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
             head: 2eb4706ec25c43ee41dacc263146de018ed82def
             suite: raytracing
             base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-          - name: hash-index-vs-fold
-            base: 2eb4706ec25c43ee41dacc263146de018ed82def
-            head: 2aaa2fc51a741f5e270c3d1dd4b6af31a1a83c91
+          - name: old-snapshot-vs-verified-stack
+            base: c8edd2f74d4e48133f84c4f6c6955104fe5a2411
+            head: 1a2d16f518f6bab39ba05cda243bd1e3bafccb7c
             suite: raytracing
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-          - name: original-index-vs-fold
-            base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
-            head: 2aaa2fc51a741f5e270c3d1dd4b6af31a1a83c91
+            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
+            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
+          - name: stack-snapshots-off-on
+            base: 1a2d16f518f6bab39ba05cda243bd1e3bafccb7c
+            head: 1a2d16f518f6bab39ba05cda243bd1e3bafccb7c
             suite: raytracing
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-          - name: original-flat-vs-fold
-            base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
-            head: 2aaa2fc51a741f5e270c3d1dd4b6af31a1a83c91
-            suite: raytracing
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
+            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
+            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
     env:
       BASE_SHA: ${{ matrix.base }}
       HEAD_SHA: ${{ matrix.head }}
