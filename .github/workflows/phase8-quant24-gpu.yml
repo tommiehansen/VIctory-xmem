@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 967bc49bf609b0d1fabc557be960b7ebe27de374
+          ref: 6f71daeac33b6cabcaa6fc145fd5b21a7663a3ce
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Exact GPU decoder parity
@@ -24,6 +24,8 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib decode_quant24_vb_gpu_shader_matches_cpu_decoder_bit_exact -- --ignored --test-threads=1 --nocapture 2>&1 | tee parity.txt
           grep -Eq 'test result: ok\. 1 passed' parity.txt
+          cargo check --locked -p victory-gpu --all-targets
+          cargo test --locked --release -p victory-gpu --lib quant24 -- --test-threads=1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
