@@ -4,10 +4,10 @@ set -euo pipefail
 repo="${1:-.}"
 out="${2:-amd-production-evidence}"
 blocks="${3:-8}"
-gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave}"
+gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
-  case "$gate" in binder|relax|lane_batch|wave) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+  case "$gate" in binder|relax|lane_batch|wave|sanitize) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
 done
 gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
@@ -112,4 +112,17 @@ checkout wave 9e475bf8ebd0d16a343c24a2c0f26665dba07c13
   test "$(wc -l < "$out/633-processes.tsv")" -eq "$((1+3*blocks*4))"
 )
 fi
-echo "All selected required exact-output rows present. Review paired cost and the recorded device/driver before interpreting performance."
+if gate_enabled sanitize; then
+checkout sanitize d7bd1ba4f650b0000509c563627d63f551a2603b
+(
+  cd "$tmp/sanitize"
+  export VICTORY_GRAPH_PRODUCTION=1
+  export VICTORY_HW_RT_SANITIZE_GRAPH=1
+  export VICTORY_GRAPH_BLOCKS="$blocks"
+  cargo test --locked -p victory-gpu --release --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/634.log"
+  grep -q 'test result: ok. 1 passed' "$out/634.log"
+  # fixture asserts exact bytes, guards, production activation and counters
+  # retain raw output for independent paired-cost and row-count review
+)
+fi
+echo "Selected tests passed their configured checks. Independently review exact row counts for sanitize. Review paired cost and the recorded device/driver before interpreting performance."
