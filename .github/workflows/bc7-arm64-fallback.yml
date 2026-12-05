@@ -1,0 +1,25 @@
+name: BC7 ARM64 fallback
+on:
+  push:
+    branches: [audit/bc7-arm64-fallback]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fallback:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5ae3c1b26f715a039482bff5202e0c08c205bd9e
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm native ARM64 and exact revision
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "5ae3c1b26f715a039482bff5202e0c08c205bd9e"
+      - name: Fallback with the x64 switch requested
+        env:
+          VICTORY_BCPACK_FAST_BC7: '1'
+        run: cargo test --locked --release -p victory-formats
