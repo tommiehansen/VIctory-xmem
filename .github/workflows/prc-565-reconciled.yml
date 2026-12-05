@@ -19,14 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 522bbc3cfc2834c3f7c6dcd701858ac50607eb1a
+          ref: 11197f46d6d15f407913e741d10f58c41001483c
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Production build and exact tests
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "522bbc3cfc2834c3f7c6dcd701858ac50607eb1a"
+          test "$(git rev-parse HEAD)" = "11197f46d6d15f407913e741d10f58c41001483c"
           cargo check --locked --release -p victory-formats
           VICTORY_BCPACK_FAST_BC7=0 VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats
           VICTORY_BCPACK_FAST_BC7=1 VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats
@@ -63,7 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 522bbc3cfc2834c3f7c6dcd701858ac50607eb1a
+          ref: 11197f46d6d15f407913e741d10f58c41001483c
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Native scalar fallback
@@ -77,7 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 522bbc3cfc2834c3f7c6dcd701858ac50607eb1a
+          ref: 11197f46d6d15f407913e741d10f58c41001483c
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
