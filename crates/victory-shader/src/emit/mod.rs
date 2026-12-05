@@ -2935,6 +2935,8 @@ mod tests {
             for (prefix, expected_counts) in [
                 (&FIXED_MESH_ALLOCATION[..], (3, 1)),
                 (&[0xBEFC_03FF, 0x2003, 0xBF90_0009][..], (3, 2)),
+                (&[0xBE80_03FF, 0x1003, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+                (&[0xBE80_03FF, 0x1002, 0x8000_8100, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
                 (&[][..], (32, 32)),
             ] {
                 for ((prim, culled), (counts, init)) in [
