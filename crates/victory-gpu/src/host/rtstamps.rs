@@ -38,10 +38,12 @@ pub(crate) enum Kind {
     HostBuild,
     /// Any other compute dispatch.
     Other,
+    SampledCompute,
+    SampledMesh,
 }
 
 impl Kind {
-    const ALL: [Kind; 5] = [Kind::Builder, Kind::Walks, Kind::Lifted, Kind::HostBuild, Kind::Other];
+    const ALL: [Kind; 7] = [Kind::Builder, Kind::Walks, Kind::Lifted, Kind::HostBuild, Kind::Other, Kind::SampledCompute, Kind::SampledMesh];
 
     fn name(self) -> &'static str {
         match self {
@@ -50,6 +52,8 @@ impl Kind {
             Kind::Lifted => "programs with hardware ray queries",
             Kind::HostBuild => "host structure builds and copies",
             Kind::Other => "other dispatches",
+            Kind::SampledCompute => "sampled compute",
+            Kind::SampledMesh => "sampled mesh",
         }
     }
 }
@@ -85,7 +89,7 @@ fn stamped(mode: Mode, kind: Kind) -> bool {
     match mode {
         Mode::Off => false,
         Mode::All => true,
-        Mode::Rt => kind != Kind::Other,
+        Mode::Rt => matches!(kind, Kind::Builder | Kind::Walks | Kind::Lifted | Kind::HostBuild),
     }
 }
 
@@ -118,11 +122,11 @@ struct Pending {
 #[derive(Default)]
 struct Sums {
     pending: Vec<Pending>,
-    names: HashMap<usize, String>,
+    names: HashMap<(Kind, usize), String>,
     /// By kind: dispatches, ticks.
     kinds: HashMap<Kind, (u64, u64)>,
     /// By pipeline: its kind, dispatches, ticks.
-    pipelines: HashMap<usize, (Kind, u64, u64)>,
+    pipelines: HashMap<(Kind, usize), (u64, u64)>,
     /// Pairs never written (their list did not run).
     lost: u64,
 }
@@ -185,7 +189,7 @@ pub(crate) fn host_build<'a>(list: &'a ID3D12GraphicsCommandList, label: &'stati
     if !stamped(mode(), Kind::HostBuild) {
         return None;
     }
-    start(list).map(|pair| Scope(Some((list, pair, label, 1, Kind::HostBuild)), None))
+    start(list).map(|pair| Scope(Some((list, pair, label, 1, Kind::HostBuild, label.as_ptr() as usize)), None))
 }
 
 fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
@@ -197,18 +201,18 @@ fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
 }
 
 pub(crate) struct Scope<'a>(
-    Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64, Kind)>,
+    Option<(&'a ID3D12GraphicsCommandList, usize, &'a str, u64, Kind, usize)>,
     #[allow(dead_code)] Option<super::tiles::Scope>,
 );
 
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
-        if let Some((list, pair, label, weight, kind)) = self.0 {
+        if let Some((list, pair, label, weight, kind, key)) = self.0 {
             after_weighted(
                 list,
                 Some(pair),
                 kind,
-                label.as_ptr() as usize,
+                key,
                 label,
                 weight,
             );
@@ -230,12 +234,23 @@ pub(crate) fn port<'a>(
     let tile = super::tiles::scope(list, label);
     let pair = if timed { start(list) } else { None };
     (pair.is_some() || tile.is_some())
-        .then(|| Scope(pair.map(|pair| (list, pair, label, 1, Kind::Other)), tile))
+        .then(|| Scope(pair.map(|pair| (list, pair, label, 1, Kind::Other, label.as_ptr() as usize)), tile))
 }
 
 pub(crate) fn sample<'a>(
     get: impl FnOnce() -> &'a ID3D12GraphicsCommandList,
     label: &'static str,
+) -> Option<Scope<'a>> {
+    sample_named(get, label, Kind::Other, label.as_ptr() as usize)
+}
+
+/// Reuse the existing 1/32 pass sampling budget, keyed by actual pipeline.
+/// Sampled incremental queue times are not additive shader occupancy.
+pub(crate) fn sample_named<'a>(
+    get: impl FnOnce() -> &'a ID3D12GraphicsCommandList,
+    label: &'a str,
+    kind: Kind,
+    key: usize,
 ) -> Option<Scope<'a>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -249,7 +264,7 @@ pub(crate) fn sample<'a>(
         return None;
     }
     let list = get();
-    start(list).map(|pair| Scope(Some((list, pair, label, 32, Kind::Other)), None))
+    start(list).map(|pair| Scope(Some((list, pair, label, 32, kind, key)), None))
 }
 
 /// The second stamp of the dispatch just recorded, and its pair read back.
@@ -289,9 +304,7 @@ fn after_weighted(
     }
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
-    if !sums.names.contains_key(&pso) {
-        sums.names.insert(pso, name.to_owned());
-    }
+    sums.names.entry((kind, pso)).or_insert_with(|| name.to_owned());
     sums.pending.push(Pending {
         pair,
         weight,
@@ -334,8 +347,8 @@ fn read(ring: &Ring, sums: &mut Sums, now: u64) {
         let took = end.saturating_sub(start).saturating_mul(p.weight);
         let k = sums.kinds.entry(p.kind).or_default();
         *k = (k.0 + p.weight, k.1 + took);
-        let e = sums.pipelines.entry(p.pso).or_insert((p.kind, 0, 0));
-        *e = (e.0, e.1 + p.weight, e.2 + took);
+        let e = sums.pipelines.entry((p.kind, p.pso)).or_default();
+        *e = (e.0 + p.weight, e.1 + took);
     }
 }
 
@@ -366,10 +379,16 @@ pub(crate) fn line(frames: f64) {
          for the ray-tracing kinds only): {}",
         kinds.join(", ")
     );
-    let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
-    top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(12) {
-        let name = sums.names.get(&pso).map_or("?", String::as_str);
+    let mut top: Vec<_> = sums.pipelines.drain().collect();
+    top.sort_unstable_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
+    let mut shown: HashMap<Kind, usize> = HashMap::new();
+    for ((kind, pso), (n, t)) in top {
+        let count = shown.entry(kind).or_default();
+        if *count >= 12 {
+            continue;
+        }
+        *count += 1;
+        let name = sums.names.get(&(kind, pso)).map_or("?", String::as_str);
         tracing::info!(
             "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",
             ms(t),
@@ -377,6 +396,8 @@ pub(crate) fn line(frames: f64) {
             kind.name()
         );
     }
+    let pending: std::collections::HashSet<_> = sums.pending.iter().map(|p| (p.kind, p.pso)).collect();
+    sums.names.retain(|key, _| pending.contains(key));
     sums.kinds.clear();
     sums.lost = 0;
 }
@@ -394,7 +415,7 @@ mod tests {
         for kind in Kind::ALL {
             assert!(!stamped(Mode::Off, kind), "{kind:?} with stamps off");
             assert!(stamped(Mode::All, kind), "{kind:?} with every dispatch stamped");
-            assert_eq!(stamped(Mode::Rt, kind), kind != Kind::Other, "{kind:?} in the ray-tracing mode");
+            assert_eq!(stamped(Mode::Rt, kind), matches!(kind, Kind::Builder | Kind::Walks | Kind::Lifted | Kind::HostBuild), "{kind:?} in the ray-tracing mode");
         }
     }
 }
