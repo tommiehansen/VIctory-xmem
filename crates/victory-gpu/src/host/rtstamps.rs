@@ -85,7 +85,8 @@ struct Sums {
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
 
 pub(crate) fn probe_frequency() -> Option<u64> {
-    super::host()?.queue.GetTimestampFrequency().ok()
+    // SAFETY: the live host queue is retained by Host.
+    unsafe { super::host()?.queue.GetTimestampFrequency().ok() }
 }
 
 pub(crate) fn on() -> bool {
