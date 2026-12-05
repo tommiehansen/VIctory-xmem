@@ -33,7 +33,7 @@ jobs:
           for name, src in [('before', before), ('after', after)]:
               calls = re.findall(r'if \(FAILED\((PathCchCombineEx\(.*?\))\)\)', src, re.S)
               assert len(calls) == 4, calls
-              Path('/tmp/' + name + '.c').write_text('#include <windows.h>\n#include <pathcch.h>\nvoid probe(void) { WCHAR path[260], exe_path[260];\n' + '\n'.join(c + ';' for c in calls) + '\n}\n')
+              Path('/tmp/' + name + '.c').write_text('#include <windows.h>\n#include <pathcch.h>\n#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))\nvoid probe(void) { WCHAR path[260], exe_path[260];\n' + '\n'.join(c + ';' for c in calls) + '\n}\n')
           PY
           if x86_64-w64-mingw32-gcc -Werror -c /tmp/before.c -o /tmp/before.o 2>/tmp/before.log; then
             echo "Runner headers already define PATHCCH_NONE; checking patched calls regardless."
