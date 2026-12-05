@@ -2736,6 +2736,11 @@ mod tests {
     fn mesh_metadata_uses_proven_allocation_and_preserves_fallback_limits() {
         for (prefix, expected) in [
             (&[0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+            // Copy a proved constant through an SGPR; compute another using exact addition.
+            (&[0xBE80_03FF, 0x1003, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+            (&[0xBE80_03FF, 0x1002, 0x8000_8100, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+            // A later unknown value must not inherit the earlier SGPR proof.
+            (&[0xBE80_03FF, 0x1003, 0xBE80_0301, 0xBEFC_0300, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_03FF, 0x1003, 0xBF90_0009, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_03FF, 0x1021, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_0383, 0xBF90_0009][..], (32, 32)),
