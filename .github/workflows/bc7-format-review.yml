@@ -1,0 +1,28 @@
+name: BC7 rustfmt review
+on:
+  push:
+    branches: [audit/bc7-format-review-20261205]
+permissions:
+  contents: read
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9bbb2ddb20dab9b142c3854fba98f81313fb4bc8
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check changed BC7 sources
+        run: |
+          set -euo pipefail
+          cargo fmt --all
+          git diff -- crates/victory-formats/src/bcpack.rs crates/victory-formats/src/bcpack/bc7_fast.rs | tee fmt.patch
+          git diff --exit-code -- crates/victory-formats/src/bcpack.rs crates/victory-formats/src/bcpack/bc7_fast.rs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bc7-rustfmt-patch
+          path: fmt.patch
