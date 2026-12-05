@@ -1,0 +1,35 @@
+name: Exact guest-page semantic audit
+on:
+  push:
+    branches: [audit/guest-page-exact-467]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install software Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools glslang-tools b3sum cmake ninja-build
+      - name: Build pinned converter and runner
+        run: python3 tools/benchmark-suite/portable-gpu/nextgen/setup_tools.py --repo . --cache "$RUNNER_TEMP/exact-tools" --fetch --jobs 2 --budget 1800
+      - name: Execute the exact original rejection fixtures
+        run: python3 tools/audit/audit_exact_467.py --repo . --tools "$RUNNER_TEMP/exact-tools/tools.json" --out "$RUNNER_TEMP/exact-467"
+      - name: Retain diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-467-diagnostic
+          path: |
+            ${{ runner.temp }}/exact-467/validation.json
+            ${{ runner.temp }}/exact-467/*/execution/results.json
+          if-no-files-found: warn
