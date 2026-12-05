@@ -446,15 +446,41 @@ fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
     }
     let m0 = Reg::S(crate::ir::M0);
     let value = request.read(m0)?;
-    let def = prefix.iter().find(|i| i.write(m0) == Some(value))?;
-    let (Fields::Sop { src, .. }, "s_mov_b32") = (&def.fields, def.name()) else {
-        return None;
-    };
-    let packed = match src.as_slice() {
-        [Operand::Literal(value)] => *value,
-        [Operand::Const(code)] => crate::resource::inline(*code)?,
-        _ => return None,
-    };
+    // Propagate only exact 32-bit scalar constants through the straight
+    // entry prefix. SSA values make overwrites harmless; unknown input,
+    // implicit carry and lane-dependent values are deliberately not folded.
+    let mut known = std::collections::BTreeMap::<Value, u32>::new();
+    for inst in prefix {
+        let Fields::Sop { src, imm, .. } = &inst.fields else { continue; };
+        let op = |n: usize| match *src.get(n)? {
+            Operand::Literal(x) => Some(x),
+            Operand::Const(code) => crate::resource::inline(code),
+            Operand::Scalar { code, dwords: 1 } if code != NULL => {
+                known.get(&inst.read(Reg::S(code))?).copied()
+            }
+            _ => None,
+        };
+        let result = (|| Some(match inst.name() {
+            "s_mov_b32" => op(0)?,
+            "s_movk_i32" => (*imm)? as i16 as i32 as u32,
+            "s_add_u32" | "s_add_i32" => op(0)?.wrapping_add(op(1)?),
+            "s_sub_u32" | "s_sub_i32" => op(0)?.wrapping_sub(op(1)?),
+            "s_and_b32" => op(0)? & op(1)?,
+            "s_or_b32" => op(0)? | op(1)?,
+            "s_xor_b32" => op(0)? ^ op(1)?,
+            "s_lshl_b32" => op(0)?.wrapping_shl(op(1)? & 31),
+            "s_lshr_b32" => op(0)?.wrapping_shr(op(1)? & 31),
+            _ => return None,
+        }))();
+        // Exactly one ordinary scalar dword output, apart from SCC.
+        let mut writes = inst.writes.iter().filter(|w| !matches!(w.0, Reg::Scc));
+        if let (Some((Reg::S(_), dst)), Some(bits)) = (writes.next(), result)
+            && writes.next().is_none()
+        {
+            known.insert(*dst, bits);
+        }
+    }
+    let packed = *known.get(&value)?;
     let vertices = packed & 0xfff;
     let primitives = packed >> 12;
     (vertices != 0 && primitives != 0).then_some((vertices, primitives))
