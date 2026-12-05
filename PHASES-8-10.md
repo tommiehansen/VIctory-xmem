@@ -32,12 +32,12 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 ## 8.P0.1 — Parallel list translation
 
 - Status: PUBLISHED
-- Branch / revision: [perf/phase8-thin-split-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-thin-split-20261205) / [`a494f8408ec2aad0f6786d1a48081813e6482cd5`](https://github.com/tommiehansen/VIctory-xmem/commit/a494f8408ec2aad0f6786d1a48081813e6482cd5)
+- Branch / revision: [perf/phase8-thin-split-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-thin-split-20261205) / [`4e6dfd69202d659e798884fcda4ca3009992316e`](https://github.com/tommiehansen/VIctory-xmem/commit/4e6dfd69202d659e798884fcda4ca3009992316e)
 - Scope / production activation: Opt-in eligible closed graphics lists; real synthetic draw activation, exact pixels on earlier head; independent opt-in production census of closed/compatible/large/queued/split lists added; actual title frequency not measured
 - Correctness / benchmark: 4096 draws 2.287→1.838 ms CPU translation, tail 1.945→0.767 ms; WARP submit 75.412→72.193 ms; 1500 draws +2.83% paired; 256 no split; [CI 47525827524](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47525827524)
 - Upstream: [#599](https://github.com/lobomfz/VIctory-xmem/pull/599)
 - Remaining work / blockers: Real title frequency, descriptor reads, concurrency and list ordering under complex states
-- Next concrete action: Read census CI [47535448004](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47535448004), then extend fixture with actual texture/SRV and varied state; Standard, title capture
+- Next concrete action: CI 47535448004 passed checkpoint tests and compilation but render fixture stopped before execution: missing VICTORY_D3D12_WARP=1; fixed CI at 4e6dfd6. Read [47536772033](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536772033), then extend texture/SRV fixture; Standard, title capture
 
 ## 8.P0.2 — GPU texture detiling
 
@@ -82,12 +82,12 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 ## 8.P1.3 — HWRT preparation
 
 - Status: PROTOTYPE
-- Branch / revision: [perf/phase8-rt-geometry-current-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-rt-geometry-current-20261205) / [`b54c1c5ee1fa56b1a7d2c4564b386bcfe85d702a`](https://github.com/tommiehansen/VIctory-xmem/commit/b54c1c5ee1fa56b1a7d2c4564b386bcfe85d702a)
-- Scope / production activation: Geometry layout/refit candidate reapplied on final #429 b07015e, without modifying #429
-- Correctness / benchmark: CPU synthetic n8/n64/n256 refit −67.8/−55.54/−54.69%; build overhead +8.8/+21/+78 ns; [CI 47524445362](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47524445362)
+- Branch / revision: [perf/phase8-rt-geometry-current-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-rt-geometry-current-20261205) / [`8941adb7578594aafc842b104e1a0835dae817ad`](https://github.com/tommiehansen/VIctory-xmem/commit/8941adb7578594aafc842b104e1a0835dae817ad)
+- Scope / production activation: Geometry layout/refit candidate on final #429 b07015e; compact builds retain Vec, updatable builds share Arc<Vec> without copying the full allocation; #429 unchanged
+- Correctness / benchmark: Earlier head b54c1c5 [CI 47534887496](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47534887496) passed 64 paired rows, correctness and all-targets; refits roughly 54–72% faster but full builds n64/n256 ~28% slower; new adaptive layout pending mixed 0/25/75/100% refit workload (96 additional blocks)
 - Upstream: not published
 - Remaining work / blockers: Current HWRT stack compatibility, index caching, clamp, staging, remap and feedback; no duplicate #429/#452/#595
-- Next concrete action: Read [CI 47534887496](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47534887496), revalidate isolated diff; measure mixed builds/refits and publish stack-aware draft if warranted
+- Next concrete action: Read [CI 47536751725](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536751725); check all-build and mixed regressions, publish stack-aware draft when functional
 
 ## 9.P0.1 — GPU shader specialization
 
@@ -162,12 +162,12 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 ## 10.P0.1 — Submission-resolved descriptors
 
 - Status: PRODUCTION
-- Branch / revision: [perf/phase10-resolved-production-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase10-resolved-production-20261205) / [`6d64f218a94c13d371bfedfc559ec48c8c4311e8`](https://github.com/tommiehansen/VIctory-xmem/commit/6d64f218a94c13d371bfedfc559ec48c8c4311e8)
-- Scope / production activation: Opt-in static compute SRV, copied tables only; host canonical lease, fallback; activation not proven
-- Correctness / benchmark: Standard 1024 exact WARP rows, 10 slot oracles; 16 steps mixed divergent 59.321→19.220 ms, CPU prep 0.519–0.613 ms/256 KiB; unchanged structural assertion (0,1), record key test and production compile passed at bcda336; native oracle at 960bd7e rejected baseline PSO because WARP max wave 4 vs requested 32; fixture now omits unused LDS and asserts wave-independent lowering; [CI 47533874361](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47533874361)
+- Branch / revision: [perf/phase10-resolved-production-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase10-resolved-production-20261205) / [`bb6b9c3fc50cafcaa8eb0ce13b124a820bba03e6`](https://github.com/tommiehansen/VIctory-xmem/commit/bb6b9c3fc50cafcaa8eb0ce13b124a820bba03e6)
+- Scope / production activation: Opt-in static compute SRV, copied tables only; host canonical lease plus fence-held 16 MiB subarena, ordinary lookup on exhaustion; actual draw binding activation not proven
+- Correctness / benchmark: Standard 1024 exact WARP rows, 10 slot oracles; 16 steps mixed divergent 59.321→19.220 ms, CPU prep 0.519–0.613 ms/256 KiB; unchanged structural assertion (0,1), record key test and production compile passed at bcda336; [CI 47535701868](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47535701868) passed 9/9 exact WARP outputs for original, updated and unknown generation, resolved and fallback, plus record oracle and compile at 6d64f21; native AMD skipped; [CI 47533874361](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47533874361)
 - Upstream: not published
 - Remaining work / blockers: Production output/lifetime/late update/fallback and root-signature validation; true submission snapshot not yet generalized
-- Next concrete action: Read [CI 47535701868](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47535701868) for actual baseline/resolved/fallback output, then validate production binding/lease/lifetime and net cost; publish draft when functional
+- Next concrete action: Read [CI 47536982279](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536982279) for pinned table allocator, compile and WARP oracle; then actual host binding activation and net cost. Publish experimental draft; ready only with evidence.
 
 ## 10.P0.2 — Direct descriptor indexing
 
@@ -231,4 +231,4 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## Maintenance
 
-Audit all upstream/fork open PRs, newer CI jobs and actual logs; preserve independent revisions, no force push or upstream merge. Keep exact output gates. #467 rejected-case proof completed with revision/case/input/binary-digest-bound oracle; generic gate remains strict; whole-corpus coverage remains outstanding. #572 single-thread results require matched controls; #579 retain backlog/lock-tail verification. #565/#581/#585/#586 and every other open PR remain in scope. Update this ledger on every meaningful revision or completed evidence; never erase an unfinished track.
+Audit all upstream/fork open PRs, newer CI jobs and actual logs; immediately publish functional experiments as upstream drafts, remove draft status when meaningful measured improvement and correctness are established without material unresolved regression; physical AMD not mandatory for readiness, but label software evidence and preserve dependency order; preserve independent revisions, no force push or upstream merge. Keep exact output gates. #467 rejected-case proof completed with revision/case/input/binary-digest-bound oracle; generic gate remains strict; whole-corpus coverage remains outstanding. #572 single-thread results require matched controls; #579 retain backlog/lock-tail verification. #565/#581/#585/#586 and every other open PR remain in scope. Update this ledger on every meaningful revision or completed evidence; never erase an unfinished track.
