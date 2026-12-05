@@ -33,7 +33,8 @@ jobs:
           cd "$RUNNER_TEMP/rt-screen"
           rustc --version
           for name in original address_hash fold; do
-            rustc --edition=2024 --test -O "$name.rs" -o "$name-tests" 2> "$name-warnings.txt"
+            printf '#![allow(dead_code)]\n#[path = "%s.rs"]\nmod freed;\n' "$name" > "$name-test-root.rs"
+            rustc --edition=2024 --test -O "$name-test-root.rs" -o "$name-tests" 2>&1 | tee "$name-warnings.txt"
             "./$name-tests" --test-threads=1
           done
       - name: Quick paired screen on actual production map code
