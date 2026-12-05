@@ -1,0 +1,162 @@
+name: Regression repair audit
+on:
+  push:
+    branches: [audit/regressions-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  report-gate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 418c0174aea9b84dd53ba422b57c93a0153fee3e
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tools/benchmark-suite/portable-gpu/tests -v
+  native:
+    name: Native ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: pr581
+            head: 6a30af98ffd822863d356c505aacbfc6a18a7233
+            tests: write_watch_reservation_
+            benchmark: write_watch_reservation_
+          - name: pr585
+            head: 9a8f0873595142f7e3076fb7b49fc0d04b5f4551
+            tests: dominant_refresh
+            benchmark: dominant_refresh_benchmark
+          - name: pr572-control
+            head: 02686aa0771d147a47d77c473a7cbecd45fb6c0d
+            tests: made_lock
+            benchmark: made_lock_padding_benchmark
+          - name: pr429-index
+            head: ffcbb94a6b10a2224ab27b28b8fb63a0f6c8d968
+            tests: hwrt::freed::tests
+            benchmark: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.head }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run exact candidate correctness checks
+        shell: bash
+        env:
+          HEAD_SHA: ${{ matrix.head }}
+          FILTER: ${{ matrix.tests }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          cargo test --locked -p victory-gpu --lib "$FILTER" -- --test-threads=1 --nocapture 2>&1 | tee native.txt
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' native.txt
+          cargo test --locked --release -p victory-gpu --lib "$FILTER" -- --test-threads=1 --nocapture 2>&1 | tee -a native.txt
+          cargo check --locked -p victory-gpu --all-targets
+      - name: Paired native benchmark
+        if: matrix.benchmark != ''
+        shell: bash
+        env:
+          FILTER: ${{ matrix.benchmark }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib "$FILTER" -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a native.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-${{ matrix.name }}
+          path: native.txt
+  compare:
+    name: Paired benchmark ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: pr429-control
+            base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
+            head: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
+            suite: raytracing
+            base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0
+            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
+          - name: pr429-index-repair
+            base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
+            head: ffcbb94a6b10a2224ab27b28b8fb63a0f6c8d968
+            suite: raytracing
+            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
+            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
+          - name: pr429-index-vs-flat
+            base: ffcbb94a6b10a2224ab27b28b8fb63a0f6c8d968
+            head: ffcbb94a6b10a2224ab27b28b8fb63a0f6c8d968
+            suite: raytracing
+            base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0
+            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
+          - name: pr581
+            base: 8bf487840d4758a23df7ae47506a439d049e1dba
+            head: 6a30af98ffd822863d356c505aacbfc6a18a7233
+            suite: sync
+            base_flags: ''
+            cand_flags: ''
+          - name: pr585
+            base: 8bf487840d4758a23df7ae47506a439d049e1dba
+            head: 9a8f0873595142f7e3076fb7b49fc0d04b5f4551
+            suite: sync
+            base_flags: ''
+            cand_flags: ''
+          - name: pr467-off-control
+            base: b581f7e0a8086158953a64068ba29305d5450d68
+            head: 013d6a3cb133ded9996f8c6011aff3349dbfa26e
+            suite: shaders
+            base_flags: VICTORY_REUSE_GUEST_PAGES=0 VICTORY_CLUSTER_GUEST_LOADS=0
+            cand_flags: VICTORY_REUSE_GUEST_PAGES=0 VICTORY_CLUSTER_GUEST_LOADS=0
+          - name: pr467-switch-only
+            base: 013d6a3cb133ded9996f8c6011aff3349dbfa26e
+            head: 013d6a3cb133ded9996f8c6011aff3349dbfa26e
+            suite: shaders
+            base_flags: VICTORY_REUSE_GUEST_PAGES=0 VICTORY_CLUSTER_GUEST_LOADS=0
+            cand_flags: VICTORY_REUSE_GUEST_PAGES=1 VICTORY_CLUSTER_GUEST_LOADS=0
+    env:
+      BASE_SHA: ${{ matrix.base }}
+      HEAD_SHA: ${{ matrix.head }}
+      SUITE: ${{ matrix.suite }}
+      BASE_FLAGS: ${{ matrix.base_flags }}
+      CAND_FLAGS: ${{ matrix.cand_flags }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 418c0174aea9b84dd53ba422b57c93a0153fee3e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch and verify exact revisions
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$BASE_SHA" "$HEAD_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+          cargo fetch --locked
+          for sha in $(printf '%s\n' "$BASE_SHA" "$HEAD_SHA" | sort -u); do
+            p="$RUNNER_TEMP/deps-$sha"
+            git worktree add --detach "$p" "$sha"
+            (cd "$p" && cargo fetch --locked)
+            git worktree remove "$p"
+          done
+      - name: Run paired Standard benchmark without waiving correctness
+        run: |
+          set -euo pipefail
+          args=()
+          for f in $BASE_FLAGS; do args+=(--base-env "$f"); done
+          for f in $CAND_FLAGS; do args+=(--cand-env "$f"); done
+          tools/benchmark-suite/run compare "$BASE_SHA" "$HEAD_SHA" --cpu-only --offline --suite "$SUITE" --profile standard --blocks 8 --out "$RUNNER_TEMP/evidence" "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-${{ matrix.name }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: warn
