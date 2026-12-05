@@ -1,0 +1,28 @@
+name: Phase 9 pipeline profile
+on:
+  push:
+    branches: [audit/phase9-pipeline-profile-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9f7f2927fe348fc9e80816579e77132cd3a14609
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib host::rtstamps::tests -- --nocapture 2>&1 | tee profile.txt
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' profile.txt
+          cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profile
+          path: profile.txt
