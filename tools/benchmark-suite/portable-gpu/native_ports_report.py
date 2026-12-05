@@ -26,7 +26,7 @@ def paired(log, marker, counts, unit):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--pr', type=int, required=True, choices=[579,580,581])
+    p.add_argument('--pr', type=int, required=True, choices=[579,580,581,582])
     p.add_argument('--log', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
@@ -47,6 +47,9 @@ def main():
     elif args.pr == 580:
         result = paired(log, 'PLACEHOLDER_REGION_BENCH', (512, 1),
                         'native Windows placeholder classification, 512 blocks per sample')
+    elif args.pr == 582:
+        result = paired(log, 'BIND_GROUP_BENCH', (4096, 0),
+                        'native CPU empty remap grouping, 32 iterations per sample; no driver mapping')
     else:
         result = dict(status='passed',
                       synthetic=paired(log, 'WRITE_WATCH_HINT_BENCH', (7, 4), 'synthetic planner, 2000 iterations per sample'),
