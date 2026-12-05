@@ -1,0 +1,85 @@
+name: "PRC 565 reconciled production activation"
+on:
+  push:
+    branches: [prc/audit-565-reconciled-20261205]
+permissions:
+  contents: read
+jobs:
+  exact:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        blocks: [4, 8]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      PRC_BC7_BLOCKS: '${{ matrix.blocks }}'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 522bbc3cfc2834c3f7c6dcd701858ac50607eb1a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production build and exact tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "522bbc3cfc2834c3f7c6dcd701858ac50607eb1a"
+          cargo check --locked --release -p victory-formats
+          VICTORY_BCPACK_FAST_BC7=0 VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats
+          VICTORY_BCPACK_FAST_BC7=1 VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats
+      - name: Exact public decode activation and scalar override
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in default packed scalar; do
+            case "$mode" in
+              default) fast=0; scalar=0; expected=0;;
+              packed) fast=1; scalar=0; expected=1;;
+              scalar) fast=1; scalar=1; expected=0;;
+            esac
+            VICTORY_BCPACK_FAST_BC7="$fast" VICTORY_BCPACK_SCALAR="$scalar" PRC_BC7_EXPECT_PACKED="$expected" cargo test --locked --release -p victory-formats --lib prc_bc7_public_decode_activation -- --ignored --nocapture --test-threads=1 2>&1 | tee "activation-$mode.txt"
+            test "$(grep -c "PRC_BC7_ACTIVATION packed=$expected oracle=exact" "activation-$mode.txt")" -eq 1
+            grep -q 'test result: ok. 1 passed' "activation-$mode.txt"
+          done
+      - name: Paired production decode versus current SIMD
+        shell: bash
+        run: |
+          set -euo pipefail
+          VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats --lib prc_bc7_current_simd_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee paired.txt
+          test "$(grep -c 'PRC_BC7_PAIRED scope=' paired.txt)" -eq "$((9 * PRC_BC7_BLOCKS))"
+          grep -q 'test result: ok. 1 passed' paired.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bc7-${{ matrix.os }}-${{ matrix.blocks }}
+          path: |
+            paired.txt
+            activation-*.txt
+  arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 522bbc3cfc2834c3f7c6dcd701858ac50607eb1a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Native scalar fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          VICTORY_BCPACK_FAST_BC7=1 cargo test --locked --release -p victory-formats
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 522bbc3cfc2834c3f7c6dcd701858ac50607eb1a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt -p victory-formats --check
