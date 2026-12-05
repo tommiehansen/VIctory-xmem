@@ -102,7 +102,7 @@ jobs:
           converter="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tools"]["converter"]["path"])' "$RUNNER_TEMP/nextgen-tools/tools.json")"
           for variant in base candidate; do
             "$converter" "$RUNNER_TEMP/rdna-wave32/$variant.dxil" --output "$RUNNER_TEMP/rdna-wave32/$variant.spv" --validate --ssbo-uav --ssbo-srv --no-bda
-            spirv-val --target-env vulkan1.2 "$RUNNER_TEMP/rdna-wave32/$variant.spv"
+            spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/rdna-wave32/$variant.spv"
             spirv-dis "$RUNNER_TEMP/rdna-wave32/$variant.spv" -o "$RUNNER_TEMP/rdna-wave32/$variant.spvasm"
           done
           echo 'Production translation/conversion only. Current runner cannot enforce 32/64 subgroup sizes. Wave32 execution/timing requires subgroup-size control and a suitable device.' | tee "$RUNNER_TEMP/rdna-wave32/coverage.txt"
