@@ -766,10 +766,11 @@ fn made(c: &Canon, key: u64, words: &[u32; 4]) -> u32 {
 
 pub(crate) fn resolve(c: &Canon, words: &[u32; 4]) -> u32 {
     let key = key_of(words[1], words[2]);
-    #[cfg(feature = "diagnostics")]
-    direct::census_resolve(c, key);
     let named = words[3] & SLOT;
-    if c.holds(named, key) {
+    let hint_valid = c.holds(named, key);
+    #[cfg(feature = "diagnostics")]
+    direct::census_resolve(c, key, named, hint_valid);
+    if hint_valid {
         return named;
     }
     let found = places().map_or(0, |p| p.find(&c.keys, key));
