@@ -118,6 +118,7 @@ fn sync_each() -> bool {
 /// before it are written.
 enum Job {
     Save(PathBuf, String, Vec<u8>),
+    SavePipeline(PathBuf, String, ID3D12PipelineState),
     Flush(mpsc::Sender<()>),
 }
 
@@ -138,6 +139,19 @@ fn store() -> Option<&'static SyncSender<Job>> {
                             Job::Save(path, name, bytes) => {
                                 if let Err(e) = save(&path, &name, &bytes, false) {
                                     tracing::warn!(%e, file = %path.display(), "native pipeline not saved");
+                                }
+                            }
+                            Job::SavePipeline(path, name, pso) => {
+                                // A cloned COM reference keeps the PSO alive until extraction.
+                                if let Ok(blob) = unsafe { pso.GetCachedBlob() } {
+                                    let len = unsafe { blob.GetBufferSize() };
+                                    let ptr = unsafe { blob.GetBufferPointer() };
+                                    if !ptr.is_null() && len > 0 && len <= ORDINARY_MAX_BLOB {
+                                        let data = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+                                        if let Err(e) = save(&path, &name, data, false) {
+                                            tracing::warn!(%e, "host pipeline blob not saved");
+                                        }
+                                    }
                                 }
                             }
                             Job::Flush(done) => {
@@ -227,6 +241,99 @@ pub(super) fn rectangle(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, String>
         std::process::exit(2);
     }
     made
+}
+
+// Independent namespace: ordinary PSOs are not prepared title pipeline IDs.
+const ORDINARY_MAX_BLOB: usize = 64 * 1024 * 1024;
+
+pub(super) fn ordinary_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_BLOBS").as_deref() == Ok("1"))
+}
+
+fn ordinary_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.len() != 32 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    let fingerprint = FINGERPRINT.get_or_init(super::known::fingerprint);
+    Some(dir.join("host-blobs-v1").join(fingerprint).join(&name[..2]).join(format!("{name}.pso")))
+}
+
+fn ordinary_read(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = Vec::new();
+    std::fs::File::open(path).ok()?.take((ORDINARY_MAX_BLOB + 65) as u64)
+        .read_to_end(&mut file).ok()?;
+    if name.len() != 32 || file.len() <= 64 || file.len() > ORDINARY_MAX_BLOB + 64
+        || file[..32] != *name.as_bytes()
+        || file[32..64] != *blake3::hash(&file[64..]).as_bytes()
+    {
+        return None;
+    }
+    Some(file)
+}
+
+pub(super) fn ordinary_pipeline_at(
+    path: &Path,
+    name: &str,
+    create: impl Fn(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if let Some(file) = ordinary_read(path, name) {
+        let bytes = &file[64..];
+        if let Ok(pso) = create(D3D12_CACHED_PIPELINE_STATE {
+            pCachedBlob: bytes.as_ptr().cast(),
+            CachedBlobSizeInBytes: bytes.len(),
+        }) {
+            super::library::LOADED.fetch_add(1, Ordering::Relaxed);
+            return Ok(pso);
+        }
+    }
+    let pso = create(D3D12_CACHED_PIPELINE_STATE::default())?;
+    super::library::MADE.fetch_add(1, Ordering::Relaxed);
+    // Disk or cache extraction failures must never discard a valid live PSO.
+    if !store().is_some_and(|writer| writer.try_send(
+        Job::SavePipeline(path.to_owned(), name.to_owned(), pso.clone())
+    ).is_ok()) {
+        NOT_SAVED.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(pso)
+}
+
+pub(super) fn ordinary_pipeline(
+    name: &str,
+    create: impl Fn(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if let Some(path) = super::library::folder().and_then(|dir| ordinary_path(&dir, name)) {
+        return ordinary_pipeline_at(&path, name, create);
+    }
+    let pso = create(D3D12_CACHED_PIPELINE_STATE::default())?;
+    super::library::MADE.fetch_add(1, Ordering::Relaxed);
+    Ok(pso)
+}
+
+#[cfg(test)]
+mod ordinary_blob_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_blob_roundtrip_rejects_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob.pso");
+        let name = "0123456789abcdef0123456789abcdef";
+        let bytes = b"known test payload";
+        save(&path, name, bytes, false).unwrap();
+        assert_eq!(&ordinary_read(&path, name).unwrap()[64..], bytes);
+        assert!(ordinary_read(&path, "fedcba9876543210fedcba9876543210").is_none());
+        let mut bad = std::fs::read(&path).unwrap();
+        bad[64] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(ordinary_read(&path, name).is_none());
+        std::fs::write(&path, &bad[..63]).unwrap();
+        assert!(ordinary_read(&path, name).is_none());
+        save(&path, name, bytes, false).unwrap();
+        assert_eq!(&ordinary_read(&path, name).unwrap()[64..], bytes);
+    }
 }
 
 pub(super) fn pipeline(
