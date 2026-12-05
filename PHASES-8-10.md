@@ -64,6 +64,9 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Remaining work / blockers: Staging lifecycle, placement, BC mips/tails/array/3D, GPU upload synchronization
 - Next concrete action: Validated ignored-fixture adjustment on [CI 47541154945](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47541154945), audit head 86640ce: exact WARP tests passed; preparation 0.508→0.362 ms (−28.1% paired), total 1.117→20.438 ms (+1729.4% paired, 0/4 wins). Verify actual Staging/PreludeUpload activation, admission and physical net costs; keep CPU fallback. Default off; keep draft until benefit demonstrated.
 
+
+**External AMD validation:** audit branch `audit/phase8-gpu-detile-amd-validation-20261205` head `f596bd40a8f61516922712bce76c7214ccd6b903`, derived from production detile audit `86640ce`. Existing exact prepared-copy fixture now permits explicit physical AMD mode, rejects non-AMD vendor and logs adapter/driver. Existing WARP selection and exact oracle preserved. Compile-only [CI 47544270072](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47544270072) running; no repeated WARP timing. On Windows AMD PowerShell set `$env:VICTORY_GPU_DETILE='1'`, `$env:VICTORY_GPU_DETILE_TEST_AMD='1'`, `Remove-Item Env:VICTORY_D3D12_WARP -ErrorAction SilentlyContinue`, run `cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1`. Record all four paired blocks, exact oracle, adapter and driver; then representative texture workload coverage and net cost before adaptive admission. This fixture is not gameplay nor verified Linux execution. Keep #604 default CPU fallback and draft; no blanket AMD speed assumption.
+
 ## 8.P0.3 — Quant24 GPU decoding
 
 - Status: PUBLISHED
