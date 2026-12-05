@@ -179,7 +179,7 @@ fn direct_cbv_shader(enabled: bool, offset: u32) -> HostShader {
 #[test]
 fn native_root_srv_production_admission() {
     use super::shader::USER_NATIVE_ROOT_SRV;
-    for (enabled,offset,expected) in [(false,0,0),(true,0,1),(true,4096,0)] {
+    for (enabled,offset,expected) in [(false,0,0),(true,0,2),(true,4096,0)] {
         let s=direct_cbv_shader(enabled,offset);
         assert_eq!(s.user_data.iter().filter(|u|u.root==RootType::Other(USER_NATIVE_ROOT_SRV) && u.slot==2).count(),expected);
     }
@@ -219,7 +219,11 @@ fn native_root_srv_exact() {
                     let address=addresses[usize::from(u.slot)-1];
                     ud[u.index as usize]=match u.root {
                         RootType::Other(USER_ROOT_CHUNK)=>root_chunk_words(address)[u.dword as usize],
-                        RootType::Other(USER_NATIVE_ROOT_SRV)=>slot,
+                        RootType::Other(USER_NATIVE_ROOT_SRV)=> {
+                            let [chunk, base] = root_chunk_words(address);
+                            let words = if slot != 0 {[slot, 0]} else {[1 + chunk, base]};
+                            words[u.dword as usize]
+                        },
                         _=>panic!("unexpected ABI {u:?}"),
                     };
                 }

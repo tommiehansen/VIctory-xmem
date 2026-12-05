@@ -10496,6 +10496,20 @@ impl<'a> Lower<'a> {
             && (*offset as u32).checked_add(count * 4).is_some_and(|end| end <= super::shader::NATIVE_ROOT_SRV_BYTES)
         {
             let slot = rp.slot;
+            // In the prepared ABI the binder selects the actual descriptor
+            // and byte base together. Both direct and fallback use the
+            // same raw-load sequence; no per-load control flow or phis.
+            if super::prepared_root_chunks() {
+                let kind = RootType::Other(super::shader::USER_NATIVE_ROOT_SRV);
+                let index = self.host_word(kind, slot, 0);
+                let base = self.host_word(kind, slot, 1);
+                let h = self.s.heap_handle_at(self.cur, index, false, false, (11, 0), true);
+                self.based.insert(h, (base, None));
+                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let index = self.host_word(RootType::Other(super::shader::USER_NATIVE_ROOT_SRV), slot, 0);
             let zero = self.s.m.i32(0);
             let direct = self.s.m.cmp(self.cur, pred::NE, index, zero);

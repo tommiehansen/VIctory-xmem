@@ -2198,11 +2198,31 @@ impl State {
                     }
                 };
                 let mut prepared_root = None::<(u8, [u32; 2])>;
+                let mut native_binding = None::<(u8, [u32; 2])>;
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::{USER_ROOT_ADDRESS, USER_ROOT_CHUNK};
                         if kind == victory_shader::emit::USER_NATIVE_ROOT_SRV {
-                            values[u.index as usize] = self.native_root_srv(list, compute, u.slot);
+                            if victory_shader::emit::prepared_root_chunks() {
+                                let words = match native_binding {
+                                    Some((slot, words)) if slot == u.slot => words,
+                                    _ => {
+                                        let direct = self.native_root_srv(list, compute, u.slot);
+                                        let words = if direct != 0 {
+                                            [direct, 0]
+                                        } else {
+                                            let address = self.root_title_address(list, compute, u.slot, false);
+                                            let [chunk, base] = victory_shader::emit::root_chunk_words(address);
+                                            [victory_shader::emit::records() + chunk, base]
+                                        };
+                                        native_binding = Some((u.slot, words));
+                                        words
+                                    }
+                                };
+                                values[u.index as usize] = words[u.dword as usize & 1];
+                            } else {
+                                values[u.index as usize] = self.native_root_srv(list, compute, u.slot);
+                            }
                             continue;
                         }
                         if kind == USER_ROOT_CHUNK {

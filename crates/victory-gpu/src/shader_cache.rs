@@ -137,7 +137,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"bounded guest global load clusters v3");
         }
         if victory_shader::emit::native_root_srv() {
-            bytes.extend_from_slice(b"native bounded root srv v1");
+            bytes.extend_from_slice(b"native bounded root srv v2 host-selected descriptor and base");
         }
         if victory_shader::emit::prepared_root_chunks() {
             bytes.extend_from_slice(b"prepared root chunk binding v1");

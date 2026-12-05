@@ -105,8 +105,10 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// side copy, before encoding these words. No host VA or global offset
 /// assumption. Native consumers can select the same existing chunk views.
 pub const USER_ROOT_CHUNK: u32 = 0x10B;
-/// A bounded raw SRV of the resolved root's real mirror, or zero to use
-/// the unchanged record-mode path. Only proven static CBV loads consume it.
+/// A bounded raw SRV of the resolved root's real mirror. With prepared
+/// root chunks, dword 0 is the selected SRV (direct or chunk fallback)
+/// and dword 1 its byte base. Otherwise zero selects shader-side fallback.
+/// Only proven static CBV loads consume this ABI.
 pub const USER_NATIVE_ROOT_SRV: u32 = 0x10C;
 pub const NATIVE_ROOT_SRV_BYTES: u32 = 4096;
 
