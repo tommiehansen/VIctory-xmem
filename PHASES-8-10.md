@@ -1,8 +1,8 @@
-# Phases 8–11 optimization ledger
+# Phases 8–12 optimization ledger
 
 Updated 2026-12-05. Goal: sustained 60+ actual native gameplay FPS, RX 9070 XT 1440p / RX 9060 XT 16 GB 1080p, RT on primary, RT off separately. No FG/upscaling/quality loss.
 
-Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VALIDATED → PUBLISHED → READY FOR REVIEW; BLOCKED/REJECTED only with concrete evidence. PUBLISHED means a draft may exist, not completion of the full track. PRODUCTION means code integrated, not verified activation. No track is complete solely from synthetic timing. All 29 tracks retained; shared branches are explicit. No physical AMD gameplay evidence is currently established for these new candidates.
+Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VALIDATED → PUBLISHED → READY FOR REVIEW; BLOCKED/REJECTED only with concrete evidence. PUBLISHED means a draft may exist, not completion of the full track. PRODUCTION means code integrated, not verified activation. No track is complete solely from synthetic timing. All 33 tracks retained; shared branches are explicit. No physical AMD gameplay evidence is currently established for these new candidates.
 
 #429 `b07015e`, #452 `4bd7270` unchanged, mergeable; dependency order HWRT foundation → #429 → #452. [Final CI](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526488261). Do not alter absent concrete new evidence.
 
@@ -13,7 +13,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 8.P0.3 Quant24 GPU decoding | PUBLISHED | [#595](https://github.com/lobomfz/VIctory-xmem/pull/595) |
 | 8.P1.1 Structural shader optimization | PUBLISHED | [#598](https://github.com/lobomfz/VIctory-xmem/pull/598) |
 | 8.P1.2 GPU-resident buffer fills | PROTOTYPE | — |
-| 8.P1.3 HWRT preparation | PUBLISHED | [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) |
+| 8.P1.3 HWRT preparation | READY FOR REVIEW | [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) |
 | 9.P0.1 GPU shader specialization | RESEARCH | — |
 | 9.P0.2 Compute dispatch fusion | PROTOTYPE | — |
 | 9.P0.3 Synchronous memory stalls | RESEARCH | — |
@@ -37,7 +37,12 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 11.P0.6 Graphics, compute and copy scheduling | RESEARCH | — |
 | 11.P1.1 Sparse VRAM allocation | NOT STARTED | — |
 | 11.P1.2 GPU-resident mip streaming | NOT STARTED | — |
-| 11.P1.3 Individual pipeline cache blobs | PRODUCTION CANDIDATE | CI pending |
+| 11.P1.3 Individual pipeline cache blobs | PRODUCTION | CI passed; no benefit yet |
+
+| 12.P0.1 Descriptor-induced register spilling and canonical hints | PROTOTYPE | — |
+| 12.P0.2 Pathological shader execution and redundant iterations | RESEARCH | — |
+| 12.P0.3 Native RDNA execution | RESEARCH | — |
+| 12.P0.4 Event-driven GPU ownership / migration elimination | RESEARCH | — |
 
 ## 8.P0.1 — Parallel list translation
 
@@ -57,7 +62,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Correctness / benchmark: Earlier isolated WARP exact matrix [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417); c8733a4 all-targets diagnostics passed; current [CI 47538748813](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538748813) adds production Prepared calls with real HostList texture-copy, input mutation and drop-before-submit lifetime oracle plus 4 paired prep/end-to-end timing blocks; passed exact WARP output. Median paired preparation -48.6% (0.503→0.256 ms), total WARP +1586.5% (0.981→16.322 ms), 0/4 end-to-end wins. Default CPU retained; adaptive physical placement/net-cost investigation needed.
 - Upstream: [#604](https://github.com/lobomfz/VIctory-xmem/pull/604) (draft; head e0f44c1; mergeability pending/verify)
 - Remaining work / blockers: Staging lifecycle, placement, BC mips/tails/array/3D, GPU upload synchronization
-- Next concrete action: Validate ignored-fixture adjustment on [CI 47541154945](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47541154945), audit head 86640ce; verify actual Staging/PreludeUpload activation, admission and native net costs. Default off; keep draft until benefit demonstrated.
+- Next concrete action: Validated ignored-fixture adjustment on [CI 47541154945](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47541154945), audit head 86640ce: exact WARP tests passed; preparation 0.508→0.362 ms (−28.1% paired), total 1.117→20.438 ms (+1729.4% paired, 0/4 wins). Verify actual Staging/PreludeUpload activation, admission and physical net costs; keep CPU fallback. Default off; keep draft until benefit demonstrated.
 
 ## 8.P0.3 — Quant24 GPU decoding
 
@@ -91,15 +96,15 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## 8.P1.3 — HWRT preparation
 
-- Status: PUBLISHED
+- Status: READY FOR REVIEW
 - Branch / revision: [perf/phase8-rt-geometry-current-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-rt-geometry-current-20261205) / [`2a002f1ca21efbb436fe2af292553b48aa294093`](https://github.com/tommiehansen/VIctory-xmem/commit/2a002f1ca21efbb436fe2af292553b48aa294093)
 - Scope / production activation: Candidate on final #429 b07015e, now retains original Vec full-build layout without additional Arc allocation; allocation-free direct comparisons and no clone for in-place refit, one layout copy for out-of-place; #429/#452 unchanged.
 - Correctness / benchmark: Current [CI 47536751725](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536751725) passed correctness, all-targets and 160 paired blocks. Compact full-build n8/64/256 +1.9/+2.1/-5.6%; refits -69.1/-55.0/-58.8%; mixed 25% refits -24.5/-21.8/-28.8%, 75% -58.7/-47.0/-54.1%, 100% -68.8/-54.6/-59.4% (all 8 blocks win in each refit case). 0% mixed +8.9/+14.7/+5.6% remains a regression.
-- Upstream: [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) draft, explicitly stacked on #429; #452 compatibility pending.
+- Upstream: [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) READY FOR REVIEW; explicitly stacked on #429, #452 compatibility passed; draft removed on GitHub.
 - Remaining work / blockers: Current HWRT stack compatibility, index caching, clamp, staging, remap and feedback; no duplicate #429/#452/#595
-- Next concrete action: [CI 47538596673](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538596673) exact tests passed; paired cost passed. Latest refit -43.4–79.7%; full-build -2.5–+3.2%; mixed 0% -1.9–+0.8%, 25% -18.2–26.9%, 75% -34.0–45.9%, 100% -37.6–53.4% (72/72 refit-containing mixed blocks win). Remaining concrete gate: #452 and #602 both modify hwrt.rs from #429; verify combined stack without altering #429/#452, then promote if compatible.
+- Next concrete action: [CI 47538596673](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538596673) exact tests passed; paired cost passed. Latest refit -43.4–79.7%; full-build -2.5–+3.2%; mixed 0% -1.9–+0.8%, 25% -18.2–26.9%, 75% -34.0–45.9%, 100% -37.6–53.4% (72/72 refit-containing mixed blocks win). Combined #452 gate now passed (see below); maintain dependency ordering and measure cumulative actual frame impact.
 
-- Stack validation: separate integration commit 9291bdb on #452, exact replay of #602 changes; [CI 47540461759](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47540461759) running at fcf944a. Check all correctness and paired benchmarks before readiness. Neither #429 nor #452 modified.
+- Stack validation: separate integration commit 9291bdb on #452, exact replay of #602 changes; [CI 47540461759](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47540461759) passed at fcf944a: exact geometry/refit tests, 12 remap (1 ignored), 18 freed tests, live BLAS remap, all-targets and 160 paired blocks. Refit −55.9–76.3%, full-build −3.9–+2.9%, mixed 0% −6.7–+0.9%, 25% −25.4–27.4%, 75% −43.6–53.6%, 100% −47.6–62.0%. All 104 refit-containing blocks faster. Small build-only +2.8%/+1.1% for n1/n8 repeated; no material mixed-build regression. #602 promoted; neither #429 nor #452 modified.
 
 ## 9.P0.1 — GPU shader specialization
 
@@ -331,15 +336,95 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## 11.P1.3 — Individual pipeline cache blobs
 
-- Status: PRODUCTION CANDIDATE / CI PENDING
+- Status: PRODUCTION / FUNCTIONAL CI PASSED
 - Branch / revision: [perf/phase11-ordinary-pso-blobs-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase11-ordinary-pso-blobs-20261205) / d2b9b372338e6f5f8d0b3bee52bbcd2583e03b22
 - Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); pipeline/blobs.rs (1a9d2d6), both projects GPLv3. Design inspiration only; existing XMEM cache reused.
 - Scope / production activation: VICTORY_PIPELINE_BLOBS=1 opt-in ordinary host PSO path. Separate host fingerprint namespace; bounded validated blobs; existing async writer extracts cached blobs off caller path; corrupt/missing/refused cache falls back to fresh PSO, best-effort persistence; existing prepared title cache and default monolithic path unchanged.
-- Correctness / benchmark: New pure roundtrip/corruption test and native D3D12 PSO create/restore/corruption fallback fixture with 8 ABBA/BAAB paired driver creation blocks. [CI 47541125230](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47541125230) running; no verified benefit yet. CNF historical 5.35 GB/79 s serialization not XMEM evidence.
-- Upstream: not published; await functional CI.
+- Correctness / benchmark: New pure roundtrip/corruption test and native D3D12 PSO create/restore/corruption fallback fixture with 8 ABBA/BAAB paired driver creation blocks. [CI 47541125230](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47541125230) passed: roundtrip and corruption fallback exact fixture; eight paired driver creation blocks 1.725→4.975 us medians (+184.8% paired; 0/8 wins), WARP. No verified benefit yet; no upstream publication for this lower-priority candidate. CNF historical 5.35 GB/79 s serialization not XMEM evidence.
+- Upstream: not published; cached creation regressed, no demonstrated net serialization benefit.
 - Remaining work / blockers: Actual compile and native creation gate, cached vs uncached net costs including filesystem and serialization, concurrency/retained PSOs, real production activation and AMD driver coverage.
 - Next concrete action: Read CI, correct failures; publish functional draft; measure full library vs per-PSO end-to-end cold and warm cost, default fallback and exact dispatch output.
 
+
+## 12.P0.1 — Descriptor-induced register spilling and canonical hints
+
+- Status: PROTOTYPE
+- Branch / revision: perf/phase12-canonical-slot-hint-20261205 / `6b65fb4237235f5f98238a2fc24ce0d3ffee09e1`
+- Scope / production activation: Sixth arm in existing Phase 10 lookup fixture: masked hint, exact full key (ID + generation) and nonzero key, fallback to carried cuckoo lookup, immutable 8 MiB slot-key table; independent per-slot and dependent-chain oracles, stale/zero/invalid/retained-generation cases. Actual CPU resolver hint decision census extends existing direct-index diagnostics. No live GPU hint path yet.
+- Correctness / benchmark: [CI 47542038788](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47542038788) Quick/Standard queued (640/1280 exact timed rows, 12 per-slot oracle rows, 16/32 snapshot-prep rows). [Homecoming OVERNIGHT](https://github.com/ChainedTears/Homecoming/blob/main/docs/OVERNIGHT.md#L699-L740): SGPR spilling in 921/2512 compute, 874/2113 pixel, 221/1722 mesh; ~318 pre-schedule SGPR vs console 106; 12,771/~80k spill instructions in one program. NIR CSE combines descriptor loads, ACO does not rematerialize them; disabling NIR LICM did not reduce spills. [#329](https://github.com/lobomfz/VIctory-xmem/pull/329) reports 37% of scalar ALU frame-wide for record resolution, not 37% of frame time.
+- Upstream: not published
+- Remaining work / blockers: 10.P0.1/#601, 10.P0.2, 10.P1.3, 11.P0.3, 8.P1.1/#598; immutable benchmark is not proof of coherent publication. Canon::holds uses CPU-only AtomicU64 keys; GPU table must publish only after descriptor readiness, use complete key and fence-protected slot retirement, account for rest/reuse and failed cuckoo insertion. No arbitrary live key reuse. GPU hit rate and NIR/ACO stats not available.
+- Next concrete action: Read new CI. Compare mode 5 to carried, direct and resolved; capture CPU hint counts (not GPU rates). Design fence-held slot-key snapshots/shared prepared table first; prototype guarded GPU lookup only after visibility proof. Measure actual NIR/ACO rematerialization, SGPR/VGPR and spills on same shader corpus; do not extend LICM live ranges blindly.
+
+## 12.P0.2 — Pathological shader execution and redundant iterations
+
+- Status: RESEARCH
+- Branch / revision: —
+- Scope / production activation: Inspected XMEM lower.rs iteration_limit (128 pixel, 256 vertex/mesh, 4096 compute) and resource.rs waterfall_shape (single self-loop with two predecessors, retry mask/EXEC proof). Existing caps unchanged.
+- Correctness / benchmark: Source documents prior seconds-long bad loops and GPU resets; current distribution not measured. No new performance or correctness claim.
+- Upstream: not published
+- Remaining work / blockers: #20/#531 and existing LOOP_PROBE; distinguish genuine long loops from wrong memory, stale bindings and masks; no cap reduction, dropped work or quality shortcuts.
+- Next concrete action: Read actual probe and #20/#531, correlate hash + stage + loop site with missing memory and timestamp data; instrument unsupported multi-block/nested waterfalls and confirm exact outputs before transformation.
+
+## 12.P0.3 — Native RDNA execution
+
+- Status: RESEARCH
+- Branch / revision: —
+- Scope / production activation: Read entire Homecoming NATIVE-CS.md including evening progress, rdna3.py, resolve.py, pack.py, test/run.sh, native_cs_census.rs and Mesa patch. Evening implementation uses translated stub + native marker and resolves descriptors in shader, not original per-dispatch-copy plan. Dynamic bindless support was required for second program; older static-only claim superseded.
+- Correctness / benchmark: [Native CS](https://github.com/ChainedTears/Homecoming/blob/main/docs/NATIVE-CS.md): 2664/2682 mechanically assembled gfx1151, 81.9% of profiled compute time; two real shaders ~10%/~21% faster, ~4% compute coverage, no FPS gain; residual ULP differences. External gfx1151, not GFX11/GFX12. No XMEM implementation yet.
+- Upstream: not published
+- Remaining work / blockers: 12.P0.1, 10.P0.1, 9.P1.2; ISA encoding/hazards, descriptor format/stride, root ABI, exact fallback and cache separation, float mode, GPU reset risks; check license and source provenance. No game-derived binaries/assets published.
+- Next concrete action: Start synthetic compute on GFX11 then GFX12 with explicit allowlist, actual hazard and ABI tests; driver/native binary validation; exact integer outputs and justified FP tolerance; prepared descriptors to reduce resolver cost. Profile broad coverage before scale.
+
+## 12.P0.4 — Event-driven GPU ownership / migration elimination
+
+- Status: RESEARCH
+- Branch / revision: —
+- Scope / production activation: Link existing 11.P0.1/2, 11.P1.1/2, 9.P0.3/4, 8.P1.2, 9.P1.2; narrow heavily used resource family first. Existing CNF reference design and XMEM residency paths remain intact.
+- Correctness / benchmark: [#596](https://github.com/lobomfz/VIctory-xmem/pull/596) external patched RX9070XT RT-on 4K FSR performance: 82% promoted pages touch-demote, 76ms max root-reservation hold, 34.3→5.1 moves/frame, 25.63→27.04 FPS, 1% lows 6.77→8.95. Split alone neutral; sticky gate primary, median GPU busy unchanged. Not native-target measurement or proof of new XMEM architecture.
+- Upstream: not published
+- Remaining work / blockers: #596/#552/#303/#356/#368, CNF heapfeed/pager/pieces/streamed/bufobj; missed write notification, aliasing, immutable upload/fence lifetime, VRAM budget and RADV unified memory. Avoid duplicate residency policy.
+- Next concrete action: Map resource write/ownership transitions and add independent missing-write oracle; begin with immutable geometry or GPU-owned fill, compare cumulative sticky baseline with actual migrations, critical waits, VRAM and exact output.
+
+## Priority and critical-path evidence (2026-12-05)
+
+Tier A: breakthrough architecture and GPU-heavy transformations; Tier B: valuable existing production candidates; Tier C: conditional/lower expected impact, not abandoned. Effort is qualitative remaining-work estimate, not a deadline. Coverage and savings are unknown unless measured for the actual target; fixture deltas are not frame savings and overlapping tracks are not additive. At 23 FPS, 60 FPS requires 43.48→16.67 ms (26.81 ms saved). Do not promise 20–40 FPS without cumulative actual target data. Homecoming's async/barrier controls (28.9 vs 28.6 FPS; 1397→648 barriers without measurable gain) are research constraints from supplied brief; verify before repeating under a different hypothesis.
+
+| Track | Tier | Critical-path coverage evidence | Maximum plausible frame saving | Remaining effort | Measured net result (scope) | Evidence quality |
+|---|---|---|---|---|---|---|
+| 8.P0.1 | B | Unknown title eligible list frequency | Unknown; 0.449 ms saved per 4096-draw fixture, not per frame | Medium | CPU translation −19.6%; WARP submit −4.3% | Native fixture |
+| 8.P0.2 | B | Unknown eligible texture uploads/overlap | Unknown; WARP net regression | Medium | Prep −28.1%, WARP total +1729.4% | Exact software |
+| 8.P0.3 | B | Unknown quant24 BLAS frequency/size | Unknown; 2.15 ms saved per 1 MiB isolated mapped-read fixture, not per frame | Medium | Read −59–63%; net BLAS unknown | CPU/WARP |
+| 8.P1.1 | B | Unknown hot-loop coverage; Homecoming LICM negative | Unknown; 0.032 ms in WARP fixture | High | LICM −1.23% paired WARP | Exact software |
+| 8.P1.2 | B | Unknown GPU-owned fill frequency | Unknown | Medium | Planner only | Prototype |
+| 8.P1.3 | B | Unknown refit frequency | Unknown; fixture not frame | Medium | Refits −55.9–76.3% on combined stack | Native CPU |
+| 9.P0.1 | A | No XMEM hot PSO capture | Unknown | High | Profiler only | Instrumentation |
+| 9.P0.2 | C | No recurring compatible dispatch coverage | Unknown | High | 128→1 synthetic; mixed timing | Exact software |
+| 9.P0.3 | A | #596 external migration stalls; overlap with 12.P0.4 | Unknown for XMEM; no additive estimate | High | No independent net measurement | External gameplay |
+| 9.P0.4 | A | Unknown GPU-local eligible working set | Unknown | High | Exact placement fixture only | Software |
+| 9.P1.1 | C | Historical compatible full-state matches 0–1%, verify | Unknown; conditional | High | No independent measurement | Research |
+| 9.P1.2 | A | Unknown real shader address eligibility | Unknown | High | #467 CPU −12.45%; not GPU time | CPU + scoped Vulkan |
+| 9.P1.3 | C | Homecoming async 28.9 vs 28.6 FPS; no broad hypothesis | Unknown; no measured meaningful improvement | High | No XMEM overlap evidence | External |
+| 10.P0.1 | A | #329 identifies descriptor resolution; #601 production coverage unknown | Unknown; 40.1 ms saved in bulk WARP fixture not frame | High | 59.321→19.220 ms WARP lookup, production net unknown | Exact software |
+| 10.P0.2 | A | CPU direct census only; linked 12.P0.1 | Unknown | High | Clean −41%; mixed divergent +2–3.8% | Software |
+| 10.P0.3 | A | Hot shader distribution missing for XMEM | Unknown | High | No net improvement measured | Research |
+| 10.P0.4 | A | Mesh occupancy potential; actual coverage unknown | Unknown | High | Structural counts, mesh GPU execution skipped | IR |
+| 10.P1.1 | A | Unknown producer/consumer opportunity and driver DCE | Unknown | High | None | Research |
+| 10.P1.2 | A | Unknown safe pixel family coverage | Unknown | High | None | Research |
+| 10.P1.3 | A | Unknown metadata locality | Unknown | High | Placement fixture only | Software |
+| 11.P0.1 | A | #596 external CPU/GPU ownership evidence; actual resource coverage missing | Unknown; overlap 12.P0.4 | High | None in XMEM | Source research |
+| 11.P0.2 | A | External pager architecture; XMEM coverage missing | Unknown; overlap 12.P0.4 | High | None | Source research |
+| 11.P0.3 | A | Prepared table overlap #601 | Unknown; no additive estimate | High | See #601 | Source research |
+| 11.P0.4 | A | Native RT sizing; title coverage unknown | Unknown | High | None | Research |
+| 11.P0.5 | A | Shader replacement corpus not audited | Unknown | High | None | Research |
+| 11.P0.6 | C | Homecoming async near-neutral; independent transfers still conditional | Unknown | High | None | Source research |
+| 11.P1.1 | A | Sparse working set coverage unknown | Unknown; overlap 12.P0.4 | High | None | Research |
+| 11.P1.2 | A | Unknown immutable mip reuse/traffic | Unknown; overlap 12.P0.4 | High | None | Research |
+| 11.P1.3 | C | Startup/cache stalls only; steady-state coverage unknown | Unknown; no demonstrated saving | Medium | WARP cached create +184.8% | Native software |
+| 12.P0.1 | A | Homecoming spill counts, #329 37% scalar ALU; not frame share | Unknown; 16% instructions in one expensive shader are spill traffic, not time | High | New fixture/census CI pending | #329 external physical + source; new prototype |
+| 12.P0.2 | A | Historic seconds-long loops; current frequencies unknown | Unknown | High | None | Source research |
+| 12.P0.3 | A | 81.9% external profiled compute time mechanically assemblable; not runtime coverage | Unknown; two shaders ~4% compute × 10–21% speedup, no overall FPS gain | Very high | External −10%/−21% per shader, FPS flat | External physical gfx1151 |
+| 12.P0.4 | A | #596 external slow-frame root-lock contribution; 82% touch-backs | Unknown; external 25.63→27.04 FPS implies ~2.03 ms reciprocal mean interval difference, not isolated architecture gain | Very high | External +1.41 FPS, 1% low +2.18 FPS | External gameplay, non-native setup |
 
 ## Maintenance
 
@@ -348,3 +433,5 @@ Audit all upstream/fork open PRs, newer CI jobs and actual logs; immediately pub
 2026-12-05 live audit: 43 open upstream PRs (8 drafts), 8 open fork PRs (all drafts) returned by author-filtered search. #585 external review identifies unconditional scheduling, stale title, threshold fixture mismatch and no repeatable gain; investigate and retain draft. #602 latest results remove major build-only regression; #595 isolated read gain not yet net BLAS proof. CNF source LICENSE is GPLv3; confirm XMEM compatibility and attribution before any source reuse. No source copying or gameplay gain claimed. Phase 11 overlaps explicitly with existing tracks, and no existing track is retired.
 
 2026-12-05 follow-up: #585 head cf961138 now opt-in VICTORY_REFRESH_PRIORITY=1 with actual 4 MiB predicate and corrected fixture, title/body and Kal0s response. [CI 47540548290](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47540548290) running; no repeatable gain established, retain draft. #595/#602 descriptions updated with completed evidence; readiness blocked by net BLAS/stack validation respectively. Hourly monitoring updated to all 29 tracks. #604 created as draft; audit and publication branch separate. Four new CI runs confirmed in progress; no completion asserted.
+
+2026-12-05 Phase 12 update: #602 now ready on GitHub; combined #452 CI passed. #585 threshold/parity/all-targets pass; paired dominant −1.58% (6/8), balanced −4.73% (8/8), clean −0.29% (5/8); retain draft until real copy evidence. #604 exact WARP and cost results updated on PR; substantial net regression retained explicitly. PSO cache functional CI passes but cached creation slower in WARP; Tier C, no publication yet. Canonical hint benchmark and diagnostic CPU hit census branch created without changing existing #601 or Phase10 branches. All 33 tracks retained; no upstream merge. Benchmark cumulative compatible revisions, separately RT on/off, and prepare external AMD tests without game assets. Use physical AMD evidence where available, not as blanket readiness gate.
