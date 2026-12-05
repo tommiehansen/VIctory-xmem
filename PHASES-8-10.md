@@ -74,6 +74,9 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Remaining work / blockers: #429/#452/HWRT stack, FMA/subnormal on AMD, staging costs
 - Next concrete action: Read current CI; preserve failed-read fallback, benchmark decode + BLAS cost and activation, check #452 compatibility.
 
+
+**2026-12-05 follow-up:** Exact Quant24 production patch replayed onto verified #429/#452/#602 stack: `audit/phase8-quant24-full-hwrt-stack-20261205`, `8e3a40a13e21b9d8086fe63a774ccdec69dd40aa`, [CI 47543601838](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47543601838) running. #595 draft; dependencies unchanged. Next: verify nonzero combined test coverage, then paired RT-on BLAS prep/build totals and activation on identical route, separate diagnostic and uninstrumented runs.
+
 ## 8.P1.1 — Structural shader optimization
 
 - Status: PUBLISHED
@@ -185,6 +188,9 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Upstream: [#601](https://github.com/lobomfz/VIctory-xmem/pull/601) (draft)
 - Remaining work / blockers: Production output/lifetime/late update/fallback and root-signature validation; true submission snapshot not yet generalized
 - Next concrete action: Verify actual HostList root binding activation and net cost, late updates, fallback, descriptor exhaustion and flight reuse; draft #601 retained.
+
+
+**2026-12-05 follow-up:** #601 head `20f151ba3f4455267b4b3b06edd7431da3f7508e`, `perf/phase10-resolved-production-20261205`: reuse pinned same-epoch read-only non-indexed table/slot on exact scan match, otherwise original path. CPU census measures recorded root bindings and record_tables time, not GPU execution. [CI 47543359927](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47543359927) passed lowering, nine exact WARP shader output arms, key validation, fence-held allocator, all-targets compile; hardware unavailable. Draft blocker/next action: actual title binding coverage, concurrent submission/later updates and paired net production cost.
 
 ## 10.P0.2 — Direct descriptor indexing
 
@@ -346,6 +352,9 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Next concrete action: Read CI, correct failures; publish functional draft; measure full library vs per-PSO end-to-end cold and warm cost, default fallback and exact dispatch output.
 
 
+
+**2026-12-05 follow-up:** Parked: preserve branch and evidence; no new work absent materially better steady-state hypothesis.
+
 ## 12.P0.1 — Descriptor-induced register spilling and canonical hints
 
 - Status: PROTOTYPE
@@ -355,6 +364,9 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Upstream: not published
 - Remaining work / blockers: 10.P0.1/#601, 10.P0.2, 10.P1.3, 11.P0.3, 8.P1.1/#598; immutable benchmark is not proof of coherent publication. Canon::holds uses CPU-only AtomicU64 keys; GPU table must publish only after descriptor readiness, use complete key and fence-protected slot retirement, account for rest/reuse and failed cuckoo insertion. No arbitrary live key reuse. GPU hit rate and NIR/ACO stats not available.
 - Next concrete action: Read new CI. Compare mode 5 to carried, direct and resolved; capture CPU hint counts (not GPU rates). Design fence-held slot-key snapshots/shared prepared table first; prototype guarded GPU lookup only after visibility proof. Measure actual NIR/ACO rematerialization, SGPR/VGPR and spills on same shader corpus; do not extend LICM live ranges blindly.
+
+
+**2026-12-05 follow-up:** [CI 47542038788](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47542038788) Quick 640 timed rows/160 paired blocks; Standard 1280/320. Six lookup methods; all 96 snapshot-versus-carried blocks improved. Standard 16-step uniform/clean divergent/mixed divergent paired delta: carried vs hash +1.6/+2.3/+1.8%; direct vs carried −20.2/−36.4/+8.5%; snapshot −47.9/−62.8/−62.9%; packed −19.4/−36.4/+10.7%; hint −18.3/−36.5/+9.8%. Quick hint 16-step clean uniform/divergent −17.25/−28.8%, mixed −0.93/+9.39%. Mixed valid hints 56.25% of keys, packed 50%, clean 100%; not GPU wave-weighted hits. Standard snapshot prep medians 0.5782/0.48475 ms (clean/mixed), Quick 33/26.55 us. Generic live-key hints parked pending actual hit coverage/divergence/break-even; prioritize #601 prepared snapshots and GPU-local metadata. Next: matched final ACO ISA, SGPR/VGPR allocations and spill traffic; no driver rematerialization patch yet.
 
 ## 12.P0.2 — Pathological shader execution and redundant iterations
 
@@ -366,6 +378,9 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Remaining work / blockers: #20/#531 and existing LOOP_PROBE; distinguish genuine long loops from wrong memory, stale bindings and masks; no cap reduction, dropped work or quality shortcuts.
 - Next concrete action: Read actual probe and #20/#531, correlate hash + stage + loop site with missing memory and timestamp data; instrument unsupported multi-block/nested waterfalls and confirm exact outputs before transformation.
 
+
+**2026-12-05 follow-up:** Production diagnostic branch `perf/phase12-loop-iteration-diagnostics-20261205`, `91f5f8cf0f199fad26597d7faee26e7fc179d68f`: selected shader hash, latch thresholds 16/64/256/1024/4096, missing-resource count and timestamped direct/indirect dispatches; original exit and cap unchanged. Shared counter deltas are not isolated dispatch histograms. [CI 47543116410](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47543116410) passed layout test and diagnostic/non-diagnostic compile; external DXIL-folder probe ignored, no execution proof. Not yet upstream. Next: capture a1b20bc47e3c9597/e8c962358d862e3f from #20, verify counters/timestamps, fix root cause without cap reduction.
+
 ## 12.P0.3 — Native RDNA execution
 
 - Status: RESEARCH
@@ -376,6 +391,9 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Remaining work / blockers: 12.P0.1, 10.P0.1, 9.P1.2; ISA encoding/hazards, descriptor format/stride, root ABI, exact fallback and cache separation, float mode, GPU reset risks; check license and source provenance. No game-derived binaries/assets published.
 - Next concrete action: Start synthetic compute on GFX11 then GFX12 with explicit allowlist, actual hazard and ABI tests; driver/native binary validation; exact integer outputs and justified FP tolerance; prepared descriptors to reduce resolver cost. Profile broad coverage before scale.
 
+
+**2026-12-05 follow-up:** Reviewed Homecoming rdna3.py/pack.py and GPLv3 license; assembler targets gfx1151. No GFX11/GFX12 execution implementation yet. Next: safe allowlisted GFX11 encoding/ABI prototype, explicit hazards and descriptor binding validation, architecture gate and translated fallback; then separate GFX12 verification. No source assets copied.
+
 ## 12.P0.4 — Event-driven GPU ownership / migration elimination
 
 - Status: RESEARCH
@@ -385,6 +403,21 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Upstream: not published
 - Remaining work / blockers: #596/#552/#303/#356/#368, CNF heapfeed/pager/pieces/streamed/bufobj; missed write notification, aliasing, immutable upload/fence lifetime, VRAM budget and RADV unified memory. Avoid duplicate residency policy.
 - Next concrete action: Map resource write/ownership transitions and add independent missing-write oracle; begin with immutable geometry or GPU-owned fill, compare cumulative sticky baseline with actual migrations, critical waits, VRAM and exact output.
+
+
+**2026-12-05 follow-up:** Reviewed CNF stock-original heapfeed/pager/pieces/streamed/bufobj; placement, unlock/release and immutable generations need title-specific proof. XMEM watch::stream_completed is an existing real notification from storage and xmem page writes. shadow update_free uses write watch and sampled refresh_check; nothing_new skips need independent missed-update oracle. Next: instrument storage-fed read-only geometry, prove allocation/generation/release/alias behavior before GPU-only ownership; coordinate #596/#552/#303/#356/#368. No production ownership change yet.
+
+## ACTIVE BREAKTHROUGH QUEUE
+
+All 33 tracks and A/B/C tier classifications remain. Concentrate most new implementation effort on these three workstreams; continue near-complete independent PRs while CI runs.
+
+| Workstream | Independently actionable milestones |
+|---|---|
+| A — Descriptor architecture / register pressure | A1: #601 production activation, concurrent leases, late-update oracle and paired net cost. A2: extend prepared tables/GPU-local metadata for validated cases; generic hint rollout parked pending break-even. A3: capture final RADV/ACO ISA on matched target shaders; implement and measure selective rematerialization/live-range reduction. |
+| B — Native RDNA / pathological shaders | B1: execute new loop diagnostics on affected shaders and validate counter/timestamp accuracy. B2: fix incorrect termination/stale resources/waterfalls without lowering caps. B3: GFX11 allowlisted native compute, ABI, hazards, descriptor preparation, exact output and fallback; GFX12 independently validated, expand by actual GPU time. |
+| C — Event-driven GPU ownership | C1: use existing storage completion events to audit missed writes on streamed read-only geometry. C2: validate explicit generation, alias, release and fence tracking before immutable GPU-local placement. C3: eliminate proven redundant refresh/readback/migration and measure real critical path. |
+
+Acceptance: actual activation, independent correctness, representative coverage, paired net CPU/GPU cost, measured frame-time contribution where available. Cumulative compatible-stack validation at native 1440p RX9070XT and native 1080p RX9060XT 16GB, RT on/off separately; no upscaling/frame generation or quality reduction. Physical hardware not blanket PR readiness gate. No upstream merges. Park repeatedly unprofitable hypotheses. No invented measurements.
 
 ## Priority and critical-path evidence (2026-12-05)
 
@@ -421,7 +454,7 @@ Tier A: breakthrough architecture and GPU-heavy transformations; Tier B: valuabl
 | 11.P1.1 | A | Sparse working set coverage unknown | Unknown; overlap 12.P0.4 | High | None | Research |
 | 11.P1.2 | A | Unknown immutable mip reuse/traffic | Unknown; overlap 12.P0.4 | High | None | Research |
 | 11.P1.3 | C | Startup/cache stalls only; steady-state coverage unknown | Unknown; no demonstrated saving | Medium | WARP cached create +184.8% | Native software |
-| 12.P0.1 | A | Homecoming spill counts, #329 37% scalar ALU; not frame share | Unknown; 16% instructions in one expensive shader are spill traffic, not time | High | New fixture/census CI pending | #329 external physical + source; new prototype |
+| 12.P0.1 | A | Homecoming spill counts, #329 37% scalar ALU; not frame share | Unknown; 16% instructions in one expensive shader are spill traffic, not time | High | Snapshot −62.9% mixed divergent; hint +9.8% | Exact WARP lookup + external #329 |
 | 12.P0.2 | A | Historic seconds-long loops; current frequencies unknown | Unknown | High | None | Source research |
 | 12.P0.3 | A | 81.9% external profiled compute time mechanically assemblable; not runtime coverage | Unknown; two shaders ~4% compute × 10–21% speedup, no overall FPS gain | Very high | External −10%/−21% per shader, FPS flat | External physical gfx1151 |
 | 12.P0.4 | A | #596 external slow-frame root-lock contribution; 82% touch-backs | Unknown; external 25.63→27.04 FPS implies ~2.03 ms reciprocal mean interval difference, not isolated architecture gain | Very high | External +1.41 FPS, 1% low +2.18 FPS | External gameplay, non-native setup |
@@ -435,3 +468,5 @@ Audit all upstream/fork open PRs, newer CI jobs and actual logs; immediately pub
 2026-12-05 follow-up: #585 head cf961138 now opt-in VICTORY_REFRESH_PRIORITY=1 with actual 4 MiB predicate and corrected fixture, title/body and Kal0s response. [CI 47540548290](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47540548290) running; no repeatable gain established, retain draft. #595/#602 descriptions updated with completed evidence; readiness blocked by net BLAS/stack validation respectively. Hourly monitoring updated to all 29 tracks. #604 created as draft; audit and publication branch separate. Four new CI runs confirmed in progress; no completion asserted.
 
 2026-12-05 Phase 12 update: #602 now ready on GitHub; combined #452 CI passed. #585 threshold/parity/all-targets pass; paired dominant −1.58% (6/8), balanced −4.73% (8/8), clean −0.29% (5/8); retain draft until real copy evidence. #604 exact WARP and cost results updated on PR; substantial net regression retained explicitly. PSO cache functional CI passes but cached creation slower in WARP; Tier C, no publication yet. Canonical hint benchmark and diagnostic CPU hit census branch created without changing existing #601 or Phase10 branches. All 33 tracks retained; no upstream merge. Benchmark cumulative compatible revisions, separately RT on/off, and prepare external AMD tests without game assets. Use physical AMD evidence where available, not as blanket readiness gate.
+
+2026-12-05 active queue audit: 44 upstream open PRs (8 drafts), 8 fork open drafts. Reviewed recent workflow listings and priority PRs; no newly qualifying draft found. #602/#467/#469 already ready; #429/#452 unchanged. #601 new production code passes CI; #595 full stack audit launched; loop diagnostics compile/layout passed. #604 external AMD testing, #585 actual copy scheduling, #598 structural transformations, whole-corpus #467 and GPU #469 validation remain open. No new gameplay or physical AMD measurement. Latest audit not exhaustive historical review.
