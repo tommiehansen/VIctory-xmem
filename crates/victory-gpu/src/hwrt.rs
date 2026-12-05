@@ -5186,7 +5186,7 @@ struct NamedBlasTable {
 type CachedBlasTable = remap::TableCache<TablePiece, BlasRefs>;
 
 /// The indirect arguments of a TLAS's instance remap ([`REMAP_HLSL`]): the
-/// table's address (root SRV `t1`), its mask (root constant 1), the groups.
+/// mask (root constant 1), table address (root SRV `t1`), then groups.
 const REMAP_ARGS: u64 = 24;
 
 struct RemapBuf {
@@ -6634,15 +6634,9 @@ impl HwRtManager {
         };
         #[cfg(test)]
         eprintln!("QUANT24_STAGE manager_tlas_floor_ready bytes={tlas_floor}");
-        // The remap's indirect command: the table, its mask, the dispatch.
+        // The remap's indirect command: mask, table, dispatch. Root constants precede the SRV for WARP compatibility.
         let remap_sig = {
             let args = [
-                D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
-                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                        ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 2 },
-                    },
-                },
                 D3D12_INDIRECT_ARGUMENT_DESC {
                     Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
                     Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
@@ -6651,6 +6645,12 @@ impl HwRtManager {
                             DestOffsetIn32BitValues: 1,
                             Num32BitValuesToSet: 1,
                         },
+                    },
+                },
+                D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 2 },
                     },
                 },
                 D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
@@ -8251,8 +8251,8 @@ impl HwRtManager {
                 // SAFETY: `args` is the remap's `REMAP_ARGS` bytes of upload
                 // memory, kept while this list is active and not yet completed
                 // in a prior submission (`bind_no_wait` guards `self.number`).
-                args.0.cast::<u64>().write_unaligned(gpu_va);
-                args.0.add(8).cast::<u32>().write_unaligned(mask);
+                args.0.cast::<u32>().write_unaligned(mask);
+                args.0.add(4).cast::<u64>().write_unaligned(gpu_va);
             },
             retire,
             retire,
@@ -9417,8 +9417,8 @@ impl HwRtManager {
             // SAFETY: `scratch_at` gave `REMAP_ARGS` writable bytes; a live
             // resource.
             unsafe {
-                args_ptr.cast::<u64>().write_unaligned(self.zero_table.GetGPUVirtualAddress());
-                args_ptr.add(8).cast::<u32>().write_unaligned(4095);
+                args_ptr.cast::<u32>().write_unaligned(4095);
+                args_ptr.add(4).cast::<u64>().write_unaligned(self.zero_table.GetGPUVirtualAddress());
                 args_ptr.add(12).cast::<[u32; 3]>().write_unaligned([x, y, 1]);
             }
 
