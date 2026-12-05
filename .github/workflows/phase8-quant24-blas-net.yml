@@ -41,7 +41,11 @@ jobs:
             min-vertices: "4096"
           - empty-sentinel: "1"
             min-vertices: "16384"
+          - empty-sentinel: "1"
+            min-vertices: "16384"
+            verify-inputs: "1"
     env:
+      VICTORY_QUANT24_VERIFY_INPUTS: ${{ matrix.verify-inputs }}
       VICTORY_QUANT24_MASKED_EMPTY_TLAS: ${{ matrix.empty-sentinel }}
       VICTORY_HW_RT_QUANT24_MIN_VERTICES: ${{ matrix.min-vertices }}
       VICTORY_QUANT24_REQUIRE_DXR: "1"
@@ -64,9 +68,14 @@ jobs:
           grep -Eq 'test result: ok\. 1 passed' quant24-net.txt
           if grep -q QUANT24_BLAS_NOT_RUN quant24-net.txt; then exit 1; fi
           grep -q 'QUANT24_EMPTY_TLAS_EXACT 24 rays' quant24-net.txt
-          test "$(grep -c 'QUANT24_BLAS_EXACT refits=' quant24-net.txt)" = 96
+          if [ "$VICTORY_QUANT24_VERIFY_INPUTS" = "1" ]; then
+            grep -q QUANT24_CPU_STAGE_EXACT quant24-net.txt
+            test "$(grep -c 'QUANT24_BLAS_EXACT refits=' quant24-net.txt)" = 12
+          else
+            test "$(grep -c 'QUANT24_BLAS_EXACT refits=' quant24-net.txt)" = 96
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: quant24-net-${{ matrix.empty-sentinel }}-${{ matrix.min-vertices }}
+          name: quant24-net-${{ matrix.empty-sentinel }}-${{ matrix.min-vertices }}-${{ matrix.verify-inputs || 'normal' }}
           path: quant24-net.txt

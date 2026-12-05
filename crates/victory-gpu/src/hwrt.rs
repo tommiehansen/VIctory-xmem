@@ -8665,6 +8665,8 @@ impl HwRtManager {
             };
             // SAFETY: `scratch_at` gave `bytes.len()` writable bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+            #[cfg(test)]
+            quant24_bench::capture_cpu_stage(list, &buf, at, &bytes);
             // SAFETY: a live upload buffer the list holds.
             (unsafe { buf.GetGPUVirtualAddress() }) + at
         } else {

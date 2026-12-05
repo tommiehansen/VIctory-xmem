@@ -7,6 +7,37 @@ thread_local! {
     pub(super) static FORCE_CPU: Cell<bool> = const { Cell::new(false) };
 }
 
+// Instrumented diagnostic only; exclude this arm from net timing comparisons.
+thread_local! {
+    static CPU_STAGE: std::cell::RefCell<Vec<(ID3D12Resource, Vec<u8>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+fn verify_inputs_on() -> bool {
+    std::env::var_os("VICTORY_QUANT24_VERIFY_INPUTS").is_some_and(|v| v == "1")
+}
+pub(super) fn capture_cpu_stage(list: &HostList, src: &ID3D12Resource, at: u64, bytes: &[u8]) {
+    if !verify_inputs_on() { return; }
+    let back = host().unwrap().read_back_buffer(bytes.len() as u64).unwrap();
+    list.keep(&back);
+    let l = list4(list).unwrap();
+    unsafe { l.CopyBufferRegion(&back, 0, src, at, bytes.len() as u64); }
+    CPU_STAGE.with(|v| v.borrow_mut().push((back, bytes.to_vec())));
+}
+fn verify_cpu_stage() {
+    CPU_STAGE.with(|v| {
+        for (back, expected) in v.borrow_mut().drain(..) {
+            let mut data = std::ptr::null_mut();
+            unsafe { back.Map(0, None, Some(&mut data)).unwrap(); }
+            assert!(!data.is_null());
+            let got = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), expected.len()) };
+            let mismatch = got.iter().zip(&expected).position(|(a,b)| a != b);
+            unsafe { back.Unmap(0,None); }
+            assert_eq!(mismatch, None, "CPU fallback staging bytes differ");
+            eprintln!("QUANT24_CPU_STAGE_EXACT bytes={}", expected.len());
+        }
+    });
+}
+
 const N: usize = 8;
 const VERTICES: [u32; N] = [3, 768, 3072, 12288, 768, 3072, 12288, 49152];
 const ORACLE: &str = r#"
@@ -175,7 +206,7 @@ fn quant24_production_blas_net() {
     println!("QUANT24_MIN_VERTICES {}",quant24_min_vertices());
     let input: Vec<_> = VERTICES.iter().map(|&n| packed(n,8)).collect();
     let updated: Vec<_> = VERTICES.iter().map(|&n| packed(n,16)).collect();
-    let blocks = if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {8};
+    let blocks = if verify_inputs_on() { 1 } else if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {8};
     for refits in [0usize,4,8] {
         let run = |gpu: bool| {
             eprintln!("QUANT24_STAGE arm gpu={gpu} refits={refits}");
@@ -198,7 +229,7 @@ fn quant24_production_blas_net() {
             let mut bound = false;
             if refits > 0 {
                 mgr.execute_blas_batch(&list,&mut bound,next_seq(),&make(&input,0));
-                list.close(); host.execute(&[&list]); list.reset();
+                list.close(); host.execute(&[&list]); verify_cpu_stage(); list.reset();
             }
             let plans = make(&updated,refits);
             let before = [STATS[0].load(Ordering::Relaxed),STATS[1].load(Ordering::Relaxed),
@@ -212,6 +243,7 @@ fn quant24_production_blas_net() {
             host.execute(&[&list]);
             let total_ns = begin.elapsed().as_nanos();
             eprintln!("QUANT24_STAGE batch_executed");
+            verify_cpu_stage();
             assert!(unsafe { mgr.device.GetDeviceRemovedReason() }.is_ok());
             let after = [STATS[0].load(Ordering::Relaxed),STATS[1].load(Ordering::Relaxed),
                 QUANT24_GPU[0].load(Ordering::Relaxed),NOT_DONE.load(Ordering::Relaxed),SANITY[2].load(Ordering::Relaxed)];
