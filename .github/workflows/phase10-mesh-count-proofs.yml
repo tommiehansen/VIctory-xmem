@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 50ead319c5c8563f6b0011e90140134e1a0c8985
+          ref: 2b90396e2c1a5ff19deaf96f2b84cf687305dadd
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib mesh -- --nocapture
@@ -22,7 +22,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 50ead319c5c8563f6b0011e90140134e1a0c8985
+          ref: 2b90396e2c1a5ff19deaf96f2b84cf687305dadd
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
+      - name: Native mesh execution with pixel oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --features host --lib edge_flagged_triangles_draw_as_unflagged_ones -- --test-threads=1 --nocapture 2>&1 | tee mesh.txt
+          grep -Eq 'test result: ok\. 1 passed' mesh.txt
+          grep -F 'edge-flagged triangles drew' mesh.txt
