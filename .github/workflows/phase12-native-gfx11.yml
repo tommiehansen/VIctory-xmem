@@ -2,6 +2,9 @@ name: Phase 12 GFX11 and GFX12 native compute
 on:
   push:
     branches: [perf/phase12-native-prepared-abi-20261205]
+    paths:
+      - 'tools/native-gfx11/**'
+      - '.github/workflows/phase12-native-gfx11.yml'
   workflow_dispatch:
 permissions:
   contents: read

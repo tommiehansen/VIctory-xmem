@@ -164,7 +164,7 @@ fn direct_cbv_shader(enabled: bool, offset: u32) -> HostShader {
     let res=resource::track(&p,&native.layout,native.stage,Some(&st)).expect("resources");
     let io=io::raise(&p,&native).expect("IO");
     let l=lower::lower(&lower::Parts {
-        native:&native,p:&p,st:&st,io:&io,res:&res,inputs:Vec::new(),outputs:Vec::new(),mesh_stride:0,
+        native:&native,p:&p,st:&st,io:&io,res:&res,inputs:Vec::new(),outputs:Vec::new(),prims:Vec::new(),mesh_stride:0,
     }).expect("lower");
     super::TEST_PREPARED_ROOT_CHUNKS.set(old_chunk);
     super::TEST_NATIVE_ROOT_SRV.set(old_direct);
