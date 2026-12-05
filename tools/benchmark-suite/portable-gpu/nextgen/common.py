@@ -39,6 +39,10 @@ def atomic_json(path, data):
 
 
 def load(path):
+	return parse_json(Path(path).read_text(encoding='utf-8'))
+
+
+def parse_json(data):
 	def reject(value):
 		raise ValueError(f'non-finite JSON number: {value}')
 	def unique(pairs):
@@ -51,7 +55,7 @@ def load(path):
 		number=float(value)
 		if not math.isfinite(number):raise ValueError(f'non-finite JSON number: {value}')
 		return number
-	return json.loads(Path(path).read_text(encoding='utf-8'), parse_constant=reject, parse_float=finite_float, object_pairs_hook=unique)
+	return json.loads(data, parse_constant=reject, parse_float=finite_float, object_pairs_hook=unique)
 
 
 def deadline(seconds):
@@ -109,12 +113,12 @@ def terminate_posix(proc):
 	send(proc.pid,signal.SIGKILL,True)
 
 
-def process(argv, end, cwd=None, env=None, stdout=None):
+def process(argv, end, cwd=None, env=None, stdout=None, stderr=None):
 	args = [str(x) for x in argv]
 	left = remaining(end)
 	options = {'creationflags':subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=='nt' else {'start_new_session':True}
 	with subprocess.Popen(args, cwd=cwd, env=env, stdout=stdout,
-		stderr=subprocess.STDOUT if stdout is not None else None, **options) as proc:
+		stderr=subprocess.STDOUT if stderr is None and stdout is not None else stderr, **options) as proc:
 		try:
 			data,_ = proc.communicate(timeout=left)
 		except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -140,6 +144,16 @@ def execute(argv, end, cwd=None, env=None, log=None):
 		code,_=process(argv,end,cwd,env,f)
 	if code:raise RuntimeError(f'{argv[0]} exited {code}; see {log}')
 	return ''
+
+
+def execute_json(argv, end, env=None):
+	# Vulkan drivers may write diagnostics to stderr even when the probe succeeds.
+	with tempfile.TemporaryFile() as diagnostics:
+		code, data = process(argv, end, env=env, stdout=subprocess.PIPE, stderr=diagnostics)
+		if code:
+			diagnostics.seek(max(0, diagnostics.tell() - 3000))
+			raise RuntimeError(f'{argv[0]} exited {code}: {diagnostics.read().decode(errors="replace")}')
+	return parse_json(data)
 
 
 def new_output(path):

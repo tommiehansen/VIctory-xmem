@@ -3,7 +3,7 @@ Reported capabilities are not an execution or performance verdict.
 """
 import argparse
 import json
-from common import deadline, executable, execute
+from common import deadline, executable, execute_json
 
 
 def classify(device):
@@ -20,7 +20,7 @@ def classify(device):
 
 def main():
 	p=argparse.ArgumentParser(description=__doc__);p.add_argument('--runner',required=True);a=p.parse_args()
-	r=json.loads(execute([executable(a.runner),'probe'],deadline(20)))
+	r=execute_json([executable(a.runner),'probe'],deadline(20))
 	print(json.dumps({'status':'capability_inventory','devices':[classify(d) for d in r['devices']]},indent=2))
 
 

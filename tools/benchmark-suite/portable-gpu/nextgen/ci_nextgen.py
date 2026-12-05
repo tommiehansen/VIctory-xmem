@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from common import atomic_json, deadline, execute, load, new_output, remaining
+from common import atomic_json, deadline, execute, execute_json, load, new_output, remaining
 from feature_report import classify
 from setup_tools import cache_session
 
@@ -25,7 +25,7 @@ def main():
 	atomic_json(out/'validation.json', state)
 	try:
 		with cache_session(a.tools, repo) as (tools, env):
-			probe = json.loads(execute([tools['runner'], 'probe'], end, env=env))
+			probe = execute_json([tools['runner'], 'probe'], end, env=env)
 			atomic_json(out/'devices.json', probe)
 			devices = [d for d in probe['devices'] if d.get('queue_family', -1) >= 0 and
 				(d.get('software') is True if a.mode == 'software' else d.get('software') is False and d.get('device_type') in (1, 2))]

@@ -41,6 +41,13 @@ def spv(stage=5,cap=1,extra=()):
 
 
 class Basic(unittest.TestCase):
+	def test_json_probe_separates_driver_diagnostics(self):
+		cmd = [sys.executable, '-c', 'import sys; print("driver message", file=sys.stderr); print("{\\"devices\\": []}")']
+		self.assertEqual(common.execute_json(cmd, common.deadline(5)), {'devices': []})
+		cmd[2] += '; sys.exit(4)'
+		with self.assertRaisesRegex(RuntimeError, 'exited 4: driver message'):
+			common.execute_json(cmd, common.deadline(5))
+
 	def test_json_atomic(self):
 		with tempfile.TemporaryDirectory() as d:
 			p=Path(d)/'data.json';common.atomic_json(p,{'x':1})
