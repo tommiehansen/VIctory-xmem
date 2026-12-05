@@ -1,0 +1,43 @@
+name: "PRC AMD runner shell validation"
+on:
+  push:
+    branches: [prc/amd-production-gates-20261205]
+permissions:
+  contents: read
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b8019e5dcbafb566fcca8a41ae59448bca18447d
+          persist-credentials: false
+      - name: Syntax and failure gates only
+        shell: bash
+        run: |
+          set -euo pipefail
+          script=validation/amd-production-gates.sh
+          bash -n "$script"
+          set +e
+          PRC_AMD_GATES=invalid bash "$script" > invalid.txt 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          grep -q 'unknown gate: invalid' invalid.txt
+          set +e
+          PRC_AMD_GATES=wave bash "$script" . unused 3 > blocks.txt 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          grep -q 'blocks must be 4 or 8' blocks.txt
+          tmp="$(mktemp -d)"
+          touch "$tmp/existing"
+          set +e
+          PRC_AMD_GATES=wave bash "$script" . "$tmp" 4 > output.txt 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          grep -q 'output directory must be empty' output.txt
+          rm "$tmp/existing"
+          rmdir "$tmp"
+          echo 'Shell and argument guards passed; no physical GPU tests executed.'
