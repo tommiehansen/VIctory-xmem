@@ -94,6 +94,8 @@ mod int64_tests;
 mod intersect_tests;
 mod lower;
 mod node_probe;
+#[cfg(test)]
+mod prepared_root_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -146,7 +148,7 @@ pub use shader::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
     USER_MEMORY_CARD, USER_RECORDS,
-    USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    USER_ROOT_ADDRESS, USER_ROOT_CHUNK, USER_NATIVE_ROOT_SRV, NATIVE_ROOT_SRV_BYTES, root_chunk_words, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
     record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
@@ -234,9 +236,47 @@ pub fn cluster_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// Share guest page-directory entries across proven in-page offsets.
+/// Prepare the root view's mirror index and byte offset at binding time.
+pub fn prepared_root_chunks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PREPARED_ROOT_CHUNKS.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_PREPARED_ROOT_CHUNKS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PREPARED_ROOT_CHUNKS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Use a bounded native buffer subview for statically proven root CBV reads.
+pub fn native_root_srv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_ROOT_SRV.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_NATIVE_ROOT_SRV").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE_ROOT_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn reuse_guest_pages() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REUSE_GUEST_PAGES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_REUSE_GUEST_PAGES").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_REUSE_GUEST_PAGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DIRECTORY_LOADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// The clean-up passes that run over a translated program before it is

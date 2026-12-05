@@ -134,7 +134,16 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"bounded guest global load clusters v2");
+            bytes.extend_from_slice(b"bounded guest global load clusters v3");
+        }
+        if victory_shader::emit::native_root_srv() {
+            bytes.extend_from_slice(b"native bounded root srv v1");
+        }
+        if victory_shader::emit::prepared_root_chunks() {
+            bytes.extend_from_slice(b"prepared root chunk binding v1");
+        }
+        if victory_shader::emit::reuse_guest_pages() {
+            bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
         }
         bytes
     });

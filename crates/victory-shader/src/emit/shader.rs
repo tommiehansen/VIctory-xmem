@@ -100,6 +100,25 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// has no size, and the host's copy of what it names may end in the middle of
 /// it (a structure of megabytes crosses the 4 MiB windows).
 pub const USER_ROOT_ADDRESS: u32 = 0x104;
+/// Prepared mirror index (dword 0) and offset within its 2 GiB stride
+/// (dword 1). The binder resolves the original root address, including any
+/// side copy, before encoding these words. No host VA or global offset
+/// assumption. Native consumers can select the same existing chunk views.
+pub const USER_ROOT_CHUNK: u32 = 0x10B;
+/// A bounded raw SRV of the resolved root's real mirror, or zero to use
+/// the unchanged record-mode path. Only proven static CBV loads consume it.
+pub const USER_NATIVE_ROOT_SRV: u32 = 0x10C;
+pub const NATIVE_ROOT_SRV_BYTES: u32 = 4096;
+
+/// Exact host equivalent of Lower::address_view, including its legacy
+/// 40-bit address mask, overlapping mirror stride and last-slot clamp.
+/// This is not a mapping validity proof; preserve the existing null/mirror
+/// behavior and do not use it to bypass the guest page directory.
+pub fn root_chunk_words(address: u64) -> [u32; 2] {
+    let relative = (address & ((1u64 << 40) - 1)).wrapping_sub(u64::from(RECORDS_SPACE));
+    let chunk = (relative >> 31).min(u64::from(RECORDS_CHUNKS - 1)) as u32;
+    [chunk, relative as u32 & 0x7fff_ffff]
+}
 /// `RootType::Other` code of a user-data dword the host sets at a dispatch
 /// counted in threads (the console's `DispatchX`): how many of the threads
 /// numbered along X run (0: all of every group). The metadata's `dword` is
@@ -828,6 +847,10 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        if super::TEST_DIRECTORY_LOADS.get().is_some() {
+            super::TEST_DIRECTORY_LOADS.set(Some(self.m.test_live_pure_loads()));
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
@@ -1298,5 +1321,37 @@ mod tests {
         let kind = super::super::bitcode::census::KINDS.iter()
             .position(|&name| name == "cbuffer_load").unwrap();
         assert_eq!(s.m.census().counts[kind], 2);
+    }
+}
+
+#[cfg(test)]
+mod prepared_chunk_tests {
+    use super::*;
+
+    // Compare the exact original DXIL arithmetic, independently of the
+    // new host implementation's u64 subtraction.
+    fn original(address: u64) -> [u32;2] {
+        let lo = address as u32;
+        let hi = (address >> 32) as u32 & 255;
+        let (relative, borrow) = lo.overflowing_sub(RECORDS_SPACE);
+        let chunk = (hi.wrapping_sub(u32::from(borrow)) << 1) | (relative >> 31);
+        [chunk.min(RECORDS_CHUNKS-1), relative & 0x7fff_ffff]
+    }
+
+    #[test]
+    fn prepared_root_chunk_exact_address_arithmetic() {
+        for chunk in 0..=512u64 {
+            let boundary = u64::from(RECORDS_SPACE) + (chunk << 31);
+            for offset in [0,1,3,15,16,65535,65536,0x7fff_ffff,0xf000_0000] {
+                for address in [boundary.wrapping_add(offset),boundary.wrapping_sub(offset)] {
+                    assert_eq!(root_chunk_words(address),original(address),"{address:x}");
+                }
+            }
+        }
+        let mut seed=0x8c4e6633098326b9u64;
+        for _ in 0..100000 {
+            seed ^= seed<<13;seed ^= seed>>7;seed ^= seed<<17;
+            assert_eq!(root_chunk_words(seed),original(seed),"{seed:x}");
+        }
     }
 }
