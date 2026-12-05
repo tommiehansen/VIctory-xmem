@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ec40736e85deff3e4f0f8e2a76150bd24285d2b9
+          ref: 53a5a437ba45fe61db467f091bcc4a179800db06
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: GPU lookup Quick with exact CPU oracle
