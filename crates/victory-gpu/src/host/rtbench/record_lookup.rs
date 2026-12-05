@@ -47,7 +47,7 @@ uint lookup(uint n, uint mode) {
     }
     if (mode == 5) {
         uint slot = record.w & 0xFFFFFu;
-        [branch] if (slot != 0) {
+        [branch] if (slot != 0 && any(key != 0)) {
             uint2 held_key = direct_rows.Load2(slot * 8);
             [branch] if (all(held_key == key)) return slot;
         }
@@ -167,6 +167,7 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
                 3 => (0, [i, 2]),
                 4 => (RECORD_TAG, [RECORDS_ENTRIES + i, 2]),
                 5 => (RECORD_TAG, [i,4096]),
+                7 => (RECORD_TAG, [0,0]),
                 _ => (RECORD_TAG, [i, 2]),
             }
         } else {
@@ -186,7 +187,7 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
                 _ => slot,
             }
         };
-        let valid_hint = tag == RECORD_TAG && hint != 0 && slot_keys[hint as usize] == key;
+        let valid_hint = tag == RECORD_TAG && hint != 0 && key != [0, 0] && slot_keys[hint as usize] == key;
         if valid_hint {
             assert_eq!(hint, slot, "hint must agree with independent oracle");
             hint_hits += 1;
