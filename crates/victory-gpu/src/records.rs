@@ -973,3 +973,6 @@ pub(crate) fn line(frames: f64) {
         s[UNMADE]
     );
 }
+
+#[cfg(test)]
+pub(crate) mod direct;
