@@ -1,0 +1,29 @@
+name: Setup dependency diagnostics
+on:
+  push:
+    branches: [ci/setup-tool-diagnostics-479-v2]
+permissions:
+  contents: read
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash -n setup.sh
+          bash -n tools/test-setup-tools.sh
+          bash tools/test-setup-tools.sh
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y xz-utils ninja-build glslang-tools clang lld llvm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-tools systemd util-linux python3-venv
+          export PATH=/usr/bin:/bin
+          export PATH="$(dirname "$(readlink -f "$(command -v clang)")"):$PATH"
+          for t in xz ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip x86_64-w64-mingw32-widl systemd-run unshare; do
+            command -v "$t"
+          done
+          python3 -m venv /tmp/check-venv
