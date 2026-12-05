@@ -1,0 +1,40 @@
+name: PRC real sanitation planner fixture
+on:
+  push:
+    branches: [prc/hwrt-stack-634-production-20261205]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d7bd1ba4f650b0000509c563627d63f551a2603b
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pinned production fixture compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "d7bd1ba4f650b0000509c563627d63f551a2603b"
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Refuse WARP as physical AMD
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_GRAPH_PRODUCTION: '1'
+          VICTORY_HW_RT_SANITIZE_GRAPH: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if cargo test --locked -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --nocapture --test-threads=1 > guard.txt 2>&1; then
+            cat guard.txt
+            exit 1
+          fi
+          cat guard.txt
+          grep -q 'physical AMD adapter required' guard.txt
+          grep -q 'SANITIZE_GRAPH_ADAPTER' guard.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: physical-adapter-guard
+          path: guard.txt
