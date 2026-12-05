@@ -1,0 +1,54 @@
+name: Phase 8 thin-list baseline
+on:
+  push:
+    branches: [audit/phase8-thin-baseline-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    name: P0.1 production thin baseline (Windows WARP)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_D3D12_BACKGROUND: '0'
+      VICTORY_THIN_SPLIT: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7e85d0542adeb13ca74ec1ca6aba0143c35cb974
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm baseline source and fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "7e85d0542adeb13ca74ec1ca6aba0143c35cb974"
+          test "$(git rev-parse HEAD^)" = "8bf487840d4758a23df7ae47506a439d049e1dba"
+          test "$(git diff --name-only HEAD^ HEAD)" = "crates/victory-gpu/src/resource/native_triangle_test.rs"
+          git rev-parse HEAD HEAD^ | tee revisions.txt
+      - name: Native stream correctness
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib list::thin::tests -- --test-threads=1 --nocapture 2>&1 | tee correctness.txt
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' correctness.txt
+      - name: Baseline translation and exact pixel oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib phase8_thin_translation_baseline -- --ignored --test-threads=1 --nocapture 2>&1 | tee baseline.txt
+          test "$(grep -c '^PHASE8_THIN_SAMPLE ' baseline.txt)" -eq 24
+          test "$(grep -c '^PHASE8_THIN_BASELINE .* oracle=exact' baseline.txt)" -eq 3
+          grep -Eq 'test result: ok\. 1 passed' baseline.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase8-thin-baseline
+          path: |
+            revisions.txt
+            correctness.txt
+            baseline.txt
