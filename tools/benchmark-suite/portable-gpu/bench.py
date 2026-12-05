@@ -256,12 +256,12 @@ def inspect_spirv(path):
 			raise ValueError('descriptor arrays or non-buffer resources unsupported')
 		binding = binding_key(d[33][0], d[34][0])
 		if binding in bindings:
-			# The Vulkan shader interface permits aliases of the same descriptor
-			# type. Limit this runner to matching storage-array shapes; the
-			# external validator and fully populated manifest remain mandatory.
+			# Vulkan permits storage-buffer aliases with compatible descriptor
+			# shapes (for example typed views of the same raw directory).
+			# The external validator and exact manifest remain mandatory.
 			if (kind != 'storage' or bindings[binding] != kind
-					or not is_array or binding not in descriptor_arrays
-					or descriptor_arrays[binding] != array_length):
+					or is_array != (binding in descriptor_arrays)
+					or (is_array and descriptor_arrays[binding] != array_length)):
 				raise ValueError(f'incompatible duplicate shader binding {binding}: '
 					f'{bindings[binding]}/{descriptor_arrays.get(binding, "scalar")} vs '
 					f'{kind}/{array_length if is_array else "scalar"}')
