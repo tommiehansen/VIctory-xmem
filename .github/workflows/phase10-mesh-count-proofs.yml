@@ -1,0 +1,28 @@
+name: Phase 10 mesh count proofs
+on:
+  push:
+    branches: [audit/phase10-mesh-count-proofs-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 50ead319c5c8563f6b0011e90140134e1a0c8985
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib mesh -- --nocapture
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 50ead319c5c8563f6b0011e90140134e1a0c8985
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
