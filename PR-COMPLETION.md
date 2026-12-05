@@ -1,13 +1,13 @@
 # PR Completion — permanent status
 
-2026-12-05, initial PRC inventory. TL coordinates PRC and BTD. PRC owns the initial 45 upstream PRs except confirmed active BTD work; new PRs require explicit TL handover. Never modify the BTD optimization ledger. Never force-push or merge upstream. Use dedicated PRC branches/worktrees and verify ownership/head before each write. #618 parked until explicit TL reactivation. #634/#633 changed since the latest BTD checkpoint; hold writes pending ownership synchronization (read-only audit is permitted).
+2026-12-05, initial PRC inventory. TL coordinates PRC and BTD. PRC owns the initial 45 upstream PRs except confirmed active BTD work; new PRs require explicit TL handover. Shared optimization ledger is authoritative; append PRC progress and intended work using fresh SHA and conflict-aware synchronization, preserving BTD history. Never force-push or merge upstream. Use dedicated PRC branches/worktrees and verify ownership/head before each write. #618 parked until explicit TL reactivation. #634/#633 changed since the latest BTD checkpoint; hold writes pending ownership synchronization (read-only audit is permitted).
 
-Source: [optimization ledger](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md). 45 upstream author PRs, 14 drafts, 31 non-drafts; 0 open author PRs in fork. GitHub mergeability queried individually, 14 nonmergeable. Non-draft is not equivalent to completion. Revision prefixes identify inspected heads; refresh full SHA before mutation. CI/review audit not exhaustive yet.
+Source: [optimization ledger](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md). 45 upstream author PRs, 14 drafts, 31 non-drafts; 0 open author PRs in fork. GitHub mergeability queried individually, 15 nonmergeable at initial inventory (13 after the two reconciliations below). Non-draft is not equivalent to completion. Revision prefixes identify inspected heads; refresh full SHA before mutation. CI/review audit not exhaustive yet.
 
 | PR | State | Mergeable | Owner | Head branch | Revision |
 |---|---|---|---|---|---|
-| [#634](https://github.com/lobomfz/VIctory-xmem/pull/634) | Draft | No | PRC initial / TL sync | `perf/hwrt-sanitize-graph-20261205` | `d4834e0` |
-| [#633](https://github.com/lobomfz/VIctory-xmem/pull/633) | Draft | No | PRC initial / TL sync | `perf/hwrt-wave-command-graph-20261205` | `9e475bf` |
+| [#634](https://github.com/lobomfz/VIctory-xmem/pull/634) | Draft | No | PRC transferred | `perf/hwrt-sanitize-graph-20261205` | `d4834e0` |
+| [#633](https://github.com/lobomfz/VIctory-xmem/pull/633) | Draft | No | PRC transferred | `perf/hwrt-wave-command-graph-20261205` | `9e475bf` |
 | [#631](https://github.com/lobomfz/VIctory-xmem/pull/631) | Review | Yes | PRC initial | `docs/distrobox-audio-loading-619` | `42bd39b` |
 | [#630](https://github.com/lobomfz/VIctory-xmem/pull/630) | Draft | Yes | PRC initial | `perf/phase12-semantic-lane-batch-20261205` | `28a1a55` |
 | [#620](https://github.com/lobomfz/VIctory-xmem/pull/620) | Review | Yes | PRC initial | `fix/configurable-swap-limit-451` | `91e9a8d` |
@@ -29,10 +29,10 @@ Source: [optimization ledger](https://github.com/tommiehansen/VIctory-xmem/blob/
 | [#582](https://github.com/lobomfz/VIctory-xmem/pull/582) | Review | Yes | PRC initial | `perf/remap-borrowed-runs` | `07ce1a9` |
 | [#581](https://github.com/lobomfz/VIctory-xmem/pull/581) | Review | Yes | PRC initial | `perf/write-watch-reservation-hints` | `3aebe86` |
 | [#580](https://github.com/lobomfz/VIctory-xmem/pull/580) | Review | Yes | PRC initial | `perf/guard-placeholder-region-cache` | `e35ac10` |
-| [#579](https://github.com/lobomfz/VIctory-xmem/pull/579) | Review | No | PRC initial | `perf/idle-dynamic-reclamation` | `38018ad` |
+| [#579](https://github.com/lobomfz/VIctory-xmem/pull/579) | Review | Yes | PRC validated | `perf/idle-dynamic-reclamation` | `19c66a6` |
 | [#574](https://github.com/lobomfz/VIctory-xmem/pull/574) | Draft | Yes | PRC initial | `perf/rdna-half-local-wave32` | `c9ff095` |
 | [#568](https://github.com/lobomfz/VIctory-xmem/pull/568) | Review | Yes | PRC initial | `tools/benchmark-vulkan-upstream` | `53e7ddc` |
-| [#565](https://github.com/lobomfz/VIctory-xmem/pull/565) | Review | No | PRC initial | `perf/packed-bc7-bmi2` | `5e91341` |
+| [#565](https://github.com/lobomfz/VIctory-xmem/pull/565) | Review | Yes | PRC validated | `perf/packed-bc7-bmi2` | `11197f4` |
 | [#539](https://github.com/lobomfz/VIctory-xmem/pull/539) | Review | Yes | PRC initial | `codex/benchmark-source-policy` | `05d8bb6` |
 | [#469](https://github.com/lobomfz/VIctory-xmem/pull/469) | Review | No | PRC initial | `codex/mesh-output-counts` | `9469e2a` |
 | [#452](https://github.com/lobomfz/VIctory-xmem/pull/452) | Review | No | PRC initial | `perf/rt-remap-snapshots` | `4bd7270` |
@@ -80,3 +80,12 @@ Source: [optimization ledger](https://github.com/tommiehansen/VIctory-xmem/blob/
 ## Initial completion checkpoint
 
 No promotions or source mutations yet. No physical AMD runner/title assets accessible in this session. No upstream merges, force pushes or changes to BTD ledger. Next: ownership check for concurrently updated heads, complete current-head CI/review sweep, reconcile independent conflicts with scoped diffs and tests.
+
+## Current completion checkpoint (supersedes initial gates where changed)
+
+- #565 final 11197f4 [CI 47574629850](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47574629850): 6/6 PASS, 144/144 Standard blocks faster against current upstream SIMD; Linux full decode -7.09–8.65%, Windows -10.45–10.84%; reconstruction -51.85–56.76% and -51.30–52.23%. ARM64/scalar/activation exact; mergeable=true, draft=false. Published.
+- #579 final 19c66a6 [CI 47573674184](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47573674184): PASS; clean 368.75→45.50 us, sparse 434.95→63.75 us, dense 529.75→515.40 us; equal reclaimed references. Waits >400us 228→0 across 32768 per arm. Preserves disabled five-step cadence; separate sixth opt-in stage. mergeable=true, draft=false. Published.
+- #634 homogeneous-only 498707a [47574143604](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47574143604) 3456 exact arms, 5–7 tasks all 16 admitted Standard medians faster: wall -8.61–18.73%, GPU timestamps -5.74–38.78%, record -17.62–69.29%; 2–4 tasks regress in some shapes. Revised 4b35018 admits 5–7 only, [47575305134](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47575305134) running. Original PR untouched, draft. #633/#634 ownership transferred to PRC; combined old stack [47573498176](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47573498176) PASS, not physical or latest candidate.
+- #633 shared hardware runner b8019e5 now provides paired scratch-only/sizes-only/both vs baseline, [47574992158](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47574992158) syntax/guards PASS; physical DXR1.1 exact and memory/net cost still required. #601/#574/#630 gates preserved.
+- #595 4096 original rerun canceled after 36-minute ray oracle stall; diagnostic CI 47575159839 failed E0277 before execution. Corrected COM retention f347a43, [47575597094](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47575597094) running bounded split/unsplit. No production fix or net benefit inferred.
+- #584 parked further repeated WARP timings; #618 parked unchanged. #565/#579/#584/#633/#634/#595 descriptions updated. No new draft promotions. 45 open, 14 drafts, 31 non-drafts. 13 remaining conflicts on inspected snapshot. Full CI/review sweep incomplete; physical AMD/title assets unavailable. No upstream merges/force pushes/BTD source edits. Shared ledger is authoritative; use this file as detailed PR register.
