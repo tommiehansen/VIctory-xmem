@@ -361,3 +361,210 @@ fn bench_title_memory_reads() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+// Independent dispatch families: compare actual GPU launch count, not just
+// command recording overhead. Every lane has a CPU-derived reference value.
+const FUSION_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer C : register(b0) { uint first_group; uint seed; uint steps; uint mask; };
+ByteAddressBuffer params : register(t0);
+ByteAddressBuffer input_data : register(t1);
+RWByteAddressBuffer output_data : register(u0);
+
+void work(uint first, uint salt, uint local_group, uint lane) {
+    uint index = (first + local_group) * 64 + lane;
+    uint p = (salt ^ (local_group * 4099u) ^ (lane * 2654435761u)) & mask;
+    uint acc = salt;
+    for (uint i = 0; i < steps; i++) {
+        uint v = input_data.Load(p * 4);
+        acc = (acc ^ v) * 16777619u;
+        p = (v ^ (p * 1103515245u + 12345u)) & mask;
+    }
+    output_data.Store(index * 4, acc);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void separate(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    work(first_group, seed, group.x, lane);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void fused(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint4 p = params.Load4(group.x * 16);
+    work(p.x, p.y, p.z, lane);
+}
+"#;
+
+#[test]
+#[ignore = "native GPU benchmark: independent dispatch fusion and memory placement"]
+fn phase9_dispatch_fusion_and_memory() {
+    use windows::core::s;
+    let host = super::host().expect("native D3D12 device");
+    let device = &host.device;
+    let standard = std::env::var_os("VICTORY_PHASE9_STANDARD").is_some_and(|v| v == "1");
+    let blocks = if standard { 8 } else { 4 };
+    let sizes: &[u32] = if standard { &[128, 512, 3000] } else { &[32, 128] };
+    let depths: &[u32] = if standard { &[4, 16, 48] } else { &[4, 16] };
+    const INPUT_WORDS: usize = 1 << 20;
+    const GUARD: usize = 16;
+    const SENTINEL: u32 = 0x7f6a_5bc4;
+    let mut random = 0xa561_2a93u32;
+    let input: Vec<u32> = (0..INPUT_WORDS).map(|_| {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random
+    }).collect();
+    let input_bytes = (input.len() * 4) as u64;
+    let mask = INPUT_WORDS as u32 - 1;
+
+    // SAFETY: resources outlive every recording; the fence is completed before
+    // CPU mappings, allocator resets and parameter or descriptor reuse.
+    unsafe {
+        let separate = compile(FUSION_SOURCE, s!("separate"), s!("cs_5_1")).expect("separate shader");
+        let fused = compile(FUSION_SOURCE, s!("fused"), s!("cs_5_1")).expect("fused shader");
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &separate).unwrap();
+        let pipelines: Vec<ID3D12PipelineState> = [&separate, &fused].into_iter().map(|code| {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap()
+        }).collect();
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+        }).unwrap();
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let event = CreateEventW(None, false, false, None).unwrap();
+        let frequency = queue.GetTimestampFrequency().unwrap();
+        assert_ne!(frequency, 0);
+        let mut done = 0u64;
+        let run = |done: &mut u64| {
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            *done += 1;
+            queue.Signal(&fence, *done).unwrap();
+            fence.SetEventOnCompletion(*done, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, INFINITE), windows::Win32::Foundation::WAIT_OBJECT_0);
+            device.GetDeviceRemovedReason().unwrap();
+            allocator.Reset().unwrap();
+            list.Reset(&allocator, None).unwrap();
+        };
+        let (upload, upload_ptr) = host.upload_buffer(input_bytes).expect("input upload");
+        std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), upload_ptr, input_bytes as usize);
+        let (cpu_visible, visible_ptr) = host.shared_buffer(input_bytes).expect("CPU-visible L0 input");
+        std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), visible_ptr, input_bytes as usize);
+        let local = host.uav_buffer(input_bytes).expect("default local input");
+        list.CopyBufferRegion(&local, 0, &upload, 0, input_bytes);
+        list.ResourceBarrier(&[transition(&local, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        run(&mut done);
+        let mut stamps: Option<ID3D12QueryHeap> = None;
+        device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0
+        }, &mut stamps).unwrap();
+        let stamps = stamps.unwrap();
+        let timing = host.read_back_buffer(16).unwrap();
+
+        for &dispatches in sizes {
+            let build_start = std::time::Instant::now();
+            let mut rows = Vec::<[u32; 4]>::new();
+            let mut commands = Vec::<(u32, u32, u32)>::new();
+            for n in 0..dispatches {
+                let groups = 1 + (n % 4);
+                let first = rows.len() as u32;
+                let seed = n.wrapping_mul(2654435761).wrapping_add(17);
+                commands.push((first, seed, groups));
+                for g in 0..groups {
+                    rows.push([first, seed, g, 0]);
+                }
+            }
+            let table_build_ns = build_start.elapsed().as_nanos();
+            let total_groups = rows.len() as u32;
+            assert!(total_groups <= 65535);
+            let words = rows.len() * 64 + GUARD;
+            let bytes = (words * 4) as u64;
+            let (params, params_ptr) = host.upload_buffer((rows.len() * 16) as u64).unwrap();
+            std::ptr::copy_nonoverlapping(rows.as_ptr().cast::<u8>(), params_ptr, rows.len() * 16);
+            let (initial, initial_ptr) = host.upload_buffer(bytes).unwrap();
+            std::slice::from_raw_parts_mut(initial_ptr.cast::<u32>(), words).fill(SENTINEL);
+            let output = host.uav_buffer(bytes).unwrap();
+            let readback = host.read_back_buffer(bytes).unwrap();
+            for &steps in depths {
+                let mut expected = Vec::with_capacity(words);
+                for &[_, seed, local_group, _] in &rows {
+                    for lane in 0..64u32 {
+                        let mut p = (seed ^ local_group.wrapping_mul(4099) ^ lane.wrapping_mul(2654435761)) & mask;
+                        let mut acc = seed;
+                        for _ in 0..steps {
+                            let v = input[p as usize];
+                            acc = (acc ^ v).wrapping_mul(16777619);
+                            p = (v ^ p.wrapping_mul(1103515245).wrapping_add(12345)) & mask;
+                        }
+                        expected.push(acc);
+                    }
+                }
+                expected.resize(words, SENTINEL);
+                let mut measure = |arm: usize| {
+                    let is_fused = arm & 1 != 0;
+                    let data = if arm & 2 != 0 { &cpu_visible } else { &local };
+                    // Reinitialize every byte to detect dropped groups and out-of-bounds writes.
+                    list.CopyBufferRegion(&output, 0, &initial, 0, bytes);
+                    list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    let cpu_start = std::time::Instant::now();
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pipelines[usize::from(is_fused)]);
+                    list.SetComputeRootShaderResourceView(1, params.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(2, data.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
+                    list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    if is_fused {
+                        list.SetComputeRoot32BitConstants(0, 4, [0u32, 0, steps, mask].as_ptr().cast(), 0);
+                        list.Dispatch(total_groups, 1, 1);
+                    } else {
+                        for &(first, seed, groups) in &commands {
+                            list.SetComputeRoot32BitConstants(0, 4, [first, seed, steps, mask].as_ptr().cast(), 0);
+                            list.Dispatch(groups, 1, 1);
+                        }
+                    }
+                    list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    let record_ns = cpu_start.elapsed().as_nanos();
+                    list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &timing, 0);
+                    list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&readback, 0, &output, 0, bytes);
+                    let submit = std::time::Instant::now();
+                    run(&mut done);
+                    let submit_ns = submit.elapsed().as_nanos();
+                    let mut ptr = std::ptr::null_mut();
+                    timing.Map(0, None, Some(&mut ptr)).unwrap();
+                    let ticks = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                    assert!(ticks[1] > ticks[0], "invalid GPU timestamps");
+                    let gpu_ns = (ticks[1] - ticks[0]) as f64 * 1e9 / frequency as f64;
+                    timing.Unmap(0, None);
+                    readback.Map(0, None, Some(&mut ptr)).unwrap();
+                    assert_eq!(std::slice::from_raw_parts(ptr.cast::<u32>(), words), expected.as_slice(), "output mismatch, arm {arm}");
+                    readback.Unmap(0, None);
+                    (gpu_ns, record_ns, submit_ns)
+                };
+                for (pair, a, b) in [("fusion_local", 0, 1), ("fusion_l0", 2, 3), ("placement_separate", 2, 0), ("placement_fused", 3, 1)] {
+                    // Same resources and PSOs are warm before alternating samples.
+                    measure(a);
+                    measure(b);
+                    for block in 0..blocks {
+                        let order = if block % 2 == 0 { [a, b, b, a] } else { [b, a, a, b] };
+                        for (position, arm) in order.into_iter().enumerate() {
+                            let (gpu_ns, record_ns, submit_ns) = measure(arm);
+                            let launches = if arm & 1 != 0 { 1 } else { dispatches };
+                            println!("PHASE9_GPU pair={pair} dispatches={dispatches} groups={total_groups} steps={steps} block={block} position={position} arm={arm} launches={launches} gpu_ns={gpu_ns:.1} record_ns={record_ns} submit_ns={submit_ns} table_build_ns={table_build_ns} table_bytes={} oracle=exact", rows.len() * 16);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+    }
+}
