@@ -348,8 +348,11 @@ impl<K: AddressKey, V> Partitions<K, V> {
         }
     }
 
+    #[inline]
     fn direct_at(&self, address: u64) -> Option<usize> {
-        let slot = address.checked_sub(self.base)? >> BLOCK_SHIFT;
+        // Base is block-aligned. Subtract block numbers rather than byte
+        // addresses: underflow becomes a large slot, rejected by one test.
+        let slot = (address >> BLOCK_SHIFT).wrapping_sub(self.base >> BLOCK_SHIFT);
         (slot < DIRECT_SHARDS as u64).then_some(slot as usize)
     }
 
@@ -501,6 +504,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         })
     }
 
+    #[inline]
     pub(super) fn get(&self, key: &K) -> Option<&V> {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get(key),
@@ -508,6 +512,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         }
     }
 
+    #[inline]
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get_mut(key),
@@ -515,6 +520,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         }
     }
 
+    #[inline]
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) => map.insert(key, value),
@@ -739,6 +745,23 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_block_lookup_matches_checked_byte_arithmetic() {
+        for home in [0, 1, 16, (u64::MAX >> BAND_SHIFT) - 1, u64::MAX >> BAND_SHIFT] {
+            let parts = Partitions::<u64, u64>::new(home);
+            let mut addresses = vec![0, u64::MAX, parts.base, parts.base.saturating_sub(1)];
+            for slot in 0..=DIRECT_SHARDS {
+                let at = parts.base.saturating_add((slot as u64) << BLOCK_SHIFT);
+                addresses.extend([at, at.saturating_sub(1), at.saturating_add(1)]);
+            }
+            for at in addresses {
+                let old = at.checked_sub(parts.base).map(|d| d >> BLOCK_SHIFT)
+                    .filter(|&slot| slot < DIRECT_SHARDS as u64).map(|slot| slot as usize);
+                assert_eq!(parts.direct_at(at), old, "base={:#x} at={at:#x}", parts.base);
+            }
+        }
+    }
 
     #[test]
     fn free_optimizations_are_on_unless_explicitly_disabled() {
