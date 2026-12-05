@@ -136,7 +136,28 @@ def binding_key(binding, set_index=0):
 
 
 def manifest_binding_key(binding):
-	return binding_key(binding['binding'], binding.get('set', 0))
+	return binding_key(binding['binding'], binding.get('set', 0)) + (f"_e{binding['element']}" if 'element' in binding else '')
+
+
+def manifest_layout(items):
+	kinds, shapes = {}, {}
+	for b in items:
+		key = binding_key(b['binding'], b.get('set',0))
+		if key in kinds and kinds[key]!=b['type']:
+			raise ValueError('mixed descriptor types within a binding')
+		kinds[key]=b['type']
+		element=b.get('element')
+		if key in shapes and (element is None or None in shapes[key]):
+			raise ValueError('mixed or duplicate scalar/array descriptor binding')
+		if element in shapes.setdefault(key,set()):raise ValueError('duplicate descriptor element')
+		shapes[key].add(element)
+	arrays={}
+	for key,indices in shapes.items():
+		if indices=={None}: continue
+		if any(type(i) is not int or not 0<=i<8 for i in indices) or indices!=set(range(len(indices))):
+			raise ValueError('descriptor array must be fully populated from element zero')
+		arrays[key]=len(indices)
+	return kinds,arrays
 
 
 def inspect_spirv(path):
@@ -149,11 +170,12 @@ def inspect_spirv(path):
 	words = struct.unpack(f'<{len(data)//4}I', data)
 	if words[0] != 0x07230203:
 		raise ValueError('invalid SPIR-V magic')
-	if words[1] > 0x00010600:
+	if words[1] not in range(0x00010000,0x00010601,0x100):
 		raise ValueError('runner accepts SPIR-V up to 1.6')
-	target_env = 'vulkan1.3' if words[1] > 0x00010300 else 'vulkan1.1'
+	target_env = 'vulkan1.3' if words[1]>0x00010500 else 'vulkan1.2' if words[1]>0x00010300 else 'vulkan1.1'
 	capabilities, entries, sizes, variables, pointers, decorations = [], [], {}, {}, {}, {}
 	counts = {}
+	arrays, constants = {}, {}
 	i = 5
 	while i < len(words):
 		wc, op = words[i] >> 16, words[i] & 0xffff
@@ -162,7 +184,7 @@ def inspect_spirv(path):
 		a = words[i+1:i+wc]
 		counts[op] = counts.get(op, 0) + 1
 		# reject truncated operands before indexing
-		minimum = {17:1,15:3,16:2,71:2,32:3,59:3}.get(op,0)
+		minimum = {17:1,15:3,16:2,71:2,32:3,59:3,28:3,29:2,43:3}.get(op,0)
 		if len(a)<minimum:
 			raise ValueError(f'truncated SPIR-V opcode {op}')
 		if op == 17:
@@ -179,6 +201,12 @@ def inspect_spirv(path):
 			if a[1] in (33,34) and a[1] in tags:
 				raise ValueError('duplicate binding decoration')
 			tags[a[1]] = a[2:]
+		elif op == 28:
+			arrays[a[0]]=(a[1],a[2])
+		elif op == 29:
+			arrays[a[0]]=(a[1],None)
+		elif op == 43 and len(a)==3:
+			constants[a[1]]=a[2]
 		elif op == 32:
 			pointers[a[0]] = (a[1], a[2])
 		elif op == 59:
@@ -186,10 +214,19 @@ def inspect_spirv(path):
 		i += wc
 	if len(entries) != 1 or entries[0][0] != 5 or entries[0][1] not in sizes:
 		raise ValueError('one compute entry with fixed LocalSize is required')
-	unsupported = set(capabilities) - {0, 1, 5345}  # Matrix, Shader, VulkanMemoryModel
+	subgroup_ops = {61:1, 62:2, 63:4, 64:8, 65:16, 66:32}
+	required_subgroup_ops = 0
+	for cap in capabilities:
+		required_subgroup_ops |= subgroup_ops.get(cap, 0)
+	descriptor_ops={28:1,30:2,5301:0,5302:4,5306:8,5308:16}
+	required_descriptor_ops=0
+	for cap in capabilities:
+		required_descriptor_ops |= descriptor_ops.get(cap,0)
+	unsupported = set(capabilities) - {0, 1, 5345, *subgroup_ops, *descriptor_ops}
 	if unsupported:
 		raise ValueError(f'advanced SPIR-V capabilities unsupported: {sorted(unsupported)}')
 	bindings = {}
+	descriptor_arrays={}
 	for var, (pointer, storage) in variables.items():
 		if storage not in (0, 2, 9, 12):
 			continue
@@ -199,6 +236,16 @@ def inspect_spirv(path):
 		if d.get(34) not in ((0,), (1,)) or 33 not in d or len(d[33]) != 1:
 			raise ValueError('only explicit set 0 or 1 buffer bindings are supported')
 		pointee = pointers[pointer][1]
+		array_length = None
+		is_array = pointee in arrays
+		if is_array:
+			pointee,length_id=arrays[pointee]
+			if length_id is not None:
+				array_length=constants.get(length_id)
+				if type(array_length) is not int or not 1<=array_length<=8:
+					raise ValueError('fixed descriptor array length is not supported')
+			elif not required_descriptor_ops & 4:
+				raise ValueError('runtime descriptor array capability missing')
 		tags = decorations.get(pointee, {})
 		if storage == 12 and 2 in tags or storage == 2 and 3 in tags:
 			kind = 'storage'
@@ -210,8 +257,9 @@ def inspect_spirv(path):
 		if binding in bindings:
 			raise ValueError('duplicate shader binding')
 		bindings[binding] = kind
+		if is_array: descriptor_arrays[binding]=array_length
 	return {'entry': entries[0][2], 'local_size': sizes[entries[0][1]], 'bindings': bindings, 'target_env': target_env,
-		'bytes': len(data), 'instructions_total': sum(counts.values()), 'opcode_counts': {str(k): v for k,v in sorted(counts.items())}, 'sha256': digest(path)}
+		'requires_vulkan_memory_model': 5345 in capabilities, 'descriptor_arrays':descriptor_arrays, 'required_descriptor_ops':required_descriptor_ops, 'required_subgroup_ops': required_subgroup_ops, 'bytes': len(data), 'instructions_total': sum(counts.values()), 'opcode_counts': {str(k): v for k,v in sorted(counts.items())}, 'sha256': digest(path)}
 
 
 def validate_manifest(path):
@@ -236,7 +284,9 @@ def validate_manifest(path):
 		index, set_index = b['binding'], b.get('set', 0)
 		if type(index) is not int or not 0 <= index <= 1024 or type(set_index) is not int or set_index not in (0, 1):
 			raise ValueError('invalid buffer set or binding')
-		binding = binding_key(index, set_index)
+		if 'element' in b and (type(b['element']) is not int or not 0<=b['element']<8):
+			raise ValueError('invalid descriptor array element')
+		binding = manifest_binding_key(b)
 		if binding in seen or b['type'] not in ('storage','uniform'):
 			raise ValueError('invalid or duplicate buffer binding')
 		seen.add(binding)
@@ -254,6 +304,7 @@ def validate_manifest(path):
 			raise ValueError('invalid buffer size or oracle length')
 		if b['type'] == 'uniform' and files[f'{binding}/input'] != files[f'{binding}/expected']:
 			raise ValueError('uniform buffer must remain unchanged')
+	manifest_layout(m['bindings'])
 	if all(files[f'{key}/input'] == files[f'{key}/expected'] for key in seen):
 		raise ValueError('all outputs equal initial contents; no positive write oracle')
 	return m, files
@@ -264,7 +315,10 @@ def prepare_shader(path, manifest, validator, deadline=float('inf')):
 	info = inspect_spirv(p)
 	if info['entry'] != manifest.get('entry','main') or info['local_size'] != manifest['local_size']:
 		raise ValueError('shader entry point or local size mismatch')
-	bindings = {manifest_binding_key(b): b['type'] for b in manifest['bindings']}
+	bindings,arrays=manifest_layout(manifest['bindings'])
+	declared=info.get('descriptor_arrays',{})
+	if set(arrays)!=set(declared) or any(declared[k] is not None and declared[k]!=v for k,v in arrays.items()):
+		raise ValueError('shader descriptor array shape differs from fully populated manifest')
 	if info['bindings'] != bindings:
 		raise ValueError(f'shader bindings {info["bindings"]} != manifest {bindings}')
 	known_control = p.read_bytes() in (control_fixture.affine_spirv(), control_fixture.affine_spirv(control_fixture.INCREMENT+1), control_fixture.affine_spirv(extra_rounds=control_fixture.SLOW_ROUNDS))
@@ -545,8 +599,21 @@ def compare_locked(args,out,staging,deadline):
 		validator=None
 	base, bi = prepare_shader(base, manifest, validator,deadline)
 	cand, ci = prepare_shader(cand, manifest, validator,deadline)
-	min_api = 0x403000 if 'vulkan1.3' in (bi['target_env'], ci['target_env']) else 0x401000
-	device = choose_device(devices(runner,deadline), args.mode, args.device, min_api)
+	min_api = max({'vulkan1.1':0x401000,'vulkan1.2':0x402000,'vulkan1.3':0x403000}[info['target_env']] for info in (bi,ci))
+	required = bi.get('required_subgroup_ops',0) | ci.get('required_subgroup_ops',0)
+	items = devices(runner,deadline)
+	if bi.get('requires_vulkan_memory_model') or ci.get('requires_vulkan_memory_model'):
+		min_api=max(min_api,0x402000)
+		items=[d for d in items if d.get('vulkan_memory_model') is True]
+		if not items:raise RuntimeError('required Vulkan memory model unavailable')
+	if required:
+		items = [d for d in items if d.get('subgroup_stages',0) & 32 and d.get('subgroup_operations',0) & required == required]
+		if not items: raise RuntimeError('required compute subgroup capabilities unavailable')
+	descriptor_required=bi.get('required_descriptor_ops',0)|ci.get('required_descriptor_ops',0)
+	if descriptor_required:
+		items=[d for d in items if d.get('descriptor_features',0)&descriptor_required==descriptor_required]
+		if not items:raise RuntimeError('required descriptor indexing features unavailable')
+	device = choose_device(items, args.mode, args.device, min_api)
 	verify_expected_inputs(args,manifest_sha,files,bi['sha256'],ci['sha256'])
 	requested={'blocks':args.blocks,'samples':args.samples,'warmup':args.warmup}
 	# identical device code has no optimization-specific timing evidence; do not burn a Standard/Full budget
