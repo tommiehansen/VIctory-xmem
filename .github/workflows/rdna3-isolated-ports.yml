@@ -1,0 +1,53 @@
+name: RDNA3 isolated ports
+on:
+  push:
+    branches: [audit/rdna3-isolated-ports]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  locks:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 02686aa0771d147a47d77c473a7cbecd45fb6c0d
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm pinned revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "02686aa0771d147a47d77c473a7cbecd45fb6c0d"
+      - name: Descriptor lock correctness
+        run: cargo test --locked -p victory-gpu --lib made_lock_padding
+      - name: Descriptor lock release tests
+        run: cargo test --locked --release -p victory-gpu --lib made_lock_padding
+      - name: Paired descriptor lock microbenchmark
+        run: cargo test --locked --release -p victory-gpu --lib made_lock_padding_benchmark -- --ignored --nocapture --test-threads=1
+  formats:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5ae3c1b26f715a039482bff5202e0c08c205bd9e
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm pinned revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "5ae3c1b26f715a039482bff5202e0c08c205bd9e"
+      - name: Baseline format tests
+        env:
+          VICTORY_BCPACK_FAST_BC7: '0'
+        run: cargo test --locked -p victory-formats
+      - name: Opt-in release format tests
+        env:
+          VICTORY_BCPACK_FAST_BC7: '1'
+        run: cargo test --locked --release -p victory-formats
+      - name: Paired BC7 reconstruction microbenchmark
+        if: runner.arch == 'X64'
+        run: cargo test --locked --release -p victory-formats packed_bc7_reconstruction_benchmark -- --ignored --nocapture --test-threads=1
