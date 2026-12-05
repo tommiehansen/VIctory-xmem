@@ -60,7 +60,9 @@ def create_report(sidecar, fixture='portable-guest_pages', count=1):
 		for idx,side in enumerate((0,1,1,0) if n%2==0 else (1,0,0,1)):
 			rel=f'block-{n:02d}-test/{idx}';folder=run/rel;folder.mkdir(parents=True)
 			arm={'shader_sha256':(bsha,csha)[side],'device_info':device,'correctness':'exact_bytes','output_sha256':expected,
-				'artifact_dir':rel,'timestamp_ms':[],'submit_wall_ms':[.1]*samples}
+				'artifact_dir':rel,'timestamp_ms':[],'submit_wall_ms':[.1]*samples,
+				'runner_protocol':3,'memory_class':'host_visible','buffer_memory_flags':[6]*len(bindings),
+				'dispatch_groups_x':1,'allocated_buffer_bytes':sum(len(buffers[b['input']]) for b in bindings),'init_ms':0.1,'compile_ms':0.1}
 			for b in bindings:(folder/(binding_key(b)+'.bin')).write_bytes(buffers[b['expected']])
 			write_json(folder/'result.json',arm);block.append(arm)
 		blocks.append(block)

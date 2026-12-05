@@ -65,6 +65,12 @@ def main():
 		raise RuntimeError('missing or inconsistent production execution evidence')
 	if report['identical_spirv'] or report['base_sha256'] == report['candidate_sha256']:
 		raise RuntimeError('known shader optimization control did not change SPIR-V')
+	# Read back every arm and its independently reconstructed oracle before reporting.
+	from nextgen.paging_evidence import verify_root_uav
+	provenance = json.loads((pair/'production-provenance.json').read_text())
+	verified = verify_root_uav(out, report, raw, provenance, root=pair)
+	if verified['verified_raw_arms'] != 4:
+		raise RuntimeError('incomplete production raw execution evidence')
 	# Deliberately break a single byte in the independent oracle; the same real
 	# production binaries must fail. Do not treat arbitrary process failure as success.
 	import shutil
@@ -87,7 +93,7 @@ def main():
 		raise RuntimeError('negative control left success artifacts')
 	bench.atomic_json(out/'validation.json', {'status':'passed', 'revision':revision, 'fixture':FIXTURE,
 		'evidence':expected_evidence, 'distinct_spirv':True, 'negative_oracle_rejected':True,
-		'performance_claim':None, 'coverage':'one production compute fixture'})
+		'performance_claim':None, 'verified_raw_arms':verified['verified_raw_arms'], 'coverage':'one production compute fixture'})
 	print((out/'validation.json').read_text())
 	return 0
 

@@ -204,18 +204,22 @@ def portable_evidence(folder, result):
 			raise ValueError('portable code or device identity differs')
 		if summary['evidence'] not in ('native_device_execution','software_execution','unknown_device_execution'):
 			raise ValueError('unknown portable execution kind')
+		from nextgen.paging_evidence import verify_paging, verify_root_uav
 		page_evidence=None
-		if expected_fixture!='portable-root_uav':
-			from nextgen.paging_evidence import verify_paging
+		if expected_fixture=='portable-root_uav':
+			fixture_evidence=verify_root_uav(sidecar,summary,raw,provenance)
+		else:
 			page_evidence=verify_paging(sidecar,summary,raw,provenance)
+			fixture_evidence=page_evidence
 		return {'status':'reported_fixture_pass','fixture':summary['fixture'],
 			'base_sha256':summary['base_sha256'],'candidate_sha256':summary['candidate_sha256'],
 			'oracle_sha256':identity['fixture_sha256'],'oracle_data_sha256':identity['data_sha256'],
 			'paging_evidence':page_evidence,
+			'verified_raw_arms':fixture_evidence['verified_raw_arms'],
 			'execution_kind':summary['evidence'],'device':summary['device'],
 			'code_comparison':'identical_control' if identical else 'different_spirv',
 			'activation':'not_established_for_pr','reported_timing_classification':summary['timestamp_comparison']['classification'],
-			'timing_verification':'recomputed_from_raw_arms' if page_evidence is not None else 'reported_only',
+			'timing_verification':'recomputed_from_raw_arms',
 			'coverage':'one compute fixture only; no mesh, ray tracing or gameplay coverage',
 			'report':(root/'comparison'/'results.json').relative_to(folder).as_posix(),
 			'provenance':(root/'production-provenance.json').relative_to(folder).as_posix()}
@@ -231,9 +235,11 @@ def portable_note(result):
 	note=('Portable GPU: '+p['fixture']+'; '+p['execution_kind']+'; '+p['code_comparison']+
 		'; '+('recomputed timing: ' if p.get('timing_verification')=='recomputed_from_raw_arms' else 'reported timing (not recomputed): ')+p['reported_timing_classification']+
 		'. One compute fixture only; PR activation, mesh, RT and gameplay coverage not established.')
+	if p.get('verified_raw_arms'):
+		note+=f" Verified raw arms: {p['verified_raw_arms']}."
 	if p.get('paging_evidence'):
 		e=p['paging_evidence']
-		note+=f" Verified raw arms: {e['verified_raw_arms']}; static directory load sites: {e['base_directory_load_sites']} -> {e['candidate_directory_load_sites']} (not hardware transactions)."
+		note+=f" Static directory load sites: {e['base_directory_load_sites']} -> {e['candidate_directory_load_sites']} (not hardware transactions)."
 	return note
 
 
