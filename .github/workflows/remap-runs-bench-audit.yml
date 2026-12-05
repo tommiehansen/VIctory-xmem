@@ -1,0 +1,155 @@
+name: Remap grouping native and benchmark audit
+on:
+  push:
+    branches: [audit/remap-runs-bench-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Native targeted PR ${{ matrix.pr }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pr: 582
+            head: 07ce1a9ebad83012fa882c5e6fb5070b5dd1496d
+            tests: bind_slice_groups
+            benchmark: bind_slice_groups_benchmark
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: harness
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.head }}
+          persist-credentials: false
+          path: candidate
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm pinned revision and run targeted correctness tests
+        working-directory: candidate
+        shell: bash
+        env:
+          HEAD_SHA: ${{ matrix.head }}
+          TEST_FILTER: ${{ matrix.tests }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git rev-parse HEAD | tee ../native-evidence.txt
+          cargo test --locked -p victory-hle --lib "$TEST_FILTER" -- --nocapture --test-threads=1 2>&1 | tee -a ../native-evidence.txt
+          cargo test --locked --release -p victory-hle --lib "$TEST_FILTER" -- --nocapture --test-threads=1 2>&1 | tee -a ../native-evidence.txt
+          cargo check --locked -p victory-hle --lib 2>&1 | tee -a ../native-evidence.txt
+      - name: Measure targeted native path and retain raw samples
+        working-directory: candidate
+        shell: bash
+        env:
+          BENCH_FILTER: ${{ matrix.benchmark }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-hle --lib "$BENCH_FILTER" -- --ignored --nocapture --test-threads=1 2>&1 | tee -a ../native-evidence.txt
+      - name: Benchmark tool report with strict evidence scope
+        shell: bash
+        env:
+          PR: ${{ matrix.pr }}
+        run: |
+          set +e
+          python harness/tools/benchmark-suite/portable-gpu/native_ports_report.py --pr "$PR" --log native-evidence.txt --out native-summary.json
+          code=$?
+          set -e
+          if [ "$code" -eq 5 ]; then
+            echo '::warning::Device-specific fixture unsupported; no resource-reclamation measurement.'
+          else
+            exit "$code"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-pr-${{ matrix.pr }}
+          path: |
+            native-evidence.txt
+            native-summary.json
+          if-no-files-found: warn
+  suite:
+    name: Benchmark suite PR ${{ matrix.pr }} (CPU regression)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pr: 582
+            head: 07ce1a9ebad83012fa882c5e6fb5070b5dd1496d
+            suite: mapping
+            base_flag: ''
+            candidate_flag: ''
+    env:
+      BASE_SHA: 8bf487840d4758a23df7ae47506a439d049e1dba
+      HEAD_SHA: ${{ matrix.head }}
+      PR: ${{ matrix.pr }}
+      SUITE: ${{ matrix.suite }}
+      BASE_FLAG: ${{ matrix.base_flag }}
+      CANDIDATE_FLAG: ${{ matrix.candidate_flag }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b538c2fc85762339dc6180ea8873432428a1861a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify reviewed metadata, fetch exact objects and warm dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/bench-prs/lobomfz/victory-xmem
+          metadata="target/bench-prs/lobomfz/victory-xmem/$PR.json"
+          gh api "repos/lobomfz/VIctory-xmem/pulls/$PR" > "$metadata"
+          jq -e --arg head "$HEAD_SHA" --argjson pr "$PR" '.number == $pr and .head.sha == $head and .user.login == "tommiehansen" and (.head.repo.full_name|ascii_downcase) == "tommiehansen/victory-xmem" and (.base.repo.full_name|ascii_downcase) == "lobomfz/victory-xmem"' "$metadata"
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$HEAD_SHA" "$BASE_SHA"
+          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git "$(jq -er '.base.sha' "$metadata")"
+          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+          cargo fetch --locked
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            folder="$RUNNER_TEMP/deps-$sha"
+            git worktree add --detach "$folder" "$sha"
+            (cd "$folder" && cargo fetch --locked)
+            git worktree remove "$folder"
+          done
+      - name: Quick and Standard with the existing benchmark tool
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$BASE_FLAG" ]; then args+=(--base-env "$BASE_FLAG"); fi
+          if [ -n "$CANDIDATE_FLAG" ]; then args+=(--cand-env "$CANDIDATE_FLAG"); fi
+          out="$RUNNER_TEMP/pr-evidence"
+          set +e
+          python3 tools/benchmark-suite/portable-gpu/auto_pr.py --repo . --pr "$PR" --pr-repo lobomfz/VIctory-xmem --base-commit "$BASE_SHA" --suite "$SUITE" --cpu-only --offline --trust-pr --no-auto-flags --budget 2400 --out "$out" "${args[@]}"
+          code=$?
+          set -e
+          cat "$out/ai-summary.json"
+          python3 - "$out" "$code" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          report = json.loads((out/'ai-summary.json').read_text())
+          for name in ('quick', 'standard'):
+              r = report.get(name)
+              if r:
+                  assert r['base_sha'] == os.environ['BASE_SHA']
+                  assert r['head_sha'] == os.environ['HEAD_SHA']
+                  assert r['pr'] == int(os.environ['PR'])
+          report['coverage_note'] = 'Generic CPU regression coverage; the changed native Windows path is measured separately.'
+          (out/'audit-summary.json').write_text(json.dumps(report, indent=2)+'\n')
+          raise SystemExit(int(sys.argv[2]))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: suite-pr-${{ matrix.pr }}
+          path: ${{ runner.temp }}/pr-evidence/
+          if-no-files-found: warn
