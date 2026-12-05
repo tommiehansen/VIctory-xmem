@@ -1,0 +1,55 @@
+name: Phase 8 paired thin-list split audit
+on:
+  push:
+    branches: [audit/phase8-thin-split-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_D3D12_BACKGROUND: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 31b129028fb7b44677c0bf33d976ef9b24cfb7e1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Native stream correctness
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib list::thin::tests -- --test-threads=1 --nocapture 2>&1 | tee correctness.txt
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' correctness.txt
+      - name: Same-revision ABBA on expanded production workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          for block in 0 1 2 3; do
+            if (( block % 2 == 0 )); then order="0 1 1 0"; else order="1 0 0 1"; fi
+            i=0
+            for arm in $order; do
+              log="block-${block}-${i}-arm-${arm}.txt"
+              VICTORY_THIN_SPLIT="$arm" cargo test --locked --release -p victory-gpu --features diagnostics --lib phase8_thin_translation_baseline -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$log"
+              test "$(grep -c '^PHASE8_THIN_SAMPLE ' "$log")" -eq 24
+              test "$(grep -c '^PHASE8_THIN_BASELINE .* oracle=exact' "$log")" -eq 3
+              if [[ "$arm" == 0 ]]; then
+                test "$(grep -c '^PHASE8_THIN_BASELINE .* splits=0 ' "$log")" -eq 3
+              fi
+              i=$((i+1))
+            done
+          done
+          grep -hE '^PHASE8_THIN_BASELINE .*splits=[1-9][0-9]* ' block-*-arm-1.txt | tee activated.txt
+          test -s activated.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: thin-split-evidence
+          path: |
+            correctness.txt
+            block-*.txt
+            activated.txt
