@@ -1389,6 +1389,66 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires D3D12 and dxc"]
+    fn ordinary_host_blob_native_roundtrip() {
+        let host = host().expect("D3D12 device required");
+        let dxc = dxc().expect("dxc required");
+        let dir = tempfile::tempdir().unwrap();
+        let cs = compile(&dxc, dir.path(), "[numthreads(1,1,1)] void main() {}", "cs_6_0");
+        let (root, root_blob) = root_signature(&host.device, &[], &[], true).unwrap();
+        let name = super::super::library::name("compute", &root_blob, &[&cs], "");
+        let path = dir.path().join("cache").join("test.pso");
+        let cached_calls = std::cell::Cell::new(0);
+        let fresh_calls = std::cell::Cell::new(0);
+        let create = |cache: D3D12_CACHED_PIPELINE_STATE| {
+            if cache.CachedBlobSizeInBytes == 0 {
+                fresh_calls.set(fresh_calls.get() + 1);
+            } else {
+                cached_calls.set(cached_calls.get() + 1);
+            }
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: code(&cs),
+                CachedPSO: cache,
+                ..Default::default()
+            };
+            unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
+        };
+        let _first = super::super::prepared::ordinary_pipeline_at(&path, &name, &create).unwrap();
+        super::super::prepared::flush(std::time::Duration::from_secs(10));
+        assert!(path.exists(), "driver did not supply a persisted PSO blob");
+        assert_eq!(fresh_calls.get(), 1);
+        let _second = super::super::prepared::ordinary_pipeline_at(&path, &name, &create).unwrap();
+        assert_eq!(cached_calls.get(), 1);
+        assert_eq!(fresh_calls.get(), 1, "cache was refused");
+        let mut bad = std::fs::read(&path).unwrap();
+        bad[64] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        let _third = super::super::prepared::ordinary_pipeline_at(&path, &name, &create).unwrap();
+        assert_eq!(cached_calls.get(), 1, "corrupt blob reached driver");
+        assert_eq!(fresh_calls.get(), 2);
+        super::super::prepared::flush(std::time::Duration::from_secs(10));
+        let file = std::fs::read(&path).unwrap();
+        let bytes = &file[64..];
+        assert_eq!(&file[32..64], blake3::hash(bytes).as_bytes());
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] };
+            let mut times = [0u128; 2];
+            for cached in order {
+                let cache = if cached { D3D12_CACHED_PIPELINE_STATE {
+                    pCachedBlob: bytes.as_ptr().cast(),
+                    CachedBlobSizeInBytes: bytes.len(),
+                }} else { Default::default() };
+                let start = std::time::Instant::now();
+                let _pso = create(cache).unwrap();
+                times[cached as usize] += start.elapsed().as_nanos();
+            }
+            eprintln!("PHASE11_PSO_CREATE block={block} fresh_ns={} cached_ns={}", times[0] / 2, times[1] / 2);
+        }
+        eprintln!("PHASE11_PSO_RESTORED_AND_CORRUPTION_FALLBACK_OK");
+    }
+
     /// A mesh pipeline made once is loaded from the library the next time,
     /// not compiled again (a stream without a topology never loads).
     #[test]
