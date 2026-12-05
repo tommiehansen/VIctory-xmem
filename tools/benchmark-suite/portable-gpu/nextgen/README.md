@@ -14,7 +14,7 @@ The compute extension supports scoped subgroup operations and bounded, fully pop
 
 ## Production guest paging
 
-Export the same fixture from two clean shader revisions using the benchmark harness. The fixture names are `portable-guest_pages` and `portable-guest_pages_crossing`. For [#467](https://github.com/lobomfz/VIctory-xmem/pull/467), the pinned baseline is `0fd7614bf0b5507e4d0dfb98b73cf8036b3ff641` and the candidate is `fb36b971861681053c90e90ac89de65f0ce2dd73`. Pass `VICTORY_REUSE_GUEST_PAGES=1` on the candidate only. Supply per-arm `BENCH_EXPORT_DXIL_FIXTURE` and `BENCH_EXPORT_DXIL_DIR` with `compare --base-env` and `--cand-env`. A broader CPU-suite equivalence failure remains visible independently of the portable fixture.
+Export the same fixture from two clean shader revisions using the benchmark harness. The fixture names are `portable-guest_pages` and `portable-guest_pages_crossing`. For [#467](https://github.com/lobomfz/VIctory-xmem/pull/467), the pinned baseline is `0fd7614bf0b5507e4d0dfb98b73cf8036b3ff641` and the candidate is `fb36b971861681053c90e90ac89de65f0ce2dd73`. Enable the optimization on the candidate only with the opt-in switch documented in #467. Supply per-arm `BENCH_EXPORT_DXIL_FIXTURE` and `BENCH_EXPORT_DXIL_DIR` with `compare --base-env` and `--cand-env`. A broader CPU-suite equivalence failure remains visible independently of the portable fixture.
 
 ```sh
 python3 tools/benchmark-suite/portable-gpu/nextgen/compare_guest_pages.py \
