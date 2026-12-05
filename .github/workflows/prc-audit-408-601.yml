@@ -65,8 +65,10 @@ jobs:
       - name: Verify pinned revision
         run: if ((git rev-parse HEAD) -ne 'fd5767fbe8951517566311563c73815bba63a7c3') { exit 1 }
       - name: Scoped wait and thin-list tests
-        run: cargo test --locked -p victory-gpu --lib waits:: -- --nocapture
+        run: |
+          cargo test --locked -p victory-gpu --lib waits:: -- --nocapture
       - name: Thin recording tests
-        run: cargo test --locked -p victory-gpu --lib list::thin:: -- --nocapture
+        run: |
+          cargo test --locked -p victory-gpu --lib list::thin:: -- --nocapture
       - name: Production compile
         run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
