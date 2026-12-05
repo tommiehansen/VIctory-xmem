@@ -161,3 +161,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
+
+### Experimental individual host pipeline cache
+
+`VICTORY_PIPELINE_BLOBS=1` opts ordinary host pipelines into a separate per-PSO cache instead of the monolithic pipeline library. Existing prepared title pipeline caching is unchanged. Individual blobs are checked before reuse; a missing, corrupt or driver-rejected blob falls back to fresh creation. Persistence is asynchronous and best effort. Default off; performance and driver compatibility under evaluation.
