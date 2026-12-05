@@ -5,18 +5,19 @@ import argparse
 from pathlib import Path
 import shutil
 from common import atomic_json, deadline, digest, execute, executable, load, new_output
-from mesh_export import REVISION
+from mesh_export import SOURCE_BLOBS
 from setup_tools import CONVERTER_REV, cache_session
 from spirv import inspect
 
 
 def compile_mesh(source,out,converter,validator,budget):
 	source=Path(source).resolve(strict=True);m=load(source/'mesh-export.json');out=new_output(out);end=deadline(budget)
-	state={'status':'running','revision':REVISION,'converter_revision':CONVERTER_REV,'evidence':'production_mesh_static_conversion_only','correctness':'not_executed','performance_claim':None,'modules':{}}
+	revision=m.get('revision')
+	state={'status':'running','revision':revision,'converter_revision':CONVERTER_REV,'evidence':'production_mesh_static_conversion_only','correctness':'not_executed','performance_claim':None,'modules':{}}
 	atomic_json(out/'mesh-spirv.json',state)
 	try:
 		files=[f'{case}-mode{mode}.dxil' for case in ('triangle','edge','culled') for mode in range(4)]+['constant-color.dxil']
-		if m.get('status')!='complete' or m.get('revision')!=REVISION or set(m['sha256'])!=set(files):raise ValueError('missing pinned complete mesh export')
+		if m.get('status')!='complete' or not isinstance(revision,str) or revision not in SOURCE_BLOBS or set(m['sha256'])!=set(files):raise ValueError('missing pinned complete mesh export')
 		converter=executable(converter);validator=executable(validator);csha=digest(converter);vsha=digest(validator)
 		state.update(converter_sha256=csha,validator_sha256=vsha)
 		for name in files:

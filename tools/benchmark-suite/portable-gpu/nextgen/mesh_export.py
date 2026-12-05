@@ -13,8 +13,13 @@ from common import atomic_json, deadline, digest, execute, new_output
 REVISION='61a10f575609a89ac565657ea141077bddbc92e4'
 SOURCE='crates/victory-shader/src/emit/mod.rs'
 SOURCE_BLOB='e2b85d7effe0c891600aa818addd79a6fd698576'
+SOURCE_BLOBS={
+	REVISION: SOURCE_BLOB,
+	'9469e2a82fdecc53e77e99c8a2de492e652a359e': '3b8c0f44d0e088f5703215b128ba027c4732359c',
+}
 TEST='emit::tests::nextgen_export_mesh_modes'
 ANCHOR='    #[test]\n    fn mesh_metadata_tracks_count_optimization_independently() {'
+PIXEL_HELPER='    #[cfg(windows)]\n    fn constant_color() -> Vec<u8> {'
 HOOK='''    #[test]
     fn nextgen_export_mesh_modes() {
         let out = std::path::PathBuf::from(std::env::var_os("BENCH_MESH_EXPORT_DIR").expect("output directory"));
@@ -39,21 +44,26 @@ def transform(source):
 	return source.replace(ANCHOR,HOOK+ANCHOR,1)
 
 
-def export(repo,out,budget):
+def export(repo,out,budget,revision=REVISION):
+	source_blob=SOURCE_BLOBS[revision]
 	repo=Path(repo).resolve(strict=True);out=Path(out).resolve()
 	if repo==out or repo in out.parents:raise ValueError('keep export artifacts outside the source checkout')
 	out=new_output(out);end=deadline(budget)
-	state={'status':'running','revision':REVISION,'evidence':'production_mesh_translation_test_hook','correctness':'not_executed','performance_claim':None,'fixture':'#469 synthetic triangle / edge flags / cull, four modes each'}
+	state={'status':'running','revision':revision,'evidence':'production_mesh_translation_test_hook','correctness':'not_executed','performance_claim':None,'fixture':'#469 synthetic triangle / edge flags / cull, four modes each'}
 	atomic_json(out/'mesh-export.json',state)
 	try:
-		execute(['git','cat-file','-e',REVISION+'^{commit}'],end,cwd=repo)
+		execute(['git','cat-file','-e',revision+'^{commit}'],end,cwd=repo)
 		with tempfile.TemporaryDirectory(prefix='victory-mesh-export-') as tmp:
 			work=Path(tmp)/'source'
-			execute(['git','worktree','add','--detach',work,REVISION],end,cwd=repo)
+			execute(['git','worktree','add','--detach',work,revision],end,cwd=repo)
 			try:
 				p=work/SOURCE;raw=p.read_bytes().replace(b'\r\n',b'\n')
-				if hashlib.sha1(f'blob {len(raw)}\0'.encode()+raw).hexdigest()!=SOURCE_BLOB:raise ValueError('pinned mesh source blob differs')
-				new=transform(raw.decode('utf-8'));p.write_text(new,encoding='utf-8')
+				if hashlib.sha1(f'blob {len(raw)}\0'.encode()+raw).hexdigest()!=source_blob:raise ValueError('pinned mesh source blob differs')
+				source=raw.decode('utf-8')
+				if source.count(PIXEL_HELPER)!=1:raise ValueError('unexpected pixel export helper')
+				# This helper only emits DXIL. Keep the native device tests Windows-only.
+				source=source.replace(PIXEL_HELPER, '    fn constant_color() -> Vec<u8> {', 1)
+				new=transform(source);p.write_text(new,encoding='utf-8')
 				state['test_hook_source_sha256']=digest(p)
 				env={k:v for k,v in os.environ.items() if not k.startswith(('BENCH_', 'VICTORY_'))}
 				env['BENCH_MESH_EXPORT_DIR']=str(out)
@@ -77,9 +87,9 @@ def export(repo,out,budget):
 
 
 def main():
-	p=argparse.ArgumentParser(description=__doc__);p.add_argument('--repo',required=True);p.add_argument('--out',required=True);p.add_argument('--trust-pr',action='store_true');p.add_argument('--budget',type=float,default=600);a=p.parse_args()
+	p=argparse.ArgumentParser(description=__doc__);p.add_argument('--repo',required=True);p.add_argument('--out',required=True);p.add_argument('--trust-pr',action='store_true');p.add_argument('--budget',type=float,default=600);p.add_argument('--revision',choices=SOURCE_BLOBS,default=REVISION);a=p.parse_args()
 	if not a.trust_pr:p.error('explicit --trust-pr required to compile and run source')
-	export(a.repo,a.out,a.budget)
+	export(a.repo,a.out,a.budget,a.revision)
 
 
 if __name__=='__main__':main()
