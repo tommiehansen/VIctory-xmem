@@ -10553,6 +10553,19 @@ mod tests {
     #[ignore = "native D3D12 execution of production sanitization shader"]
     fn sanitize_graph_native_exact_paired() {
         let host = crate::host::host().expect("native D3D12 device");
+        let production = std::env::var("VICTORY_GRAPH_PRODUCTION").as_deref() == Ok("1");
+        let adapter = host.adapter_id();
+        let vendor = u32::from_le_bytes(adapter[..4].try_into().unwrap());
+        println!("SANITIZE_GRAPH_ADAPTER vendor={vendor:#06x} adapter={adapter:?} driver={} production={production}", host.driver());
+        if production {
+            assert_eq!(vendor, 0x1002, "physical AMD adapter required");
+            assert!(sanitize_graph_requested(), "production graph switch must be enabled");
+            assert!(raytracing_tier(&host.device).0 >= D3D12_RAYTRACING_TIER_1_1.0, "DXR 1.1 required");
+        }
+        let mut manager = production.then(|| HwRtManager::new(&host.device).expect("real production HWRT manager"));
+        if let Some(mgr) = manager.as_ref() {
+            assert!(mgr.sanitize_homogeneous_pso.is_some(), "production graph PSO required");
+        }
         let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
         let frequency = host.test_timestamp_frequency();
         assert!(frequency > 0);
@@ -10582,6 +10595,10 @@ mod tests {
             let (src_va, dst_va, counts_va) = unsafe {
                 (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress(), counts.GetGPUVirtualAddress())
             };
+            let shadow = production.then(|| crate::shadow::Shadow::sanitize_test_shadow(src.clone(), src_ptr, bytes));
+            let (zero, zero_ptr) = host.upload_buffer(256).unwrap();
+            unsafe { std::ptr::write_bytes(zero_ptr, 0, 256); }
+            let stats_rb = host.read_back_buffer(256).unwrap();
             let mut expected = vec![0xA5u8; bytes as usize];
             let mut expected_counts = [0u32; 5];
             let mut tasks = Vec::new();
@@ -10632,7 +10649,7 @@ mod tests {
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
-            let run = |graph: bool| {
+            let mut run = |graph: bool| {
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
                 let l = list4(&list).unwrap();
@@ -10643,9 +10660,35 @@ mod tests {
                     l.CopyBufferRegion(&dst, 0, &initial, 0, bytes);
                     l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 }
+                let stats = manager.as_ref().map(|mgr| mgr.pool.lock().unwrap_or_else(|e| e.into_inner()).stats.clone());
+                if let Some(stats) = stats.as_ref() {
+                    list.keep(stats);
+                    list.keep(&zero);
+                    list.keep(&stats_rb);
+                    unsafe {
+                        l.ResourceBarrier(&[crate::host::transition(stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        l.CopyBufferRegion(stats, 0, &zero, 0, 256);
+                        l.ResourceBarrier(&[crate::host::transition(stats, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    }
+                }
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
-                if graph && let Some((params, x, y)) = &admitted {
+                if let Some(mgr) = manager.as_mut() {
+                    let before_saved = SANITIZE_GRAPH_SAVED.load(Ordering::Relaxed);
+                    let before_admitted = SANITIZE_GRAPH_ADMITTED.load(Ordering::Relaxed);
+                    let before_total = SANITIZE_GRAPH_TOTAL.load(Ordering::Relaxed);
+                    let old = if graph { None } else { mgr.sanitize_homogeneous_pso.take() };
+                    let mut work = Work { piece: Some((dst.clone(), dst_va, bytes)), ..Default::default() };
+                    for t in &tasks {
+                        mgr.sanitize_graph_or_direct(&list, &mut work, shadow.as_ref(), src_va + u64::from(t.src), dst_va + u64::from(t.dst), t.count, t.limit, t.mode, t.kind);
+                    }
+                    mgr.flush_sanitize_graph(&list, &mut work);
+                    assert!(work.sanitize_graphs.is_empty());
+                    if !graph { mgr.sanitize_homogeneous_pso = old; }
+                    assert_eq!(SANITIZE_GRAPH_TOTAL.load(Ordering::Relaxed) - before_total, if graph { u64::from(n) } else { 0 });
+                    assert_eq!(SANITIZE_GRAPH_SAVED.load(Ordering::Relaxed) - before_saved, if graph { u64::from(saved) } else { 0 });
+                    assert_eq!(SANITIZE_GRAPH_ADMITTED.load(Ordering::Relaxed) - before_admitted, if graph && saved > 0 { u64::from(n) } else { 0 });
+                } else if graph && let Some((params, x, y)) = &admitted {
                     record_sanitize_homogeneous(&l, &hroot, &homogeneous, src_va, dst_va, counts_va, params, *x, *y);
                 } else {
                     for t in &tasks {
@@ -10671,12 +10714,29 @@ mod tests {
                     l.CopyBufferRegion(&rb, 0, &dst, 0, bytes);
                     l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 }
+                if let Some(stats) = stats.as_ref() {
+                    unsafe {
+                        l.ResourceBarrier(&[crate::host::transition(stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        l.CopyBufferRegion(&stats_rb, 0, stats, 0, 256);
+                        l.ResourceBarrier(&[crate::host::transition(stats, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    }
+                }
                 list.close();
                 host.execute(&[&list]);
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(host.log_messages(), None);
                 assert_eq!(unsafe { std::slice::from_raw_parts(rb_ptr, bytes as usize) }, expected.as_slice());
-                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                if production {
+                    let mut ptr = std::ptr::null_mut();
+                    unsafe {
+                        stats_rb.Map(0, None, Some(&mut ptr)).unwrap();
+                        let actual = std::slice::from_raw_parts(ptr.cast::<u8>().add(SANITIZE_COUNTS_AT as usize).cast::<u32>(), 5);
+                        assert_eq!(actual, &expected_counts);
+                        stats_rb.Unmap(0, None);
+                    }
+                } else {
+                    assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                }
                 let mut ptr = std::ptr::null_mut();
                 let gpu_ns = unsafe {
                     time_rb.Map(0, None, Some(&mut ptr)).unwrap();
@@ -10696,7 +10756,7 @@ mod tests {
                 let ns = times.map(|t| t.0);
                 let gpu_ns = times.map(|t| t.1);
                 let record_ns = times.map(|t| t.2);
-                println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
+                println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency} production={production}", compact.is_some() as u8);
             }
         }
         }

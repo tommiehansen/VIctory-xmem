@@ -1052,6 +1052,12 @@ impl Shadow {
             .get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    #[cfg(test)]
+    pub(crate) fn sanitize_test_shadow(buffer: ID3D12Resource, data: *mut u8, len: u64) -> Shadow {
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Self::new(buffer, data, gpu, 0, len)
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
