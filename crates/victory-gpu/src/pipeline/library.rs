@@ -600,6 +600,9 @@ pub(crate) fn pipeline(
     if super::prepared::active() {
         return super::prepared::pipeline(name, create);
     }
+    if super::prepared::ordinary_enabled() {
+        return super::prepared::ordinary_pipeline(name, create);
+    }
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         create(D3D12_CACHED_PIPELINE_STATE::default())
@@ -737,7 +740,7 @@ pub(crate) fn save(now: bool) {
 }
 
 fn write_cache(dir: &std::path::Path) {
-    let library = library();
+    let library = if super::prepared::ordinary_enabled() { None } else { library() };
     let _saving = crate::timeline::span("pipeline: save the library and early list");
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
