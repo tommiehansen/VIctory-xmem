@@ -1,0 +1,21 @@
+name: Launcher swap limit
+on:
+  push:
+    branches: [ci/configurable-swap-limit-451]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash -n run.sh
+          bash -n tools/test-swap-limit.sh
+          bash tools/test-swap-limit.sh
+      - name: Check systemd accepts the MiB values
+        run: |
+          for mb in 0 2048 6144 12288; do
+            printf '[Unit]\nDescription=Swap cap validation\n[Service]\nType=oneshot\nExecStart=/bin/true\nMemorySwapMax=%sM\n' "$mb" > /tmp/swap-cap.service
+            systemd-analyze verify /tmp/swap-cap.service
+          done
