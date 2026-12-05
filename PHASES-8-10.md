@@ -8,12 +8,12 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 | Track | Status | Upstream |
 |---|---|---|
-| 8.P0.1 Parallel list translation | PUBLISHED | [#599](https://github.com/lobomfz/VIctory-xmem/pull/599) |
-| 8.P0.2 GPU texture detiling | PROTOTYPE | — |
+| 8.P0.1 Parallel list translation | READY FOR REVIEW | [#599](https://github.com/lobomfz/VIctory-xmem/pull/599) |
+| 8.P0.2 GPU texture detiling | PRODUCTION | — |
 | 8.P0.3 Quant24 GPU decoding | PUBLISHED | [#595](https://github.com/lobomfz/VIctory-xmem/pull/595) |
 | 8.P1.1 Structural shader optimization | PUBLISHED | [#598](https://github.com/lobomfz/VIctory-xmem/pull/598) |
 | 8.P1.2 GPU-resident buffer fills | PROTOTYPE | — |
-| 8.P1.3 HWRT preparation | PROTOTYPE | — |
+| 8.P1.3 HWRT preparation | PUBLISHED | [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) |
 | 9.P0.1 GPU shader specialization | RESEARCH | — |
 | 9.P0.2 Compute dispatch fusion | PROTOTYPE | — |
 | 9.P0.3 Synchronous memory stalls | RESEARCH | — |
@@ -31,23 +31,23 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## 8.P0.1 — Parallel list translation
 
-- Status: PUBLISHED
+- Status: READY FOR REVIEW
 - Branch / revision: [perf/phase8-thin-split-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-thin-split-20261205) / [`4e6dfd69202d659e798884fcda4ca3009992316e`](https://github.com/tommiehansen/VIctory-xmem/commit/4e6dfd69202d659e798884fcda4ca3009992316e)
 - Scope / production activation: Opt-in eligible closed graphics lists; real synthetic draw activation, exact pixels on earlier head; independent opt-in production census of closed/compatible/large/queued/split lists added; actual title frequency not measured
-- Correctness / benchmark: 4096 draws 2.287→1.838 ms CPU translation, tail 1.945→0.767 ms; WARP submit 75.412→72.193 ms; 1500 draws +2.83% paired; 256 no split; [CI 47525827524](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47525827524)
+- Correctness / benchmark: Paired 4096 draws 2.287→1.838 ms CPU translation, tail 1.945→0.767 ms; WARP submit 75.412→72.193 ms; [CI 47525827524](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47525827524). Current 4e6dfd6 [CI 47536772033](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536772033) passed checkpoint 2/2, all-targets and exact pixels at 256/1500/4096; 10 splits at 4096, 1.840 ms total, 0.756 ms tail (enabled-only); zero splits at 256. Draft removed.
 - Upstream: [#599](https://github.com/lobomfz/VIctory-xmem/pull/599)
 - Remaining work / blockers: Real title frequency, descriptor reads, concurrency and list ordering under complex states
-- Next concrete action: CI 47535448004 passed checkpoint tests and compilation but render fixture stopped before execution: missing VICTORY_D3D12_WARP=1; fixed CI at 4e6dfd6. Read [47536772033](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536772033), then extend texture/SRV fixture; Standard, title capture
+- Next concrete action: Extend texture/SRV fixture; Standard title capture and actual eligibility; no hardware gate for review.
 
 ## 8.P0.2 — GPU texture detiling
 
-- Status: PROTOTYPE
-- Branch / revision: [perf/phase8-gpu-detile-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-gpu-detile-20261205) / [`12a965d411073bb8646b14f90db10665134120e5`](https://github.com/tommiehansen/VIctory-xmem/commit/12a965d411073bb8646b14f90db10665134120e5)
-- Scope / production activation: Isolated WARP kernel; not production
-- Correctness / benchmark: Exact parity on test formats; end-to-end timing absent; [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417)
+- Status: PRODUCTION
+- Branch / revision: [perf/phase8-gpu-detile-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-gpu-detile-20261205) / [`c8733a4`](https://github.com/tommiehansen/VIctory-xmem/commit/c8733a4a4636e8e3f3589cc5b4d49d19c3107673)
+- Scope / production activation: Opt-in VICTORY_GPU_DETILE=1; bounded single-level/single-layer 2D non-XOR layouts, immutable upload snapshot and linear UAV, prelude copy and flight retention; default CPU path, no default mutex lock. Actual production activation not yet verified.
+- Correctness / benchmark: Earlier isolated WARP exact matrix [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417); current CI [47538464708](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538464708) with strict nonzero test/marker gate; no net performance timing.
 - Upstream: not published
 - Remaining work / blockers: Staging lifecycle, placement, BC mips/tails/array/3D, GPU upload synchronization
-- Next concrete action: Integrate existing kernel with texture upload path and fence-safe scratch; compare CPU/GPU
+- Next concrete action: Check compile and executed matrix, exercise production Prepared and real prelude activation, prove flight retention and measure CPU+GPU costs; publish functional draft.
 
 ## 8.P0.3 — Quant24 GPU decoding
 
@@ -64,10 +64,10 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Status: PUBLISHED
 - Branch / revision: [perf/phase8-exact-loop-hoist-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-exact-loop-hoist-20261205) / [`4dc433fef9c260c93753f23bf0221790851b9f26`](https://github.com/tommiehansen/VIctory-xmem/commit/4dc433fef9c260c93753f23bf0221790851b9f26)
 - Scope / production activation: Opt-in exact integer LICM for reducible natural multi-block loops with unique dedicated preheader, dominance and inner-first order; IR activation
-- Correctness / benchmark: 17 optimizer tests passed; lib/tests/examples checks pass; all-targets guard_runs E0603 reproduced on both base and head; [CI 47535356125](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47535356125); no actual shader execution timing
+- Correctness / benchmark: 17 optimizer tests, lib/tests/examples checks; all-targets guard_runs E0603 reproduced on base and head. Current [CI 47537322843](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47537322843) passed production LICM-generated DXIL, 32 WARP dispatch arms, independent 4096-word exact oracle; median 2.59655→2.56485 ms (-1.22%, paired -1.23%), cold outlier; too small for readiness.
 - Upstream: [#598](https://github.com/lobomfz/VIctory-xmem/pull/598)
 - Remaining work / blockers: Descriptor-load hoisting, guard coalescing, SimplifyCFG and actual shader execution not yet implemented/validated
-- Next concrete action: Actual DXIL fixture uses production LICM on a multi-block loop, independent 4096-word oracle, 32 paired dispatch timestamp arms; [CI 47537322843](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47537322843). Read result; separate descriptor hoisting, guard coalescing and SimplifyCFG
+- Next concrete action: Implement separate descriptor hoisting, guard coalescing and SimplifyCFG; warm paired dispatch benchmark; retain draft pending meaningful benefit.
 
 ## 8.P1.2 — GPU-resident buffer fills
 
@@ -81,13 +81,13 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## 8.P1.3 — HWRT preparation
 
-- Status: PROTOTYPE
+- Status: PUBLISHED
 - Branch / revision: [perf/phase8-rt-geometry-current-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-rt-geometry-current-20261205) / [`8941adb7578594aafc842b104e1a0835dae817ad`](https://github.com/tommiehansen/VIctory-xmem/commit/8941adb7578594aafc842b104e1a0835dae817ad)
 - Scope / production activation: Geometry layout/refit candidate on final #429 b07015e; compact builds retain Vec, updatable builds share Arc<Vec> without copying the full allocation; #429 unchanged
-- Correctness / benchmark: Earlier head b54c1c5 [CI 47534887496](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47534887496) passed 64 paired rows, correctness and all-targets; refits roughly 54–72% faster but full builds n64/n256 ~28% slower; new adaptive layout pending mixed 0/25/75/100% refit workload (96 additional blocks)
-- Upstream: not published
+- Correctness / benchmark: Current [CI 47536751725](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536751725) passed correctness, all-targets and 160 paired blocks. Compact full-build n8/64/256 +1.9/+2.1/-5.6%; refits -69.1/-55.0/-58.8%; mixed 25% refits -24.5/-21.8/-28.8%, 75% -58.7/-47.0/-54.1%, 100% -68.8/-54.6/-59.4% (all 8 blocks win in each refit case). 0% mixed +8.9/+14.7/+5.6% remains a regression.
+- Upstream: [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) draft, explicitly stacked on #429; #452 compatibility pending.
 - Remaining work / blockers: Current HWRT stack compatibility, index caching, clamp, staging, remap and feedback; no duplicate #429/#452/#595
-- Next concrete action: Read [CI 47536751725](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536751725); check all-build and mixed regressions, publish stack-aware draft when functional
+- Next concrete action: Avoid allocation for updatable full builds / in-place refit clone; rerun mixed workload and stack compatibility; only then ready.
 
 ## 9.P0.1 — GPU shader specialization
 
@@ -164,10 +164,10 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Status: PUBLISHED
 - Branch / revision: [perf/phase10-resolved-production-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase10-resolved-production-20261205) / [`bb6b9c3fc50cafcaa8eb0ce13b124a820bba03e6`](https://github.com/tommiehansen/VIctory-xmem/commit/bb6b9c3fc50cafcaa8eb0ce13b124a820bba03e6)
 - Scope / production activation: Opt-in static compute SRV, copied tables only; host canonical lease plus fence-held 16 MiB subarena, ordinary lookup on exhaustion; actual draw binding activation not proven
-- Correctness / benchmark: Standard 1024 exact WARP rows, 10 slot oracles; 16 steps mixed divergent 59.321→19.220 ms, CPU prep 0.519–0.613 ms/256 KiB; unchanged structural assertion (0,1), record key test and production compile passed at bcda336; [CI 47535701868](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47535701868) passed 9/9 exact WARP outputs for original, updated and unknown generation, resolved and fallback, plus record oracle and compile at 6d64f21; native AMD skipped; [CI 47533874361](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47533874361)
+- Correctness / benchmark: Prior Standard 1024 exact WARP rows, 10 slot oracles; 16 steps mixed divergent 59.321→19.220 ms, CPU prep 0.519–0.613 ms/256 KiB. Current [CI 47536982279](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536982279) passed 9/9 exact WARP output arms, record oracle, pinned table allocator and all-targets compile. Hardware skipped; actual production binding and net cost unproven.
 - Upstream: [#601](https://github.com/lobomfz/VIctory-xmem/pull/601) (draft)
 - Remaining work / blockers: Production output/lifetime/late update/fallback and root-signature validation; true submission snapshot not yet generalized
-- Next concrete action: Read [CI 47536982279](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536982279) for pinned table allocator, compile and WARP oracle; then actual host binding activation and net cost. Draft #601 published; ready only with evidence.
+- Next concrete action: Verify actual HostList root binding activation and net cost, late updates, fallback, descriptor exhaustion and flight reuse; draft #601 retained.
 
 ## 10.P0.2 — Direct descriptor indexing
 
