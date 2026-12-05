@@ -45,6 +45,13 @@ uint lookup(uint n, uint mode) {
         uint slot = word & 0xFFFFFu;
         [branch] if ((word >> 20) == key.y && slot != 0) return slot;
     }
+    if (mode == 5) {
+        uint slot = record.w & 0xFFFFFu;
+        [branch] if (slot != 0) {
+            uint2 held_key = direct_rows.Load2(slot * 8);
+            [branch] if (all(held_key == key)) return slot;
+        }
+    }
     uint2 offsets = mode == 0 ? hashes(key.x, key.y) : records.Load2(at + 16);
     return (probe(key, offsets.x) | probe(key, offsets.y)) & 0xFFFFFu;
 }
@@ -69,6 +76,8 @@ void hybrid(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 2
 void resolved(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 3); }
 [RootSignature(RS)] [numthreads(64,1,1)]
 void packed(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 4); }
+[RootSignature(RS)] [numthreads(64,1,1)]
+void hinted(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 5); }
 "#;
 
 struct Fixture {
@@ -76,6 +85,8 @@ struct Fixture {
     places: Vec<[u32; 4]>,
     direct: Vec<[u32; 2]>,
     packed: Vec<u32>,
+    slot_keys: Vec<[u32; 2]>,
+    hint_hits: usize,
     resolved: Vec<u32>,
     payload: Vec<u32>,
     direct_hits: usize,
@@ -135,6 +146,13 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
         }
     }
     let packed: Vec<u32> = direct.iter().enumerate().map(|(i,&[g,slot])| crate::records::direct::pack(i as u32,g,slot).unwrap_or(0)).collect();
+    // Full slot address space: even the largest masked stale hint is in bounds.
+    let mut slot_keys = vec![[0u32; 2]; RECORD_SLOTS as usize + 1];
+    for (&key, &slot) in &map {
+        assert_eq!(slot_keys[slot as usize], [0, 0], "unique slot per key");
+        slot_keys[slot as usize] = key;
+    }
+    let mut hint_hits = 0;
     let mut packed_hits = 0;
     let mut records = Vec::with_capacity(count);
     let mut resolved = Vec::with_capacity(count);
@@ -156,8 +174,24 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
         };
         let [a,b] = record_place_offsets(key[0], key[1]);
         let slot = if tag == RECORD_TAG { map.get(&key).copied().unwrap_or(0) } else { 0 };
-        // Deliberately stale word 3: never use the title's cached slot as proof.
-        records.push([tag,key[0],key[1],RECORD_SLOTS,a,b,0,0]);
+        // Mix valid hints, stale generations, other occupied slots, zero and
+        // an unoccupied maximum slot. The original arms ignore word 3.
+        let hint = if !mixed { slot } else {
+            match n % 16 {
+                0 => i, // current-generation slot for an old-generation record
+                2 | 4 => i, // missing keys with an occupied hint
+                6 => 0,
+                7 => RECORD_SLOTS,
+                8 => (i % count as u32) + 1,
+                _ => slot,
+            }
+        };
+        let valid_hint = tag == RECORD_TAG && hint != 0 && slot_keys[hint as usize] == key;
+        if valid_hint {
+            assert_eq!(hint, slot, "hint must agree with independent oracle");
+            hint_hits += 1;
+        }
+        records.push([tag,key[0],key[1],hint | (1 << 31),a,b,0,0]);
         resolved.push(slot);
         if tag == RECORD_TAG && key[1] < (1 << 30) && direct.get(key[0] as usize).is_some_and(|r| r[0] == key[1] && r[1] != 0) {
             direct_hits += 1;
@@ -166,7 +200,7 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
             packed_hits += 1;
         }
     }
-    Fixture { records, places, direct, packed, resolved, payload, direct_hits, packed_hits }
+    Fixture { records, places, direct, packed, slot_keys, hint_hits, resolved, payload, direct_hits, packed_hits }
 }
 
 #[test]
@@ -182,7 +216,7 @@ fn phase10_record_lookup_execution() {
     // SAFETY: all bindings live through each completed fence; no descriptor
     // table or upload is mutated while a dispatch can access it.
     unsafe {
-        let programs: Vec<Vec<u8>> = [s!("hashed"),s!("carried"),s!("hybrid"),s!("resolved"),s!("packed")].into_iter()
+        let programs: Vec<Vec<u8>> = [s!("hashed"),s!("carried"),s!("hybrid"),s!("resolved"),s!("packed"),s!("hinted")].into_iter()
             .map(|entry| compile(HLSL, entry, s!("cs_5_1")).expect("lookup shader")).collect();
         let root: ID3D12RootSignature = device.CreateRootSignature(0,&programs[0]).unwrap();
         let psos: Vec<ID3D12PipelineState> = programs.iter().map(|code| device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -242,6 +276,9 @@ fn phase10_record_lookup_execution() {
                 local(bytes(&fixture.resolved)),local(bytes(&fixture.payload))
             ];
             let packed_buffer = local(bytes(&fixture.packed));
+            let hint_buffer = local(bytes(&fixture.slot_keys));
+            assert!(fixture.hint_hits > 0);
+            if mixed { assert!(fixture.hint_hits < count); } else { assert_eq!(fixture.hint_hits, count); }
             run(&mut done);
             for steps in [4u32,16] {
                 for lane_mask in [0u32,63] {
@@ -264,7 +301,7 @@ fn phase10_record_lookup_execution() {
                         list.SetPipelineState(&psos[mode]);
                         list.SetComputeRoot32BitConstants(0,3,[mask,steps,lane_mask].as_ptr().cast(),0);
                         for (i,(buffer,_)) in buffers.iter().enumerate() {
-                            let buffer = if i == 2 && mode == 4 { &packed_buffer.0 } else { buffer };
+                            let buffer = if i == 2 && mode == 4 { &packed_buffer.0 } else if i == 2 && mode == 5 { &hint_buffer.0 } else { buffer };
                             list.SetComputeRootShaderResourceView(i as u32+1,buffer.GetGPUVirtualAddress());
                         }
                         list.SetComputeRootUnorderedAccessView(6,output.GetGPUVirtualAddress());
@@ -286,13 +323,13 @@ fn phase10_record_lookup_execution() {
                         readback.Unmap(0,None);
                         ns
                     };
-                    for (a,b) in [(0usize,1usize),(1,2),(1,3),(1,4)] {
+                    for (a,b) in [(0usize,1usize),(1,2),(1,3),(1,4),(1,5)] {
                         measure(a); measure(b);
                         for block in 0..blocks {
                             let order = if block%2==0 {[a,b,b,a]} else {[b,a,a,b]};
                             for (position,mode) in order.into_iter().enumerate() {
                                 let ns = measure(mode);
-                                println!("PHASE10_RECORD base={a} cand={b} mixed={mixed} steps={steps} lane_mask={lane_mask} count={count} direct_hits={} packed_hits={} block={block} pos={position} mode={mode} gpu_ns={ns:.1} oracle=exact",fixture.direct_hits,fixture.packed_hits);
+                                println!("PHASE10_RECORD base={a} cand={b} mixed={mixed} steps={steps} lane_mask={lane_mask} count={count} direct_hits={} packed_hits={} hint_hits={} block={block} pos={position} mode={mode} gpu_ns={ns:.1} oracle=exact",fixture.direct_hits,fixture.packed_hits,fixture.hint_hits);
                             }
                         }
                     }
