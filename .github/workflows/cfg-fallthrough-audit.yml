@@ -1,0 +1,50 @@
+name: CFG fallthrough regression
+on:
+  push:
+    branches: [audit/cfg-fallthrough-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: '546'
+            sha: '201e3166e905dc5b5ad849673bc5d48463b8a2e5'
+          - pr: '404'
+            sha: '481ed08485a37514d3367cb2bcf7f8ed85a0331c'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm exact revision
+        env:
+          SHA: ${{ matrix.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - name: Shader debug tests
+        run: cargo test --locked -p victory-shader --lib
+      - name: Shader release tests
+        run: cargo test --locked --release -p victory-shader --lib
+      - name: Negative control for the fallthrough regression
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('crates/victory-shader/src/ir.rs')
+          s = p.read_text()
+          a = '*not_taken = remap[*not_taken];'
+          assert s.count(a) == 1
+          p.write_text(s.replace(a, '// deliberately omit fallthrough remap in audit'))
+          PY
+          set +e
+          cargo test --locked -p victory-shader --lib pruning_remaps_both_branch_targets_past_a_dead_block > "$RUNNER_TEMP/negative.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/negative.log"
+          test "$result" -ne 0
+          grep -q 'test .*pruning_remaps_both_branch_targets_past_a_dead_block .*FAILED' "$RUNNER_TEMP/negative.log"
+          git restore crates/victory-shader/src/ir.rs
