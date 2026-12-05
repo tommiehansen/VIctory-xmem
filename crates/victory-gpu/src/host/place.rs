@@ -378,3 +378,63 @@ mod tests {
         drop((card, pc));
     }
 }
+
+
+// Initial conservative planner adapted from MiniVI #408 (GPL-3.0).
+// Keep it test-only until descriptor rebinding and submission lifetime are verified.
+#[cfg(test)]
+mod card_fill_plan {
+    #[derive(Clone, Copy)]
+    enum Seen {
+        Placed { dst: usize, len: usize, shadow: usize, kept: bool },
+        Write { dst: usize, len: usize },
+        Run,
+        Fill { src: usize, len: usize, slot: bool },
+    }
+
+    fn eligible(steps: &[Seen], i: usize, gpu: u64, room: u64) -> Option<usize> {
+        let &Seen::Fill { src, len, slot: true } = steps.get(i)? else { return None };
+        if len == 0 || len > 65536 || gpu % 256 != 0 || (len as u64).next_multiple_of(256) > room {
+            return None;
+        }
+        let end = src.checked_add(len)?;
+        let mut selected = None;
+        for (k, &step) in steps.iter().enumerate() {
+            match step {
+                Seen::Run => return None,
+                Seen::Write { dst, len } => {
+                    let to = dst.checked_add(len)?;
+                    if dst < end && src < to { return None; }
+                }
+                Seen::Placed { dst, len, shadow, kept } => {
+                    let to = dst.checked_add(len)?;
+                    if dst >= end || src >= to { continue; }
+                    // first stage: exactly one complete, earlier kept copy
+                    if k >= i || !kept || dst > src || to < end || selected.is_some() {
+                        return None;
+                    }
+                    selected = Some(shadow);
+                }
+                Seen::Fill { .. } => {}
+            }
+        }
+        selected
+    }
+
+    #[test]
+    fn card_fill_requires_full_ordered_coverage() {
+        let copy = Seen::Placed { dst: 256, len: 512, shadow: 7, kept: true };
+        let fill = Seen::Fill { src: 256, len: 256, slot: true };
+        assert_eq!(eligible(&[copy, fill], 1, 256, 512), Some(7));
+        assert_eq!(eligible(&[fill, copy], 0, 256, 512), None);
+        assert_eq!(eligible(&[copy, fill, copy], 1, 256, 512), None);
+        assert_eq!(eligible(&[copy, Seen::Run, fill], 2, 256, 512), None);
+        assert_eq!(eligible(&[copy, Seen::Write { dst: 511, len: 1 }, fill], 2, 256, 512), None);
+        assert_eq!(eligible(&[copy, Seen::Write { dst: 512, len: 1 }, fill], 2, 256, 512), Some(7));
+        assert_eq!(eligible(&[copy, fill], 1, 257, 512), None);
+        assert_eq!(eligible(&[copy, fill], 1, 256, 255), None);
+        assert_eq!(eligible(&[copy, Seen::Fill { src: 256, len: 256, slot: false }], 1, 256, 512), None);
+        assert_eq!(eligible(&[copy, Seen::Fill { src: 256, len: 513, slot: true }], 1, 256, 1024), None);
+        assert_eq!(eligible(&[copy, Seen::Fill { src: usize::MAX, len: 2, slot: true }], 1, 256, 512), None);
+    }
+}
