@@ -619,6 +619,11 @@ fn export_portable_dxil(ctx: &RunCtx<'_>, root: &std::path::Path) -> anyhow::Res
         add("corpus", label, &container)?;
     }
     add("portable", "root_uav", &crate::fixtures::portable_root_uav())?;
+    for (name, crosses_page) in [("guest_pages", false), ("guest_pages_crossing", true)] {
+        if selected.as_deref().is_some_and(|s| s.strip_prefix("portable-") == Some(name)) {
+            add("portable", name, &crate::fixtures::portable_guest_pages(crosses_page))?;
+        }
+    }
     for (group, items) in [
         ("cluster-eligible", guest_load_cluster_qualifying_containers()),
         ("cluster-rejected", guest_load_cluster_rejected_containers()),
