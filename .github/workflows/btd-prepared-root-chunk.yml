@@ -1,0 +1,31 @@
+name: BTD prepared root chunk ABI
+on:
+  push:
+    branches: ['btd/prepared-root-chunk-20261205']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib prepared_root_chunk -- --nocapture
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - if: matrix.os == 'windows-latest'
+        shell: bash
+        env:
+          VICTORY_ROOT_CHUNK_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib prepared_root_chunk_native_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee root-chunk.txt
+          test "$(grep -c 'PREPARED_ROOT_CHUNK_EXACT src=' root-chunk.txt)" -eq 48
+      - if: always() && matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-evidence
+          path: root-chunk.txt

@@ -94,6 +94,8 @@ mod int64_tests;
 mod intersect_tests;
 mod lower;
 mod node_probe;
+#[cfg(test)]
+mod prepared_root_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
