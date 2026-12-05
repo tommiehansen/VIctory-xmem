@@ -5271,6 +5271,8 @@ struct OneOff {
     fence: ID3D12Fence,
     value: u64,
     scratch: ID3D12Resource,
+    #[cfg(test)]
+    masked_empty: Option<(ID3D12Resource, ID3D12Resource)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; used under `Mutex`.
@@ -5309,11 +5311,113 @@ impl OneOff {
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
             list.Close()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-            Ok(Self { queue, alloc, list, fence, value: 0, scratch })
+            let mut one = Self { queue, alloc, list, fence, value: 0, scratch, #[cfg(test)] masked_empty: None };
+            #[cfg(test)]
+            if std::env::var_os("VICTORY_QUANT24_MASKED_EMPTY_TLAS").is_some_and(|v| v == "1") {
+                one.init_masked_empty(device, device5)?;
+            }
+            Ok(one)
         }
     }
 
-    /// Builds a TLAS of no instances at `dest` and waits for it.
+    // The audit-only alternate sentinel contains one valid BLAS with instance mask zero.
+    // Keep both resources alive for the lifetime of every empty TLAS.
+    fn empty_inputs(&self) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        let inputs = empty_tlas_inputs();
+        #[cfg(test)]
+        if let Some((instances, _blas)) = &self.masked_empty {
+            return D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                NumDescs: 1,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    InstanceDescs: unsafe { instances.GetGPUVirtualAddress() },
+                },
+                ..inputs
+            };
+        }
+        inputs
+    }
+
+    #[cfg(test)]
+    fn init_masked_empty(&mut self, device: &ID3D12Device, device5: &ID3D12Device5) -> windows::core::Result<()> {
+        let vertices = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let triangle = [0.0f32, 0.0, 8.0, 1.0, 0.0, 8.0, 0.0, 1.0, 8.0];
+        let geom = unsafe {
+            let mut ptr = std::ptr::null_mut();
+            vertices.Map(0, None, Some(&mut ptr))?;
+            if ptr.is_null() { return Err(windows::core::Error::empty()); }
+            std::ptr::copy_nonoverlapping(triangle.as_ptr(), ptr.cast::<f32>(), triangle.len());
+            vertices.Unmap(0, None);
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        VertexCount: 3,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: vertices.GetGPUVirtualAddress(), StrideInBytes: 12,
+                        },
+                        ..Default::default()
+                    },
+                },
+            }
+        };
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geom },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info); }
+        assert!(info.ResultDataMaxSizeInBytes > 0, "masked sentinel BLAS prebuild");
+        let blas = create_default_buffer(device, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+        self.scratch = create_default_buffer(device, info.ScratchDataSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        eprintln!("QUANT24_STAGE masked_sentinel_blas_build");
+        unsafe {
+            self.alloc.Reset()?;
+            self.list.Reset(&self.alloc, None)?;
+            self.list.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: blas.GetGPUVirtualAddress(),
+                Inputs: inputs, SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: self.scratch.GetGPUVirtualAddress(),
+            }, None);
+            self.list.ResourceBarrier(&[uav_barrier()]);
+            self.list.Close()?;
+            let cl: ID3D12CommandList = self.list.cast()?;
+            self.queue.ExecuteCommandLists(&[Some(cl)]);
+            self.value += 1;
+            self.queue.Signal(&self.fence, self.value)?;
+            while self.fence.GetCompletedValue() < self.value { std::thread::yield_now(); }
+            device.GetDeviceRemovedReason()?;
+        }
+        let instances = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        unsafe {
+            let va = blas.GetGPUVirtualAddress();
+            let mut words = [0u32; 16];
+            words[0] = 1.0f32.to_bits(); words[5] = 1.0f32.to_bits(); words[10] = 1.0f32.to_bits();
+            // The instance mask is zero. Its valid triangle intersects the first oracle ray if exposed.
+            words[14] = va as u32; words[15] = (va >> 32) as u32;
+            let mut ptr = std::ptr::null_mut();
+            instances.Map(0, None, Some(&mut ptr))?;
+            if ptr.is_null() { return Err(windows::core::Error::empty()); }
+            std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len());
+            instances.Unmap(0, None);
+        }
+        self.masked_empty = Some((instances, blas));
+        let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&self.empty_inputs(), &mut sizes); }
+        assert!(sizes.ResultDataMaxSizeInBytes > 0, "masked sentinel TLAS prebuild");
+        self.scratch = create_default_buffer(device, sizes.ScratchDataSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        eprintln!("QUANT24_STAGE masked_sentinel_blas_ready");
+        Ok(())
+    }
+
+    /// Builds an empty TLAS at `dest` and waits for it.
     fn empty_tlas(&mut self, dest: u64) -> windows::core::Result<()> {
         // SAFETY: the last use was waited for; `dest` is a live structure
         // buffer of at least an empty TLAS's size.
@@ -5323,20 +5427,26 @@ impl OneOff {
             self.list.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: dest,
-                    Inputs: empty_tlas_inputs(),
+                    Inputs: self.empty_inputs(),
                     SourceAccelerationStructureData: 0,
                     ScratchAccelerationStructureData: self.scratch.GetGPUVirtualAddress(),
                 },
                 None,
             );
+            #[cfg(test)]
+            eprintln!("QUANT24_STAGE empty_tlas_recorded");
             self.list.Close()?;
             let cl: ID3D12CommandList = self.list.cast()?;
+            #[cfg(test)]
+            eprintln!("QUANT24_STAGE empty_tlas_execute");
             self.queue.ExecuteCommandLists(&[Some(cl)]);
             self.value += 1;
             self.queue.Signal(&self.fence, self.value)?;
             while self.fence.GetCompletedValue() < self.value {
                 std::thread::yield_now();
             }
+            #[cfg(test)]
+            eprintln!("QUANT24_STAGE empty_tlas_executed");
         }
         Ok(())
     }
@@ -6679,8 +6789,12 @@ impl HwRtManager {
     ) -> windows::core::Result<HostMem> {
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: valid inputs and out pointer.
-        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&empty_tlas_inputs(), &mut info) };
+        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&one_off.empty_inputs(), &mut info) };
+        #[cfg(test)]
+        eprintln!("QUANT24_STAGE empty_tlas_prebuild bytes={} scratch={}", info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes);
         let mem = host_mem(device, as_bytes(info.ResultDataMaxSizeInBytes), Origin::Tlas)?;
+        #[cfg(test)]
+        eprintln!("QUANT24_STAGE empty_tlas_allocated");
         one_off.empty_tlas(mem.gpu_va)?;
         Ok(mem)
     }
