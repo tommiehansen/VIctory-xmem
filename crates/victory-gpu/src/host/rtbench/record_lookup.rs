@@ -40,6 +40,11 @@ uint lookup(uint n, uint mode) {
         uint2 row = direct_rows.Load2(key.x * 8);
         [branch] if (row.x == key.y && row.y != 0) return row.y & 0xFFFFFu;
     }
+    if (mode == 4 && key.y != 0 && key.y <= 4095u && key.x < (1u << 20)) {
+        uint word = direct_rows.Load(key.x * 4);
+        uint slot = word & 0xFFFFFu;
+        [branch] if ((word >> 20) == key.y && slot != 0) return slot;
+    }
     uint2 offsets = mode == 0 ? hashes(key.x, key.y) : records.Load2(at + 16);
     return (probe(key, offsets.x) | probe(key, offsets.y)) & 0xFFFFFu;
 }
@@ -62,15 +67,19 @@ void carried(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 
 void hybrid(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 2); }
 [RootSignature(RS)] [numthreads(64,1,1)]
 void resolved(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 3); }
+[RootSignature(RS)] [numthreads(64,1,1)]
+void packed(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) { work(id, lane, 4); }
 "#;
 
 struct Fixture {
     records: Vec<[u32; 8]>,
     places: Vec<[u32; 4]>,
     direct: Vec<[u32; 2]>,
+    packed: Vec<u32>,
     resolved: Vec<u32>,
     payload: Vec<u32>,
     direct_hits: usize,
+    packed_hits: usize,
 }
 
 // Populate the same two choices as the existing production hash. These
@@ -113,6 +122,10 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
         if mixed && n % 16 == 0 {
             insert([i, 1], count as u32 + i);
         }
+        if mixed && n % 16 == 5 {
+            insert([i, 4096], count as u32 + i);
+            direct[i as usize] = [4096, count as u32 + i];
+        }
     }
     if mixed {
         for n in (1..count).step_by(8) {
@@ -121,6 +134,8 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
             insert([0x80000000 | i, 0x80000100], count as u32 + i);
         }
     }
+    let packed: Vec<u32> = direct.iter().enumerate().map(|(i,&[g,slot])| crate::records::direct::pack(i as u32,g,slot).unwrap_or(0)).collect();
+    let mut packed_hits = 0;
     let mut records = Vec::with_capacity(count);
     let mut resolved = Vec::with_capacity(count);
     let mut direct_hits = 0;
@@ -133,6 +148,7 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
                 2 => (RECORD_TAG, [i, 99]),
                 3 => (0, [i, 2]),
                 4 => (RECORD_TAG, [RECORDS_ENTRIES + i, 2]),
+                5 => (RECORD_TAG, [i,4096]),
                 _ => (RECORD_TAG, [i, 2]),
             }
         } else {
@@ -146,8 +162,11 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
         if tag == RECORD_TAG && key[1] < (1 << 30) && direct.get(key[0] as usize).is_some_and(|r| r[0] == key[1] && r[1] != 0) {
             direct_hits += 1;
         }
+        if tag == RECORD_TAG && packed.get(key[0] as usize).and_then(|&word|crate::records::direct::decode(word,key[1])).is_some() {
+            packed_hits += 1;
+        }
     }
-    Fixture { records, places, direct, resolved, payload, direct_hits }
+    Fixture { records, places, direct, packed, resolved, payload, direct_hits, packed_hits }
 }
 
 #[test]
@@ -163,7 +182,7 @@ fn phase10_record_lookup_execution() {
     // SAFETY: all bindings live through each completed fence; no descriptor
     // table or upload is mutated while a dispatch can access it.
     unsafe {
-        let programs: Vec<Vec<u8>> = [s!("hashed"),s!("carried"),s!("hybrid"),s!("resolved")].into_iter()
+        let programs: Vec<Vec<u8>> = [s!("hashed"),s!("carried"),s!("hybrid"),s!("resolved"),s!("packed")].into_iter()
             .map(|entry| compile(HLSL, entry, s!("cs_5_1")).expect("lookup shader")).collect();
         let root: ID3D12RootSignature = device.CreateRootSignature(0,&programs[0]).unwrap();
         let psos: Vec<ID3D12PipelineState> = programs.iter().map(|code| device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -222,6 +241,7 @@ fn phase10_record_lookup_execution() {
                 local(bytes(&fixture.records)),local(bytes(&fixture.places)),local(bytes(&fixture.direct)),
                 local(bytes(&fixture.resolved)),local(bytes(&fixture.payload))
             ];
+            let packed_buffer = local(bytes(&fixture.packed));
             run(&mut done);
             for steps in [4u32,16] {
                 for lane_mask in [0u32,63] {
@@ -244,6 +264,7 @@ fn phase10_record_lookup_execution() {
                         list.SetPipelineState(&psos[mode]);
                         list.SetComputeRoot32BitConstants(0,3,[mask,steps,lane_mask].as_ptr().cast(),0);
                         for (i,(buffer,_)) in buffers.iter().enumerate() {
+                            let buffer = if i == 2 && mode == 4 { &packed_buffer.0 } else { buffer };
                             list.SetComputeRootShaderResourceView(i as u32+1,buffer.GetGPUVirtualAddress());
                         }
                         list.SetComputeRootUnorderedAccessView(6,output.GetGPUVirtualAddress());
@@ -265,13 +286,13 @@ fn phase10_record_lookup_execution() {
                         readback.Unmap(0,None);
                         ns
                     };
-                    for (a,b) in [(0usize,1usize),(1,2),(1,3)] {
+                    for (a,b) in [(0usize,1usize),(1,2),(1,3),(1,4)] {
                         measure(a); measure(b);
                         for block in 0..blocks {
                             let order = if block%2==0 {[a,b,b,a]} else {[b,a,a,b]};
                             for (position,mode) in order.into_iter().enumerate() {
                                 let ns = measure(mode);
-                                println!("PHASE10_RECORD base={a} cand={b} mixed={mixed} steps={steps} lane_mask={lane_mask} count={count} direct_hits={} block={block} pos={position} mode={mode} gpu_ns={ns:.1} oracle=exact",fixture.direct_hits);
+                                println!("PHASE10_RECORD base={a} cand={b} mixed={mixed} steps={steps} lane_mask={lane_mask} count={count} direct_hits={} packed_hits={} block={block} pos={position} mode={mode} gpu_ns={ns:.1} oracle=exact",fixture.direct_hits,fixture.packed_hits);
                             }
                         }
                     }
