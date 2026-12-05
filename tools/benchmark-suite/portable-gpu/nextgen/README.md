@@ -10,4 +10,19 @@ python3 tools/benchmark-suite/portable-gpu/nextgen/run_pr.py --repo . --pr 467 -
 
 Use a new output directory per run. `ci_nextgen.py` exits 5 for unsupported required controls and nonzero for execution/verification errors. Linux software controls do not establish native GPU timing. A complete control result covers only the named synthetic fixture. The separate `calibrate.py` requires a physical GPU and a fresh independent timing confirmation. `amd_isa.py`, `export_compile.py` and `mesh_compile.py` provide compiler-only evidence, never measured FPS. All raw reports and build caches remain outside the repository. See script `--help` for arguments.
 
-The compute extension supports scoped subgroup operations and bounded, fully populated buffer descriptor arrays. Production guest-page ABI/oracles, real Vulkan mesh and ray-query execution, #429/#452 GPU integration, and automatic tool-cache use from the ordinary CLI remain unimplemented. Advanced fixtures, capability reports and static exports are not proof of those paths executing. Existing CPU/D3D12 paths and the separate production Vulkan validation are retained.
+The compute extension supports scoped subgroup operations and bounded, fully populated buffer descriptor arrays. Real Vulkan mesh and ray-query execution, #429/#452 GPU integration, and automatic tool-cache use from the ordinary CLI remain unimplemented. Existing CPU/D3D12 paths and the separate production root-UAV validation are retained.
+
+## Production guest paging
+
+Export the same fixture from two clean shader revisions using the benchmark harness. The fixture names are `portable-guest_pages` and `portable-guest_pages_crossing`. For [#467](https://github.com/lobomfz/VIctory-xmem/pull/467), the pinned baseline is `0fd7614bf0b5507e4d0dfb98b73cf8036b3ff641` and the candidate is `fb36b971861681053c90e90ac89de65f0ce2dd73`. Pass `VICTORY_REUSE_GUEST_PAGES=1` on the candidate only. Supply per-arm `BENCH_EXPORT_DXIL_FIXTURE` and `BENCH_EXPORT_DXIL_DIR` with `compare --base-env` and `--cand-env`. A broader CPU-suite equivalence failure remains visible independently of the portable fixture.
+
+```sh
+python3 tools/benchmark-suite/portable-gpu/nextgen/compare_guest_pages.py \
+  --tools /absolute/path/bench-tools/tools.json \
+  --base-export /absolute/path/base/dxil-run --base-revision "$BASE" \
+  --candidate-export /absolute/path/candidate/dxil-run --candidate-revision "$HEAD" \
+  --fixture guest_pages --groups 32 --mode hardware --profile standard \
+  --require-directory-reuse --out /absolute/path/guest-pages-result
+```
+
+Repeat with `--fixture guest_pages_crossing` and the corresponding exports in a new directory. Each group uses a separate guest page. The oracle checks every byte of the writable copy, the null view, the directory, and the fault buffer. `activation.json` reports static directory load sites in the exact executed modules. It provides no hardware transaction or gameplay counts. Timing stays subject to the existing paired uncertainty and drift gates.

@@ -29,6 +29,7 @@ import bindless_smoke
 import mesh_export
 import native_mesh
 import feature_report
+import guest_page_oracle
 import advanced_oracles
 import smoke_evidence
 import run_pr
@@ -41,6 +42,35 @@ def spv(stage=5,cap=1,extra=()):
 
 
 class Basic(unittest.TestCase):
+	def test_spirv_counts_direct_page_directory_load_sites(self):
+		# Two loads use the directory. A third load uses unrelated storage.
+		words = (
+			4 << 16 | 71, 3, 34, 1, 4 << 16 | 71, 3, 33, 254,
+			5 << 16 | 65, 2, 4, 3, 9,
+			4 << 16 | 61, 2, 5, 4, 4 << 16 | 61, 2, 6, 4,
+			4 << 16 | 61, 2, 7, 8,
+		)
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / 'fixture.spv'
+			path.write_bytes(spv(extra=words))
+			self.assertEqual(spirv.inspect(path)['direct_descriptor_loads'], {'1:254': 2})
+
+	def test_guest_page_memory_oracles_cover_repeated_and_crossing_addresses(self):
+		page = guest_page_oracle.PAGE_BYTES
+		for name, (_, offsets) in guest_page_oracle.FIXTURES.items():
+			before, after = guest_page_oracle.memory_images(3, offsets)
+			word = lambda image, at: struct.unpack_from('<I', image, at)[0]
+			for group in range(1, 4):
+				base = page * group
+				self.assertEqual(word(after, base - 4) - word(before, base - 4),
+					int(name.endswith('crossing')))
+				self.assertEqual(word(after, base + 8) - word(before, base + 8),
+					1 if name.endswith('crossing') else 2)
+				self.assertEqual(before[base + 32:base + 36], after[base + 32:base + 36])
+			self.assertEqual(before[-page:], after[-page:])
+		with self.assertRaises(ValueError):
+			guest_page_oracle.memory_images(129, (0,))
+
 	def test_json_probe_separates_driver_diagnostics(self):
 		cmd = [sys.executable, '-c', 'import sys; print("driver message", file=sys.stderr); print("{\\"devices\\": []}")']
 		self.assertEqual(common.execute_json(cmd, common.deadline(5)), {'devices': []})
