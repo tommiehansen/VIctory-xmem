@@ -4548,7 +4548,11 @@ impl State {
         let stamp = crate::host::rtstamps::before(&list.list, || self.stamp_kind(p));
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
-        let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
+        let _sample = if stamp.is_none() {
+            crate::host::rtstamps::sample_named(|| &list.list, &p.name, crate::host::rtstamps::Kind::SampledCompute, p.pso.as_raw() as usize)
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
@@ -5248,7 +5252,9 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     #[cfg(feature = "diagnostics")]
-                    let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
+                    let _sample = self.draw_pipeline().and_then(|p| {
+                        crate::host::rtstamps::sample_named(|| &list.list, &p.name, crate::host::rtstamps::Kind::SampledMesh, p.pso.as_raw() as usize)
+                    });
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = self.draw_pipeline() {
                         self.tiled(list, p, false, false, None);
@@ -5941,16 +5947,15 @@ impl State {
             None
         };
         #[cfg(feature = "diagnostics")]
-        let _sample = crate::host::rtstamps::sample(
-            || &list.list,
-            if kind == DISPATCH {
-                "game: compute"
-            } else if kind == MESH {
-                "game: mesh"
-            } else {
-                "game: draw"
-            },
-        );
+        let _sample = if kind == DISPATCH && stamp.is_none() {
+            crate::host::rtstamps::sample_named(|| &list.list, &p.name, crate::host::rtstamps::Kind::SampledCompute, p.pso.as_raw() as usize)
+        } else if kind == MESH {
+            crate::host::rtstamps::sample_named(|| &list.list, &p.name, crate::host::rtstamps::Kind::SampledMesh, p.pso.as_raw() as usize)
+        } else if kind != DISPATCH {
+            crate::host::rtstamps::sample(|| &list.list, "game: draw")
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         self.tiled(
             list,
