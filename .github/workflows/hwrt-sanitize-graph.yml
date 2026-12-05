@@ -1,0 +1,29 @@
+name: HWRT sanitize graph
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Admission and native shader oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_admission -- --nocapture 2>&1 | tee admission.txt
+          grep -q 'test result: ok. 1 passed' admission.txt
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture 2>&1 | tee graph.txt
+          test "$(grep -c 'SANITIZE_GRAPH_PAIRED count=' graph.txt)" -eq 24
+          grep -q 'test result: ok. 1 passed' graph.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sanitize-graph-evidence
+          path: |
+            admission.txt
+            graph.txt
