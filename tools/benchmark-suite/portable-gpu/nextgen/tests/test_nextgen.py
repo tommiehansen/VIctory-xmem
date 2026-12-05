@@ -320,8 +320,16 @@ class Tools(unittest.TestCase):
 			root=Path(d)
 			for name in setup_tools.RUNNER_INPUTS:
 				p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(name)
-			before=setup_tools.runner_sources(root);(root/'control_fixture.py').write_text('changed')
-			self.assertNotEqual(before,setup_tools.runner_sources(root))
+			before=setup_tools.runner_sources(root)
+			for name in ('control_fixture.py','nextgen/paging_evidence.py','nextgen/guest_page_oracle.py','nextgen/setup_tools.py','nextgen/fixtures/mesh.mesh'):
+				path=root/name
+				path.write_text('changed')
+				self.assertNotEqual(before,setup_tools.runner_sources(root))
+				path.write_text(name)
+				self.assertEqual(before,setup_tools.runner_sources(root))
+			(root/'nextgen/paging_evidence.py').unlink()
+			with self.assertRaisesRegex(ValueError,'missing runner source'):
+				setup_tools.runner_sources(root)
 
 	def test_path_shadowing_rejected(self):
 		with tempfile.TemporaryDirectory() as d:
