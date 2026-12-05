@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 21ac5e293c16f95262227ae69a32a008f5608580
+          ref: f347a43655021803715cc9ea92e75efce9a771f9
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Compile isolated strict fixture
@@ -36,6 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "f347a43655021803715cc9ea92e75efce9a771f9"
           cargo test --locked --release -p victory-gpu --features diagnostics --lib quant24_production_blas_net -- --ignored --nocapture --test-threads=1 2>&1 | tee quant24-isolated.txt
           grep -Eq 'test result: ok\. 1 passed' quant24-isolated.txt
           grep -q 'QUANT24_EMPTY_TLAS_EXACT 24 rays' quant24-isolated.txt
