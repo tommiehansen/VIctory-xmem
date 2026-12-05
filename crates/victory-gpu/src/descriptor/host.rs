@@ -103,7 +103,23 @@ struct Made {
 #[repr(align(128))]
 struct PaddedMadeLock(Mutex<()>);
 
+#[cfg(test)]
+#[repr(align(16))]
+struct Lock16(Mutex<()>);
+#[cfg(test)]
+#[repr(align(32))]
+struct Lock32(Mutex<()>);
+#[cfg(test)]
+#[repr(align(64))]
+struct Lock64(Mutex<()>);
+
 enum MadeLocks {
+    #[cfg(test)]
+    Spacing16(Box<[Lock16]>),
+    #[cfg(test)]
+    Spacing32(Box<[Lock32]>),
+    #[cfg(test)]
+    Spacing64(Box<[Lock64]>),
     Compact(Box<[Mutex<()>]>),
     Padded(Box<[PaddedMadeLock]>),
 }
@@ -123,6 +139,12 @@ impl MadeLocks {
 
     fn at(&self, stripe: usize) -> &Mutex<()> {
         match self {
+            #[cfg(test)]
+            Self::Spacing16(locks) => &locks[stripe].0,
+            #[cfg(test)]
+            Self::Spacing32(locks) => &locks[stripe].0,
+            #[cfg(test)]
+            Self::Spacing64(locks) => &locks[stripe].0,
             Self::Compact(locks) => &locks[stripe],
             Self::Padded(locks) => &locks[stripe].0,
         }
@@ -5525,6 +5547,12 @@ mod tests {
         let mut compact = Made::new(SLOTS);
         compact.locks = MadeLocks::new(false);
         let padded = Made::new(SLOTS);
+        let mut spacing16 = Made::new(SLOTS);
+        spacing16.locks = MadeLocks::Spacing16((0..Made::LOCKS).map(|_| Lock16(Mutex::new(()))).collect());
+        let mut spacing32 = Made::new(SLOTS);
+        spacing32.locks = MadeLocks::Spacing32((0..Made::LOCKS).map(|_| Lock32(Mutex::new(()))).collect());
+        let mut spacing64 = Made::new(SLOTS);
+        spacing64.locks = MadeLocks::Spacing64((0..Made::LOCKS).map(|_| Lock64(Mutex::new(()))).collect());
         let run = |made: &Made, workers: usize, interleaved: bool| {
             let ready = Barrier::new(workers + 1);
             let mut start = Instant::now();
@@ -5557,13 +5585,15 @@ mod tests {
         };
         for workers in [1, 2, 4, 8].into_iter().filter(|&n| n <= maximum) {
             for interleaved in [false, true] {
-                run(&compact, workers, interleaved);
-                run(&padded, workers, interleaved);
-                for block in 0..8 {
-                    let order = if block % 2 == 0 { [false, true, true, false] }
-                        else { [true, false, false, true] };
-                    let times = order.map(|p| run(if p { &padded } else { &compact }, workers, interleaved));
-                    println!("MADE_HASHED_BENCH workers={workers} interleaved={interleaved} block={block} order={order:?} ns={times:?}");
+                for (spacing, candidate) in [(16, &spacing16), (32, &spacing32), (64, &spacing64), (128, &padded)] {
+                    run(&compact, workers, interleaved);
+                    run(candidate, workers, interleaved);
+                    for block in 0..8 {
+                        let order = if block % 2 == 0 { [false, true, true, false] }
+                            else { [true, false, false, true] };
+                        let times = order.map(|p| run(if p { candidate } else { &compact }, workers, interleaved));
+                        println!("MADE_SPACING_BENCH spacing={spacing} workers={workers} interleaved={interleaved} block={block} order={order:?} ns={times:?}");
+                    }
                 }
             }
         }
