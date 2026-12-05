@@ -1,0 +1,138 @@
+name: Pinned PR Standard CPU benchmarks
+on:
+  push:
+    branches: [audit/pr-standard-bench-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - pr: '217'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: '52b3ad4f443dd3030b7a9a2cc7346ad7ec3b85d4'
+            suite: 'mapping'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '222'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: '268c1737520d004154d46241c22218f7ebd6c79e'
+            suite: 'mapping'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '303'
+            base: '0d36619b720ad447f8bb8d40e2656945695cb0a9'
+            head: '0d36619b720ad447f8bb8d40e2656945695cb0a9'
+            suite: 'residency'
+            base_flags: 'VICTORY_POOL_ACCESS_RANK=0'
+            candidate_flags: 'VICTORY_POOL_ACCESS_RANK=1'
+          - pr: '308'
+            base: '8904c820e8b8178fe7e181246a20823987fe48d1'
+            head: '8904c820e8b8178fe7e181246a20823987fe48d1'
+            suite: 'memory'
+            base_flags: 'VICTORY_RECORD_REFRESH_FRONT=0'
+            candidate_flags: 'VICTORY_RECORD_REFRESH_FRONT=1'
+          - pr: '313'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: '8627a990a489e3ccc62879868d30d5662197df54'
+            suite: 'textures'
+            base_flags: 'VICTORY_TEXTURE_STREAM_FRAME=0'
+            candidate_flags: 'VICTORY_TEXTURE_STREAM_FRAME=1'
+          - pr: '356'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: '7be46b2cdadc5b843fbd8bcf53b25a3b25199a90'
+            suite: 'residency'
+            base_flags: 'VICTORY_POOL_PRESSURE_BUDGET=0'
+            candidate_flags: 'VICTORY_POOL_PRESSURE_BUDGET=1'
+          - pr: '381'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: 'f66910f888999fc362a73b11fa7df368783eb535'
+            suite: 'sync'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '399'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: '6c77cd26175778eb3e94b3b6ce36b0904c5fc959'
+            suite: 'shaders'
+            base_flags: ''
+            candidate_flags: ''
+          - pr: '351'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: 'a7cccd128d002f1be1cef9d48b897fe60171baf3'
+            suite: 'shaders'
+            base_flags: 'VICTORY_CLUSTER_GUEST_LOADS=1'
+            candidate_flags: 'VICTORY_CLUSTER_GUEST_LOADS=1'
+          - pr: '352'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: '602f4ee56a5b42ea3d55fafd0f67dfd29aa36ca9'
+            suite: 'shaders'
+            base_flags: 'VICTORY_UNIFORM_GUEST_LOADS=1 VICTORY_CLUSTER_GUEST_LOADS=1'
+            candidate_flags: 'VICTORY_UNIFORM_GUEST_LOADS=1 VICTORY_CLUSTER_GUEST_LOADS=1'
+          - pr: '408'
+            base: 'b581f7e0a8086158953a64068ba29305d5450d68'
+            head: '79ab07813d4365f833b3e152db88c1aec81dab5a'
+            suite: 'sync'
+            base_flags: 'VICTORY_TEXTURE_BARRIERS=0'
+            candidate_flags: 'VICTORY_TEXTURE_BARRIERS=1'
+          - pr: '429'
+            base: '750e9b7441eceda2c54409e409d03c9ee7d5e7c6'
+            head: '750e9b7441eceda2c54409e409d03c9ee7d5e7c6'
+            suite: 'raytracing'
+            base_flags: 'VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0'
+            candidate_flags: 'VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1'
+          - pr: '452'
+            base: 'c8edd2f74d4e48133f84c4f6c6955104fe5a2411'
+            head: 'c8edd2f74d4e48133f84c4f6c6955104fe5a2411'
+            suite: 'raytracing'
+            base_flags: 'VICTORY_HW_RT_REMAP_SNAPSHOTS=0'
+            candidate_flags: 'VICTORY_HW_RT_REMAP_SNAPSHOTS=1'
+          - pr: '467'
+            base: '013d6a3cb133ded9996f8c6011aff3349dbfa26e'
+            head: '013d6a3cb133ded9996f8c6011aff3349dbfa26e'
+            suite: 'shaders'
+            base_flags: 'VICTORY_REUSE_GUEST_PAGES=0'
+            candidate_flags: 'VICTORY_REUSE_GUEST_PAGES=1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cf40ea3f3a4e0de75a1161c960fc30856dd883e7
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch exact audited revisions
+        env:
+          BASE: ${{ matrix.base }}
+          HEAD: ${{ matrix.head }}
+        run: |
+          set -euo pipefail
+          for sha in "$BASE" "$HEAD"; do
+            git fetch --no-tags origin "$sha"
+            test "$(git rev-parse "$sha^{commit}")" = "$sha"
+          done
+      - name: Run Standard paired CPU benchmark
+        env:
+          BASE: ${{ matrix.base }}
+          HEAD: ${{ matrix.head }}
+          SUITE: ${{ matrix.suite }}
+          BASE_FLAGS: ${{ matrix.base_flags }}
+          CAND_FLAGS: ${{ matrix.candidate_flags }}
+        run: |
+          set -euo pipefail
+          args=()
+          for f in $BASE_FLAGS; do args+=(--base-env "$f"); done
+          for f in $CAND_FLAGS; do args+=(--cand-env "$f"); done
+          ./tools/benchmark-suite/run compare "$BASE" "$HEAD" --cpu-only --suite "$SUITE" --profile standard --blocks 4 --time-limit 1200 --out "$RUNNER_TEMP/paired" "${args[@]}"
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-${{ matrix.pr }}-standard
+          path: |
+            ${{ runner.temp }}/paired/results.json
+            ${{ runner.temp }}/paired/*.md
+          if-no-files-found: warn
