@@ -4,10 +4,17 @@ set -euo pipefail
 repo="${1:-.}"
 out="${2:-amd-production-evidence}"
 blocks="${3:-8}"
+gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize}"
+IFS=, read -r -a selected <<< "$gates"
+for gate in "${selected[@]}"; do
+  case "$gate" in binder|relax|lane_batch|wave|sanitize) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+done
+gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
 repo="$(cd "$repo" && pwd)"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
+if [[ -n "$(ls -A "$out")" ]]; then echo "output directory must be empty: $out" >&2; exit 2; fi
 tmp="$(mktemp -d)"
 worktrees=()
 cleanup() {
@@ -32,7 +39,8 @@ checkout() {
   git -C "$dest" rev-parse HEAD >> "$out/revisions.txt"
 }
 : > "$out/revisions.txt"
-checkout binder e4fa3e7b545a25c17b499ee037bd56635ed99ab4
+if gate_enabled binder; then
+checkout binder 1f3f689a419c89b392b32bb0ae6532c6752d7713
 (
   cd "$tmp/binder"
   export VICTORY_RECORD_PLACES=1
@@ -47,6 +55,8 @@ checkout binder e4fa3e7b545a25c17b499ee037bd56635ed99ab4
     done
   done
 )
+fi
+if gate_enabled relax; then
 checkout relax c9ff09561bec166f0e128ff571a1b728be72e2ed
 (
   cd "$tmp/relax"
@@ -54,6 +64,8 @@ checkout relax c9ff09561bec166f0e128ff571a1b728be72e2ed
   test "$(grep -c 'PHASE12_RELAX_HARDWARE block=' "$out/574.log")" -eq "$blocks"
   grep -q 'test result: ok. 1 passed' "$out/574.log"
 )
+fi
+if gate_enabled lane_batch; then
 checkout lane_batch 28a1a55745bf2a073ac10ef285806406f5c22126
 (
   cd "$tmp/lane_batch"
@@ -61,4 +73,58 @@ checkout lane_batch 28a1a55745bf2a073ac10ef285806406f5c22126
   test "$(grep -c 'PHASE12_LANE_BATCH_HARDWARE reference=' "$out/630.log")" -eq "$((blocks*2))"
   grep -q 'test result: ok. 1 passed' "$out/630.log"
 )
-echo "All required exact-output rows present. Review paired cost and the recorded device/driver before interpreting performance."
+fi
+if gate_enabled wave; then
+checkout wave 9e475bf8ebd0d16a343c24a2c0f26665dba07c13
+(
+  cd "$tmp/wave"
+  export VICTORY_HW_RT=1
+  export VICTORY_WAVE_GRAPH_BLOCKS=4
+  cargo test --locked --release -p victory-gpu --features diagnostics --lib wave_graph_production_exact --no-run
+  printf 'comparison\tblock\tposition\tscratch\tbatch\tlog\n' > "$out/633-processes.tsv"
+  # each fresh process has four exact timed samples and one independent memory probe.
+  for comparison in scratch sizes both; do
+    for ((b=0;b<blocks;b++)); do
+      if ((b%2==0)); then order=(0 1 1 0); else order=(1 0 0 1); fi
+      for i in 0 1 2 3; do
+        arm="${order[$i]}"
+        scratch=0; batch=0
+        if [[ "$arm" == 1 ]]; then
+          case "$comparison" in
+            scratch) scratch=1;;
+            sizes) batch=1;;
+            both) scratch=1; batch=1;;
+          esac
+        fi
+        log="633-$comparison-$b-$i-$scratch-$batch.log"
+        VICTORY_HW_RT_WAVE_SCRATCH="$scratch" VICTORY_HW_RT_WAVE_SIZES="$batch" cargo test --locked --release -p victory-gpu --features diagnostics --lib wave_graph_production_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$log"
+        test "$(grep -c 'WAVE_GRAPH_DEVICE adapter=' "$out/$log")" -eq 1
+        test "$(grep -c "WAVE_GRAPH_EXACT scratch=$scratch batch=$batch sample=.* oracle=exact" "$out/$log")" -eq 4
+        for sample in 0 1 2 3; do
+          test "$(grep -c "WAVE_GRAPH_EXACT scratch=$scratch batch=$batch sample=$sample " "$out/$log")" -eq 1
+        done
+        test "$(grep -c "WAVE_GRAPH_MEMORY scratch=$scratch batch=$batch " "$out/$log")" -eq 1
+        grep -q 'test result: ok. 1 passed' "$out/$log"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comparison" "$b" "$i" "$scratch" "$batch" "$log" >> "$out/633-processes.tsv"
+      done
+    done
+  done
+  test "$(wc -l < "$out/633-processes.tsv")" -eq "$((1+3*blocks*4))"
+)
+fi
+if gate_enabled sanitize; then
+checkout sanitize d7bd1ba4f650b0000509c563627d63f551a2603b
+(
+  cd "$tmp/sanitize"
+  export VICTORY_GRAPH_PRODUCTION=1
+  export VICTORY_HW_RT_SANITIZE_GRAPH=1
+  export VICTORY_GRAPH_BLOCKS="$blocks"
+  cargo test --locked -p victory-gpu --release --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/634.log"
+  grep -q 'test result: ok. 1 passed' "$out/634.log"
+  test "$(grep -c 'SANITIZE_GRAPH_ADAPTER vendor=0x1002 .*production=true' "$out/634.log")" -eq 1
+  test "$(grep -c 'SANITIZE_GRAPH_ADAPTIVE .*oracle=exact .*production=true' "$out/634.log")" -eq "$((72*blocks))"
+  test "$(grep 'SANITIZE_GRAPH_ADAPTIVE ' "$out/634.log" | sed -E 's/.*tasks=([^ ]+) case=([^ ]+) block=([^ ]+).*/\1 \2 \3/' | sort -u | wc -l)" -eq "$((72*blocks))"
+  if grep 'SANITIZE_GRAPH_ADAPTIVE ' "$out/634.log" | grep -q 'frequency=0 '; then exit 1; fi
+)
+fi
+echo "Selected tests passed their configured checks. Review paired cost and the recorded device/driver before interpreting performance."
