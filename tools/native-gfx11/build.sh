@@ -16,7 +16,11 @@ for target in gfx1100 gfx1101; do
   grep -Eq 'buffer_store_(dword|b32)' "$out/$target.dis"
   grep -q s_endpgm "$out/$target.dis"
 done
-cmp "$out/gfx1100.bin" "$out/gfx1101.bin"
+python3 - "$out/gfx1100.bin" "$out/gfx1101.bin" <<'PY'
+import pathlib, sys
+if pathlib.Path(sys.argv[1]).read_bytes() != pathlib.Path(sys.argv[2]).read_bytes():
+    raise SystemExit("GFX1100/GFX1101 machine code differs")
+PY
 glslangValidator -V --target-env vulkan1.3 "$here/reference.comp" -o "$out/reference.spv"
 spirv-val --target-env vulkan1.3 "$out/reference.spv"
 cc -O2 -Wall "$here/harness.c" -lvulkan -o "$out/harness"
