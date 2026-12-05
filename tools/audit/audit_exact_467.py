@@ -112,7 +112,9 @@ def compare_case(name, out, tools, env, exports, deadline):
              '--ssbo-uav','--ssbo-srv','--no-bda','--root-constant','0','0','0',str(count),
              '--root-constant-inline-ubo','0','1']
         bench.convert(SimpleNamespace(dxil=dxil,out=shader,command=cmd,budget=bench.remaining(deadline,90)))
-        hashes[arm]={'dxil_sha256':bench.digest(dxil),'spirv_sha256':bench.digest(shader)}
+        hashes[arm]={'dxil_sha256':bench.digest(dxil),
+                     'dxil_blake3':(source/'dxil.blake3').read_text().strip(),
+                     'spirv_sha256':bench.digest(shader)}
     if hashes['base']['dxil_sha256']==hashes['candidate']['dxil_sha256']:
         raise ValueError('exact reported DXIL divergence did not reproduce')
     args=SimpleNamespace(runner=str(tools['runner']),mode='software',device=None,
@@ -136,7 +138,7 @@ def compare_case(name, out, tools, env, exports, deadline):
         for key,digest in expected.items():
             if bench.digest(args.out/arm['artifact_dir']/(key+'.bin'))!=digest:
                 raise ValueError('raw output differs from oracle')
-    return {'status':'passed','guest_sha256':guest_sha,'hashes':hashes,'verified_raw_arms':4,
+    return {'status':'passed','guest_sha256':guest_sha,'manifest_sha256':manifest_hash,'oracle_data_sha256':data_hashes,'hashes':hashes,'verified_raw_arms':4,
             'oracle_value':CASES[name],'execution':'software_execution',
             'identical_spirv':raw['identical_spirv'],'performance_claim':None}
 
