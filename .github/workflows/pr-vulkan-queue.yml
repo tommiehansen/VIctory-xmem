@@ -145,33 +145,98 @@ jobs:
           result=$?
           set -e
           python3 - "$out" "$result" <<'PY'
-          import json, os, sys
+          import json, os, re, sys
           from pathlib import Path
+          
+          def check_portable(p, profile):
+              if p.get('status') != 'reported_fixture_pass':
+                  return 'portable fixture not verified: ' + str(p.get('reason') or p.get('status'))
+              if p.get('execution_kind') != 'software_execution':
+                  return 'unexpected execution kind'
+              if p.get('timing_verification') != 'recomputed_from_raw_arms':
+                  return 'raw timing verification missing'
+              hashes = [p.get(k) for k in ('base_sha256', 'candidate_sha256')]
+              if not all(isinstance(h, str) and re.fullmatch(r'[0-9a-f]{64}', h) for h in hashes):
+                  return 'missing or malformed SPIR-V identity'
+              identical = hashes[0] == hashes[1]
+              expected_comparison = 'identical_control' if identical else 'different_spirv'
+              if p.get('code_comparison') != expected_comparison:
+                  return 'SPIR-V identity and comparison label disagree'
+              if identical and p.get('reported_timing_classification') != 'identical_spirv_control':
+                  return 'identical SPIR-V incorrectly labelled as a performance result'
+              if not identical and p.get('reported_timing_classification') == 'identical_spirv_control':
+                  return 'distinct SPIR-V incorrectly labelled as identical'
+              expected_arms = 4 if identical or profile == 'quick' else 16
+              if type(p.get('verified_raw_arms')) is not int or p['verified_raw_arms'] != expected_arms:
+                  return f'expected {expected_arms} verified arms, got {p.get("verified_raw_arms")}'
+              return None
+          
+          # test the gate itself, including negative cases; never weaken the distinct-code path
+          control = dict(status='reported_fixture_pass', execution_kind='software_execution',
+                         timing_verification='recomputed_from_raw_arms', base_sha256='a'*64,
+                         candidate_sha256='a'*64, code_comparison='identical_control',
+                         reported_timing_classification='identical_spirv_control', verified_raw_arms=4)
+          distinct = dict(control, candidate_sha256='b'*64, code_comparison='different_spirv',
+                          reported_timing_classification='descriptive_renderer_only')
+          for p, profile, valid in (
+              (control, 'quick', True),
+              (control, 'standard', True),
+              (distinct, 'quick', True),
+              (distinct, 'standard', False),
+              (dict(distinct, verified_raw_arms=16), 'standard', True),
+              (dict(control, verified_raw_arms=3), 'standard', False),
+              (dict(control, candidate_sha256='b'*64), 'standard', False),
+              (dict(control, reported_timing_classification='improved'), 'standard', False),
+              (dict(control, execution_kind='native_device_execution'), 'quick', False),
+              (dict(control, timing_verification=None), 'quick', False),
+              (dict(control, status='incomplete_or_invalid'), 'quick', False),
+          ):
+              if (check_portable(p, profile) is None) != valid:
+                  raise RuntimeError(f'queue gate self-test failed: {profile}, {p}')
+          print('Queue gate self-tests: 11/11 passed')
+          
           out = Path(sys.argv[1])
+          exit_code = int(sys.argv[2])
           report = json.loads((out/'ai-summary.json').read_text())
           phases = {}
+          errors = []
           for name in ('quick', 'standard'):
               r = report.get(name)
               if not r:
+                  errors.append(f'{name}: missing comparison')
                   continue
-              assert r['base_sha'] == os.environ['BASE_SHA']
-              assert r['head_sha'] == os.environ['HEAD_SHA']
-              assert r['pr'] == int(os.environ['PR'])
+              for key, expected in (('base_sha', os.environ['BASE_SHA']),
+                                    ('head_sha', os.environ['HEAD_SHA']),
+                                    ('pr', int(os.environ['PR']))):
+                  if r.get(key) != expected:
+                      errors.append(f'{name}: {key} mismatch: {r.get(key)} != {expected}')
               p = r.get('portable_gpu') or {}
-              phases[name] = {k:p.get(k) for k in ('status','fixture','execution_kind','verified_raw_arms','code_comparison','activation','coverage')}
-              if p.get('status') == 'reported_fixture_pass':
-                  assert p['execution_kind'] == 'software_execution'
-                  assert p['verified_raw_arms'] >= (4 if name == 'quick' else 16)
+              phases[name] = {k:p.get(k) for k in (
+                  'status','fixture','execution_kind','verified_raw_arms','code_comparison',
+                  'activation','coverage','base_sha256','candidate_sha256',
+                  'reported_timing_classification','timing_verification','paging_evidence','reason')}
+              error = check_portable(p, name)
+              phases[name]['gate_status'] = 'failed' if error else 'passed'
+              phases[name]['gate_reason'] = error
+              if error:
+                  errors.append(f'{name}: {error}')
+              else:
+                  phases[name]['optimization_specific_gpu_timing'] = False
+                  phases[name]['evidence_scope'] = (
+                      'identical-SPIR-V correctness and noise control; PR activation not established'
+                      if p['code_comparison'] == 'identical_control' else
+                      'distinct-SPIR-V fixture correctness; software timing only; PR activation not established')
+          if report.get('status') != 'complete':
+              errors.append('native comparison incomplete: ' + str(report.get('status')))
+          if exit_code:
+              errors.append(f'comparison process exited {exit_code}')
           result = {'pr':int(os.environ['PR']), 'base':os.environ['BASE_SHA'], 'head':os.environ['HEAD_SHA'],
-                    'native_status':report.get('status'), 'process_exit':int(sys.argv[2]), 'phases':phases,
-                    'gameplay_fps':None, 'physical_gpu_performance':None}
+                    'native_status':report.get('status'), 'process_exit':exit_code, 'phases':phases,
+                    'gate_errors':errors, 'gameplay_fps':None, 'physical_gpu_performance':None}
           (out/'queue-result.json').write_text(json.dumps(result, indent=2)+'\n')
           print(json.dumps(result, indent=2))
-          if int(sys.argv[2]) != 0:
-              raise SystemExit(int(sys.argv[2]))
-          assert report.get('status') == 'complete', 'comparison incomplete'
-          for phase in ('quick', 'standard'):
-              assert phases.get(phase,{}).get('status') == 'reported_fixture_pass', 'portable coverage missing'
+          if errors:
+              raise SystemExit(exit_code or 1)
           PY
       - name: Retain evidence even on failure
         if: always()
