@@ -1,0 +1,50 @@
+name: GameInput fixture regression
+on:
+  push:
+    branches: [ci/gameinput-tests-357]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8bf487840d4758a23df7ae47506a439d049e1dba
+      - name: Confirm reported baseline failures
+        shell: pwsh
+        env:
+          VICTORY_NATIVE_INPUT: "1"
+          VICTORY_PC_CONTROLS: "0"
+          VICTORY_KBM_PC: "0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked -p victory-hle --lib gameinput::tests:: -- --test-threads=1 2>&1 | Tee-Object -FilePath baseline.log
+          $code = $LASTEXITCODE
+          if ($code -eq 0) { throw 'Baseline did not reproduce the reported failure' }
+          $log = Get-Content baseline.log -Raw
+          foreach ($name in @('keys_feed_the_keyboard_and_the_stand_in_pad','a_host_pad_feeds_the_one_pad_which_never_goes','pc_kbm_maps_pc_style_keys_and_smooths_mouse_look')) {
+            if ($log -notmatch "(?m)$name \.\.\. FAILED") { throw "Missing baseline failure: $name" }
+          }
+  candidate:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test with native host input enabled
+        shell: pwsh
+        env:
+          VICTORY_NATIVE_INPUT: "1"
+          VICTORY_PC_CONTROLS: "1"
+          VICTORY_KBM_PC: "1"
+        run: cargo test --locked -p victory-hle --lib gameinput::tests:: -- --test-threads=4
+      - name: Test with native host input disabled
+        shell: pwsh
+        env:
+          VICTORY_NATIVE_INPUT: "0"
+          VICTORY_PC_CONTROLS: "0"
+          VICTORY_KBM_PC: "0"
+        run: cargo test --locked -p victory-hle --lib gameinput::tests:: -- --test-threads=1
