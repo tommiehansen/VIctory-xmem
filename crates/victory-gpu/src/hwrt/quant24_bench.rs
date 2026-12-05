@@ -148,7 +148,7 @@ fn verify(mgr: &HwRtManager, ids: &[Arc<HostAs>], root: &ID3D12RootSignature, ps
         assert!(unsafe { mgr.device.GetDeviceRemovedReason() }.is_ok());
         list.reset();
         let rays = host.new_list().unwrap();
-        rays.keep(&tlas.kept);
+        rays.keep(tlas.kept.own());
         verify_scene(mgr, &rays, tlas.gpu_va, root, pso, Some(z));
     } else {
         verify_scene(mgr, &list, tlas.gpu_va, root, pso, Some(z));
