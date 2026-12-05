@@ -1,0 +1,23 @@
+name: Residency diagnostic audit
+on:
+  push:
+    branches: [audit/pr303-diagnostics]
+permissions:
+  contents: read
+jobs:
+  diagnostics:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0d36619b720ad447f8bb8d40e2656945695cb0a9
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Run residency ranking and demotion tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib --features diagnostics -- um::residency:: --test-threads=1 2>&1 | tee "$RUNNER_TEMP/residency-tests.log"
+          grep -Eq 'running [1-9][0-9]* tests?' "$RUNNER_TEMP/residency-tests.log"
