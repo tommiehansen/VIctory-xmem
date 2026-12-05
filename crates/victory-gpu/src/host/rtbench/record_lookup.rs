@@ -193,7 +193,7 @@ fn phase10_record_lookup_execution() {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
         let allocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None).unwrap();
-        let fence = device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        let fence: ID3D12Fence = device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
         let event = CreateEventW(None,false,false,None).unwrap();
         let frequency = queue.GetTimestampFrequency().unwrap();
         assert_ne!(frequency,0);
