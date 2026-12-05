@@ -42,7 +42,8 @@ jobs:
     container: fedora:44
     timeout-minutes: 45
     steps:
-      - run: dnf install -y diffutils coreutils findutils grep git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
+      - run: dnf install -y zstd diffutils coreutils findutils grep git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
+      - run: dnf upgrade -y zstd libzstd
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -62,6 +63,12 @@ jobs:
               test -s "offline-export/guest$guest-arm$arm.dxil"
             done
           done
+      - name: Preflight compiler harness and cache compression
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cc -O2 -Wall -Wextra -Werror tools/offline-aco/compile.c -lvulkan -o /tmp/aco-compile-preflight
+          printf 'cache-preflight' | zstdmt -q -c | zstd -q -d -c | grep -qx cache-preflight
       - name: Identify compiler environment
         id: compiler-env
         shell: bash

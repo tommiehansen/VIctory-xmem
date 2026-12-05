@@ -44,8 +44,8 @@ int main(int argc, char **argv)
     fprintf(stderr,"ACO_IDENTITY name=%s device=0x%04x driver=%s expected=%s\n",
             props.properties.deviceName,props.properties.deviceID,driver.driverInfo,argv[4]);
     REQUIRE(expected_id && props.properties.deviceID == expected_id);
-    char family[64]; snprintf(family,sizeof(family),"RADV %s",argv[4]);
-    REQUIRE(strcasestr(props.properties.deviceName,family) != NULL);
+    char family_name[64]; snprintf(family_name,sizeof(family_name),"RADV %s",argv[4]);
+    REQUIRE(strcasestr(props.properties.deviceName,family_name) != NULL);
     REQUIRE(wave>=sub.minSubgroupSize && wave<=sub.maxSubgroupSize && (sub.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT));
     printf("ACO_DEVICE %s driver=%s requested_wave=%u\n",props.properties.deviceName,driver.driverInfo,wave);
     uint32_t nq=0;
