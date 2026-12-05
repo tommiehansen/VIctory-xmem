@@ -1,0 +1,66 @@
+name: BTD matched VGPR offline ACO
+on:
+  push:
+    branches: ['btd/bounded-relative-vgpr-20261205']
+    paths:
+      - 'tools/offline-aco/**'
+      - '.github/workflows/btd-relative-aco.yml'
+      - 'crates/victory-shader/src/emit/wave64_tests.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        env:
+          VICTORY_RELATIVE_EXPORT: offline-export
+          VICTORY_SHADER_CENSUS: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1
+          test "$(find offline-export -name '*.dxil' | wc -l)" -eq 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bounded-relative-dxil
+          path: offline-export/
+  compile:
+    needs: export
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 45
+    steps:
+      - run: dnf install -y git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bounded-relative-dxil
+          path: offline-export
+      - name: Build exact XMEM dxil-spirv revision
+        run: |
+          git clone https://github.com/HansKristian-Work/dxil-spirv.git dxil-src
+          git -C dxil-src checkout b540c8a2484eecc7c2155994c806bbd8a8706f41
+          git -C dxil-src submodule update --init --recursive
+          git -C dxil-src apply "$PWD/patches/vkd3d.dxil-spirv.patch"
+          cmake -S dxil-src -B dxil-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build dxil-build --target dxil-spirv -j 2
+      - name: Build pinned RADV with AMD DRM shim
+        run: |
+          git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa-src
+          git -C mesa-src rev-parse HEAD | tee offline-export/mesa-revision.txt
+          meson setup mesa-build mesa-src --buildtype release -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=enabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers= -Dtools=drm-shim
+          ninja -C mesa-build -j 2 src/amd/vulkan/libvulkan_radeon.so src/amd/drm-shim/libamdgpu_noop_drm_shim.so
+      - name: Compile matched DXIL through SPIR-V and ACO
+        run: bash tools/offline-aco/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bounded-relative-aco-evidence
+          path: offline-export/

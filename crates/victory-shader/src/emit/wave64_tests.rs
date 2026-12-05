@@ -2169,9 +2169,11 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
 fn bounded_relative_native_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let warp = std::env::var("VICTORY_RELATIVE_WARP").as_deref() == Ok("1");
-    let host = Host::new(warp).expect("selected D3D12 adapter");
-    let (host_wave, _) = host.translation_caps().expect("wave caps");
-    println!("BOUNDED_RELATIVE_DEVICE {:?} max_wave={host_wave}",host.adapter_name());
+    let export = std::env::var_os("VICTORY_RELATIVE_EXPORT").map(std::path::PathBuf::from);
+    let host = export.is_none().then(|| Host::new(warp).expect("selected D3D12 adapter"));
+    // RDNA supports both sizes; compile native guest width instead of WARP's four lanes.
+    let host_wave = host.as_ref().map_or(64, |h| h.translation_caps().expect("wave caps").0);
+    if let Some(h) = &host { println!("BOUNDED_RELATIVE_DEVICE {:?} max_wave={host_wave}", h.adapter_name()); }
     for wave64 in [false,true] {
         let lanes = if wave64 {64} else {32};
         let mut words = vec![0x7E02_02A1]; // v1 = 33
@@ -2210,6 +2212,19 @@ fn bounded_relative_native_exact() {
         };
         let shaders=[make(false),make(true)];
         assert_eq!(shaders[0].0,shaders[1].0);
+        assert_eq!(shaders[0].1.user_data, shaders[1].1.user_data);
+        if let Some(dir) = &export {
+            std::fs::create_dir_all(dir).expect("export dir");
+            for (arm, (wave, shader)) in shaders.iter().enumerate() {
+                assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty() && shader.root_uavs.is_empty());
+                let name = format!("guest{lanes}-arm{arm}");
+                std::fs::write(dir.join(format!("{name}.dxil")), &shader.dxil).expect("DXIL export");
+                std::fs::write(dir.join(format!("{name}.abi")), format!("{} {}\n", shader.user_data_dwords(), wave.unwrap_or(lanes))).expect("ABI export");
+                println!("BOUNDED_RELATIVE_EXPORT {name} words={} wave={wave:?}", shader.user_data_dwords());
+            }
+            continue;
+        }
+        let host = host.as_ref().expect("execution host");
         // No physical-Wave32 claim from WARP. Explicitly record capability failure.
         if shaders[0].0==Some(32) && !host.runs_wave32() {
             assert!(warp,"physical validation must execute both wave modes");
