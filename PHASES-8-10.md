@@ -9,7 +9,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | Track | Status | Upstream |
 |---|---|---|
 | 8.P0.1 Parallel list translation | READY FOR REVIEW | [#599](https://github.com/lobomfz/VIctory-xmem/pull/599) |
-| 8.P0.2 GPU texture detiling | PRODUCTION | — |
+| 8.P0.2 GPU texture detiling | PUBLISHED | #604 draft |
 | 8.P0.3 Quant24 GPU decoding | PUBLISHED | [#595](https://github.com/lobomfz/VIctory-xmem/pull/595) |
 | 8.P1.1 Structural shader optimization | PUBLISHED | [#598](https://github.com/lobomfz/VIctory-xmem/pull/598) |
 | 8.P1.2 GPU-resident buffer fills | PROTOTYPE | — |
@@ -37,7 +37,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 11.P0.6 Graphics, compute and copy scheduling | RESEARCH | — |
 | 11.P1.1 Sparse VRAM allocation | NOT STARTED | — |
 | 11.P1.2 GPU-resident mip streaming | NOT STARTED | — |
-| 11.P1.3 Individual pipeline cache blobs | RESEARCH | — |
+| 11.P1.3 Individual pipeline cache blobs | PRODUCTION CANDIDATE | CI pending |
 
 ## 8.P0.1 — Parallel list translation
 
@@ -51,13 +51,13 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## 8.P0.2 — GPU texture detiling
 
-- Status: PRODUCTION
+- Status: PUBLISHED (draft)
 - Branch / revision: [perf/phase8-gpu-detile-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-gpu-detile-20261205) / [`b5f44534cc3e04f0e1de9f7b9fb9c96b7f907d11`](https://github.com/tommiehansen/VIctory-xmem/commit/b5f44534cc3e04f0e1de9f7b9fb9c96b7f907d11)
 - Scope / production activation: Opt-in VICTORY_GPU_DETILE=1; bounded single-level/single-layer 2D non-XOR layouts, immutable upload snapshot and linear UAV, prelude copy and flight retention; default CPU path, no default mutex lock. Actual production activation not yet verified.
 - Correctness / benchmark: Earlier isolated WARP exact matrix [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417); c8733a4 all-targets diagnostics passed; current [CI 47538748813](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538748813) adds production Prepared calls with real HostList texture-copy, input mutation and drop-before-submit lifetime oracle plus 4 paired prep/end-to-end timing blocks; passed exact WARP output. Median paired preparation -48.6% (0.503→0.256 ms), total WARP +1586.5% (0.981→16.322 ms), 0/4 end-to-end wins. Default CPU retained; adaptive physical placement/net-cost investigation needed.
-- Upstream: not published
+- Upstream: [#604](https://github.com/lobomfz/VIctory-xmem/pull/604) (draft; head e0f44c1; mergeability pending/verify)
 - Remaining work / blockers: Staging lifecycle, placement, BC mips/tails/array/3D, GPU upload synchronization
-- Next concrete action: Read current CI and validate actual Staging/PreludeUpload activation, admission and net costs, then publish functional draft.
+- Next concrete action: Validate ignored-fixture adjustment on [CI 47541154945](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47541154945), audit head 86640ce; verify actual Staging/PreludeUpload activation, admission and native net costs. Default off; keep draft until benefit demonstrated.
 
 ## 8.P0.3 — Quant24 GPU decoding
 
@@ -98,6 +98,8 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Upstream: [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) draft, explicitly stacked on #429; #452 compatibility pending.
 - Remaining work / blockers: Current HWRT stack compatibility, index caching, clamp, staging, remap and feedback; no duplicate #429/#452/#595
 - Next concrete action: [CI 47538596673](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538596673) exact tests passed; paired cost passed. Latest refit -43.4–79.7%; full-build -2.5–+3.2%; mixed 0% -1.9–+0.8%, 25% -18.2–26.9%, 75% -34.0–45.9%, 100% -37.6–53.4% (72/72 refit-containing mixed blocks win). Remaining concrete gate: #452 and #602 both modify hwrt.rs from #429; verify combined stack without altering #429/#452, then promote if compatible.
+
+- Stack validation: separate integration commit 9291bdb on #452, exact replay of #602 changes; [CI 47540461759](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47540461759) running at fcf944a. Check all correctness and paired benchmarks before readiness. Neither #429 nor #452 modified.
 
 ## 9.P0.1 — GPU shader specialization
 
@@ -329,17 +331,20 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## 11.P1.3 — Individual pipeline cache blobs
 
-- Status: RESEARCH
-- Branch / revision: — (not implemented)
-- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); pipeline/blobs.rs
-- Scope / production activation: No new XMEM implementation yet.
-- Correctness / benchmark: Read blobs.rs (1a9d2d6); individually keyed cached PSO blobs, async low-priority atomic writer, corruption detection and driver mismatch fallback. CNF source reports 5.35 GB/79 s for former library serialization; not XMEM measurement. No XMEM benchmark yet.
-- Upstream: not published
-- Remaining work / blockers: XMEM pipeline/library.rs, driver and adapter compatibility, cache naming, crash consistency.
-- Next concrete action: Inspect XMEM library; measure serialization and implement bounded per-PSO persistence experiment if applicable.
+- Status: PRODUCTION CANDIDATE / CI PENDING
+- Branch / revision: [perf/phase11-ordinary-pso-blobs-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase11-ordinary-pso-blobs-20261205) / d2b9b372338e6f5f8d0b3bee52bbcd2583e03b22
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); pipeline/blobs.rs (1a9d2d6), both projects GPLv3. Design inspiration only; existing XMEM cache reused.
+- Scope / production activation: VICTORY_PIPELINE_BLOBS=1 opt-in ordinary host PSO path. Separate host fingerprint namespace; bounded validated blobs; existing async writer extracts cached blobs off caller path; corrupt/missing/refused cache falls back to fresh PSO, best-effort persistence; existing prepared title cache and default monolithic path unchanged.
+- Correctness / benchmark: New pure roundtrip/corruption test and native D3D12 PSO create/restore/corruption fallback fixture with 8 ABBA/BAAB paired driver creation blocks. [CI 47541125230](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47541125230) running; no verified benefit yet. CNF historical 5.35 GB/79 s serialization not XMEM evidence.
+- Upstream: not published; await functional CI.
+- Remaining work / blockers: Actual compile and native creation gate, cached vs uncached net costs including filesystem and serialization, concurrency/retained PSOs, real production activation and AMD driver coverage.
+- Next concrete action: Read CI, correct failures; publish functional draft; measure full library vs per-PSO end-to-end cold and warm cost, default fallback and exact dispatch output.
+
 
 ## Maintenance
 
 Audit all upstream/fork open PRs, newer CI jobs and actual logs; immediately publish functional experiments as upstream drafts, remove draft status when meaningful measured improvement and correctness are established without material unresolved regression; physical AMD not mandatory for readiness, but label software evidence and preserve dependency order; preserve independent revisions, no force push or upstream merge. Keep exact output gates. #467 rejected-case proof completed with revision/case/input/binary-digest-bound oracle; generic gate remains strict; whole-corpus coverage remains outstanding. #572 single-thread results require matched controls; #579 retain backlog/lock-tail verification. #565/#581/#585/#586 and every other open PR remain in scope. Update this ledger on every meaningful revision or completed evidence; never erase an unfinished track.
 
 2026-12-05 live audit: 43 open upstream PRs (8 drafts), 8 open fork PRs (all drafts) returned by author-filtered search. #585 external review identifies unconditional scheduling, stale title, threshold fixture mismatch and no repeatable gain; investigate and retain draft. #602 latest results remove major build-only regression; #595 isolated read gain not yet net BLAS proof. CNF source LICENSE is GPLv3; confirm XMEM compatibility and attribution before any source reuse. No source copying or gameplay gain claimed. Phase 11 overlaps explicitly with existing tracks, and no existing track is retired.
+
+2026-12-05 follow-up: #585 head cf961138 now opt-in VICTORY_REFRESH_PRIORITY=1 with actual 4 MiB predicate and corrected fixture, title/body and Kal0s response. [CI 47540548290](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47540548290) running; no repeatable gain established, retain draft. #595/#602 descriptions updated with completed evidence; readiness blocked by net BLAS/stack validation respectively. Hourly monitoring updated to all 29 tracks. #604 created as draft; audit and publication branch separate. Four new CI runs confirmed in progress; no completion asserted.
