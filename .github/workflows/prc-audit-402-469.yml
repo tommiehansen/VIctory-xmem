@@ -33,18 +33,20 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.head }}"
           cargo test --locked -p victory-shader --lib "${{ matrix.test }}" -- --nocapture 2>&1 | tee focused.txt
           grep -q 'test result: ok. 1 passed' focused.txt
-          cargo test --locked -p victory-shader --lib
+      - name: Complete shader suite (preserve failure)
+        shell: bash
+        run: cargo test --locked -p victory-shader --lib -- --test-threads=1
           cargo test --locked --release -p victory-shader --lib "${{ matrix.test }}" -- --nocapture
           cargo check --locked -p victory-shader --lib --tests --examples
       - name: Mesh mode output metadata and counts
-        if: matrix.pr == '469'
+        if: always() && matrix.pr == '469'
         shell: bash
         run: |
           set -euo pipefail
           cargo test --release --locked -p victory-shader --lib mesh_translation_variants -- --ignored --nocapture 2>&1 | tee mesh.txt
           grep -q 'test result: ok. 1 passed' mesh.txt
       - name: Current production cache integration
-        if: runner.os == 'Windows'
+        if: always() && runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - uses: actions/upload-artifact@v4
         if: always()
@@ -59,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 53e7ddc
+          ref: 53e7ddcad63790036ff190fdc6dfe2f7c273b6d3
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Current baseline BDD paired translation
