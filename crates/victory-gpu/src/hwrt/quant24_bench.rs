@@ -138,7 +138,21 @@ fn verify(mgr: &HwRtManager, ids: &[Arc<HostAs>], root: &ID3D12RootSignature, ps
         },None);
         l.ResourceBarrier(&[uav_barrier()]);
     }
-    verify_scene(mgr, &list, tlas.gpu_va, root, pso, Some(z));
+    if std::env::var_os("VICTORY_QUANT24_SPLIT_ORACLE").is_some_and(|v| v == "1") {
+        // Diagnostic only: separate TLAS completion from the ray query.
+        // Keep the TLAS alive across both synchronized submissions.
+        eprintln!("QUANT24_ORACLE tlas_submit");
+        list.close();
+        host.execute(&[&list]);
+        eprintln!("QUANT24_ORACLE tlas_complete");
+        assert!(unsafe { mgr.device.GetDeviceRemovedReason() }.is_ok());
+        list.reset();
+        let rays = host.new_list().unwrap();
+        rays.keep(&tlas.kept);
+        verify_scene(mgr, &rays, tlas.gpu_va, root, pso, Some(z));
+    } else {
+        verify_scene(mgr, &list, tlas.gpu_va, root, pso, Some(z));
+    }
 }
 
 // The same independent output oracle also checks the manager's empty scene.
@@ -160,7 +174,9 @@ fn verify_scene(mgr: &HwRtManager, list: &HostList, scene_va: u64,
         l.CopyBufferRegion(&back,0,&output,0,(N*3*16) as u64);
     }
     list.close();
+    eprintln!("QUANT24_ORACLE ray_submit z={z:?}");
     host.execute(&[list]);
+    eprintln!("QUANT24_ORACLE ray_complete z={z:?}");
     assert!(unsafe { mgr.device.GetDeviceRemovedReason() }.is_ok());
     let mut data = std::ptr::null_mut();
     unsafe { back.Map(0,None,Some(&mut data)).unwrap(); }
@@ -207,7 +223,9 @@ fn quant24_production_blas_net() {
     let input: Vec<_> = VERTICES.iter().map(|&n| packed(n,8)).collect();
     let updated: Vec<_> = VERTICES.iter().map(|&n| packed(n,16)).collect();
     let blocks = if verify_inputs_on() { 1 } else if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {8};
-    for refits in [0usize,4,8] {
+    let selected = std::env::var("VICTORY_QUANT24_REFITS").ok().map(|s| s.parse::<usize>().unwrap());
+    assert!(selected.is_none_or(|n| matches!(n, 0 | 4 | 8)));
+    for refits in [0usize,4,8].into_iter().filter(|n| selected.is_none_or(|s| s == *n)) {
         let run = |gpu: bool| {
             eprintln!("QUANT24_STAGE arm gpu={gpu} refits={refits}");
             FORCE_CPU.with(|v| v.set(!gpu));
