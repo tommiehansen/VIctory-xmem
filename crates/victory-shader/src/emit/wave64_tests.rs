@@ -2195,24 +2195,28 @@ fn bounded_relative_native_exact() {
         }
         let mut native = native_of(&words,wave64,lanes);
         native.vgprs=128;
-        let make = |enabled| {
+        let make = |enabled, join| {
             let old = super::TEST_BOUNDED_RELATIVE.replace(Some(enabled));
             let p = ir::build(&native.code,wave64,128).expect("IR");
             super::TEST_BOUNDED_RELATIVE.set(old);
             let writes = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name()=="v_movreld_b32").unwrap().writes.len();
             assert_eq!(writes,if enabled {4} else {126});
+            let old_join = super::TEST_JOIN_EDGES.replace(Some(join));
             let (wave,mut shader)=lowered_sized(&native,&p,&HashSet::new(),host_wave,false).expect("lower");
+            super::TEST_JOIN_EDGES.set(old_join);
             let read=p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name()=="v_movrels_b32").unwrap();
             assert!(read.read(crate::ir::Reg::V(127)).is_some(), "unbounded observer must retain the full source range");
             if let Some(census)=super::bitcode::census::take(&shader.dxil) {
-                println!("BOUNDED_RELATIVE_DXIL wave64={wave64} enabled={enabled} counts={:?}",census.counts);
+                println!("BOUNDED_RELATIVE_DXIL wave64={wave64} enabled={enabled} join={join} counts={:?}",census.counts);
             }
             validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut shader.dxil).expect("strict DXIL");
             (wave,shader)
         };
-        let shaders=[make(false),make(true)];
-        assert_eq!(shaders[0].0,shaders[1].0);
-        assert_eq!(shaders[0].1.user_data, shaders[1].1.user_data);
+        let shaders=[make(false,false),make(true,false),make(false,true),make(true,true)];
+        for (wave,shader) in &shaders[1..] {
+            assert_eq!(shaders[0].0,*wave);
+            assert_eq!(shaders[0].1.user_data,shader.user_data);
+        }
         if let Some(dir) = &export {
             std::fs::create_dir_all(dir).expect("export dir");
             for (arm, (wave, shader)) in shaders.iter().enumerate() {
@@ -2236,7 +2240,7 @@ fn bounded_relative_native_exact() {
             for branch in [0u32,1] {
                 let selected=if branch==0 {5} else {3};
                 for index in [0u32,1,3,63,125] {
-                for arm in [0usize,1] {
+                for arm in [0usize,1,2,3] {
                     let shader=&shaders[arm].1;
                     let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
                     for u in &shader.user_data {

@@ -10,9 +10,9 @@ import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
 for guest in 32 64; do
-  cmp "$out/guest$guest-arm0.abi" "$out/guest$guest-arm1.abi"
+  for arm in 1 2 3; do cmp "$out/guest$guest-arm0.abi" "$out/guest$guest-arm$arm.abi"; done
   read -r words wave < "$out/guest$guest-arm0.abi"
-  for arm in 0 1; do
+  for arm in 0 1 2 3; do
     stem="$out/guest$guest-arm$arm"
     dxil-build/dxil-spirv "$stem.dxil" --output "$stem.spv" --root-constant 0 0 0 "$words" --ssbo-uav --ssbo-srv --ssbo-scalar --subgroup-size "$wave" "$wave"
     spirv-val --target-env vulkan1.3 "$stem.spv"
@@ -42,7 +42,7 @@ for f in sorted(out.glob('guest*-arm*-*.log')):
     stats=dict(re.findall(r'^ACO_STAT (.+?) = (.+)$',f.read_text(),re.M))
     assert stats, f
     rows.append({'case':f.stem, 'stats':stats})
-assert len(rows)==12, len(rows)
+assert len(rows)==24, len(rows)
 print('ACO_MATCHED_STATS '+json.dumps(rows))
 (out/'stats.json').write_text(json.dumps(rows,indent=2))
 PY

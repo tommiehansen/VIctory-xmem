@@ -1,7 +1,7 @@
-name: BTD matched VGPR offline ACO
+name: BTD four-arm CFG VGPR offline ACO
 on:
   push:
-    branches: ['btd/bounded-relative-vgpr-20261205']
+    branches: ['btd/combined-cfg-aco-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -24,7 +24,14 @@ jobs:
           set -o pipefail
           export VICTORY_RELATIVE_EXPORT="$(cygpath -w "$PWD/offline-export")"
           cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1
-          test "$(find offline-export -name '*.dxil' | wc -l)" -eq 4
+          test "$(find offline-export -name '*.dxil' | wc -l)" -eq 8
+      - shell: bash
+        env:
+          VICTORY_RELATIVE_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1 | tee combined-exact.log
+          test "$(grep -c 'BOUNDED_RELATIVE_EXACT wave64=' combined-exact.log)" -eq 560
       - uses: actions/upload-artifact@v4
         with:
           name: bounded-relative-dxil
@@ -50,9 +57,10 @@ jobs:
             command -v "$tool"
           done
           for guest in 32 64; do
-            cmp "offline-export/guest$guest-arm0.abi" "offline-export/guest$guest-arm1.abi"
-            test -s "offline-export/guest$guest-arm0.dxil"
-            test -s "offline-export/guest$guest-arm1.dxil"
+            for arm in 0 1 2 3; do
+              cmp "offline-export/guest$guest-arm0.abi" "offline-export/guest$guest-arm$arm.abi"
+              test -s "offline-export/guest$guest-arm$arm.dxil"
+            done
           done
       - name: Identify compiler environment
         id: compiler-env
