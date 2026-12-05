@@ -33,7 +33,7 @@ jobs:
           r = json.loads(p.read_text())
           for arm in ('baseline', 'candidate'):
               for name in ('write_watch_clean_ranges', 'write_watch_mixed_ranges'):
-                  found = [b for b in r[arm]['benchmarks'] if b['workload'] == name]
+                  found = [b for b in r[arm]['benchmarks'] if b['name'] == name]
                   assert len(found) == 1, (arm, name, found)
                   assert found[0]['status'] == 'passed', (arm, name, found[0])
           PY
