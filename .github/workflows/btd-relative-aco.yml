@@ -35,7 +35,7 @@ jobs:
     container: fedora:44
     timeout-minutes: 45
     steps:
-      - run: dnf install -y git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
+      - run: dnf install -y diffutils coreutils findutils grep git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -43,6 +43,17 @@ jobs:
         with:
           name: bounded-relative-dxil
           path: offline-export
+      - name: Preflight offline compiler dependencies
+        run: |
+          set -eu
+          for tool in bash cmp cc python3 git cmake meson ninja spirv-val spirv-dis timeout tee grep; do
+            command -v "$tool"
+          done
+          for guest in 32 64; do
+            cmp "offline-export/guest$guest-arm0.abi" "offline-export/guest$guest-arm1.abi"
+            test -s "offline-export/guest$guest-arm0.dxil"
+            test -s "offline-export/guest$guest-arm1.dxil"
+          done
       - name: Build exact XMEM dxil-spirv revision
         run: |
           git clone https://github.com/HansKristian-Work/dxil-spirv.git dxil-src
