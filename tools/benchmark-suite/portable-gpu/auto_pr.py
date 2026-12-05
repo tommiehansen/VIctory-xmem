@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Run existing #322 Quick/Standard profiles without reading long logs."""
 import argparse
-from contextlib import nullcontext
 import json
 import math
 import os
@@ -15,6 +14,7 @@ import time
 from pathlib import Path
 from bench import atomic_json, digest, execute, renderer_lock
 import verdict
+from nextgen.pr_integration import comparable_env, portable_roots, pr_locks, same_portable_phase
 
 HERE=Path(__file__).resolve().parent
 
@@ -162,16 +162,20 @@ def compact(report):
 def portable_evidence(folder, result):
 	"""Attach scope-limited sidecar evidence, without upgrading the native verdict."""
 	folder=Path(folder)
-	roots=sorted(p for p in folder.glob('portable-root-uav-*') if p.is_dir())
+	try:
+		roots=portable_roots(folder)
+	except (OSError,ValueError) as e:
+		return {'status':'invalid','reason':str(e)}
 	if not roots:return {'status':'not_run'}
 	if len(roots)!=1:return {'status':'invalid','reason':'multiple portable sidecars'}
-	root=roots[0]/'comparison'
+	sidecar,expected_fixture=roots[0]
+	root=sidecar/'comparison'
 	try:
 		summary=json.loads((root/'ai-summary.json').read_text(encoding='utf-8'))
 		raw=json.loads((root/'comparison'/'results.json').read_text(encoding='utf-8'))
 		provenance=json.loads((root/'production-provenance.json').read_text(encoding='utf-8'))
 		identity=raw['identity']
-		if summary['status']!='complete' or summary['fixture']!='portable-root_uav' or provenance['fixture']!=summary['fixture']:
+		if summary['status']!='complete' or summary['fixture']!=expected_fixture or provenance['fixture']!=summary['fixture']:
 			raise ValueError('incomplete or unexpected portable fixture')
 		if provenance['converter_id']!='b540c8a2484eecc7c2155994c806bbd8a8706f41':
 			raise ValueError('unexpected converter revision')
@@ -197,14 +201,21 @@ def portable_evidence(folder, result):
 			raise ValueError('portable code or device identity differs')
 		if summary['evidence'] not in ('native_device_execution','software_execution','unknown_device_execution'):
 			raise ValueError('unknown portable execution kind')
+		page_evidence=None
+		if expected_fixture!='portable-root_uav':
+			from nextgen.paging_evidence import verify_paging
+			page_evidence=verify_paging(sidecar,summary,raw,provenance)
 		return {'status':'reported_fixture_pass','fixture':summary['fixture'],
+			'base_sha256':summary['base_sha256'],'candidate_sha256':summary['candidate_sha256'],
+			'oracle_sha256':identity['fixture_sha256'],'oracle_data_sha256':identity['data_sha256'],
+			'paging_evidence':page_evidence,
 			'execution_kind':summary['evidence'],'device':summary['device'],
 			'code_comparison':'identical_control' if identical else 'different_spirv',
 			'activation':'not_established_for_pr','reported_timing_classification':summary['timestamp_comparison']['classification'],
 			'coverage':'one compute fixture only; no mesh, ray tracing or gameplay coverage',
 			'report':(root/'comparison'/'results.json').relative_to(folder).as_posix(),
 			'provenance':(root/'production-provenance.json').relative_to(folder).as_posix()}
-	except (OSError,ValueError,TypeError,KeyError,AttributeError) as e:
+	except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError,IndexError) as e:
 		return {'status':'incomplete_or_invalid','reason':str(e)}
 
 
@@ -213,14 +224,21 @@ def portable_note(result):
 	if not p:return ''
 	if p['status']!='reported_fixture_pass':
 		return 'Portable GPU: '+p['status']+'. No portable GPU evidence included.'
-	return ('Portable GPU: '+p['fixture']+'; '+p['execution_kind']+'; '+p['code_comparison']+
+	note=('Portable GPU: '+p['fixture']+'; '+p['execution_kind']+'; '+p['code_comparison']+
 		'; reported timing: '+p['reported_timing_classification']+
 		'. One compute fixture only; PR activation, mesh, RT and gameplay coverage not established.')
+	if p.get('paging_evidence'):
+		e=p['paging_evidence']
+		note+=f" Verified raw arms: {e['verified_raw_arms']}; static directory load sites: {e['base_directory_load_sites']} -> {e['candidate_directory_load_sites']} (not hardware transactions)."
+	return note
 
 
 def summarize(path,exit_code=None):
 	r=compact(json.loads(Path(path).read_text(encoding='utf-8')))
 	r['portable_gpu']=portable_evidence(Path(path).parent,r)
+	if r['portable_gpu']['status'] in ('invalid','incomplete_or_invalid'):
+		r['native_verdict']=dict(r['verdict'])
+		r['verdict'].update(status='failed',headline='FAILED — portable evidence invalid; no publishable verdict')
 	if exit_code is not None:
 		r['exit_code']=exit_code
 		if exit_code:
@@ -236,11 +254,11 @@ def budget_left(deadline):
 	return left
 
 
-def run_logged(cmd,cwd,log,deadline):
+def run_logged(cmd,cwd,log,deadline,env=None):
 	# isolate the child tree so a timeout does not leave Cargo or benchmark children running
 	with log.open('w',encoding='utf-8') as f:
 		options={'creationflags':subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=='nt' else {'start_new_session':True}
-		p=subprocess.Popen([str(x) for x in cmd],cwd=cwd,stdout=f,stderr=subprocess.STDOUT,**options)
+		p=subprocess.Popen([str(x) for x in cmd],cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,**options)
 		try:
 			return p.wait(timeout=budget_left(deadline))
 		except (TimeoutError,subprocess.TimeoutExpired,KeyboardInterrupt):
@@ -259,6 +277,8 @@ def assess(report):
 	# no Quick timing gate: a CPU result cannot disqualify an untested GPU change
 	if not report or report.get('compatible') is not True:
 		return 'invalid'
+	if report.get('portable_gpu',{}).get('status') in ('invalid','incomplete_or_invalid'):
+		return 'failed_correctness_or_execution'
 	if not all(re.fullmatch(r'[0-9a-f]{40}',report.get(k) or '') for k in ('base_sha','head_sha')):
 		return 'invalid'
 	rows=report.get('rows',[])
@@ -287,13 +307,11 @@ def run_pr(a):
 	state={'status':'running','quick':None,'standard':None}
 	try:
 		atomic_json(out/'ai-summary.json',state)
-		# The portable sidecar takes the renderer lock in its own child process.
-		# Keep wrappers serialized, but do not hold that same lock across the child.
-		portable_enabled=not a.cpu_only and bool(os.environ.get('BENCH_DXIL_SPIRV'))
-		with renderer_lock(scope='orchestration'):
-			with nullcontext() if portable_enabled else renderer_lock():
-				return run_pr_inner(a,root,out,deadline,state)
-	except (OSError,ValueError,RuntimeError,TimeoutError,subprocess.TimeoutExpired,KeyboardInterrupt) as e:
+		with pr_locks(a.cpu_only,root,renderer_lock) as env:
+			if env is None:return run_pr_inner(a,root,out,deadline,state)
+			return run_pr_inner(a,root,out,deadline,state,env=env)
+	except (Exception,KeyboardInterrupt) as e:
+		(out/'pr-comment.md').unlink(missing_ok=True)
 		state.update(status='incomplete_or_failed',reason=str(e))
 		atomic_json(out/'ai-summary.json',state)
 		raise
@@ -301,35 +319,15 @@ def run_pr(a):
 		lock.unlink(missing_ok=True)
 
 
-def comparable_env(flags, folder, arm, explicit):
-	# Only normalize the generated artifact destination, never actual shader
-	# switches, fixture selection or an explicitly supplied export directory.
-	if any(flag.split('=',1)[0]=='BENCH_EXPORT_DXIL_DIR' for flag in explicit):
-		return flags
-	if 'BENCH_EXPORT_DXIL_FIXTURE=portable-root_uav' not in flags:
-		return flags
-	result=[]
-	for flag in flags:
-		key,sep,value=flag.partition('=')
-		if key=='BENCH_EXPORT_DXIL_DIR' and sep:
-			try:
-				relative=Path(value).resolve().relative_to(Path(folder).resolve())
-			except (ValueError,OSError):
-				pass
-			else:
-				if len(relative.parts)==2 and relative.parts[0].startswith('portable-root-uav-') and relative.parts[1]==arm:
-					flag=f'{key}=<portable-artifact-dir>/{arm}'
-		result.append(flag)
-	return result
-
-
-def run_pr_inner(a,root,out,deadline,state):
+def run_pr_inner(a,root,out,deadline,state,env=None):
+	def run(*args):
+		return run_logged(*args) if env is None else run_logged(*args,env=env)
 	if a.binary:
 		binary=Path(a.binary).resolve(strict=True)
 	else:
 		target=Path(os.environ.get('CARGO_TARGET_DIR',root/'target'))
 		if not target.is_absolute(): target=root/target
-		code=run_logged(['cargo','build','--locked','--release','-p','victory-benchmark-suite'],root,out/'build.log',deadline)
+		code=run(['cargo','build','--locked','--release','-p','victory-benchmark-suite'],root,out/'build.log',deadline)
 		if code: raise RuntimeError(f'build failed; see {out / "build.log"}')
 		binary=target/'release'/('victory-bench.exe' if os.name=='nt' else 'victory-bench')
 	base=[binary,'--repo-root',root,'--pr',str(a.pr),'--pr-repo',a.pr_repo]
@@ -343,7 +341,7 @@ def run_pr_inner(a,root,out,deadline,state):
 		folder=out/name;folder.mkdir()
 		cmd=base+['--profile',name,'--time-limit',str(max(1,budget_left(deadline)-3)),'--out',folder]
 		if offline: cmd+=['--offline']
-		code=run_logged(cmd,root,folder/'run.log',deadline)
+		code=run(cmd,root,folder/'run.log',deadline)
 		path=folder/'results.json'
 		if not path.is_file():return code,None
 		result=summarize(path,exit_code=code)
@@ -374,6 +372,8 @@ def run_pr_inner(a,root,out,deadline,state):
 	if standard and standard['host']!=quick['host']:
 		raise RuntimeError('host or driver changed between profiles')
 	if standard:
+		if not same_portable_phase(quick.get('portable_gpu'),standard.get('portable_gpu')):
+			raise RuntimeError('portable device, shader, or oracle changed between profiles')
 		for key,arm,explicit in (('base_env','base',a.base_env),('candidate_env','candidate',a.cand_env)):
 			if comparable_env(standard[key],out/'standard',arm,explicit)!=comparable_env(quick[key],out/'quick',arm,explicit):
 				raise RuntimeError('feature switches changed between profiles')

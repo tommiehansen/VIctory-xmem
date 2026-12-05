@@ -14,7 +14,10 @@ from pathlib import Path
 import shutil
 import sys
 
-from common import atomic_json, deadline, digest, execute, executable, load
+if __package__:
+	from .common import atomic_json, deadline, digest, execute, executable, load
+else:
+	from common import atomic_json, deadline, digest, execute, executable, load
 
 CONVERTER_REV='b540c8a2484eecc7c2155994c806bbd8a8706f41'
 CONVERTER_URL='https://github.com/HansKristian-Work/dxil-spirv.git'
@@ -161,7 +164,7 @@ def tool_env(manifest,repo=None,record=None):
 		repo=Path(repo).resolve(strict=True);package=repo/'tools/benchmark-suite/portable-gpu'
 		if m.get('repo')!=str(repo):raise ValueError('tool cache belongs to another checkout; rebuild tool cache')
 		if m.get('runner_sources')!=runner_sources(package):raise ValueError('runner source changed; rebuild tool cache')
-	env={k:v for k,v in os.environ.items() if not k.startswith(('BENCH_EXPORT_', 'BENCH_GIT_'))}
+	env={k:v for k,v in os.environ.items() if not k.startswith(('BENCH_EXPORT_', 'BENCH_GIT_')) and k != 'BENCH_VULKAN_TOOLS'}
 	prepend_tools(env,tools)
 	env.update(BENCH_DXIL_SPIRV=str(tools['converter']),BENCH_DXIL_SPIRV_ID=CONVERTER_REV,BENCH_VULKAN_RUNNER=str(tools['runner']),BENCH_PYTHON=sys.executable,PYTHONDONTWRITEBYTECODE='1')
 	return env

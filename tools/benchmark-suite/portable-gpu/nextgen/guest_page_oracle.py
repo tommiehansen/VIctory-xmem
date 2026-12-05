@@ -4,7 +4,10 @@ from pathlib import Path
 import struct
 import sys
 
-from common import atomic_json, digest, new_output
+if __package__:
+    from .common import atomic_json, digest, new_output
+else:
+    from common import atomic_json, digest, new_output
 
 
 FIXTURES = {

@@ -10,7 +10,7 @@ python3 tools/benchmark-suite/portable-gpu/nextgen/run_pr.py --repo . --pr 467 -
 
 Use a new output directory per run. `ci_nextgen.py` exits 5 for unsupported required controls and nonzero for execution/verification errors. Linux software controls do not establish native GPU timing. A complete control result covers only the named synthetic fixture. The separate `calibrate.py` requires a physical GPU and a fresh independent timing confirmation. `amd_isa.py`, `export_compile.py` and `mesh_compile.py` provide compiler-only evidence, never measured FPS. All raw reports and build caches remain outside the repository. See script `--help` for arguments.
 
-The compute extension supports scoped subgroup operations and bounded, fully populated buffer descriptor arrays. Real Vulkan mesh and ray-query execution, #429/#452 GPU integration, and automatic tool-cache use from the ordinary CLI remain unimplemented. Existing CPU/D3D12 paths and the separate production root-UAV validation are retained.
+The compute extension supports scoped subgroup operations and bounded, fully populated buffer descriptor arrays. Real Vulkan mesh and ray-query execution and #429/#452 GPU integration remain unimplemented. The ordinary PR CLI and Quick/Standard wrapper can now consume the verified cache without nested cache/renderer locking. Existing CPU/D3D12 paths and the separate production root-UAV validation are retained.
 
 ## Production guest paging
 
@@ -27,4 +27,4 @@ python3 tools/benchmark-suite/portable-gpu/nextgen/compare_guest_pages.py \
   --require-directory-reuse --out /absolute/path/guest-pages-result
 ```
 
-Repeat with `--fixture guest_pages_crossing` and the corresponding exports in a new directory. Each group uses a separate guest page. The oracle checks every byte of the writable copy, the null view, the directory, and the fault buffer. `activation.json` reports static directory load sites in the exact executed modules. It provides no hardware transaction or gameplay counts. Timing stays subject to the existing paired uncertainty and drift gates.
+Repeat with `--fixture guest_pages_crossing` and the corresponding exports in a new directory. Each group uses a separate guest page. The oracle checks every byte of the writable copy, the null view, the directory, and the fault buffer. `activation.json` reports static directory load sites in the exact executed modules. It provides no hardware transaction or gameplay counts. Timing stays subject to the existing paired uncertainty and drift gates. The PR wrapper checks the paging oracle, checkpoint, every raw arm and actual output bytes before attaching fixture-scoped evidence. Static directory-load counts do not constitute measured hardware transactions or full PR activation. The within-page fixture is the current automatic route; the explicit crossing comparison remains a separate required check.

@@ -1,0 +1,148 @@
+"""Verify actual production page-fixture data and raw arms before reporting coverage.
+
+This never upgrades CPU equivalence, a static count, or GPU timing to a PR-wide verdict.
+"""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import math
+
+try:
+	from .guest_page_oracle import FIXTURES, memory_images, PAGE_BYTES, FIRST_PAGE, LANES
+	from .spirv import inspect
+except ImportError:  # standalone tests/scripts put nextgen itself on sys.path
+	from guest_page_oracle import FIXTURES, memory_images, PAGE_BYTES, FIRST_PAGE, LANES
+	from spirv import inspect
+
+
+def sha(data):
+	return hashlib.sha256(data).hexdigest()
+
+
+def file_bytes(path, root, limit=64 * 1024 * 1024):
+	path, root = Path(path), Path(root).resolve(strict=True)
+	if path.is_symlink() or not path.is_file() or not path.resolve(strict=True).is_relative_to(root):
+		raise ValueError(f'unsafe or missing evidence file: {path.name}')
+	if path.stat().st_size > limit:
+		raise ValueError(f'evidence file too large: {path.name}')
+	return path.read_bytes()
+
+
+def load(path, root):
+	return json.loads(file_bytes(path, root))
+
+
+def expected_fixture(label, groups):
+	"""Independent expected bytes for every input/output, including untouched buffers."""
+	name = label.removeprefix('portable-')
+	if name not in FIXTURES or label != 'portable-' + name:
+		raise ValueError('unknown production paging fixture')
+	guest, offsets = FIXTURES[name]
+	before, after = memory_images(groups, offsets)
+	directory = bytearray((FIRST_PAGE + groups + 2) * 8)
+	for page in range(groups + 1):
+		struct.pack_into('<II', directory, (FIRST_PAGE + page) * 8, 1, page * PAGE_BYTES)
+	buffers = {'null.bin': bytes(PAGE_BYTES), 'pages.bin': before, 'expected.bin': after,
+		'user.bin': bytes(16), 'faults.bin': bytes(4096 * 4), 'directory.bin': directory}
+	bindings = [
+		{'set': 0, 'binding': 0, 'element': 0, 'type': 'storage', 'input': 'null.bin', 'expected': 'null.bin'},
+		{'set': 0, 'binding': 0, 'element': 1, 'type': 'storage', 'input': 'pages.bin', 'expected': 'expected.bin'},
+		{'set': 0, 'binding': 1, 'type': 'uniform', 'input': 'user.bin', 'expected': 'user.bin'},
+		{'set': 1, 'binding': 253, 'type': 'storage', 'input': 'faults.bin', 'expected': 'faults.bin'},
+		{'set': 1, 'binding': 254, 'type': 'storage', 'input': 'directory.bin', 'expected': 'directory.bin'},
+	]
+	return guest, bindings, buffers
+
+
+def binding_key(b):
+	return (f"{b['set']}-" if b['set'] else '') + str(b['binding']) + (f"_e{b['element']}" if 'element' in b else '')
+
+
+def verify_paging(sidecar, summary, raw, provenance):
+	"""Read the independently reconstructible oracle, all raw arms and output files."""
+	sidecar = Path(sidecar).resolve(strict=True)
+	root = sidecar / 'comparison'
+	run = root / 'comparison'
+	oracle = sidecar / 'oracle'
+	manifest_path = oracle / 'manifest.json'
+	manifest = load(manifest_path, sidecar)
+	label = summary['fixture']
+	groups = manifest.get('groups_x')
+	guest, bindings, buffers = expected_fixture(label, groups)
+	if (manifest.get('protocol') != 1 or manifest.get('entry') != 'main'
+		or manifest.get('local_size') != [LANES, 1, 1] or manifest.get('bindings') != bindings
+		or manifest.get('guest_sha256') != guest or provenance.get('guest_sha256') != guest):
+		raise ValueError('paging manifest does not match the reviewed independent fixture')
+	for name, data in buffers.items():
+		if file_bytes(oracle / name, sidecar) != data:
+			raise ValueError(f'paging input or oracle differs: {name}')
+	hashes = {f'{binding_key(b)}/{kind}': sha(buffers[b[kind]]) for b in bindings for kind in ('input', 'expected')}
+	expected = {binding_key(b): hashes[f'{binding_key(b)}/expected'] for b in bindings}
+	i = raw['identity']
+	if i.get('data_sha256') != hashes or i.get('fixture_sha256') != sha(file_bytes(manifest_path, sidecar)):
+		raise ValueError('paging oracle identity differs')
+	if load(run / 'attempt.json', sidecar).get('status') != 'complete':
+		raise ValueError('paging attempt did not complete')
+	blocks = raw.get('blocks')
+	count = raw.get('completed_blocks')
+	profiles = {'quick': (1, 5, 2), 'standard': (4, 15, 4), 'full': (8, 30, 6)}
+	profile = i.get('profile')
+	if profile not in profiles or type(count) is not int or not isinstance(blocks, list) or len(blocks) != count:
+		raise ValueError('invalid paging profile or block count')
+	planned = profiles[profile]
+	actual = (1, min(planned[1], 5), min(planned[2], 2)) if raw.get('identical_spirv') is True else planned
+	if (count, i.get('samples'), i.get('warmup')) != actual or i.get('blocks') != count:
+		raise ValueError('incomplete paging profile')
+	counts = {'blocks': count, 'samples': actual[1], 'warmup': actual[2]}
+	schedule = ['ABBA' if n % 2 == 0 else 'BAAB' for n in range(count)]
+	if (raw.get('schedule') != schedule or raw.get('executed_profile_counts') != counts
+		or summary.get('executed_profile_counts') != counts or raw.get('resumed_session') is not False):
+		raise ValueError('paging schedule differs or was resumed')
+	checkpoint = load(run / 'checkpoint.json', sidecar)
+	if checkpoint.get('version') != 5 or checkpoint.get('identity') != i or checkpoint.get('blocks') != blocks:
+		raise ValueError('paging checkpoint differs from raw report')
+	device = i['device']
+	kind = 'software_execution' if device.get('software') is True and device.get('device_type') == 4 else 'native_device_execution' if device.get('software') is False and device.get('device_type') in (1, 2) else 'unknown_device_execution'
+	if raw.get('evidence') != kind or summary.get('evidence') != kind:
+		raise ValueError('paging device classification differs')
+	bits = device.get('timestamp_bits')
+	if type(bits) is not int or not 0 <= bits <= 64:
+		raise ValueError('invalid timestamp bits')
+	seen = set()
+	for n, block in enumerate(blocks):
+		if not isinstance(block, list) or len(block) != 4:
+			raise ValueError('incomplete paging paired block')
+		order = (0, 1, 1, 0) if n % 2 == 0 else (1, 0, 0, 1)
+		for index, (arm, side) in enumerate(zip(block, order)):
+			if (arm.get('shader_sha256') != i[('base', 'candidate')[side]]['sha256']
+				or arm.get('device_info') != device or arm.get('correctness') != 'exact_bytes'
+				or arm.get('output_sha256') != expected):
+				raise ValueError('paging arm identity or output digest differs')
+			for key, num in [('timestamp_ms', actual[1] if bits else 0), ('submit_wall_ms', actual[1])]:
+				values = arm.get(key)
+				if not isinstance(values, list) or len(values) != num or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
+					raise ValueError('invalid paging raw samples')
+			rel = Path(arm['artifact_dir'])
+			if rel.is_absolute() or len(rel.parts) != 2 or not rel.parts[0].startswith(f'block-{n:02d}-') or rel.parts[1] != str(index):
+				raise ValueError('invalid paging artifact path')
+			folder = run / rel
+			if folder.is_symlink() or folder.parent.is_symlink() or folder.resolve(strict=True) in seen:
+				raise ValueError('duplicate or symlinked paging arm')
+			seen.add(folder.resolve(strict=True))
+			if load(folder / 'result.json', sidecar) != arm:
+				raise ValueError('paging arm report differs')
+			for key, digest in expected.items():
+				if sha(file_bytes(folder / f'{key}.bin', sidecar)) != digest:
+					raise ValueError(f'paging raw output differs: {key}')
+	# This only reports static direct OpLoad sites in exact executed shaders.
+	base, cand = [inspect(root / f'{side}.spv') for side in ('base', 'candidate')]
+	if (base['sha256'], cand['sha256']) != (summary['base_sha256'], summary['candidate_sha256']):
+		raise ValueError('paging static shader identity differs')
+	before, after = [item['direct_descriptor_loads'].get('1:254', 0) for item in (base, cand)]
+	if before < 1 or after < 1 or (label.endswith('_crossing') and after < 2):
+		raise ValueError('missing direct page-directory access or crossing guard')
+	return {'groups_x': groups, 'lanes_per_group': LANES, 'verified_raw_arms': len(seen),
+		'base_directory_load_sites': before, 'candidate_directory_load_sites': after,
+		'directory_reuse_observed': after < before, 'scope': 'static direct SPIR-V directory load sites, not hardware transactions',
+		'correctness': 'verified_raw_bytes_against_independent_paging_oracle'}

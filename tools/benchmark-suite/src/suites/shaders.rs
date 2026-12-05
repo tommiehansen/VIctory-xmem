@@ -155,18 +155,20 @@ fn inspect_shader_batch(
     ctx: &RunCtx<'_>,
     qualifying: &[(&'static str, Vec<u8>)],
     rejected: &[(&'static str, Vec<u8>)],
-) -> Result<(DxilMetrics, String, String, bool), String> {
+) -> Result<(DxilMetrics, String, String, bool, Vec<(String, String)>), String> {
     let mut qual_agg = DxilMetrics {
         structural_valid: true,
         ..DxilMetrics::default()
     };
     let mut qual_hash = blake3::Hasher::new();
+    let mut case_digests = Vec::new();
     for (label, bytes) in qualifying {
         let dxil = ctx
             .adapter
             .translate_shader_dxil(bytes)
             .map_err(|e| format!("inspect `{label}` failed: {e:#}"))?;
         qual_hash.update(&dxil);
+        case_digests.push((format!("qualifying_case/{label}"), blake3::hash(&dxil).to_hex().to_string()));
         let m = inspect_dxil(&dxil).map_err(|e| format!("bitcode `{label}` invalid: {e:#}"))?;
         qual_agg.accumulate(&m);
     }
@@ -182,6 +184,7 @@ fn inspect_shader_batch(
             .translate_shader_dxil(bytes)
             .map_err(|e| format!("inspect `{label}` failed: {e:#}"))?;
         rej_hash.update(&dxil);
+        case_digests.push((format!("rejected_case/{label}"), blake3::hash(&dxil).to_hex().to_string()));
         let m = inspect_dxil(&dxil).map_err(|e| format!("bitcode `{label}` invalid: {e:#}"))?;
         rej_agg.accumulate(&m);
     }
@@ -189,7 +192,7 @@ fn inspect_shader_batch(
     let valid = qual_agg.structural_valid && rej_agg.structural_valid;
     let qd = qual_hash.finalize().to_hex()[..16].to_owned();
     let rd = rej_hash.finalize().to_hex()[..16].to_owned();
-    Ok((qual_agg, qd, rd, valid))
+    Ok((qual_agg, qd, rd, valid, case_digests))
 }
 
 fn record_dxil_extra(
@@ -313,7 +316,7 @@ fn bench_dxil_batch(
 
     // Separate un-timed verification & instruction/handle inspection pass.
     let inspect = inspect_shader_batch(ctx, &qualifying, &rejected);
-    let (metrics, qual_digest, rejected_digest, structural_valid) = match inspect {
+    let (metrics, qual_digest, rejected_digest, structural_valid, case_digests) = match inspect {
         Ok(v) => v,
         Err(msg) => {
             return make_error_result(SuiteId::Shaders, name, ctx.seed, false, msg);
@@ -357,6 +360,7 @@ fn bench_dxil_batch(
         &rejected_digest,
         structural_valid,
     );
+    res.extra.extend(case_digests);
     res
 }
 
