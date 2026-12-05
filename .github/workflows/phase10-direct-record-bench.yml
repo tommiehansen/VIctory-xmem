@@ -1,0 +1,32 @@
+name: Phase 10 descriptor architecture
+on:
+  push:
+    branches: [audit/phase10-direct-record-bench-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quick:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 930af985ba9ae6a6cb8eb6e8e5c8d16931239bfd
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: GPU lookup Quick with exact CPU oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib phase10_record_lookup_execution -- --ignored --test-threads=1 --nocapture 2>&1 | tee phase10.txt
+          test "$(grep -Ec '^(test host::rtbench::record_lookup::phase10_record_lookup_execution \.\.\. )?PHASE10_RECORD .* oracle=exact' phase10.txt)" -eq 384
+          grep -Eq 'test result: ok\. 1 passed' phase10.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: descriptor-quick
+          path: phase10.txt
