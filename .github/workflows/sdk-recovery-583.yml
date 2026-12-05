@@ -1,0 +1,37 @@
+name: SDK recovery regression
+on:
+  push:
+    branches: [ci/sdk-recovery-583]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n setup.sh && bash -n build.sh && bash -n tools/sdk.sh && bash -n tools/test-sdk.sh
+      - run: bash tools/test-sdk.sh
+  real-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Recover an incomplete SDK using the pinned xwin
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v clang-cl
+          command -v lld-link
+          source <(sed -n '/^XWIN=(/p; /^fetch() {/,/^}/p' setup.sh)
+          source tools/sdk.sh
+          deps="$RUNNER_TEMP/sdk with spaces"
+          mkdir -p "$deps/msvc/VC"
+          if sdk_ready "$deps/msvc"; then exit 1; fi
+          step_sdk
+          sdk_ready "$deps/msvc"
+          [ -n "$(find "$deps" -path '*/msvc-incomplete.*/msvc/VC' -print)" ]
+          step_sdk
+          [ ! -e "$deps/xwin.tar.gz" ]
