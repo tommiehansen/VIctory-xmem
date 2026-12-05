@@ -1,7 +1,7 @@
-name: RT index hot-path repair audit
+name: RT compact direct index audit
 on:
   push:
-    branches: [audit/rt-index-hot-paths-20261205]
+    branches: [audit/rt-index-compact-direct-20261205]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,8 +15,8 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - name: pr429-hot-paths
-            head: e8e025d097e3f5e0efeefb79170d0b7fe525babd
+          - name: pr429-compact-direct
+            head: 4fbc8c9c2bfefca10f2737eacb7132f8f3eba4ee
             tests: hwrt::freed::tests
             benchmark: ''
     steps:
@@ -59,21 +59,27 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - name: original-flat-vs-hot-index
+          - name: original-flat-vs-compact-index
             base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
-            head: e8e025d097e3f5e0efeefb79170d0b7fe525babd
+            head: 4fbc8c9c2bfefca10f2737eacb7132f8f3eba4ee
             suite: raytracing
             base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-          - name: original-index-vs-hot-index
+          - name: original-index-vs-compact-index
             base: 750e9b7441eceda2c54409e409d03c9ee7d5e7c6
-            head: e8e025d097e3f5e0efeefb79170d0b7fe525babd
+            head: 4fbc8c9c2bfefca10f2737eacb7132f8f3eba4ee
             suite: raytracing
             base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
-          - name: hot-index-vs-flat
+          - name: previous-index-vs-compact-index
             base: e8e025d097e3f5e0efeefb79170d0b7fe525babd
-            head: e8e025d097e3f5e0efeefb79170d0b7fe525babd
+            head: 4fbc8c9c2bfefca10f2737eacb7132f8f3eba4ee
+            suite: raytracing
+            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
+            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
+          - name: compact-index-vs-flat
+            base: 4fbc8c9c2bfefca10f2737eacb7132f8f3eba4ee
+            head: 4fbc8c9c2bfefca10f2737eacb7132f8f3eba4ee
             suite: raytracing
             base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1
