@@ -1,0 +1,45 @@
+name: Phase 8 geometry and remap stack
+on:
+  push:
+    branches: [audit/phase8-geometry-with-remap-20261205]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact layout and refit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib refit_layout_reuses_immutable_keys_and_ignores_only_original_fields -- --nocapture
+          cargo test --locked -p victory-gpu --lib an_update_after_the_swap_is_not_a_refit -- --nocapture
+      - name: Remap and freed lifetime tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib hwrt::remap:: -- --nocapture 2>&1 | tee remap.txt
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' remap.txt
+          cargo test --locked -p victory-gpu --lib hwrt::freed:: -- --nocapture 2>&1 | tee freed.txt
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' freed.txt
+          cargo test --locked -p victory-gpu --lib every_live_blas_is_found_in_the_remap_table -- --nocapture
+      - name: Standard paired geometry cost
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib refit_layout_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee geometry.txt
+          test "$(grep -c 'REFIT_LAYOUT_BENCH n=' geometry.txt)" -eq 64
+          cargo test --locked --release -p victory-gpu --lib refit_layout_mixed_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee -a geometry.txt
+          test "$(grep -c 'REFIT_LAYOUT_MIXED n=' geometry.txt)" -eq 96
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geometry-remap-stack-standard
+          path: |
+            geometry.txt
+            remap.txt
+            freed.txt
+          if-no-files-found: warn
