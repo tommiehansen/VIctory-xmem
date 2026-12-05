@@ -1,0 +1,30 @@
+name: Descriptor lock spacing audit
+on:
+  push:
+    branches: [audit/descriptor-lock-spacing-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ebe178e5d6bdbfc53dd8429e943cba8947d97c74
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Correctness and paired layout screen
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ebe178e5d6bdbfc53dd8429e943cba8947d97c74"
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib made_lock_padding -- --test-threads=1
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib made_lock_hashed_benchmark -- --ignored --test-threads=1 --nocapture 2>&1 | tee benchmark.txt
+          test "$(grep -c 'MADE_SPACING_BENCH spacing=' benchmark.txt)" -ge 64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spacing-evidence
+          path: benchmark.txt
