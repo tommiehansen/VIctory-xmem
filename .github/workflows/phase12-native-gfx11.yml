@@ -1,7 +1,7 @@
 name: Phase 12 GFX11 native compute
 on:
   push:
-    branches: [perf/phase12-native-gfx11-first-20261205]
+    branches: [perf/phase12-native-prepared-abi-20261205]
   workflow_dispatch:
 permissions:
   contents: read

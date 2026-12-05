@@ -108,39 +108,49 @@ int main(int argc, char **argv)
    f13.computeFullSubgroups = VK_TRUE;
    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
    f12.bufferDeviceAddress = VK_TRUE;
+   VkPhysicalDeviceFeatures supported;
+   vkGetPhysicalDeviceFeatures(phys, &supported);
+   if (!supported.robustBufferAccess) return 2;
+   VkPhysicalDeviceFeatures enabled = {0};
+   enabled.robustBufferAccess = VK_TRUE;
    float prio = 1;
    VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio};
    const char *ext[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
    VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, 1, &qi, 0, NULL, 1, ext};
+   di.pEnabledFeatures = &enabled;
    CHECK(vkCreateDevice(phys, &di, NULL, &dev));
    VkQueue queue;
    vkGetDeviceQueue(dev, 0, 0, &queue);
    PFN_vkGetDescriptorEXT get_descriptor = (PFN_vkGetDescriptorEXT)vkGetDeviceProcAddr(dev, "vkGetDescriptorEXT");
 
-   Buffer in = make_buffer(n * 4), out = make_buffer(n * 4), table = make_buffer(256), ud = make_buffer(256);
+   Buffer in = make_buffer((VkDeviceSize)n * 16), out = make_buffer(n * 4);
+   Buffer table = make_buffer(256), ud = make_buffer(256), entries = make_buffer(256);
    uint32_t *x = in.map;
-   for (uint32_t i = 0; i < n; i++)
-      x[i] = (i * 2654435761u) ^ (i >> 3);
+   const uint32_t words[4] = {n, n-1, n/2+1, 1};
+   for (uint32_t bank = 0; bank < 4; bank++)
+      for (uint32_t i = 0; i < n; i++)
+         x[bank*n+i] = (i * 2654435761u) ^ (i >> 3) ^ (bank * 0x1234567u);
    memset(out.map, 0xcd, n * 4);
-   const size_t dsize = dbp.storageBufferDescriptorSize;
-   Buffer *bufs[2] = {&in, &out};
-   VkDeviceSize ranges[2] = {n * 4, n * 4};
-   for (int k = 0; k < 2; k++) {
-      VkDescriptorAddressInfoEXT ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, NULL, bufs[k]->va, ranges[k],
-                                       VK_FORMAT_UNDEFINED};
-      VkDescriptorGetInfoEXT gi = {VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT, NULL,
-                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-      gi.data.pStorageBuffer = &ai;
-      get_descriptor(dev, &gi, dsize, (uint8_t *)table.map + 16 * k);
-      const uint32_t *w = (const uint32_t *)((uint8_t *)table.map + 16 * k);
-      printf("descriptor %d (%zu bytes from the driver): %08x %08x %08x %08x\n", k, dsize, w[0], w[1], w[2], w[3]);
+   uint32_t *meta = entries.map;
+   for (uint32_t bank = 0; bank < 4; bank++) {
+      VkDeviceAddress va = in.va + (VkDeviceSize)bank*n*4;
+      meta[bank*4] = (uint32_t)va;
+      meta[bank*4+1] = (uint32_t)(va >> 32);
+      meta[bank*4+2] = words[bank];
+      meta[bank*4+3] = 0;
+      for (uint32_t k = 0; k < 2; k++) {
+         VkDescriptorAddressInfoEXT ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, NULL,
+            k ? out.va : va, k ? (VkDeviceSize)n*4 : (VkDeviceSize)words[bank]*4, VK_FORMAT_UNDEFINED};
+         VkDescriptorGetInfoEXT gi = {VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT, NULL,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+         gi.data.pStorageBuffer = &ai;
+         get_descriptor(dev, &gi, 16, (uint8_t *)table.map + bank*32 + k*16);
+      }
    }
    uint32_t *u = ud.map;
-   u[0] = (uint32_t)table.va;
-   u[1] = (uint32_t)(table.va >> 32);
-   u[2] = constant;
-   u[3] = 0;
-   u[4] = (uint32_t)in.va; u[5] = (uint32_t)(in.va >> 32);
+   u[0] = (uint32_t)table.va; u[1] = (uint32_t)(table.va >> 32);
+   u[2] = constant; u[3] = 0;
+   u[4] = (uint32_t)entries.va; u[5] = (uint32_t)(entries.va >> 32);
    u[6] = (uint32_t)out.va; u[7] = (uint32_t)(out.va >> 32);
 
    size_t spv_size;
@@ -190,7 +200,10 @@ int main(int argc, char **argv)
    const uint32_t *o = out.map;
    uint32_t bad = 0;
    for (uint32_t i = 0; i < n; i++) {
-      const uint32_t want = x[i] ^ constant;
+      const uint32_t bank = (i / 64) & 3;
+      const uint32_t a = i < words[bank] ? x[bank*n+i] : 0;
+      const uint32_t b = i+1 < words[bank] ? x[bank*n+i+1] : 0;
+      const uint32_t want = a ^ b ^ constant;
       if (o[i] != want) {
          if (bad < 5) printf("thread %u: got %08x want %08x\n", i, o[i], want);
          bad++;

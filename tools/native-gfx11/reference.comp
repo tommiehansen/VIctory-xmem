@@ -4,16 +4,21 @@
 layout(local_size_x = 64) in;
 layout(buffer_reference, std430) readonly buffer Input { uint x[]; };
 layout(buffer_reference, std430) writeonly buffer Output { uint x[]; };
+struct Entry { uvec2 address; uint words; uint pad; };
+layout(buffer_reference, std430) readonly buffer Entries { Entry e[]; };
 layout(buffer_reference, std430) readonly buffer User {
     uvec2 table_address;
     uint mask;
     uint pad;
-    uvec2 input_address;
+    uvec2 entries_address;
     uvec2 output_address;
 };
 layout(push_constant) uniform Push { uvec2 user_data; } pc;
 void main() {
     User u = User(pc.user_data);
     uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
-    Output(u.output_address).x[i] = Input(u.input_address).x[i] ^ u.mask;
+    Entry e = Entries(u.entries_address).e[gl_WorkGroupID.x & 3u];
+    uint a = i < e.words ? Input(e.address).x[i] : 0u;
+    uint b = i + 1u < e.words ? Input(e.address).x[i + 1u] : 0u;
+    Output(u.output_address).x[i] = a ^ b ^ u.mask;
 }
