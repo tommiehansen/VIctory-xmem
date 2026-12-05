@@ -1,0 +1,36 @@
+name: Refresh priority review validation
+on:
+  push:
+    branches: [audit/refresh-priority-review-20261205]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact scheduling and admission tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib refresh_priority_matches_production_threshold -- --nocapture 2>&1 | tee threshold.txt
+          grep -q 'test result: ok. 1 passed' threshold.txt
+          cargo test --locked -p victory-gpu --lib dominant_refresh_priority_preserves_outputs -- --nocapture 2>&1 | tee parity.txt
+          grep -q 'test result: ok. 1 passed' parity.txt
+      - name: Paired release scheduling model
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib dominant_refresh_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee timings.txt
+          test "$(grep -c 'DOMINANT_REFRESH_BENCH workload=' timings.txt)" -eq 3
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-priority-validation
+          path: |
+            threshold.txt
+            parity.txt
+            timings.txt
+          if-no-files-found: warn
