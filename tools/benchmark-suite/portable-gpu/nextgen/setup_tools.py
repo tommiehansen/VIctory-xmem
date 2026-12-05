@@ -21,12 +21,63 @@ else:
 
 CONVERTER_REV='b540c8a2484eecc7c2155994c806bbd8a8706f41'
 CONVERTER_URL='https://github.com/HansKristian-Work/dxil-spirv.git'
-RUNNER_INPUTS=('CMakeLists.txt','src/main.cpp','bench.py','control_fixture.py','verdict.py','ci_smoke.py','production_pair.py','root_uav_fixture.py','ci_production.py')
+# Cache identity covers the execution, conversion, oracle and reporting chain.
+RUNNER_INPUTS=(
+	'CMakeLists.txt',
+	'src/main.cpp',
+	'auto_pr.py',
+	'bench.py',
+	'control_fixture.py',
+	'verdict.py',
+	'ci_smoke.py',
+	'production_pair.py',
+	'root_uav_fixture.py',
+	'ci_production.py',
+	'fixtures/affine.comp',
+	'nextgen/advanced_oracles.py',
+	'nextgen/amd_isa.py',
+	'nextgen/bindless_smoke.py',
+	'nextgen/calibrate.py',
+	'nextgen/ci_nextgen.py',
+	'nextgen/common.py',
+	'nextgen/compare_guest_pages.py',
+	'nextgen/descriptor_patch.py',
+	'nextgen/diagnose_467.py',
+	'nextgen/export_compile.py',
+	'nextgen/feature_report.py',
+	'nextgen/guest_page_oracle.py',
+	'nextgen/launch_cached.py',
+	'nextgen/mesh_compile.py',
+	'nextgen/mesh_export.py',
+	'nextgen/native_mesh.py',
+	'nextgen/negative_evidence.py',
+	'nextgen/paging_evidence.py',
+	'nextgen/plan.py',
+	'nextgen/pr_integration.py',
+	'nextgen/run_pr.py',
+	'nextgen/setup_tools.py',
+	'nextgen/smoke_evidence.py',
+	'nextgen/spirv.py',
+	'nextgen/subgroup_patch.py',
+	'nextgen/subgroup_smoke.py',
+	'nextgen/fixtures/bindless.comp',
+	'nextgen/fixtures/mesh.frag',
+	'nextgen/fixtures/mesh.mesh',
+	'nextgen/fixtures/rayquery.comp',
+	'nextgen/fixtures/subgroup.comp',
+)
 TOOL_NAMES={'converter','runner','validator','b3sum'}
 
 
 def runner_sources(package):
-	return {name:digest(Path(package)/name) for name in RUNNER_INPUTS}
+	root=Path(package).resolve(strict=True)
+	result={}
+	for name in RUNNER_INPUTS:
+		path=root/name
+		if path.is_symlink() or not path.is_file() or not path.resolve(strict=True).is_relative_to(root):
+			raise ValueError(f'unsafe or missing runner source: {name}')
+		result[name]=digest(path)
+	return result
 
 
 def build_folder(cache,label,source,fingerprint=None):
