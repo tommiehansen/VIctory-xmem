@@ -103,7 +103,7 @@ mod census {
 
     struct Census {
         rows: Box<[AtomicU32]>,
-        stats: [AtomicU64; 7],
+        stats: [AtomicU64; 10],
     }
     fn enabled() -> Option<&'static Census> {
         static CENSUS: OnceLock<Option<Census>> = OnceLock::new();
@@ -134,8 +134,12 @@ mod census {
             if retire(row,id,generation,slot) { c.stats[3].fetch_add(1,Relaxed); }
         }
     }
-    pub(super) fn resolve(canon: &super::super::Canon,key: u64) {
+    pub(super) fn resolve(canon: &super::super::Canon,key: u64,named: u32,hint_valid: bool) {
         let Some(c) = enabled() else { return; };
+        // Count the actual CPU resolver's hint decision, not a second
+        // racy read of the canonical table and not a GPU hit-rate claim.
+        let hint_class = if hint_valid { 7 } else if named == 0 { 8 } else { 9 };
+        c.stats[hint_class].fetch_add(1,Relaxed);
         let (id,generation) = (key as u32,(key>>32) as u32);
         let found = c.rows.get(id as usize).and_then(|row|decode(row.load(Acquire),generation));
         let class = match found {
@@ -147,9 +151,9 @@ mod census {
     }
     pub(super) fn line() {
         let Some(c) = enabled() else { return; };
-        let [fallback_keys,direct_admitted,generation_collisions,retired,cpu_hits,cpu_stale,cpu_misses] =
+        let [fallback_keys,direct_admitted,generation_collisions,retired,cpu_hits,cpu_stale,cpu_misses,hint_hits,hint_zero,hint_stale] =
             c.stats.each_ref().map(|n|n.swap(0,Relaxed));
-        tracing::info!(fallback_keys,direct_admitted,generation_collisions,retired,cpu_hits,cpu_stale,cpu_misses,
+        tracing::info!(fallback_keys,direct_admitted,generation_collisions,retired,cpu_hits,cpu_stale,cpu_misses,hint_hits,hint_zero,hint_stale,
             "records direct-index census (CPU events, not GPU wave-weighted)");
     }
 }
@@ -158,6 +162,6 @@ pub(super) fn census_insert(key: u64,slot: u32) { census::insert(key,slot); }
 #[cfg(feature = "diagnostics")]
 pub(super) fn census_remove(key: u64,slot: u32) { census::remove(key,slot); }
 #[cfg(feature = "diagnostics")]
-pub(super) fn census_resolve(canon: &super::Canon,key: u64) { census::resolve(canon,key); }
+pub(super) fn census_resolve(canon: &super::Canon,key: u64,named: u32,hint_valid: bool) { census::resolve(canon,key,named,hint_valid); }
 #[cfg(feature = "diagnostics")]
 pub(super) fn census_line() { census::line(); }
