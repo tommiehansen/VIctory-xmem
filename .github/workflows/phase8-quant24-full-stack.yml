@@ -1,0 +1,36 @@
+name: Quant24 full HWRT stack validation
+on:
+  push:
+    branches: [audit/phase8-quant24-full-hwrt-stack-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Combined correctness and parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked -p victory-gpu --features diagnostics --lib hwrt::freed::tests -- --test-threads=1
+          cargo test --locked -p victory-gpu --features diagnostics --lib hwrt::remap -- --test-threads=1
+          cargo test --locked -p victory-gpu --features diagnostics --lib every_live_blas_is_found_in_the_remap_table -- --test-threads=1
+          cargo test --locked -p victory-gpu --features diagnostics --lib refit_layout -- --test-threads=1
+          cargo test --locked -p victory-gpu --features diagnostics --lib quant24_vertices -- --test-threads=1
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib decode_quant24_vb_gpu_shader_matches_cpu_decoder_bit_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee quant24.txt
+          grep -Eq 'test result: ok\. 1 passed' quant24.txt
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: combined-quant24
+          path: quant24.txt
