@@ -236,3 +236,52 @@ fn quant24_production_blas_net() {
         }
     }
 }
+
+#[test]
+#[ignore = "independent D3D12 indirect signature capability reproduction"]
+fn quant24_indirect_signature_repro() {
+    let host = host().expect("D3D12 host");
+    let device = &host.device;
+    let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1")).unwrap();
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code).unwrap() };
+    let _pso = root_pipeline(device, &code, &root).unwrap();
+    let dispatch = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default()
+    };
+    let srv = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+            ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 2 },
+        },
+    };
+    let constant = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+            Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                RootParameterIndex: 0, DestOffsetIn32BitValues: 1, Num32BitValuesToSet: 1,
+            },
+        },
+    };
+    for (name, args, stride, with_root) in [
+        ("dispatch", vec![dispatch], 12, false),
+        ("constant_dispatch", vec![constant, dispatch], 16, true),
+        ("srv_dispatch", vec![srv, dispatch], 20, true),
+        ("production", vec![srv, constant, dispatch], REMAP_ARGS as u32, true),
+        ("reordered", vec![constant, srv, dispatch], 24, true),
+        ("padded", vec![srv, constant, dispatch], 32, true),
+    ] {
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: stride, NumArgumentDescs: args.len() as u32,
+            pArgumentDescs: args.as_ptr(), NodeMask: 0,
+        };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        let result = unsafe {
+            device.CreateCommandSignature(&desc, if with_root { Some(&root) } else { None }, &mut signature)
+        };
+        eprintln!("QUANT24_SIGNATURE {name} stride={stride} result={result:?} object={} debug={:?}",
+            signature.is_some(), host.log_messages());
+        // dispatch-only is the positive control; report other outcomes independently
+        if name == "dispatch" { assert!(result.is_ok() && signature.is_some()); }
+    }
+    eprintln!("QUANT24_SIGNATURE_PROBE_COMPLETE");
+}

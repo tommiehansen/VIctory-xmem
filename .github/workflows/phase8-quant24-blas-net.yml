@@ -6,6 +6,28 @@ on:
 permissions:
   contents: read
 jobs:
+  signature-repro:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Independent command signature reproduction
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib quant24_indirect_signature_repro -- --ignored --nocapture --test-threads=1 2>&1 | tee signature.txt
+          grep -q QUANT24_SIGNATURE_PROBE_COMPLETE signature.txt
+          test "$(grep -c 'QUANT24_SIGNATURE .*stride=' signature.txt)" = 6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signature-repro
+          path: signature.txt
   dxr:
     runs-on: windows-latest
     timeout-minutes: 45
