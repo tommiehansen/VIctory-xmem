@@ -19677,6 +19677,96 @@ mod tests {
         })
     }
 
+    fn lower_group_probe(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        threads: [u32; 3],
+        probe: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 256,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                // The layout's user SGPRs (at least two), 512 bytes of LDS.
+                rsrc2: sgprs.max(2) << 1,
+                threads,
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, wave64, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native).unwrap();
+        lower_with_exits(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        }, false, false, false, false, false, probe, None)
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    fn loop_probe_milestones_execute_on_warp() {
+        use super::super::{HostShader, host::{Host, Root, Dispatch}};
+        use super::super::loop_probe::*;
+        let words = [
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0x8104_8104, // s_add_i32 s4, s4, 1
+            0xBF0A_0004, // s_cmp_lt_u32 s4, s0
+            0xBF85_FFFD, // s_cbranch_scc1 -3
+            0xBF81_0000, // s_endpgm
+        ];
+        let lowered = lower_group_probe(&words, vec![root(RootType::Constants, 0, 0)],
+            vec![], false, [1, 1, 1], true).unwrap();
+        assert_eq!(lowered.root_uavs, vec![super::super::shader::SLOT_FAULTS]);
+        let shader = HostShader {
+            stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
+            samplers: vec![], static_samplers: vec![], root_cbvs: vec![],
+            root_srvs: vec![], root_uavs: lowered.root_uavs,
+            root_indexed_views: vec![], half_views: vec![],
+        };
+        let host = Host::new(true).expect("WARP required for loop oracle");
+        let (root_sig, pso) = host.compute_pipeline(&shader).unwrap();
+        for count in [1u32, 15, 16, 63, 64, 255, 256, 257, 1024, 4095] {
+            let mut data = vec![0; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                assert_eq!(u.slot, 0);
+                assert_eq!(u.dword, 0);
+                data[u.index as usize] = count;
+            }
+            let result = host.dispatch(&root_sig, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(data)), (1, Root::Uav(BASE + WORDS))],
+                views: &[], samplers: &[], groups: [1, 1, 1],
+            }).unwrap();
+            let out = &result[0];
+            assert_eq!(out[(BASE + STARTED) as usize], 1);
+            assert_eq!(out[(BASE + MISSING) as usize], 0);
+            for site in 0..LOOPS {
+                assert_eq!(out[(BASE + CAPPED + site) as usize], 0);
+            }
+            for (i, threshold) in MILESTONES.iter().enumerate() {
+                let total: u32 = (0..LOOPS).map(|site|
+                    out[(BASE + milestone_word(site, i as u32)) as usize]).sum();
+                assert_eq!(total, u32::from(count >= *threshold), "count={count} threshold={threshold}");
+            }
+            println!("LOOP_ORACLE_EXACT count={count}");
+        }
+    }
+
     /// VOP3 `op v0, v1, v2` with `clamp`, `op_sel` and `neg` as given (for [`lowers_valu`],
     /// which stores v0, so the instruction is lowered).
     fn vop3_v0_v1_v2(op: u32, clamp: bool, opsel: u32, neg: u32) -> [u32; 2] {
