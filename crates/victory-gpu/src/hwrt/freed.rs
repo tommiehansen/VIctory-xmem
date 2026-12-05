@@ -692,18 +692,16 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             Layout::Partitioned(parts) => {
                 // Keep direct and overflow traversal separate. No iterator
                 // dispatch for each shard and no scan of empty retained capacity.
+                // HashMap's iterator fold visits a group of occupied buckets
+                // at a time; avoid a next/termination branch for every entry.
                 for map in &parts.direct {
                     if !map.is_empty() {
-                        for (key, value) in map {
-                            entry(key, value);
-                        }
+                        map.iter().for_each(|(key, value)| entry(key, value));
                     }
                 }
                 for shard in parts.overflow.iter() {
                     if !shard.map.is_empty() {
-                        for (key, value) in &shard.map {
-                            entry(key, value);
-                        }
+                        shard.map.iter().for_each(|(key, value)| entry(key, value));
                     }
                 }
             }
