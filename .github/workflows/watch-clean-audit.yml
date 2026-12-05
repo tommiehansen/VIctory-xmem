@@ -1,0 +1,46 @@
+name: Write-watch clean-range coverage audit
+on:
+  push:
+    branches: [audit/watch-clean-381]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch pinned production revisions
+        run: |
+          set -euo pipefail
+          for sha in b581f7e0a8086158953a64068ba29305d5450d68 f66910f888999fc362a73b11fa7df368783eb535; do
+            git fetch --no-tags origin "$sha"
+            test "$(git rev-parse "$sha^{commit}")" = "$sha"
+          done
+      - name: Run Standard paired CPU benchmark
+        run: |
+          ./tools/benchmark-suite/run compare b581f7e0a8086158953a64068ba29305d5450d68 f66910f888999fc362a73b11fa7df368783eb535 --cpu-only --suite sync --profile standard --blocks 4 --time-limit 1200 --out "$RUNNER_TEMP/paired"
+      - name: Require actual clean and mixed range coverage
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ['RUNNER_TEMP']) / 'paired' / 'results.json'
+          r = json.loads(p.read_text())
+          for arm in ('baseline', 'candidate'):
+              for name in ('write_watch_clean_ranges', 'write_watch_mixed_ranges'):
+                  found = [b for b in r[arm]['benchmarks'] if b['workload'] == name]
+                  assert len(found) == 1, (arm, name, found)
+                  assert found[0]['status'] == 'passed', (arm, name, found[0])
+          PY
+      - name: Retain numeric report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch-clean-standard
+          path: ${{ runner.temp }}/paired/
+          if-no-files-found: warn

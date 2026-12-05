@@ -70,7 +70,7 @@ pub fn clean_watch_ranges(out: &Path) -> bool {
     };
     let implementation = match predicate {
         "range(first..last).count() == last - first" => "count_set_bits",
-        "covers(first, last)" => "check_bitmap_words",
+        "covers(first, last)" | "covers_or_empty(first, last)" => "check_bitmap_words",
         _ => return false,
     };
     let generated = format!(
