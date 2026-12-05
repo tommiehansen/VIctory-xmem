@@ -1,0 +1,23 @@
+name: PRC unchanged upstream WARP control
+on:
+  push:
+    branches: [prc/audit-current-main-warp-20261205]
+permissions:
+  contents: read
+jobs:
+  control:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8c4e6633098326b94873f86140974306824b0cce
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pinned unchanged upstream test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "8c4e6633098326b94873f86140974306824b0cce"
+          cargo test --locked -p victory-shader --lib a_reused_descriptor_register_read_only_behind_its_flag -- --nocapture --test-threads=1
+      - name: Unchanged full shader suite
+        if: always()
+        run: cargo test --locked -p victory-shader --lib -- --test-threads=1
