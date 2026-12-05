@@ -83,9 +83,26 @@ fn fixture(count: usize, mixed: bool) -> Fixture {
     let mut payload = vec![0u32; count * 2 + 1];
     let mut insert = |key: [u32; 2], slot: u32| {
         let [a, b] = record_places(key[0], key[1]).map(|v| v as usize);
-        let at = [a,b].into_iter().find(|&at| places[at][2] == 0)
-            .expect("fixture collision: choose a different key, never silently omit one");
-        places[at] = [key[0], key[1], slot, 0];
+        let way = |first: usize| {
+            let mut path = vec![first];
+            while let Some(&at) = path.last() {
+                let row = places[at];
+                if row[2] == 0 { return Some(path); }
+                if path.len() > 64 { return None; }
+                let [a,b] = record_places(row[0],row[1]).map(|v| v as usize);
+                let next = if at == a { b } else { a };
+                if path.contains(&next) { return None; }
+                path.push(next);
+            }
+            None
+        };
+        let path = if places[a][2] == 0 { vec![a] }
+            else if places[b][2] == 0 { vec![b] }
+            else { way(a).or_else(||way(b)).expect("fixture cuckoo capacity") };
+        for pair in path.windows(2).rev() {
+            places[pair[1]] = places[pair[0]];
+        }
+        places[path[0]] = [key[0], key[1], slot, 0];
         map.insert(key, slot);
         payload[slot as usize] = slot.wrapping_mul(0x9E3779B1).rotate_left(11);
     };
@@ -186,7 +203,7 @@ fn phase10_record_lookup_execution() {
             // SAFETY: fixture elements are initialized integer arrays only.
             unsafe { std::slice::from_raw_parts(v.as_ptr().cast(),std::mem::size_of_val(v)) }
         }
-        let mut stamps = None;
+        let mut stamps: Option<ID3D12QueryHeap> = None;
         device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0 },&mut stamps).unwrap();
         let stamps = stamps.unwrap();
         let timing = host.read_back_buffer(16).unwrap();
