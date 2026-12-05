@@ -1,8 +1,8 @@
-# Phases 8–10 optimization ledger
+# Phases 8–11 optimization ledger
 
 Updated 2026-12-05. Goal: sustained 60+ actual native gameplay FPS, RX 9070 XT 1440p / RX 9060 XT 16 GB 1080p, RT on primary, RT off separately. No FG/upscaling/quality loss.
 
-Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VALIDATED → PUBLISHED → READY FOR REVIEW; BLOCKED/REJECTED only with concrete evidence. PUBLISHED means a draft may exist, not completion of the full track. PRODUCTION means code integrated, not verified activation. No track is complete solely from synthetic timing. All 20 tracks retained; shared branches are explicit. No physical AMD gameplay evidence is currently established for these new candidates.
+Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VALIDATED → PUBLISHED → READY FOR REVIEW; BLOCKED/REJECTED only with concrete evidence. PUBLISHED means a draft may exist, not completion of the full track. PRODUCTION means code integrated, not verified activation. No track is complete solely from synthetic timing. All 29 tracks retained; shared branches are explicit. No physical AMD gameplay evidence is currently established for these new candidates.
 
 #429 `b07015e`, #452 `4bd7270` unchanged, mergeable; dependency order HWRT foundation → #429 → #452. [Final CI](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526488261). Do not alter absent concrete new evidence.
 
@@ -29,6 +29,16 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 10.P1.2 General early-Z restoration | RESEARCH | — |
 | 10.P1.3 GPU-local descriptor/constant data | RESEARCH | — |
 
+| 11.P0.1 Event-driven GPU buffer uploads | RESEARCH | — |
+| 11.P0.2 Streaming-pager architecture | RESEARCH | — |
+| 11.P0.3 Prepared descriptor tables | RESEARCH | — |
+| 11.P0.4 Native RT allocation architecture | NOT STARTED | — |
+| 11.P0.5 CNF shader optimization analysis | NOT STARTED | — |
+| 11.P0.6 Graphics, compute and copy scheduling | RESEARCH | — |
+| 11.P1.1 Sparse VRAM allocation | NOT STARTED | — |
+| 11.P1.2 GPU-resident mip streaming | NOT STARTED | — |
+| 11.P1.3 Individual pipeline cache blobs | RESEARCH | — |
+
 ## 8.P0.1 — Parallel list translation
 
 - Status: READY FOR REVIEW
@@ -44,7 +54,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Status: PRODUCTION
 - Branch / revision: [perf/phase8-gpu-detile-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-gpu-detile-20261205) / [`b5f44534cc3e04f0e1de9f7b9fb9c96b7f907d11`](https://github.com/tommiehansen/VIctory-xmem/commit/b5f44534cc3e04f0e1de9f7b9fb9c96b7f907d11)
 - Scope / production activation: Opt-in VICTORY_GPU_DETILE=1; bounded single-level/single-layer 2D non-XOR layouts, immutable upload snapshot and linear UAV, prelude copy and flight retention; default CPU path, no default mutex lock. Actual production activation not yet verified.
-- Correctness / benchmark: Earlier isolated WARP exact matrix [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417); c8733a4 all-targets diagnostics passed; current [CI 47538748813](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538748813) adds production Prepared calls with real HostList texture-copy, input mutation and drop-before-submit lifetime oracle plus 4 paired prep/end-to-end timing blocks; pending.
+- Correctness / benchmark: Earlier isolated WARP exact matrix [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417); c8733a4 all-targets diagnostics passed; current [CI 47538748813](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538748813) adds production Prepared calls with real HostList texture-copy, input mutation and drop-before-submit lifetime oracle plus 4 paired prep/end-to-end timing blocks; passed exact WARP output. Median paired preparation -48.6% (0.503→0.256 ms), total WARP +1586.5% (0.981→16.322 ms), 0/4 end-to-end wins. Default CPU retained; adaptive physical placement/net-cost investigation needed.
 - Upstream: not published
 - Remaining work / blockers: Staging lifecycle, placement, BC mips/tails/array/3D, GPU upload synchronization
 - Next concrete action: Read current CI and validate actual Staging/PreludeUpload activation, admission and net costs, then publish functional draft.
@@ -54,7 +64,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Status: PUBLISHED
 - Branch / revision: [perf/hwrt-quant24-snapshot](https://github.com/tommiehansen/VIctory-xmem/tree/perf/hwrt-quant24-snapshot) / [`c726fd6760d13aef84febfecdf4060288964e76c`](https://github.com/tommiehansen/VIctory-xmem/commit/c726fd6760d13aef84febfecdf4060288964e76c)
 - Scope / production activation: Opt-in production decode with immutable CPU snapshot; now reads header and packed vertices directly into private mapped list scratch without temporary Vec allocations; actual BLAS activation not demonstrated.
-- Correctness / benchmark: Earlier exact WARP + CPU tests, all-targets check; [CI 47529024322](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47529024322). New [CI 47538902255](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538902255) adds 257-vertex threshold parity and 24 paired native mapped-read blocks at 2 KiB/64 KiB/1 MiB; pending.
+- Correctness / benchmark: Earlier exact WARP + CPU tests, all-targets check; [CI 47529024322](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47529024322). New [CI 47538902255](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538902255) adds 257-vertex threshold parity and 24 paired native mapped-read blocks at 2 KiB/64 KiB/1 MiB; passed exact parity, all 24 blocks faster: median paired -63.0/-61.6/-59.0%; 6.4→2.4 us, 193.925→74.5 us, 3.733→1.582 ms. Isolated mapped read only, not net GPU decode + BLAS cost.
 - Upstream: [#595](https://github.com/lobomfz/VIctory-xmem/pull/595)
 - Remaining work / blockers: #429/#452/HWRT stack, FMA/subnormal on AMD, staging costs
 - Next concrete action: Read current CI; preserve failed-read fallback, benchmark decode + BLAS cost and activation, check #452 compatibility.
@@ -87,7 +97,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Correctness / benchmark: Current [CI 47536751725](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536751725) passed correctness, all-targets and 160 paired blocks. Compact full-build n8/64/256 +1.9/+2.1/-5.6%; refits -69.1/-55.0/-58.8%; mixed 25% refits -24.5/-21.8/-28.8%, 75% -58.7/-47.0/-54.1%, 100% -68.8/-54.6/-59.4% (all 8 blocks win in each refit case). 0% mixed +8.9/+14.7/+5.6% remains a regression.
 - Upstream: [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) draft, explicitly stacked on #429; #452 compatibility pending.
 - Remaining work / blockers: Current HWRT stack compatibility, index caching, clamp, staging, remap and feedback; no duplicate #429/#452/#595
-- Next concrete action: [CI 47538596673](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538596673) exact tests passed; paired cost pending. Compare build-only and mixed with 25% out-of-place refits; check #452 stack; promote if no material regression.
+- Next concrete action: [CI 47538596673](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538596673) exact tests passed; paired cost passed. Latest refit -43.4–79.7%; full-build -2.5–+3.2%; mixed 0% -1.9–+0.8%, 25% -18.2–26.9%, 75% -34.0–45.9%, 100% -37.6–53.4% (72/72 refit-containing mixed blocks win). Remaining concrete gate: #452 and #602 both modify hwrt.rs from #429; verify combined stack without altering #429/#452, then promote if compatible.
 
 ## 9.P0.1 — GPU shader specialization
 
@@ -229,6 +239,107 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Remaining work / blockers: Physical placement costs, dirty ranges, descriptor update and lifetime
 - Next concrete action: Measure locality and update rate; share cache infrastructure with 9.P0.4
 
+## 11.P0.1 — Event-driven GPU buffer uploads
+
+- Status: RESEARCH
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); heapfeed.rs, bufobj.rs, streamed.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Read heapfeed.rs (blob d0a75eb); immediate CPU snapshot at known writes, queued copy, GPU-owned exclusions and flip/submission oracle. Other source paths pending. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: 9.P0.3, 9.P0.4, 8.P1.2; missed CPU writes, aliasing and flight lifetime.
+- Next concrete action: Map XMEM write-completion notifications and shadow refresh paths; add coverage oracle before skipping any refresh.
+
+## 11.P0.2 — Streaming-pager architecture
+
+- Status: RESEARCH
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); pager.rs, pieces.rs, wcdemand.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Read pager.rs (6f215eb); shared CPU arena, 64 KiB demand commitment and release. Separate GPU allocation and full source audit pending. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: 9.P0.3, 9.P0.4; preserve RADV unified memory; fence-safe release.
+- Next concrete action: Trace current XMem mappings and streaming allocation lifetime; measure page operations and stalls.
+
+## 11.P0.3 — Prepared descriptor tables
+
+- Status: RESEARCH
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); tablefill.rs, draw.rs, ../larp-shader/src/emit/lower.rs, shaders/replace/README.md
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Read tablefill.rs (b7b0c65); transient fill notes, persistent write generations; CNF drops draws for undescribed tables, explicitly forbidden here. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: 10.P0.1/#601, 10.P0.2; unknown table fallback, dynamic index bounds, leases and generation invalidation.
+- Next concrete action: Complete actual #601 bind/lifetime/cost fixture; extend eligible tables without separate duplicate PR.
+
+## 11.P0.4 — Native RT allocation architecture
+
+- Status: NOT STARTED
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); rt.rs, bvh.rs, sparse.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Original RT files not yet inspected. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: HWRT foundation, #429/#452/#602/#595; mixed-mode traversal, allocator size/identity and compatibility.
+- Next concrete action: Inspect original RT sizing/build hooks and XMEM sizing paths; verify native size and fallback before replacing any builder.
+
+## 11.P0.5 — CNF shader optimization analysis
+
+- Status: NOT STARTED
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); shaders/replace, ../larp-shader/src/emit/lower.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Replacement corpus not yet inspected or counted independently. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: 8.P1.1/#598, 9.P0.1, 10.P0.3; provenance/licensing, exact semantics and ACO evidence.
+- Next concrete action: Inventory original shader files and interfaces; classify transformations and select reusable exact compiler passes.
+
+## 11.P0.6 — Graphics, compute and copy scheduling
+
+- Status: RESEARCH
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); queues.rs, host.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Read queues.rs (df2a0cb); separate graphics/compute queues and copy fence, range hazards; host implementation pending. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: 9.P1.3, 9.P0.3; resource-state transitions, cross-queue ordering and physical overlap.
+- Next concrete action: Map XMEM queue waits and dependencies; select independent copy batch with exact ordering oracle.
+
+## 11.P1.1 — Sparse VRAM allocation
+
+- Status: NOT STARTED
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); sparse.rs, pieces.rs, cardmem.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Original sparse allocator files not yet inspected. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: 9.P0.4, 11.P0.2, 11.P0.4; RADV/vkd3d sparse support and fences.
+- Next concrete action: Compare allocation granularity and budget accounting; test sparse allocation capability and fence-safe reuse.
+
+## 11.P1.2 — GPU-resident mip streaming
+
+- Status: NOT STARTED
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); mips.rs, texheap.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Original mip/heap files not yet inspected. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: #313, 8.P0.2, existing texture pools; quality, residency, generation and lifetime.
+- Next concrete action: Inspect source and XMEM mip ownership, measure retained CPU copies; preserve exact textures.
+
+## 11.P1.3 — Individual pipeline cache blobs
+
+- Status: RESEARCH
+- Branch / revision: — (not implemented)
+- Source: [CNF/Larp stock-original](https://github.com/gamingwithhomie/larp/tree/stock-original); pipeline/blobs.rs
+- Scope / production activation: No new XMEM implementation yet.
+- Correctness / benchmark: Read blobs.rs (1a9d2d6); individually keyed cached PSO blobs, async low-priority atomic writer, corruption detection and driver mismatch fallback. CNF source reports 5.35 GB/79 s for former library serialization; not XMEM measurement. No XMEM benchmark yet.
+- Upstream: not published
+- Remaining work / blockers: XMEM pipeline/library.rs, driver and adapter compatibility, cache naming, crash consistency.
+- Next concrete action: Inspect XMEM library; measure serialization and implement bounded per-PSO persistence experiment if applicable.
+
 ## Maintenance
 
 Audit all upstream/fork open PRs, newer CI jobs and actual logs; immediately publish functional experiments as upstream drafts, remove draft status when meaningful measured improvement and correctness are established without material unresolved regression; physical AMD not mandatory for readiness, but label software evidence and preserve dependency order; preserve independent revisions, no force push or upstream merge. Keep exact output gates. #467 rejected-case proof completed with revision/case/input/binary-digest-bound oracle; generic gate remains strict; whole-corpus coverage remains outstanding. #572 single-thread results require matched controls; #579 retain backlog/lock-tail verification. #565/#581/#585/#586 and every other open PR remain in scope. Update this ledger on every meaningful revision or completed evidence; never erase an unfinished track.
+
+2026-12-05 live audit: 43 open upstream PRs (8 drafts), 8 open fork PRs (all drafts) returned by author-filtered search. #585 external review identifies unconditional scheduling, stale title, threshold fixture mismatch and no repeatable gain; investigate and retain draft. #602 latest results remove major build-only regression; #595 isolated read gain not yet net BLAS proof. CNF source LICENSE is GPLv3; confirm XMEM compatibility and attribution before any source reuse. No source copying or gameplay gain claimed. Phase 11 overlaps explicitly with existing tracks, and no existing track is retired.
