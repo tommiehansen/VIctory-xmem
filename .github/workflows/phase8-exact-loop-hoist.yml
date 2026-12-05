@@ -1,0 +1,21 @@
+name: Phase 8 exact loop hoist
+on:
+  push:
+    branches: [audit/phase8-exact-loop-hoist-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 11a15ba0e461268b7f79e652cfc1fb56c87b3830
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Shader unit tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib emit::bitcode::opt::tests -- --nocapture
+          cargo test --locked -p victory-shader --lib the_clean_up_switch_parses_or_runs_every_pass
