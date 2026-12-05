@@ -1,0 +1,24 @@
+name: PRC AMD runner validation
+on:
+  push:
+    branches: ['tracking/phases-8-10']
+    paths:
+      - validation/amd-production-gates.sh
+      - .github/workflows/prc-amd-runner-validation.yml
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash -n validation/amd-production-gates.sh
+          set +e
+          PRC_AMD_GATES=invalid bash validation/amd-production-gates.sh
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          set +e
+          PRC_AMD_GATES=sanitize bash validation/amd-production-gates.sh . /tmp/prc-invalid 3
+          rc=$?
+          set -e
+          test "$rc" -eq 2
