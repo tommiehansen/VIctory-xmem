@@ -1,0 +1,44 @@
+name: MinGW PathCch compatibility
+on:
+  push:
+    branches: [ci/mingw-pathcch-453]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Fetch pinned vkd3d and apply the production patch
+        run: |
+          git init -q vkd3d
+          git -C vkd3d fetch --depth 1 https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d
+          git -C vkd3d checkout --detach FETCH_HEAD
+          git -C vkd3d apply --check --index "$PWD/patches/vkd3d.patch"
+          cp vkd3d/libs/vkd3d-common/platform.c /tmp/platform-before.c
+          git -C vkd3d apply --index "$PWD/patches/vkd3d.patch"
+      - name: Verify the exact four changed call sites against MinGW headers
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          before = Path('/tmp/platform-before.c').read_text()
+          after = Path('vkd3d/libs/vkd3d-common/platform.c').read_text()
+          assert before.count('PATHCCH_NONE') == 4
+          assert after == before.replace('PATHCCH_NONE', '0')
+          for name, src in [('before', before), ('after', after)]:
+              calls = re.findall(r'if \(FAILED\((PathCchCombineEx\(.*?\))\)\)', src, re.S)
+              assert len(calls) == 4, calls
+              Path('/tmp/' + name + '.c').write_text('#include <windows.h>\n#include <pathcch.h>\nvoid probe(void) { WCHAR path[260], exe_path[260];\n' + '\n'.join(c + ';' for c in calls) + '\n}\n')
+          PY
+          if x86_64-w64-mingw32-gcc -Werror -c /tmp/before.c -o /tmp/before.o 2>/tmp/before.log; then
+            echo "Runner headers already define PATHCCH_NONE; checking patched calls regardless."
+          else
+            cat /tmp/before.log
+            grep -q PATHCCH_NONE /tmp/before.log
+          fi
+          x86_64-w64-mingw32-gcc -Werror -c /tmp/after.c -o /tmp/after.o
