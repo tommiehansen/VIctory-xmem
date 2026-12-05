@@ -64,7 +64,7 @@ radv_victory_gfx11_test(const struct radv_compiler_info *compiler_info, struct r
 
    struct ac_shader_config *config = &bin->base.config;
    config->num_sgprs = 106;
-   config->num_vgprs = 7;
+   config->num_vgprs = 8;
    config->float_mode = 0xc0;
    config->lds_size = 0;
    config->wgp_mode = radv_should_use_wgp_mode(compiler_info->ac->gfx_level, MESA_SHADER_COMPUTE, &stage->info);

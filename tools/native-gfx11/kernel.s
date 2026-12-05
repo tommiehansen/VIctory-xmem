@@ -15,10 +15,11 @@ s_nop 7
 buffer_load_dword v5, v4, s[8:11], 0 offen
 buffer_load_dword v6, v4, s[8:11], 0 offen offset:4
 s_waitcnt vmcnt(0)
-v_xor_b32 v5, v5, v6
-s_nop 7
+v_lshlrev_b32 v7, 3, v3
 v_xor_b32 v5, s2, v5
+v_xor_b32 v6, s2, v6
 s_nop 7
-buffer_store_dword v5, v4, s[12:15], 0 offen
+buffer_store_dword v5, v7, s[12:15], 0 offen
+buffer_store_dword v6, v7, s[12:15], 0 offen offset:4
 s_waitcnt_vscnt null, 0
 s_endpgm

@@ -20,5 +20,6 @@ void main() {
     Entry e = Entries(u.entries_address).e[gl_WorkGroupID.x & 3u];
     uint a = i < e.words ? Input(e.address).x[i] : 0u;
     uint b = i + 1u < e.words ? Input(e.address).x[i + 1u] : 0u;
-    Output(u.output_address).x[i] = a ^ b ^ u.mask;
+    Output(u.output_address).x[2u*i] = a ^ u.mask;
+    Output(u.output_address).x[2u*i+1u] = b ^ u.mask;
 }

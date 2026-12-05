@@ -123,14 +123,14 @@ int main(int argc, char **argv)
    vkGetDeviceQueue(dev, 0, 0, &queue);
    PFN_vkGetDescriptorEXT get_descriptor = (PFN_vkGetDescriptorEXT)vkGetDeviceProcAddr(dev, "vkGetDescriptorEXT");
 
-   Buffer in = make_buffer((VkDeviceSize)n * 16), out = make_buffer(n * 4);
+   Buffer in = make_buffer((VkDeviceSize)n * 16), out = make_buffer(n * 8);
    Buffer table = make_buffer(256), ud = make_buffer(256), entries = make_buffer(256);
    uint32_t *x = in.map;
-   const uint32_t words[4] = {n, n-1, n/2+1, 1};
+   const uint32_t words[4] = {n >= 256 ? n-192 : n, n >= 256 ? n-129 : n-1, n >= 256 ? n-65 : n/2+1, n >= 256 ? n-63 : 1};
    for (uint32_t bank = 0; bank < 4; bank++)
       for (uint32_t i = 0; i < n; i++)
          x[bank*n+i] = (i * 2654435761u) ^ (i >> 3) ^ (bank * 0x1234567u);
-   memset(out.map, 0xcd, n * 4);
+   memset(out.map, 0xcd, n * 8);
    uint32_t *meta = entries.map;
    for (uint32_t bank = 0; bank < 4; bank++) {
       VkDeviceAddress va = in.va + (VkDeviceSize)bank*n*4;
@@ -140,7 +140,7 @@ int main(int argc, char **argv)
       meta[bank*4+3] = 0;
       for (uint32_t k = 0; k < 2; k++) {
          VkDescriptorAddressInfoEXT ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, NULL,
-            k ? out.va : va, k ? (VkDeviceSize)n*4 : (VkDeviceSize)words[bank]*4, VK_FORMAT_UNDEFINED};
+            k ? out.va : va, k ? (VkDeviceSize)n*8 : (VkDeviceSize)words[bank]*4, VK_FORMAT_UNDEFINED};
          VkDescriptorGetInfoEXT gi = {VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT, NULL,
                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
          gi.data.pStorageBuffer = &ai;
@@ -203,9 +203,9 @@ int main(int argc, char **argv)
       const uint32_t bank = (i / 64) & 3;
       const uint32_t a = i < words[bank] ? x[bank*n+i] : 0;
       const uint32_t b = i+1 < words[bank] ? x[bank*n+i+1] : 0;
-      const uint32_t want = a ^ b ^ constant;
-      if (o[i] != want) {
-         if (bad < 5) printf("thread %u: got %08x want %08x\n", i, o[i], want);
+      const uint32_t expected[2] = {a ^ constant, b ^ constant};
+      for (uint32_t k = 0; k < 2; k++) if (o[2*i+k] != expected[k]) {
+         if (bad < 5) printf("thread %u dword %u: got %08x want %08x\n", i, k, o[2*i+k], expected[k]);
          bad++;
       }
    }
