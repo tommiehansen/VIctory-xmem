@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 498707a07911bad9efab4457ae72fb7c825f0113
+          ref: 4b35018a1e9aaf4a085b035055d636ec062e7e50
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
@@ -26,7 +26,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "498707a07911bad9efab4457ae72fb7c825f0113"
+          test "$(git rev-parse HEAD)" = "4b35018a1e9aaf4a085b035055d636ec062e7e50"
           cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_admission -- --nocapture 2>&1 | tee admission.txt
           grep -q 'test result: ok. 1 passed' admission.txt
           cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture 2>&1 | tee graph.txt
