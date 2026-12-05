@@ -6632,6 +6632,8 @@ impl HwRtManager {
             unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
             info.ResultDataMaxSizeInBytes.max(4096).next_power_of_two()
         };
+        #[cfg(test)]
+        eprintln!("QUANT24_STAGE manager_tlas_floor_ready bytes={tlas_floor}");
         // The remap's indirect command: the table, its mask, the dispatch.
         let remap_sig = {
             let args = [
@@ -6663,10 +6665,14 @@ impl HwRtManager {
             // SAFETY: a description of three arguments of `remap_root`'s.
             unsafe { device.CreateCommandSignature(&desc, &remap_root, &mut sig) }
                 .inspect_err(|e| {
+                    #[cfg(test)]
+                    eprintln!("QUANT24_STAGE indirect_signature_error {e:?}");
                     tracing::error!(error = %e, "hwrt: the remap's indirect command is refused by the host card's driver")
                 })?;
             sig.ok_or_else(windows::core::Error::empty)?
         };
+        #[cfg(test)]
+        eprintln!("QUANT24_STAGE manager_remap_signature_ready");
         let zero_table = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 4096 * 16, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         // SAFETY: an upload buffer of 64 KiB, zeroed once.
         unsafe {
@@ -9728,7 +9734,11 @@ fn manager() -> Option<&'static HwRtManager> {
             return None;
         }
         HwRtManager::new(&host.device)
-            .inspect_err(|e| tracing::error!(error = %e, "hwrt: the DXR 1.1 manager failed to start"))
+            .inspect_err(|e| {
+                #[cfg(test)]
+                eprintln!("QUANT24_STAGE manager_error {e:?}");
+                tracing::error!(error = %e, "hwrt: the DXR 1.1 manager failed to start")
+            })
             .ok()
     })
     .as_ref()
