@@ -23,7 +23,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib phase9_dispatch_fusion_and_memory -- --ignored --test-threads=1 --nocapture 2>&1 | tee phase9.txt
-          test "$(grep -c '^PHASE9_GPU ' phase9.txt)" -eq 256
+          test "$(grep -Ec '^(test host::rtbench::phase9_dispatch_fusion_and_memory \.\.\. )?PHASE9_GPU .* oracle=exact phase9.txt)" -eq 256
+          grep -Eq 'test result: ok\. 1 passed' phase9.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase9-gpu-evidence
+          path: phase9.txt
+ phase9.txt)" -eq 256
           grep -Eq 'test result: ok\. 1 passed' phase9.txt
       - uses: actions/upload-artifact@v4
         if: always()
