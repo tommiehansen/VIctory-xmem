@@ -752,6 +752,13 @@ fn quant24_gpu_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_QUANT24_GPU").is_some_and(|v| v == "1"))
 }
+/// Admission threshold for the opt-in decoder. Higher cutoffs avoid
+/// dispatch overhead for small geometries; tune only from paired net costs.
+fn quant24_min_vertices() -> u32 {
+    static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_HW_RT_QUANT24_MIN_VERTICES").ok()
+        .and_then(|v| v.parse::<u32>().ok()).filter(|&v| v >= 256).unwrap_or(256))
+}
 const SANITIZE_COUNTS: usize = 5;
 
 /// The most title bytes read to decode quant24 vertices past their count
@@ -7018,7 +7025,7 @@ impl HwRtManager {
         let pso = self.quant24_pso.as_ref()?;
         let _ = list4(list)?;
         let stride = stride.max(8);
-        if count < 256 || vb < 32 || !stride.is_multiple_of(4) {
+        if count < quant24_min_vertices() || vb < 32 || !stride.is_multiple_of(4) {
             return None;
         }
         let bytes = u64::from(count - 1).checked_mul(stride)?.checked_add(8)?;

@@ -34,9 +34,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        empty-sentinel: ["0", "1"]
+        include:
+          - empty-sentinel: "0"
+            min-vertices: "256"
+          - empty-sentinel: "1"
+            min-vertices: "4096"
+          - empty-sentinel: "1"
+            min-vertices: "16384"
     env:
       VICTORY_QUANT24_MASKED_EMPTY_TLAS: ${{ matrix.empty-sentinel }}
+      VICTORY_HW_RT_QUANT24_MIN_VERTICES: ${{ matrix.min-vertices }}
       VICTORY_QUANT24_REQUIRE_DXR: "1"
       VICTORY_D3D12_WARP: "1"
       VICTORY_HW_RT: "1"
@@ -61,5 +68,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: quant24-net-${{ matrix.empty-sentinel }}
+          name: quant24-net-${{ matrix.empty-sentinel }}-${{ matrix.min-vertices }}
           path: quant24-net.txt

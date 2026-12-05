@@ -172,6 +172,7 @@ fn quant24_production_blas_net() {
     let empty_list = host.new_list().unwrap();
     verify_scene(mgr, &empty_list, mgr.empty_tlas.gpu_va, &root, &pso, None);
     println!("QUANT24_EMPTY_TLAS_EXACT 24 rays");
+    println!("QUANT24_MIN_VERTICES {}",quant24_min_vertices());
     let input: Vec<_> = VERTICES.iter().map(|&n| packed(n,8)).collect();
     let updated: Vec<_> = VERTICES.iter().map(|&n| packed(n,16)).collect();
     let blocks = if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {8};
@@ -216,7 +217,9 @@ fn quant24_production_blas_net() {
                 QUANT24_GPU[0].load(Ordering::Relaxed),NOT_DONE.load(Ordering::Relaxed),SANITY[2].load(Ordering::Relaxed)];
             assert_eq!(after[0]-before[0],(N-refits) as u64);
             assert_eq!(after[1]-before[1],refits as u64);
-            assert_eq!(after[2]-before[2],if gpu {7} else {0});
+            assert_eq!(after[2]-before[2],if gpu {
+                VERTICES.iter().filter(|&&n| n >= quant24_min_vertices()).count() as u64
+            } else {0});
             assert_eq!(&after[3..],&before[3..]);
             assert_eq!(host.log_messages(),None);
             // The analytic ray oracle is outside the timing; checks every BLAS after every arm.
