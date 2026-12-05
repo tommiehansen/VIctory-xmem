@@ -1,0 +1,32 @@
+name: Phase 9 GPU fusion and memory benchmark
+on:
+  push:
+    branches: [audit/phase9-gpu-fusion-bench-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 60d0e6c35d317b762d14a8bb2e6ae147e8892b0c
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Independent dispatch GPU execution and exact oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib phase9_dispatch_fusion_and_memory -- --ignored --test-threads=1 --nocapture 2>&1 | tee phase9.txt
+          test "$(grep -c '^PHASE9_GPU ' phase9.txt)" -eq 256
+          grep -Eq 'test result: ok\. 1 passed' phase9.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase9-gpu-evidence
+          path: phase9.txt
