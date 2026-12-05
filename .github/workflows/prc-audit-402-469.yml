@@ -35,7 +35,13 @@ jobs:
           grep -q 'test result: ok. 1 passed' focused.txt
       - name: Complete shader suite (preserve failure)
         shell: bash
-        run: cargo test --locked -p victory-shader --lib -- --test-threads=1
+        run: |
+          cargo test --locked -p victory-shader --lib -- --test-threads=1
+      - name: Independent release and compile checks
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo test --locked --release -p victory-shader --lib "${{ matrix.test }}" -- --nocapture
           cargo check --locked -p victory-shader --lib --tests --examples
       - name: Mesh mode output metadata and counts
