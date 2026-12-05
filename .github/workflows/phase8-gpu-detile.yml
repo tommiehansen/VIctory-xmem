@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4eac28865c0c09c8649c1bb4bd95414aa7830664
+          ref: 12a965d411073bb8646b14f90db10665134120e5
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Native exhaustive GPU output
