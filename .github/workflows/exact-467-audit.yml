@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   exact:
     runs-on: ubuntu-24.04
@@ -24,6 +25,15 @@ jobs:
         run: python3 tools/benchmark-suite/portable-gpu/nextgen/setup_tools.py --repo . --cache "$RUNNER_TEMP/exact-tools" --fetch --jobs 2 --budget 1800
       - name: Execute the exact original rejection fixtures
         run: python3 tools/audit/audit_exact_467.py --repo . --tools "$RUNNER_TEMP/exact-tools/tools.json" --out "$RUNNER_TEMP/exact-467"
+      - name: Fetch pinned original Standard evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-pr467-switch-only
+          run-id: 47517950486
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original-standard
+      - name: Bind independent output oracle to exact benchmark binaries
+        run: python3 tools/audit/verify_467_gate.py --benchmark "$RUNNER_TEMP/original-standard" --exact "$RUNNER_TEMP/exact-467" --out "$RUNNER_TEMP/exact-467/gate.json"
       - name: Retain diagnostic reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -31,5 +41,6 @@ jobs:
           name: exact-467-diagnostic
           path: |
             ${{ runner.temp }}/exact-467/validation.json
+            ${{ runner.temp }}/exact-467/gate.json
             ${{ runner.temp }}/exact-467/*/execution/results.json
           if-no-files-found: warn
