@@ -15,7 +15,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 8.P1.2 GPU-resident buffer fills | PROTOTYPE | — |
 | 8.P1.3 HWRT preparation | READY FOR REVIEW | [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) |
 | 9.P0.1 GPU shader specialization | RESEARCH | — |
-| 9.P0.2 Compute dispatch fusion | PROTOTYPE | — |
+| 9.P0.2 Compute dispatch fusion | PUBLISHED (production HWRT sanitation; validation pending) | [#634](https://github.com/lobomfz/VIctory-xmem/pull/634) |
 | 9.P0.3 Synchronous memory stalls | RESEARCH | — |
 | 9.P0.4 Hybrid GPU-local cache | PROTOTYPE | — |
 | 9.P1.1 Mesh dispatch fusion | RESEARCH | — |
@@ -32,7 +32,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 11.P0.1 Event-driven GPU buffer uploads | RESEARCH | — |
 | 11.P0.2 Streaming-pager architecture | RESEARCH | — |
 | 11.P0.3 Prepared descriptor tables | RESEARCH | — |
-| 11.P0.4 Native RT allocation architecture | NOT STARTED | — |
+| 11.P0.4 Native RT allocation architecture | PUBLISHED (wave scratch/query scope only) | [#633](https://github.com/lobomfz/VIctory-xmem/pull/633) |
 | 11.P0.5 CNF shader optimization analysis | PROTOTYPE | Exact synthetic Vulkan relocation scan; title integration pending |
 | 11.P0.6 Graphics, compute and copy scheduling | RESEARCH | — |
 | 11.P1.1 Sparse VRAM allocation | NOT STARTED | — |
@@ -130,7 +130,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Correctness / benchmark: 256 exact WARP samples, 128→1 dispatch in fixture; no title eligibility; [CI 47528316837](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47528316837)
 - Upstream: not published
 - Remaining work / blockers: UAV hazards, atomics, local group IDs, barriers, resource state
-- Next concrete action: Instrument actual dispatch adjacency and compatibility; implement first proven family
+- Next concrete action: Validate #634 exact fused production shader and actual HWRT title admission (dispatches eliminated per frame); pursue intermediate traffic elimination and other dependency-compatible title families. Preserve earlier synthetic result as historical only.
 
 ## 9.P0.3 — Synchronous memory stalls
 
@@ -297,7 +297,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 - Correctness / benchmark: Original RT files not yet inspected. No XMEM benchmark yet.
 - Upstream: not published
 - Remaining work / blockers: HWRT foundation, #429/#452/#602/#595; mixed-mode traversal, allocator size/identity and compatibility.
-- Next concrete action: Inspect original RT sizing/build hooks and XMEM sizing paths; verify native size and fallback before replacing any builder.
+- Next concrete action: Verify #633 physical DXR scratch/query equivalence and net VRAM/time on current replacement HWRT foundation; retain sizing, reuse and compaction lifecycle constraints. Inspect original RT sizing/build hooks and remaining redundant builder work before expanding.
 
 ## 11.P0.5 — CNF shader optimization analysis
 
@@ -412,7 +412,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## ACTIVE BREAKTHROUGH QUEUE
 
-All 33 tracks and A/B/C tier classifications remain. Allocate approximately 30% effort to completing existing PRs and 70% to breakthrough architecture; continue near-complete independent PRs in parallel. User workstreams A–E map onto the existing 33 tracks: A native ABI (current A/C), B semantic GPU pass compiler (current B), C GPU graphs (9.P0.2/9.P1.1/9.P1.3), D resource generations (current D), E HWRT architecture (8.P1.3/11.P0.4).
+All 33 tracks and A/B/C tier classifications remain. Allocate approximately 20% effort to completing existing PRs and 80% to breakthrough architecture; GPU execution graphs first, followed by native AMD execution, semantic compiler, resource ownership and descriptor production completion; continue near-complete independent PRs in parallel. User workstreams A–E map onto the existing 33 tracks: A native ABI (current A/C), B semantic GPU pass compiler (current B), C GPU graphs (9.P0.2/9.P1.1/9.P1.3), D resource generations (current D), E HWRT architecture (8.P1.3/11.P0.4).
 
 | Workstream | Independently actionable milestones |
 |---|---|
@@ -439,7 +439,7 @@ Tier A: breakthrough architecture and GPU-heavy transformations; Tier B: valuabl
 | 8.P1.2 | B | Unknown GPU-owned fill frequency | Unknown | Medium | Planner only | Prototype |
 | 8.P1.3 | B | Unknown refit frequency | Unknown; fixture not frame | Medium | Refits −55.9–76.3% on combined stack | Native CPU |
 | 9.P0.1 | A | No XMEM hot PSO capture | Unknown | High | Profiler only | Instrumentation |
-| 9.P0.2 | C | No recurring compatible dispatch coverage | Unknown | High | 128→1 synthetic; mixed timing | Exact software |
+| 9.P0.2 | A | Production HWRT sanitation admission in #634; actual coverage pending | Unknown | High | 128→1 synthetic; mixed timing | Exact software |
 | 9.P0.3 | A | #596 external migration stalls; overlap with 12.P0.4 | Unknown for XMEM; no additive estimate | High | No independent net measurement | External gameplay |
 | 9.P0.4 | A | Unknown GPU-local eligible working set | Unknown | High | Exact placement fixture only | Software |
 | 9.P1.1 | C | Historical compatible full-state matches 0–1%, verify | Unknown; conditional | High | No independent measurement | Research |
@@ -656,3 +656,16 @@ All 33 tracks and ACTIVE BREAKTHROUGH QUEUE remain active. Supersede older statu
 - #630: 28a1a55 adds native Wave64 reference to forced unbatched/batched split Wave32 external hardware test, exact output and paired dispatch wall time, removes repeatedly incompatible WARP execution from hosted CI while retaining admission and hardware-test compile (CI 47569693525 pending). External instructions published in #630. Not a physical execution pass. #574 shared hardware route not yet completed.
 - #595 canceled 4096 job rerun requested successfully. #322 and #568 all hosted jobs passed including Windows; GPU self-hosted skipped. Both ready/non-draft already. Updated #322/#568/#601/#618/#584/#630/#595 descriptions. Actual current-head #601 mergeable=false and #595 mergeable=false; no force pushes or upstream merges.
 - LOCKhart07 #342 discussion confirms superseded aggregate, actual seven-branch foundation starts #468 and ends rt-7-reuse. Preserve this dependency rather than use obsolete aggregate. Full conflict and current-head audit, full production #617/#606, graph/native AMD, and HWRT integration remain open; no new promotion or two completed production integrations this cycle. 
+
+
+### 2026-12-05 — production graph and HWRT memory checkpoint (80/20)
+
+All 33 tracks and ACTIVE BREAKTHROUGH QUEUE preserved. Latest priority supersedes previous 50/50 and 70/30: approximately 80% breakthrough production, 20% PR completion/CI/maintenance.
+
+- #591 physical RX9070XT downtown single runs (4K FSR Performance): original 16.8 FPS; replacement HWRT 18.4; +#429 19.1; +#452 18.0. HWRT ~15.3 GB VRAM. Not native-target evidence; #452 remains opt-in, no conclusion from one run. Old ~280 builder dispatches/frame and bursts of 500–8000 do not establish surviving workload after new stack. Current LOCKhart07 `rt-7-reuse` `621120b747ee8f38096460686184a9b060baea63` already contains opt-in lean-builder elimination for requests not requiring title sizes. Do not duplicate or turn it on without its correctness gates. #429/#452/#602 unchanged.
+- 9.P0.2 / 8.P1.3: [#634](https://github.com/lobomfz/VIctory-xmem/pull/634), branch `perf/hwrt-sanitize-graph-20261205`, `419da7a980043ba5837b28e8c57046dc5fe274e3` actual production BLAS geometry clamp_ib/copy_vb dispatch fusion; `a4f04a5727719162b19b1a222a489faefbfec8dd` independent CPU oracle, guard bytes, counters and original/fused GPU pipeline test; `c42a6af7a15013bf0e48a1daf2fe4cb38dccf00f` bounded admission across interleaved independent same-resource-pair operations, 8 pending groups, up to 7 tasks per dispatch. Checked sizes, alignment, disjoint slices, no own/retained lease batching, fallback flush, original refresh and transitions. Source data read only; private scratch writes; exact resource identity. Flag `VICTORY_HW_RT_SANITIZE_GRAPH=1`, default off. 7→1 dispatches for fully admitted group by design, not actual frame coverage. Per-frame production census for total/admitted/saved. Current isolated diff https://github.com/tommiehansen/VIctory-xmem/compare/621120b...c42a6af ; audit `c48f8d6adb9e2191e43298b07d88cca47aa0ae6c`, [CI 47571704849](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47571704849) in progress. Existing graph prototype retained. Need exact WARP result and physical AMD execution, title coverage, net GPU cost; no intermediate memory reduction demonstrated yet. No promotion.
+- 11.P0.4: [#633](https://github.com/lobomfz/VIctory-xmem/pull/633), branch `perf/hwrt-wave-command-graph-20261205`, `75ee89ae979114dbf3668d7aa8895590a6ff83d0` reuse sufficiently sized list-held scratch between ordered BLAS waves with existing global UAV barrier; `2211992e6552eeda435286c2f5f71047c6cec25c` consolidate contiguous independent compacted-size queries and readback copies within same pages. Preserve ticket and resource lifetime, all original barriers, fallback. Independent opt-in switches `VICTORY_HW_RT_WAVE_SCRATCH=1` and `VICTORY_HW_RT_WAVE_SIZES=1`; default off. [CI 47571316930](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47571316930) passed 2/2 focused unit tests and all-targets diagnostics check. GPU output equivalence and physical peak VRAM/net-cost not measured; keep draft. Both #633/#634 target main for eventual integration but depend on unmerged stack beginning #468; currently mergeable=false. Review isolated diffs against `621120b`. Neither changes #429/#452/#602.
+- #584: [CI 47569469590](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47569469590) Quick 36 and Standard 72 paired blocks exact. Recomputed Standard per-rule medians across seeds 2134484001/0/MAX: rule 1 +4.50/+5.14/+3.26% (7/24 wins), rule 2 +0.92/+1.01/-3.23% (11/24), rule 4 -1.06/-3.18/-3.17% (16/24). Quick rule 4 -6.84/-2.63/-1.09% (9/12). `8103eb819b46406db45dbf31678e9848da3b7635` retains only inverted-select in production; rules 1/2 test-only overrides retained for historical oracle. New CI 47571772491 pending; WARP scope, no physical performance claim. Keep draft.
+- #601 ABI/compile CI 47569351888 passed. Actual binder requires patched AMD; external runner `validation/amd-production-gates.sh` (986f299592e5cd5aa32cd88ab44ebae073d76974) pins all three actual test revisions, verifies exact rows and non-skipping tests, records device/driver and ABBA/BAAB evidence. No repeat hosted substitute. #574 c9ff09561bec166f0e128ff571a1b728be72e2ed adds strict Wave64 vs Wave32 hardware execution gate; CI 47571891666 pending. #630 CI 47569693525 admission passed; shared pinned runner. External runner not executed here. #618 CI 47569273124 both jobs passed; current mechanism parked, retain track and evidence. #595 4096 rerun remains in progress as of last check, zero-instance TLAS failure not cleared.
+- Live author search: 45 open upstream PRs, 14 drafts, 31 non-drafts. New #633/#634 both draft. No eligibility to promote based on these new results; #322/#568 already non-draft. Priority draft results reviewed; exhaustive new reviews/conflict remediation not completed. No upstream merges/force pushes.
+- Native AMD GFX11/GFX12 exact title-family integration, full #617 original shader execution, #606 ACO register/spill measurement, dynamic CBV/indexing, full streamed ownership/migration, broad command-graph dependency fusion and full HWRT integration remain open. No access to physical AMD/title capture in current session; do not broaden native admission without exact shader/ABI/hazard proof. Upstream port_cbv.rs already implements direct CBV; extend only proven missing scope. No verified new gameplay FPS or frame-ms savings. 
