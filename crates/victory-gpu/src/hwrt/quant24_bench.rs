@@ -99,9 +99,6 @@ fn verify(mgr: &HwRtManager, ids: &[Arc<HostAs>], root: &ID3D12RootSignature, ps
     assert!(sizes.ResultDataMaxSizeInBytes > 0);
     let tlas = host_mem(&mgr.device, as_bytes(sizes.ResultDataMaxSizeInBytes), Origin::Tlas).unwrap();
     let (_,scratch) = mgr.lease(&list, sizes.ScratchDataSizeInBytes.max(256)).unwrap();
-    let output = create_default_buffer(&mgr.device,(N*3*16) as u64,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
-    let back = host.read_back_buffer((N*3*16) as u64).unwrap();
-    list.keep(&output); list.keep(&back);
     let l = list4(&list).unwrap();
     unsafe {
         l.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -109,17 +106,30 @@ fn verify(mgr: &HwRtManager, ids: &[Arc<HostAs>], root: &ID3D12RootSignature, ps
             ScratchAccelerationStructureData:scratch
         },None);
         l.ResourceBarrier(&[uav_barrier()]);
+    }
+    verify_scene(mgr, &list, tlas.gpu_va, root, pso, Some(z));
+}
+
+// The same independent output oracle also checks the manager's empty scene.
+fn verify_scene(mgr: &HwRtManager, list: &HostList, scene_va: u64,
+    root: &ID3D12RootSignature, pso: &ID3D12PipelineState, z: Option<u32>) {
+    let host = host().unwrap();
+    let output = create_default_buffer(&mgr.device,(N*3*16) as u64,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
+    let back = host.read_back_buffer((N*3*16) as u64).unwrap();
+    list.keep(&output); list.keep(&back);
+    let l = list4(list).unwrap();
+    unsafe {
         l.SetComputeRootSignature(root);
         l.SetPipelineState(pso);
         l.SetComputeRoot32BitConstant(0,N as u32,0);
-        l.SetComputeRootShaderResourceView(1,tlas.gpu_va);
+        l.SetComputeRootShaderResourceView(1,scene_va);
         l.SetComputeRootUnorderedAccessView(2,output.GetGPUVirtualAddress());
         l.Dispatch(1,1,1);
         l.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         l.CopyBufferRegion(&back,0,&output,0,(N*3*16) as u64);
     }
     list.close();
-    host.execute(&[&list]);
+    host.execute(&[list]);
     assert!(unsafe { mgr.device.GetDeviceRemovedReason() }.is_ok());
     let mut data = std::ptr::null_mut();
     unsafe { back.Map(0,None,Some(&mut data)).unwrap(); }
@@ -127,7 +137,10 @@ fn verify(mgr: &HwRtManager, ids: &[Arc<HostAs>], root: &ID3D12RootSignature, ps
     let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(),N*3*4) };
     for i in 0..N {
         for q in 0..3 {
-            let want = if q == 2 { [0,0,0,0] } else { [1,i as u32,if q==0 {0} else {VERTICES[i]/3-1},(z as f32).to_bits()] };
+            let want = match z {
+                Some(z) if q != 2 => [1,i as u32,if q==0 {0} else {VERTICES[i]/3-1},(z as f32).to_bits()],
+                _ => [0,0,0,0],
+            };
             assert_eq!(&got[(i*3+q)*4..(i*3+q+1)*4],&want,"instance {i}, ray {q}");
         }
     }
@@ -156,6 +169,9 @@ fn quant24_production_blas_net() {
     eprintln!("QUANT24_STAGE oracle_compiled");
     let root: ID3D12RootSignature = unsafe { mgr.device.CreateRootSignature(0,&code).unwrap() };
     let pso = root_pipeline(&mgr.device,&code,&root).unwrap();
+    let empty_list = host.new_list().unwrap();
+    verify_scene(mgr, &empty_list, mgr.empty_tlas.gpu_va, &root, &pso, None);
+    println!("QUANT24_EMPTY_TLAS_EXACT 24 rays");
     let input: Vec<_> = VERTICES.iter().map(|&n| packed(n,8)).collect();
     let updated: Vec<_> = VERTICES.iter().map(|&n| packed(n,16)).collect();
     let blocks = if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {8};
