@@ -1,0 +1,15 @@
+name: DirectStorage source diagnostics
+on:
+  push:
+    branches: [ci/dstorage-source-diagnostics-470]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dstorage:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cargo test --locked -p victory-hle --lib dstorage::tests:: -- --test-threads=1
