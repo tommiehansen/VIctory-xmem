@@ -1,0 +1,49 @@
+name: PRC #579 reconciled sweep audit
+on:
+  push:
+    branches: [prc/audit-579-sweep-reconcile-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 19c66a600cb95147ecf9f718705e8c0a6adcb638
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production compile and switch policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked -p victory-core --lib menu -- --nocapture
+      - name: Native descriptor correctness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "19c66a600cb95147ecf9f718705e8c0a6adcb638"
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib idle_dynamic -- --test-threads=1 --nocapture 2>&1 | tee correctness.txt
+          grep -F 'device reclamation executed' correctness.txt
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' correctness.txt
+      - name: Paired clean sparse dense and allocator contention
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib idle_dynamic_scan_policy_benchmark -- --ignored --test-threads=1 --nocapture 2>&1 | tee benchmark.txt
+          test "$(grep -c 'IDLE_SCAN_BENCH stride=' benchmark.txt)" -eq 3
+          test "$(grep -c 'IDLE_SCAN_CONTENTION block=.* samples=4096 ' benchmark.txt)" -eq 16
+          grep -Eq 'test result: ok\. 1 passed' benchmark.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-budget-evidence
+          path: |
+            correctness.txt
+            benchmark.txt
