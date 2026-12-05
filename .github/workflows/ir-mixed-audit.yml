@@ -1,0 +1,32 @@
+name: IR mixed-corpus regression audit
+on:
+  push:
+    branches: [audit/ir-mixed-corpus-547]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Replay pinned synthetic IR corpus
+        run: python tools/ir_mixed_audit.py --repo . --out "${{ runner.temp }}/ir-mixed-audit"
+      - name: Upload numeric report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ir-mixed-${{ matrix.os }}
+          path: ${{ runner.temp }}/ir-mixed-audit/report.json
+          if-no-files-found: warn
