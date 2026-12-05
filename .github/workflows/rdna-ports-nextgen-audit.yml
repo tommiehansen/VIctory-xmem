@@ -1,0 +1,117 @@
+name: RDNA ports pinned audit
+on:
+  push:
+    branches: [audit/rdna-ports-nextgen-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  descriptor-native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 02686aa0771d147a47d77c473a7cbecd45fb6c0d
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Descriptor lock correctness and paired timings
+        shell: bash
+        run: |
+          set -o pipefail
+          git rev-parse HEAD | tee descriptor-results.txt
+          cargo test --locked -p victory-gpu --lib made_lock_padding -- --nocapture --test-threads=1 2>&1 | tee -a descriptor-results.txt
+          cargo test --locked --release -p victory-gpu --lib made_lock_padding_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee -a descriptor-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: descriptor-native-results
+          path: descriptor-results.txt
+  wave32-native:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f5a863a363e12b66bf3658237176685de014af21
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Wave metadata, opt-out parity, rejection cases
+        shell: bash
+        run: |
+          set -o pipefail
+          git rev-parse HEAD | tee wave32-native-results.txt
+          cargo test --locked -p victory-shader --lib rdna_wave32_relaxation_is_exact_and_opt_in -- --nocapture --test-threads=1 2>&1 | tee -a wave32-native-results.txt
+          cargo test --locked --release -p victory-shader --lib rdna_wave32_relaxation_is_exact_and_opt_in -- --nocapture --test-threads=1 2>&1 | tee -a wave32-native-results.txt
+          cargo check --locked -p victory-gpu --all-targets 2>&1 | tee -a wave32-native-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wave32-native-results
+          path: wave32-native-results.txt
+  nextgen-vulkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f5a863a363e12b66bf3658237176685de014af21
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Vulkan and shader dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools glslang-tools b3sum cmake ninja-build
+      - name: Build verified Nextgen tools
+        run: python3 tools/benchmark-suite/portable-gpu/nextgen/setup_tools.py --repo . --cache "$RUNNER_TEMP/nextgen-tools" --fetch --jobs 2 --budget 1800
+      - name: Nextgen software Vulkan subgroup and bindless controls
+        run: |
+          set +e
+          python3 tools/benchmark-suite/portable-gpu/nextgen/ci_nextgen.py --repo . --tools "$RUNNER_TEMP/nextgen-tools/tools.json" --out "$RUNNER_TEMP/nextgen-validation" --mode software --budget 360
+          code=$?
+          set -e
+          if [ "$code" -eq 5 ]; then
+            echo '::warning::Incomplete generic control coverage; not a production shader pass.'
+          else
+            exit "$code"
+          fi
+      - name: Translate actual candidate fixture off and on
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/rdna-wave32"
+          mkdir -p candidate/crates/victory-shader/examples
+          cp tools/benchmark-suite/portable-gpu/nextgen/rdna_wave32_audit.rs candidate/crates/victory-shader/examples/rdna_wave32_audit.rs
+          cd candidate
+          git rev-parse HEAD | tee "$RUNNER_TEMP/rdna-wave32/revision.txt"
+          VICTORY_WAVE32_RELAX=0 cargo run --locked --release -p victory-shader --example rdna_wave32_audit -- "$RUNNER_TEMP/rdna-wave32/base.dxil"
+          VICTORY_WAVE32_RELAX=1 cargo run --locked --release -p victory-shader --example rdna_wave32_audit -- "$RUNNER_TEMP/rdna-wave32/candidate.dxil"
+          if cmp -s "$RUNNER_TEMP/rdna-wave32/base.dxil" "$RUNNER_TEMP/rdna-wave32/candidate.dxil"; then
+            echo '::error::Wave32 fixture did not activate; no timing claim permitted'
+            exit 1
+          fi
+          sha256sum "$RUNNER_TEMP/rdna-wave32/"*.dxil | tee "$RUNNER_TEMP/rdna-wave32/dxil-sha256.txt"
+      - name: Convert both actual DXIL variants and validate SPIR-V
+        if: ${{ !cancelled() }}
+        run: |
+          converter="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tools"]["converter"]["path"])' "$RUNNER_TEMP/nextgen-tools/tools.json")"
+          for variant in base candidate; do
+            "$converter" "$RUNNER_TEMP/rdna-wave32/$variant.dxil" --output "$RUNNER_TEMP/rdna-wave32/$variant.spv" --validate --ssbo-uav --ssbo-srv --no-bda
+            spirv-val --target-env vulkan1.2 "$RUNNER_TEMP/rdna-wave32/$variant.spv"
+            spirv-dis "$RUNNER_TEMP/rdna-wave32/$variant.spv" -o "$RUNNER_TEMP/rdna-wave32/$variant.spvasm"
+          done
+          echo 'Production translation/conversion only. Current runner cannot enforce 32/64 subgroup sizes. Wave32 execution/timing requires subgroup-size control and a suitable device.' | tee "$RUNNER_TEMP/rdna-wave32/coverage.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rdna-nextgen-evidence
+          path: |
+            ${{ runner.temp }}/nextgen-validation/
+            ${{ runner.temp }}/nextgen-tools/tools.json
+            ${{ runner.temp }}/rdna-wave32/
+          if-no-files-found: warn
