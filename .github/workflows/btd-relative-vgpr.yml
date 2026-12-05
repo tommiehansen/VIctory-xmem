@@ -2,6 +2,12 @@ name: BTD bounded relative VGPR initial gate
 on:
   push:
     branches: ['btd/bounded-relative-vgpr-20261205']
+    paths:
+      - 'crates/victory-shader/src/ir.rs'
+      - 'crates/victory-shader/src/ir/**'
+      - 'crates/victory-shader/src/emit/lower.rs'
+      - 'crates/victory-shader/src/emit/mod.rs'
+      - 'crates/victory-gpu/src/shader_cache.rs'
   workflow_dispatch:
 jobs:
   shader:

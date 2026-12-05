@@ -19,10 +19,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - shell: bash
         env:
-          VICTORY_RELATIVE_EXPORT: offline-export
           VICTORY_SHADER_CENSUS: '1'
         run: |
           set -o pipefail
+          export VICTORY_RELATIVE_EXPORT="$(cygpath -w "$PWD/offline-export")"
           cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1
           test "$(find offline-export -name '*.dxil' | wc -l)" -eq 4
       - uses: actions/upload-artifact@v4
