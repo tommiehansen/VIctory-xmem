@@ -361,3 +361,5 @@ fn bench_title_memory_reads() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod record_lookup;
