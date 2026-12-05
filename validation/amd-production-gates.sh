@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# run in the actual patched AMD environment; this script does not install or substitute a driver.
+set -euo pipefail
+repo="${1:-.}"
+out="${2:-amd-production-evidence}"
+blocks="${3:-8}"
+case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
+repo="$(cd "$repo" && pwd)"
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+tmp="$(mktemp -d)"
+worktrees=()
+cleanup() {
+  for w in "${worktrees[@]}"; do git -C "$repo" worktree remove "$w" || true; done
+  rmdir "$tmp" || true
+}
+trap cleanup EXIT
+unset VICTORY_D3D12_WARP
+export VICTORY_LANE_BLOCKS="$blocks"
+# on Linux, configure the Windows Rust target and Cargo runner for the existing patched Wine/vkd3d before calling.
+# record the actual adapter, driver, runtime, and user-supplied configuration.
+{ uname -a; rustc -Vv; cargo -V; printf 'target=%s\n' "${CARGO_BUILD_TARGET:-native}"; } > "$out/environment.txt"
+if command -v vulkaninfo >/dev/null 2>&1; then vulkaninfo --summary >> "$out/environment.txt" 2>&1; fi
+if command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -Command 'Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,PNPDeviceID | Format-List' >> "$out/environment.txt"
+fi
+checkout() {
+  local name="$1" sha="$2" dest="$tmp/$1"
+  git -C "$repo" fetch https://github.com/tommiehansen/VIctory-xmem.git "$sha"
+  git -C "$repo" worktree add --detach "$dest" "$sha"
+  worktrees+=("$dest")
+  git -C "$dest" rev-parse HEAD >> "$out/revisions.txt"
+}
+: > "$out/revisions.txt"
+checkout binder e4fa3e7b545a25c17b499ee037bd56635ed99ab4
+(
+  cd "$tmp/binder"
+  export VICTORY_RECORD_PLACES=1
+  cargo test --locked --release -p victory-gpu --features diagnostics --lib resolved_records_production_binder --no-run
+  for ((b=0;b<blocks;b++)); do
+    if ((b%2==0)); then order=(0 1 1 0); else order=(1 0 0 1); fi
+    for i in 0 1 2 3; do
+      arm="${order[$i]}"
+      VICTORY_RECORD_RESOLVED="$arm" cargo test --locked --release -p victory-gpu --features diagnostics --lib resolved_records_production_binder -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/binder-$b-$i-$arm.log"
+      test "$(grep -c 'RESOLVED_BIND_EXACT count=' "$out/binder-$b-$i-$arm.log")" -eq 8
+      grep -q 'test result: ok. 1 passed' "$out/binder-$b-$i-$arm.log"
+    done
+  done
+)
+checkout relax c9ff09561bec166f0e128ff571a1b728be72e2ed
+(
+  cd "$tmp/relax"
+  cargo test --locked --release -p victory-shader --lib rdna_wave32_relaxation_hardware_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/574.log"
+  test "$(grep -c 'PHASE12_RELAX_HARDWARE block=' "$out/574.log")" -eq "$blocks"
+  grep -q 'test result: ok. 1 passed' "$out/574.log"
+)
+checkout lane_batch 28a1a55745bf2a073ac10ef285806406f5c22126
+(
+  cd "$tmp/lane_batch"
+  cargo test --locked --release -p victory-shader --lib phase12_lane_batch_hardware_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/630.log"
+  test "$(grep -c 'PHASE12_LANE_BATCH_HARDWARE reference=' "$out/630.log")" -eq "$((blocks*2))"
+  grep -q 'test result: ok. 1 passed' "$out/630.log"
+)
+echo "All required exact-output rows present. Review paired cost and the recorded device/driver before interpreting performance."
