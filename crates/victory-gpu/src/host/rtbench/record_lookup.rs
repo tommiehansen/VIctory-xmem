@@ -56,6 +56,11 @@ uint lookup(uint n, uint mode) {
     return (probe(key, offsets.x) | probe(key, offsets.y)) & 0xFFFFFu;
 }
 void work(uint3 id, uint lane, uint mode) {
+    if (steps == 0) {
+        uint index = id.x * 64 + lane;
+        result.Store(index * 4, lookup(index & key_mask, mode));
+        return;
+    }
     uint n = (id.x * 2654435761u + (lane & lane_mask) * 4099u) & key_mask;
     uint acc = 0;
     for (uint i = 0; i < steps; ++i) {
@@ -272,6 +277,21 @@ fn phase10_record_lookup_execution() {
             let fixture = fixture(count,mixed);
             assert!(fixture.direct_hits > 0);
             if mixed { assert!(fixture.direct_hits < count); }
+            // Preserve the Phase 10 cost oracle; it excludes production leases/uploads.
+            for sample in 0..blocks * 2 {
+                let start = std::time::Instant::now();
+                let resolved: Vec<u32> = fixture.records.iter().map(|record| {
+                    if record[0] != RECORD_TAG { return 0; }
+                    let probe = |offset: u32| {
+                        let row = fixture.places[(offset / 16) as usize];
+                        if row[0] == record[1] && row[1] == record[2] { row[2] } else { 0 }
+                    };
+                    (probe(record[4]) | probe(record[5])) & 0xFFFFF
+                }).collect();
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(resolved, fixture.resolved);
+                println!("PHASE10_PREP mixed={mixed} count={count} sample={sample} cpu_ns={elapsed} bytes={} oracle=exact", count * 4);
+            }
             let buffers = [
                 local(bytes(&fixture.records)),local(bytes(&fixture.places)),local(bytes(&fixture.direct)),
                 local(bytes(&fixture.resolved)),local(bytes(&fixture.payload))
@@ -281,10 +301,12 @@ fn phase10_record_lookup_execution() {
             assert!(fixture.hint_hits > 0);
             if mixed { assert!(fixture.hint_hits < count); } else { assert_eq!(fixture.hint_hits, count); }
             run(&mut done);
-            for steps in [4u32,16] {
+            for steps in [0u32,4,16] {
                 for lane_mask in [0u32,63] {
+                    if steps == 0 && lane_mask != 0 { continue; }
                     let mask = count as u32 - 1;
                     let expected: Vec<u32> = (0..words as u32).map(|id| {
+                        if steps == 0 { return fixture.resolved[(id & mask) as usize]; }
                         let mut n = ((id/64).wrapping_mul(2654435761).wrapping_add((id%64 & lane_mask).wrapping_mul(4099))) & mask;
                         let mut acc = 0u32;
                         for _ in 0..steps {
@@ -324,6 +346,14 @@ fn phase10_record_lookup_execution() {
                         readback.Unmap(0,None);
                         ns
                     };
+                    if steps == 0 {
+                        assert!(words >= count);
+                        for mode in 0..6 {
+                            measure(mode);
+                            println!("PHASE10_SLOT_ORACLE mixed={mixed} count={count} mode={mode} oracle=exact");
+                        }
+                        continue;
+                    }
                     for (a,b) in [(0usize,1usize),(1,2),(1,3),(1,4),(1,5)] {
                         measure(a); measure(b);
                         for block in 0..blocks {
