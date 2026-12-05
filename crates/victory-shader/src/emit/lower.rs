@@ -19704,7 +19704,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native).unwrap();
-        lower_with_exits(&Parts {
+        super::lower_with_exits(&Parts {
             native: &native,
             p: &p,
             st: &st,
