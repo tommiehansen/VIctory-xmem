@@ -72,6 +72,34 @@ class PortableTests(unittest.TestCase):
 			with self.assertRaisesRegex(ValueError, 'advanced SPIR-V capabilities'):
 				bench.inspect_spirv(path)
 
+	def test_storage_array_descriptor_aliases(self):
+		def module(second='matching'):
+			words=[0x07230203,0x00010500,0,40,0]
+			def op(n,*args): words.extend([((len(args)+1)<<16)|n,*args])
+			op(17,1);op(17,5302);op(15,5,1,0x6e69616d,0);op(16,1,17,32,1,1)
+			op(71,3,2);op(29,6,3);op(32,7,12,6)
+			op(71,8,34,0);op(71,8,33,0);op(59,7,8,12)
+			op(71,9,34,0);op(71,9,33,0)
+			if second=='matching':
+				op(59,7,9,12)
+			elif second=='scalar':
+				op(32,10,12,3);op(59,10,9,12)
+			elif second=='uniform':
+				op(32,10,2,6);op(59,10,9,2)
+			else:
+				op(43,11,12,2);op(28,13,3,12);op(32,14,12,13);op(59,14,9,12)
+			return struct.pack(f'<{len(words)}I',*words)
+		with tempfile.TemporaryDirectory() as d:
+			p=Path(d)/'parser.spv';p.write_bytes(module())
+			info=bench.inspect_spirv(p)
+			self.assertEqual(info['bindings'],{'0':'storage'})
+			self.assertEqual(info['descriptor_arrays'],{'0':None})
+			self.assertEqual(info['descriptor_aliases'],{'0':2})
+			for invalid in ('scalar','uniform','fixed'):
+				p.write_bytes(module(invalid))
+				with self.subTest(invalid=invalid),self.assertRaisesRegex(ValueError,'incompatible duplicate shader binding'):
+					bench.inspect_spirv(p)
+
 	def test_oracle_mismatch(self):
 		with tempfile.TemporaryDirectory() as d:
 			p=Path(d); (p/'i').write_bytes(b'1234');(p/'o').write_bytes(b'4321')

@@ -227,6 +227,7 @@ def inspect_spirv(path):
 		raise ValueError(f'advanced SPIR-V capabilities unsupported: {sorted(unsupported)}')
 	bindings = {}
 	descriptor_arrays={}
+	descriptor_aliases={}
 	for var, (pointer, storage) in variables.items():
 		if storage not in (0, 2, 9, 12):
 			continue
@@ -255,11 +256,21 @@ def inspect_spirv(path):
 			raise ValueError('descriptor arrays or non-buffer resources unsupported')
 		binding = binding_key(d[33][0], d[34][0])
 		if binding in bindings:
-			raise ValueError('duplicate shader binding')
+			# The Vulkan shader interface permits aliases of the same descriptor
+			# type. Limit this runner to matching storage-array shapes; the
+			# external validator and fully populated manifest remain mandatory.
+			if (kind != 'storage' or bindings[binding] != kind
+					or not is_array or binding not in descriptor_arrays
+					or descriptor_arrays[binding] != array_length):
+				raise ValueError(f'incompatible duplicate shader binding {binding}: '
+					f'{bindings[binding]}/{descriptor_arrays.get(binding, "scalar")} vs '
+					f'{kind}/{array_length if is_array else "scalar"}')
+			descriptor_aliases[binding]=descriptor_aliases.get(binding,1)+1
+			continue
 		bindings[binding] = kind
 		if is_array: descriptor_arrays[binding]=array_length
 	return {'entry': entries[0][2], 'local_size': sizes[entries[0][1]], 'bindings': bindings, 'target_env': target_env,
-		'requires_vulkan_memory_model': 5345 in capabilities, 'descriptor_arrays':descriptor_arrays, 'required_descriptor_ops':required_descriptor_ops, 'required_subgroup_ops': required_subgroup_ops, 'bytes': len(data), 'instructions_total': sum(counts.values()), 'opcode_counts': {str(k): v for k,v in sorted(counts.items())}, 'sha256': digest(path)}
+		'requires_vulkan_memory_model': 5345 in capabilities, 'descriptor_arrays':descriptor_arrays, 'descriptor_aliases':descriptor_aliases, 'required_descriptor_ops':required_descriptor_ops, 'required_subgroup_ops': required_subgroup_ops, 'bytes': len(data), 'instructions_total': sum(counts.values()), 'opcode_counts': {str(k): v for k,v in sorted(counts.items())}, 'sha256': digest(path)}
 
 
 def validate_manifest(path):
