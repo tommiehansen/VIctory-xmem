@@ -13,7 +13,7 @@ NEXTGEN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(NEXTGEN))
 sys.path.insert(0, str(NEXTGEN.parent))
 from pr_integration import comparable_env, portable_roots, pr_locks, same_portable_phase
-from paging_evidence import expected_fixture, binding_key, verify_paging, sha
+from paging_evidence import expected_fixture, binding_key, verify_paging, sha, recompute_timing
 from guest_page_oracle import FIXTURES, memory_images, PAGE_BYTES, FIRST_PAGE, LANES
 from diagnose_467 import inspect_comparison, BASE, HEAD, SWITCH, CLUSTER
 
@@ -52,7 +52,8 @@ def create_report(sidecar, fixture='portable-guest_pages', count=1):
 	device={'software':True,'device_type':4,'timestamp_bits':0}
 	profile,samples,warmup=('quick',5,2) if count==1 else ('standard',15,4)
 	i={'base':{'sha256':bsha},'candidate':{'sha256':csha},'base_revision':'a'*40,'candidate_revision':'b'*40,
-		'fixture_sha256':manifest_sha,'data_sha256':hashes,'device':device,'profile':profile,'blocks':count,'samples':samples,'warmup':warmup}
+		'fixture_sha256':manifest_sha,'data_sha256':hashes,'device':device,'profile':profile,'blocks':count,'samples':samples,'warmup':warmup,
+		'requested':{'blocks':count,'samples':samples,'warmup':warmup},'icd_environment':{}}
 	blocks=[]
 	for n in range(count):
 		block=[]
@@ -65,8 +66,11 @@ def create_report(sidecar, fixture='portable-guest_pages', count=1):
 		blocks.append(block)
 	counts={'blocks':count,'samples':samples,'warmup':warmup}
 	common={'evidence':'software_execution','correctness':'exact_bytes_against_manifest_oracle','identical_spirv':False,
-		'executed_profile_counts':counts,'timestamp_comparison':{'classification':'descriptive_renderer_only'}}
+		'executed_profile_counts':counts,'requested_profile_counts':counts}
 	raw={**common,'identity':i,'blocks':blocks,'completed_blocks':count,'resumed_session':False,'schedule':['ABBA' if n%2==0 else 'BAAB' for n in range(count)]}
+	timestamps,wall,quality=recompute_timing(raw)
+	common.update(timestamp_comparison=timestamps,wall_comparison=wall,timestamp_quality=quality)
+	raw.update(common)
 	summary={**common,'status':'complete','fixture':fixture,'base_sha256':bsha,'candidate_sha256':csha,'base_revision':'a'*40,'candidate_revision':'b'*40,'device':device}
 	provenance={'fixture':fixture,'guest_sha256':guest,'manifest_sha256':manifest_sha,'oracle_data_sha256':hashes,'converter_id':'b540c8a2484eecc7c2155994c806bbd8a8706f41',
 		'arms':{side:{'revision':i[side+'_revision'],'spirv_sha256':i[side]['sha256'],'guest_sha256':guest,'export_blake3_verified':True} for side in ('base','candidate')}}
@@ -193,6 +197,33 @@ class IntegrationFixes(unittest.TestCase):
 			r['identity']['data_sha256']['0_e1/expected']=sha(data)
 			with self.assertRaisesRegex(ValueError,'oracle differs'):verify_paging(p,s,r,prov)
 
+	def test_timing_tampering_is_rejected_even_when_reports_agree(self):
+		with tempfile.TemporaryDirectory() as d:
+			p=Path(d)/'sidecar';s,r,prov=create_report(p)
+			s['wall_comparison']['paired_change_pct']=-90.0
+			r['wall_comparison']=s['wall_comparison']
+			with self.assertRaisesRegex(ValueError,'timing evidence differs'):verify_paging(p,s,r,prov)
+
+	def test_requested_profile_counts_cannot_be_substituted(self):
+		with tempfile.TemporaryDirectory() as d:
+			p=Path(d)/'sidecar';s,r,prov=create_report(p)
+			r['requested_profile_counts']={'blocks':4,'samples':15,'warmup':4}
+			with self.assertRaisesRegex(ValueError,'requested paging profile'):verify_paging(p,s,r,prov)
+
+	def test_recomputed_native_timing_is_profile_and_quality_aware(self):
+		device={'software':False,'device_type':2,'timestamp_bits':64,'timestamp_period_ns':1}
+		blocks=[]
+		for n in range(4):
+			order=(0,1,1,0) if n%2==0 else (1,0,0,1)
+			blocks.append([{'timestamp_ms':[1.0 if side==0 else 0.9]*15,'submit_wall_ms':[2.0]*15,'buffer_memory_flags':[6]} for side in order])
+		raw={'identity':{'device':device,'icd_environment':{}},'blocks':blocks,'evidence':'native_device_execution','resumed_session':False,'identical_spirv':False}
+		timestamps,wall,quality=recompute_timing(raw)
+		self.assertEqual(timestamps['classification'],'improved')
+		self.assertIsNone(quality)
+		raw['identity']['icd_environment']['VK_INSTANCE_LAYERS']='validation'
+		timestamps,wall,quality=recompute_timing(raw)
+		self.assertEqual(timestamps['classification'],'diagnostic_layers_enabled')
+
 	def test_missing_paired_block_and_wrong_path(self):
 		with tempfile.TemporaryDirectory() as d:
 			p=Path(d)/'sidecar';s,r,prov=create_report(p)
@@ -214,11 +245,14 @@ class IntegrationFixes(unittest.TestCase):
 		import auto_pr
 		with tempfile.TemporaryDirectory() as d:
 			folder=Path(d);p=folder/'portable-guest-pages-test';s,r,prov=create_report(p)
-			out=auto_pr.portable_evidence(folder,{'base_sha':'a'*40,'head_sha':'b'*40})
+			native={'base_sha':'a'*40,'head_sha':'b'*40,'base_profile':'quick','candidate_profile':'quick'}
+			out=auto_pr.portable_evidence(folder,native)
 			self.assertEqual(out['status'],'reported_fixture_pass')
 			self.assertIn('paging_evidence',out)
+			self.assertEqual(out['timing_verification'],'recomputed_from_raw_arms')
+			self.assertEqual(auto_pr.portable_evidence(folder,dict(native,base_profile='standard',candidate_profile='standard'))['status'],'incomplete_or_invalid')
 			f=p/'comparison'/'comparison'/r['blocks'][0][0]['artifact_dir']/'0_e1.bin';f.write_bytes(b'wrong')
-			bad=auto_pr.portable_evidence(folder,{'base_sha':'a'*40,'head_sha':'b'*40})
+			bad=auto_pr.portable_evidence(folder,native)
 			self.assertEqual(bad['status'],'incomplete_or_invalid')
 			self.assertEqual(auto_pr.assess({'compatible':True,'portable_gpu':bad}),'failed_correctness_or_execution')
 

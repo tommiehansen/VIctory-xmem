@@ -176,7 +176,7 @@ class ReleaseGate(unittest.TestCase):
 			sha=bench.digest(root/'base.spv');guest='c'*64
 			device={'name':'test device','software':True};timing={'classification':'identical_spirv_control'}
 			provenance={'fixture':'portable-root_uav','converter_id':'b540c8a2484eecc7c2155994c806bbd8a8706f41','guest_sha256':guest,'manifest_sha256':'d'*64,'oracle_data_sha256':{'0/input':'e'*64},'arms':{side:{'revision':rev,'spirv_sha256':sha,'guest_sha256':guest,'export_blake3_verified':True} for side,rev in (('base',base),('candidate',head))}}
-			identity={'base_revision':base,'candidate_revision':head,'base':{'sha256':sha},'candidate':{'sha256':sha},'fixture_sha256':provenance['manifest_sha256'],'data_sha256':provenance['oracle_data_sha256'],'device':device}
+			identity={'base_revision':base,'candidate_revision':head,'base':{'sha256':sha},'candidate':{'sha256':sha},'fixture_sha256':provenance['manifest_sha256'],'data_sha256':provenance['oracle_data_sha256'],'device':device,'profile':native['baseline']['profile']}
 			evidence={'correctness':'exact_bytes_against_manifest_oracle','evidence':'software_execution','identical_spirv':True,'timestamp_comparison':timing}
 			summary={**evidence,'status':'complete','fixture':'portable-root_uav','base_revision':base,'candidate_revision':head,'base_sha256':sha,'candidate_sha256':sha,'device':device}
 			bench.atomic_json(root/'production-provenance.json',provenance)
@@ -186,6 +186,8 @@ class ReleaseGate(unittest.TestCase):
 			self.assertEqual(compact['verdict'],auto_pr.compact(native)['verdict'])
 			self.assertEqual(compact['portable_gpu']['code_comparison'],'identical_control')
 			self.assertEqual(compact['portable_gpu']['activation'],'not_established_for_pr')
+			self.assertEqual(compact['portable_gpu']['timing_verification'],'reported_only')
+			self.assertEqual(auto_pr.portable_evidence(folder,dict(compact,base_profile='wrong'))['status'],'incomplete_or_invalid')
 			self.assertIn('mesh, RT and gameplay coverage not established',auto_pr.public_comment(compact))
 			summary['candidate_revision']='f'*40;bench.atomic_json(root/'ai-summary.json',summary)
 			self.assertEqual(auto_pr.summarize(folder/'results.json')['portable_gpu']['status'],'incomplete_or_invalid')

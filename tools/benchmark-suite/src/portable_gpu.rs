@@ -143,8 +143,14 @@ impl Plan {
             return Ok(false);
         };
         let root = self.artifacts.path();
-        if !root.join("base").is_dir() && !root.join("candidate").is_dir() {
-            return Ok(false); // The automatically selected suite did not export a shader.
+        let shader_workload_selected = comparison
+            .baseline
+            .benchmarks
+            .iter()
+            .chain(&comparison.candidate.benchmarks)
+            .any(|b| b.suite == SuiteId::Shaders.as_str());
+        if !export_pair_present(root, shader_workload_selected)? {
+            return Ok(false); // No shader workload was selected.
         }
         let base = select_export(&root.join("base"), &pr.base_sha, self.fixture)?;
         let candidate = select_export(&root.join("candidate"), &pr.head_sha, self.fixture)?;
@@ -221,6 +227,16 @@ impl Plan {
             .arg(self.package.join(script))
             .env("PYTHONDONTWRITEBYTECODE", "1");
         command
+    }
+}
+
+// Do not turn a missing export into a successful CPU-only result when
+// portable execution was configured and shader workloads actually ran.
+fn export_pair_present(root: &Path, shader_workload_selected: bool) -> Result<bool> {
+    match (root.join("base").is_dir(), root.join("candidate").is_dir()) {
+        (true, true) => Ok(true),
+        (false, false) if !shader_workload_selected => Ok(false),
+        _ => bail!("missing baseline or candidate portable shader export"),
     }
 }
 
@@ -313,6 +329,18 @@ mod tests {
             std::fs::write(path.join(file), bytes).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn missing_expected_shader_exports_fail() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!export_pair_present(root.path(), false).unwrap());
+        assert!(export_pair_present(root.path(), true).is_err());
+        std::fs::create_dir(root.path().join("base")).unwrap();
+        assert!(export_pair_present(root.path(), false).is_err());
+        assert!(export_pair_present(root.path(), true).is_err());
+        std::fs::create_dir(root.path().join("candidate")).unwrap();
+        assert!(export_pair_present(root.path(), true).unwrap());
     }
 
     #[test]

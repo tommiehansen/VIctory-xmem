@@ -59,6 +59,54 @@ def binding_key(b):
 	return (f"{b['set']}-" if b['set'] else '') + str(b['binding']) + (f"_e{b['element']}" if 'element' in b else '')
 
 
+def recompute_timing(raw):
+	"""Re-evaluate recorded samples and the producer's quality gates, not current host state."""
+	from bench import paired_summary, timestamp_quality
+	i = raw['identity']
+	blocks, device, kind = raw['blocks'], i['device'], raw['evidence']
+	period = device.get('timestamp_period_ns', 0)
+	if type(period) not in (int, float) or not math.isfinite(period) or period < 0:
+		raise ValueError('invalid paging timestamp period')
+	timestamps = paired_summary(blocks, 'timestamp_ms', balanced=True, resolution_ms=period / 1e6)
+	timestamps['measurement_scope'] = 'device_queue_timestamp_interval'
+	wall = paired_summary(blocks, 'submit_wall_ms', balanced=True)
+	wall['measurement_scope'] = 'host_submit_and_fence_wait_only'
+	if kind != 'native_device_execution':
+		for stats in (timestamps, wall):
+			stats['raw_statistical_classification'] = stats['classification']
+			stats['classification'] = 'descriptive_renderer_only' if 'paired_change_pct' in stats else 'unavailable'
+	elif 'baseline_median_ms' in timestamps:
+		if min(timestamps['baseline_median_ms'], timestamps['candidate_median_ms']) < 20 * period / 1e6:
+			timestamps['classification'] = 'inconclusive_resolution'
+	quality = timestamp_quality(blocks, device)
+	placements = [tuple(arm.get('buffer_memory_flags') or []) for block in blocks for arm in block]
+	if len(set(placements)) > 1:
+		quality = 'inconclusive_memory_placement'
+	if any(i['icd_environment'].get(k) for k in ('VK_INSTANCE_LAYERS', 'VK_LOADER_LAYERS_ENABLE')):
+		quality = 'diagnostic_layers_enabled'
+	if raw['resumed_session']:
+		quality = 'inconclusive_resumed_session'
+	if quality:
+		key = 'classification' if kind == 'native_device_execution' else 'raw_statistical_classification'
+		timestamps[key] = quality
+	if raw['identical_spirv']:
+		for stats in (timestamps, wall):
+			stats['calibration_classification'] = stats['classification']
+			stats['classification'] = 'identical_spirv_control'
+	return timestamps, wall, quality
+
+
+def same_stats(expected, actual):
+	# A report can be re-opened on a different Python/libm build.
+	if type(expected) is float:
+		return type(actual) in (int, float) and math.isfinite(actual) and math.isclose(expected, actual, rel_tol=1e-9, abs_tol=1e-12)
+	if isinstance(expected, dict):
+		return isinstance(actual, dict) and expected.keys() == actual.keys() and all(same_stats(v, actual[k]) for k, v in expected.items())
+	if isinstance(expected, list):
+		return isinstance(actual, list) and len(expected) == len(actual) and all(same_stats(a, b) for a, b in zip(expected, actual))
+	return type(expected) is type(actual) and expected == actual
+
+
 def verify_paging(sidecar, summary, raw, provenance):
 	"""Read the independently reconstructible oracle, all raw arms and output files."""
 	sidecar = Path(sidecar).resolve(strict=True)
@@ -91,6 +139,9 @@ def verify_paging(sidecar, summary, raw, provenance):
 	if profile not in profiles or type(count) is not int or not isinstance(blocks, list) or len(blocks) != count:
 		raise ValueError('invalid paging profile or block count')
 	planned = profiles[profile]
+	requested = dict(zip(('blocks', 'samples', 'warmup'), planned))
+	if i.get('requested') != requested or raw.get('requested_profile_counts') != requested or summary.get('requested_profile_counts') != requested:
+		raise ValueError('requested paging profile counts differ')
 	actual = (1, min(planned[1], 5), min(planned[2], 2)) if raw.get('identical_spirv') is True else planned
 	if (count, i.get('samples'), i.get('warmup')) != actual or i.get('blocks') != count:
 		raise ValueError('incomplete paging profile')
@@ -135,6 +186,10 @@ def verify_paging(sidecar, summary, raw, provenance):
 			for key, digest in expected.items():
 				if sha(file_bytes(folder / f'{key}.bin', sidecar)) != digest:
 					raise ValueError(f'paging raw output differs: {key}')
+	timestamps, wall, quality = recompute_timing(raw)
+	for key, expected_value in (('timestamp_comparison', timestamps), ('wall_comparison', wall), ('timestamp_quality', quality)):
+		if not same_stats(expected_value, raw.get(key)) or not same_stats(expected_value, summary.get(key)):
+			raise ValueError(f'paging timing evidence differs from raw arms: {key}')
 	# This only reports static direct OpLoad sites in exact executed shaders.
 	base, cand = [inspect(root / f'{side}.spv') for side in ('base', 'candidate')]
 	if (base['sha256'], cand['sha256']) != (summary['base_sha256'], summary['candidate_sha256']):

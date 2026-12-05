@@ -175,6 +175,9 @@ def portable_evidence(folder, result):
 		raw=json.loads((root/'comparison'/'results.json').read_text(encoding='utf-8'))
 		provenance=json.loads((root/'production-provenance.json').read_text(encoding='utf-8'))
 		identity=raw['identity']
+		profile=identity.get('profile')
+		if profile not in ('quick','standard','full') or profile!=result.get('base_profile') or profile!=result.get('candidate_profile'):
+			raise ValueError('portable profile differs from native comparison')
 		if summary['status']!='complete' or summary['fixture']!=expected_fixture or provenance['fixture']!=summary['fixture']:
 			raise ValueError('incomplete or unexpected portable fixture')
 		if provenance['converter_id']!='b540c8a2484eecc7c2155994c806bbd8a8706f41':
@@ -212,6 +215,7 @@ def portable_evidence(folder, result):
 			'execution_kind':summary['evidence'],'device':summary['device'],
 			'code_comparison':'identical_control' if identical else 'different_spirv',
 			'activation':'not_established_for_pr','reported_timing_classification':summary['timestamp_comparison']['classification'],
+			'timing_verification':'recomputed_from_raw_arms' if page_evidence is not None else 'reported_only',
 			'coverage':'one compute fixture only; no mesh, ray tracing or gameplay coverage',
 			'report':(root/'comparison'/'results.json').relative_to(folder).as_posix(),
 			'provenance':(root/'production-provenance.json').relative_to(folder).as_posix()}
@@ -225,7 +229,7 @@ def portable_note(result):
 	if p['status']!='reported_fixture_pass':
 		return 'Portable GPU: '+p['status']+'. No portable GPU evidence included.'
 	note=('Portable GPU: '+p['fixture']+'; '+p['execution_kind']+'; '+p['code_comparison']+
-		'; reported timing: '+p['reported_timing_classification']+
+		'; '+('recomputed timing: ' if p.get('timing_verification')=='recomputed_from_raw_arms' else 'reported timing (not recomputed): ')+p['reported_timing_classification']+
 		'. One compute fixture only; PR activation, mesh, RT and gameplay coverage not established.')
 	if p.get('paging_evidence'):
 		e=p['paging_evidence']
