@@ -554,8 +554,10 @@ impl Canon {
             self.keys[slot as usize].store(key, Release);
             let words = [VIEW_TAG, key as u32, (key >> 32) as u32, slot];
             unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile(words) };
-            if !places().is_some_and(|p| p.insert(&self.keys, key, slot))
-                && STATS[UNPLACED].fetch_add(1, Relaxed) == 0
+            let placed = places().is_some_and(|p| p.insert(&self.keys, key, slot));
+            #[cfg(feature = "diagnostics")]
+            if placed { direct::census_insert(key, slot); }
+            if !placed && STATS[UNPLACED].fetch_add(1, Relaxed) == 0
             {
                 tracing::error!(
                     key = format_args!("{key:#x}"),
@@ -640,6 +642,8 @@ impl Canon {
                 if let Some(p) = places() {
                     p.remove(key, slot);
                 }
+                #[cfg(feature = "diagnostics")]
+                direct::census_remove(key, slot);
                 self.keys[slot as usize].store(0, Release);
                 unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile([0; 4]) };
             }
@@ -762,6 +766,8 @@ fn made(c: &Canon, key: u64, words: &[u32; 4]) -> u32 {
 
 pub(crate) fn resolve(c: &Canon, words: &[u32; 4]) -> u32 {
     let key = key_of(words[1], words[2]);
+    #[cfg(feature = "diagnostics")]
+    direct::census_resolve(c, key);
     let named = words[3] & SLOT;
     if c.holds(named, key) {
         return named;
@@ -941,6 +947,8 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
 }
 
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    direct::census_line();
     let s: Vec<f64> = STATS
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
@@ -974,5 +982,5 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod direct;
