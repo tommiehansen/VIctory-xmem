@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 31b129028fb7b44677c0bf33d976ef9b24cfb7e1
+          ref: 6f1d0d36b4342e3294b1940ffa7a82e53b508641
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Native stream correctness
