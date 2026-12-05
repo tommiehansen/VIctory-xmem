@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9bbb2ddb20dab9b142c3854fba98f81313fb4bc8
+          ref: 5e91341a831d9b3007d8a268ba0ca92ef5921680
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -21,6 +21,10 @@ jobs:
           cargo fmt --all
           git diff -- crates/victory-formats/src/bcpack.rs crates/victory-formats/src/bcpack/bc7_fast.rs | tee fmt.patch
           git diff --exit-code -- crates/victory-formats/src/bcpack.rs crates/victory-formats/src/bcpack/bc7_fast.rs
+      - name: Final-head formats tests
+        run: |
+          cargo test --locked -p victory-formats --lib
+          VICTORY_BCPACK_FAST_BC7=1 cargo test --locked --release -p victory-formats --lib
       - uses: actions/upload-artifact@v4
         if: always()
         with:
