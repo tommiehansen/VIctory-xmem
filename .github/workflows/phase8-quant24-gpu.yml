@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6f71daeac33b6cabcaa6fc145fd5b21a7663a3ce
+          ref: 4b1733b8c2d3a4440e9b9f661cbb1787ec04b179
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Exact GPU decoder parity
