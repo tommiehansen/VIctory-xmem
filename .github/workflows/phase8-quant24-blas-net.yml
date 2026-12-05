@@ -9,7 +9,13 @@ jobs:
   dxr:
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        empty-sentinel: ["0", "1"]
     env:
+      VICTORY_QUANT24_MASKED_EMPTY_TLAS: ${{ matrix.empty-sentinel }}
+      VICTORY_QUANT24_REQUIRE_DXR: "1"
       VICTORY_D3D12_WARP: "1"
       VICTORY_HW_RT: "1"
       VICTORY_BVH_BUILDER: "1"
@@ -27,13 +33,11 @@ jobs:
           git rev-parse HEAD
           cargo test --locked --release -p victory-gpu --features diagnostics --lib quant24_production_blas_net -- --ignored --nocapture --test-threads=1 2>&1 | tee quant24-net.txt
           grep -Eq 'test result: ok\. 1 passed' quant24-net.txt
-          if grep -q QUANT24_BLAS_NOT_RUN quant24-net.txt; then
-            echo "::warning::No DXR 1.1 device; compiled fixture only, no net timing"
-          else
-            test "$(grep -c 'QUANT24_BLAS_EXACT refits=' quant24-net.txt)" = 96
-          fi
+          if grep -q QUANT24_BLAS_NOT_RUN quant24-net.txt; then exit 1; fi
+          grep -q 'QUANT24_EMPTY_TLAS_EXACT 24 rays' quant24-net.txt
+          test "$(grep -c 'QUANT24_BLAS_EXACT refits=' quant24-net.txt)" = 96
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: quant24-net
+          name: quant24-net-${{ matrix.empty-sentinel }}
           path: quant24-net.txt
