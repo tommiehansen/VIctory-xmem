@@ -1,0 +1,14 @@
+name: AMD detile external test compile
+on:
+  push:
+    branches: [audit/phase8-gpu-detile-amd-validation-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired --no-run
