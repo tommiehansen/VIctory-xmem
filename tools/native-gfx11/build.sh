@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -euxo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$1
 mkdir -p "$out"
@@ -10,7 +10,8 @@ LLVM_OBJDUMP=${LLVM_OBJDUMP:-llvm-objdump}
 for target in gfx1100 gfx1101; do
   "$LLVM_MC" -triple=amdgcn -mcpu="$target" -mattr=+wavefrontsize32 -filetype=obj "$here/kernel.s" -o "$out/$target.o"
   "$LLVM_OBJCOPY" -O binary --only-section=.text "$out/$target.o" "$out/$target.bin"
-  "$LLVM_OBJDUMP" -d --mcpu="$target" "$out/$target.o" > "$out/$target.dis"
+  "$LLVM_OBJDUMP" -d --mcpu="$target" --mattr=+wavefrontsize32 "$out/$target.o" > "$out/$target.dis"
+  cat "$out/$target.dis"
   grep -q buffer_load_dword "$out/$target.dis"
   grep -q buffer_store_dword "$out/$target.dis"
   grep -q s_endpgm "$out/$target.dis"
