@@ -1,0 +1,201 @@
+name: Review queue audit
+
+on:
+  push:
+    branches: [audit/pr-review-20261205]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: PR ${{ matrix.pr }} (${{ matrix.kind }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include:
+          - pr: '217'
+            sha: 52b3ad4f443dd3030b7a9a2cc7346ad7ec3b85d4
+            os: ubuntu-latest
+            kind: mesa
+            filter: ''
+          - pr: '222'
+            sha: 268c1737520d004154d46241c22218f7ebd6c79e
+            os: ubuntu-latest
+            kind: mesa
+            filter: ''
+          - pr: '303'
+            sha: 3c37855f09d97ba752c115110f4702dfc18d0efa
+            os: windows-latest
+            kind: gpu
+            filter: 'residency_ranking::tests'
+          - pr: '308'
+            sha: 8904c820e8b8178fe7e181246a20823987fe48d1
+            os: windows-latest
+            kind: gpu
+            filter: 'front_plan::tests'
+          - pr: '312'
+            sha: d34f1cb433b891a84f6740ac2b644a8c7dedc916
+            os: windows-latest
+            kind: gpu
+            filter: 'asking_ranges::tests'
+          - pr: '313'
+            sha: 8627a990a489e3ccc62879868d30d5662197df54
+            os: windows-latest
+            kind: gpu
+            filter: 'stream_policy::tests'
+          - pr: '351'
+            sha: a7cccd128d002f1be1cef9d48b897fe60171baf3
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '352'
+            sha: 602f4ee56a5b42ea3d55fafd0f67dfd29aa36ca9
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '356'
+            sha: 7be46b2cdadc5b843fbd8bcf53b25a3b25199a90
+            os: windows-latest
+            kind: gpu
+            filter: 'pressure_budget::tests'
+          - pr: '381'
+            sha: f66910f888999fc362a73b11fa7df368783eb535
+            os: windows-latest
+            kind: gpu
+            filter: 'clean_range_word_scan_matches_set_bit_count'
+          - pr: '399'
+            sha: 6c77cd26175778eb3e94b3b6ce36b0904c5fc959
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '402'
+            sha: 182e47869d0430cac3f3fb879693255eddbfc35b
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '404'
+            sha: a39ca27f3947e162653747d7564762811381e4c2
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '408'
+            sha: 79ab07813d4365f833b3e152db88c1aec81dab5a
+            os: windows-latest
+            kind: gpu
+            filter: 'waits::tests'
+          - pr: '467'
+            sha: 013d6a3cb133ded9996f8c6011aff3349dbfa26e
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '469'
+            sha: 9469e2a82fdecc53e77e99c8a2de492e652a359e
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '402-mechanical'
+            sha: a6ca7d39ce62871b8acaf7623b0eba989d9435c1
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '404-cfg-fix'
+            sha: 31e7e781fbcf5b3a19620ac0ebd14b68a478169a
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '404-perf-only'
+            sha: 22ffc9974358305a9670b2ccc3c93e428fa09033
+            os: ubuntu-latest
+            kind: shader
+            filter: ''
+          - pr: '351-cache'
+            sha: a7cccd128d002f1be1cef9d48b897fe60171baf3
+            os: windows-latest
+            kind: gpu-check
+            filter: ''
+          - pr: '352-cache'
+            sha: 602f4ee56a5b42ea3d55fafd0f67dfd29aa36ca9
+            os: windows-latest
+            kind: gpu-check
+            filter: ''
+          - pr: '467-cache'
+            sha: 013d6a3cb133ded9996f8c6011aff3349dbfa26e
+            os: windows-latest
+            kind: gpu-check
+            filter: ''
+          - pr: '469-cache'
+            sha: 9469e2a82fdecc53e77e99c8a2de492e652a359e
+            os: windows-latest
+            kind: gpu-check
+            filter: ''
+          - pr: '469-native-compile'
+            sha: 9469e2a82fdecc53e77e99c8a2de492e652a359e
+            os: windows-latest
+            kind: shader-windows
+            filter: ''
+    defaults:
+      run:
+        shell: bash
+    env:
+      AUDIT_PR: ${{ matrix.pr }}
+      AUDIT_SHA: ${{ matrix.sha }}
+      AUDIT_FILTER: ${{ matrix.filter }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Checkout pinned source (no write credentials)
+        id: checkout
+        uses: actions/checkout@v4
+        with:
+          repository: tommiehansen/VIctory-xmem
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Confirm checkout identity
+        id: identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$AUDIT_SHA"
+          git status --short
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Asset policy
+        id: policy
+        run: cargo xtask policy
+      - name: Switch documentation policy
+        if: always() && steps.identity.outcome == 'success'
+        run: cargo test --locked -p xtask -- switches
+      - name: Native shader library tests
+        if: always() && steps.identity.outcome == 'success' && matrix.kind == 'shader'
+        run: cargo test --locked -p victory-shader --lib
+      - name: MSVC GPU compile including tests and diagnostics
+        if: always() && steps.identity.outcome == 'success' && (matrix.kind == 'gpu' || matrix.kind == 'gpu-check')
+        run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: MSVC HLE compile for hardware RT integration
+        if: always() && steps.identity.outcome == 'success' && (matrix.pr == '429' || matrix.pr == '452' || matrix.pr == 'fork-3')
+        run: cargo check --locked -p victory-hle --all-targets
+      - name: Targeted native GPU-crate tests (CPU-side)
+        if: always() && steps.identity.outcome == 'success' && matrix.kind == 'gpu'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib --features diagnostics -- "$AUDIT_FILTER" --test-threads=1 2>&1 | tee "$RUNNER_TEMP/targeted-test.log"
+          grep -Eq 'running [1-9][0-9]* tests?' "$RUNNER_TEMP/targeted-test.log"
+      - name: Scoped write-watch isolated interleaving regression
+        if: always() && steps.identity.outcome == 'success' && matrix.pr == '312'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib --features diagnostics -- scoped_wait_preserves_whole_submission_publication --ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/isolated-test.log"
+          grep -Eq 'running 1 test' "$RUNNER_TEMP/isolated-test.log"
+      - name: Check Mesa patch structure and application
+        if: always() && steps.identity.outcome == 'success' && matrix.kind == 'mesa'
+        run: |
+          git apply --stat patches/mesa.patch
+          git apply --numstat patches/mesa.patch
+          patch="$(pwd)/patches/mesa.patch"
+          git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa"
+          git -C "$RUNNER_TEMP/mesa" apply --check --index "$patch"
+
+      - name: Compile native mesh device test (no hardware execution claim)
+        if: always() && steps.identity.outcome == 'success' && matrix.kind == 'shader-windows'
+        run: cargo test --locked -p victory-shader --lib --no-run
