@@ -1,0 +1,39 @@
+name: Quant24 production BLAS net
+on:
+  push:
+    branches: [audit/phase8-quant24-blas-net-20261205]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dxr:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_HW_RT: "1"
+      VICTORY_BVH_BUILDER: "1"
+      VICTORY_HW_RT_QUANT24_GPU: "1"
+      VICTORY_HW_RT_DEMOTE: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production BLAS batch and analytic ray oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib quant24_production_blas_net -- --ignored --nocapture --test-threads=1 2>&1 | tee quant24-net.txt
+          grep -Eq 'test result: ok\. 1 passed' quant24-net.txt
+          if grep -q QUANT24_BLAS_NOT_RUN quant24-net.txt; then
+            echo "::warning::No DXR 1.1 device; compiled fixture only, no net timing"
+          else
+            test "$(grep -c 'QUANT24_BLAS_EXACT refits=' quant24-net.txt)" = 96
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quant24-net
+          path: quant24-net.txt

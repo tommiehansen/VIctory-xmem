@@ -6885,6 +6885,10 @@ impl HwRtManager {
     /// No deferred title-memory read is introduced. Scratch is owned by the
     /// list; decoded output uses the existing fence-tracked work leases.
     fn quant24_snapshot(&self, list: &HostList, work: &mut Work, vb: u64, count: u32, stride: u64) -> Option<u64> {
+        #[cfg(test)]
+        if quant24_bench::FORCE_CPU.with(|v| v.get()) {
+            return None;
+        }
         let pso = self.quant24_pso.as_ref()?;
         let _ = list4(list)?;
         let stride = stride.max(8);
@@ -13427,3 +13431,6 @@ mod tests {
         assert_eq!(dump_row(0x1000, &book.kept[&0x1000], None, None), "0x1000 c - >=64 - - - x s0 w1 h0 by 0x1001+0x40");
     }
 }
+
+#[cfg(test)]
+mod quant24_bench;
