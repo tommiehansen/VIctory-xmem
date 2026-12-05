@@ -10,11 +10,13 @@ fn shader(prepared: bool) -> HostShader {
     CARRY_PLACES_HERE.set(Some(0));
     CARRY_RANGES_HERE.set(Some(false));
     let old = super::TEST_PREPARED_ROOT_CHUNKS.replace(Some(prepared));
-    let words: [u32;7] = [
+    let words: [u32;10] = [
         0x3404_0082, // v2 = local x * 4
-        0xDC30_8000, 0x0106_0002, // global_load_dword v1, v2, s[6:7]
+        0xDC30_8000, 0x0108_0002, // global_load_dword v1, v2, s[8:9]
         0xBF8C_0070, // wait for load
-        0xDC70_8000, 0x0004_0102, // global_store_dword v1, v2, s[4:5]
+        0xBE86_03C1, // s_mov_b32 s6, -1 (raw descriptor size)
+        0xBE87_03FF, 0x1101_4FAC, // s_mov_b32 s7, raw descriptor format
+        0xE070_1000, 0x8001_0102, // buffer_store_dword v1, v2, s[4:7], 0 offen
         0xBF81_0000,
     ];
     let root = |slot,user_data| RootParam {
@@ -25,9 +27,9 @@ fn shader(prepared: bool) -> HostShader {
     };
     let native=NativeProgram {
         stage:HwStage::Cs,wave64:false,vgprs:3,
-        layout:vec![root(1,4),root(2,6)],
-        used:vec![used(ResourceType::Uav,1,4),used(ResourceType::Srv,2,6)],
-        io:StageIo::Cs(ComputeIo {rsrc2:8<<1,threads:[32,1,1]}),
+        layout:vec![root(1,4),root(2,8)],
+        used:vec![used(ResourceType::Uav,1,4),used(ResourceType::Srv,2,8)],
+        io:StageIo::Cs(ComputeIo {rsrc2:10<<1,threads:[32,1,1]}),
         code:words.iter().flat_map(|w|w.to_le_bytes()).collect(),
     };
     let p=ir::build(&native.code,native.wave64,native.vgprs).expect("IR");
