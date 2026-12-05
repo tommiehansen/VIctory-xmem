@@ -139,16 +139,21 @@ fn verify(mgr: &HwRtManager, ids: &[Arc<HostAs>], root: &ID3D12RootSignature, ps
 #[test]
 #[ignore = "DXR1.1 and DXC required; explicit capability marker on unavailable device"]
 fn quant24_production_blas_net() {
+    eprintln!("QUANT24_STAGE host_init");
     let host = host().expect("D3D12 host");
+    eprintln!("QUANT24_STAGE host_ready tier={}",raytracing_tier(&host.device).0);
     if !supported(&host.device) {
         println!("QUANT24_BLAS_NOT_RUN tier={}",raytracing_tier(&host.device).0);
         assert!(std::env::var_os("VICTORY_QUANT24_REQUIRE_DXR").is_none(),"DXR required");
         return;
     }
+    eprintln!("QUANT24_STAGE manager_init");
     let mgr = manager().expect("VICTORY_HW_RT=1");
     assert!(mgr.quant24_pso.is_some(),"VICTORY_HW_RT_QUANT24_GPU=1");
     assert!(!demote_on(),"benchmark requires demotion disabled");
+    eprintln!("QUANT24_STAGE manager_ready");
     let code = oracle_code();
+    eprintln!("QUANT24_STAGE oracle_compiled");
     let root: ID3D12RootSignature = unsafe { mgr.device.CreateRootSignature(0,&code).unwrap() };
     let pso = root_pipeline(&mgr.device,&code,&root).unwrap();
     let input: Vec<_> = VERTICES.iter().map(|&n| packed(n,8)).collect();
@@ -156,6 +161,7 @@ fn quant24_production_blas_net() {
     let blocks = if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {8};
     for refits in [0usize,4,8] {
         let run = |gpu: bool| {
+            eprintln!("QUANT24_STAGE arm gpu={gpu} refits={refits}");
             FORCE_CPU.with(|v| v.set(!gpu));
             let ids: Vec<_> = (0..N).map(|_| blas_identity(32 << 20)).collect();
             let make = |bytes: &[Vec<u8>], refs: usize| -> Vec<Planned> {
@@ -181,11 +187,14 @@ fn quant24_production_blas_net() {
             let before = [STATS[0].load(Ordering::Relaxed),STATS[1].load(Ordering::Relaxed),
                 QUANT24_GPU[0].load(Ordering::Relaxed),NOT_DONE.load(Ordering::Relaxed),SANITY[2].load(Ordering::Relaxed)];
             let begin = Instant::now();
+            eprintln!("QUANT24_STAGE record_batch");
             mgr.execute_blas_batch(&list,&mut bound,next_seq(),&plans);
+            eprintln!("QUANT24_STAGE batch_recorded");
             list.close();
             let prep_ns = begin.elapsed().as_nanos();
             host.execute(&[&list]);
             let total_ns = begin.elapsed().as_nanos();
+            eprintln!("QUANT24_STAGE batch_executed");
             assert!(unsafe { mgr.device.GetDeviceRemovedReason() }.is_ok());
             let after = [STATS[0].load(Ordering::Relaxed),STATS[1].load(Ordering::Relaxed),
                 QUANT24_GPU[0].load(Ordering::Relaxed),NOT_DONE.load(Ordering::Relaxed),SANITY[2].load(Ordering::Relaxed)];
@@ -195,7 +204,9 @@ fn quant24_production_blas_net() {
             assert_eq!(&after[3..],&before[3..]);
             assert_eq!(host.log_messages(),None);
             // The analytic ray oracle is outside the timing; checks every BLAS after every arm.
+            eprintln!("QUANT24_STAGE oracle_begin");
             verify(mgr,&ids,&root,&pso,16);
+            eprintln!("QUANT24_STAGE oracle_verified");
             list.reset();
             FORCE_CPU.with(|v| v.set(false));
             (prep_ns,total_ns)

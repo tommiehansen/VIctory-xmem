@@ -6506,8 +6506,14 @@ impl HwRtManager {
 
         // A TLAS of no instances, for a console TLAS with no host one: every
         // ray misses, and nothing faults.
+        #[cfg(test)]
+        eprintln!("QUANT24_STAGE manager_one_off_init");
         let mut one_off = OneOff::new(device, &device5)?;
+        #[cfg(test)]
+        eprintln!("QUANT24_STAGE manager_empty_tlas_build");
         let empty_tlas = Self::build_empty_tlas(device, &device5, &mut one_off)?;
+        #[cfg(test)]
+        eprintln!("QUANT24_STAGE manager_empty_tlas_ready");
         let tlas_floor = {
             let mut inputs = empty_tlas_inputs();
             inputs.NumDescs = 1 << 16;
