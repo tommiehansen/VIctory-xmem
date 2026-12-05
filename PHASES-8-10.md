@@ -42,22 +42,22 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 ## 8.P0.2 — GPU texture detiling
 
 - Status: PRODUCTION
-- Branch / revision: [perf/phase8-gpu-detile-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-gpu-detile-20261205) / [`c8733a4`](https://github.com/tommiehansen/VIctory-xmem/commit/c8733a4a4636e8e3f3589cc5b4d49d19c3107673)
+- Branch / revision: [perf/phase8-gpu-detile-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-gpu-detile-20261205) / [`b5f44534cc3e04f0e1de9f7b9fb9c96b7f907d11`](https://github.com/tommiehansen/VIctory-xmem/commit/b5f44534cc3e04f0e1de9f7b9fb9c96b7f907d11)
 - Scope / production activation: Opt-in VICTORY_GPU_DETILE=1; bounded single-level/single-layer 2D non-XOR layouts, immutable upload snapshot and linear UAV, prelude copy and flight retention; default CPU path, no default mutex lock. Actual production activation not yet verified.
-- Correctness / benchmark: Earlier isolated WARP exact matrix [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417); current CI [47538464708](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538464708) with strict nonzero test/marker gate; no net performance timing.
+- Correctness / benchmark: Earlier isolated WARP exact matrix [CI 47526144417](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47526144417); c8733a4 all-targets diagnostics passed; current [CI 47538748813](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538748813) adds production Prepared calls with real HostList texture-copy, input mutation and drop-before-submit lifetime oracle plus 4 paired prep/end-to-end timing blocks; pending.
 - Upstream: not published
 - Remaining work / blockers: Staging lifecycle, placement, BC mips/tails/array/3D, GPU upload synchronization
-- Next concrete action: Check compile and executed matrix, exercise production Prepared and real prelude activation, prove flight retention and measure CPU+GPU costs; publish functional draft.
+- Next concrete action: Read current CI and validate actual Staging/PreludeUpload activation, admission and net costs, then publish functional draft.
 
 ## 8.P0.3 — Quant24 GPU decoding
 
 - Status: PUBLISHED
-- Branch / revision: [perf/hwrt-quant24-snapshot](https://github.com/tommiehansen/VIctory-xmem/tree/perf/hwrt-quant24-snapshot) / [`4b1733b8c2d3a4440e9b9f661cbb1787ec04b179`](https://github.com/tommiehansen/VIctory-xmem/commit/4b1733b8c2d3a4440e9b9f661cbb1787ec04b179)
-- Scope / production activation: Opt-in production decode with immutable CPU snapshot; actual BLAS activation not demonstrated
-- Correctness / benchmark: Exact WARP + CPU tests, all-targets check; no net performance timing; [CI 47529024322](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47529024322)
+- Branch / revision: [perf/hwrt-quant24-snapshot](https://github.com/tommiehansen/VIctory-xmem/tree/perf/hwrt-quant24-snapshot) / [`c726fd6760d13aef84febfecdf4060288964e76c`](https://github.com/tommiehansen/VIctory-xmem/commit/c726fd6760d13aef84febfecdf4060288964e76c)
+- Scope / production activation: Opt-in production decode with immutable CPU snapshot; now reads header and packed vertices directly into private mapped list scratch without temporary Vec allocations; actual BLAS activation not demonstrated.
+- Correctness / benchmark: Earlier exact WARP + CPU tests, all-targets check; [CI 47529024322](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47529024322). New [CI 47538902255](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538902255) adds 257-vertex threshold parity and 24 paired native mapped-read blocks at 2 KiB/64 KiB/1 MiB; pending.
 - Upstream: [#595](https://github.com/lobomfz/VIctory-xmem/pull/595)
 - Remaining work / blockers: #429/#452/HWRT stack, FMA/subnormal on AMD, staging costs
-- Next concrete action: Add paired decode + BLAS timing and activation counts; test compatibility with #452
+- Next concrete action: Read current CI; preserve failed-read fallback, benchmark decode + BLAS cost and activation, check #452 compatibility.
 
 ## 8.P1.1 — Structural shader optimization
 
@@ -82,12 +82,12 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 ## 8.P1.3 — HWRT preparation
 
 - Status: PUBLISHED
-- Branch / revision: [perf/phase8-rt-geometry-current-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-rt-geometry-current-20261205) / [`8941adb7578594aafc842b104e1a0835dae817ad`](https://github.com/tommiehansen/VIctory-xmem/commit/8941adb7578594aafc842b104e1a0835dae817ad)
-- Scope / production activation: Geometry layout/refit candidate on final #429 b07015e; compact builds retain Vec, updatable builds share Arc<Vec> without copying the full allocation; #429 unchanged
+- Branch / revision: [perf/phase8-rt-geometry-current-20261205](https://github.com/tommiehansen/VIctory-xmem/tree/perf/phase8-rt-geometry-current-20261205) / [`2a002f1ca21efbb436fe2af292553b48aa294093`](https://github.com/tommiehansen/VIctory-xmem/commit/2a002f1ca21efbb436fe2af292553b48aa294093)
+- Scope / production activation: Candidate on final #429 b07015e, now retains original Vec full-build layout without additional Arc allocation; allocation-free direct comparisons and no clone for in-place refit, one layout copy for out-of-place; #429/#452 unchanged.
 - Correctness / benchmark: Current [CI 47536751725](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47536751725) passed correctness, all-targets and 160 paired blocks. Compact full-build n8/64/256 +1.9/+2.1/-5.6%; refits -69.1/-55.0/-58.8%; mixed 25% refits -24.5/-21.8/-28.8%, 75% -58.7/-47.0/-54.1%, 100% -68.8/-54.6/-59.4% (all 8 blocks win in each refit case). 0% mixed +8.9/+14.7/+5.6% remains a regression.
 - Upstream: [#602](https://github.com/lobomfz/VIctory-xmem/pull/602) draft, explicitly stacked on #429; #452 compatibility pending.
 - Remaining work / blockers: Current HWRT stack compatibility, index caching, clamp, staging, remap and feedback; no duplicate #429/#452/#595
-- Next concrete action: Avoid allocation for updatable full builds / in-place refit clone; rerun mixed workload and stack compatibility; only then ready.
+- Next concrete action: [CI 47538596673](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47538596673) exact tests passed; paired cost pending. Compare build-only and mixed with 25% out-of-place refits; check #452 stack; promote if no material regression.
 
 ## 9.P0.1 — GPU shader specialization
 
