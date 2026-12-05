@@ -94,3 +94,70 @@ mod tests {
         });
     }
 }
+
+
+#[cfg(feature = "diagnostics")]
+mod census {
+    use super::*;
+    use std::sync::{OnceLock,atomic::{AtomicU64,Ordering::Relaxed}};
+
+    struct Census {
+        rows: Box<[AtomicU32]>,
+        stats: [AtomicU64; 7],
+    }
+    fn enabled() -> Option<&'static Census> {
+        static CENSUS: OnceLock<Option<Census>> = OnceLock::new();
+        CENSUS.get_or_init(|| {
+            std::env::var_os("VICTORY_RECORD_DIRECT_CENSUS")
+                .is_some_and(|v| v == "1").then(|| Census {
+                    rows: (0..1<<20).map(|_|AtomicU32::new(0)).collect(),
+                    stats: std::array::from_fn(|_|AtomicU64::new(0)),
+                })
+        }).as_ref()
+    }
+    pub(super) fn insert(key: u64, slot: u32) {
+        let Some(c) = enabled() else { return; };
+        let (id, generation) = (key as u32, (key>>32) as u32);
+        let class = if pack(id,generation,slot).is_none() {
+            0 // fallback key class
+        } else if publish(&c.rows[id as usize],id,generation,slot) {
+            1 // direct mapping admitted
+        } else {
+            2 // live generation collision
+        };
+        c.stats[class].fetch_add(1,Relaxed);
+    }
+    pub(super) fn remove(key: u64, slot: u32) {
+        let Some(c) = enabled() else { return; };
+        let (id,generation) = (key as u32,(key>>32) as u32);
+        if let Some(row) = c.rows.get(id as usize) {
+            if retire(row,id,generation,slot) { c.stats[3].fetch_add(1,Relaxed); }
+        }
+    }
+    pub(super) fn resolve(canon: &super::super::Canon,key: u64) {
+        let Some(c) = enabled() else { return; };
+        let (id,generation) = (key as u32,(key>>32) as u32);
+        let found = c.rows.get(id as usize).and_then(|row|decode(row.load(Acquire),generation));
+        let class = match found {
+            Some(slot) if canon.holds(slot,key) => 4,
+            Some(_) => 5, // stale during a concurrent retirement; not a GPU result
+            None => 6,
+        };
+        c.stats[class].fetch_add(1,Relaxed);
+    }
+    pub(super) fn line() {
+        let Some(c) = enabled() else { return; };
+        let [fallback_keys,direct_admitted,generation_collisions,retired,cpu_hits,cpu_stale,cpu_misses] =
+            c.stats.each_ref().map(|n|n.swap(0,Relaxed));
+        tracing::info!(fallback_keys,direct_admitted,generation_collisions,retired,cpu_hits,cpu_stale,cpu_misses,
+            "records direct-index census (CPU events, not GPU wave-weighted)");
+    }
+}
+#[cfg(feature = "diagnostics")]
+pub(super) fn census_insert(key: u64,slot: u32) { census::insert(key,slot); }
+#[cfg(feature = "diagnostics")]
+pub(super) fn census_remove(key: u64,slot: u32) { census::remove(key,slot); }
+#[cfg(feature = "diagnostics")]
+pub(super) fn census_resolve(canon: &super::Canon,key: u64) { census::resolve(canon,key); }
+#[cfg(feature = "diagnostics")]
+pub(super) fn census_line() { census::line(); }
