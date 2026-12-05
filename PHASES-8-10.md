@@ -33,7 +33,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 | 11.P0.2 Streaming-pager architecture | RESEARCH | — |
 | 11.P0.3 Prepared descriptor tables | RESEARCH | — |
 | 11.P0.4 Native RT allocation architecture | NOT STARTED | — |
-| 11.P0.5 CNF shader optimization analysis | NOT STARTED | — |
+| 11.P0.5 CNF shader optimization analysis | PROTOTYPE | Exact synthetic Vulkan relocation scan; title integration pending |
 | 11.P0.6 Graphics, compute and copy scheduling | RESEARCH | — |
 | 11.P1.1 Sparse VRAM allocation | NOT STARTED | — |
 | 11.P1.2 GPU-resident mip streaming | NOT STARTED | — |
@@ -41,7 +41,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 | 12.P0.1 Descriptor-induced register spilling and canonical hints | PUBLISHED | #606 draft |
 | 12.P0.2 Pathological shader execution and redundant iterations | RESEARCH | — |
-| 12.P0.3 Native RDNA execution | PROTOTYPE | RADV build passed; execution pending |
+| 12.P0.3 Native RDNA execution | PROTOTYPE | Dynamic prepared descriptor pairs; GFX11 RADV build passed; physical execution pending |
 | 12.P0.4 Event-driven GPU ownership / migration elimination | READY FOR REVIEW (dirty queue only; ownership incomplete) | #608 |
 
 ## 8.P0.1 — Parallel list translation
@@ -412,7 +412,7 @@ Status vocabulary: NOT STARTED → RESEARCH → PROTOTYPE → PRODUCTION → VAL
 
 ## ACTIVE BREAKTHROUGH QUEUE
 
-All 33 tracks and A/B/C tier classifications remain. Allocate approximately 35% effort to completing existing PRs and 65% to breakthrough architecture; continue near-complete independent PRs in parallel. User workstreams A–E map onto the existing 33 tracks: A native ABI (current A/C), B semantic GPU pass compiler (current B), C GPU graphs (9.P0.2/9.P1.1/9.P1.3), D resource generations (current D), E HWRT architecture (8.P1.3/11.P0.4).
+All 33 tracks and A/B/C tier classifications remain. Allocate approximately 30% effort to completing existing PRs and 70% to breakthrough architecture; continue near-complete independent PRs in parallel. User workstreams A–E map onto the existing 33 tracks: A native ABI (current A/C), B semantic GPU pass compiler (current B), C GPU graphs (9.P0.2/9.P1.1/9.P1.3), D resource generations (current D), E HWRT architecture (8.P1.3/11.P0.4).
 
 | Workstream | Independently actionable milestones |
 |---|---|
@@ -514,3 +514,58 @@ Latest CI follow-up (2026-12-05): #595 mixed production benchmark 47548814056 re
 - Full metadata snapshot: 39 open upstream (30 ready, 9 drafts), 0 open fork drafts. Conflict-free: #610 #609 #608 #606 #604 #601 #599 #598 #586 #585 #584 #582 #581 #580 #579 #574 #539 #381 #356 #313 #312 #308 #303 #222 #217. Conflicting: #602 #595 #568 #565 #547 #469 #452 #429 #408 #404 #402 #352 #351 #322. This is mergeability metadata, not exhaustive new-head CI/review/log validation. HWRT #429/#452/#602 untouched: dependencies remain unresolved; reconcile after actual foundation changes, never force-push or merge upstream.
 - 11.P0.5/12.P0.2 source study: CNF/Larp gamingwithhomie/larp stock-original 85b5b41, crates/larp-shader/src/emit/by_hash/code.rs defrag relocation optimization replaces repeated lane walks with one traversal per wave, preserving round boundaries and capped output. Independently implement semantic transformation with generated input fixtures and exact output; no title assets or copying proprietary shader code. No new architecture implementation or frame-time evidence in this audit.
 - Preserve all 33 tracks. Source-pinned attribution for Homecoming and CNF; extend actual native descriptor ABI, immutable generation proofs, GPU graphs and HWRT milestones. All nine remaining drafts retain their concrete gates. Prioritize radical work over repeatedly reporting minor changes.
+
+
+## 2026-12-05 — breakthrough implementation cycle (70/30 target)
+
+- Preserve all 33 tracks, prior evidence, dependencies and ACTIVE BREAKTHROUGH QUEUE. User workstreams A native ABI; B semantic compiler; C immutable Shadow generations; D prepared descriptor tables/CBV; E GPU graphs; F HWRT. A/D and B have actual new code; C/E production implementation and full F integration remain incomplete. No gameplay FPS measurement.
+- A/D / 12.P0.3: `perf/phase12-native-prepared-abi-20261205`, commit [3745f1d89cdbd9be7a412f2e7a14af96cfa2e101](https://github.com/tommiehansen/VIctory-xmem/commit/3745f1d89cdbd9be7a412f2e7a14af96cfa2e101), based on f6df4ce1. Native GFX11 kernel dynamically chooses one of four host-prepared descriptor pairs using group ID, separate per-dword bounded loads/stores, distinct backing data/ranges, independent reference Vulkan/CPU oracle, external ABBA/BAAB runner. [CI 47553867277](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47553867277) passed gfx1100/gfx1101 assembly/disassembly, exact binary comparison (SHA256 7776e1124d9c60882dc7817f86bf38bcba49fe113ca40b08cce7c43b636d12d3) and patched Mesa RADV compilation/link. NOT actual native dispatch execution or #29 proof on hardware. No GFX12 or production #601/#606 integration. Next execute on real GFX11 and validate bounds at all bank boundaries; extend GFX12 separately. Homecoming attribution pinned fdbd7d395300c6cccfe4ad0e46d8038152ae30c5 docs/NATIVE-CS.md.
+- B / 11.P0.5, 12.P0.2: `perf/phase12-semantic-relocation-scan-20261205`, commit [bbfefcc1f3d43a2c22a8678dd08342b9d062de7f](https://github.com/tommiehansen/VIctory-xmem/commit/bbfefcc1f3d43a2c22a8678dd08342b9d062de7f). Original GLSL baseline repeats linked walk per lane; candidate single walk preserves 64-block round boundaries, direction, capacity, output ordering, cursor/visited/count. Generated immutable heaps only; independent CPU permutation oracle; 32 heaps, both directions, mixed caps and empty/limited cases. Source inspiration CNF stock-original 85b5b41a99d7685823ce43854b5f524f3109f536 crates/larp-shader/src/emit/by_hash/code.rs CS_DefragHeap_ComputeRelocations; no copied game shader. [CI 47553785263](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47553785263) Quick and Standard both passed: 144 exact samples on software Vulkan llvmpipe. Standard job 145779176360: 65 blocks 0.27869075→0.0709745 ms (paired −74.05%); 512 0.914405→0.24816875 (−72.41%); 4096 2.480782→0.6857975 (−70.39%); 24/24 paired block wins. Submit+wait medians 0.35227275→0.173526, 1.0109055→0.36602275, 2.6034315→0.81975625 ms, paired −55.41/−64.17/−67.83%. Quick job 145779176573 −77.51/−73.37/−73.77%, 12/12 wins. This isolates scan stage, not atomic allocation or production compiler replacement; no physical AMD/FPS inference. Next prove title shader semantics/eligibility and integrate before promotion.
+- #322 reconciled without force: c5df42b22a2b343444b4c751bdae2fb25ee8c890, main 49f5f9e8fb498aa017b7b081ad4778dc833b72e0. Three-way blob comparison, exact applicable source hunks, preserved current policy, scoped benchmark runner allowlist and launcher switch regression test. #568 reconciled as incremental integration on #322, 0b9da4d23f5483207e0840f35e3c2b7a9ec4f526, 61 delta paths, zero unresolved conflicts, preserves upstream checks and scoped portable source policy. Both GitHub mergeable=true. #322 CI 47554282446; #568 47554483608/47554483627/47554483583 pending. Former fork consolidated stack cf40ea3f3a4e0de75a1161c960fc30856dd883e7 vs new #568: original 62 changed paths included, 59 byte-identical; remaining PROGRESS.md removes outdated guidance references, auto_pr.py repairs rounds-per-arm vs paired blocks, test_v4.py tests repair. No missing fork functionality identified by this comparison; full post-reconciliation CI still required.
+- #574 CI 47551570932 success (two actual selected tests passed); #601 CI 47551796729 success (four actual selected tests passed). #606 47551301725 previously passed; no new final ACO allocation/net performance. Do not remove drafts until representative correctness and performance gates met; synthetic evidence allowed, physical gameplay not blanket requirement. #608 unchanged.
+- #595 run 47551875166 both jobs failed: zero-instance TLAS integer divide-by-zero; masked sentinel BLAS/TLAS/floor succeed, command signature fails HRESULT 0x80070057. New independent capability reproduction [0a6a27c120c7b02b5460a84e9400e6d7bff9753b](https://github.com/tommiehansen/VIctory-xmem/commit/0a6a27c120c7b02b5460a84e9400e6d7bff9753b) on audit/phase8-quant24-blas-net-20261205: dispatch-only positive control, constants, SRV, original, reordered and padded signatures with actual remap root; logs HRESULT and debug messages. Separate CI job; strict production manager/24-ray/96-sample gates unchanged. Results pending. Do not claim root cause or performance until verified.
+- Full current upstream author PR metadata matrix (39 open, 30 ready, 9 drafts, 27 mergeable, 12 conflicting; zero open fork drafts). Columns PR/head/state/mergeability:
+
+| PR | Head | State | Mergeable |
+|---|---|---|---|
+| #610 | 9e04126e | Ready | Yes |
+| #609 | d08ca784 | Ready | Yes |
+| #608 | cfc4b932 | Ready | Yes |
+| #606 | 27544fe1 | Draft | Yes |
+| #604 | e0f44c1e | Draft | Yes |
+| #602 | 2a002f1c | Ready | No |
+| #601 | d39133fb | Draft | Yes |
+| #599 | 4e6dfd69 | Ready | Yes |
+| #598 | 4dc433fe | Draft | Yes |
+| #595 | c726fd67 | Draft | No |
+| #586 | 3dadd2a0 | Draft | Yes |
+| #585 | 7f43982a | Draft | Yes |
+| #584 | 75ff409e | Draft | Yes |
+| #582 | 07ce1a9e | Ready | Yes |
+| #581 | 3aebe86a | Ready | Yes |
+| #580 | e35ac10e | Ready | Yes |
+| #579 | 38018ad2 | Ready | Yes |
+| #574 | 35afcbe8 | Draft | Yes |
+| #568 | 0b9da4d2 | Ready | Yes |
+| #565 | 5e91341a | Ready | No |
+| #547 | 54395407 | Ready | No |
+| #539 | 05d8bb6c | Ready | Yes |
+| #469 | 9469e2a8 | Ready | No |
+| #452 | 4bd7270a | Ready | No |
+| #429 | b07015e1 | Ready | No |
+| #408 | 79ab0781 | Ready | No |
+| #404 | 481ed084 | Ready | No |
+| #402 | e4391d3a | Ready | No |
+| #381 | f66910f8 | Ready | Yes |
+| #356 | 7be46b2c | Ready | Yes |
+| #352 | 602f4ee5 | Ready | No |
+| #351 | a7cccd12 | Ready | No |
+| #322 | c5df42b2 | Ready | Yes |
+| #313 | 8627a990 | Ready | Yes |
+| #312 | d34f1cb4 | Ready | Yes |
+| #308 | 8904c820 | Ready | Yes |
+| #303 | 0d36619b | Ready | Yes |
+| #222 | 268c1737 | Ready | Yes |
+| #217 | 52b3ad4f | Ready | Yes |
+
+Metadata refreshed for each PR; exhaustive review-thread and fresh-head CI/log audit is not complete. No new draft qualified on inspected evidence. Remaining independent conflicts require reconciliation without modifying HWRT dependency order. C: identify explicitly owned immutable streamed geometry, alias/write invalidation and fence retirement before skipping refresh. E: dependency-aware fanout/join graph, actual eliminated intermediate traffic with exact oracle, not submission-only fusion. F: integrate current HWRT stack and investigate BVH traversal. No upstream merges or force pushes. Continue all unfinished tracks.
