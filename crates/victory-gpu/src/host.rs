@@ -6496,6 +6496,27 @@ impl HostList {
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },key.len(),hit.is_some());
         if let Some(indices) = hit { return Some(indices); }
+        // On the first publication (or cache-disabled path), every entry
+        // is missing. Avoid the per-entry lookup and Option-index staging.
+        if !cache || deferred.native_raw_entries.is_empty() {
+            let missing: Vec<usize> = (0..key.len()).collect();
+            let lease = publish(&missing, &key)?;
+            let first = lease.index();
+            let indices = (0..key.len()).map(|i| first.checked_add(i as u32))
+                .collect::<Option<Vec<_>>>()?;
+            deferred.native_raw.push(lease);
+            if cache {
+                for (k, &index) in key.iter().zip(&indices) {
+                    if deferred.native_raw_entries.len() < 8192 {
+                        deferred.native_raw_entries.entry(k.clone()).or_insert(index);
+                    }
+                }
+                if deferred.native_raw_cache.len() < 1024 {
+                    deferred.native_raw_cache.insert(key, indices.clone());
+                }
+            }
+            return Some(indices);
+        }
         // Each key was validated against the current guest words, view and
         // mirror identity above. Only missing entries need publication.
         let mut indices:Vec<Option<u32>>=key.iter().map(|k|
