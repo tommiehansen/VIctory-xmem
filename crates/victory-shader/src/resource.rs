@@ -231,6 +231,7 @@ pub fn track(
     // Group accesses in the same loop so a shared mask can select several
     // descriptors together.
     let mut first_lane_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+    let mut uniform_lane_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
     // The console compiler's waterfall reads the first lane's table offset
     // and loads that entry: accesses, offset reads and loads by block.
     let mut offset_at =
@@ -244,6 +245,7 @@ pub fn track(
                 what,
             };
             let mut first_lane = Vec::new();
+            let mut uniform_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
                 let source = t.descriptor(inst, op, b).map_err(fail)?;
@@ -252,6 +254,8 @@ pub fn track(
                 // and needs no proof.
                 if !t.kept_per_lane(inst, op) {
                     first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
+                } else {
+                    uniform_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
                 }
                 if let Source::Loaded { load, .. } = source
                     && out.scalar.iter().any(|s| s.0 == load)
@@ -365,6 +369,11 @@ pub fn track(
                 accesses.push(i);
                 reads.extend(first_lane);
             }
+            if !uniform_lane.is_empty() {
+                let (accesses, reads) = uniform_lane_at.entry(b).or_default();
+                accesses.push(i);
+                reads.extend(uniform_lane);
+            }
             if !offset.is_empty() {
                 let (accesses, reads, loads) = offset_at.entry(b).or_default();
                 accesses.push(i);
@@ -381,6 +390,20 @@ pub fn track(
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
         return Ok(out);
+    }
+    // A uniform descriptor may still be wrapped in a guest waterfall.
+    // Reuse the complete mask/retry proof, only for loops with no other
+    // descriptor waterfall. Failure retains the existing scalar path.
+    for (block, (accesses, mut reads)) in uniform_lane_at {
+        if first_lane_at.contains_key(&block) || offset_at.contains_key(&block) {
+            continue;
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
+        }
     }
     for (block, (accesses, mut reads)) in first_lane_at {
         reads.sort_unstable();
