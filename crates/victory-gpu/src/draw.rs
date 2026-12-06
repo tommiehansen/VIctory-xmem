@@ -6200,6 +6200,13 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            // Buffer refresh/retention and write declarations have already
+            // run above. A real buffer resource has no host texture, alias,
+            // twin, texture upload or texture state to prepare. Do not
+            // infer this from the view's dimension (it can be malformed).
+            if crate::resource::is_buffer_resource(*resource as This) {
+                return;
+            }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
@@ -6248,6 +6255,9 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
+            if crate::resource::is_buffer_resource(*resource as This) {
+                return;
+            }
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
@@ -6514,6 +6524,25 @@ fn plan_bindless_slot(
 #[cfg(test)]
 mod tests {
     use super::{BindlessSlotAction, plan_bindless_slot, staging_budget_per_frame};
+
+    #[test]
+    fn actual_buffer_has_no_texture_preparation() {
+        let buffer = crate::resource::test_buffer(65536);
+        assert!(crate::resource::is_buffer_resource(buffer));
+        assert!(!crate::resource::is_buffer_resource(std::ptr::null()));
+        assert!(crate::resource::alias_of(buffer).is_none());
+        assert!(crate::resource::host_copy(buffer).is_none());
+        assert!(crate::resource::twin(buffer).is_none());
+        assert!(crate::resource::texture_kind(buffer).is_none());
+        assert!(!crate::resource::title_fills(buffer));
+        // Release through its real resource vtable.
+        unsafe {
+            let table = *(buffer as *const *const usize);
+            let release: extern "system" fn(crate::object::This) -> u32 =
+                std::mem::transmute(*table.add(2));
+            release(buffer);
+        }
+    }
 
     #[test]
     fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
