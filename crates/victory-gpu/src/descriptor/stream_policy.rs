@@ -214,6 +214,11 @@ pub(crate) fn sample_due(
     (due_sample, backlog, scan_cap)
 }
 
+/// Keep small, pressured or overdue queues on the original scheduler.
+pub(crate) fn admit_stream_pass(stats: &StreamQueueStats, room: bool) -> bool {
+    room && stats.due_sample >= BACKLOG_THRESHOLD / 2 && stats.oldest_overdue < 2
+}
+
 pub(crate) fn texture_stream_micros(interval_us: u64, due_pending: usize, room: bool) -> u64 {
     if !room {
         1_000
@@ -243,6 +248,23 @@ pub(crate) fn present_clock_needed(timing: bool, adaptive: bool, streaming: bool
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+    #[test]
+    fn background_admission_preserves_pressure_and_overdue_fallback() {
+        let mut stats = StreamQueueStats {
+            total_slots: 2048, due_sample: BACKLOG_THRESHOLD, backlog: true,
+            scan_cap: 2048, kinds: [0; 4], sampled_oldest_write: 0, oldest_overdue: 0,
+        };
+        assert!(admit_stream_pass(&stats, true));
+        assert!(!admit_stream_pass(&stats, false));
+        stats.oldest_overdue = 2;
+        assert!(!admit_stream_pass(&stats, true));
+        stats.oldest_overdue = 1;
+        stats.due_sample = BACKLOG_THRESHOLD / 2 - 1;
+        assert!(!admit_stream_pass(&stats, true));
+        stats.due_sample += 1;
+        assert!(admit_stream_pass(&stats, true));
+    }
 
     #[test]
     fn rewritten_earliest_due_slot_does_not_hide_the_overdue_peak() {

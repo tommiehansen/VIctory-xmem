@@ -162,7 +162,7 @@ thread_local! {
 const EARLY_BUDGETS: (u64, u64) = (12, 1500);
 
 use crate::descriptor::stream_policy::{
-    StreamQueueStats, background_texture_pass, texture_stream_micros, texture_stream_spent,
+    StreamQueueStats, admit_stream_pass, background_texture_pass, texture_stream_micros, texture_stream_spent,
 };
 
 static STREAM_PRESENT_US: AtomicU64 = AtomicU64::new(0);
@@ -3769,13 +3769,14 @@ impl State {
         }
         let adaptive = background_texture_pass(PASS_BUDGET.get().is_some(), baking, adaptive_texture_stream());
         let (mut due, census, stream_stats) = phase(&mut measure, 0, || {
-            if adaptive {
+            if adaptive && room {
                 let (priority, stats) = host.texture_stream_priority(frame, &wanted);
-                (priority, None, Some(stats))
-            } else {
-                let (due, census) = host.texture_slots_wanted(frame, if baking { 1 << 16 } else { 4096 }, &wanted);
-                (due, Some(census), None)
+                if admit_stream_pass(&stats, room) {
+                    return (priority, None, Some(stats));
+                }
             }
+            let (due, census) = host.texture_slots_wanted(frame, if baking { 1 << 16 } else { 4096 }, &wanted);
+            (due, Some(census), None)
         });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
