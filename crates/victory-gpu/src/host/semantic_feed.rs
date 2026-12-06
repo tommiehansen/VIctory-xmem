@@ -381,47 +381,51 @@ fn dr15_submission_replay_exact() {
     let separate=std::env::var("DR15_REPLAY_SEPARATE").as_deref()==Ok("1");
     super::DR15_SEPARATE_UPLOAD.set(separate);
     let host=super::host().expect("WARP device");
-    const N:usize=1<<20;
+    let mib=std::env::var("DR15_REPLAY_MIB").ok().map(|s|s.parse::<usize>().unwrap()).unwrap_or(1);
+    assert!([1,64,256].contains(&mib));
+    let n=mib<<20;
+    let stride=n/16;
+    let dense=(2*stride).min(1<<20);
     const WARM:usize=16;
-    const FRAMES:usize=256;
+    let frames=if mib==1 {256}else{32};
     const MEM_WRITE_WATCH:u32=0x20_0000;
-    let base=unsafe {VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
+    let base=unsafe {VirtualAlloc(std::ptr::null(),n,MEM_COMMIT|MEM_RESERVE|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
     assert_ne!(base,0);
     // Title allocation is kept for the process, just as the refresh fixture.
-    crate::watch::title_memory_allocated(base,N);
-    let mut expected=vec![0x31u8;N];
-    unsafe {std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,N);}
-    let span=Span::new(base,N).unwrap();
+    crate::watch::title_memory_allocated(base,n);
+    let mut expected=vec![0x31u8;n];
+    unsafe {std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,n);}
+    let span=Span::new(base,n).unwrap();
     send::DIRECT_CAPTURE_BYTES.store(0,Ordering::Relaxed);
     let shadow=if semantic {
         events::hooked();events::graphics_hooked();
-        events::reserved(base,N,0,0x27,0);
+        events::reserved(base,n,0,0x27,0);
         events::graphics_cards_own(&[]);
-        let card=host.uav_buffer(N as u64).expect("device-local candidate");
+        let card=host.uav_buffer(n as u64).expect("device-local candidate");
         unsafe {admit(span,card,false,false)}.expect("isolated admission").shadow.clone()
     }else{
-        crate::shadow::by_address(base as u64,N as u64).expect("normal shadow")
+        crate::shadow::by_address(base as u64,n as u64).expect("normal shadow")
     };
     assert!(shadow.device_local_copy(),"both paths require default-heap destinations");
-    let back=host.read_back_buffer(N as u64).expect("readback");
+    let back=host.read_back_buffer(n as u64).expect("readback");
     let list=host.new_list().expect("consumer list");
     let mut metrics=[[0u64;11];4];
-    let mut samples:[Vec<u64>;4]=std::array::from_fn(|_|Vec::with_capacity(FRAMES/4));
+    let mut samples:[Vec<u64>;4]=std::array::from_fn(|_|Vec::with_capacity(frames/4));
     // Keep runner stdout out of the replay loop; CI log backpressure can
     // perturb the following submission even outside its timed interval.
-    let mut trace=Vec::with_capacity(FRAMES);
+    let mut trace=Vec::with_capacity(frames);
     let timed=std::env::var("DR15_REPLAY_TIMESTAMPS").as_deref()==Ok("1");
     if timed {super::stamps::replay_enable();}
-    let mut gpu_trace=Vec::with_capacity(FRAMES);
-    for frame in 0..WARM+FRAMES {
+    let mut gpu_trace=Vec::with_capacity(frames);
+    for frame in 0..WARM+frames {
         let kind=frame%4;
         let ranges:Vec<(usize,usize)>=match kind {
             0=>Vec::new(),
-            1=>vec![((frame%16)*65536+128,64)],
-            2=>vec![((frame%7)*65536,131072)],
+            1=>vec![((frame%16)*stride+128,64)],
+            2=>vec![((frame%7)*stride,dense)],
             // Exercise a larger direct mapped batch in warm-up only.
-            _ if frame==3=>(0..32).map(|i|(i*32768+256,64)).collect(),
-            _=>(0..16).map(|i|(i*65536+256+(frame%8)*64,64)).collect(),
+            _ if frame==3=>(0..32).map(|i|(i*(stride/2)+256,64)).collect(),
+            _=>(0..16).map(|i|(i*stride+256+(frame%8)*64,64)).collect(),
         };
         let _=crate::shadow::card_stats();
         for v in &send::STATS {v.store(0,Ordering::Relaxed);}
@@ -443,13 +447,13 @@ fn dr15_submission_replay_exact() {
             // Warm-up only: the aside-discovered view is the sole semantic
             // marker; do not mask it with keep() on the persistent resource.
             let view=shadow.clone();
-            list.refreshes_coming(move || vec![(view,base as u64,(base+N) as u64)]);
+            list.refreshes_coming(move || vec![(view,base as u64,(base+n) as u64)]);
         }else{
-            shadow.refresh(&list,base as u64,N as u64);
+            shadow.refresh(&list,base as u64,n as u64);
             list.keep(&shadow.buffer);
         }
         list.keep(&back);
-        unsafe {list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,N as u64);}
+        unsafe {list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,n as u64);}
         list.close();
         if semantic && frame==0 {
             assert!(list.deferred().semantic_uses);
@@ -487,7 +491,7 @@ fn dr15_submission_replay_exact() {
             let mut data=std::ptr::null_mut();
             back.Map(0,None,Some(&mut data)).unwrap();
             assert!(!data.is_null());
-            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice(),"mode={mode} frame={frame}");
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),n),expected.as_slice(),"mode={mode} frame={frame}");
             back.Unmap(0,None);
         }
         if frame>=WARM {
@@ -506,7 +510,7 @@ fn dr15_submission_replay_exact() {
         println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us}");
     }
     for (i,(kind,m)) in ["clean","sparse","dense","burst"].iter().zip(metrics).enumerate() {
-        assert_eq!(m[0],(FRAMES/4) as u64);
+        assert_eq!(m[0],(frames/4) as u64);
         let sample=&mut samples[i];sample.sort_unstable();
         let median=(sample[sample.len()/2-1]+sample[sample.len()/2])/2;
         let p95=sample[(sample.len()*95).div_ceil(100)-1];
@@ -519,5 +523,5 @@ fn dr15_submission_replay_exact() {
         println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
     }
-    println!("DR15_REPLAY_EXACT mode={mode} frames={FRAMES} warmup={WARM} bytes={N}");
+    println!("DR15_REPLAY_EXACT mode={mode} frames={frames} warmup={WARM} bytes={n}");
 }

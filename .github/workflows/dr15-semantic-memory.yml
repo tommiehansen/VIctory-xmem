@@ -133,6 +133,62 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (@(Select-String -Path $log -Pattern 'DR15_GPU_SAMPLE mode=').Count -ne 256) { exit 1 }
           }
+      - name: Same-runner semantic queue A/B and baseline A/A
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
+          $blocks = @('1','0','0','1','0','1','1','0')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = 'semantic'
+            $env:DR15_REPLAY_SEPARATE = $blocks[$i]
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-queue-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:DR15_REPLAY_MODE = 'baseline'
+          $env:DR15_REPLAY_SEPARATE = '0'
+          for ($i=0; $i -lt 4; $i++) {
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-aa-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Queue timestamps and CPU phase comparison (same-call and separate-call)
+        if: always()
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_TIMESTAMPS = '1'
+          $env:DR15_REPLAY_MODE = 'semantic'
+          $blocks = @('1','0','0','1')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_SEPARATE = $blocks[$i]
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-queue-timing-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path "dr15-queue-timing-$i.log" -Pattern 'DR15_GPU_SAMPLE mode=').Count -ne 256) { exit 1 }
+          }
+      - name: Large exact replay at 64 and 256 MiB
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
+          $env:DR15_REPLAY_SEPARATE = '0'
+          foreach ($mib in @(64,256)) {
+            $env:DR15_REPLAY_MIB = "$mib"
+            $blocks = @('baseline','semantic','semantic','baseline')
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:DR15_REPLAY_MODE = $blocks[$i]
+              $log = "dr15-large-$mib-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $bytes = $mib * 1048576
+              if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=32 warmup=16 bytes=$bytes" -Quiet)) { exit 1 }
+            }
+          }
+      - name: Report tails, sensitivity, A/A and matched queue diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-diagnostics.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dr15-replay-diagnostics.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
       - name: Retain native replay evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -142,4 +198,8 @@ jobs:
             dr15-replay-*.log
             dr15-timing-*.log
             dr15-replay-assessment.md
+            dr15-queue-*.log
+            dr15-aa-*.log
+            dr15-large-*.log
+            dr15-replay-diagnostics.md
           if-no-files-found: warn
