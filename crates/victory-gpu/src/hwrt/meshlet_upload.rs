@@ -88,40 +88,40 @@ pub(super) struct MeshletUploads {
     current: Option<Writer>,
 }
 
-pub(super) enum MeshletUpload {
-    Dedicated { buffer: ID3D12Resource, gpu_va: u64, charge: u64 },
-    Packed { block: Arc<MeshletBlock>, gpu_va: u64 },
+// The hot lookup reads a direct COM handle, just like the original
+// DecodedIb. Packed slots also own their immutable block's retirement
+// token; the extra COM clone happens only once at admission.
+pub(super) struct MeshletUpload {
+    buffer: ID3D12Resource,
+    gpu_va: u64,
+    charge: u64,
+    block: Option<Arc<MeshletBlock>>,
 }
 
 impl MeshletUpload {
-    pub(super) fn buffer(&self) -> &ID3D12Resource {
-        match self { Self::Dedicated { buffer, .. } => buffer, Self::Packed { block, .. } => &block.buffer }
+    #[inline(always)]
+    pub(super) fn buffer(&self) -> &ID3D12Resource { &self.buffer }
+
+    #[inline(always)]
+    pub(super) fn gpu_va(&self) -> u64 { self.gpu_va }
+
+    fn packed(block:Arc<MeshletBlock>,gpu_va:u64)->Self {
+        Self {buffer:block.buffer.clone(),gpu_va,charge:block.charge,block:Some(block)}
     }
 
-    pub(super) fn gpu_va(&self) -> u64 {
-        match self { Self::Dedicated { gpu_va, .. } | Self::Packed { gpu_va, .. } => *gpu_va }
+    pub(super) fn cache_charge(&self)->(Option<u64>,u64) {
+        (self.block.as_ref().map(|b|b.gpu_va),self.charge)
     }
 
-    pub(super) fn cache_charge(&self) -> (Option<u64>, u64) {
-        match self {
-            Self::Dedicated { charge, .. } => (None, *charge),
-            Self::Packed { block, .. } => (Some(block.gpu_va), block.charge),
-        }
-    }
-
-    pub(super) fn allocation(&self) -> (u64, u64) {
-        match self {
-            Self::Dedicated { gpu_va, charge, .. } => (*gpu_va, *charge),
-            Self::Packed { block, .. } => (block.gpu_va, block.charge),
-        }
+    #[cfg(test)]
+    pub(super) fn allocation(&self)->(u64,u64) {
+        (self.block.as_ref().map_or(self.gpu_va,|b|b.gpu_va),self.charge)
     }
 }
 
 impl Drop for MeshletUpload {
     fn drop(&mut self) {
-        if let Self::Dedicated { buffer, .. } = self {
-            retire_resource(buffer.clone());
-        }
+        if self.block.is_none() { retire_resource(self.buffer.clone()); }
     }
 }
 
@@ -135,7 +135,7 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
         buffer.Unmap(0, None);
         buffer.GetGPUVirtualAddress()
     };
-    Ok(MeshletUpload::Dedicated { buffer, gpu_va, charge: width.next_multiple_of(BLOCK) })
+    Ok(MeshletUpload { buffer, gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<MeshletUploads>) -> windows::core::Result<MeshletUpload> {
@@ -143,7 +143,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<Meshle
     if width >= BLOCK { return dedicated(device, bytes, width); }
     let mut uploads = uploads.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = uploads.current.as_mut().and_then(|w| w.append(bytes, width)) {
-        return Ok(MeshletUpload::Packed { block, gpu_va });
+        return Ok(MeshletUpload::packed(block,gpu_va));
     }
     // At most one extra partial block is owned by the cursor beyond
     // the unique cache block budget. No published bytes are overwritten.
@@ -152,7 +152,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<Meshle
         Ok(mut writer) => {
             let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
             uploads.current = Some(writer);
-            Ok(MeshletUpload::Packed { block, gpu_va })
+            Ok(MeshletUpload::packed(block,gpu_va))
         }
         Err(_) => {
             drop(uploads);
