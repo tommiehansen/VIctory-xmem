@@ -8,7 +8,7 @@ Owner: DR XV Dev (Semantic GPU Memory PR chat). Resume here first; reconcile liv
 - [Full technical implementation history and limitations](https://github.com/tommiehansen/VIctory-xmem/blob/dev/dr15-semantic-memory-20261206/docs/dr15-semantic-memory.md)
 - [Development branch](https://github.com/tommiehansen/VIctory-xmem/tree/dev/dr15-semantic-memory-20261206)
 - Base upstream main: 8c4e6633098326b94873f86140974306824b0cce.
-- Latest development commit: 2e586be4665302eb2430d0f3d71bac1bee4c8fd4 (aside-only activation and direct-copy accounting tests). 9dbe843a routes asynchronous heap-view refreshes through the same semantic proof; 8cea566c removes single-event scatter dispatch and range allocation; 35a5f364 inlines <=64-byte captures.
+- Latest development commit: 531fb7810c690413b6c085ed4bacd186aafe6409 (bounded direct copy and 32-range scatter fallback tests), production 5e44cd8da4b2ca7f0130bda5da8806fdb4c05c2d. Previous head 2e586be4.
 - Prior audited head: 504fe529071a184a55e9e113a95df99fbd2cca6a.
 
 ## Completed, with scope
@@ -20,21 +20,22 @@ Owner: DR XV Dev (Semantic GPU Memory PR chat). Resume here first; reconcile liv
 - One master opt-in VICTORY_SEMANTIC_MEMORY=1; diagnostics control separately. No normal live title replica admission yet.
 
 ## CI / benchmark evidence
-Historical runs 47691327232 (504fe529) and 47693635762 (5cdc2bd) had exact replay, but failed strict performance gate (inconclusive). Full negative evidence and tables retained at tracking commit e1ec91bc. Never rerun unchanged candidates until lucky.
-[Run 47694009294](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694009294) at 35a5f364: native and portable PASS; replay exact evidence accepted, strict gate FAIL (regression). 2048 measured 1 MiB readbacks. Pooled means (us):
-| Scenario | CPU prep baseline | Candidate | Wall baseline | Candidate | Wall change |
-|---|---:|---:|---:|---:|---:|
-| clean | 10.934 | 8.234 | 584.478 | 497.108 | -14.95% |
-| sparse | 59.965 | 46.996 | 512.973 | 512.857 | -0.02% |
-| dense | 118.828 | 48.863 | 634.408 | 563.541 | -11.17% |
-| burst | 73.914 | 47.414 | 538.908 | 521.486 | -3.23% |
-Sparse p95 777.7 -> 786.6 us (+1.14%, regression); other tail/mean metrics inconclusive (clean p50/p95, sparse wall, dense p95, burst wall/p95). Diagnostic regressions: clean announce +0.009 us (no events), sparse announce +0.085 us, dense pack +0.047 us. No promotion. Inline capture increases queue-entry size, bounded by MAX_EVENTS; no causal gain established vs prior revision.
+Historical exact replay runs 47691327232, 47693635762 and 47694009294 failed strict performance; latter sparse p95 +1.14%. Run 47694445504 at 8cea566c: native/portable PASS, replay exact, strict inconclusive; historical tables/negative evidence retained in tracking history (336609ae etc.). No promotion.
+[Run 47694578739](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694578739) at 2e586be4: native/portable PASS, 2048 exact 1 MiB replay readbacks; strict FAIL (inconclusive).
+Pooled means (us), candidate vs baseline:
+| Scenario | CPU prep baseline | Candidate | Wall baseline | Candidate | Wall change | p95 change |
+|---|---:|---:|---:|---:|---:|---:|
+| clean | 15.707 | 6.770 | 520.165 | 447.947 | -13.88% | -8.34% |
+| sparse | 65.156 | 40.059 | 557.786 | 485.488 | -12.96% | -4.92% |
+| dense | 149.801 | 46.668 | 812.790 | 550.229 | -32.30% | -23.70% |
+| burst | 79.582 | 52.676 | 583.472 | 512.268 | -12.20% | -8.57% |
+Sparse p95 809.1->769.3 us; previous adverse direction not reproduced, no universal claim. Dense p95 paired direction inconclusive. Burst packing 0.059->0.988 us (+0.930 us, regression); clean empty announce timer 0.052->0.054 us (no events, timing noise possible). All four pooled wall means improved but gate remains failed.
 
-## Current candidates
-- 8cea566c: for one immutable range, no heap range plan/sort, one direct CopyBufferRegion even for a short aligned run instead of scatter dispatch (removes root/PSO/dispatch and halves pair staging bytes); multiple ranges retain overlap/scatter. Raw-only recording avoids compute pass lookup. Run [47694445504](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694445504) portable PASS, native/replay pending at last inspection.
-- 9dbe843a: HostList::take_coming formerly bypassed Deferred::refresh and could omit the semantic consumer flag for a fed view found asynchronously; non-diagnostic fed views now validate and retain lifetime without queuing a legacy Step::Refresh, diagnostic steps keep original order. Disabled path retains legacy partition/splice.
-- 2e586be4: paired replay warm-up uses aside-only view discovery (no keep marker), exact readback and consumer-flag assertion. Sparse candidate asserts one raw copy per event, zero scatter words. Measured frame count and strict gate unchanged. Current-head CI not yet listed when inspected.
-- User directive: regressions not allowed; aim for substantial actual performance gains, not just lower prep or favorable means. Keep all adverse evidence, do not claim readiness until qualified. No actual title admission yet.
+## Current candidates and reference research
+- 35a5f364 inline <=64-byte immutable captures; larger queue entries bounded by MAX_EVENTS. 8cea566c single range direct copy, no scatter/range heap plan. 9dbe843a routes asynchronous heap views to same proof; 2e586be4 verifies aside-only activation and direct copy counts.
+- Larp a02f9164 heapfeed.rs lines 303-350, 478-565, 1601-1646: event-time capture directly into mapped staging pieces; allocate outside feed lock, re-evaluate exclusions, queue exact native copies, retire arenas by submission number. Mandy #151 merge 3e4d09d heapfeed.rs / shadow/fed.rs: persistent mutable CPU shadow, dirty interval collection and existing send path; lookup admits outermost actual heap allocation, excludes competing renderer-port in-place constants; direct CBV binding needs 256-byte alignment and padded extent. Do not copy their zero-on-failed-read or time/order assumptions without proving XMEM contracts. Current XMEM adds immutable revisions and second CPU copy to upload; next architectural work is reuse existing send pool for immutable event-time staging with exact bounded retirement, not separate staging allocator. Direct CBV integration remains gated on admission/alias proof.
+- 5e44cd8d adapts Larp native copies for <=16 disjoint runs, no word-pair packing/compute dispatch; reuse shared recorder and pool, remove one per-upload Copy vector. 16 is experimental crossover, not a measured optimal value; evaluate command overhead versus saved bytes/CPU. >16 retains scatter. 531fb781 adds warmup 32-range scatter exactness/accounting and measured 16-range native-copy assertion. No benchmark gate changes. [CI 47695477041](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47695477041) running; [current-head CI 47695504992](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47695504992) queued at last inspection.
+- User directive: every regression is failure; investigate source-level causes deeply, compare existing forks first, remove regressions and seek substantial end-to-end gain. Do not accept favorable means alone, rerun unchanged candidates until lucky, or weaken gates. No actual title admission yet.
 
 ## Overlap audit delta
 - #611 geometry_card.rs patch: placed-buffer class and caller-provided stream address, count*stride copy, +0x38 redirection, 13 root loads, UAV aliases, stream chunk/map release. Existing reuse after 4 frames/500 ms is not consumer fence proof; tex_lock merely counts. Integrate exact identity and eligible placement semantics into unified generations only; do not copy second detour/allocator or rely on time retirement. Requires generation, alias, mutation, and actual in-flight consumer retirement contracts.
