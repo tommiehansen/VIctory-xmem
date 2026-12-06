@@ -4396,6 +4396,52 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn prc_color_target_preparation_paired() {
+        let host=crate::host::host().expect("host required");
+        let null=std::ptr::null();
+        let mut image=null;
+        let rgba=ResourceDesc { flags:1, ..texture(16,16,28,1) };
+        assert_eq!(create_committed(null,&PROPERTIES,0,&rgba,4,null.cast(),
+            &RESOURCE_IIDS[0],&mut image),S_OK);
+        assert!(crate::resource::host_resource(image).is_some());
+        let mut a=[0u64;14];
+        let mut b=[0u64;14];
+        let mut typed_null=[0u64;14];
+        let ah=a.as_mut_ptr() as u64;
+        let bh=b.as_mut_ptr() as u64;
+        let nh=typed_null.as_mut_ptr() as u64;
+        let desc=[28u32,4,0,0,0,0];
+        crate::descriptor::create_rtv(null,image,desc.as_ptr().cast(),ah);
+        crate::descriptor::create_rtv(null,image,null.cast(),bh);
+        crate::descriptor::create_rtv(null,null,desc.as_ptr().cast(),nh);
+        for workload in 0..3 {
+            let count=if workload==0 {1} else {128};
+            for pair in 0..8 {
+                let mut times=[0u128;2];
+                let mut expected=None;
+                for mode in [pair%2,1-pair%2] {
+                    let list=host.new_list().expect("recording");
+                    let mut state=crate::draw::State::default();
+                    let began=std::time::Instant::now();
+                    for i in 0..count {
+                        let handles=if workload==2 && i%4==0 {[nh,bh]} else {[nh,ah]};
+                        if mode==0 {state.prc_baseline_set_targets(&list,&handles,0);}
+                        else {state.set_targets(&list,&handles,0);}
+                    }
+                    times[mode]=began.elapsed().as_nanos();
+                    let snapshot=state.prc_color_target_snapshot();
+                    if let Some(prior)=&expected {assert_eq!(prior,&snapshot);}
+                    else {expected=Some(snapshot);}
+                    list.close();
+                }
+                println!("PRC_COLOR_TARGET workload={workload} count={count} pair={pair} baseline_ns={} candidate_ns={}",times[0],times[1]);
+            }
+        }
+    }
+
     #[test]
     fn only_the_phone_photo_shape_is_a_linear_render_target() {
         let photo = ResourceDesc {

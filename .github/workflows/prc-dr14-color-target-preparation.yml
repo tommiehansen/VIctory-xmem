@@ -1,0 +1,20 @@
+name: PRC isolated repeated color target preparation
+on:
+  push:
+    branches: ['prc/dr14-color-target-preparation-isolated-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Real target preparation, exact state and paired timing
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib prc_color_target_preparation_paired -- --ignored --nocapture --test-threads=1 | tee targets.log
+          test "$(grep -c PRC_COLOR_TARGET targets.log)" -eq 24

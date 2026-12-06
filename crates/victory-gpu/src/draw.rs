@@ -1406,6 +1406,119 @@ impl State {
         self.targets_set = true;
         self.settled = (u64::MAX, 0, 0);
         self.targets.clear();
+        let mut records = Few::<(Option<&ID3D12Resource>, Option<crate::descriptor::RtvRecord>, Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC>), 8>::default();
+        let mut keys = Few::<TargetKey, 8>::default();
+        for &h in handles {
+            let Some(record) = crate::descriptor::rtv_record(h) else {
+                once!(
+                    handle = format_args!("{h:#x}"),
+                    "render target without a recorded view"
+                );
+                continue;
+            };
+            let Some(texture) = crate::resource::host_resource(record.resource) else {
+                // A typed null view (or a target without a host copy) still
+                // takes its slot: left out, the next live target would move
+                // into it and the pixel shader's outputs reach the wrong
+                // targets.
+                // shortcut: a view without a description or a format has no
+                // null view to stand for it and is left out, as before.
+                let null = record
+                    .desc()
+                    .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
+                if let Some(desc) = null {
+                    records.push((None, None, Some(desc)));
+                    keys.push((0, record.key()));
+                }
+                continue;
+            };
+            self.targets.push(record.resource as usize);
+            // A drawn target of a kind copied back goes to title memory as
+            // one a shader writes through unordered access does
+            // ([`crate::texback`]): the phone camera's photo is drawn, and
+            // the title's CPU encodes it from memory (it stored zeros).
+            list.render_target_written(record.resource);
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(record.resource);
+            records.push((Some(texture), Some(record), None));
+            keys.push((texture.as_raw() as usize, record.key()));
+        }
+        self.depth = 0;
+        self.depth_state = DEPTH_WRITE;
+        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+            let texture = crate::resource::host_resource(record.resource)?;
+            self.depth = record.resource as usize;
+            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            if crate::resource::depth_and_unordered(record.resource) {
+                crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(record.resource);
+            Some((texture, record))
+        });
+        let depth_key = dsv.as_ref()
+            .map(|(texture, record)| (texture.as_raw() as usize, record.key()));
+        if self.host_targets.as_ref().is_some_and(|(old_keys, old_depth)|
+            old_keys.as_slice() == &*keys && *old_depth == depth_key) {
+            return;
+        }
+        let now = (keys.to_vec(), depth_key);
+        let mut views = Few::<(Option<&ID3D12Resource>, Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC>), 8>::default();
+        for &(texture, record, null) in records.iter() {
+            views.push((texture, record.and_then(|r| r.desc()).or(null)));
+        }
+        // Tests can construct a native pipeline directly through the device entry point.
+        if crate::device::native_graphics_on() || cfg!(test) {
+            let mut samples = None;
+            let mut format = |texture: Option<&ID3D12Resource>, view: Option<DXGI_FORMAT>| {
+                let view = view.filter(|f| f.0 != 0);
+                if let Some(texture) = texture
+                    && (view.is_none() || samples.is_none())
+                {
+                    // SAFETY: this resource is live while its view is recorded.
+                    let desc = unsafe { texture.GetDesc() };
+                    samples.get_or_insert(desc.SampleDesc.Count);
+                    return view.unwrap_or(desc.Format);
+                }
+                view.unwrap_or_default()
+            };
+            self.native_targets.targets.clear();
+            self.native_targets
+                .targets
+                .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format))));
+            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v)| {
+                format(Some(r), v.depth_desc().map(|d| d.Format))
+            });
+            self.native_targets.samples = samples.unwrap_or(1);
+        }
+        self.host_targets = Some(now);
+        let rtvs: Vec<_> = views
+            .iter()
+            .map(|(texture, desc)| host.rtv(*texture, desc.as_ref()))
+            .collect();
+        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        // SAFETY: an open list; the views were just made.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prc_baseline_set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.settled = (u64::MAX, 0, 0);
+        self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         for &h in handles {
@@ -1504,6 +1617,14 @@ impl State {
             )
         };
     }
+
+    #[cfg(test)]
+    pub(crate) fn prc_color_target_snapshot(&self) -> impl std::fmt::Debug + PartialEq {
+        (self.host_targets.clone(), self.targets.clone(), self.depth,
+         self.native_targets.targets.clone(), self.native_targets.depth,
+         self.native_targets.samples, self.target_handles.clone(), self.depth_handle)
+    }
+
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
