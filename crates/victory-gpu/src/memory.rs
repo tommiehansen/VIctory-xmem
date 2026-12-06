@@ -2317,3 +2317,75 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
     }
 }
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="requires WARP and an isolated process"]
+fn dr15_piece_directory_warp_exact(){
+    use crate::semantic_memory::{Registry,Span};
+    use crate::semantic_pieces::native::NativeBook;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=host().expect("WARP device");
+    let mut registry=Registry::default();
+    const N:usize=4096;
+    let version=registry.allocate(1,Span::new(0x10000,N).unwrap(),true,true).unwrap();
+    let mut book=NativeBook::new(1<<36,1).unwrap();
+    let pending=book.reserve(host,&registry,version).unwrap();
+    let (upload,data)=host.shared_buffer(N as u64).unwrap();
+    let expected=(0..N).map(|i|(i%251) as u8).collect::<Vec<_>>();
+    unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),data,N);}
+    let producer=host.new_list().unwrap();
+    let (buffer,offset)=pending.destination(&producer);
+    producer.keep(&upload);
+    unsafe{producer.list.CopyBufferRegion(buffer,offset,&upload,0,N as u64);}
+    producer.close();host.execute(&[&producer]);drop(producer);
+    let piece=unsafe{book.publish(&registry,pending)}.ok().unwrap();
+    let address=piece.address;let page=address/PAGE;
+    let mut m=Memory::new().expect("native directory");
+    let slots=book.directory_slots();assert_eq!(slots.len(),1);
+    let index=piece_number(slots[0].index).unwrap();
+    let start=slots[0].start;
+    m.sync_piece_slots(book.directory_revision(),slots);
+    let offset=(page*PAGE-start) as u32;
+    let expected_words=[(index as u32+1)|MEMORY_READ_ONLY,offset];
+    assert_eq!(m.copy_of(page),Some(index));
+    let reader=book.directory_reader();
+    let back=host.read_back_buffer(8+N as u64).unwrap();
+    let consumer=host.new_list().unwrap();
+    consumer.keep_piece_directory_reader(reader.clone());
+    let directory=&m.directory.1;
+    let entry_address=directory.span().0+page*8;
+    directory.refresh(&consumer,entry_address,8);
+    let view=book.view(&registry,address,N).unwrap();view.binding.retain(&consumer);
+    consumer.keep(&back);
+    unsafe{
+        consumer.list.CopyBufferRegion(&back,0,&directory.buffer,directory.offset(entry_address),8);
+        consumer.list.CopyBufferRegion(&back,8,view.binding.buffer(),view.offset,N as u64);
+    }
+    consumer.close();
+    // The title ends the piece before this recorded indirect consumer
+    // is submitted. The reader and direct view protect the old bytes.
+    assert!(book.release(piece));
+    assert_eq!(book.trim(host),0);
+    host.execute(&[&consumer]);
+    unsafe{
+        let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+        let bytes=std::slice::from_raw_parts(data.cast::<u8>(),N+8);
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()),expected_words[0]);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()),expected_words[1]);
+        assert_eq!(&bytes[8..],expected.as_slice());back.Unmap(0,None);
+    }
+    drop(view);drop(consumer);drop(reader);
+    // A newer reader may already see the old slot section. Withdraw its
+    // pages, but keep the descriptor until that reader also leaves.
+    let newer=book.directory_reader();
+    assert_eq!(book.trim(host),0);
+    let slots=book.directory_slots();assert_eq!(slots.len(),1);assert!(!slots[0].visible);
+    m.sync_piece_slots(book.directory_revision(),slots);
+    assert_eq!(m.copy_of(page),None);assert_eq!(m.piece_slots.len(),1);
+    drop(newer);
+    assert!(book.trim(host)>0);
+    m.sync_piece_slots(book.directory_revision(),book.directory_slots());
+    assert!(m.piece_slots.is_empty());assert_eq!(m.copy_of(page),None);
+    println!("DR15_PIECE_DIRECTORY_WARP_EXACT bytes={N}");
+}
