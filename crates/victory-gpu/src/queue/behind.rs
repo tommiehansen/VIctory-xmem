@@ -679,7 +679,16 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order,_) => {
+            Job::Run(_, more, order,next_boundary) => {
+                // One prelude cannot satisfy different versions. Keep
+                // distinct title boundaries separate only when admitted.
+                if crate::host::semantic_feed::admitted() {
+                    let current=match self {
+                        Job::Run(_,_,_,b)|Job::Joined(_,_,_,_,_,b)=>*b,
+                        _=>unreachable!(),
+                    };
+                    if current!=*next_boundary {return Err(next);}
+                }
                 let runs: Vec<&crate::host::HostList> =
                     order.iter().map(|&i| more[i].host()).collect();
                 if count >= most

@@ -6,6 +6,7 @@
 
 use crate::semantic_ranges::{joined, outside, Copies, CopyRange};
 use crate::semantic_memory::Span;
+use std::collections::VecDeque;
 
 // D3D12's removed-device sentinel is not a completed fence.
 pub(crate) fn fence_complete(required:u64,completed:u64)->bool {
@@ -107,6 +108,7 @@ impl Boundary {
 }
 
 pub(crate) struct Capture {
+    revision:u64,
     pub(crate) offset: usize,
     pub(crate) bytes: Vec<u8>,
 }
@@ -127,7 +129,9 @@ pub(crate) struct Graphics {
     last_boundary:u64,
     boundary_stats:[u64;4],
     proof: Option<HeapProof>,
-    pending: Vec<Capture>,
+    pending: VecDeque<Capture>,
+    admission_revision:u64,
+    submitted_revision:u64,
     pending_bytes: usize,
     poisoned: bool,
     // Optional independent byte oracle; never allocated in normal operation.
@@ -271,6 +275,7 @@ impl Graphics {
             return None;
         }
         self.epoch=epoch;
+        self.admission_revision=self.revision;
         Some(proof)
     }
 
@@ -316,7 +321,7 @@ impl Graphics {
             if let Some(model)=&mut self.model {
                 model[a..b].copy_from_slice(&bytes);
             }
-            self.pending.push(Capture {offset:a,bytes});
+            self.pending.push_back(Capture {revision:self.revision,offset:a,bytes});
             self.pending_bytes+=n;
         }
         true
@@ -335,9 +340,28 @@ impl Graphics {
     }
 
     pub(crate) fn take_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Captured,()> {
-        if !self.current(proof) || boundary.is_some_and(|b|!b.exact(self.revision)) {return Err(());}
-        self.pending_bytes=0;
-        Ok(Captured {proof:proof.clone(),writes:std::mem::take(&mut self.pending)})
+        if !self.current(proof) {return Err(());}
+        let target=match boundary {
+            None=>self.revision,
+            Some(b) if b.exact(b.last)=>b.last,
+            Some(_)=>return Err(()),
+        };
+        // One persistent replica: advancing in queue order is safe, but
+        // rewinding after a newer consumer would require an explicit inverse
+        // snapshot. Keep later immutable bytes pending, never read title again.
+        if target<self.admission_revision || target<self.submitted_revision || target>self.revision {
+            return Err(());
+        }
+        let count=self.pending.iter().take_while(|w|w.revision<=target).count();
+        let mut writes=Vec::new();
+        writes.try_reserve_exact(count).map_err(|_|())?;
+        for _ in 0..count {
+            let w=self.pending.pop_front().expect("counted capture");
+            self.pending_bytes-=w.bytes.len();
+            writes.push(w);
+        }
+        self.submitted_revision=target;
+        Ok(Captured {proof:proof.clone(),writes})
     }
 
     /// Independent diagnostic comparison, not a production refresh path.
@@ -399,11 +423,19 @@ mod tests {
         assert!(g.announced(s(110,10),|_,b|{b.fill(2);true}));
         let new=Boundary::at(g.revision());
         assert_ne!(old,new);
-        assert!(g.take_at(&p,Some(old)).is_err());
         assert!(g.take_at(&p,Some(old.merge(new))).is_err());
         assert!(g.take_at(&p,Some(Boundary::default().merge(new))).is_err());
+        assert!(g.take_at(&p,Some(Boundary::at(new.last+1))).is_err());
+        let earlier=g.take_at(&p,Some(old)).unwrap();
+        assert_eq!(earlier.writes.len(),2);
+        assert!(earlier.writes.iter().all(|w|w.bytes.iter().all(|&b|b==1)));
+        assert!(g.take_at(&p,Some(old)).unwrap().writes.is_empty());
+        assert_eq!(g.pending_bytes,10);
         let captured=g.take_at(&p,Some(new)).unwrap();
-        assert_eq!(captured.writes.len(),3);
+        assert_eq!(captured.writes.len(),1);
+        assert_eq!(captured.writes[0].bytes,[2;10]);
+        assert_eq!(g.pending_bytes,0);
+        assert!(g.take_at(&p,Some(old)).is_err());
         g.note_boundary(new);g.note_boundary(old);g.note_boundary(old.merge(new));
         assert_eq!(g.boundary_stats(),[3,2,1,2]);
     }

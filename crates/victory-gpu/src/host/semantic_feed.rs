@@ -167,6 +167,8 @@ fn dr15_graphics_replica_warp_exact() {
     assert!(host.card_before().is_none(),"clean submission must not upload");
     title[1024..4096].fill(0x79);
     events::graphics_written(base+1024,3072,0);
+    let early_boundary=events::submission_boundary();
+    let mut early_expected=title.clone();early_expected[2048..3072].fill(0x5d);
     title[1536..3584].fill(0xab);
     events::graphics_written(base+1536,2048,5);
     assert!(events::check_graphics(span));
@@ -174,6 +176,14 @@ fn dr15_graphics_replica_warp_exact() {
     expected[2048..3072].fill(0x5d);
     // Deferred consumer uses bytes as announced, not later source changes.
     title.fill(0xff);
+    let early_back=host.read_back_buffer(N as u64).expect("earlier consumer readback");
+    let early=events::with_submission_boundary(early_boundary,||host.card_before()).expect("earlier event update");
+    let (ea,el)=host.make_prelude().expect("earlier consumer list");
+    unsafe {
+        ea.Reset().unwrap();el.Reset(&ea,None).unwrap();
+        el.CopyBufferRegion(&early_back,0,&bound.buffer,0,N as u64);el.Close().unwrap();
+        host.queue.ExecuteCommandLists(&[Some(el.cast().unwrap())]);
+    }
     let second=host.card_before().expect("event update");
     let (a,l)=host.make_prelude().expect("consumer list");
     unsafe {
@@ -192,8 +202,13 @@ fn dr15_graphics_replica_warp_exact() {
         assert!(!data.is_null());
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
+        let mut early_data=std::ptr::null_mut();
+        early_back.Map(0,None,Some(&mut early_data)).unwrap();
+        assert!(!early_data.is_null());
+        assert_eq!(std::slice::from_raw_parts(early_data.cast::<u8>(),N),early_expected.as_slice());
+        early_back.Unmap(0,None);
         let completed=fence.GetCompletedValue();
-        host.card_done(init,1,completed);host.card_done(first,1,completed);host.card_done(second,1,completed);
+        host.card_done(init,1,completed);host.card_done(first,1,completed);host.card_done(early,1,completed);host.card_done(second,1,completed);
     }
     // Independent check must find the late write; it may never repair it.
     assert!(!events::check_graphics(span));
