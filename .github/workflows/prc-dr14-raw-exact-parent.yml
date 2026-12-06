@@ -1,0 +1,25 @@
+name: PRC raw first group exact upstream parent
+on:
+  push:
+    branches: ['prc/dr14-raw-first-group-exact-parent-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Exact identity and publication pairs
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_NATIVE_ABI_CACHE: '1'
+          VICTORY_RECORD_RANGES: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee cache.log
+          test "$(grep -c DR14_RAW_INCREMENTAL_EXACT cache.log)" -eq 2
+          test "$(grep -c PRC_RAW_FIRST_GROUP cache.log)" -eq 48
+      - run: cargo test --locked -p victory-shader --lib
