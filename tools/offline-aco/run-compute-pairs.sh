@@ -8,23 +8,23 @@ import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
 # Preserve the actual activation gate; a byte-identical pair cannot qualify.
-if cmp -s "$out/descriptor-0.dxil" "$out/descriptor-1.dxil"; then
-  echo 'IDENTICAL_DXIL descriptor: no qualifying activation' >&2
+if cmp -s "$out/fp16-0.dxil" "$out/fp16-1.dxil"; then
+  echo 'IDENTICAL_DXIL fp16: no qualifying activation' >&2
   exit 1
 fi
 words=5
 for arm in 0 1; do
-  stem="$out/descriptor-$arm"
+  stem="$out/fp16-$arm"
   dxil-build/dxil-spirv "$stem.dxil" --output "$stem.spv" --root-constant 0 0 0 "$words" --ssbo-uav --ssbo-srv --ssbo-scalar --subgroup-size 32 32
   spirv-val --target-env vulkan1.3 "$stem.spv"
   spirv-dis "$stem.spv" -o "$stem.spv.asm"
   python3 tools/offline-aco/reflect-descriptor-layout.py "$stem.spv.asm" > "$stem.layout"
 done
-cmp "$out/descriptor-0.layout" "$out/descriptor-1.layout"
-layout="$(cat "$out/descriptor-0.layout")"
+cmp "$out/fp16-0.layout" "$out/fp16-1.layout"
+layout="$(cat "$out/fp16-0.layout")"
 printf 'ACO_DESCRIPTOR_LAYOUT %s\n' "$layout"
 for arm in 0 1; do
-  stem="$out/descriptor-$arm"
+  stem="$out/fp16-$arm"
   for target in navi31 gfx1201 gfx1200; do
     log="$stem-$target.log"
     env ACO_DESCRIPTOR_LAYOUT="$layout" LD_PRELOAD="$shim" AMDGPU_GPU_ID="$target" VK_DRIVER_FILES="$out/icd.json" MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats timeout 90 "$out/compile" "$stem.spv" "$words" 32 "${target^^}" 2>&1 | tee "$log"
@@ -36,7 +36,7 @@ python3 - "$out" <<'PY'
 from pathlib import Path
 import re,sys,json
 out=Path(sys.argv[1]); rows=[]
-for f in sorted(out.glob('descriptor-[01]-*.log')):
+for f in sorted(out.glob('fp16-[01]-*.log')):
     txt=f.read_text(errors='replace')
     stats=dict(re.findall(r'^ACO_STAT (.+?) = (.+)$',txt,re.M))
     rows.append({'case':f.stem, 'compile_ok':'ACO_COMPILE_ONLY_OK' in txt, 'stats':stats})

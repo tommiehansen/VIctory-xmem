@@ -1,7 +1,7 @@
-name: PRC older compute exact ACO
+name: PRC packed FP16 exact ACO
 on:
   push:
-    branches: ['prc/older-compute-aco-20261206']
+    branches: ['prc/fp16-packed-scale-aco-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -21,32 +21,42 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Require pinned exact production run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          url='https://api.github.com/repos/tommiehansen/VIctory-xmem/actions/runs/47602177480'
+          for i in range(60):
+              req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+              with urllib.request.urlopen(req,timeout=30) as f: r=json.load(f)
+              assert r['head_sha']=='f3e3a3d440f111eb33b7f6fe539b1ff7512fc3ac'
+              if r['status']=='completed':
+                  assert r['conclusion']=='success',r['conclusion']
+                  break
+              time.sleep(10)
+          else: raise RuntimeError('pinned production run did not finish in time')
+          PY
       - uses: actions/download-artifact@v4
         with:
-          name: descriptor-opt-63
+          name: fp16-scale-exact
           repository: tommiehansen/VIctory-xmem
-          run-id: 47601522965
+          run-id: 47602177480
           github-token: ${{ github.token }}
-          path: compute-input/descriptor0
-      - uses: actions/download-artifact@v4
-        with:
-          name: descriptor-opt-575
-          repository: tommiehansen/VIctory-xmem
-          run-id: 47601522965
-          github-token: ${{ github.token }}
-          path: compute-input/descriptor1
-      - name: Verify pinned descriptor exports
+          path: compute-input/fp16
+      - name: Verify pinned FP16 exports
         shell: bash
         run: |
           set -euxo pipefail
           mkdir -p offline-export
           for arm in 0 1; do
-            cp "$(find compute-input/descriptor$arm -name descriptor-pressure.dxil -print -quit)" "offline-export/descriptor-$arm.dxil"
-            log="$(find compute-input/descriptor$arm -name pressure.txt -print -quit)"
-            test "$(grep -c 'DESCRIPTOR_PRESSURE_EXACT .*oracle=exact' "$log")" -eq 6
-            cp "$log" "offline-export/descriptor-$arm-exact.txt"
+            cp "$(find compute-input/fp16 -name scale-chain-$arm.dxil -print -quit)" "offline-export/fp16-$arm.dxil"
           done
-          printf '%s\n' '606 716f22ef5a837617eb67c06ad9f4e62c21eaa933 47601522965' > offline-export/production-revision.txt
+          log="$(find compute-input/fp16 -name fp16.log -print -quit)"
+          test "$(grep -c 'PACKED_SCALE_CHAIN_EXACT arm=' "$log")" -eq 2
+          cp "$log" offline-export/fp16-exact.txt
+          printf '%s\n' '586 f3e3a3d440f111eb33b7f6fe539b1ff7512fc3ac 47602177480' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
@@ -119,5 +129,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: older-compute-aco-evidence
+          name: packed-fp16-aco-evidence
           path: offline-export/
