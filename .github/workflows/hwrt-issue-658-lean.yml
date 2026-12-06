@@ -1,0 +1,18 @@
+name: HWRT lean free regression
+on:
+  push:
+    branches:
+      - hwrt/issue-658-lean-free
+  workflow_dispatch:
+jobs:
+  lean:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib builder_lean -- --nocapture
+          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
