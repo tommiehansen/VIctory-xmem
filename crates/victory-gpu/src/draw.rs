@@ -2187,10 +2187,11 @@ impl State {
                 None
             };
             let mut direct_va = std::collections::BTreeMap::<u8, (u64, bool)>::new();
+            let mut direct_va_dummy = None;
             for u in &t.host.user_data {
                 if u.root == RootType::Other(victory_shader::emit::USER_DIRECT_ROOT_VA) {
                     if let std::collections::btree_map::Entry::Vacant(entry) = direct_va.entry(u.slot) {
-                        let Some(binding) = self.direct_root_va_binding(list, compute, u.slot) else {
+                        let Some(binding) = self.direct_root_va_binding(list, compute, u.slot, &mut direct_va_dummy) else {
                             return false;
                         };
                         entry.insert(binding);
@@ -2479,26 +2480,39 @@ impl State {
     /// VA offset. The descriptor and resource survive until list retirement.
     /// Any uncertain mapping, side copy or allocation failure uses ACO's
     /// original record-mode chunk path instead.
-    fn direct_root_va_binding(&mut self, list: &HostList, compute: bool, slot: u8) -> Option<(u64, bool)> {
+    fn direct_root_va_binding(&mut self, list: &HostList, compute: bool, slot: u8, dummy: &mut Option<u64>) -> Option<(u64, bool)> {
         let len = u64::from(victory_shader::emit::NATIVE_ROOT_SRV_BYTES);
         if compute
             && let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
             && address != 0 && address.is_multiple_of(16)
+            && address >= crate::um::SPACE.0 as u64
+            && address.checked_add(len).is_some_and(|end| end <= crate::um::SPACE.1 as u64)
             && !crate::um::cpu_ask(address, len, "direct root VA")
             && self.root_title_address(list, compute, slot, false) == address
             && let Some((buffer, offset)) = crate::um::mirror_at(address, len)
+            && offset == u64::from(victory_shader::emit::root_chunk_words(address)[1])
             && offset.checked_add(len).is_some_and(|end| end <= unsafe { buffer.GetDesc().Width })
             && let Some(gpu) = crate::um::gpu_at(address, len)
             && gpu == unsafe { buffer.GetGPUVirtualAddress() }.checked_add(offset)?
         {
             list.keep(&buffer);
+            #[cfg(feature = "diagnostics")]
+            {
+                static ACTIVATED: AtomicU64 = AtomicU64::new(0);
+                let n = ACTIVATED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() { tracing::info!(n, slot, address, "direct root VA admitted"); }
+            }
             return Some((gpu, true));
         }
         // Root descriptors cannot be null. The branch never accesses this
         // valid dummy when the original chunk-based path is selected.
-        let (buffer, offset, data) = list.scratch_at(len)?;
+        // All rejected slots in this binding use the same immutable dummy.
+        // Its scratch allocation remains live through list retirement.
+        if let Some(gpu) = *dummy { return Some((gpu, false)); }
+        let (gpu, data) = list.scratch(len)?;
         unsafe { data.write_bytes(0, len as usize); }
-        Some((unsafe { buffer.GetGPUVirtualAddress() }.checked_add(offset)?, false))
+        *dummy = Some(gpu);
+        Some((gpu, false))
     }
 
     fn native_root_srv(&mut self, list: &HostList, compute: bool, slot: u8) -> u32 {
@@ -6757,4 +6771,29 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated production root VA binder fallback"]
+fn direct_root_va_binder_fallback() {
+    let host = crate::host::host().expect("selected D3D12 host");
+    let list = host.new_list().unwrap();
+    let mut state = State::default();
+    state.compute = vec![Root::None, Root::View(0), Root::View(1), Root::View(u64::MAX - 15), Root::View(16)];
+    let mut dummy = None;
+    for slot in 0..5 {
+        let (gpu, direct) = state.direct_root_va_binding(&list, true, slot, &mut dummy).unwrap();
+        assert!(!direct);
+        assert_ne!(gpu, 0);
+        assert_eq!(Some(gpu), dummy);
+        assert_eq!(gpu % 16, 0);
+    }
+    let first = dummy.unwrap();
+    let mut other_dummy = None;
+    let (other, direct) = state.direct_root_va_binding(&list, true, 0, &mut other_dummy).unwrap();
+    assert!(!direct);
+    assert_ne!(first, other);
+    println!("DIRECT_ROOT_VA_BINDER_FALLBACK_EXACT rejected=5 shared_dummy=true");
 }
