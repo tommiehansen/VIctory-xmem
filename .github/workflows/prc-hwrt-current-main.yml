@@ -1,0 +1,24 @@
+name: PRC current-main HWRT integration
+on:
+  push:
+    branches: ['prc/hwrt-current-main-integration-20261206']
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  gpu:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-hle -p victory-gpu --all-targets --features victory-gpu/diagnostics
+      - run: cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt::freed::tests
+      - run: cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt::remap::tests
+      - run: cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt::tests
