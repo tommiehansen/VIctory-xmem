@@ -2379,7 +2379,7 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn private_copy_combine_test(on: Option<bool>) { PRIVATE_COPY_COMBINE_TEST.set(on); }
 #[cfg(test)]
-pub(crate) static PRIVATE_COPY_COMBINED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PRIVATE_COPY_COMBINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn private_copy_combine() -> bool {
     #[cfg(test)]
