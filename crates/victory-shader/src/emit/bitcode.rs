@@ -790,6 +790,34 @@ impl Module {
         live
     }
 
+    /// Drop unused scalar computations and explicitly identified immutable
+    /// user-data reads. All other calls and memory operations remain roots.
+    pub(crate) fn prune_user_reads(&mut self, reads: &[V]) -> Vec<bool> {
+        let read_ids: std::collections::HashSet<_> = reads.iter().filter_map(|v|
+            if let V::Inst(i) = *v { Some(i) } else { None }).collect();
+        let mut live = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        let root = |i: u32| !read_ids.contains(&i) && !matches!(&self.insts[i as usize].op,
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..));
+        for b in &self.blocks {
+            work.extend(b.body.iter().copied().filter(|&i| root(i)));
+            if let Some(Term::CondBr(V::Inst(i), ..)) = b.term { work.push(i); }
+        }
+        while let Some(i) = work.pop() {
+            if std::mem::replace(&mut live[i as usize], true) { continue; }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(i) = v { work.push(i); }
+            });
+        }
+        for b in &mut self.blocks {
+            b.body.retain(|&i| live[i as usize]);
+            b.phis.retain(|&i| live[i as usize]);
+        }
+        reads.iter().map(|v| match *v {
+            V::Inst(i) => live[i as usize], _ => true,
+        }).collect()
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
