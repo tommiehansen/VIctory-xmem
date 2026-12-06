@@ -73,6 +73,9 @@ pub(crate) struct Shader {
     pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Diagnostic-only recorded dispatches, groups, indirect calls and max commands.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    wave32_counts: [std::sync::atomic::AtomicU64; 4],
 }
 
 impl std::fmt::Debug for Shader {
@@ -139,6 +142,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(all(windows, feature = "diagnostics"))]
+                wave32_counts: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
             })
         })
         .clone()
@@ -157,6 +162,8 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    #[cfg(feature = "diagnostics")]
+    guest_wave: Option<u32>,
 }
 
 #[cfg(windows)]
@@ -209,6 +216,80 @@ impl Shader {
     }
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+fn wave32_census_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+impl Shader {
+    pub(crate) fn note_wave32_direct(&self, groups: [u32; 3]) {
+        if !wave32_census_enabled() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let groups = groups.into_iter().map(u64::from).fold(1u64, u64::saturating_mul);
+        self.wave32_counts[0].fetch_add(1, Relaxed);
+        self.wave32_counts[1].fetch_add(groups, Relaxed);
+    }
+
+    pub(crate) fn note_wave32_indirect(&self, max: u32) {
+        if !wave32_census_enabled() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.wave32_counts[2].fetch_add(1, Relaxed);
+        self.wave32_counts[3].fetch_add(u64::from(max), Relaxed);
+    }
+}
+
+// PSV0 runtime info: required min/max wave width, not an actual GPU counter.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn required_wave(psv: &[u8]) -> Option<u32> {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(psv.get(at..at + 4)?.try_into().ok()?))
+    };
+    if word(0)? < 24 {
+        return None;
+    }
+    let (min, max) = (word(20)?, word(24)?);
+    (min == max && matches!(min, 32 | 64)).then_some(min)
+}
+
+/// Snapshot the existing shader table, including cache hits. Counts are recorded
+/// commands, not GPU completions; indirect max is only a bound, not a count.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn write_wave32_census(path: &std::path::Path) {
+    if !wave32_census_enabled() {
+        return;
+    }
+    use std::{fmt::Write, sync::atomic::Ordering::Relaxed};
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shaders) = shaders.as_ref() else { return };
+    let mut rows = Vec::new();
+    for shader in shaders.values().filter(|s| s.stage == "compute") {
+        let translated = shader.translated.get().and_then(Option::as_ref);
+        let guest = translated.and_then(|t| t.guest_wave).unwrap_or(0);
+        let required = translated
+            .and_then(|t| victory_shader::Container::parse(&t.host.dxil).ok())
+            .and_then(|c| c.part(victory_shader::FourCC(*b"PSV0"))
+                .and_then(|p| required_wave(p.data)))
+            .unwrap_or(0);
+        let counts = shader.wave32_counts.each_ref().map(|n| n.load(Relaxed));
+        rows.push((shader.hash.as_str(), guest, required, counts));
+    }
+    rows.sort_unstable_by_key(|r| r.0);
+    let mut csv = String::from("hash,guest_wave,required_host_wave,recorded_direct_dispatches,recorded_direct_workgroups,recorded_indirect_calls,indirect_max_commands\n");
+    for (hash, guest, required, [direct, groups, indirect, max]) in rows {
+        let _ = writeln!(csv, "{hash},{guest},{required},{direct},{groups},{indirect},{max}");
+    }
+    drop(shaders);
+    if let Err(e) = std::fs::write(path, csv) {
+        tracing::warn!(error = %e, "Wave32 census not written");
+    }
+}
+
 #[cfg(windows)]
 impl Shader {}
 
@@ -231,6 +312,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    #[cfg(feature = "diagnostics")]
+    let guest_wave = programs.iter().find(|p| p.stage == HwStage::Cs)
+        .map(|p| if p.wave64 { 64 } else { 32 });
     let used = programs
         .into_iter()
         .find(|p| {
@@ -249,6 +333,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        #[cfg(feature = "diagnostics")]
+        guest_wave,
     })
 }
 
@@ -1056,10 +1142,29 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+    #[cfg(feature = "diagnostics")]
+    if let Some(path) = std::env::var_os("VICTORY_WAVE32_CENSUS_FILE") {
+        write_wave32_census(std::path::Path::new(&path));
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn wave32_census_psv() {
+        let mut psv = [0u8; 52];
+        psv[0..4].copy_from_slice(&48u32.to_le_bytes());
+        for width in [32u32, 64] {
+            psv[20..24].copy_from_slice(&width.to_le_bytes());
+            psv[24..28].copy_from_slice(&width.to_le_bytes());
+            assert_eq!(super::required_wave(&psv), Some(width));
+        }
+        psv[20..24].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(super::required_wave(&psv), None);
+        assert_eq!(super::required_wave(&psv[..24]), None);
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

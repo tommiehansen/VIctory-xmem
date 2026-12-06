@@ -4525,6 +4525,10 @@ impl State {
         self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
+        if let Some(stage) = p.stages.first() {
+            stage.shader.note_wave32_direct([x, y, z]);
+        }
+        #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
         if let Some((seq, written)) = probed {
@@ -5969,6 +5973,10 @@ impl State {
             );
         }
         if kind == DISPATCH {
+            #[cfg(feature = "diagnostics")]
+            if let Some(stage) = p.stages.first() {
+                stage.shader.note_wave32_indirect(max);
+            }
             self.buffers_written();
             #[cfg(feature = "diagnostics")]
             self.follow(list, true, "after");
