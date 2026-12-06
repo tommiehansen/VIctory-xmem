@@ -9,10 +9,12 @@ use crate::shadow::Shadow;
 use crate::semantic_heap::HeapProof;
 use crate::semantic_memory::Span;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::{Interface,IUnknown};
 use std::sync::{Arc,Mutex,OnceLock};
 
 pub(crate) struct Replica {
     pub(crate) shadow:Arc<Shadow>,
+    identity:IUnknown,
     diagnostic:bool,
     pub(crate) proof:HeapProof,
 }
@@ -38,8 +40,9 @@ pub(crate) unsafe fn admit(
     }
     // SAFETY: caller provides a live resource.
     if unsafe { buffer.GetDesc() }.Width < span.len() as u64 { return None; }
+    let identity=buffer.cast::<IUnknown>().ok()?;
     let proof=crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic)?;
-    assert!(REPLICA.set(Replica{shadow:Arc::new(Shadow::semantic_replica(buffer,span)),proof,diagnostic}).is_ok(),"semantic replica published twice");
+    assert!(REPLICA.set(Replica{shadow:Arc::new(Shadow::semantic_replica(buffer,span)),identity,proof,diagnostic}).is_ok(),"semantic replica published twice");
     REPLICA.get()
 }
 
@@ -83,6 +86,10 @@ pub(crate) fn reject_legacy_overlap(start:u64,len:u64) {
 }
 
 pub(crate) fn admitted()->bool {REPLICA.get().is_some()}
+
+pub(crate) fn is_resource(object:&IUnknown)->bool {
+    REPLICA.get().is_some_and(|r|r.identity==*object)
+}
 
 pub(crate) fn diagnostic()->bool {
     REPLICA.get().is_some_and(|r|r.diagnostic)
@@ -187,6 +194,12 @@ fn dr15_graphics_replica_warp_exact() {
     expected[2048..3072].copy_from_slice(&gpu_seed);
     // Deferred consumer uses bytes as announced, not later source changes.
     title.fill(0xff);
+    // An unrelated internal synchronous submission must not consume the
+    // newer pending event revision ahead of the earlier title consumer.
+    drop(_submission);
+    let unrelated=host.new_list().expect("unrelated host list");
+    unrelated.close();host.execute(&[&unrelated]);
+    let _submission=host.submitted.lock().unwrap_or_else(|e|e.into_inner());
     let early_back=host.read_back_buffer(N as u64).expect("earlier consumer readback");
     let early=events::with_submission_boundary(early_boundary,||host.card_before()).expect("earlier event update");
     let (ea,el)=host.make_prelude().expect("earlier consumer list");

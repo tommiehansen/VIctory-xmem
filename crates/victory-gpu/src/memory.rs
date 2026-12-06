@@ -1842,6 +1842,9 @@ pub(crate) fn ready(
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
+    // Dynamic shader addresses can reach any admitted directory page,
+    // even when a particular root binding did not name the replica.
+    if crate::host::semantic_feed::admitted(){list.mark_semantic_use();}
     let first_read = list.first_use(READ);
     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);

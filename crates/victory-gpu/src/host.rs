@@ -2416,6 +2416,9 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// This list can consume the persistent semantic replica. Independent
+    /// internal host work must not advance its title event version.
+    semantic_uses:bool,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -2515,10 +2518,13 @@ impl Deferred {
         if crate::semantic_observer::graphics_on() && !shadow.fed() && self.semantic_audit_reads.len()<4096 {
             self.semantic_audit_reads.insert((address,len));
         }
-        if shadow.fed() && !semantic_feed::diagnostic() {
-            semantic_feed::read_proof(address,len,false);
-            self.hold_placed(shadow.clone());
-            return;
+        if shadow.fed() {
+            self.semantic_uses=true;
+            if !semantic_feed::diagnostic() {
+                semantic_feed::read_proof(address,len,false);
+                self.hold_placed(shadow.clone());
+                return;
+            }
         }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if !self.refreshed.insert(key) {
@@ -4748,7 +4754,11 @@ impl Host {
         // up ahead of the lists.
         #[cfg(feature = "diagnostics")]
         crate::semantic_observer::audit_submission_boundary();
-        let card = self.card_before();
+        // Only a consumer of the semantic resource advances its original
+        // title boundary. In particular, unrelated synchronous host work
+        // must not drain later events ahead of a queued title submission.
+        let semantic=semantic_feed::admitted() && runs.iter().any(|list|list.deferred().semantic_uses);
+        let card=self.card_before_events(if semantic {semantic_feed::prepare(self)}else{None});
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6485,8 +6495,14 @@ impl HostList {
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
+            let mut d=self.deferred();
+            if semantic_feed::is_resource(&object) {d.semantic_uses=true;}
+            d.kept.push(object);
         }
+    }
+
+    pub(crate) fn mark_semantic_use(&self) {
+        self.deferred().semantic_uses=true;
     }
 
     /// Whether this is the first time since the reset that the list asks
