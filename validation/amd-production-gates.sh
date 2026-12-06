@@ -4,10 +4,10 @@ set -euo pipefail
 repo="${1:-.}"
 out="${2:-amd-production-evidence}"
 blocks="${3:-8}"
-gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,fp16}"
+gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,fp16,mapping}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
-  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
 done
 gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
@@ -154,6 +154,27 @@ checkout fp16 b289e55e61de3f7f22f2e11793b704788b2d7b19
   done
   grep -q 'test result: ok. 1 passed' "$out/586.log"
   grep 'PACKED_FP16_EXACT op=' "$out/586.log" > "$out/586-correctness.txt"
+)
+fi
+if gate_enabled mapping; then
+checkout mapping 62e9f08e59edda437335b8bb58d818ad7bae8218
+(
+  cd "$tmp/mapping"
+  cargo test --locked --release -p victory-hle xmem_page_run_production_binding_exact --no-run
+  for ((b=0;b<blocks;b++)); do
+    if ((b%2==0)); then order=(0 1 1 0); else order=(1 0 0 1); fi
+    for i in 0 1 2 3; do
+      arm="${order[$i]}"
+      log="$out/651-$b-$i-$arm.log"
+      VICTORY_BATCH_MAPPING_VIEWS="$arm" cargo test --locked --release -p victory-hle xmem_page_run_production_binding_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
+      if [[ "$arm" == 1 ]]; then mode=true; runs=8; else mode=false; runs=0; fi
+      for n in 1 4 16 64 256; do
+        test "$(grep -c "XMEM_BIND_EXACT pages=$n batch=$mode ns=" "$log")" -eq 1
+      done
+      test "$(grep -c "XMEM_BIND_ACTIVATION batch=$mode runs=$runs" "$log")" -eq 1
+      grep -q 'test result: ok. 1 passed' "$log"
+    done
+  done
 )
 fi
 echo "Selected tests passed their configured checks. Review paired cost and the recorded device/driver before interpreting performance."
