@@ -1,0 +1,16 @@
+name: DR XIV direct placed readback regions
+on:
+  push:
+    branches: ['btd/dr14-direct-readback-regions-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib direct_readback_region_requires_complete_footprint -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib direct_readback_requires_exact_unpadded_span -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib direct_texture_array_plane0_bounds -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib direct_texture_source_requires_disjoint_exact_span -- --nocapture

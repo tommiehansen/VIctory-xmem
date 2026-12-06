@@ -723,6 +723,20 @@ impl PlacedFootprint {
         Some(source)
     }
 
+    /// Describe a footprint that receives the entire selected color box.
+    /// No unwritten texels or partial blocks may be landed from staging.
+    #[cfg(windows)]
+    pub(crate) fn direct_readback_region_desc(&self, source: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+        sub: u32, region: [u32;6]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+        let [left,top,front,right,bottom,back] = region;
+        if front != 0 || back != 1
+            || right.checked_sub(left) != Some(self.width)
+            || bottom.checked_sub(top) != Some(self.height) { return None; }
+        // The inverse of an exact upload of the entire footprint into the
+        // selected rectangle. Reuse its mip, format and block proof.
+        self.direct_region_desc(source, sub, [left,top,0], None)
+    }
+
     /// A full, single-plane color subresource replacement. Restrict the
     /// proof to uncompressed formats with known element size and PC layout.
     #[cfg(windows)]
@@ -4553,6 +4567,30 @@ mod tests {
         assert!(bc.direct_region_desc(&target,0,[2,4,0],None).is_none());
         assert!(bc.direct_region_desc(&target,0,[4,4,0],Some([0,0,0,7,8,1])).is_none());
         assert!(src.direct_region_desc(&target,0,[0,0,0],None).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_readback_region_requires_complete_footprint() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT,DXGI_SAMPLE_DESC};
+        let source = D3D12_RESOURCE_DESC { Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width:2048,Height:2048,DepthOrArraySize:6,MipLevels:2,Format:DXGI_FORMAT(28),
+            SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},..Default::default() };
+        let dst = PlacedFootprint {offset:512,format:28,width:256,height:256,depth:1,row_pitch:1024};
+        let region = [128,256,0,384,512,1];
+        for sub in [0,1,2,11] {
+            let desc = dst.direct_readback_region_desc(&source,sub,region).unwrap();
+            assert_eq!((desc.Width,desc.Height,desc.MipLevels,desc.DepthOrArraySize),(256,256,1,1));
+        }
+        assert!(dst.direct_readback_region_desc(&source,12,region).is_none());
+        assert!(dst.direct_readback_region_desc(&source,0,[128,256,0,383,512,1]).is_none());
+        assert!(dst.direct_readback_region_desc(&source,0,[2000,0,0,2256,256,1]).is_none());
+        assert!(dst.direct_readback_region_desc(&source,0,[128,256,1,384,512,2]).is_none());
+        let bc_source = D3D12_RESOURCE_DESC {Format:DXGI_FORMAT(77),..source};
+        let bc = PlacedFootprint {format:77,..dst};
+        assert!(bc.direct_readback_region_desc(&bc_source,0,[4,4,0,260,260,1]).is_some());
+        assert!(bc.direct_readback_region_desc(&bc_source,0,[2,4,0,258,260,1]).is_none());
     }
 
     #[cfg(windows)]

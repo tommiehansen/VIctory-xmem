@@ -1412,6 +1412,9 @@ fn read_back(
         .ok_or("a destination outside its buffer")?;
     let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
         .ok_or("no host texture subresource")?;
+    let private_source_span = if texture.private_copy_target() && crate::resource::twin(src.resource).is_none() {
+        crate::resource::texture_copy_span(src.resource)
+    } else { None };
     let texture = &texture.texture;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1420,7 +1423,8 @@ fn read_back(
         crate::texture::upload(list, src.resource, texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
-    if source_box.is_null()&&list.texture_to_placed(data as usize,bytes,texture,src_sub,&dst.footprint){
+    if list.texture_to_placed(data as usize,bytes,texture,src_sub,&dst.footprint,
+        unsafe {source_box.as_ref()}.copied(),private_source_span){
         return Ok(());
     }
     let (buffer, offset) = list.texture_readback(host, size).ok_or("no read-back buffer")?;

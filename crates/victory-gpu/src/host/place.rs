@@ -451,6 +451,7 @@ impl HostList {
     pub(crate) fn texture_to_placed(
         &self, dst:usize, len:u64, texture:&ID3D12Resource, sub:u32,
         guest:&crate::resource::PlacedFootprint,
+        source_box:Option<[u32;6]>, private_source_span:Option<(u64,u64)>,
     )->bool{
         if !direct_readback_enabled(){return false;}
         // Older CPU landings in this list could otherwise overwrite
@@ -459,14 +460,22 @@ impl HostList {
         let Some(host)=host() else{return false;};
         let desc=unsafe{texture.GetDesc()};
         if desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||desc.SampleDesc.Count!=1
-            ||desc.DepthOrArraySize!=1||sub>=u32::from(desc.MipLevels){return false;}
+            ||!direct_texture_plane0_subresource(desc.MipLevels,desc.DepthOrArraySize,sub){return false;}
+        // Preserve the original single-layer whole-copy route. Expanded
+        // admission requires a private source and disjoint guest span.
+        let expanded = source_box.is_some() || desc.DepthOrArraySize != 1;
+        if expanded && private_source_span.is_none() { return false; }
+        let (footprint_desc, footprint_sub) = if let Some(region) = source_box {
+            let Some(region_desc) = guest.direct_readback_region_desc(&desc,sub,region) else {return false;};
+            (region_desc,0)
+        } else { (desc,sub) };
         let mut footprint=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut rows=0u32;
         let mut row=0u64;
         let mut total=0u64;
-        unsafe{host.device.GetCopyableFootprints(&desc,sub,1,0,Some(&mut footprint),
+        unsafe{host.device.GetCopyableFootprints(&footprint_desc,footprint_sub,1,0,Some(&mut footprint),
             Some(&mut rows),Some(&mut row),Some(&mut total));}
-        // No row repacking, partial box or unrepresentable padded span.
+        // No row repacking, partially written footprint or padded span.
         if !guest.exact_host_copy(&footprint.Footprint)
             ||!direct_readback_span(row,rows,footprint.Footprint.RowPitch,len,total)
             ||!crate::um::placeable(dst as u64,len){return false;}
@@ -475,6 +484,8 @@ impl HostList {
         if !offset.is_multiple_of(512)||offset.checked_add(len).is_none_or(|end|end>to.width()){
             return false;
         }
+        if expanded && !private_source_span.is_some_and(|span|
+            direct_source_span(dst as u64,len,offset,to.width(),span)) {return false;}
         footprint.Offset=offset;
         // Hold both the buffer and its opened heap until retirement;
         // refresh on an in-place shadow is a lease, not an upload.
@@ -493,7 +504,8 @@ impl HostList {
         // COPY_SOURCE state is established by the caller.
         unsafe{
             wait_for_all(host,&self.list);
-            self.list.CopyTextureRegion(&target,0,0,0,&from,None);
+            let region = source_box.as_ref().map(|b| (b as *const [u32;6]).cast::<D3D12_BOX>());
+            self.list.CopyTextureRegion(&target,0,0,0,&from,region);
             wait_for_all(host,&self.list);
         }
         to.gpu_writes(self,dst as u64,len);
