@@ -848,6 +848,65 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
+// Root mutations need no host command between them. Keep their order,
+// including CPU-ownership requests, but translate a consecutive run with
+// one host-list lookup and state lock. No run crosses a cancellation check,
+// chunk boundary, draw, dispatch, barrier or any other observing command.
+#[inline]
+fn root_mutation(op:u64)->bool {
+    op==COMPUTE_CONSTANTS || op==GRAPHICS_CONSTANTS ||
+    op==Plain::COMPUTE_CONSTANT as u64 || op==Plain::GRAPHICS_CONSTANT as u64 ||
+    op==Plain::COMPUTE_TABLE as u64 || op==Plain::GRAPHICS_TABLE as u64 ||
+    op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64
+}
+
+fn root_run_end(stream:&[u64], mut end:usize, max_more:u64)->(usize,u64) {
+    let mut more=0;
+    while more<max_more && end<stream.len() && root_mutation(stream[end]&0xffff) {
+        end+=1+(stream[end]>>16) as usize;
+        more+=1;
+    }
+    (end,more)
+}
+
+fn apply_root_run(state:&mut crate::draw::State, mut words:&[u64]) {
+    while !words.is_empty() {
+        let op=words[0]&0xffff;
+        let len=(words[0]>>16) as usize;
+        let w=&words[1..1+len];
+        words=&words[1+len..];
+        if op==COMPUTE_CONSTANTS || op==GRAPHICS_CONSTANTS {
+            let count=w[1] as usize;
+            // SAFETY: packed u32 values were copied into aligned stream
+            // words by constants(); the count is bounded by the payload.
+            assert!(count<=w[2..].len()*2);
+            let values=unsafe{std::slice::from_raw_parts(w[2..].as_ptr().cast::<u32>(),count)};
+            state.set_constants(op==COMPUTE_CONSTANTS,w[0] as u32,values,(w[0]>>32) as u32);
+        } else if op==Plain::COMPUTE_CONSTANT as u64 || op==Plain::GRAPHICS_CONSTANT as u64 {
+            let compute=op==Plain::COMPUTE_CONSTANT as u64;
+            // Collapse sequential DWORD writes to one mutation without
+            // filling holes or moving a write across another root command.
+            let (slot,offset)=(w[0] as u32,w[2] as u32);
+            let mut values=[0u32;64];
+            values[0]=w[1] as u32;
+            let mut n=1;
+            while n<values.len() && !words.is_empty()
+                && words[0]==(op|3<<16) && words[1] as u32==slot
+                && offset.checked_add(n as u32)==Some(words[3] as u32) {
+                values[n]=words[2] as u32;
+                n+=1;
+                words=&words[4..];
+            }
+            state.set_constants(compute,slot,&values[..n],offset);
+        } else if op==Plain::COMPUTE_TABLE as u64 || op==Plain::GRAPHICS_TABLE as u64 {
+            state.set_table(op==Plain::COMPUTE_TABLE as u64,w[0] as u32,w[1]);
+        } else {
+            debug_assert!(op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64);
+            state.set_view(op==Plain::COMPUTE_VIEW as u64,w[0] as u32,w[1]);
+        }
+    }
+}
+
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
@@ -869,6 +928,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        // A singleton keeps the old path. Diagnostics retain per-call
+        // attribution. The next cancellation observation remains exact.
+        if !cfg!(feature="diagnostics") && root_mutation(op)
+            && i<stream.len() && calls%64!=63 && root_mutation(stream[i]&0xffff) {
+            let max_more=63-calls%64;
+            let (end,more)=root_run_end(stream,i,max_more);
+            if more!=0 {
+                super::with_state(list,|_,state|apply_root_run(state,&stream[i-1-len..end]));
+                i=end;
+                calls+=more;
+                continue;
+            }
         }
         if run_plain(op, list, w) {
             continue;
@@ -1066,6 +1138,39 @@ mod tests {
                 "slot {slot} is written down and not there"
             );
         }
+    }
+
+    #[test]
+    fn root_command_runs_preserve_exact_mutations_and_boundaries() {
+        let g=Plain::GRAPHICS_CONSTANT as u64|3<<16;
+        let c=Plain::COMPUTE_CONSTANT as u64|3<<16;
+        let words=[g,2,7,0,g,2,8,1,g,2,9,2,c,2,11,5,
+            g,2,12,1,GRAPHICS_CONSTANTS|4<<16,2|4<<32,3,14|15<<32,16,
+            Plain::DRAW as u64|4<<16,1,1,0,0,g,2,99,0];
+        let (end,count)=root_run_end(&words,0,63);
+        assert_eq!((end,count),(25,6));
+        assert_eq!(root_run_end(&words,0,2),(8,2));
+        let mut batch=crate::draw::State::default();
+        apply_root_run(&mut batch,&words[..end]);
+        let mut reference=crate::draw::State::default();
+        reference.set_constants(false,2,&[7],0);
+        reference.set_constants(false,2,&[8],1);
+        reference.set_constants(false,2,&[9],2);
+        reference.set_constants(true,2,&[11],5);
+        reference.set_constants(false,2,&[12],1);
+        reference.set_constants(false,2,&[14,15,16],4);
+        assert_eq!(batch.test_root_snapshot(),reference.test_root_snapshot());
+        // More than one stack packet, with a gap and an overwrite.
+        let mut repeated=Vec::new();
+        for i in 0..130u64 { repeated.extend([g,3,i,i]); }
+        repeated.extend([g,3,999,1]);
+        let mut state=crate::draw::State::default();
+        apply_root_run(&mut state,&repeated);
+        let mut expected=crate::draw::State::default();
+        expected.set_constants(false,3,&(0..130u32).collect::<Vec<_>>(),0);
+        expected.set_constants(false,3,&[999],1);
+        assert_eq!(state.test_root_snapshot(),expected.test_root_snapshot());
+        println!("DR14_ROOT_COMMAND_BATCH_EXACT calls=6 lock_runs=1");
     }
 
     /// Arguments come out of a stream as they went in.

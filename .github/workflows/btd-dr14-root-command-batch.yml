@@ -1,0 +1,15 @@
+name: DR XIV root command batch
+on:
+  push:
+    branches: ['btd/dr14-root-command-batch-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib root_command_runs_preserve_exact_mutations_and_boundaries -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib list::thin::tests -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib root_table_publication_requires_recording_epoch_and_mutations -- --nocapture
