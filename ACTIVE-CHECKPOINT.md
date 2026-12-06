@@ -31,15 +31,15 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Permanent ledger PHASES-8-10.md (this branch); PR-COMPLETION.md and PERFORMANCE-QUALIFICATION.md (tracking/pr-completion).
  
 ## PRC 50/40/10 — next
-- Frame 50%: #716 delivered, #703 prerequisite. Card span 3c63c59 CI47712266727 passed; fallback neutral, simulated bulk only. Prove real activation/operation count; qualify isolated Card Fill Runs 59e5d21. Adjacent upload needs timing; Direct Regions minimal placement closure. Snapshot sparse +1.75% connector blocked. AMD UM parked.
-- ABI/shader 40%: Mutation 6bbd1d8 CI47712018361 all medians -20.59..-98.26%; real host bind/dispatch and fallback gate. Root batching 990dca7 singleton +13.28%; color repeated +35.30%, mixed +20.51%; redesign or park, no identical reruns. Native Projection regressions, Root Table elapsed; qualify independent Buffer Binding 0288d02, ordinary depth and remaining handoffs.
-- Delivery 10%: #710/#712/#715/#716 delivered; #710 RX7800XT evidence added. Prioritize independent delivery. #574 await BTD repair; validate exact pin, update existing PR, notify Milkhaus-tech after verified benefit. See PRC ledger 5259995. PR-FORMAT.md mandatory. Resume 9bdbe3c. HWRT/DR XV/#313 excluded.
+- Frame 50%: P0 #608 return to Draft, diagnose sparse admission/cost and fix; P1 #356 actual pressure test with telemetry, no AMD UM reopening. Card span 3c63c59 fallback neutral, prove activation; qualify Card Fill Runs 59e5d21. Adjacent upload timing, Direct Regions placement, Snapshot connector block remain.
+- ABI/shader 40%: Mutation 6bbd1d8 -20.59..-98.26%; real host bind/fallback gate. Root batching singleton +13.28%, color repeated +35.30%/mixed +20.51%: redesign or park. Native Projection regressions, Root Table elapsed. Qualify Buffer Binding 0288d02, ordinary depth, #582 actual mappings and remaining handoffs.
+- Delivery 10%: #710/#712/#715/#716 delivered (#716 depends #703). #586 document new RX9060XT result, keep Draft. #574 await BTD repair; validate/update existing PR, notify Milkhaus-tech after benefit. External follow-ups: PRC ledger dd949b8. Resume 9bdbe3c. PR-FORMAT.md mandatory; HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
 - 6e73ffe: depth cb03b96, card runs 64c0121, buffer binding 0288d02 CI47712423047 passed/handed off. Card isolated 59e5d21 PRC qualifies; no push CI yet. 80/15/5; HWRT/DR XV/#313 excluded.
 - ABI: independent high-impact render/dispatch savings; exact identities/mutation/lifetime, no new caches. Minimal dependency maps, no duplicate CI.
 - Ownership: whole transfers/waits with ownership proof, preserve fallback; no unsafe aliases/writer reuse.
-- Shader 15%: mandatory #574 repair now. RX9060XT ABBA -2.38% avg FPS, unknown activation. Census actual coverage/width, final ISA/occupancy and selective profitability; exact semantics, draft/off. Hand improved pin to PRC; PRC validates, updates existing PR and notifies Milkhaus-tech only after verified benefit.
+- Shader 15%: mandatory #574 repair now. RX9060XT ABBA -2.38% avg FPS, unknown activation. Census actual coverage/width, final ISA/occupancy and selective profitability; exact semantics, draft/off. Hand improved pin to PRC; PRC validates, updates PR and notifies tester after benefit. Then #467 activation census (merged, 109426 unchanged pipelines); coordinate existing PRC shader work.
 
 ## Outstanding evidence (not hardware-only promotion blockers)
 Actual title activation, integrated frame acceleration and physical AMD elapsed remain unproven for new candidates. Preserve scoped #692 evidence and prior negatives; no static ISA/WARP to FPS inference. Target 16.67ms frame budget. 
