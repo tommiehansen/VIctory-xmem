@@ -1408,3 +1408,34 @@ Refine DR XII, not additional competing projects. Retain A/B/C 45/35/20 overall 
 - Existing physical runner cee16561bea9eff91b793ea11ceb382051bd4b40 adds compute_wait and smem_wave; CI 47640331099 shell validation passed. Runtime-specific doc da59ff07a727a6b19e6816ea005cca12302a1265. Compute wait measures queue timestamp span of dependent chain on CPU-visible L0 buffer, not isolated physical barrier latency or device-local title behavior. Actual physical results unavailable. #653 no new tester result; no duplicate request; full substage isolation still pending. Existing #604/#574/#630/#656/#660/#670/#601/#617 gates preserved; no unchanged physical fixture recompiles or #664/#670 loops.
 - Automation lookup: peek confirms 6b14b73a69e081918f39fe281a0b0bbb enabled hourly; get returns HTTP404 action not found, not task deletion. Last run fb0265dc-d29c-832e-b4c0-2416fdf2588e scheduled 10:16:38Z, recorded start 10:02:06Z/end 10:02:45Z; #356 reporting, not a new qualified launch. Existing discovery-trigger file mechanism retained; no direct dispatch connector. Native fallback evaluated in validation doc: default-branch scheduler requirement, pinned orchestration, shared concurrency group, read-only build, trusted separate registration with scoped tracking-branch write. No default branch edits, no duplicate schedule, no artificial revision. Full unattended launch→qualification→registration→dedup cycle unproven; no pending legitimate new route at checkpoint.
 - Inventory verified 62 open/41 ready/21 draft. Seven conflicts #402/#429/#452/#595/#602/#633/#634; foundation order preserved. Ten parked mechanisms #402 residual/#584/#585/#586/#595/#598/#618/#648/#650/#652 unchanged. No promotion without demonstrated scope-relevant benefit, no upstream merges/force-push/other contributors' or BTD development branch edits. All original 33 tracks, six Phase 13 workstreams, three architecture projects, DR requirements and ownership boundaries retained.
+
+
+## TL mandatory public PR format — 2026-12-06
+
+User directive: every current and future PR must begin with these four exact level-two headings in this exact order, with no preceding text:
+
+```markdown
+## Why
+
+<Concise problem, motivation and summary.>
+
+## What changes
+
+<Concise implementation summary.>
+
+## Benchmark results
+
+<Relevant benchmark table with measured before/after, units, paired delta, scope and CI/evidence links. Use N/A for non-performance changes or Awaiting results where actual measurements are unavailable.>
+
+## Why this should be merged
+
+<Concise maintainer-facing merge rationale, including explicit hold/draft/negative disposition where applicable.>
+
+---
+
+<Follow-up measurements, detailed validation, compatibility, dependencies, reproduction instructions and historical evidence.>
+```
+
+All titles use the old human-readable format `Type: Scope - Description` or `Type: Description` if no scope is needed, with uppercase first letter of each component, preserving acronyms. Example exactly: `Perf: Texture - Stream Large BC tile bands into mapped staging`. Never use conventional-commit parentheses in PR titles (e.g. perf(texture): ...). Maintain the four-section summary as results change; put the current meaningful positive OR negative benchmark table at the top, and retain prior evidence below the separator. Do not equate correctness or compilation with performance. No internal role names or handover instructions in public text. This format is mandatory for BTD initial publication and PRC ongoing completion, including all future follow-ups. No code, state, ownership or benchmark acceptance change.
+
+TL standardized titles and descriptions of all 62 currently open user-authored upstream PRs, preserving existing validation and historical evidence. Draft/ready states unchanged. The mandatory CI performance gate remains in force. Correctness/docs/tooling PRs may use N/A; performance candidates lacking relevant measurements use Awaiting results and remain unqualified. Recheck format on every discovery and publication update.
