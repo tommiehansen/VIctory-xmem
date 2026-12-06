@@ -207,7 +207,7 @@ impl HostList {
     /// Must be outside render pass/predication on the host's own list.
     /// Any following D3D12 dispatch must fully rebind its original state.
     #[allow(dead_code)]
-    pub(crate) unsafe fn record_vk_compute(&self,words:&[u32],bindings:&[Binding<'_>],
+    pub(crate) unsafe fn record_vk_compute(&self,words:&Arc<[u32]>,bindings:&[Binding<'_>],
         root:&[u8],groups:[u32;3])->Result<bool,HRESULT>{
         static ON:OnceLock<bool>=OnceLock::new();
         if !*ON.get_or_init(||std::env::var_os("VICTORY_VK_HOST_COMPUTE").is_some_and(|v|v=="1")){
@@ -226,7 +226,7 @@ impl HostList {
             if ranges[..i].iter().any(|b|a.handle==b.handle
                 && a.offset<b.offset+b.bytes && b.offset<a.offset+a.bytes){return Ok(false);}
         }
-        let Ok(dispatch)= (unsafe{interop.domain.prepare(words,&ranges,root,groups)}) else{return Ok(false);};
+        let Ok(dispatch)= (unsafe{interop.domain.prepare_shared_words(words,&ranges,root,groups)}) else{return Ok(false);};
         let resources=bindings.iter().map(|b|b.resource.clone()).collect();
         let owner=interop.owner.clone();
         let mut command=0;

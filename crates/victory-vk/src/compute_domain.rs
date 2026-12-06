@@ -107,6 +107,7 @@ pub mod borrowed {
 
     struct Pipeline {
         inner:ComputePipeline,
+        source:Option<Arc<[u32]>>,
         idle:Mutex<Vec<(vk::DescriptorPool,vk::DescriptorSet)>>,
         live:Mutex<Vec<Weak<DescriptorLease>>>,
         _owner:Arc<Handles>,
@@ -196,11 +197,26 @@ pub mod borrowed {
         pub unsafe fn prepare(&mut self,words:&[u32],ranges:&[BufferRange],
             root:&[u8],groups:[u32;3])->Result<PreparedDispatch>
         {
+            let (reuse,share)=Self::descriptor_policy();
+            unsafe{self.prepare_with_policy(words,ranges,root,groups,reuse,share)}
+        }
+
+        fn descriptor_policy()->(bool,bool){
             static REUSE:OnceLock<bool>=OnceLock::new();
             let reuse=*REUSE.get_or_init(||std::env::var("VICTORY_VK_DESCRIPTOR_REUSE").as_deref()!=Ok("0"));
             static SHARE:OnceLock<bool>=OnceLock::new();
             let share=*SHARE.get_or_init(||std::env::var("VICTORY_VK_DESCRIPTOR_SHARE").as_deref()==Ok("1"));
-            unsafe{self.prepare_with_policy(words,ranges,root,groups,reuse,share)}
+            (reuse,share)
+        }
+
+        /// Same safety contract as prepare. The immutable title pack owns
+        /// the exact SPIR-V allocation; retain it to avoid hot-path code
+        /// comparisons without trusting an address after it is freed.
+        pub unsafe fn prepare_shared_words(&mut self,words:&Arc<[u32]>,ranges:&[BufferRange],
+            root:&[u8],groups:[u32;3])->Result<PreparedDispatch>
+        {
+            let (reuse,share)=Self::descriptor_policy();
+            unsafe{self.prepare_inner(words,Some(words),ranges,root,groups,reuse,share)}
         }
 
         // Separate control for matched qualification of the same production path.
@@ -213,6 +229,12 @@ pub mod borrowed {
         pub(super) unsafe fn prepare_with_policy(&mut self,words:&[u32],ranges:&[BufferRange],
             root:&[u8],groups:[u32;3],reuse:bool,share:bool)->Result<PreparedDispatch>
         {
+            unsafe{self.prepare_inner(words,None,ranges,root,groups,reuse,share)}
+        }
+
+        unsafe fn prepare_inner(&mut self,words:&[u32],source:Option<&Arc<[u32]>>,ranges:&[BufferRange],
+            root:&[u8],groups:[u32;3],reuse:bool,share:bool)->Result<PreparedDispatch>
+        {
             use ash::vk::Handle;
             let limits=&self.handles.limits;
             if ranges.is_empty() || !storage_bindings_fit(ranges.len(),limits)
@@ -221,13 +243,15 @@ pub mod borrowed {
                 || ranges.iter().any(|r|r.handle==0||r.bytes==0||r.bytes>u64::from(limits.max_storage_buffer_range)
                     || r.offset.checked_add(r.bytes).is_none() || r.offset%limits.min_storage_buffer_offset_alignment.max(1)!=0)
             {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
-            let pipeline=if let Some(p)=self.pipelines.iter().find(|p|p.inner.words==words
-                && p.inner.bindings==ranges.len() && p.inner.push_bytes==root.len()) {
+            let matches_abi=|p:&Pipeline|p.inner.bindings==ranges.len()&&p.inner.push_bytes==root.len();
+            let cached=source.and_then(|source|self.pipelines.iter().find(|p|matches_abi(p)
+                && p.source.as_ref().is_some_and(|cached|Arc::ptr_eq(cached,source))));
+            let pipeline=if let Some(p)=cached.or_else(||self.pipelines.iter().find(|p|matches_abi(p)&&p.inner.words==words)) {
                 p.clone()
             } else {
                 if self.pipelines.len()>=MAX_PIPELINES{return Err(vk::Result::ERROR_TOO_MANY_OBJECTS);}
                 let inner=ComputePipeline::create(&self.handles.device,words,ranges.len(),root.len())?;
-                let p=Arc::new(Pipeline{inner,idle:Mutex::new(Vec::new()),live:Mutex::new(Vec::new()),_owner:self.handles.clone()});
+                let p=Arc::new(Pipeline{inner,source:source.cloned(),idle:Mutex::new(Vec::new()),live:Mutex::new(Vec::new()),_owner:self.handles.clone()});
                 self.pipelines.push(p.clone());
                 p
             };
