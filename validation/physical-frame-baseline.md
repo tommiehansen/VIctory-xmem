@@ -38,6 +38,31 @@ PRC_AMD_GATES=vk_texture VICTORY_VK_DEVICE=0 bash validation/amd-production-gate
 
 Set VICTORY_VK_DEVICE to the actual eligible AMD adapter index; the gate rejects mismatched PCI device IDs and requires exact activation/fallback and readback. The Windows target requires existing patched runtime/runner configuration; build-time glslangValidator or VICTORY_VK_SPIRV is required. This is a separate paired staging-conversion + D3D12 upload/readback test, not gameplay. Other binder, wave, sanitation, detile, FP16 and mapping gates remain unchanged.
 
+## Focused physical execution matrix
+
+Use [the updated runner](amd-production-gates.sh) with an empty output directory and 4 or 8 ABBA/BAAB blocks. The selected fixtures produce a manifest, exact source and fixture revisions, environment and raw logs, paired tables, SHA256 checksums and a single `evidence.zip` on successful completion.
+
+| Gate | Production scope | Actual runtime required |
+|---|---|---|
+| vk_texture (#653) | CPU off / Vulkan conversion on, same source `ef184eef90667f5d9eb149a4f7bfaa78be490b12`; 128/256 widths, one/four texture batches and ineligible linear CPU fallback | Physical AMD Vulkan and D3D12 adapter on the same device, Windows native or patched Wine/vkd3d; report exact runtime |
+| detile (#604) | 2/8/16 MiB, CPU, fresh GPU and warm allocation reuse | Physical AMD D3D12, native Windows or supported patched Wine/vkd3d |
+| relax / lane_batch (#574/#630) | exact lane semantics, native-wave and split-wave references; host dispatch timing | Physical AMD D3D12 with actual requested wave support; record runtime/wave widths |
+| mesh32 / mesh64 (#656/#660) | separate exact current production heads and test-only timing commits; 7/4 shader cases, repeated GPU draw timestamps | Physical RDNA with mesh shader and SM 6.6 support, D3D12 runtime identified |
+| early_depth (#670) | same exact current source; six occlusion levels, two input colours, matching read-only PSO; paired occlusion samples, PS invocations and draw timestamp | Prioritize Linux RADV through Wine/vkd3d-proton; native Windows is separate comparison |
+| binder (#601) | actual binder, preparation/binding/record/execute-wait and activation | Native Windows patched AMD UM path; a Linux Wine or WARP pass cannot qualify this gate |
+
+Test-only timing harnesses do not change production lowering. Source and harness pins are recorded separately. Mesh timestamp cost covers 128 repeated draws, including raster/colour output, not isolated mesh shader cycles. Early-depth timestamps include pipeline-statistics/occlusion instrumentation; use a separate profiler capture for uninstrumented GPU cost. These generated shader fixtures do not prove title coverage.
+
+For the Ubuntu RDNA4 tester, use the already agreed source pin and the same Wine prefix/runtime as the game. A Linux-native cargo target alone will not execute Windows D3D12 tests. Configure a Windows Rust target and its Cargo runner before the test (for example `CARGO_BUILD_TARGET=x86_64-pc-windows-gnu` and `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER` pointing to the existing patched Wine wrapper, with the appropriate MinGW linker). Ensure winevulkan uses the intended RADV ICD, the Vulkan loader can enumerate the AMD device inside that prefix, and the same physical adapter is selected by DXGI. Use the existing build-time glslangValidator or VICTORY_VK_SPIRV; shader validation fixtures may require VICTORY_DXIL pointing to the Windows-accessible dxil.dll. Do not silently substitute WARP, llvmpipe or a system runtime. Record Vulkan PCI ID/BDF or UUID and DXGI LUID/device information where available; the fixture compares vendor/device model IDs, which cannot disambiguate two identical cards. If multiple identical adapters exist, restrict enumeration to the intended card or mark the match unresolved. Record the runtime and adapter selection manually in the returned evidence if the tools cannot enumerate it.
+
+```bash
+PRC_AMD_GATES=vk_texture VICTORY_VK_DEVICE=0 bash validation/amd-production-gates.sh /path/to/VIctory-xmem /path/to/new-empty-output 4
+# separately, in a compatible D3D12 runtime:
+PRC_AMD_GATES=mesh32,mesh64,early_depth bash validation/amd-production-gates.sh /path/to/VIctory-xmem /path/to/new-empty-output-2 4
+```
+
+The #653 existing pin remains executable and the raw log contains first/warm samples. The updated summary retains first samples and warm medians, CPU fallback, preparation including conversion and end-to-end upload/readback. Post-prep residual includes host recording/submission, transfer and readback; it is not isolated conversion or transfer time. The existing pinned fixture does not separately timestamp each of these sub-stages. For isolated physical conversion, transfer and upload cost, collect queue/device profiler timestamps or a subsequent instrumented test-only revision, and do not infer them from residual wall time. Do not delay the existing tester's initial result or request a duplicate run solely for summary formatting.
+
 ## Acceptance and coordination
 
 One coordinated request to the existing external AMD testers with this pinned protocol, not independent competing profiling projects. Hardware and per-pass shader timestamps unavailable to hosted CI: mark missing and do not fabricate results. TL validates evidence and prioritizes actual critical-path cost. Keep #650/#652 parked (controlled results neutral/negative) and #655 scoped opt-in ready for review; do not assume physical AMD data from WARP.
