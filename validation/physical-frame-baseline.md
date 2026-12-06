@@ -63,6 +63,21 @@ PRC_AMD_GATES=mesh32,mesh64,early_depth bash validation/amd-production-gates.sh 
 
 The #653 existing pin remains executable and the raw log contains first/warm samples. The updated summary retains first samples and warm medians, CPU fallback, preparation including conversion and end-to-end upload/readback. Post-prep residual includes host recording/submission, transfer and readback; it is not isolated conversion or transfer time. The existing pinned fixture does not separately timestamp each of these sub-stages. For isolated physical conversion, transfer and upload cost, collect queue/device profiler timestamps or a subsequent instrumented test-only revision, and do not infer them from residual wall time. Do not delay the existing tester's initial result or request a duplicate run solely for summary formatting.
 
+## Additional targeted physical gates
+
+- `compute_wait` (#672): pinned bc5aed05433801018a9f19e3a5f98a309e46cbd2. Requires actual AMD D3D12 enhanced barriers, identified adapter/runtime, exact 512-word oracle, three arms (original/disabled/enabled), 4/8 mirrored blocks and four duplicate frequencies. Retain access, command recording, fence-complete submission and queue timestamp intervals. The current fixture is a CPU-visible L0 buffer; timestamp covers the complete dependent chain, not isolated barrier latency or device-local title work. A separate device-local/representative title profile is still required for broad/default activation.
+- `smem_wave` (#352): pinned bf1152d7d74d342fe37d32df39dbd4c39ca9f429. Physical AMD Wave32 execution of independent direct DXIL lane count, full/partial EXEC guest oracle and both divergent SMEM fallback arms. The hosted WARP backend executes Wave4, cannot force Wave32, and fails the unchanged guest oracle in both arms. Never count that failure as correctness success.
+
+```bash
+PRC_AMD_GATES=compute_wait,smem_wave bash validation/amd-production-gates.sh /path/to/VIctory-xmem /path/to/new-empty-output 4
+```
+
+No new external test requests are needed. Reuse the coordinated hardware access and preserve already scheduled #653 testing. Capture actual isolated Vulkan conversion and D3D12 upload/readback timing only with new stage instrumentation or profiler; do not infer them from residual time.
+
+## Scheduling fallback assessment
+
+The existing hourly task 6b14b73a69e081918f39fe281a0b0bbb was independently recovered through the supported task lookup. It is enabled; get returning HTTP404 is an action-access failure, not deletion. Do not add a competing schedule. Native GitHub Actions is a possible replacement, not currently activated: schedules run only from the fork's default branch (main). A trusted default-branch scheduler would check out an explicitly pinned orchestration revision, discover current PR head/base and gate routes, and use one concurrency group shared with push/manual discovery. Use contents/actions read permission for discovery and ephemeral read-only public fetch, persist-credentials:false, and no secret-bearing candidate build steps. A separate trusted registration job could verify exact artifacts and write only the tracking branch with minimal scoped contents permission; no candidate-provided scripts execute with this token. Record event=schedule and UTC, run/route key, result, registration commit and subsequent dedup. The current connector cannot workflow_dispatch directly; its supported trigger is the existing unique benchmark-discovery-trigger.txt commit on the dedicated queue branch. Do not change main or enable native scheduling while the existing task is active. No eligible new route in the latest discovery; end-to-end unattended cycle remains unproven.
+
 ## Acceptance and coordination
 
 One coordinated request to the existing external AMD testers with this pinned protocol, not independent competing profiling projects. Hardware and per-pass shader timestamps unavailable to hosted CI: mark missing and do not fabricate results. TL validates evidence and prioritizes actual critical-path cost. Keep #650/#652 parked (controlled results neutral/negative) and #655 scoped opt-in ready for review; do not assume physical AMD data from WARP.
