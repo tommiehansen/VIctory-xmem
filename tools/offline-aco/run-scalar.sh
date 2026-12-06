@@ -7,7 +7,7 @@ python3 - "$PWD/mesa-build/src/amd/vulkan/libvulkan_radeon.so" "$out/icd.json" <
 import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
-for family in bounded span; do
+for family in inline; do
   while IFS= read -r dxil; do
     name="$(basename "$dxil" .dxil)"
     wave="${name#w}"; wave="${wave%%-*}"
@@ -41,7 +41,7 @@ for f in sorted(out.glob('*.log')):
     assert stats, f
     isa=re.findall(r'^ACO_IR_BEGIN ([^\n]+)\n(.*?)\nACO_IR_END',txt,re.M|re.S)
     rows.append({'case':f.stem,'stats':stats,'ir_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in isa}})
-assert len(rows)==204,len(rows)
+assert len(rows)==216,len(rows)
 (out/'scalar-stats.json').write_text(json.dumps(rows,indent=2))
 for r in rows: print('SCALAR_ACO '+json.dumps(r))
 PY

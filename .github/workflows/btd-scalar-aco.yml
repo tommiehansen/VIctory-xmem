@@ -20,15 +20,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 47596633311
-          name: bounded-constant-abi-evidence
-          path: scalar-input/bounded
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 47595980793
-          name: full-span-scalar-evidence
-          path: scalar-input/span
+          run-id: 47598749430
+          name: inline-constant-span-evidence
+          path: scalar-input/inline
       - run: mkdir -p offline-export
       - name: Preflight offline compiler dependencies
         run: |
@@ -36,8 +30,7 @@ jobs:
           for tool in bash cmp cc python3 git cmake meson ninja spirv-val spirv-dis timeout tee grep; do
             command -v "$tool"
           done
-          test "$(find scalar-input/bounded -name '*.dxil' | wc -l)" = 20
-          test "$(find scalar-input/span -name '*.dxil' | wc -l)" = 48
+          test "$(find scalar-input/inline -name '*.dxil' | wc -l)" = 72
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
