@@ -1390,11 +1390,19 @@ impl GpuWritten {
     // Require complete representable coverage, never recorded-only bits
     // or an out-of-range/truncated array. The submitted mask is monotonic
     // and belongs to this retained host texture generation.
-    fn fully_submitted(&self,first:u32,count:usize)->bool{
+    fn fully_owned(&self,first:u32,count:usize,bits:u64)->bool{
         count!=0&&count<=64&&self.all()!=0
             && usize::try_from(first).ok().and_then(|n|n.checked_add(count))
                 .is_some_and(|end|end<=(self.levels*self.layers) as usize)
-            && self.submitted_of(first,count)==low_bits(count)
+            && bits.checked_shr(first).unwrap_or(0)&low_bits(count)==low_bits(count)
+    }
+
+    fn fully_submitted(&self,first:u32,count:usize)->bool{
+        self.fully_owned(first,count,self.submitted.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn fully_recorded(&self,first:u32,count:usize)->bool{
+        self.fully_owned(first,count,self.recorded.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Of the `count` subresources from `first` on, those that copies and
@@ -1497,11 +1505,24 @@ impl PreludeUpload {
     /// The existing finish_refresh path will discard this entire upload
     /// regardless of title bytes. Do not schedule the corresponding
     /// read/watch/hash/detile work. Keep the staging claim untouched.
-    pub(crate) fn skip_owned_refresh(&self)->bool{
+    fn gpu_owner_skip_enabled(&self)->bool{
         static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         *ON.get_or_init(||std::env::var("VICTORY_TEXTURE_GPU_OWNER_SKIP").as_deref()==Ok("1"))
             && self.staging.serial==self.copy.serial
+    }
+
+    pub(crate) fn skip_owned_refresh(&self)->bool{
+        self.gpu_owner_skip_enabled()
             && self.copy.gpu_written.fully_submitted(
+                self.staging.first-self.staging.level0,self.staging.footprints.len())
+    }
+
+    // Recorded-only ownership is a scheduling hint, not permission to
+    // skip. A list earlier in this submission may publish it before this
+    // upload's step. Otherwise run_deferred refreshes normally in order.
+    pub(crate) fn defer_owned_refresh(&self)->bool{
+        self.gpu_owner_skip_enabled()
+            && self.copy.gpu_written.fully_recorded(
                 self.staging.first-self.staging.level0,self.staging.footprints.len())
     }
 
@@ -2812,6 +2833,7 @@ mod gpu_written_tests {
         let a=texture(9,1);
         let b=texture(9,1);
         let recorded=a.record(None);
+        assert!(a.fully_recorded(0,9));
         assert!(!a.fully_submitted(0,9));
         a.submit(recorded&!1);
         assert!(!a.fully_submitted(0,9));
