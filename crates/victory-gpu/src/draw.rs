@@ -511,6 +511,60 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+/// Root signature and the exact native-stage constants last emitted for it.
+/// This is host binding state, never a proof of resource validity.
+#[derive(Default)]
+struct HostRootState {
+    signature: usize,
+    payloads: Vec<(u32, Vec<u32>)>,
+}
+
+impl HostRootState {
+    fn invalidate(&mut self) {
+        self.signature = 0;
+        self.payloads.clear();
+    }
+
+    fn set_signature(&mut self, signature: usize) {
+        self.signature = signature;
+        self.payloads.clear();
+    }
+
+    fn payload_changed(&mut self, param: u32, values: &[u32]) -> bool {
+        if let Some((_, previous)) = self.payloads.iter_mut().find(|(p, _)| *p == param) {
+            if previous.as_slice() == values {
+                return false;
+            }
+            previous.clear();
+            previous.extend_from_slice(values);
+        } else {
+            self.payloads.push((param, values.to_vec()));
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_root_payload_exact_and_invalidated() {
+    let mut graphics = HostRootState::default();
+    let mut compute = HostRootState::default();
+    graphics.set_signature(1);
+    compute.set_signature(1);
+    assert!(graphics.payload_changed(2, &[1, 2, 3]));
+    assert!(!graphics.payload_changed(2, &[1, 2, 3]));
+    assert!(compute.payload_changed(2, &[1, 2, 3]));
+    assert!(graphics.payload_changed(3, &[1, 2, 3]));
+    assert!(graphics.payload_changed(2, &[1, 2, 4]));
+    assert!(graphics.payload_changed(2, &[1, 2]));
+    assert!(!graphics.payload_changed(2, &[1, 2]));
+    graphics.set_signature(2);
+    assert!(graphics.payload_changed(2, &[1, 2]));
+    graphics.invalidate();
+    assert_eq!(graphics.signature, 0);
+    assert!(graphics.payload_changed(2, &[1, 2]));
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -566,7 +620,7 @@ pub(crate) struct State {
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
-    host_roots: [usize; 2],
+    host_roots: [HostRootState; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1350,7 +1404,7 @@ impl State {
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        self.host_roots.iter_mut().for_each(HostRootState::invalidate);
         self.host_heaps = [usize::MAX; 2];
     }
 
@@ -1587,7 +1641,7 @@ impl State {
         self.index_set = None;
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        self.host_roots.iter_mut().for_each(HostRootState::invalidate);
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -2186,7 +2240,7 @@ impl State {
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+            self.host_roots.iter_mut().for_each(HostRootState::invalidate);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2196,8 +2250,13 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        // Fallback still publishes every root parameter. Do not retain a native
+        // payload across it or bypass any of the resource proof work above.
+        if native.is_empty() {
+            self.host_roots[usize::from(compute)].payloads.clear();
+        }
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if self.host_roots[usize::from(compute)].signature != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2206,7 +2265,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[usize::from(compute)].set_signature(root);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2214,6 +2273,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_roots[usize::from(compute)].payloads.clear();
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -2251,6 +2311,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
+                self.host_roots[1].payloads.clear();
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2376,13 +2437,25 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                // Compare the entire emitted payload, not just native indices:
+                // dynamic root constants and translated table addresses may change.
+                // All resource validation and lease retention already ran.
+                let changed = native.is_empty()
+                    || self.host_roots[usize::from(compute)].payload_changed(param, values);
+                if changed {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
+                }
+                #[cfg(feature = "diagnostics")]
+                if !native.is_empty() {
+                    crate::records::native_profile_end(crate::records::native_profile_start(),
+                        "native_root_payload", 1, !changed);
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -4689,6 +4762,7 @@ impl State {
                     list.list
                         .SetComputeRoot32BitConstant(param, threads[0], word)
                 };
+                self.host_roots[1].payloads.clear();
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4757,7 +4831,7 @@ impl State {
                 self.follow(list, true, "after-ambient");
             }
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.host_roots[1].invalidate();
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -5047,7 +5121,7 @@ impl State {
         };
         if done {
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.host_roots[1].invalidate();
         }
     }
 
@@ -5860,7 +5934,7 @@ impl State {
         let (mut table, scratch) =
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        self.host_roots[1].invalidate();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -6078,7 +6152,7 @@ impl State {
                     return false;
                 };
                 self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.host_roots[1].invalidate();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
