@@ -4539,7 +4539,7 @@ impl State {
             crate::records::native_profile_end(started,
                 if native.is_empty() {"legacy_bind"} else {"native_bind"},native.len(),bound);
             if bound && !native.is_empty() {
-                crate::records::native_profile_end(started,"native_dispatch_recorded_candidate",native.len(),true);
+                crate::records::native_profile_end(started,"native_bind_complete",native.len(),true);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4600,7 +4600,13 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        #[cfg(feature = "diagnostics")]
+        let dispatch_started = crate::records::native_profile_start();
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(dispatch_started,
+            if native.is_empty() { "legacy_dispatch_recorded" } else { "native_dispatch_recorded" },
+            native.len(), true);
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
