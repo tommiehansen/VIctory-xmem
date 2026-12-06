@@ -1,7 +1,7 @@
-name: Mixed position-first mesh final ISA
+name: Early depth rejection final AMD ISA
 on:
   push:
-    branches: ['prc/position-mixed-aco-20261206']
+    branches: ['prc/early-reject-aco-20261206']
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,30 +28,34 @@ jobs:
           def get(path):
               req=urllib.request.Request("https://api.github.com/repos/tommiehansen/VIctory-xmem/"+path,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"]})
               return json.load(urllib.request.urlopen(req))
-          run=get("actions/runs/47632694709")
-          assert run["head_sha"]=="ef1fd4f05123c1767f7136a55e5c778a48060ab9" and run["conclusion"]=="success"
-          a=get("actions/artifacts/15980314233")
-          assert not a["expired"] and a["workflow_run"]["id"]==47632694709
+          run=get("actions/runs/47634722685")
+          assert run["head_sha"]=="276f3409971f54366daba5d1fbd92101571d5da7" and run["conclusion"]=="success"
+          a=get("actions/artifacts/15981347301")
+          assert not a["expired"] and a["workflow_run"]["id"]==47634722685
           PY
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 47632694709
-          name: position-first-evidence
-          path: position-input/new
+          run-id: 47634722685
+          name: early-reject-buffer-profile
+          path: early-input
       - run: mkdir -p offline-export
-      - name: Verify exported mixed matrix
+      - name: Verify exported pixel pair
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find position-input/new -name 'mixed-*.dxil' | wc -l)" = 61
-          test "$(grep -c 'POSITION_FIRST_MIXED_EXACT .*oracle=exact' "$(find position-input/new -name mixed.log -print -quit)")" = 20
-          printf '%s\n' '664 ef1fd4f05123c1767f7136a55e5c778a48060ab9 47632694709 15980314233' > offline-export/production-revision.txt
+          for name in mesh buffer-0 buffer-1; do
+            f="$(find early-input -name "$name.dxil" -print -quit)"
+            test -s "$f"
+            cp "$f" "offline-export/$name.dxil"
+          done
+          test "$(grep -c 'EARLY_REJECT_BUFFER_EXACT split=' "$(find early-input -name buffer.log -print -quit)")" = 12
+          printf '%s\n' '670 276f3409971f54366daba5d1fbd92101571d5da7 47634722685 15981347301' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
           set -euxo pipefail
-          cc -O2 -Wall -Wextra -Werror tools/offline-aco/compile.c -lvulkan -o /tmp/aco-compile-preflight
+          cc -O2 -Wall -Wextra -Werror tools/offline-aco/compile-early.c -lvulkan -o /tmp/aco-compile-preflight
           printf 'cache-preflight' | zstdmt -q -c | zstd -q -d -c | grep -qx cache-preflight
       - name: Identify compiler environment
         id: compiler-env
@@ -113,10 +117,10 @@ jobs:
             test -s "$binary"
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
-      - name: Compile matched position-first mesh variants through SPIR-V and ACO
-        run: bash tools/offline-aco/run-position-first.sh
+      - name: Compile matched read-only depth pixel variants
+        run: bash tools/offline-aco/run-early-reject.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: position-first-aco-evidence
+          name: early-reject-aco-evidence
           path: offline-export/
