@@ -3592,6 +3592,87 @@ void main() { args.Store3(0, uint3(groups,1,1)); }
     }
 
     #[test]
+    fn warp_single_record_gpu_producer_consumer_paired() {
+        let mut warp = WarpHarness::new().expect("WARP required for GPU chain");
+        let baseline = make_for(&warp.device).expect("baseline PSO");
+        let single = make_from(&warp.device, &single_record_source()).expect("single-record PSO");
+        let producer = compile_cs(&warp.device, r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C : register(b0) { uint groups; };
+RWByteAddressBuffer args : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { args.Store3(0, uint3(groups,1,1)); }
+"#).expect("GPU argument producer");
+        let src = warp.default_uav(256);
+        let dst = warp.default_uav(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let sig = warp.signature(2, 12);
+        // No CPU readback or submit between the argument producer and consumer.
+        // Overwrite the same source and scratch in the same list repeatedly.
+        let passes = [&baseline, &single];
+        for block in 0..9 {
+          for mode in [block % 2, 1 - block % 2] {
+            let pass = passes[mode];
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(hits_ptr, 0, 256);
+            }
+            let mut dst_state = D3D12_RESOURCE_STATE_COMMON;
+            let mut src_state = D3D12_RESOURCE_STATE_COMMON;
+            let begin = std::time::Instant::now();
+            for groups in [3u32, 0, 17, 1, 7, 29].into_iter().cycle().take(96) {
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, src_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    warp.list.SetComputeRootSignature(&producer.root);
+                    warp.list.SetPipelineState(&producer.pso);
+                    warp.list.SetComputeRoot32BitConstants(0, 1, (&groups as *const u32).cast(), 0);
+                    warp.list.SetComputeRootUnorderedAccessView(1, src.GetGPUVirtualAddress());
+                    warp.list.Dispatch(1, 1, 1);
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                src_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                assert!(record_clamp_as(
+                    pass, &warp.list, (&dst, dst_state), budget_gpu, (&src, 0),
+                    None, (2, 12, 1), false,
+                ));
+                dst_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                unsafe {
+                    warp.list.SetComputeRootSignature(&warp.worker.root);
+                    warp.list.SetPipelineState(&warp.worker.pso);
+                    warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    warp.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
+                    warp.list.ResourceBarrier(&[uav_barrier()]);
+                }
+            }
+            unsafe {
+                warp.list.ResourceBarrier(&[
+                    transition(&src, src_state, D3D12_RESOURCE_STATE_COMMON),
+                    transition(&dst, dst_state, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+            }
+            let record_us = begin.elapsed().as_secs_f64() * 1e6;
+            let submit = std::time::Instant::now();
+            warp.submit_and_wait();
+            let submit_us = submit.elapsed().as_secs_f64() * 1e6;
+            let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
+            let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            let expected = (3 + 17 + 1 + 7 + 29) * 16;
+            assert_eq!(hits, expected);
+            assert_eq!(spent, expected * 64);
+            if block != 0 {
+                println!("PRC_GPU_CHAIN block={block} mode={mode} records=96 record_us={record_us:.3} submit_us={submit_us:.3} hits={hits} budget={spent}");
+            }
+          }
+        }
+    }
+
+    #[test]
     fn warp_single_record_clamp_exact() {
         let mut warp = WarpHarness::new().expect("WARP required for exact single-record gate");
         let baseline = make_for(&warp.device).expect("baseline PSO");

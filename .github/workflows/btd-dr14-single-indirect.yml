@@ -1,7 +1,7 @@
 name: DR XIV single indirect GPU clamp
 on:
   push:
-    branches: ['btd/dr14-single-indirect-20261206']
+    branches: ['prc/dr14-gpu-indirect-chain-qualification-20261206']
 jobs:
   host:
     runs-on: windows-latest
@@ -18,6 +18,8 @@ jobs:
           grep -q 'DR14_SINGLE_INDIRECT_EXACT cases=384' single.log
           cargo test --locked -p victory-gpu --lib warp_single_record_gpu_producer_consumer_exact -- --nocapture --test-threads=1 | tee chain.log
           grep -q 'DR14_SINGLE_GPU_CHAIN_EXACT records=6 arms=2' chain.log
+          cargo test --locked -p victory-gpu --lib warp_single_record_gpu_producer_consumer_paired -- --nocapture --test-threads=1 | tee paired.log
+          test "$(grep -c 'PRC_GPU_CHAIN block=' paired.log)" = 16
       - name: Production HostList bound and execution
         env:
           VICTORY_D3D12_WARP: '1'
