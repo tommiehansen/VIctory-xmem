@@ -16,8 +16,8 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 bd680c64ca4d783dfc173636339e9cd318c3373e
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:bd680c64ca4d783dfc173636339e9cd318c3373e; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 3729928d7cbd3ec0ee12264cc435098b058b4eea
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:3729928d7cbd3ec0ee12264cc435098b058b4eea; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
@@ -26,7 +26,7 @@ jobs:
             fixture=base
             cat "tools/benchmark-suite/targeted-313/$fixture.rs" >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
             # Keep all existing cases and add a material-dense burst.
-            python -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); s=p.read_text(encoding="utf-8"); s=s.replace("(\"pressure\",128,4096,true)]", "(\"pressure\",128,4096,true),(\"dense\",1024,4096,false),(\"all_due\",2048,0,false)]"); s=s.replace(".step_by(2).take(64)", ".step_by(2).take(if case==\"dense\"{256}else{64})"); s=s.replace("let mut finished=vec![false;n as usize];", "let mut delivery=0xcbf29ce484222325u64;let mut finished=vec![false;n as usize];"); s=s.replace("selected+=1;", "selected+=1; delivery=(delivery ^ u64::from(slot)).wrapping_mul(0x100000001b3); delivery=(delivery ^ stamp).wrapping_mul(0x100000001b3);"); s=s.replace("oracle=exact\"", "delivery={delivery} oracle=exact\""); p.write_text(s,encoding="utf-8")' "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
+            python -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); s=p.read_text(encoding="utf-8"); s=s.replace("(\"pressure\",128,4096,true)]", "(\"pressure\",128,4096,true),(\"dense\",1024,4096,false),(\"all_due\",2048,0,false),(\"held_dense\",2048,0,true)]"); s=s.replace("if pressure{for i in 0..16{","if pressure{for i in 0..if case==\"held_dense\"{512}else{16}{"); s=s.replace(".step_by(2).take(64)", ".step_by(2).take(if case==\"dense\"{256}else{64})"); s=s.replace("let mut finished=vec![false;n as usize];", "let mut delivery=0xcbf29ce484222325u64;let mut finished=vec![false;n as usize];"); s=s.replace("selected+=1;", "selected+=1; delivery=(delivery ^ u64::from(slot)).wrapping_mul(0x100000001b3); delivery=(delivery ^ stamp).wrapping_mul(0x100000001b3);"); s=s.replace("oracle=exact\"", "delivery={delivery} oracle=exact\""); p.write_text(s,encoding="utf-8")' "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
             (cd "$RUNNER_TEMP/$name" && cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle --no-run)
           done
           (cd "$RUNNER_TEMP/candidate" && cargo test --locked --release -p victory-gpu --features diagnostics --lib stream_exact -- --nocapture)
@@ -39,7 +39,7 @@ jobs:
               (cd "$RUNNER_TEMP/$tree" && VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_STREAM_FRAME="$on" VICTORY_TEXTURE_STREAM_EXACT="$exact" PRC_ARM="$arm" PRC_BLOCK="$b" PRC_POS="$p" cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/evidence.txt"
             done
           done
-          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 160
+          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 192
           python - <<'PY'
           import collections, re, statistics
           rows=[]
@@ -48,9 +48,9 @@ jobs:
               row=dict(re.findall(r'(\w+)=(\w+)',line.split("STREAM313 ",1)[1]))
               assert row["oracle"]=="exact", row
               rows.append(row)
-          assert len(rows)==160
+          assert len(rows)==192
           failures=[]
-          for case in ("sparse","burst","pressure","dense","all_due"):
+          for case in ("sparse","burst","pressure","dense","all_due","held_dense"):
               by=collections.defaultdict(list)
               for row in rows:
                   if row["case"]==case: by[row["block"],row["arm"]].append(row)
