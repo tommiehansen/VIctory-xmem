@@ -5283,11 +5283,26 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        let (placed, copies): (Vec<_>, Vec<_>) = found
+        let (placed, mut copies): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|(shadow, ..)| shadow.in_place());
         for (shadow, ..) in placed {
             deferred.hold_placed(shadow);
+        }
+        // Heap view discovery runs beside list recording and otherwise
+        // bypasses Deferred::refresh. A fed view still consumes the original
+        // title event revision, even if it is the only semantic use.
+        if semantic_feed::admitted() {
+            copies.retain(|(shadow,from,to)| {
+                if !shadow.fed() {return true;}
+                deferred.semantic_uses=true;
+                let len=to.checked_sub(*from)
+                    .unwrap_or_else(||fail(format_args!("invalid semantic aside range")));
+                if semantic_feed::diagnostic() {return true;}
+                semantic_feed::read_proof(*from as usize,len as usize,false);
+                deferred.hold_placed(shadow.clone());
+                false
+            });
         }
         deferred.copies.splice(
             at..at,
