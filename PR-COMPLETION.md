@@ -910,3 +910,8 @@ Use established English `Perf: GPU - <description>` or `Perf: Shader - <descript
 - Shared Readback Arena 2b7ff4e initial CI47701103302 passed. PRC qualification de34855243aa43fa7877583e5c3bb1f7b3d916fb CI47701958062 running; 24 paired 1/4/32 mixed-size allocation and Map/Unmap timings, exact offsets and real guest interleaved landing/padding gates retained. Map timing without GPU execution is not sync elapsed; no fence saving claimed.
 - Mutation-owned payload cf505c6 integrated eleven exact hunks on bcee4c0 at 2cbaf064ce4ee8747d645fdde9aaf41f94564fa8, CI47702047785 running; 72 paired projection/invalidation measurements 4/16/64 dwords × mutation every 1/8/4096 operations, exact write count, existing pure eligibility and mutation boundaries. Isolated CPU projection, not real GPU elapsed.
 - AMD UM parked; HWRT no repeated coordination/qualification, no new traversal evidence. DR XV/#313 untouched; no upstream merge/force push.
+
+
+## PRC DR XIV — TL bb98c97, resume cf5cce0
+- Retained Texture Leases delivered [#707](https://github.com/lobomfz/VIctory-xmem/pull/707) Ready at f68cad7680e4edb6e9e6242d5b7f88e2a341e932; exact five qualified GPU blobs from 96e574a on #705 0f9d2f8, qualification workflow excluded. Dependency #693→#697→#704→#705→#707. CI47701865084 passed, all 24 wins; pooled cold/mixed/warm 115.99→104.74, 96.51→51.245, 93.53→37.425 ns; paired -12.31/-46.86/-59.50%. Title verified after publication; no new flag/FPS claim. Mergeability true.
+- Isolated Plan+Ordinals duplicate CBV import fixed 9168dce, CI47702892414 running.
