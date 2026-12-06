@@ -281,6 +281,9 @@ impl<T> MeshletCache<T> {
         self.entries -= removed;
         self.freed += removed as u64;
         if self.entries==0 { self.eviction=None; }
+        else if self.eviction.as_ref().is_some_and(|q|q.len()>self.entries.saturating_mul(2).saturating_add(1024)) {
+            self.rebuild_eviction();
+        }
     }
 
     pub(super) fn trim_idle(&mut self, now: u64) -> Vec<T> {
