@@ -308,6 +308,11 @@ pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool) -> 
 }
 
 #[cfg(windows)]
+pub(crate) fn install_graphics_staging(proof:&crate::semantic_heap::HeapProof,arena:crate::host::send::EventStaging) {
+    with_registry(|r|r.graphics.install_staging(proof,arena));
+}
+
+#[cfg(windows)]
 pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<Option<crate::semantic_heap::Captured>,()> {
     let mut result=Err(());
     let boundary=SUBMISSION_BOUNDARY.with(Cell::get);

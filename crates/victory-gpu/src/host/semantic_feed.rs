@@ -52,6 +52,13 @@ pub(crate) unsafe fn admit(
     }
     let identity=buffer.cast::<IUnknown>().ok()?.as_raw() as usize;
     let proof=crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic)?;
+    if !diagnostic {
+        if let Some(host)=super::host() {
+            if let Some(arena)=send::EventStaging::reserve(host) {
+                crate::semantic_observer::install_graphics_staging(&proof,arena);
+            }
+        }
+    }
     assert!(REPLICA.set(Replica{shadow:Arc::new(Shadow::semantic_replica(buffer,span)),identity,proof,diagnostic}).is_ok(),"semantic replica published twice");
     REPLICA.get()
 }
@@ -152,8 +159,14 @@ pub(super) fn prepare(host:&Host)->Option<send::EventUpload> {
     let captured=crate::semantic_observer::take_graphics(&replica.proof)
         .unwrap_or_else(|_|fail(format_args!("semantic graphics proof or original submission boundary invalidated after admission")));
     let captured=captured?;
+    let replenish=captured.replenish;
     let upload=send::EventUpload::from_capture(host,captured,replica.shadow.buffer.clone())
         .unwrap_or_else(||fail(format_args!("semantic graphics staging allocation failed after admission")));
+    if replenish {
+        if let Some(arena)=send::EventStaging::reserve(host) {
+            crate::semantic_observer::install_graphics_staging(&replica.proof,arena);
+        }
+    }
     if !crate::semantic_observer::graphics_current(&replica.proof) {
         fail(format_args!("semantic graphics ownership changed while staging"));
     }
@@ -323,12 +336,13 @@ fn dr15_submission_replay_exact() {
             0=>Vec::new(),
             1=>vec![((frame%16)*65536+128,64)],
             2=>vec![((frame%7)*65536,131072)],
-            // Exercise the fragmented scatter fallback in warm-up only.
+            // Exercise a larger direct mapped batch in warm-up only.
             _ if frame==3=>(0..32).map(|i|(i*32768+256,64)).collect(),
             _=>(0..16).map(|i|(i*65536+256+(frame%8)*64,64)).collect(),
         };
         let _=crate::shadow::card_stats();
         for v in &send::STATS {v.store(0,Ordering::Relaxed);}
+        send::STAGED_BYTES.store(0,Ordering::Relaxed);
         super::SUBMISSION_US[0].store(0,Ordering::Relaxed);
         super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
         let begin=std::time::Instant::now();
@@ -363,7 +377,11 @@ fn dr15_submission_replay_exact() {
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
         if semantic && frame==3 {
-            assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,0,0,512));
+            assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
+        }
+        if semantic && frame>0 {
+            assert_eq!(send::STAGED_BYTES.swap(0,Ordering::Relaxed),bytes,
+                "every announced byte in this bounded replay must use event-time upload memory");
         }
         unsafe {
             assert!(host.device.GetDeviceRemovedReason().is_ok());

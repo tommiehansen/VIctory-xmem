@@ -153,11 +153,23 @@ pub(crate) struct Capture {
     revision:u64,
     pub(crate) offset: usize,
     pub(crate) bytes: CaptureBytes,
+    #[cfg(windows)]
+    pub(crate) staged: Option<crate::host::send::StagedCapture>,
+}
+
+impl Capture {
+    pub(crate) fn len(&self)->usize {
+        #[cfg(windows)]
+        if let Some(s)=&self.staged {return s.len();}
+        self.bytes.len()
+    }
 }
 
 pub(crate) struct Captured {
     pub(crate) proof: HeapProof,
     pub(crate) writes: Vec<Capture>,
+    #[cfg(windows)]
+    pub(crate) replenish: bool,
 }
 
 #[derive(Default)]
@@ -172,6 +184,8 @@ pub(crate) struct Graphics {
     boundary_stats:[u64;4],
     proof: Option<HeapProof>,
     pending: VecDeque<Capture>,
+    #[cfg(windows)]
+    staging: Option<crate::host::send::EventStaging>,
     admission_revision:u64,
     submitted_revision:u64,
     pending_bytes: usize,
@@ -372,6 +386,13 @@ impl Graphics {
         Some(proof)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn install_staging(&mut self,proof:&HeapProof,arena:crate::host::send::EventStaging) {
+        if self.current(proof) && self.model.is_none() && self.staging.is_none() {
+            self.staging=Some(arena);
+        }
+    }
+
     pub(crate) fn announced(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
         if self.parts.iter().any(|&(a,b)|a<span.end() && span.start()<b) {self.changed();}
         self.statements=self.statements.saturating_add(1);
@@ -402,6 +423,19 @@ impl Graphics {
                 self.poisoned=true;
                 return false;
             }
+            #[cfg(windows)]
+            if let Some(arena)=&mut self.staging {
+                match arena.capture(base+a,n) {
+                    Ok(Some(staged))=>{
+                        self.pending.push_back(Capture{revision:self.revision,offset:a,
+                            bytes:CaptureBytes::Inline{len:0,data:[0;INLINE_CAPTURE]},staged:Some(staged)});
+                        self.pending_bytes+=n;
+                        continue;
+                    }
+                    Ok(None)=>{},
+                    Err(())=>{self.poisoned=true;return false;}
+                }
+            }
             let Some(mut bytes)=CaptureBytes::new(n) else {
                 self.poisoned=true;
                 return false;
@@ -415,7 +449,9 @@ impl Graphics {
             if let Some(model)=&mut self.model {
                 model[a..b].copy_from_slice(&bytes);
             }
-            self.pending.push_back(Capture {revision:self.revision,offset:a,bytes});
+            self.pending.push_back(Capture {revision:self.revision,offset:a,bytes,
+                #[cfg(windows)]
+                staged:None});
             self.pending_bytes+=n;
         }
         true
@@ -434,7 +470,7 @@ impl Graphics {
     }
 
     pub(crate) fn take_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Captured,()> {
-        Ok(self.take_upload_at(proof,boundary)?.unwrap_or_else(||Captured{proof:proof.clone(),writes:Vec::new()}))
+        Ok(self.take_upload_at(proof,boundary)?.unwrap_or_else(||Captured{proof:proof.clone(),writes:Vec::new(),#[cfg(windows)] replenish:false}))
     }
 
     pub(crate) fn take_upload_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Option<Captured>,()> {
@@ -460,11 +496,20 @@ impl Graphics {
         writes.try_reserve_exact(count).map_err(|_|())?;
         for _ in 0..count {
             let w=self.pending.pop_front().expect("counted capture");
-            self.pending_bytes-=w.bytes.len();
+            self.pending_bytes-=w.len();
             writes.push(w);
         }
         self.submitted_revision=target;
-        Ok(Some(Captured {proof:proof.clone(),writes}))
+        #[cfg(windows)]
+        let replenish={
+            // Detach the arena when its first piece reaches a consumer.
+            // Later pending versions keep their immutable pieces alive.
+            if self.staging.as_ref().is_some_and(|arena|writes.iter().any(|w|w.staged.as_ref().is_some_and(|s|arena.owns(s)))) {
+                self.staging=None;
+            }
+            self.model.is_none() && self.staging.is_none()
+        };
+        Ok(Some(Captured {proof:proof.clone(),writes,#[cfg(windows)] replenish}))
     }
 
     /// Independent diagnostic comparison, not a production refresh path.

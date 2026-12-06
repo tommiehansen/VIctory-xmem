@@ -595,6 +595,131 @@ mod tests {
 }
 
 // DR XV: immutable event-time uploads, using the existing send memory pool.
+
+// Adapt Larp AMD a02f9164's staging arena: take title bytes directly
+// into an exclusively reserved upload piece. Allocation is outside the
+// registry lock; an arena is never recycled while any capture/flight holds it.
+// No CPU read from write-combined upload memory.
+pub(crate) struct EventStaging {
+    memory: std::sync::Arc<Memory>,
+    used: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct StagedCapture {
+    memory: std::sync::Arc<Memory>,
+    offset: usize,
+    len: usize,
+}
+
+impl StagedCapture {
+    pub(crate) fn len(&self)->usize { self.len }
+}
+
+impl EventStaging {
+    pub(super) fn reserve(host:&Host)->Option<Self> {
+        // Bounded initial arena; the existing pool supplies and retires it.
+        Some(Self{memory:std::sync::Arc::new(memory(host,1<<20)?),used:0})
+    }
+
+    pub(crate) fn owns(&self,capture:&StagedCapture)->bool {
+        std::sync::Arc::ptr_eq(&self.memory,&capture.memory)
+    }
+
+    // Ok(None) means no room: use the existing immutable CPU capture.
+    // Err means incomplete read: poison the proof, never publish bytes.
+    pub(crate) fn capture(&mut self,src:usize,len:usize)->Result<Option<StagedCapture>,()> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let offset=self.used.checked_add(15).ok_or(())? & !15;
+        let end=offset.checked_add(len).ok_or(())?;
+        if end as u64>self.memory.size {return Ok(None);}
+        let dst=self.memory.data.checked_add(offset).ok_or(())?;
+        let mut done=0usize;
+        // SAFETY: this append-only piece is not exposed yet, disjoint from
+        // earlier captures and live GPU reads. The kernel reports faults.
+        // No Rust reference to possibly uninitialized mapped bytes is formed.
+        if unsafe {ReadProcessMemory(GetCurrentProcess(),src as *const _,dst as *mut _,len,&mut done)}==0
+            || done!=len {return Err(());}
+        self.used=end;
+        Ok(Some(StagedCapture{memory:self.memory.clone(),offset,len}))
+    }
+}
+
+#[cfg(test)]
+pub(super) static STAGED_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+struct MappedRun {
+    at:usize,
+    len:usize,
+    offset:u64,
+    source:Option<StagedCapture>,
+}
+
+struct MappedUpload {
+    runs:Vec<MappedRun>,
+    fallback:Option<Memory>,
+    bytes:u64,
+}
+
+impl MappedUpload {
+    fn new(host:&Host,writes:&[crate::semantic_heap::Capture],ranges:&[crate::semantic_ranges::CopyRange])->Option<Self> {
+        let mut runs=Vec::with_capacity(ranges.len());
+        let mut needed=0u64;
+        let mut bytes=0u64;
+        for r in ranges {
+            let w=&writes[r.source];
+            let len=r.end-r.at;
+            let source=w.staged.clone();
+            let offset=if let Some(s)=&source {
+                if r.offset.checked_add(len)?>s.len {return None;}
+                s.offset.checked_add(r.offset)? as u64
+            }else{
+                let offset=needed;
+                needed=needed.checked_add((len as u64).next_multiple_of(16))?;
+                offset
+            };
+            bytes=bytes.checked_add(len as u64)?;
+            runs.push(MappedRun{at:r.at,len,offset,source});
+        }
+        let fallback=if needed==0 {None}else{Some(memory(host,needed)?)};
+        for (r,run) in ranges.iter().zip(&runs) {
+            if run.source.is_none() {
+                let src=writes[r.source].bytes.get(r.offset..r.offset+run.len)?;
+                let dest=fallback.as_ref()?;
+                // SAFETY: fallback pieces are exclusive, disjoint and sized.
+                unsafe {std::ptr::copy_nonoverlapping(src.as_ptr(),(dest.data+run.offset as usize) as *mut u8,run.len);}
+            }
+        }
+        #[cfg(test)]
+        STAGED_BYTES.fetch_add(runs.iter().filter(|r|r.source.is_some()).map(|r|r.len as u64).sum(),Ordering::Relaxed);
+        Some(Self{runs,fallback,bytes})
+    }
+
+    unsafe fn record(&self,list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource) {
+        for r in &self.runs {
+            let source=match &r.source {
+                Some(s)=>&s.memory.buffer,
+                None=>&self.fallback.as_ref().expect("fallback piece").buffer,
+            };
+            // SAFETY: caller orders this prelude, destinations are disjoint
+            // and every source is kept through the real consumer fence.
+            unsafe {list.CopyBufferRegion(dest,r.at as u64,source,r.offset,r.len as u64);}
+        }
+    }
+
+    unsafe fn finished(self) {
+        if let Some(memory)=self.fallback {give_back(memory);}
+        for r in self.runs {
+            if let Some(s)=r.source {
+                // A later pending capture or flight can still own the arena.
+                // Only its last completed owner returns it to the shared pool.
+                if let Ok(memory)=std::sync::Arc::try_unwrap(s.memory) {give_back(memory);}
+            }
+        }
+    }
+}
+
 // Larp's queued/cut model is adapted to XMEM's existing submission ownership.
 // No separate D3D12 allocator, retirement queue or staging cache is created.
 use crate::semantic_ranges::{Copies as EventCopies, CopyRange as EventRange, joined as join_events, outside as outside_events};
@@ -702,7 +827,7 @@ impl EventBatch {
 /// snapshot. No title pointers or mutable staging survive detachment.
 // A semantic upload has exactly one destination; no vector of per-copy
 // plans is needed. Retain the same shared send-pool memory and recorder.
-enum EventData { Direct(EventBatch), Packed(Memory,Copy,(u64,u64)) }
+enum EventData { Direct(EventBatch), Packed(Memory,Copy,(u64,u64)), Mapped(MappedUpload) }
 
 // Larp a02f9164 heapfeed queues native contiguous copies, not word pairs.
 // Try a bounded direct batch before paying for scatter encoding and dispatch.
@@ -729,7 +854,7 @@ impl EventUpload {
         // Overlay before staging: overwritten bytes are never packed or
         // copied to upload memory. Use the existing native Copy/Own layout.
         let range=|i:usize,w:&crate::semantic_heap::Capture| {
-            let end=w.offset.checked_add(w.bytes.len())?;
+            let end=w.offset.checked_add(w.len())?;
             if w.offset>=end || end>proof.span.len() || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b) {return None;}
             Some(EventRange{at:w.offset,end,source:i,offset:0})
         };
@@ -746,8 +871,15 @@ impl EventUpload {
             multiple=crate::semantic_ranges::final_ranges(ranges)?;
             &multiple
         };
+        if captured.writes.iter().any(|w|w.staged.is_some()) {
+            let mapped=MappedUpload::new(host,&captured.writes,final_ranges)?;
+            STATS[0].fetch_add(mapped.bytes,Ordering::Relaxed);
+            STATS[1].fetch_add(mapped.runs.len() as u64,Ordering::Relaxed);
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
+            return Some(Self{data:EventData::Mapped(mapped),dest,excluded:Vec::new(),proof:Some(proof)});
+        }
         // A bounded batch of native copies needs no pair encoding or
-        // compute dispatch. Retain scatter for highly fragmented batches.
+        // compute dispatch. Retain scatter for highly fragmented CPU batches.
         let scatter=final_ranges.len()>DIRECT_EVENT_RUNS && final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
         let short_run=|r:&EventRange|scatter && short(r.at,r.end-r.at);
         let mut at=0u64;let mut runs=Vec::with_capacity(if scatter {0}else{final_ranges.len()});let mut words=0u32;
@@ -795,6 +927,7 @@ impl EventUpload {
         match &self.data {
             EventData::Direct(batch)=>batch.copies.iter().fold((0,0),|(bytes,runs),r|(bytes+(r.end-r.at) as u64,runs+1)),
             EventData::Packed(_,_,counts)=>*counts,
+            EventData::Mapped(mapped)=>(mapped.bytes,mapped.runs.len() as u64),
         }
     }
 
@@ -809,6 +942,7 @@ impl EventUpload {
                 unsafe {record_copies(host,list,&memory.buffer,std::iter::once((&self.dest,copy)));}
                 true
             }
+            EventData::Mapped(mapped)=>{unsafe {mapped.record(list,&self.dest);} true}
         }
     }
 
@@ -818,6 +952,7 @@ impl EventUpload {
         match self.data {
             EventData::Direct(batch)=>unsafe{batch.finished()},
             EventData::Packed(memory,_,_)=>give_back(memory),
+            EventData::Mapped(mapped)=>unsafe{mapped.finished()},
         }
     }
 }

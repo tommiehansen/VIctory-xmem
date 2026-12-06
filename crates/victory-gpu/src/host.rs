@@ -3766,7 +3766,7 @@ pub(crate) mod rec;
 mod rtbench;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rtstamps;
-mod send;
+pub(crate) mod send;
 pub(crate) mod semantic_feed;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
