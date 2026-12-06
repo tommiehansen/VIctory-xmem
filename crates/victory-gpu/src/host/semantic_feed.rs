@@ -54,6 +54,26 @@ pub(crate) fn lookup(address:u64,len:u64)->Option<Arc<Shadow>> {
     Some(replica.shadow.clone())
 }
 
+pub(crate) fn overlaps(start:u64,len:u64)->bool {
+    REPLICA.get().is_some_and(|r| {
+        let end=start.saturating_add(len.max(1));
+        start < r.proof.span.end() as u64 && (r.proof.span.start() as u64)<end
+    })
+}
+
+/// Directory mapping must be the same resource and exact offset as the root
+/// bindings. Never turn a mixed-ownership page into a writable descriptor.
+pub(crate) fn directory_page(start:u64,len:u64)->Option<(Arc<Shadow>,bool)> {
+    if !overlaps(start,len) {return None;}
+    let r=REPLICA.get().unwrap();
+    let span=Span::new(start as usize,len as usize)
+        .unwrap_or_else(||fail(format_args!("invalid semantic directory page")));
+    let writable=r.proof.page_writable(span)
+        .unwrap_or_else(||fail(format_args!("semantic directory page has mixed ownership or straddles the replica")));
+    let shadow=lookup(start,len).expect("overlap was established");
+    Some((shadow,writable))
+}
+
 pub(crate) fn reject_legacy_overlap(start:u64,len:u64) {
     if let Some(replica)=REPLICA.get()
         && let Some(span)=Span::new(start as usize,len as usize)

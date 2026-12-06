@@ -72,6 +72,18 @@ pub(crate) struct HeapProof {
     pub(crate) excluded: Vec<(usize, usize)>,
 }
 
+impl HeapProof {
+    // A directory entry grants write access to an entire page. Mixed CPU/GPU
+    // ownership cannot be represented, even if a particular bind is smaller.
+    pub(crate) fn page_writable(&self,span:Span)->Option<bool> {
+        if !self.span.contains(span) {return None;}
+        let a=span.start()-self.span.start();let b=span.end()-self.span.start();
+        if self.excluded.iter().any(|&(x,y)|x<=a && b<=y) {return Some(true);}
+        if self.excluded.iter().any(|&(x,y)|x<b && a<y) {return None;}
+        Some(false)
+    }
+}
+
 pub(crate) struct Capture {
     pub(crate) offset: usize,
     pub(crate) bytes: Vec<u8>,
@@ -321,6 +333,17 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn directory_write_permission_requires_full_page_ownership() {
+        let p=HeapProof{span:s(0x10000,0x40000),epoch:1,excluded:vec![(0x10000,0x20000),(0x28000,0x30000)]};
+        assert_eq!(p.page_writable(s(0x10000,0x10000)),Some(false));
+        assert_eq!(p.page_writable(s(0x20000,0x10000)),Some(true));
+        assert_eq!(p.page_writable(s(0x30000,0x10000)),None);
+        assert_eq!(p.page_writable(s(0x40000,0x10000)),Some(false));
+        assert_eq!(p.page_writable(s(0x8000,0x10000)),None);
+        assert_eq!(p.page_writable(s(0x48000,0x10000)),None);
     }
 
     #[test]

@@ -493,6 +493,7 @@ impl Memory {
 
     fn direct(&self, page: u64) -> bool {
         let at = page * PAGE;
+        if crate::host::semantic_feed::overlaps(at,PAGE) {return false;}
         static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         (page >= 0x1_0000
             || *LOW.get_or_init(|| std::env::var_os("VICTORY_LOW_MEMORY").is_none_or(|v| v != "0")))
@@ -570,6 +571,7 @@ impl Memory {
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        if self.semantic_page(page) {return true;}
         if self.copy_of(page).is_some() {
             return true;
         }
@@ -624,10 +626,11 @@ impl Memory {
         }
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
             if let Some(shadow) = crate::shadow::by_address(start, PAGE)
-                && let Some(n) = self.number(shadow)
+                && let Some(n) = self.number(shadow.clone())
             {
                 self.windows += 1;
-                fill(self.entry(page), n, 0);
+                let offset=start-shadow.span().0;
+                fill(self.entry(page), n, offset);
                 return true;
             }
             return false;
@@ -653,6 +656,33 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
+        true
+    }
+
+    /// Resolve an admitted directory page before every legacy path,
+    /// including fault-time arena allocation. Existing entries are verified,
+    /// never silently redirected away from an already exposed resource.
+    fn semantic_page(&mut self,page:u64)->bool {
+        if page>=u64::from(MEMORY_PAGES)-1 {return false;}
+        let Some((shadow,writable))=crate::host::semantic_feed::directory_page(page*PAGE,PAGE) else {return false;};
+        let offset=shadow.offset(page*PAGE);
+        if offset>u32::MAX as u64 {
+            crate::host::fail(format_args!("semantic directory offset exceeds its ABI"));
+        }
+        let entry=self.entry(page);
+        if let Some(n)=self.copy_of(page) {
+            // SAFETY: the directory is locked and page is inside its bounds.
+            let (flags,actual_offset)=unsafe {(entry.read(),entry.add(1).read())};
+            if !self.copies.get(n).is_some_and(|old|Arc::ptr_eq(old,&shadow))
+                || u64::from(actual_offset)!=offset || (flags & MEMORY_READ_ONLY==0)!=writable
+                || self.pages.contains_key(&page) {
+                crate::host::fail(format_args!("existing directory entry aliases semantic replica"));
+            }
+            return true;
+        }
+        let n=self.number(shadow).unwrap_or_else(||crate::host::fail(format_args!("no semantic directory slot")));
+        if writable {fill(entry,n,offset);} else {close(entry,n,offset);}
+        crate::watch::wrote(entry as usize,8);
         true
     }
 
@@ -856,6 +886,10 @@ impl Memory {
     /// A dispatch of the builder was given `address` to write: if it is in a
     /// title buffer's copy, stores by address reach that from here on.
     fn opens(&mut self, address: u64) {
+        if self.semantic_page(address/PAGE) {
+            crate::host::semantic_feed::gpu_write(((address/PAGE)*PAGE) as usize,PAGE as usize);
+            return;
+        }
         let Some(n) = self
             .map(address / PAGE)
             .then(|| self.copy_of(address / PAGE))
@@ -1036,6 +1070,7 @@ impl Memory {
     /// submission: only one there is already (the list brings up the arenas
     /// it knew when it was recorded).
     fn place(&mut self, page: u64) -> bool {
+        if self.semantic_page(page) {return true;}
         if in_place() && self.put_in_place(page) {
             let first = page / CELL * CELL;
             crate::watch::wrote(self.entry(first) as usize, CELL as usize * 8);
