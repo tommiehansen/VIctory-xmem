@@ -470,13 +470,40 @@ impl Module {
 
     /// A descriptor index proven identical for all invocations, including
     /// helper lanes and distinct host waves. No first-lane broadcast is
-    /// introduced; joins with distinct operands or unfinished/loop phis
+    /// introduced; joins with inequivalent operands or unfinished/loop phis
     /// are conservatively unknown even if each incoming value is uniform.
     pub(crate) fn uniform_descriptor_index(&self, v: V, user: Option<V>) -> bool {
         self.uniform_user_value(v, user, true)
     }
 
     fn uniform_user_value(&self, v: V, user: Option<V>, descriptor: bool) -> bool {
+        // Structural equality of a small pure integer/root-data expression.
+        // This is only used after proving the representative value uniform.
+        // Distinct control flow, mutable loads, undef and wave operations
+        // never establish equality here.
+        fn same_expr(m:&Module,a:V,b:V,left:&mut usize)->bool {
+            if a==b {return true;}
+            if *left==0 {return false;}
+            *left-=1;
+            let (V::Inst(a),V::Inst(b))=(a,b) else{return false;};
+            let (a,b)=(&m.insts[a as usize],&m.insts[b as usize]);
+            if a.ty!=b.ty{return false;}
+            match (&a.op,&b.op) {
+                (Op::Bin(x,a,b),Op::Bin(y,c,d)) if x==y =>
+                    same_expr(m,*a,*c,left)&&same_expr(m,*b,*d,left),
+                (Op::Cast(x,a),Op::Cast(y,b)) if x==y =>same_expr(m,*a,*b,left),
+                (Op::Cmp(x,a,b),Op::Cmp(y,c,d)) if x==y =>
+                    same_expr(m,*a,*c,left)&&same_expr(m,*b,*d,left),
+                (Op::Extract(V::Inst(a),i),Op::Extract(V::Inst(b),j)) if i==j=>{
+                    match (&m.insts[*a as usize].op,&m.insts[*b as usize].op) {
+                        (Op::Call(f,a),Op::Call(g,b)) =>
+                            f==g&&m.funcs[*f as usize].name=="dx.op.cbufferLoadLegacy.i32"&&a==b,
+                        _=>false,
+                    }
+                }
+                _=>false,
+            }
+        }
         fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize, descriptor: bool) -> bool {
             if *left == 0 {
                 return false;
@@ -493,17 +520,25 @@ impl Module {
                         uniform(m, *v, user, left, descriptor)
                     }
                     Op::Select(c, a, b) => {
-                        // Identical arms need no proof about EXEC/condition.
-                        (descriptor && a == b || uniform(m, *c, user, left, descriptor))
-                            && uniform(m, *a, user, left, descriptor)
-                            && uniform(m, *b, user, left, descriptor)
+                        // Equal uniform expressions need no proof about EXEC/condition.
+                        if descriptor {
+                            let mut equality_budget=32;
+                            if same_expr(m,*a,*b,&mut equality_budget) {
+                                return uniform(m,*a,user,left,descriptor);
+                            }
+                        }
+                        uniform(m,*c,user,left,descriptor)
+                            && uniform(m,*a,user,left,descriptor)
+                            && uniform(m,*b,user,left,descriptor)
                     }
                     Op::Phi(incoming) if descriptor => {
                         let Some(&(first, _)) = incoming.first() else { return false; };
-                        // Never infer uniformity from independently uniform
-                        // but different incoming values. Reject cyclic phis.
-                        incoming.iter().all(|(value, _)| *value == first)
-                            && first != v && uniform(m, first, user, left, descriptor)
+                        // Independently uniform but unequal values are not
+                        // enough. Require equal expression trees at every join.
+                        let mut equality_budget=32;
+                        first!=v && uniform(m,first,user,left,descriptor)
+                            && incoming.iter().all(|(value,_)|
+                                *value!=v && same_expr(m,first,*value,&mut equality_budget))
                     }
                     Op::Extract(V::Inst(source), _) => {
                         let Op::Call(func, args) = &m.insts[*source as usize].op else {
@@ -1629,18 +1664,26 @@ mod tests {
         let divergent = m.undef(bit);
         let shifted = m.bin(b, Bin::Shl, one, two);
         let same = m.select(b, divergent, shifted, shifted);
+        let repeated = m.bin(b, Bin::Shl, one, two);
+        let different = m.bin(b, Bin::Shl, two, one);
+        let equivalent = m.select(b, divergent, shifted, repeated);
+        let non_equivalent = m.select(b, divergent, shifted, different);
         let mixed = m.select(b, divergent, one, two);
         let phi = m.phi(join, ty);
         let unequal = m.phi(join, ty);
+        let equal_tree = m.phi(join, ty);
+        let unequal_tree = m.phi(join, ty);
         let pending = m.phi(join, ty);
         let cycle = m.phi(join, ty);
         m.set_phi(phi, vec![(shifted,b),(shifted,join)]);
         m.set_phi(unequal, vec![(one,b),(two,join)]);
+        m.set_phi(equal_tree,vec![(shifted,b),(repeated,join)]);
+        m.set_phi(unequal_tree,vec![(shifted,b),(different,join)]);
         m.set_phi(cycle, vec![(cycle,b),(cycle,join)]);
-        for value in [shifted, same, phi] {
+        for value in [shifted, same, phi,equivalent,equal_tree] {
             assert!(m.uniform_descriptor_index(value,None));
         }
-        for value in [lane,mixed,unequal,pending,cycle] {
+        for value in [lane,mixed,unequal,pending,cycle,non_equivalent,unequal_tree] {
             assert!(!m.uniform_descriptor_index(value,None));
         }
     }
