@@ -1146,11 +1146,16 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
     let to = aside(len)?;
     STATS[COPIED].fetch_add(1, Relaxed);
     STATS[COPIED_BYTES].fetch_add(len as u64, Relaxed);
+    defer_aside_copy(list, from, to, len);
+    Some(to as u64)
+}
+
+/// Copy the complete CPU source at submission, as used by the aside ring.
+pub(crate) fn defer_aside_copy(list: &crate::host::HostList, from: u64, to: usize, len: usize) {
     list.defer_host(move || {
         let into = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len) };
         crate::host::read_there(from as *const u8, into);
     });
-    Some(to as u64)
 }
 
 pub(crate) fn line(frames: f64) {

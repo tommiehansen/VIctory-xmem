@@ -23,8 +23,18 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib native_local_ordered_snapshot_replay -- --ignored --nocapture --test-threads=1 | tee local-replay.log
           test "$(grep -c DR12_LOCAL_SNAPSHOT_EXACT local-replay.log)" = 3
           test "$(grep -c DR12_LOCAL_POOL_EXACT local-replay.log)" = 1
+      - name: Paired lifecycle and copy consumption (WARP)
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib native_local_lifecycle_paired -- --ignored --nocapture --test-threads=1 | tee local-paired.log
+          test "$(grep -c DR12_LOCAL_PAIRED local-paired.log)" = 128
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-local-replay
-          path: local-replay.log
+          path: |
+            local-replay.log
+            local-paired.log

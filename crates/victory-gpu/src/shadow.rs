@@ -1933,10 +1933,14 @@ impl Drop for NativeLocal {
 /// Upload only changed 256-byte spans, coalescing adjacent spans.
 fn native_local_dirty(now: &[u8], old: &[u8], initialized: bool) -> Vec<(usize, usize)> {
     assert_eq!(now.len(), old.len());
+    // Cold versions always need the whole span. For identical warm
+    // versions let the slice comparison use its optimized bulk path.
+    if now.is_empty() || (initialized && now == old) { return Vec::new(); }
+    if !initialized { return vec![(0, now.len())]; }
     let mut runs: Vec<(usize,usize)> = Vec::new();
     for at in (0..now.len()).step_by(256) {
         let end = (at+256).min(now.len());
-        if initialized && now[at..end] == old[at..end] { continue; }
+        if now[at..end] == old[at..end] { continue; }
         if let Some(last) = runs.last_mut().filter(|last| last.1 == at) {
             last.1 = end;
         } else { runs.push((at,end)); }
@@ -1983,10 +1987,11 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
         || !crate::um::cpu_only_span(start,len) || crate::um::covers(start,len)
     { return None; }
     let size = len.next_multiple_of(64<<10);
-    let [budget, used, ..] = host()?.video_memory()?;
+    let [budget, used, shared_budget, shared_used] = host()?.video_memory()?;
     let limit = budget / 100 * 95;
+    let shared_pressure = shared_budget != 0 && shared_used >= shared_budget / 100 * 95;
     let mut pool = NATIVE_LOCAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if used >= limit {
+    if used >= limit || shared_pressure {
         native_local_trim(&mut pool, 0);
         return None;
     }
@@ -2005,18 +2010,27 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
     { native_local_trim(&mut pool, 0); }
     // Re-query the live budget after eviction; the driver may not have
     // accounted for freed memory yet. Conservative fallback in that case.
-    let [budget, used, ..] = host()?.video_memory()?;
-    if used.checked_add(size)? >= budget / 100 * 95 { return None; }
-    let version = reserve_card(&NATIVE_LOCAL_RESERVED, size, NATIVE_LOCAL_CAP, || {
+    let [budget, used, shared_budget, shared_used] = host()?.video_memory()?;
+    if used.checked_add(size)? >= budget / 100 * 95
+        || (shared_budget != 0 && shared_used.checked_add(size)? >= shared_budget / 100 * 95)
+    { return None; }
+    let version = native_local_allocate(start, len)?;
+    pool.push_back(version.clone());
+    Some(version)
+}
+
+// Allocation shared by the production pool and the post-admission
+// lifecycle fixture. Guest eligibility remains in native_local.
+fn native_local_allocate(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
+    let size = len.next_multiple_of(64<<10);
+    reserve_card(&NATIVE_LOCAL_RESERVED, size, NATIVE_LOCAL_CAP, || {
         let shadow = two_sided(start,len,false,true)?;
         if !shadow.card.as_ref().is_some_and(|c| c.on_card) { return None; }
         // Initialize mapped memory before comparing even the first version.
         unsafe { std::ptr::write_bytes(shadow.data,0,len as usize); }
         NATIVE_LOCAL_STATS[0].fetch_add(1,Ordering::Relaxed);
         Some(Arc::new(NativeLocal {shadow,scratch:Mutex::new((false,vec![0;len as usize])),reserved:size}))
-    })?;
-    pool.push_back(version.clone());
-    Some(version)
+    })
 }
 
 #[cfg(test)]
@@ -2091,6 +2105,100 @@ mod native_local_tests {
         assert!(pool.is_empty());
         assert_eq!(NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed),0);
         println!("DR12_LOCAL_POOL_EXACT active=2 reused=2 evicted=2");
+    }
+
+    // Compare the actual deferred full-copy operation used by the aside
+    // ring with private snapshot allocation, dirty upload, consumption
+    // and retirement. The shared buffer stands in for the already
+    // allocated ring's destination, not for its UM mapping/admission.
+    // WARP copy consumption is not physical PCIe or shader timing.
+    #[test]
+    #[ignore]
+    fn native_local_lifecycle_paired() {
+        let host = host().expect("software D3D12 host");
+        const LEN: usize = 64 << 10;
+        const READERS: usize = 4;
+        let (shared, shared_data) = host.shared_buffer(LEN as u64).expect("preallocated CPU-visible backing");
+        let (readback, mapped) = host.shared_buffer((LEN * READERS) as u64).expect("readback");
+        for workload in ["cold", "stable", "sparse", "dense"] {
+            for block in 0..8 {
+                let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
+                for (pos, local) in order.into_iter().enumerate() {
+                    let mut source = vec![0x11u8; LEN];
+                    let start = source.as_mut_ptr() as u64;
+                    let recordings = if workload == "cold" { 1 } else { 2 };
+                    let replays = if workload == "cold" { 1 } else { 4 };
+                    let mut pool = std::collections::VecDeque::new();
+                    let before = NATIVE_LOCAL_STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
+                    let mut prepare_ns = 0u128;
+                    let mut submit_ns = 0u128;
+                    let mut retire_ns = 0u128;
+                    let mut reused = 0usize;
+                    let mut expected_upload = 0usize;
+                    for recording in 0..recordings {
+                        let prep = std::time::Instant::now();
+                        let version = if local {
+                            Some(if let Some(v) = native_local_take_idle(&mut pool, start, LEN as u64) {
+                                reused += 1;
+                                v
+                            } else {
+                                let v = native_local_allocate(start, LEN as u64).expect("private device backing");
+                                pool.push_back(v.clone());
+                                v
+                            })
+                        } else { None };
+                        let list = host.new_list().expect("recording");
+                        if let Some(v) = &version { v.schedule(&list); }
+                        else { crate::records::defer_aside_copy(&list, start, shared_data as usize, LEN); }
+                        let buffer = version.as_ref().map_or(&shared, |v| &v.shadow.buffer);
+                        for reader in 0..READERS {
+                            unsafe { list.list.CopyBufferRegion(&readback, (reader * LEN) as u64, buffer, 0, LEN as u64); }
+                        }
+                        list.close();
+                        prepare_ns += prep.elapsed().as_nanos();
+                        for replay in 0..replays {
+                            let op = recording * replays + replay;
+                            if op == 0 {
+                                expected_upload += LEN;
+                            } else if workload == "sparse" {
+                                source[256..512].fill(0x20 + op as u8);
+                                expected_upload += 256;
+                            } else if workload == "dense" {
+                                source.fill(0x20 + op as u8);
+                                expected_upload += LEN;
+                            }
+                            let execute = std::time::Instant::now();
+                            host.execute(&[&list]);
+                            submit_ns += execute.elapsed().as_nanos();
+                            let got = unsafe { std::slice::from_raw_parts(mapped, LEN * READERS) };
+                            for reader in got.chunks_exact(LEN) { assert_eq!(reader, &source[..]); }
+                        }
+                        let retire = std::time::Instant::now();
+                        drop(list);
+                        drop(version);
+                        retire_ns += retire.elapsed().as_nanos();
+                    }
+                    let retire = std::time::Instant::now();
+                    native_local_trim(&mut pool, 0);
+                    retire_ns += retire.elapsed().as_nanos();
+                    assert!(pool.is_empty(), "all completed versions must retire");
+                    let after = NATIVE_LOCAL_STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
+                    let operations = recordings * replays;
+                    let source_bytes = (LEN * operations) as u64;
+                    let copied_bytes = if local { after[2] - before[2] } else { source_bytes };
+                    if local {
+                        assert_eq!(after[0] - before[0], 1);
+                        assert_eq!(after[1] - before[1], source_bytes);
+                        assert_eq!(copied_bytes, expected_upload as u64);
+                        assert_eq!(reused, recordings - 1);
+                        assert_eq!(after[5] - before[5], 1);
+                    }
+                    assert_eq!(NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed), 0);
+                    println!("DR12_LOCAL_PAIRED workload={workload} block={block} pos={pos} local={} operations={operations} readers={READERS} source_bytes={source_bytes} copied_bytes={copied_bytes} consumed_bytes={} reused={reused} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns}",
+                        u32::from(local), source_bytes * READERS as u64);
+                }
+            }
+        }
     }
 
     #[test]
