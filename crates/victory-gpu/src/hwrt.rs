@@ -12598,3 +12598,80 @@ mod tests {
 
 #[cfg(test)]
 mod wave_bench;
+
+#[cfg(test)]
+mod prc_wave_resource_delivery {
+    use super::*;
+    #[test]
+    #[ignore = "WARP allocation and size-copy proxy, not DXR build execution"]
+    fn prc_wave_resource_delivery_exact() {
+        let h=host().expect("WARP host");
+        let (initial,initial_ptr)=h.upload_buffer(4096).unwrap();
+        let (sizes,size_ptr)=h.upload_buffer(4096).unwrap();
+        unsafe {
+            std::ptr::write_bytes(initial_ptr,0x55,4096);
+            for i in 0..4096 {size_ptr.add(i).write((i*17+3) as u8);}
+        }
+        let slots:Vec<_>=(0..128usize).filter(|i|i%16<12)
+            .map(|i|(1usize,2usize,(i*8) as u64,0x10000+(i*8) as u64)).collect();
+        assert!(wave_sizes_unique(&slots,|v|*v));
+        let mut expected=vec![0x55u8;4096];
+        for &(_,_,off,_) in &slots {
+            let at=off as usize;
+            for i in at..at+8 {expected[i]=(i*17+3) as u8;}
+        }
+        let demands=[1u64<<20,512<<10,256<<10,512<<10];
+        for block in 0..8 {
+            let order=if block%2==0{[0,1,1,0]}else{[1,0,0,1]};
+            for (pos,mode) in order.into_iter().enumerate(){
+                let enabled=mode==1;
+                let start=std::time::Instant::now();
+                let mut held=Vec::<ID3D12Resource>::new();
+                let mut bytes=0u64;
+                let mut addresses=std::collections::HashSet::new();
+                for _ in 0..2 {
+                    let mut cache=None;
+                    let mut own=std::collections::HashSet::new();
+                    for demand in demands {
+                        let (at,reused)=wave_scratch_at(&mut cache,demand,enabled,|n|{
+                            let cap=LeasePool::<ID3D12Resource>::bucket(n);
+                            let buffer=h.uav_buffer(cap)?;
+                            let va=unsafe{buffer.GetGPUVirtualAddress()};
+                            assert!(addresses.insert(va));
+                            held.push(buffer);bytes+=cap;
+                            Some((va,cap))
+                        }).unwrap();
+                        if reused{assert!(own.contains(&at));}
+                        else{assert!(own.insert(at));}
+                    }
+                }
+                let alloc_ns=start.elapsed().as_nanos();
+                assert_eq!(held.len(),if enabled{2}else{8});
+                assert_eq!(bytes,if enabled{2<<20}else{(2*2304)<<10});
+                let read=h.read_back_buffer(4096).unwrap();
+                let list=h.new_list().unwrap();
+                unsafe{list.list.CopyBufferRegion(&read,0,&initial,0,4096);}
+                list.close();h.execute(&[&list]);list.reset();
+                let start=std::time::Instant::now();
+                let ranges=if enabled{wave_size_runs(&slots,|v|*v)}
+                    else{(0..slots.len()).map(|i|i..i+1).collect()};
+                for r in &ranges{
+                    let off=slots[r.start].2;
+                    unsafe{list.list.CopyBufferRegion(&read,off,&sizes,off,(r.len()*8) as u64);}
+                }
+                list.close();
+                let record_ns=start.elapsed().as_nanos();
+                h.execute(&[&list]);
+                let total_ns=start.elapsed().as_nanos();
+                let mut mapped=std::ptr::null_mut();
+                unsafe{
+                    read.Map(0,None,Some(&mut mapped)).unwrap();
+                    assert_eq!(std::slice::from_raw_parts(mapped.cast::<u8>(),4096),expected.as_slice());
+                    read.Unmap(0,None);
+                }
+                assert_eq!(ranges.len(),if enabled{8}else{96});
+                println!("PRC_WAVE_RESOURCE mode={mode} block={block} pos={pos} leases={} bucket_bytes={bytes} copy_calls={} copied_bytes={} alloc_ns={alloc_ns} record_ns={record_ns} total_ns={total_ns} oracle=exact dxr=false",held.len(),ranges.len(),slots.len()*8);
+            }
+        }
+    }
+}

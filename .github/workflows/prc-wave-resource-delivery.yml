@@ -1,0 +1,26 @@
+name: PRC ordered-wave resource qualification
+on:
+  push:
+    branches: [prc/633-wave-resource-delivery-20261206]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          cargo test --locked -p victory-gpu --lib wave_size_runs_do_not_overwrite_gaps_or_cross_pages -- --nocapture
+          cargo test --locked -p victory-gpu --lib wave_scratch_reuse_keeps_capacity_and_falls_back_to_new_lease -- --nocapture
+          VICTORY_D3D12_WARP=1 cargo test --locked --release -p victory-gpu --lib prc_wave_resource_delivery_exact -- --ignored --nocapture --test-threads=1 | tee wave.log
+          test "$(grep -c 'PRC_WAVE_RESOURCE .*oracle=exact dxr=false' wave.log)" = 32
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wave-resource-evidence
+          path: wave.log
