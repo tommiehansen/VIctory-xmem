@@ -8,6 +8,9 @@ Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay
 ## Exclusive DR XV ownership — user directive
 [DR XV Dev](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-XV-SEMANTIC-MEMORY.md) exclusively owns semantic event-driven memory replacement, CI and one upstream PR on `dev/dr15-semantic-*`. TL/BTD/PRC: read-only coordination/pinned handoffs; no edits, CI, promotion or competing HeapFeed/registry. Existing DR XIV allocations/scoped candidates continue; no premature supersession. DR XV latest recorded sparse wall regression +16.23%; admission disabled, owner resolves. #313 development closed.
 
+## HWRT leak investigation — dedicated owner (user directive, 2026-12-06)
+Dedicated HWRT developer owns issue lobomfz/VIctory-xmem#658 memory retention/leak investigation on the #452 stack, including diagnosis, isolated fixes and regression tests. TL, BTD and PRC: coordinate/read-only for overlapping leak work; avoid concurrent edits to the affected HWRT lifetime/reclamation paths and #452 branch until handoff. Other assigned work remains unchanged. Use separate fix branch; no upstream merge/force push. All six reporter archives 051/052/053/058/059/060 are under analysis. Physical AMD multi-lap validation required to claim leak resolved; do not infer resolution from CPU CI.
+
 ## #313 development closed — user directive
 #313 Dev assignment ended at user request (2026-12-06); dedicated chat closed, no active owner or further development. PR #313 remains Ready/mergeable at da258ab; CPU47684147128 and WARP47684232628 passed. Previous exclusive ownership restriction is revoked. TL may assign PRC/BTD or another developer if conflicts, regressions or review issues arise. Otherwise leave #313 untouched. Preserve verified evidence; no upstream merge/force push.
 
