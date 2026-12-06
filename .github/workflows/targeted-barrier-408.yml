@@ -1,0 +1,30 @@
+name: Targeted scoped barrier CPU cost
+on:
+  push:
+    branches: [prc/408-native-barrier-cost-20261206]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git 8c4e6633098326b94873f86140974306824b0cce fd5767fbe8951517566311563c73815bba63a7c3
+          cd tools/benchmark-suite/targeted-408
+          git show 8c4e6633098326b94873f86140974306824b0cce:crates/victory-gpu/src/waits.rs | cmp - baseline.rs
+          git show fd5767fbe8951517566311563c73815bba63a7c3:crates/victory-gpu/src/waits.rs | cmp - candidate.rs
+          rustc --edition=2024 -O main.rs -o compare
+          ./compare | tee barrier.txt
+          test "$(grep -c '^BARRIER408 ' barrier.txt)" = 736
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scoped-barrier-component
+          path: tools/benchmark-suite/targeted-408/barrier.txt
