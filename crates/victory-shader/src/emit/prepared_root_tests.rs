@@ -300,7 +300,7 @@ fn direct_root_va_exact() {
                     let address=addresses[usize::from(u.slot)-1];
                     ud[u.index as usize]=match u.root {
                         RootType::Other(USER_ROOT_CHUNK)=>root_chunk_words(address)[u.dword as usize],
-                        RootType::Other(USER_DIRECT_ROOT_VA)=>slot,
+                        RootType::Other(USER_DIRECT_ROOT_VA)=>slot as u32,
                         _=>panic!("unexpected ABI {u:?}"),
                     };
                 }
