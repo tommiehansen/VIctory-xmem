@@ -11257,7 +11257,7 @@ mod tests {
                 assert_eq!(stats.snapshot_hits,snapshot_oracle);
                 if sustained && !overlap{
                     frame_ns.sort_unstable();
-                    println!("PRC_HWRT_SUSTAINED mode={mode} block={block} pos={pos} arm={arm} submissions={generations} free_notices={batch_events} guest_bytes={} hits={} allocations={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} submit_p50_ns={} submit_p95_ns={} oracle=exact",generations*65536,stats.snapshot_hits,stats.upload_allocs,frame_ns[frame_ns.len()/2],frame_ns[(frame_ns.len()*95).div_ceil(100)-1]);
+                    println!("PRC_HWRT_SUSTAINED mode={mode} block={block} pos={pos} arm={arm} submissions={generations} arm_wall_ns={arm_wall_ns} free_notices={batch_events} guest_bytes={} hits={} allocations={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} submit_p50_ns={} submit_p95_ns={} oracle=exact",generations*65536,stats.snapshot_hits,stats.upload_allocs,frame_ns[frame_ns.len()/2],frame_ns[(frame_ns.len()*95).div_ceil(100)-1]);
                 }
                 if !sustained{println!("HWRT_REMAP_LIFECYCLE mode={mode} block={block} pos={pos} reuse={} submissions=16 words={} hits={} allocations={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",u32::from(reuse),16*n*16,stats.snapshot_hits,stats.upload_allocs,stats.copied_bytes);}
             }
