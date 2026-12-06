@@ -7,7 +7,7 @@ blocks="${3:-8}"
 gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,mapping}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
-  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture|direct_twin|bc_band) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture|direct_twin|bc_band|mesh32|mesh64|early_depth) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
 done
 gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
@@ -437,6 +437,85 @@ for pr,pattern,metrics in [
                     pairs.append((statistics.median(v[i] for v in before),statistics.median(v[i] for v in after)))
                 changes=[100*(y/x-1) for x,y in pairs]
                 f.write(f'| {a}/{b} | {metric} | {statistics.median(x for x,y in pairs)/1000:.3f} | {statistics.median(y for x,y in pairs)/1000:.3f} | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/8 |\n')
+PY
+fi
+# Isolated test-only revisions; production lowering is pinned to each PR head.
+if gate_enabled mesh32 || gate_enabled mesh64; then
+  for gate in mesh32 mesh64; do
+    if ! gate_enabled "$gate"; then continue; fi
+    case "$gate" in
+      mesh32) pr=656; src=5917d4af18b73e1954f88cbfebfe6bdb7bbe1348; rev=c70bb3ed94f91c7c7d27cd92e8da5d2edf3f5750;;
+      mesh64) pr=660; src=e61fdabe4d2dde49e845274f71c8f39a7e28bb27; rev=00baca0fda5d29ddbae102619c7699ece0541d41;;
+    esac
+    checkout "$gate" "$rev"
+    printf '%s_production_source=%s\n' "$pr" "$src" >> "$out/manifest.txt"
+    (
+      cd "$tmp/$gate"
+      VICTORY_MESH_PHYSICAL=1 VICTORY_MESH_BLOCKS="$blocks" cargo test --locked --release -p victory-shader --lib mesh_lane_physical_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$pr-physical.log"
+      grep -q 'test result: ok. 1 passed' "$out/$pr-physical.log"
+    )
+  done
+fi
+if gate_enabled early_depth; then
+  checkout early_depth bcde4eb029d212c41e7121d7afa64a73be641051
+  printf '670_production_source=%s\n' 276f3409971f54366daba5d1fbd92101571d5da7 >> "$out/manifest.txt"
+  (
+    cd "$tmp/early_depth"
+    VICTORY_EARLY_PHYSICAL=1 VICTORY_EARLY_BLOCKS="$blocks" cargo test --locked --release -p victory-shader --lib early_reject_buffer_profile_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/670-physical.log"
+    grep -q 'test result: ok. 1 passed' "$out/670-physical.log"
+  )
+fi
+if gate_enabled mesh32 || gate_enabled mesh64 || gate_enabled early_depth; then
+python3 - "$out" "$blocks" <<'PY'
+import pathlib, re, statistics, sys
+root=pathlib.Path(sys.argv[1]); blocks=int(sys.argv[2])
+for pr,expected in [(656,7),(660,4),(670,12)]:
+    path=root/f'{pr}-physical.log'
+    if not path.exists(): continue
+    raw=path.read_text(errors='replace')
+    groups={}
+    if pr==670:
+        assert 'EARLY_PHYSICAL_ADAPTER' in raw
+        pat=r'EARLY_PHYSICAL_ARM split=(\d+) color=(\[[^]]+\]) block=(\d+) pos=(\d+) arm=(\d+).*?EARLY_PHYSICAL_QUERY occlusion=(\d+) ps=(\d+) ticks=(\d+) frequency=(\d+)'
+        rows=re.findall(pat,raw,re.S)
+        assert len(rows)==expected*blocks*4
+        assert raw.count('EARLY_REJECT_BUFFER_EXACT split=')==expected*blocks
+        for split,color,b,p,arm,occ,ps,ticks,freq in rows:
+            key=(f'{split} {color}',int(b),int(p))
+            assert key not in groups
+            assert int(freq)>0 and int(ticks)>0
+            groups[key]=(int(arm),int(ticks)*1e9/int(freq),int(occ),int(ps))
+    else:
+        assert f'MESH_PHYSICAL_ADAPTER pr={pr}' in raw
+        pat=rf'MESH_PHYSICAL_ARM pr={pr} case=(\S+) block=(\d+) pos=(\d+) arm=(\d+).*?MESH_PHYSICAL_QUERY draws=128 ticks=(\d+) frequency=(\d+).*?MESH_PHYSICAL_EXACT pr={pr} case=\1 block=\2 pos=\3 arm=\4 oracle=exact'
+        rows=re.findall(pat,raw,re.S)
+        assert len(rows)==expected*blocks*4
+        for case,b,p,arm,ticks,freq in rows:
+            key=(case,int(b),int(p))
+            assert key not in groups and int(freq)>0 and int(ticks)>0
+            groups[key]=(int(arm),int(ticks)*1e9/int(freq)/128)
+    cases=sorted({k[0] for k in groups})
+    assert len(cases)==expected
+    assert set(groups)=={(case,b,p) for case in cases for b in range(blocks) for p in range(4)}
+    with (root/f'{pr}-physical-summary.md').open('w') as f:
+        f.write('| Case | Metric | Off median | On median | Paired change | Wins |\n|---|---|---:|---:|---:|---:|\n')
+        for case in cases:
+            for b in range(blocks):
+                order=[0,1,1,0] if b%2==0 else [1,0,0,1]
+                assert [groups[case,b,p][0] for p in range(4)]==order
+                if pr==670:
+                    occlusion=[groups[case,b,p][2] for p in range(4)]
+                    assert len(set(occlusion))==1, (case,occlusion)
+                    assert (occlusion[0]==0)==case.startswith('40 ')
+            for metric,label in ([(1,'instrumented draw ns'),(2,'occlusion samples'),(3,'PS invocations')] if pr==670 else [(1,'ns/draw (128 draws)')]):
+                pairs=[]
+                for b in range(blocks):
+                    arm=[groups[case,b,p] for p in range(4)]
+                    pairs.append(tuple(statistics.median(v[metric] for v in arm if v[0]==mode) for mode in (0,1)))
+                changes=[100*(z/a-1) for a,z in pairs if a>0]
+                delta=f'{statistics.median(changes):+.2f}%' if len(changes)==blocks else 'n/a (zero baseline)'
+                f.write(f'| {case} | {label} | {statistics.median(a for a,z in pairs):.2f} | {statistics.median(z for a,z in pairs):.2f} | {delta} | {sum(z<a for a,z in pairs)}/{blocks} |\n')
+        f.write('\nGPU timestamps are instrumented whole-draw intervals, not isolated stage cost or gameplay FPS.\n')
 PY
 fi
 python3 - "$out" <<'PY'
