@@ -410,7 +410,7 @@ impl HostList {
     }
 }
 
-pub(crate) static DIRECT_READBACK:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+pub(crate) static DIRECT_READBACK:[std::sync::atomic::AtomicU64;2]=[const{std::sync::atomic::AtomicU64::new(0)};2];
 
 fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
     row!=0&&rows!=0&&row==u64::from(pitch)&&pitch.is_multiple_of(256)
