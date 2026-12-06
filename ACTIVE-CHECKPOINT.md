@@ -31,9 +31,9 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Permanent ledger PHASES-8-10.md (this branch); PR-COMPLETION.md and PERFORMANCE-QUALIFICATION.md (tracking/pr-completion).
  
 ## PRC 50/40/10 — next
-- Frame 50%: #715 delivered. Upload 908f286 CI47711713031 tests passed, paired 1/2/32 -4.65/-2.84/-93.12%, wins20/21/32 of32; isolate/deliver exact pin if gates met. Card span 3c63c59 CI47712266727 pending. Snapshot sparse +1.75% blocked; respect connector restrictions. Direct texture/readback need minimal placement dependencies; adjacent upload 68824cb needs timing. AMD UM parked.
-- ABI/shader 40%: color 66d5975 CI47712190110 tests passed but repeated +35.30%, mixed +20.51%; fix or park. Mutation 6bbd1d8 CI47712018361 and root batching 990dca7 CI47712130176 pending. Projection continuous regressions, root tables actual elapsed remain. Qualify state runs bf17589, precise roots 2681f18, single pipeline 6906a6e, streamed roots 0734079, ordinary depth cb03b96 after handoff.
-- Delivery 10%: #710/#712/#715 delivered. #710 external RX7800XT report ledger 22d38b4; add to PR body, no rerun. Finish independent candidates; enforce PR-FORMAT.md. Resume fe05f1c. HWRT/DR XV/#313 excluded.
+- Frame 50%: #716 delivered, #703 prerequisite. Card span 3c63c59 CI47712266727 passed; fallback neutral, simulated bulk only. Prove real activation/operation count; qualify isolated Card Fill Runs 59e5d21. Adjacent upload needs timing; Direct Regions minimal placement closure. Snapshot sparse +1.75% connector blocked. AMD UM parked.
+- ABI/shader 40%: Mutation 6bbd1d8 CI47712018361 all medians -20.59..-98.26%; real host bind/dispatch and fallback gate. Root batching 990dca7 singleton +13.28%; color repeated +35.30%, mixed +20.51%; redesign or park, no identical reruns. Native Projection regressions, Root Table elapsed; qualify independent Buffer Binding 0288d02, ordinary depth and remaining handoffs.
+- Delivery 10%: #710/#712/#715/#716 delivered; #710 RX7800XT evidence added. Prioritize independent delivery. #574 await BTD repair; validate exact pin, update existing PR, notify Milkhaus-tech after verified benefit. See PRC ledger 5259995. PR-FORMAT.md mandatory. Resume 9bdbe3c. HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
 - 6e73ffe: depth cb03b96, card runs 64c0121, buffer binding 0288d02 CI47712423047 passed/handed off. Card isolated 59e5d21 PRC qualifies; no push CI yet. 80/15/5; HWRT/DR XV/#313 excluded.
