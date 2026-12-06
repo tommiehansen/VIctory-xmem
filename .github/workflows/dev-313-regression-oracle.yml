@@ -1,7 +1,7 @@
-name: 313 adversarial full queue regression oracle
+name: 313 covering index full cost and exactness oracle
 on:
   push:
-    branches: [dev/313-regression-oracle-20261206]
+    branches: [dev/313-covering-oracle-20261206]
 permissions:
   contents: read
 jobs:
@@ -13,9 +13,9 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 fa1110d8728ebfe9fd63dd8653c7fdbcbe3c2234
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 eb42245da524d10c33fcab7ea1523f6654c103c1
           git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
-          git show fa1110d8728ebfe9fd63dd8653c7fdbcbe3c2234:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
+          git show eb42245da524d10c33fcab7ea1523f6654c103c1:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
           python3 - <<'PY'
           from pathlib import Path
           def extract(path, mod, call, scan):
@@ -42,6 +42,29 @@ jobs:
               }
               q
           }
+          pub fn mutate(q:&mut TextureQueue,ops:&[(u32,u64,u64,u8)]){
+              for &(slot,frame,due,kind) in ops {
+                  let w=q.slots.get(&slot).map_or(0,|w|w.write);
+                  match kind {
+                      0=>q.written(slot,frame,due,false),
+                      1=>q.written(slot,frame,due,true),
+                      2=>q.changed(slot,frame,due),
+                      3=>q.later(slot,w,frame,8),
+                      4=>q.partly(slot,w,due,4096),
+                      5=>q.recheck(slot,w,due,(4096,4096),17,1,frame,None),
+                      6=>q.hold(slot,w),
+                      7=>q.done(slot,w),
+                      8=>{q.changed(slot,frame,due);q.done(slot,w);},
+                      9=>q.wake(frame,true,&[(slot,w)]),
+                      10=>q.remove(slot),
+                      11=>{q.room(frame);},
+                      _=>q.done(slot,w.wrapping_add(1)),
+                  }
+              }
+          }
+          pub fn snapshot(q:&TextureQueue)->String{
+              format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",q.slots,q.held,q.sleepers,q.kinds,q.writes,q.release_frame,q.last_woken)
+          }
           pub fn run(q:&TextureQueue,frame:u64,max:usize)->(Vec<(u32,u64)>,[u64;7]){
               let (due,census)=q.SCAN(frame,max!=0);
               (TextureQueue::CALL(due,max,frame),census)
@@ -49,7 +72,7 @@ jobs:
           }
           """.replace("CALL",call).replace("SCAN",scan)
           p=Path("/tmp/queue.rs")
-          p.write_text("mod host { pub fn now_ms()->u64 { 1 } }\n"+extract("/tmp/base-host.rs","base","in_order","scan")+extract("/tmp/candidate-host.rs","candidate","ordered_due","scan_for_order"))
+          p.write_text("mod host { pub fn now_ms()->u64 { 1 } }\n"+extract("/tmp/base-host.rs","base","in_order","scan")+extract("/tmp/candidate-host.rs","candidate","in_order","scan"))
           PY
           cat >> /tmp/queue.rs <<'RS'
           #[test]
@@ -101,6 +124,87 @@ jobs:
               }
               assert_eq!(rows,2240);
           }
+          #[test]
+          fn covering_mutation_and_total_cost() {
+              use std::{hint::black_box,time::Instant};
+              let mut seed=0x5a17u64;
+              let mut rand=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed>>32};
+              for n in [64usize,1024,8192,27000] {
+                  for shape in 0..5 {
+                      for mix in 0..2 {
+                          let mut order:Vec<u32>=(0..n as u32).collect();
+                          match shape {
+                              1=>order.reverse(),
+                              2=>{for _ in 0..n/100 {let a=rand() as usize%n;let b=rand() as usize%n;order.swap(a,b);}},
+                              3=>{for i in (1..n).rev(){order.swap(i,rand() as usize%(i+1));}},
+                              4=>{for chunk in order.chunks_mut(128){chunk.reverse();}},
+                              _=>{},
+                          }
+                          let entries:Vec<_>=order.iter().enumerate().map(|(i,&slot)|{
+                              (slot,1,if i%8==0{1000}else{2+(i%7) as u64},if mix==0{0}else{(i%9).min(4) as u8})
+                          }).collect();
+                          let ops:Vec<_>=(0..2048).map(|i|{
+                              let frame=10+(i/128) as u64;
+                              (rand() as u32 % (n as u32+64),frame,frame+rand()%16,(rand()%13) as u8)
+                          }).collect();
+                          let mut b=base::build(&entries);
+                          let mut c=candidate::build(&entries);
+                          assert_eq!(base::snapshot(&b),candidate::snapshot(&c));
+                          for chunk in ops.chunks(128){
+                              base::mutate(&mut b,chunk);candidate::mutate(&mut c,chunk);
+                              assert_eq!(base::snapshot(&b),candidate::snapshot(&c));
+                              let frame=chunk.last().unwrap().1;
+                              assert_eq!(base::run(&b,frame,4096),candidate::run(&c,frame,4096));
+                          }
+                          for phase in ["build","mutate","lifecycle"] {
+                              let run=|fast:bool|{
+                                  let loops=if n<1024{8}else{3};
+                                  let mut elapsed=0u128;
+                                  for _ in 0..loops {
+                                      if fast {
+                                          let start=Instant::now();
+                                          let mut q=candidate::build(black_box(&entries));
+                                          let built=start.elapsed().as_nanos();
+                                          let start=Instant::now();
+                                          if phase!="build"{
+                                              for chunk in ops.chunks(128){
+                                                  candidate::mutate(&mut q,black_box(chunk));
+                                                  if phase=="lifecycle"{black_box(candidate::run(&q,chunk.last().unwrap().1,4096));}
+                                              }
+                                          }
+                                          let changed=start.elapsed().as_nanos();
+                                          black_box(&q);
+                                          elapsed+=match phase{"build"=>built,"mutate"=>changed,_=>built+changed};
+                                      }else{
+                                          let start=Instant::now();
+                                          let mut q=base::build(black_box(&entries));
+                                          let built=start.elapsed().as_nanos();
+                                          let start=Instant::now();
+                                          if phase!="build"{
+                                              for chunk in ops.chunks(128){
+                                                  base::mutate(&mut q,black_box(chunk));
+                                                  if phase=="lifecycle"{black_box(base::run(&q,chunk.last().unwrap().1,4096));}
+                                              }
+                                          }
+                                          let changed=start.elapsed().as_nanos();
+                                          black_box(&q);
+                                          elapsed+=match phase{"build"=>built,"mutate"=>changed,_=>built+changed};
+                                      }
+                                  }
+                                  elapsed as f64/loops as f64
+                              };
+                              run(false);run(true);
+                              for block in 0..8 {
+                                  let mut b=Vec::new();let mut c=Vec::new();let mut control=Vec::new();
+                                  let seq=if block%2==0{[0,1,2,2,1,0]}else{[2,1,0,0,1,2]};
+                                  for mode in seq{let t=run(mode==1);match mode{0=>b.push(t),1=>c.push(t),_=>control.push(t)}}
+                                  println!("DEV313_MUT phase={phase} n={n} shape={shape} mix={mix} block={block} base_ns={:.1} candidate_ns={:.1} control_ns={:.1}",(b[0]+b[1])/2.,(c[0]+c[1])/2.,(control[0]+control[1])/2.);
+                              }
+                          }
+                      }
+                  }
+              }
+          }
           RS
           rustc --edition 2024 --test -O -Awarnings /tmp/queue.rs -o /tmp/queue
           /tmp/queue --nocapture --test-threads=1 | tee evidence.txt
@@ -113,6 +217,12 @@ jobs:
                   *case,block,b,c,control=m.groups()
                   by[tuple(case)].append((float(b),float(c),float(control)))
           assert len(by)==280
+          for line in open("evidence.txt"):
+              m=re.search(r"DEV313_MUT phase=(\w+) n=(\d+) shape=(\d+) mix=(\d+) block=(\d+) base_ns=([\d.]+) candidate_ns=([\d.]+) control_ns=([\d.]+)",line)
+              if m:
+                  *case,block,b,c,control=m.groups()
+                  by[tuple(case)].append((float(b),float(c),float(control)))
+          assert len(by)==400
           failed=[]
           for case,rows in by.items():
               assert len(rows)==8
