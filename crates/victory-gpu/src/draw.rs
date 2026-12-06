@@ -731,6 +731,39 @@ fn pure_constant_payload_mutation_boundaries() {
     assert!(!state.host_roots[1].constant_published(3));
 }
 
+// Compile only full, ordered, contiguous constant projections.
+pub(crate) fn constant_payload_span(words: impl Iterator<Item=(RootType,u8,u32,usize)>) -> Option<(u8,u32,usize)> {
+    let mut words=words;
+    let (root,slot,start,index) = words.next()?;
+    if root != RootType::Constants || index != 0 { return None; }
+    let mut count=1usize;
+    for (root,source,dword,index) in words {
+        if root != RootType::Constants || source != slot || index != count
+            || start.checked_add(count as u32) != Some(dword) || count >= 64 {
+            return None;
+        }
+        count+=1;
+    }
+    Some((slot,start,count))
+}
+
+#[cfg(test)]
+#[test]
+fn constant_payload_span_requires_exact_contiguous_words() {
+    let c=RootType::Constants;
+    assert_eq!(constant_payload_span([(c,2,4,0),(c,2,5,1)].into_iter()),Some((2,4,2)));
+    assert!(constant_payload_span([(c,2,4,0),(c,2,6,1)].into_iter()).is_none());
+    assert!(constant_payload_span([(c,2,4,0),(c,3,5,1)].into_iter()).is_none());
+    assert!(constant_payload_span([(c,2,4,0),(c,2,5,0)].into_iter()).is_none());
+    let mut state=State::default();
+    state.set_constants(false,2,&[10,20,30,40],0);
+    let mut out=[0;2];
+    assert!(state.copy_constant_span(false,2,1,&mut out));
+    assert_eq!(out,[20,30]);
+    assert!(!state.copy_constant_span(false,2,3,&mut out));
+    assert!(!state.copy_constant_span(true,2,1,&mut out));
+}
+
 #[cfg(test)]
 #[test]
 fn prc_mutation_payload_paired() {
@@ -751,8 +784,10 @@ fn prc_mutation_payload_paired() {
                         }
                         if mode == 1 && state.host_roots[0].constant_published(0) { continue; }
                         let mut payload = [0u32; 64];
-                        for word in 0..dwords {
-                            payload[word] = state.user_value(false, 0, RootType::Constants, word as u32);
+                        if mode == 0 || !state.copy_constant_span(false,0,0,&mut payload[..dwords]) {
+                            for word in 0..dwords {
+                                payload[word] = state.user_value(false, 0, RootType::Constants, word as u32);
+                            }
                         }
                         std::hint::black_box(&payload[..dwords]);
                         if state.host_roots[0].payload_changed(0, &payload[..dwords]) { writes[mode] += 1; }
@@ -1876,6 +1911,18 @@ impl State {
 
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
+    // Copy an exact contiguous root projection; missing roots retain generic semantics.
+    fn copy_constant_span(&self, compute: bool, slot: u8, start: u32, values: &mut [u32]) -> bool {
+        let Some(Root::Constants(words)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return false;
+        };
+        let start = start as usize;
+        let Some(end) = start.checked_add(values.len()) else { return false; };
+        let Some(source) = words.get(start..end) else { return false; };
+        values.copy_from_slice(source);
+        true
+    }
+
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
@@ -2577,8 +2624,9 @@ impl State {
                 // A pure constant payload has no descriptor, memory, or
                 // material side effects. Keep resource preparation outside
                 // this gate; only the entire redundant projection is skipped.
+                let span = t.constant_span.filter(|&(_,_,count)| count == dwords as usize);
                 let pure = !cfg!(feature = "diagnostics") && t.constant_payload
-                    && stage.shader.material_fields.is_none();
+                    && span.is_some() && stage.shader.material_fields.is_none();
                 if !(pure && self.host_roots[usize::from(compute)].constant_published(param)) {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2590,6 +2638,8 @@ impl State {
                         &mut more
                     }
                 };
+                if !(pure && span.is_some_and(|(slot,start,_)|
+                    self.copy_constant_span(compute,slot,start,values))) {
                 for (user_index,u) in t.host.user_data.iter().enumerate() {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
@@ -2629,6 +2679,7 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
                 }
                 if let Some(fields) = stage.shader.material_fields
                     && t.host
