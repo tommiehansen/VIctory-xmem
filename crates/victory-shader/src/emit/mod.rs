@@ -597,6 +597,35 @@ pub fn emit_with_retries(
     }
 }
 
+/// Opt-in recovery of refused native Wave64 shaders, separate from performance.
+pub fn native_wave64_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_NATIVE_WAVE64_RETRY").is_some_and(|v| v == "1"))
+}
+
+fn native_wave64_retry_needed<T>(
+    stage: HwStage, wave64: bool, host_max: u32, original: &Result<T, ShaderError>,
+) -> bool {
+    stage == HwStage::Cs && wave64 && host_max == 64
+        && matches!(original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+}
+
+#[cfg(test)]
+#[test]
+fn native_wave64_retry_refuses_every_unproven_case() {
+    let refused: Result<(), ShaderError> = Err(ShaderError::Unsupported {
+        offset: 0, what: "cross-lane operation where not every lane runs",
+    });
+    let unrelated: Result<(), ShaderError> = Err(ShaderError::Unsupported { offset: 0, what: "unrelated" });
+    assert!(native_wave64_retry_needed(HwStage::Cs, true, 64, &refused));
+    assert!(!native_wave64_retry_needed(HwStage::Cs, true, 32, &refused));
+    assert!(!native_wave64_retry_needed(HwStage::Cs, true, 4, &refused));
+    assert!(!native_wave64_retry_needed(HwStage::Cs, false, 64, &refused));
+    assert!(!native_wave64_retry_needed(HwStage::Ps, true, 64, &refused));
+    assert!(!native_wave64_retry_needed(HwStage::Cs, true, 64, &unrelated));
+    assert!(!native_wave64_retry_needed(HwStage::Cs, true, 64, &Ok(())));
+}
+
 /// Emits a program whose earlier stages already ran.
 pub(crate) fn emit(
     c: &Container,
@@ -633,6 +662,25 @@ pub(crate) fn emit(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    // Retry only a refused native Wave64 program on a host supporting Wave64.
+    // The existing conservative CFG transformations reject observable scalar
+    // changes across empty EXEC skips. Do not use the approximate half-wave
+    // forms for this retry, and never replace a successful original.
+    if native_wave64_retry()
+        && native_wave64_retry_needed(native.stage, native.wave64, lower::host_max_wave(), &original)
+    {
+        for form in [ir::without_early_outs(p), ir::without_skips(p, false)] {
+            let Some(recovered) = form else { continue };
+            let Ok(st) = structure::structure(&recovered) else { continue };
+            let Ok(io) = io::raise(&recovered, native) else { continue };
+            let Ok(res) = resource::track(&recovered, &native.layout, native.stage, Some(&st)) else { continue };
+            lower::take_needs();
+            if let Ok((shader, Some(64))) = emit_program(c, native, &recovered, &st, &io, &res) {
+                return Ok(shader);
+            }
+        }
+        lower::take_needs();
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out

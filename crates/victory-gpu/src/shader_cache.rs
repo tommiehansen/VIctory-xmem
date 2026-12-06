@@ -131,6 +131,9 @@ fn build() -> [u8; 32] {
         if std::env::var_os("VICTORY_LATE_FIXED_DESCRIPTOR").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"late fixed raw SRV descriptor placement v3\0");
         }
+        if victory_shader::emit::native_wave64_retry() {
+            bytes.extend_from_slice(b"exact native wave64 retry v1\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::uniform_guest_loads() {

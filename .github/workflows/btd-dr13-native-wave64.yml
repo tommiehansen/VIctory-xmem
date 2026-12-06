@@ -1,0 +1,21 @@
+name: Exact native Wave64 recovery candidate
+on:
+  push:
+    branches: ['btd/dr13-exact-wave64-retry-20261206']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib native_wave64_retry_refuses_every_unproven_case
+      - run: cargo test --locked -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
