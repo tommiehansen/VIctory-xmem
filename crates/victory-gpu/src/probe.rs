@@ -175,3 +175,25 @@ pub(crate) fn snap(list: &HostList, seq: u64, tag: &'static str, ranges: &[(u64,
         });
     }
 }
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn vk_capture_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_VK_CAPTURE").as_deref()==Ok("1"))
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn vk_capture_cap()->u64 {
+    probe().map_or(0,|p|p.cap.min(32<<20))
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn write_vk_capture(seq:u64,dxil:&[u8],manifest:&str)->bool {
+    let Some(p)=probe() else{return false;};
+    if dxil.is_empty()||dxil.len()>4<<20||manifest.len()>4096{return false;}
+    let write=|suffix:&str,bytes:&[u8]|->std::io::Result<()>{
+        std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(p.dir.join(format!("{seq:05}.{suffix}")))?.write_all(bytes)
+    };
+    write("dxil",dxil).is_ok()&&write("vk-capture",manifest.as_bytes()).is_ok()
+}

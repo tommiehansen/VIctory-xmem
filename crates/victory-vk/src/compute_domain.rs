@@ -621,3 +621,72 @@ fn exclusive_compute_domain_exact() {
     assert!(domain.release(c));
     assert_eq!(domain.allocated,0);
 }
+
+#[cfg(test)]
+#[test]
+#[ignore="local exact baseline capture and independently mapped SPIR-V"]
+fn captured_raw_dispatch_exact(){
+    use std::{path::PathBuf,time::Instant};
+    let manifest=PathBuf::from(std::env::var_os("VICTORY_VK_CAPTURE_MANIFEST").expect("capture manifest"));
+    let spv=PathBuf::from(std::env::var_os("VICTORY_VK_CAPTURE_SPV").expect("validated mapped SPIR-V"));
+    let stem=manifest.file_stem().unwrap().to_str().unwrap();
+    assert!(stem.bytes().all(|b|b.is_ascii_digit()));
+    let dir=manifest.parent().unwrap();
+    let text=std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.len()<=4096);
+    let mut lines=text.lines();
+    assert_eq!(lines.next(),Some("victory-vk-capture-v1"));
+    let hash=lines.next().unwrap();
+    assert_eq!(hash.len(),64);
+    assert!(hash.bytes().all(|b|b.is_ascii_hexdigit()));
+    let mut shape=lines.next().unwrap().split_whitespace();
+    assert_eq!(shape.next(),Some("groups"));
+    let groups:[u32;3]=std::array::from_fn(|_|shape.next().unwrap().parse().unwrap());
+    assert!(shape.next().is_none()&&groups.iter().all(|&n|n>0&&n<=65535));
+    let mut root=lines.next().unwrap().split_whitespace();
+    assert_eq!(root.next(),Some("root"));
+    let root:Vec<u8>=root.flat_map(|word|u32::from_str_radix(word,16).unwrap().to_le_bytes()).collect();
+    assert!(root.len()<=128);
+    let mut domain=ComputeDomain::new().unwrap();
+    let mut ids=Vec::new();
+    let mut inputs=Vec::new();
+    let mut expected=Vec::new();
+    let mut spans=Vec::new();
+    let mut slots=Vec::new();
+    for line in lines{
+        let mut f=line.split_whitespace();
+        let role=f.next().unwrap();
+        assert!(role=="srv"||role=="uav");
+        let slot:u8=f.next().unwrap().parse().unwrap();
+        assert!(!slots.contains(&(role,slot)));
+        slots.push((role,slot));
+        let bytes:u64=f.next().unwrap().parse().unwrap();
+        let address=u64::from_str_radix(f.next().unwrap(),16).unwrap();
+        assert!(f.next().is_none()&&bytes>0&&bytes<=32<<20&&bytes%4==0&&ids.len()<MAX_BINDINGS);
+        let end=address.checked_add(bytes).unwrap();
+        assert!(!spans.iter().any(|&(a,b)|a<end&&address<b));
+        spans.push((address,end));
+        let read=|tag:&str|{
+            let path=dir.join(format!("{stem}-{tag}-{address:x}-{bytes:x}.bin"));
+            assert_eq!(std::fs::metadata(&path).unwrap().len(),bytes);
+            std::fs::read(path).unwrap()
+        };
+        let before=read("pre");
+        let after=read("post");
+        if role=="srv"{assert_eq!(before,after,"baseline mutated read-only SRV");}
+        ids.push(domain.allocate(bytes).unwrap());
+        inputs.push(before);
+        expected.push(after);
+    }
+    assert!(slots.iter().any(|&(role,_)|role=="uav"));
+    let words=ash::util::read_spv(&mut std::fs::File::open(spv).unwrap()).unwrap();
+    let pipeline=unsafe{domain.pipeline(&words,ids.len(),root.len())}.unwrap();
+    for replay in 0..3 {
+        for (&id,bytes) in ids.iter().zip(&inputs){domain.upload(id,bytes).unwrap();}
+        let start=Instant::now();
+        unsafe{domain.dispatch(&[Dispatch{pipeline,buffers:&ids,root:&root,groups}])}.unwrap();
+        let ns=start.elapsed().as_nanos();
+        for (&id,bytes) in ids.iter().zip(&expected){assert_eq!(&domain.read(id).unwrap(),bytes,"capture replay mismatch");}
+        println!("VK_CAPTURE_EXACT replay={replay} buffers={} ns={ns}",ids.len());
+    }
+}

@@ -29,6 +29,22 @@ jobs:
           test "$(grep -c 'VK_DOMAIN_EXACT block=' domain.log)" = 32
           test "$(grep -c 'VK_DOMAIN_BDA_EXACT block=' domain.log)" = 32
           test "$(grep -c 'VK_BORROWED_EXACT block=' domain.log)" = 32
+          test "$(grep -c 'VK_BORROWED_REUSE_EXACT block=' domain.log)" = 32
+          mkdir replay-fixture
+          python3 - <<'PY'
+          import struct,pathlib
+          p=pathlib.Path('replay-fixture')
+          n=64
+          source=[(i*65599)^0x12345678 for i in range(n)]
+          data=struct.pack('<64I',*source)
+          result=struct.pack('<64I',*((((x^7)*2654435761)+i)&0xffffffff for i,x in enumerate(source)))
+          (p/'00000.vk-capture').write_text('victory-vk-capture-v1\n'+'0'*64+'\ngroups 1 1 1\nroot 00000040 00000007\nsrv 1 256 1000\nuav 2 256 2000\n')
+          for tag,address,blob in [('pre','1000',data),('post','1000',data),('pre','2000',bytes(256)),('post','2000',result)]:
+              (p/f'00000-{tag}-{address}-100.bin').write_bytes(blob)
+          PY
+          VICTORY_VK_CAPTURE_MANIFEST="$PWD/replay-fixture/00000.vk-capture" VICTORY_VK_CAPTURE_SPV="$PWD/domain.spv" cargo test --locked -p victory-vk --features backend captured_raw_dispatch_exact -- --ignored --nocapture --test-threads=1 | tee replay.log
+          test "$(grep -c 'VK_CAPTURE_EXACT replay=' replay.log)" = 3
+          bash -n tools/qualify-vk-capture.sh
           echo 'block,arm,mode,ns,output_bytes' > borrowed.csv
           grep 'VK_BORROWED_EXACT block=' domain.log | sed -E 's/.*VK_BORROWED_EXACT block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) output_bytes=([0-9]+).*/\1,\2,\3,\4,\5/' >> borrowed.csv
           echo 'block,arm,mode,ns,output_bytes' > domain-bda.csv
@@ -63,4 +79,5 @@ jobs:
         run: |
           $env:VICTORY_VK_SPIRV = Join-Path $PWD detile.spv
           cargo check --locked -p victory --features direct-vulkan
+          cargo check --locked -p victory-gpu --features direct-vulkan,diagnostics
           cargo test --locked -p victory-gpu --features direct-vulkan --lib exact_title_plan_rejects_mismatched_dispatch_and_abi -- --nocapture

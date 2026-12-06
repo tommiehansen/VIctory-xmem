@@ -2506,11 +2506,36 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         threads: [u32; 3],
+        _flags:u32,
     ) -> Option<(u64, Vec<(u64, u64)>)> {
         use std::fmt::Write;
         let stage = p.stages.first()?;
         let (seq, data) = crate::probe::wanted(&stage.shader.hash)?;
         let t = stage.translated();
+        #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+        if data && crate::probe::vk_capture_enabled() {
+            // Capture only the exact admitted raw root family on the baseline
+            // D3D12 path; never generate a trusted plan during title execution.
+            if crate::host::vulkan::title_enabled(){return None;}
+            let (root,inputs)=self.direct_vk_inputs(p,_flags)?;
+            if threads.iter().any(|&n|n==0||n>65535){return None;}
+            let mut ranges=Vec::with_capacity(inputs.len());
+            let mut manifest=format!("victory-vk-capture-v1\n{}\ngroups {} {} {}\nroot",
+                blake3::hash(&t.host.dxil).to_hex(),threads[0],threads[1],threads[2]);
+            for word in root {let _=write!(manifest," {word:08x}");}
+            manifest.push('\n');
+            for (write,slot,address,bytes,s) in inputs {
+                if bytes>crate::probe::vk_capture_cap(){return None;}
+                let (buffer,offset)=crate::um::mirror_over(address,bytes)?;
+                if buffer.as_raw()!=s.buffer.as_raw()||offset!=s.offset(address){return None;}
+                let _=writeln!(manifest,"{} {slot} {bytes} {address:x}",if write{"uav"}else{"srv"});
+                ranges.push((address,bytes));
+            }
+            if !crate::probe::write_vk_capture(seq,&t.host.dxil,&manifest){return None;}
+            crate::probe::snap(list,seq,"pre",&ranges);
+            // Capture every range post-dispatch, including read-only SRVs.
+            return Some((seq,ranges));
+        }
         let mut text = format!(
             "dispatch {seq} frame {} list {:#x} shader {} threads {threads:?} data {data}",
             crate::frame::current(),
@@ -4428,10 +4453,10 @@ impl State {
     /// bridge. Reuse the normal binder's exact retained UM shadows (not
     /// independently resolved pointers), including its write bookkeeping.
     #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
-    fn direct_vk_dispatch(&mut self,list:&HostList,p:&HostPipeline,groups:[u32;3],flags:u32)->Option<bool>{
-        use crate::host::vulkan::{Binding,title_enabled};
+    fn direct_vk_inputs<'a>(&'a self,p:&HostPipeline,flags:u32)
+        ->Option<(Vec<u32>,Vec<(bool,u8,u64,u64,&'a crate::shadow::Shadow)>)>{
         use victory_shader::emit::USER_VIEW_BIAS;
-        if !title_enabled() || flags!=0 || p.stages.len()!=1 || self.targets_set
+        if flags!=0 || p.stages.len()!=1 || self.targets_set
             || self.depth!=0 || self.reflection_miss.is_some()
             || crate::pipeline::is_builder(self.pipeline as This)
         {return None;}
@@ -4445,8 +4470,6 @@ impl State {
             || t.used.iter().any(|u|!(u.root==RootType::Constants
                 || u.root==RootType::Descriptor && matches!(u.kind,ResourceType::Srv|ResourceType::Uav)))
         {return None;}
-        let plan=stage.shader.vk_title(&t.host.dxil)?;
-        if plan.groups!=groups{return None;}
         // Fixed root constants only. A view bias must be exactly zero.
         let mut root=vec![0u32;t.host.user_data_dwords() as usize];
         if root.len()>32{return None;}
@@ -4457,12 +4480,14 @@ impl State {
                 _=>return None,
             };
         }
-        if !plan.accepts(groups,&root,&t.host.root_srvs,&t.host.root_uavs){return None;}
+        let count=t.host.root_srvs.len()+t.host.root_uavs.len();
+        if count==0||count>4||t.host.root_uavs.is_empty(){return None;}
         let heap=crate::descriptor::heap(*self.heaps.first().filter(|&&h|h!=0)? as This);
         let heap_key=std::ptr::from_ref(heap) as usize;
-        let mut bindings=Vec::with_capacity(plan.bindings.len());
-        let mut spans=Vec::<(u64,u64)>::with_capacity(plan.bindings.len());
-        for &(write,slot,bytes) in &plan.bindings {
+        let mut bindings=Vec::with_capacity(count);
+        let mut spans=Vec::<(u64,u64)>::with_capacity(count);
+        for (write,slot) in t.host.root_srvs.iter().map(|&s|(false,s))
+            .chain(t.host.root_uavs.iter().map(|&s|(true,s))) {
             let &Root::View(address)=self.roots_ref(true).get(usize::from(slot))? else{return None;};
             // Special translator-owned views cannot enter through a title
             // slot; require the declared guest root of the same access.
@@ -4473,15 +4498,32 @@ impl State {
             let (_,shadow)=if write{self.root_uav_slots.get(&key)?}else{self.root_srv_slots.get(&key)?};
             let s=shadow.as_ref()?;
             let current=crate::shadow::find(address,1)?;
-            if !std::sync::Arc::ptr_eq(s,&current) || !s.in_place()
-                || s.left(address)!=bytes || s.reach(address)!=bytes
-                || !crate::um::covers(address,bytes){return None;}
+            let bytes=s.left(address);
+            if bytes==0||bytes%4!=0||!std::sync::Arc::ptr_eq(s,&current) || !s.in_place()
+                || s.reach(address)!=bytes || !crate::um::covers(address,bytes){return None;}
             let offset=s.offset(address);
             if offset%16!=0 || offset.checked_add(bytes).is_none_or(|end|end>s.width()){return None;}
             let end=address.checked_add(bytes)?;
             if spans.iter().any(|&(a,b)|a<end&&address<b){return None;}
             spans.push((address,end));
-            bindings.push(Binding{resource:&s.buffer,offset,bytes});
+            bindings.push((write,slot,address,bytes,s.as_ref()));
+        }
+        Some((root,bindings))
+    }
+
+    #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+    fn direct_vk_dispatch(&mut self,list:&HostList,p:&HostPipeline,groups:[u32;3],flags:u32)->Option<bool>{
+        use crate::host::vulkan::{Binding,title_enabled};
+        if !title_enabled(){return None;}
+        let stage=p.stages.first()?;
+        let t=stage.translated();
+        let plan=stage.shader.vk_title(&t.host.dxil)?;
+        let (root,inputs)=self.direct_vk_inputs(p,flags)?;
+        if !plan.accepts(groups,&root,&t.host.root_srvs,&t.host.root_uavs){return None;}
+        let mut bindings=Vec::with_capacity(inputs.len());
+        for &(write,slot,bytes) in &plan.bindings {
+            let &(_,_,address,_,s)=inputs.iter().find(|&&(w,sl,_,n,_)|w==write&&sl==slot&&n==bytes)?;
+            bindings.push(Binding{resource:&s.buffer,offset:s.offset(address),bytes});
         }
         let root_bytes:Vec<_>=root.into_iter().flat_map(u32::to_le_bytes).collect();
         // SAFETY: the exact translated/qualified ABI and dispatch values
@@ -4490,6 +4532,7 @@ impl State {
         // Only ordinary direct compute, never indirect/graphics/RT/predication.
         let recorded=unsafe{list.record_vk_compute(&plan.words,&bindings,&root_bytes,groups)};
         drop(bindings);
+        drop(inputs);
         match recorded {
             Ok(true)=>{
                 // BeginVkCommandBufferInterop invalidates host state.
@@ -4596,7 +4639,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        let probed = self.probe_before(list, p, [x, y, z]);
+        let probed = self.probe_before(list, p, [x, y, z],flags);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
