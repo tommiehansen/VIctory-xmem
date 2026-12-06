@@ -7230,15 +7230,13 @@ impl Batch {
         }
         let started = crate::clock::Instant::now();
         if self.fills.len() < FEW {
-            copy_fill_runs(&self.fills, try_card_fill_run, |dst,src,len|
-                copy_mapped(dst as *mut u8, src as *const u8, len, false));
+            copy_batch_fills(&self.fills);
             self.fills.clear();
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 let from = i * PART;
-                copy_fill_runs(&fills[from..(from+PART).min(fills.len())], try_card_fill_run,
-                    |dst,src,len| copy_mapped(dst as *mut u8, src as *const u8, len, false));
+                copy_batch_fills(&fills[from..(from+PART).min(fills.len())]);
             });
         }
         let took = started.elapsed();
@@ -7557,9 +7555,20 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     got
 }
 
+// Keep the original loop when no card-backed memory can be involved.
+fn copy_batch_fills(fills: &[(usize,usize,usize)]) {
+    let single = |dst,src,len| copy_mapped(dst as *mut u8,src as *const u8,len,false);
+    if fills.len() < 2 || !crate::um::card_range_active() || !crate::safecopy::on() {
+        for &(d,s,n) in fills { single(d,s,n); }
+    } else {
+        copy_fill_runs(fills, |src,len| crate::um::resident(src,len), try_card_fill_run, single);
+    }
+}
+
 // Only consecutive fills in an existing batch can share a pull. Do not
 // reorder, span a writer, or alter the fallback for any individual fill.
 fn copy_fill_runs(fills: &[(usize, usize, usize)],
+    mut eligible: impl FnMut(usize, usize) -> bool,
     mut bulk: impl FnMut(&[(usize, usize, usize)]) -> bool,
     mut single: impl FnMut(usize,usize,usize)) {
     const MAX: usize = 16 << 20;
@@ -7568,7 +7577,7 @@ fn copy_fill_runs(fills: &[(usize, usize, usize)],
         let (dst, src, len) = fills[first];
         let mut stop = first + 1;
         let mut total = len;
-        if len >= crate::pull::LEAST && len <= MAX {
+        if len >= crate::pull::LEAST && len <= MAX && eligible(src,len) {
             while let Some(&(_, next, n)) = fills.get(stop) {
                 if n < crate::pull::LEAST || src.checked_add(total) != Some(next)
                     || total.checked_add(n).is_none_or(|sum| sum > MAX) { break; }
@@ -7590,7 +7599,7 @@ fn copy_fill_runs(fills: &[(usize, usize, usize)],
 fn try_card_fill_run(fills: &[(usize,usize,usize)]) -> bool {
     let src = fills[0].1;
     let len = fills.iter().map(|f| f.2).sum();
-    if !crate::safecopy::on() || !crate::um::card_covers(src,len) { return false; }
+    if !crate::safecopy::on() || !crate::um::resident(src,len) { return false; }
     let _cost = crate::texture::cost(1);
     #[cfg(feature = "diagnostics")]
     let _cpu = crate::texture::read_profile(src,len);
@@ -7609,12 +7618,12 @@ fn card_fill_runs_preserve_boundaries_and_full_fallback() {
     let fills = [(1,n,n),(2,2*n,n),(3,4*n,n),(4,5*n,n),(5,6*n,1),(6,6*n+1,n)];
     let mut runs = Vec::new();
     let mut fallback = Vec::new();
-    copy_fill_runs(&fills, |run| { runs.push(run.to_vec()); run[0].0 == 1 },
+    copy_fill_runs(&fills, |_,_| true, |run| { runs.push(run.to_vec()); run[0].0 == 1 },
         |d,s,n| fallback.push((d,s,n)));
     assert_eq!(runs,vec![fills[..2].to_vec(),fills[2..4].to_vec()]);
     assert_eq!(fallback,fills[2..]);
     let mut singles = Vec::new();
-    copy_fill_runs(&fills, |_| false, |d,s,n| singles.push((d,s,n)));
+    copy_fill_runs(&fills, |_,_| true, |_| false, |d,s,n| singles.push((d,s,n)));
     assert_eq!(singles,fills);
 }
 
@@ -10561,7 +10570,7 @@ fn prc_card_fill_runs_real_fallback_paired() {
                 unsafe { input.as_ptr().add(i*n*stride) } as usize,
                 n,
             )).collect();
-            assert!(!crate::um::card_covers(fills[0].1, n));
+            assert!(!crate::um::resident(fills[0].1, n));
             let one = |d: usize, s: usize, len: usize| {
                 copy_mapped(d as *mut u8, s as *const u8, len, false);
             };
@@ -10569,7 +10578,7 @@ fn prc_card_fill_runs_real_fallback_paired() {
                 let began = std::time::Instant::now();
                 for _ in 0..64 {
                     if candidate {
-                        copy_fill_runs(&fills, try_card_fill_run, one);
+                        copy_batch_fills(&fills);
                     } else {
                         for &(d,s,len) in &fills { one(d,s,len); }
                     }
