@@ -58,7 +58,9 @@ pub(crate) fn pin(address: usize, len: usize) -> Vec<Arc<Generation>> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for arena in arenas.iter().filter(|a| a.at < end && address < a.at + a.taken.len()*BLOCK) {
-        for (_, generation) in arena.generations.range(..end) {
+        // Allocations do not overlap. Only one predecessor can intersect.
+        let prior = arena.generations.range(..address).next_back();
+        for (_, generation) in prior.into_iter().chain(arena.generations.range(address..end)) {
             if let Some(g) = generation.upgrade() {
                 // Drop outside the arena lock: it may be the last owner.
                 out.push(g);
@@ -280,4 +282,103 @@ fn semantic_upload_generation_readback() {
     assert_eq!(next.start(),ptr);
     assert_eq!(unsafe{std::slice::from_raw_parts(next.start(),BLOCK)},vec![0;BLOCK]);
     println!("SEMANTIC_UPLOAD_EXACT readback={} generation_reused=true delta_bytes={bytes} delta_ranges={ranges}",2*BLOCK);
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated D3D12 lifetime validation"]
+fn semantic_upload_generation_order() {
+    assert!(semantic());
+    let host = crate::host::host().expect("selected D3D12 host");
+    let mut a = Upload::new(BLOCK).unwrap();
+    let mut b = Upload::new(BLOCK).unwrap();
+    let pa = a.start();
+    let pb = b.start();
+    assert_eq!(pb as usize, pa as usize + BLOCK);
+    assert_eq!(pin(pa as usize + BLOCK - 1, 2).len(), 2);
+    assert_eq!(pin(pb as usize, 1).len(), 1);
+    unsafe {
+        pa.write_bytes(0x35, BLOCK);
+        pb.write_bytes(0x74, BLOCK);
+    }
+    let shadow = crate::shadow::find(pa as u64, 2 * BLOCK as u64).unwrap();
+    assert!(shadow.semantic_replica());
+    let (da, oa) = host.shared_buffer(BLOCK as u64).unwrap();
+    let (db, ob) = host.shared_buffer(BLOCK as u64).unwrap();
+    let la = host.new_list().unwrap();
+    let lb = host.new_list().unwrap();
+    la.defer_refresh(&shadow, pa as usize, BLOCK);
+    lb.defer_refresh(&shadow, pb as usize, BLOCK);
+    unsafe {
+        la.list.CopyBufferRegion(&da, 0, &shadow.buffer, shadow.offset(pa as u64), BLOCK as u64);
+        lb.list.CopyBufferRegion(&db, 0, &shadow.buffer, shadow.offset(pb as u64), BLOCK as u64);
+    }
+    la.close();
+    lb.close();
+    drop(a);
+    drop(b);
+    let mut other = Upload::new(BLOCK).unwrap();
+    assert_ne!(other.start(), pa);
+    assert_ne!(other.start(), pb);
+    host.execute(&[&lb]);
+    host.execute(&[&la]);
+    assert!(unsafe { std::slice::from_raw_parts(oa.cast::<u8>(), BLOCK) }.iter().all(|&x| x == 0x35));
+    assert!(unsafe { std::slice::from_raw_parts(ob.cast::<u8>(), BLOCK) }.iter().all(|&x| x == 0x74));
+    drop(la);
+    drop(lb);
+    let mut abandoned = Upload::new(BLOCK).unwrap();
+    assert_eq!(abandoned.start(), pa);
+    let abandoned_list = host.new_list().unwrap();
+    abandoned_list.defer_refresh(&shadow, pa as usize, BLOCK);
+    drop(abandoned);
+    let mut held = Upload::new(BLOCK).unwrap();
+    assert_ne!(held.start(), pa);
+    drop(abandoned_list);
+    let mut reused = Upload::new(BLOCK).unwrap();
+    assert_eq!(reused.start(), pa);
+    println!("SEMANTIC_UPLOAD_ORDER_EXACT bytes={} reversed=true abandoned=true", 2 * BLOCK);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated paired D3D12 production upload benchmark"]
+fn semantic_upload_paired_benchmark() {
+    use std::time::Instant;
+    let host = crate::host::host().expect("selected D3D12 host");
+    for (name, stride) in [("clean", 0), ("sparse", 4096), ("dense", 64), ("full", 1)] {
+        let mut owner = Upload::new(4 * BLOCK).unwrap();
+        let ptr = owner.start();
+        let len = 4 * BLOCK;
+        unsafe { ptr.write_bytes(0x43, len); }
+        let shadow = crate::shadow::find(ptr as u64, len as u64).unwrap();
+        assert_eq!(shadow.semantic_replica(), semantic(), "candidate must activate");
+        let (dst, out) = host.shared_buffer(len as u64).unwrap();
+        let mut expected = vec![0x43u8; len];
+        for iter in 0..5 {
+            if iter != 0 && stride != 0 {
+                for i in (0..len).step_by(stride) {
+                    expected[i] ^= 0x11;
+                    unsafe { ptr.add(i).write(expected[i]); }
+                }
+            }
+            let _ = crate::shadow::card_stats();
+            let start = Instant::now();
+            let list = host.new_list().unwrap();
+            list.defer_refresh(&shadow, ptr as usize, len);
+            unsafe { list.list.CopyBufferRegion(&dst, 0, &shadow.buffer, shadow.offset(ptr as u64), len as u64); }
+            list.close();
+            let record_ns = start.elapsed().as_nanos();
+            let submit = Instant::now();
+            host.execute(&[&list]);
+            let submit_ns = submit.elapsed().as_nanos();
+            drop(list);
+            let total_ns = start.elapsed().as_nanos();
+            assert_eq!(unsafe { std::slice::from_raw_parts(out.cast::<u8>(), len) }, expected);
+            let [bytes, ranges, _, carded_bytes] = crate::shadow::card_stats();
+            if iter != 0 {
+                println!("SEMANTIC_UPLOAD_BENCH mode={} workload={name} iter={iter} record_ns={record_ns} submit_ns={submit_ns} total_ns={total_ns} bytes={bytes} ranges={ranges} carded_bytes={carded_bytes} exact=true", u8::from(semantic()));
+            }
+        }
+    }
 }
