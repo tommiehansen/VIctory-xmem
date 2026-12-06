@@ -848,6 +848,65 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
+// Root mutations need no host command between them. Keep their order,
+// including CPU-ownership requests, but translate a consecutive run with
+// one host-list lookup and state lock. No run crosses a cancellation check,
+// chunk boundary, draw, dispatch, barrier or any other observing command.
+#[inline]
+fn root_mutation(op:u64)->bool {
+    op==COMPUTE_CONSTANTS || op==GRAPHICS_CONSTANTS ||
+    op==Plain::COMPUTE_CONSTANT as u64 || op==Plain::GRAPHICS_CONSTANT as u64 ||
+    op==Plain::COMPUTE_TABLE as u64 || op==Plain::GRAPHICS_TABLE as u64 ||
+    op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64
+}
+
+fn root_run_end(stream:&[u64], mut end:usize, max_more:u64)->(usize,u64) {
+    let mut more=0;
+    while more<max_more && end<stream.len() && root_mutation(stream[end]&0xffff) {
+        end+=1+(stream[end]>>16) as usize;
+        more+=1;
+    }
+    (end,more)
+}
+
+fn apply_root_run(state:&mut crate::draw::State, mut words:&[u64]) {
+    while !words.is_empty() {
+        let op=words[0]&0xffff;
+        let len=(words[0]>>16) as usize;
+        let w=&words[1..1+len];
+        words=&words[1+len..];
+        if op==COMPUTE_CONSTANTS || op==GRAPHICS_CONSTANTS {
+            let count=w[1] as usize;
+            // SAFETY: packed u32 values were copied into aligned stream
+            // words by constants(); the count is bounded by the payload.
+            assert!(count<=w[2..].len()*2);
+            let values=unsafe{std::slice::from_raw_parts(w[2..].as_ptr().cast::<u32>(),count)};
+            state.set_constants(op==COMPUTE_CONSTANTS,w[0] as u32,values,(w[0]>>32) as u32);
+        } else if op==Plain::COMPUTE_CONSTANT as u64 || op==Plain::GRAPHICS_CONSTANT as u64 {
+            let compute=op==Plain::COMPUTE_CONSTANT as u64;
+            // Collapse sequential DWORD writes to one mutation without
+            // filling holes or moving a write across another root command.
+            let (slot,offset)=(w[0] as u32,w[2] as u32);
+            let mut values=[0u32;64];
+            values[0]=w[1] as u32;
+            let mut n=1;
+            while n<values.len() && !words.is_empty()
+                && words[0]==(op|3<<16) && words[1] as u32==slot
+                && offset.checked_add(n as u32)==Some(words[3] as u32) {
+                values[n]=words[2] as u32;
+                n+=1;
+                words=&words[4..];
+            }
+            state.set_constants(compute,slot,&values[..n],offset);
+        } else if op==Plain::COMPUTE_TABLE as u64 || op==Plain::GRAPHICS_TABLE as u64 {
+            state.set_table(op==Plain::COMPUTE_TABLE as u64,w[0] as u32,w[1]);
+        } else {
+            debug_assert!(op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64);
+            state.set_view(op==Plain::COMPUTE_VIEW as u64,w[0] as u32,w[1]);
+        }
+    }
+}
+
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
@@ -869,6 +928,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        // A singleton keeps the old path. Diagnostics retain per-call
+        // attribution. The next cancellation observation remains exact.
+        if !cfg!(feature="diagnostics") && root_mutation(op)
+            && i<stream.len() && calls%64!=63 && root_mutation(stream[i]&0xffff) {
+            let max_more=63-calls%64;
+            let (end,more)=root_run_end(stream,i,max_more);
+            if more!=0 {
+                super::with_state(list,|_,state|apply_root_run(state,&stream[i-1-len..end]));
+                i=end;
+                calls+=more;
+                continue;
+            }
         }
         if run_plain(op, list, w) {
             continue;
@@ -1068,6 +1140,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn root_command_runs_preserve_exact_mutations_and_boundaries() {
+        let g=Plain::GRAPHICS_CONSTANT as u64|3<<16;
+        let c=Plain::COMPUTE_CONSTANT as u64|3<<16;
+        let words=[g,2,7,0,g,2,8,1,g,2,9,2,c,2,11,5,
+            g,2,12,1,GRAPHICS_CONSTANTS|4<<16,2|4<<32,3,14|15<<32,16,
+            Plain::DRAW as u64|4<<16,1,1,0,0,g,2,99,0];
+        let (end,count)=root_run_end(&words,0,63);
+        assert_eq!((end,count),(25,6));
+        assert_eq!(root_run_end(&words,0,2),(8,2));
+        let mut batch=crate::draw::State::default();
+        apply_root_run(&mut batch,&words[..end]);
+        let mut reference=crate::draw::State::default();
+        reference.set_constants(false,2,&[7],0);
+        reference.set_constants(false,2,&[8],1);
+        reference.set_constants(false,2,&[9],2);
+        reference.set_constants(true,2,&[11],5);
+        reference.set_constants(false,2,&[12],1);
+        reference.set_constants(false,2,&[14,15,16],4);
+        assert_eq!(batch.test_root_snapshot(),reference.test_root_snapshot());
+        // More than one stack packet, with a gap and an overwrite.
+        let mut repeated=Vec::new();
+        for i in 0..130u64 { repeated.extend([g,3,i,i]); }
+        repeated.extend([g,3,999,1]);
+        let mut state=crate::draw::State::default();
+        apply_root_run(&mut state,&repeated);
+        let mut expected=crate::draw::State::default();
+        expected.set_constants(false,3,&(0..130u32).collect::<Vec<_>>(),0);
+        expected.set_constants(false,3,&[999],1);
+        assert_eq!(state.test_root_snapshot(),expected.test_root_snapshot());
+        println!("DR14_ROOT_COMMAND_BATCH_EXACT calls=6 lock_runs=1");
+    }
+
     /// Arguments come out of a stream as they went in.
     #[test]
     fn a_stream_gives_back_what_was_written() {
@@ -1122,5 +1227,178 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+}
+
+
+#[cfg(test)]
+fn prc_baseline_translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let (mut i, mut calls, mut closed) = (0, 0, false);
+    let mut skip = left();
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let w = &stream[i + 1..i + 1 + len];
+        i += 1 + len;
+        calls += 1;
+        if calls % 64 == 0 {
+            skip = left();
+        }
+        if op == UPLOAD {
+            // SAFETY: made by `allocate_upload`, named once.
+            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            // SAFETY: a list of ours.
+            let uploads = unsafe { &(*list.cast::<List>()).uploads };
+            held(uploads).push(block);
+            continue;
+        }
+        if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if run_plain(op, list, w) {
+            continue;
+        }
+        let n = w.first().map_or(0, |&n| n as usize);
+        match op {
+            RESET => {
+                // (Only whether there is an allocator is looked at.)
+                let allocator: This = std::ptr::NonNull::<u64>::dangling()
+                    .as_ptr()
+                    .cast_const()
+                    .cast();
+                super::reset(list, allocator, w[0] as This);
+            }
+            CLOSE => {
+                super::close(list);
+                closed = true;
+            }
+            BARRIER => {
+                super::barrier(list, n as u32, at_or(w, 1));
+            }
+            BARRIER_GROUPS => super::groups_asked(
+                list,
+                n as u32,
+                w.get(1).map_or(crate::waits::Asked::ALL, |&word| {
+                    crate::waits::Asked::from_word(word)
+                }),
+            ),
+            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            COMPUTE_CONSTANTS => state::compute_constants(
+                list,
+                w[0] as u32,
+                w[1] as u32,
+                at(w, 2, w[1] as usize),
+                (w[0] >> 32) as u32,
+            ),
+            GRAPHICS_CONSTANTS => state::graphics_constants(
+                list,
+                w[0] as u32,
+                w[1] as u32,
+                at(w, 2, w[1] as usize),
+                (w[0] >> 32) as u32,
+            ),
+            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            VERTEX_BUFFERS => {
+                let views = if w[1] != 0 {
+                    at_or(w, 2)
+                } else {
+                    std::ptr::null()
+                };
+                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+            }
+            TARGETS => {
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if w[1] >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if w[2] != 0 { place(n) } else { 0 };
+                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+            }
+            CLEAR_RTV => {
+                super::clear_rtv(
+                    list,
+                    w[1..].as_ptr() as u64,
+                    at_or(w, 1 + RECORD),
+                    n as u32,
+                    at(w, 1 + RECORD + 2, n),
+                );
+            }
+            CLEAR_DSV => {
+                super::clear_dsv(
+                    list,
+                    w[3..].as_ptr() as u64,
+                    w[1] as u32,
+                    Word::unword(w[2]),
+                    (w[1] >> 32) as u8,
+                    n as u32,
+                    at(w, 3 + RECORD, n),
+                );
+            }
+            COPY_TEXTURE => {
+                let step = size_of::<CopyLocation>().div_ceil(8);
+                let boxed = (w[1] >> 32) as usize;
+                super::copy_texture_region(
+                    list,
+                    at_or(w, 2),
+                    w[0] as u32,
+                    (w[0] >> 32) as u32,
+                    w[1] as u32,
+                    at_or(w, 2 + step),
+                    at(w, 2 + 2 * step, boxed),
+                );
+            }
+            _ => {}
+        }
+    }
+    (calls, closed)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn prc_root_command_real_translation_paired() {
+    let _host=crate::host::host().expect("host required");
+    for width in [1usize,4,16] {
+        let mut stream=Vec::new();
+        let mut calls=0u64;
+        for i in 0..4096usize {
+            let op=if (i/width)%2==0 {Plain::GRAPHICS_CONSTANT} else {Plain::COMPUTE_CONSTANT};
+            stream.extend_from_slice(&[op as u64|3<<16,2,i as u64,(i%64) as u64]);
+            calls+=1;
+            if (i+1)%width==0 {
+                stream.extend_from_slice(&[Plain::TOPOLOGY as u64|1<<16,4]);
+                calls+=1;
+            }
+        }
+        let mut expected=None;
+        for pair in 0..8 {
+            let mut timings=[0u128;2];
+            for mode in [pair%2,1-pair%2] {
+                let back=back_list(0);
+                assert_eq!(translate(back,&[RESET|1<<16,0],||false),(1,false));
+                assert!(super::host_list(back).is_some());
+                let start=std::time::Instant::now();
+                let result={
+                    let _counts=super::CountBatch::begin();
+                    if mode==0 {prc_baseline_translate(back,&stream,||false)}
+                    else {translate(back,&stream,||false)}
+                };
+                timings[mode]=start.elapsed().as_nanos();
+                assert_eq!(result,(calls,false));
+                let mut snapshot=None;
+                super::with_state(back,|_,state|snapshot=Some(state.test_root_snapshot()));
+                let snapshot=snapshot.expect("real translated state");
+                if let Some(previous)=&expected {assert_eq!(previous,&snapshot);}
+                else {expected=Some(snapshot);}
+                super::close(back);
+                held(&BACKS).push(back as usize);
+            }
+            println!("PRC_ROOT_COMMAND width={width} pair={pair} calls={calls} baseline_ns={} candidate_ns={}",timings[0],timings[1]);
+        }
     }
 }

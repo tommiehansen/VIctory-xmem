@@ -5313,6 +5313,11 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_root_snapshot(&self) -> String {
+        format!("{:?}|{:?}", self.graphics,self.compute)
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
