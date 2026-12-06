@@ -4536,6 +4536,8 @@ impl State {
             crate::records::native_profile_end(started,"guest_admission_and_prepare",
                 alternate.as_ref().map_or(0,|(_,v)|v.len()),alternate.is_some());
         }
+        #[cfg(feature = "diagnostics")]
+        let baseline_hash = p.stages.first().map(|stage| stage.shader.hash.as_str()).unwrap_or("");
         let (p, native) = match &alternate {
             Some((variant, bindings)) => (*variant, bindings.as_slice()),
             None => (p, &[][..]),
@@ -4617,6 +4619,16 @@ impl State {
         crate::records::native_profile_end(dispatch_started,
             if native.is_empty() { "legacy_dispatch_recorded" } else { "native_dispatch_recorded" },
             native.len(), true);
+        #[cfg(feature = "diagnostics")]
+        if dispatch_started.is_some() {
+            static CENSUS: AtomicU64 = AtomicU64::new(0);
+            if CENSUS.fetch_add(1, Ordering::Relaxed) < 8192 {
+                let shader = p.stages.first().map(|stage| stage.shader.hash.as_str()).unwrap_or("");
+                tracing::info!(target:"native_abi_profile",frame=crate::frame::current(),
+                    baseline_hash,shader,x,y,z,native_descriptors=native.len(),
+                    "NATIVE_ABI_DISPATCH_CENSUS");
+            }
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]

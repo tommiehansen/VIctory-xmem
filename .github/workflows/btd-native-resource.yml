@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate native qualification launchers
         shell: bash
-        run: bash -n run.sh tools/qualify-native-abi.sh
+        run: bash -n run.sh && bash -n tools/qualify-native-abi.sh
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p victory-shader --lib native_fixed_raw_srvs_use_bounded_handles -- --nocapture
       - run: cargo test -p victory-shader --lib
