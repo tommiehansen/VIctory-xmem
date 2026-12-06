@@ -1,0 +1,43 @@
+import unittest
+from continuous_pr import plan, route_key, job_identity, FORK, UPSTREAM
+
+
+def pr(n, head="a", base="b", title="perf(gpu): test"):
+	return {"number":n,"title":title,"state":"open","user":{"login":"tommiehansen"},
+		"head":{"sha":head*40,"repo":{"full_name":FORK}},
+		"base":{"sha":base*40,"repo":{"full_name":UPSTREAM}}}
+
+
+class Discovery(unittest.TestCase):
+	def test_new_handover_and_parked(self):
+		rows, pending = plan([pr(650),pr(652),pr(655),pr(656),pr(653,title="feat: Vulkan")],{},20)
+		self.assertEqual(pending,5)
+		self.assertEqual({(r["pr"],r["mode"]) for r in rows},
+			{(655,"cpu"),(655,"native"),(656,"software"),(656,"native"),(653,"native")})
+
+	def test_changed_head_and_base_requeue(self):
+		key = route_key(217,"a"*40,"b"*40,"cpu")
+		history = {(217,"cpu",key):[(10,"success")]}
+		self.assertEqual(plan([pr(217)],history,8)[1],0)
+		self.assertEqual(plan([pr(217,head="c")],history,8)[1],1)
+		self.assertEqual(plan([pr(217,base="d")],history,8)[1],1)
+
+	def test_fairness_after_changed_revision(self):
+		key = route_key(655,"a"*40,"b"*40,"cpu")
+		history = {(655,"cpu",key):[(10,"failure")]}
+		rows,_ = plan([pr(655,head="c"),pr(217)],history,2)
+		self.assertEqual([(r["pr"],r["mode"]) for r in rows],[(655,"native"),(217,"cpu")])
+
+	def test_identity(self):
+		key=route_key(651,"a"*40,"b"*40,"native")
+		self.assertEqual(job_identity(f"compare #651 native {key}"),(651,"native",key))
+		self.assertEqual(job_identity(f"compare #651 {'a'*40} {'b'*40} native"),(651,"native",key))
+		self.assertIsNone(job_identity("compare (truncated...)"))
+
+	def test_foreign_pr_never_executes(self):
+		p=pr(655);p["user"]["login"]="someone-else"
+		self.assertEqual(plan([p],{},8)[1],0)
+
+
+if __name__=="__main__":
+	unittest.main()
