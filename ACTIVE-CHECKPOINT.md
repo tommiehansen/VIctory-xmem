@@ -33,13 +33,13 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 ## PRC 50/40/10 — next
 - Frame 50%: P0 #608 return to Draft, diagnose sparse admission/cost and fix; P1 #356 actual pressure test with telemetry, no AMD UM reopening. Card span 3c63c59 fallback neutral, prove activation; qualify Card Fill Runs 59e5d21. Adjacent upload timing, Direct Regions placement, Snapshot connector block remain.
 - ABI/shader 40%: Mutation 6bbd1d8 -20.59..-98.26%; real host bind/fallback gate. Root batching singleton +13.28%, color repeated +35.30%/mixed +20.51%: redesign or park. Native Projection regressions, Root Table elapsed. Qualify Buffer Binding 0288d02, ordinary depth, #582 actual mappings and remaining handoffs.
-- Delivery 10%: #710/#712/#715/#716 delivered (#716 depends #703). #586 document new RX9060XT result, keep Draft. #574 await BTD repair; validate/update existing PR, notify Milkhaus-tech after benefit. External follow-ups: PRC ledger dd949b8. Resume 9bdbe3c. PR-FORMAT.md mandatory; HWRT/DR XV/#313 excluded.
+- Delivery 10%: #710/#712/#715/#716 delivered (#716 depends #703). #586 document new RX9060XT result, keep Draft. #574 core 3de9384 handed off; validate three modes, update PR, notify Milkhaus-tech after benefit; census pending. External follow-ups: PRC ledger dd949b8. Resume 9bdbe3c. PR-FORMAT.md mandatory; HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
-- 6e73ffe: depth cb03b96, card runs 64c0121, buffer binding 0288d02 CI47712423047 passed/handed off. Card isolated 59e5d21 PRC qualifies; no push CI yet. 80/15/5; HWRT/DR XV/#313 excluded.
-- ABI: independent high-impact render/dispatch savings; exact identities/mutation/lifetime, no new caches. Minimal dependency maps, no duplicate CI.
-- Ownership: whole transfers/waits with ownership proof, preserve fallback; no unsafe aliases/writer reuse.
-- Shader 15%: mandatory #574 repair now. RX9060XT ABBA -2.38% avg FPS, unknown activation. Census actual coverage/width, final ISA/occupancy and selective profitability; exact semantics, draft/off. Hand improved pin to PRC; PRC validates, updates PR and notifies tester after benefit. Then #467 activation census (merged, 109426 unchanged pipelines); coordinate existing PRC shader work.
+- 5eff04f: previous handoffs complete. #574 core 3de9384 CI47714292458 PASS/handed off; census eee1d5d CI47714718938 pending, hand off after pass. PRC owns core qualification/update/tester notification. 80/15/5; HWRT/DR XV/#313 excluded.
+- ABI: resume independent high-impact render/dispatch savings; exact identities/mutation/lifetime, no new caches. Minimal dependency maps, no duplicate CI.
+- Ownership: resume whole-transfer/wait elimination with ownership proof and fallback; no unsafe aliases/writer reuse.
+- Shader 15%: finish #574 census (recorded, not executed counts); no new core edits during PRC qualification. Then #467 activation census (merged, 109426 unchanged pipelines); coordinate existing PRC shader work. Credible new benefit only.
 
 ## Outstanding evidence (not hardware-only promotion blockers)
 Actual title activation, integrated frame acceleration and physical AMD elapsed remain unproven for new candidates. Preserve scoped #692 evidence and prior negatives; no static ISA/WARP to FPS inference. Target 16.67ms frame budget. 
