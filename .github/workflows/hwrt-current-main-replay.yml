@@ -2,6 +2,10 @@ name: Guest frame workload replay qualification
 on:
   push:
     branches: [prc/hwrt-current-main-replay-20261206]
+    paths:
+      - 'crates/victory-gpu/src/resource/native_triangle_test.rs'
+      - 'crates/victory-gpu/src/list/**'
+      - 'crates/victory-gpu/src/list.rs'
   workflow_dispatch:
 permissions:
   contents: read

@@ -13,3 +13,9 @@ Set VICTORY_D3D12_ADAPTER to the intended hardware if more than one device is pr
 - Compare per-block medians of both mirrored measurements per arm, separately report prepare, record, submit and retire. Do not combine with earlier CPU-only benchmark percentages. Check exact code/compiler/driver and report fallback/failures.
 
 Future qualification requires actual title replay, guest-derived command/resource ordering, sustained overlapping submissions, correct resource lifetime and physical per-pass GPU timestamps/VRAM/long soak. Do not make a public PR ready solely from compilation or the synthetic chain.
+
+## Combined qualification package (separate tests, not one integrated frame)
+
+Use a clean shader checkout at the exact tested PRC revision and provide its path and SHA via -ShaderCheckout and -ShaderRevision. The existing command now also runs the normal guest thin/async queue path and optionally both physical four-arm shader families. The script restores the temporary shader test inclusion in a finally block. GPU timestamps exclude readback in shader cases; per-frame guest tests serialize at the fence. No physical run is implied.
+
+Local lawful title data must remain outside the repository. For a captured native frame use the existing `victory replay <capture-folder> --timing detailed --loops 8` (do not skip barriers, restore or clamps for production qualification). Preserve both exact captures and adapter/driver provenance. Do not mix shader packs with different root layout unless independently qualified. For BTD raw dispatch captures, use the existing BTD checkout's `tools/qualify-vk-capture.sh <manifest> <mapped.spv> <new-candidate-dir>` on a private capture and independently review exact output and lifetime before admission. This is an input path, not evidence that a title was replayed. Never publish private title resources or shader contents.
