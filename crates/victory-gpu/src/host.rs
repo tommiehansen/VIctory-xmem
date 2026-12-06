@@ -2383,6 +2383,8 @@ struct CardPlan {
     /// Immutable event uploads and their persistent destination; owned until
     /// the same consumer fence as the normal shadow sends completes.
     events: Option<send::EventUpload>,
+    // Native copy-only prelude recorded for the consumer's own queue call.
+    inline: bool,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4152,13 +4154,13 @@ impl Host {
     /// is nothing to do.
     #[cfg(test)]
     fn card_before(&self) -> Option<CardPlan> {
-        self.card_before_events(semantic_feed::prepare(self))
+        self.card_before_events(semantic_feed::prepare(self), false)
     }
 
     /// One prelude for normal card sends and semantic event copies. The
     /// caller holds the submission lock, with ownership resolved before
     /// this call. No separate queue or fence is introduced.
-    fn card_before_events(&self, events: Option<send::EventUpload>) -> Option<CardPlan> {
+    fn card_before_events(&self, events: Option<send::EventUpload>, allow_inline: bool) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
@@ -4171,6 +4173,12 @@ impl Host {
                 fail(format_args!("semantic replica also has legacy dirty sends"));
             }
         }
+        // Only a copy-only semantic destination may share the consumer call.
+        // Legacy scatter and mixed shadow sends retain their decay boundary.
+        let inline = allow_inline && dirty.is_empty()
+            && events.as_ref().is_some_and(send::EventUpload::copy_only);
+        #[cfg(all(test,feature="diagnostics"))]
+        let inline = inline && !stamps::replay_on();
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if dirty.is_empty() { None } else { send::take(self, &dirty) };
@@ -4193,6 +4201,12 @@ impl Host {
                 if let Some(events) = &events {
                     if !events.record(self,list) {
                         fail(format_args!("semantic event upload refused before consumer submission"));
+                    }
+                    if inline {
+                        // Buffers decay only between ExecuteCommandLists calls.
+                        // Restore the consumer's original COMMON entry contract.
+                        list.ResourceBarrier(&[transition(events.destination(),
+                            D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON)]);
                     }
                     let (bytes,ranges)=events.counts();
                     crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
@@ -4223,6 +4237,7 @@ impl Host {
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                 }
                 list.Close()?;
+                if inline { return Ok(()); }
                 #[cfg(all(test,feature="diagnostics"))]
                 if stamps::replay_on(){
                     let (ahead,behind)=stamps::lists(stamps::take().expect("upload stamp")).unwrap();
@@ -4243,6 +4258,7 @@ impl Host {
             list: sync,
             sends: own.map(send::Own::memory),
             events,
+            inline,
         })
     }
 
@@ -4815,7 +4831,18 @@ impl Host {
         // title boundary. In particular, unrelated synchronous host work
         // must not drain later events ahead of a queued title submission.
         let semantic=semantic_feed::admitted() && runs.iter().any(|list|list.deferred().semantic_uses);
-        let card=self.card_before_events(if semantic {semantic_feed::prepare(self)}else{None});
+        // A single native-only body with no part boundary can consume its
+        // copy prelude in the same queue call; no extra fence or list lifetime.
+        let allow_inline = skip_empty_prep && lists.len()==1 && parts.is_empty();
+        let card=self.card_before_events(if semantic {semantic_feed::prepare(self)}else{None},allow_inline);
+        if let Some(plan)=card.as_ref().filter(|p|p.inline) {
+            let upload=plan.list.1.cast::<ID3D12CommandList>()
+                .unwrap_or_else(|e|fail(format_args!("semantic inline prelude cast failed: {e}")));
+            lists.insert(0,Some(upload));
+            firsts.iter_mut().for_each(|first|*first+=1);
+            #[cfg(test)]
+            DR15_INLINE_UPLOADS.fetch_add(1,Ordering::Relaxed);
+        }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6869,6 +6896,8 @@ impl HostList {
 
 #[cfg(test)]
 static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_EMPTY_DEFERRED_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 

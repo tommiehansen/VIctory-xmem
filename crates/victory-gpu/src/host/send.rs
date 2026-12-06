@@ -1004,6 +1004,11 @@ impl EventUpload {
 
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
 
+    // These plans end in COPY_DEST, with no compute scatter or UAV writes.
+    pub(super) fn copy_only(&self) -> bool {
+        matches!(&self.data, EventData::Ordered(..) | EventData::Mapped(..))
+    }
+
     /// Logical destination bytes and disjoint copy ranges, after overlay.
     pub(super) fn counts(&self)->(u64,u64) {
         match &self.data {
