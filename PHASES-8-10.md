@@ -2340,3 +2340,7 @@ Stream/vector inverse throughput estimates +15 to +34; triangle -2 to +3; slab i
 
 ### BTD immediate handoff — DR XIV shared native raw binding batch
 - d8310bf0f12185a43479de923ec7738503cd120a CI47686986631 completed success; hand off exact pin to PRC. Host default/diagnostics and independent proof/chunk/record identity gates plus 64 translated WARP vector cases passed. Qualify multi-stage and independently indexed production activation and fallback, exact record mutations/remaps, compare whole batch versus prior per-stage group cache with changing resource sets; no measured latency claim. Incremental child f50f07d remains separate pending CI. #313/DR XV untouched.
+
+
+### BTD immediate handoff — DR XIV independent triangle dataflow
+- 287b5242be26d958e440063a1c07bda5a2318af2 CI47687292375 completed success, hand off exact pin to PRC now. Baseline/candidate translated GPU reference gate, no new pruning. Require actual final AMD ACO dynamic operations, VGPR/spill and elapsed; unchanged VMEM count and no established frame-time reduction. Incremental ABI f50f07d still pending. #313/DR XV untouched.
