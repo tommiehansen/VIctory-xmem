@@ -21272,7 +21272,7 @@ mod tests {
                             let start=std::time::Instant::now();
                             let got=host.dispatch(root,pso,&Dispatch{roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
                             assert_eq!(got[0],expected,"wave64={wave64} offset={offset} len={len} count={count} mode={mode}");
-                            println!("FULL_SPAN_SMEM_EXACT wave64={wave64} offset={offset} len={len} shape={shape} mode={mode} ns={}",start.elapsed().as_nanos());
+                            println!("FULL_SPAN_SMEM_EXACT wave64={wave64} offset={offset} len={len} count={count} mode={mode} ns={}",start.elapsed().as_nanos());
                             rows+=1;
                         }
                     }
