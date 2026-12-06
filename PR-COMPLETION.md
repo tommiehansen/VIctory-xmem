@@ -766,3 +766,19 @@ Sparse alone fails net benefit; combined relative to stream control improves but
 - #429 pinned b07015e delta from #468 27a1683 reconciled on clean 407d82f as 06bf6cce16c82fd159999e9e9b7ed6f1711c32fa (prc/dr14-hwrt-429-clean-20261206), 25 changed files; 11 unchanged-base blobs copied, 14 modified files with exact unique hunk contexts except two insertion-only documentation/config anchors adjusted to retain newer upstream entries. Isolated only, not compiled/qualified, existing PR head unchanged.
 
 - Ordered isolated downstream resolutions: #452 886a3a0d25d4795debb8ddffdfa36967b5a618f9 (3 files, docs insertion reanchored), #602 6de824c3b1d979af667d68eedd3e63285bdbb666 (production delta from #429, no historical CI workflow), #633 2415ec2baebe0bc8e8f033acbb8e24b9bcdd256a (delta from 621120b), #634 d8107c0f66471e3efa0e91580659d0b0837ddb70 (same fork point, shared host delta recognized, two insertion-only test/report anchors adjusted). Clean branches prc/dr14-hwrt-{452,602,633,634}-clean-20261206. Exact unique hunk contexts except documented insertion anchors; not yet compiled. Stack qualification a165744d9991517cc213a885024d6827641ffbd2 on prc/dr14-hwrt-stack-qualification-20261206 adds only isolated benchmark workaround + CI; runs [[47683449820,"in_progress",null]]. No original PR branch updated. No traversal/indirect timing gain claimed. #313/DR XV untouched.
+
+- Native flags cbb17565 CI47682262027 completed both jobs successfully; 96 control + 32 pair exact markers, 64 WARP timed rows, 48 unique final ACO rows. Eight paired blocks per workload; pooled arm median (µs), median within-pair delta and percentage (not pooled ratio):
+
+| Workload | Baseline µs | Candidate µs | Paired delta µs | Paired change | Wins |
+|---|---:|---:|---:|---:|---:|
+| Entry 16 | 167.85 | 171.40 | +12.25 | +7.20% | 3/8 |
+| Entry 20 | 202.25 | 181.10 | -7.85 | -3.82% | 4/8 |
+| Entry 24 | 212.45 | 228.80 | +3.75 | +1.65% | 4/8 |
+| Pair 2 | 53.90 | 45.10 | -5.55 | -11.20% | 6/8 |
+
+| ACO mode | Matched pairs | Instructions delta | VGPR delta | Spill delta | Subgroups/SIMD delta | Static VMEM delta |
+|---|---:|---:|---:|---:|---:|---:|
+| Entry | 18 | 0 | 0 | 0 | 0 | 0 |
+| Pair | 6 | -160..-146 | -24 | 0 | 0 | -22 |
+
+Pair scoped positive (inverse throughput -3908..-3900); actual production binding and combined frame activation still to qualify. Entry rejected as acceleration (identical compiler results + inconsistent paired timing). No dynamic AMD VMEM or physical GPU FPS measured.
