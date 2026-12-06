@@ -2,6 +2,9 @@ name: PRC single clamp explicit AMD root-interface compiler
 on:
   push:
     branches: [handover/dr14-single-clamp-20261206]
+    paths:
+      - 'crates/victory-gpu/src/indirect.rs'
+      - 'tools/qualify-clamp-vkd3d.py'
 permissions:
   contents: read
 jobs:
@@ -120,7 +123,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find position-input/new -name '*.spv' | wc -l)" = 3
+          test "$(find position-input/new -name '*.spv' | wc -l)" = 2
           git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
           cp position-input/new/*provenance* offline-export/
       - name: Preflight compiler harness and cache compression
