@@ -27,6 +27,7 @@ jobs:
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
+            cp tools/benchmark-suite/targeted-351/host-fixture.rs "$RUNNER_TEMP/$name/crates/victory-shader/src/emit/host.rs"
             cat tools/benchmark-suite/targeted-351/semantic.rs >> "$RUNNER_TEMP/$name/crates/victory-shader/src/emit/raw_load_tests.rs"
           done
           mkdir -p "$GITHUB_WORKSPACE/cluster-export"
