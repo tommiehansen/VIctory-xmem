@@ -1128,6 +1128,91 @@ impl TextureQueue {
         order
     }
 
+    // A small fixed sample avoids partitioning nearly sorted runs, where
+    // the standard library's adaptive full sort is already inexpensive.
+    fn worth_partition(lane: &[(u64, u32, u64)], take: usize) -> bool {
+        if lane.len() < 4096 || lane.len() <= take.saturating_mul(2) {
+            return false;
+        }
+        let mut asc = 0;
+        let mut desc = 0;
+        for i in 0..8 {
+            let at = i * (lane.len() - 17) / 7;
+            for pair in lane[at..at + 17].windows(2) {
+                if pair[0].2 < pair[1].2 { asc += 1; } else { desc += 1; }
+            }
+        }
+        asc >= 32 && desc >= 32
+    }
+
+    fn in_order_exact([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+        let count = max.min(again.len() + fresh.len());
+        let newest = again.is_empty() || frame & 2 == 0;
+        let retry = frame & 1 == 0;
+        if again.len() + fresh.len() > count.saturating_mul(2) {
+            // The original interleave consumes only these extremes. Do not
+            // sort thousands of entries that cannot appear in the pass.
+            let nominal_again = count / 2 + usize::from(retry && count % 2 != 0);
+            let take_again = nominal_again.clamp(
+                count.saturating_sub(fresh.len()),
+                again.len().min(count),
+            );
+            let take_fresh = count - take_again;
+            let take_new = take_fresh / 2 + usize::from(newest && take_fresh % 2 != 0);
+            let take_old = take_fresh - take_new;
+            if take_again == 0 {
+                again.clear();
+            } else if take_again < again.len() && Self::worth_partition(&again, take_again) {
+                let start = again.len() - take_again;
+                again.select_nth_unstable_by_key(start, |v| v.2);
+                again.drain(..start);
+            }
+            if take_fresh == 0 {
+                fresh.clear();
+            } else if take_fresh < fresh.len() && Self::worth_partition(&fresh, take_fresh) {
+                if take_old != 0 {
+                    fresh.select_nth_unstable_by_key(take_old, |v| v.2);
+                }
+                if take_new != 0 {
+                    let start = fresh.len() - take_new;
+                    fresh[take_old..].select_nth_unstable_by_key(start - take_old, |v| v.2);
+                    fresh.copy_within(start.., take_old);
+                }
+                fresh.truncate(take_fresh);
+            }
+        }
+        Self::order_sorted(again, fresh, count, newest, retry)
+    }
+
+    fn order_sorted(
+        mut again: Vec<(u64, u32, u64)>,
+        mut fresh: Vec<(u64, u32, u64)>,
+        count: usize,
+        mut newest: bool,
+        mut retry: bool,
+    ) -> Vec<(u32, u64)> {
+        again.sort_unstable_by_key(|v| v.2);
+        fresh.sort_unstable_by_key(|v| v.2);
+        let mut fresh = fresh.into_iter();
+        let mut order = Vec::with_capacity(count);
+        while order.len() < count {
+            let (_, index, write) = if !again.is_empty() && (retry || fresh.len() == 0) {
+                again.pop().unwrap()
+            } else {
+                let next = if newest {
+                    fresh.next_back()
+                } else {
+                    fresh.next()
+                };
+                newest = !newest;
+                next.unwrap()
+            };
+            order.push((index, write));
+            retry = !retry;
+        }
+        order
+    }
+
     /// The entry of `index` if it is still the write the pass was handed.
     fn same(&self, index: u32, write: u64) -> Option<&Waiting> {
         self.slots.get(&index).filter(|w| w.write == write)
@@ -1295,6 +1380,33 @@ impl TextureQueue {
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        if self.slots.len() >= 1024
+            && self.by_due.last().is_some_and(|&(due, _)| due <= frame)
+        {
+            return self.scan_all_due(frame, collect);
+        }
+        self.scan_indexed(frame, collect)
+    }
+
+    fn scan_all_due(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        let mut due = Due::default();
+        let (mut oldest, mut overdue) = (0, 0);
+        // Every slot is due, and slots already iterate in ascending slot order.
+        // Avoid one BTreeMap lookup per slot and the subsequent slot sort.
+        for (&index, w) in &self.slots {
+            oldest = oldest.max(frame.saturating_sub(w.written));
+            overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
+            if collect {
+                let fresh = usize::from(w.looks == 0 && w.mapped == 0);
+                due[fresh].push((w.written, index, w.write));
+            }
+        }
+        let [_, partly, rechecks, away] = self.kinds;
+        let slots = self.slots.len() as u64;
+        (due, [slots, slots, away, partly, oldest, rechecks, overdue])
+    }
+
+    fn scan_indexed(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
         for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
@@ -1325,6 +1437,66 @@ impl TextureQueue {
         self.scan(frame, false).1
     }
 }
+
+
+#[cfg(test)]
+#[test]
+fn stream_hardened_all_due_matches_indexed_after_mutations() {
+    let mut q = TextureQueue::default();
+    for i in 0..24000u32 {
+        let slot = (i * 197) % 24000;
+        q.written(slot, u64::from(i % 11), u64::from(i % 17), false);
+        if i % 7 == 0 { q.later(slot, u64::from(i)+1, 18, 8); }
+        if i % 13 == 0 { q.hold(slot, u64::from(i)+1); }
+    }
+    for frame in [0, 1, 16, 18, 32, 99] {
+        for collect in [false, true] {
+            assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
+        }
+    }
+    q.room(100);
+    for frame in [100, 101, 200, u64::MAX] {
+        for collect in [false, true] {
+            assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
+        }
+    }
+    for i in 0..1000u32 {
+        let write = q.slots[&i].write;
+        q.changed(i, 201, 202);
+        q.done(i, write); // stale completion must not erase the new generation
+    }
+    for frame in [200, 201, 202, 203, u64::MAX] {
+        for collect in [false, true] {
+            assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_exact_window_matches_full_sort() {
+    let mut seed = 937u64;
+    let mut rand = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed >> 32
+    };
+    for (n, splits) in [(0, vec![0]), (17, vec![0,1,7,16,17]), (1024, vec![0,1,100,512,1023,1024]), (22000, vec![0,1,3000,11000,21999,22000])] {
+        let mut entries: Vec<_> = (0..n as u32).map(|i| (u64::from(i%7), i, u64::from(i)+1)).collect();
+        for i in (1..entries.len()).rev() {
+            entries.swap(i, rand() as usize % (i+1));
+        }
+        for split in splits {
+            let due = [entries[..split].to_vec(), entries[split..].to_vec()];
+            for frame in 0..4 {
+                for max in [0,1,2,3,7,64,512,4096,65536] {
+                    assert_eq!(TextureQueue::in_order(due.clone(), max, frame), TextureQueue::in_order_exact(due.clone(), max, frame),
+                        "n={n} split={split} frame={frame} max={max}");
+                }
+            }
+        }
+    }
+}
+
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
@@ -2142,7 +2314,13 @@ impl HostHeap {
             let (due, census) = textures.scan(frame, max != 0);
             (due, census, priority)
         };
-        let mut order = TextureQueue::in_order(due, max, frame);
+        let mut order = if max != 0 && due[0].len() + due[1].len() > max.saturating_mul(2)
+            && due[0].len().max(due[1].len()) >= 4096
+        {
+            TextureQueue::in_order_exact(due, max, frame)
+        } else {
+            TextureQueue::in_order(due, max, frame)
+        };
         if !priority.is_empty() {
             let mut at = (frame % 4) as usize;
             for item in priority.drain(..) {
