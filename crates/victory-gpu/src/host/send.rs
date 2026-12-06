@@ -695,6 +695,35 @@ impl EventBatch {
     }
 }
 
+/// A detached batch plus the exact persistent destination and exclusion
+/// snapshot. No title pointers or mutable staging survive detachment.
+pub(super) struct EventUpload {
+    batch: EventBatch,
+    dest: ID3D12Resource,
+    excluded: Vec<(usize,usize)>,
+}
+
+impl EventUpload {
+    pub(super) fn new(batch: EventBatch, dest: ID3D12Resource, excluded: &[(usize,usize)]) -> Self {
+        Self { batch, dest, excluded: excluded.to_vec() }
+    }
+
+    pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
+
+    /// # Safety
+    /// The caller orders this prelude before consumers and keeps this upload
+    /// alive until their fence completes.
+    pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) -> bool {
+        unsafe { self.batch.record(list, &self.dest, &self.excluded) }
+    }
+
+    /// # Safety
+    /// The submission that consumed this upload has completed.
+    pub(super) unsafe fn finished(self) {
+        unsafe { self.batch.finished() };
+    }
+}
+
 #[cfg(all(test,feature="diagnostics"))]
 #[test]
 #[ignore = "requires explicit software D3D12 adapter"]
@@ -727,25 +756,24 @@ fn dr15_event_upload_warp_exact() {
     assert!(!allocation_failure.capture(host,0,&[1;64]));
     let mut invalid_exclusion=EventBatch::new(N,&[(N,N+1)]);
     assert!(!invalid_exclusion.capture(host,0,&[1;64]));
-    let (a,l)=host.make_prelude().expect("initial list");
-    let (b,m)=host.make_prelude().expect("update list");
+    let (b,m)=host.make_prelude().expect("negative control list");
     let (c,n)=host.make_prelude().expect("consumer list");
     // SAFETY: independent allocators and lists; keep all resources alive.
     unsafe {
-        a.Reset().unwrap(); l.Reset(&a,None).unwrap();
-        assert!(initial.record(&l,&card,&[])); l.Close().unwrap();
         b.Reset().unwrap(); m.Reset(&b,None).unwrap();
         assert!(!bad.record(&m,&card,&own));
         assert!(!allocation_failure.record(&m,&card,&own));
         assert!(!invalid_exclusion.record(&m,&card,&[(N,N+1)]));
         assert!(!update.record(&m,&card,&[]));
-        assert!(update.record(&m,&card,&own)); m.Close().unwrap();
+        m.Close().unwrap();
+        // Both uploads pass through the same CardPlan path as real shadow
+        // submissions; neither staging batch is released before the fence.
+        let first=host.card_before_events(Some(EventUpload::new(initial,card.clone(),&[]))).expect("initial plan");
+        let second=host.card_before_events(Some(EventUpload::new(update,card.clone(),&own))).expect("update plan");
         c.Reset().unwrap(); n.Reset(&c,None).unwrap();
         n.CopyBufferRegion(&back,0,&card,0,N as u64); n.Close().unwrap();
         // Separate execute calls reuse the existing implicit buffer decay
         // contract. The consumer is queued strictly behind both preludes.
-        host.queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
-        host.queue.ExecuteCommandLists(&[Some(m.cast().unwrap())]);
         host.queue.ExecuteCommandLists(&[Some(n.cast().unwrap())]);
         let fence:ID3D12Fence=host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
         let event=CreateEventW(None,false,false,None).unwrap();
@@ -759,8 +787,8 @@ fn dr15_event_upload_warp_exact() {
         assert!(!data.is_null());
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
-        initial.finished(); update.finished(); bad.finished();
-        allocation_failure.finished(); invalid_exclusion.finished();
+        host.card_done(first); host.card_done(second);
+        bad.finished(); allocation_failure.finished(); invalid_exclusion.finished();
     }
     println!("DR15_EVENT_UPLOAD_WARP_EXACT bytes={N} excluded=1024");
 }

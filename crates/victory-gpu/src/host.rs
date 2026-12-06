@@ -2380,6 +2380,9 @@ struct CardPlan {
     list: Prelude,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Immutable event uploads and their persistent destination; owned until
+    /// the same consumer fence as the normal shadow sends completes.
+    events: Option<send::EventUpload>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4126,15 +4129,28 @@ impl Host {
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
     fn card_before(&self) -> Option<CardPlan> {
+        self.card_before_events(None)
+    }
+
+    /// One prelude for normal card sends and semantic event copies. The
+    /// caller holds the submission lock, with ownership resolved before
+    /// this call. No separate queue or fence is introduced.
+    fn card_before_events(&self, events: Option<send::EventUpload>) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
-        if dirty.is_empty() {
+        if dirty.is_empty() && events.is_none() {
             return None;
+        }
+        // A semantic replica must never also be a discovery-backed shadow.
+        if let Some(events) = &events {
+            if dirty.iter().any(|(shadow, _)| shadow.buffer == *events.destination()) {
+                fail(format_args!("semantic replica also has legacy dirty sends"));
+            }
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = send::take(self, &dirty);
+        let own = if dirty.is_empty() { None } else { send::take(self, &dirty) };
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -4151,6 +4167,11 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                if let Some(events) = &events {
+                    if !events.record(list) {
+                        fail(format_args!("semantic event upload refused before consumer submission"));
+                    }
+                }
                 if let Some(own) = &own {
                     own.record(self, list, &dirty);
                 }
@@ -4189,11 +4210,17 @@ impl Host {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             list: sync,
             sends: own.map(send::Own::memory),
+            events,
         })
     }
 
     /// The plan's submission has run: its list is free for the next plan.
     fn card_done(&self, plan: CardPlan) {
+        if let Some(events) = plan.events {
+            // SAFETY: card_done is called only after this flight's consumer
+            // fence finished, just as for the normal send pool below.
+            unsafe { events.finished() };
+        }
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
