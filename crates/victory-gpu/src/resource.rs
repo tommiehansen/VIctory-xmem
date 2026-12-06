@@ -5127,7 +5127,7 @@ mod tests {
             },
         };
         for candidate in [false, true] {
-            for earlier_read in [false, true] {
+            for (earlier_read, producer) in [(false, false), (true, false), (false, true), (true, true)] {
                 let mut depth = null;
                 assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x10,
                     null.cast(), &RESOURCE_IIDS[0], &mut depth), S_OK);
@@ -5135,16 +5135,46 @@ mod tests {
                 let twin = twin(depth).expect("depth twin");
                 let copy = host_copy(depth).expect("retained depth");
                 // Model a previously submitted producer whose twin is current.
-                twin.behind.store(1, std::sync::atomic::Ordering::Relaxed);
+                use std::sync::atomic::Ordering::Relaxed;
+                twin.behind.store(if producer { 0 } else { 1 }, Relaxed);
                 let list = host.new_list().expect("clear list");
                 if earlier_read { assert!(list.twin_use(depth, false, false)); }
+                if producer {
+                    // Actual same-list GPU producer writes known zero texels to the twin.
+                    assert!(list.twin_use(depth, true, true));
+                    let (upload, data) = host.upload_buffer(1024).expect("producer upload");
+                    unsafe { data.write_bytes(0, 1024); }
+                    list.keep(&upload);
+                    list.settle(&twin.colour, 0x400);
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(&upload) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT(53), Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                                },
+                            },
+                        },
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
+                    list.twins_written();
+                }
+                let copies = TWINS[2].load(Relaxed);
                 if candidate {
                     assert!(list.twin_clear(depth, texture, Some(&view), 1, 1.0, 0));
                 } else {
                     assert!(list.twin_use(depth, false, true));
                 }
-                let needs = earlier_read || !candidate;
-                assert_eq!(list.test_twin_clear_state(), vec![([needs, false], [Some(false), Some(true)])]);
+                let needs = earlier_read || (!candidate && !producer);
+                let recorded = TWINS[2].load(Relaxed) - copies;
+                assert_eq!(recorded, u64::from(producer && !candidate));
+                assert_eq!(list.test_twin_clear_state(), vec![([needs, producer], [Some(false), Some(true)])]);
                 list.settle(&copy, 0x10);
                 unsafe { list.list.ClearDepthStencilView(host.dsv(texture, Some(&view)),
                     D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None) };
@@ -5183,7 +5213,7 @@ mod tests {
                     for row in 0..4 { assert_eq!(&bytes[row*256..row*256+8], &[255; 8]); }
                     rb.Unmap(0, None);
                 }
-                println!("DR14_DEPTH_CLEAR candidate={candidate} prior_read={earlier_read} prelude_need={needs} exact_texels=16");
+                println!("DR14_DEPTH_CLEAR candidate={candidate} prior_read={earlier_read} producer={producer} prelude_need={needs} recorded_twin_copies={recorded} exact_texels=16");
                 // Partial, invalid and missing DSV cases must retain the old read need.
                 for (flags, z, rects, v) in [(1, 0.5, 1, Some(&view)), (2, 0.5, 0, Some(&view)), (1, f32::NAN, 0, Some(&view)), (1, 0.5, 0, None)] {
                     let fallback = host.new_list().expect("fallback");

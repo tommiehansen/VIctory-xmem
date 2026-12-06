@@ -5437,8 +5437,7 @@ impl HostList {
         count: u32,
     ) -> bool {
         let overwrite = if flags == 1 && count == 0 && (0.0..=1.0).contains(&depth) {
-            view.filter(|v| full_depth_view(&unsafe { texture.GetDesc() }, v))
-                .map(|_| texture)
+            view.map(|v| (texture, v))
         } else {
             None
         };
@@ -5450,7 +5449,7 @@ impl HostList {
         resource: crate::object::This,
         colour: bool,
         write: bool,
-        overwrite: Option<&ID3D12Resource>,
+        overwrite: Option<(&ID3D12Resource, &D3D12_DEPTH_STENCIL_VIEW_DESC)>,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
@@ -5460,9 +5459,6 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
-        let full = overwrite.is_some_and(|texture| {
-            texture.as_raw() == depth.texture.as_raw() && twin.plane.is_none() && twin.through.is_none()
-        });
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
@@ -5476,6 +5472,10 @@ impl HostList {
                 late: false,
             });
         let was = (u.needs, u.behind, u.writing);
+        let full = u.behind[side] != Some(false) && overwrite.is_some_and(|(texture, view)| {
+            texture.as_raw() == depth.texture.as_raw() && twin.plane.is_none() && twin.through.is_none()
+                && full_depth_view(&unsafe { texture.GetDesc() }, view)
+        });
         let copy = if full {
             // Previous reads keep their prelude needs. This use doesn't read
             // any old depth texels, even when the colour twin is newer.
