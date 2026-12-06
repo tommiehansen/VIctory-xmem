@@ -4459,17 +4459,23 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn buffer_data_reaches_the_host_texture() {
-        texture_copy_chain_exact(false);
+        texture_copy_chain_exact(false, false);
     }
 
     #[cfg(windows)]
     #[test]
     fn full_texture_overwrite_chain_exact() {
-        texture_copy_chain_exact(true);
+        texture_copy_chain_exact(true, false);
     }
 
     #[cfg(windows)]
-    fn texture_copy_chain_exact(chain: bool) {
+    #[test]
+    fn texture_upload_arena_production_exact() {
+        texture_copy_chain_exact(false, true);
+    }
+
+    #[cfg(windows)]
+    fn texture_copy_chain_exact(chain: bool, repeat: bool) {
         use windows::Win32::Graphics::Direct3D12::*;
         let enabled = std::env::var("VICTORY_TEXTURE_FULL_OVERWRITE").as_deref() == Ok("1");
         let Some(host) = crate::host::host() else {
@@ -4500,7 +4506,7 @@ mod tests {
                 null,
                 &PROPERTIES,
                 0,
-                &buffer(1024),
+                &buffer(if repeat { 2048 } else { 1024 }),
                 0,
                 null.cast(),
                 iid,
@@ -4514,7 +4520,7 @@ mod tests {
         }
         let (data, _) = buffer_bytes(source).unwrap();
         // SAFETY: the buffer holds 1024 bytes.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, if repeat { 2048 } else { 1024 }) };
         for (i, b) in bytes.iter_mut().enumerate() {
             *b = (i % 251) as u8;
         }
@@ -4579,6 +4585,11 @@ mod tests {
         type Copy =
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+        if repeat {
+            let from_again = Location { resource: source, kind: 1,
+                footprint: PlacedFootprint { offset: 1024, ..rows } };
+            slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_again, null.cast());
+        }
         if chain {
             let target = Location { resource: final_image, kind: 0, footprint: to.footprint };
             slot::<Copy>(list, 0x80)(list, &target, 0, 0, 0, &to, null.cast());
@@ -4681,8 +4692,10 @@ mod tests {
         };
         for row in 0..4 {
             let at = row * 256;
-            assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+            let src = at + if repeat { 1024 } else { 0 };
+            assert_eq!(read[at..at + 16], bytes[src..src + 16], "row {row}");
         }
+        if repeat { println!("DR14_TEXTURE_UPLOAD_PRODUCTION_EXACT uploads=2 rows=4"); }
         if enabled {
             let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
             assert_eq!(after - before_skips, if chain { 2 } else { 1 }, "production full-overwrite activation");

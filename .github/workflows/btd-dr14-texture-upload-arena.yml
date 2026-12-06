@@ -49,3 +49,12 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --lib texture_upload_arena_exact_offsets -- --ignored --nocapture --test-threads=1 | tee arena.log
           grep -q DR14_TEXTURE_UPLOAD_ARENA_EXACT arena.log
+      - name: Real repeated guest texture upload exact GPU readback
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_TEXTURE_FULL_OVERWRITE: '0'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib texture_upload_arena_production_exact -- --nocapture --test-threads=1 | tee production.log
+          grep -q DR14_TEXTURE_UPLOAD_PRODUCTION_EXACT production.log
