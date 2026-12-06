@@ -110,10 +110,49 @@ impl Boundary {
     }
 }
 
+// Small announcements are common (descriptor records and constants).
+// Keep their immutable bytes with the revision rather than allocating a
+// separate heap buffer per event. MAX_EVENTS bounds inline metadata.
+const INLINE_CAPTURE:usize=64;
+
+pub(crate) enum CaptureBytes {
+    Inline {len:u8,data:[u8;INLINE_CAPTURE]},
+    Heap(Vec<u8>),
+}
+
+impl CaptureBytes {
+    fn new(n:usize)->Option<Self> {
+        if n<=INLINE_CAPTURE {
+            return Some(Self::Inline{len:n as u8,data:[0;INLINE_CAPTURE]});
+        }
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(n).ok()?;
+        bytes.resize(n,0);
+        Some(Self::Heap(bytes))
+    }
+
+    fn as_mut_slice(&mut self)->&mut [u8] {
+        match self {
+            Self::Inline{len,data}=>&mut data[..usize::from(*len)],
+            Self::Heap(bytes)=>bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for CaptureBytes {
+    type Target=[u8];
+    fn deref(&self)->&[u8] {
+        match self {
+            Self::Inline{len,data}=>&data[..usize::from(*len)],
+            Self::Heap(bytes)=>bytes,
+        }
+    }
+}
+
 pub(crate) struct Capture {
     revision:u64,
     pub(crate) offset: usize,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: CaptureBytes,
 }
 
 pub(crate) struct Captured {
@@ -359,15 +398,17 @@ impl Graphics {
                 self.poisoned=true;
                 return false;
             }
-            let mut bytes=Vec::new();
-            if bytes.try_reserve_exact(n).is_err() || self.pending.try_reserve(1).is_err() {
+            if self.pending.try_reserve(1).is_err() {
                 self.poisoned=true;
                 return false;
             }
-            bytes.resize(n,0);
+            let Some(mut bytes)=CaptureBytes::new(n) else {
+                self.poisoned=true;
+                return false;
+            };
             // Capture now, under the announcement lock; never store a live
             // title pointer or call host GPU allocation while holding it.
-            if !read(base+a,&mut bytes) {
+            if !read(base+a,bytes.as_mut_slice()) {
                 self.poisoned=true;
                 return false;
             }
@@ -463,6 +504,30 @@ mod tests {
     }
 
     #[test]
+    fn inline_and_heap_captures_preserve_exact_versions_and_lengths() {
+        let mut g=Graphics::default();
+        g.reserve(s(100,256));g.cards_own(&[]);
+        let p=g.begin(s(100,256),false,false,|_,b|{b.fill(0);true}).unwrap();
+        let initial=g.take(&p).unwrap();
+        assert!(matches!(&initial.writes[0].bytes,CaptureBytes::Heap(_)));
+        for (i,n) in [1,63,64,65,129].into_iter().enumerate() {
+            assert!(g.announced(s(100,n),|_,b| {
+                assert_eq!(b.len(),n);
+                b.fill(i as u8+1);true
+            }));
+        }
+        assert_eq!(g.pending_bytes,322);
+        let c=g.take(&p).unwrap();
+        assert_eq!(g.pending_bytes,0);
+        for (i,(w,n)) in c.writes.iter().zip([1,63,64,65,129]).enumerate() {
+            assert_eq!(w.bytes.len(),n);
+            assert!(w.bytes.iter().all(|&b|b==i as u8+1));
+            assert_eq!(matches!(&w.bytes,CaptureBytes::Inline{..}),n<=INLINE_CAPTURE);
+            if i>0 {assert!(w.revision>c.writes[i-1].revision);}
+        }
+    }
+
+    #[test]
     fn fence_retirement_rejects_unsignalled_incomplete_and_removed_device() {
         assert!(!fence_complete(0,0));
         assert!(!fence_complete(0,10));
@@ -490,7 +555,7 @@ mod tests {
         assert_eq!(g.pending_bytes,10);
         let captured=g.take_at(&p,Some(new)).unwrap();
         assert_eq!(captured.writes.len(),1);
-        assert_eq!(captured.writes[0].bytes,[2;10]);
+        assert_eq!(&*captured.writes[0].bytes,&[2;10]);
         assert_eq!(g.pending_bytes,0);
         assert!(g.take_at(&p,Some(old)).is_err());
         g.note_boundary(new);g.note_boundary(old);g.note_boundary(old.merge(new));
