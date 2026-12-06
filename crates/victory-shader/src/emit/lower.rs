@@ -12421,7 +12421,7 @@ impl<'a> Lower<'a> {
         {
             let consumer=&self.x.p.blocks[d.site.0].insts[d.site.1];
             if d.role!=Role::Resource || !matches!(&d.source,Source::Loaded{load:l,first:0} if *l==load)
-                || consumer.name()!="buffer_load_dword"
+                || !matches!(consumer.name(),"buffer_load_dword"|"buffer_load_dwordx2"|"buffer_load_dwordx3"|"buffer_load_dwordx4")
                 || !matches!(&consumer.fields,Fields::Buffer{
                     idxen:false,offen:false,format:None,lds:false,tfe:false,
                     soffset:Operand::Const(128)|Operand::Scalar{code:NULL,..},offset,..
@@ -18765,7 +18765,8 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
                     let off = if count > 1 && !uav
                         && matches!(src, Source::Loaded { load, first: 0 }
-                            if self.native_fixed_descriptor(*load).is_some())
+                            if self.native_fixed_descriptor(*load).is_some()
+                                || self.native_dynamic_raw_descriptor(*load).is_some())
                     {
                         self.native_wide_at(h, off, 4 * count)
                     } else { self.at(h, off, 4 * count) };
@@ -22498,13 +22499,15 @@ mod tests {
             super::super::validator::Validator::default_path().as_deref()).unwrap();
         RECORDS_HERE.set(Some(1));
         CARRY_RANGES_HERE.set(Some(true));
-        for offset in [0u32,4,16] {
+        for width in [1u32,2,3,4] {
+        let opcode=match width{1=>0,2=>1,3=>3,4=>2,_=>unreachable!()};
+        for offset in [0u32,4,12,16] {
             let words=[
                 0xBE820300,0xBE830380,0xBE840301,0xBE850380,
                 0x8F06_8506,0xF4080201,0x0C00_0000,
                 0xF4080402,0xFA000000,0xBF8CC07F,
-                0xE0300000|offset,0x80020200,0xBF8C0F70,
-                0xE0700000,0x80040200,S_ENDPGM
+                0xE0300000|(opcode<<18)|offset,0x80020200,0xBF8C0F70,
+                0xE0700000|(opcode<<18),0x80040200,S_ENDPGM
             ];
             let layout=||vec![root(RootType::Table,0,0),root(RootType::Table,1,1),root(RootType::Constants,6,2)];
             let used=||{
@@ -22537,7 +22540,7 @@ mod tests {
                     }
                     let mut records=vec![0u32;32];
                     for i in 0..3{
-                        let (address,len)=if i==2{(u64::from(RECORDS_SPACE),4)}else{(u64::from(RECORDS_SPACE)+(24+i*4) as u64*4,16)};
+                        let (address,len)=if i==2{(u64::from(RECORDS_SPACE),4*width)}else{(u64::from(RECORDS_SPACE)+(24+i*4) as u64*4,16)};
                         let key=(i as u32+7,11);
                         let (tail,high)=record_range_words(key.0,key.1,address,len);
                         records[i*8..i*8+4].copy_from_slice(&[RECORD_TAG,key.0,key.1,(1<<31)|high]);
@@ -22549,12 +22552,15 @@ mod tests {
                     let mut views:Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
                     views[0]=View::Buffer{data:chosen,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
-                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(width);
                     let got=host.dispatch(&root,&pso,&Dispatch{roots:vec![(0,Root::Constants(constants))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
-                    assert_eq!(got,vec![vec![chosen.get((offset/4) as usize).copied().unwrap_or(0)]]);
-                    println!("DR14_DYNAMIC_RAW_EXACT offset={offset} mode={mode} selected={selected}");
+                    let expected=chosen.get((offset/4) as usize..(offset/4+width) as usize)
+                        .map_or_else(||vec![0;width as usize],|v|v.to_vec());
+                    assert_eq!(got,vec![expected],"width={width} offset={offset} mode={mode} selected={selected}");
+                    println!("DR14_DYNAMIC_RAW_WIDE_EXACT width={width} offset={offset} mode={mode} selected={selected}");
                 }
             }
+        }
         }
         CARRY_RANGES_HERE.set(None);RECORDS_HERE.set(None);
     }

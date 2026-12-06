@@ -1,0 +1,22 @@
+name: DR XIV dynamic wide raw shader dataflow
+on:
+  push:
+    branches: ['btd/dr14-dynamic-raw-wide-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Exact translated dynamic raw shader
+        shell: bash
+        env:
+          VICTORY_NATIVE_DYNAMIC_RAW_SRV: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib native_dynamic_raw_srv_exact -- --ignored --nocapture --test-threads=1 | tee raw.log
+          test "$(grep -c DR14_DYNAMIC_RAW_WIDE_EXACT raw.log)" -eq 64
+      - run: cargo test --locked -p victory-shader --lib native_dynamic_cbv_compute_exact -- --ignored --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-shader --lib native_fixed_compute_exact -- --ignored --nocapture --test-threads=1
