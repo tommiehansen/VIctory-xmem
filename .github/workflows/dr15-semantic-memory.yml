@@ -44,6 +44,7 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib semantic_ranges::tests
       - run: cargo test --locked -p victory-gpu --lib semantic_heap::tests
       - run: cargo test --locked -p victory-gpu --lib semantic_pager::tests
+      - run: cargo test --locked -p victory-gpu --lib semantic_pieces::tests
       - name: WARP event-time staging exact consumer
         env:
           VICTORY_D3D12_WARP: '1'
