@@ -248,6 +248,75 @@ pub fn owner(site:&Site)->Owner {
     else {Owner::Pager}
 }
 
+/// Non-shared detours in reference order, excluding CREATE and LOCK.
+#[cfg(windows)]
+pub struct Handler {
+    pub address:usize,
+    pub original:&'static std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(windows)]
+pub struct Handlers {
+    pub pager_init:Handler,
+    pub alloc_map:Handler,
+    pub free_map:Handler,
+    pub span_encode:Handler,
+    pub graphics_root:Handler,
+    pub compute_root:Handler,
+    pub bvh_geometry:Handler,
+    pub uav_alias:Handler,
+    pub fills:[Handler;3],
+    pub lifecycle:crate::semantic_events::Replacements,
+}
+
+#[cfg(windows)]
+impl Handlers {
+    fn plan(&self)->[(&'static Site,&Handler);11] {
+        [(&PAGER_INIT,&self.pager_init),(&ALLOC_MAP,&self.alloc_map),
+            (&FREE_MAP,&self.free_map),(&SPAN_ENCODE,&self.span_encode),
+            (&GRAPHICS_ROOT_VIEW,&self.graphics_root),(&COMPUTE_ROOT_VIEW,&self.compute_root),
+            (&BVH_GEOMETRY,&self.bvh_geometry),(&UAV_ALIAS,&self.uav_alias),
+            (&FILLS[0],&self.fills[0]),(&FILLS[1],&self.fills[1]),(&FILLS[2],&self.fills[2])]
+    }
+}
+
+/// Install the complete reference group together with the existing
+/// lifecycle owners (35 unique sites). The caller must choose this instead
+/// of separate lifecycle/root installation, before any title thread runs.
+/// # Safety
+/// All replacements implement the pinned ABI; no partially wired Pieces
+/// frontend is permitted. The root replacements publish root size events.
+/// The caller has prepared state and must enable observers/storage tracking
+/// before allowing the title to execute.
+#[cfg(windows)]
+pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
+    sinks:crate::semantic_events::Sinks)->Result<(),crate::detour::Error>{
+    use crate::detour::{self,Error};
+    if hash!=BUILD{return Err(Error::UnsupportedBuild);}
+    let extra=handlers.plan();
+    // Reject a missing handler or shared trampoline storage, not merely a
+    // malformed title image. All validation precedes any code writes.
+    for (i,(site,h)) in extra.iter().enumerate(){
+        if h.address==0 || h.original.load(std::sync::atomic::Ordering::Acquire)!=0
+            || extra[..i].iter().any(|(_,p)|std::ptr::eq(p.original,h.original)){
+            return Err(Error::AlreadyAttempted);
+        }
+        unsafe{detour::displaced(base,size,site)?;}
+    }
+    for site in crate::semantic_events::sites(){unsafe{detour::displaced(base,size,site)?;}}
+    for patch in &LOADS{unsafe{patch.original(base,size)?;}}
+    crate::semantic_events::claim_install()?;
+    let mut transaction=detour::Transaction::new(35);
+    unsafe{crate::semantic_events::place_in(base,size,&mut transaction)?;}
+    for (site,h) in extra{
+        unsafe{transaction.place(base,size,site,h.address,h.original)?;}
+    }
+    for patch in &LOADS{unsafe{transaction.patch(base,size,patch)?;}}
+    crate::semantic_events::publish_pager(sinks,handlers.lifecycle);
+    transaction.commit();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

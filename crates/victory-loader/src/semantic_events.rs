@@ -105,6 +105,15 @@ pub struct Sinks {
 }
 
 static SINKS: OnceLock<Sinks> = OnceLock::new();
+static ATTEMPTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+// Shared create/lock owners dispatch to the complete Pager/Pieces
+// replacement when installed. Lifecycle observations remain exactly once
+// in these wrappers, including original fallback inside the replacement.
+pub type Replace=fn(Four,u64,u64,u64,u64)->u64;
+#[derive(Clone,Copy)]
+pub struct Replacements {pub create:Replace,pub lock:Replace}
+static REPLACEMENTS:OnceLock<Replacements>=OnceLock::new();
 
 /// What to call for each function as it was, by [`Hook`].
 static ORIGINAL: [AtomicUsize; HOOKS] = [const { AtomicUsize::new(0) }; HOOKS];
@@ -150,7 +159,7 @@ fn plan() -> [(Hook, &'static Site, usize); HOOKS] {
     ]
 }
 
-type Four = extern "system" fn(u64, u64, u64, u64) -> u64;
+pub type Four = extern "system" fn(u64, u64, u64, u64) -> u64;
 
 /// The function `hook` as it was.
 fn original(hook: usize) -> Four {
@@ -166,7 +175,8 @@ extern "system" fn created(buf: u64, init: u64, c: u64, d: u64) -> u64 {
         // SAFETY: the buffer and initial data the title passed, alive for this call.
         unsafe { (s.create)(buf as usize, init as usize, None) };
     }
-    let result = original(Hook::Create as usize)(buf, init, c, d);
+    let old=original(Hook::Create as usize);
+    let result=match REPLACEMENTS.get(){Some(r)=>(r.create)(old,buf,init,c,d),None=>old(buf,init,c,d)};
     if let Some(s) = sinks {
         // SAFETY: as above.
         unsafe { (s.create)(buf as usize, init as usize, Some(result & 0xff != 0)) };
@@ -176,7 +186,8 @@ extern "system" fn created(buf: u64, init: u64, c: u64, d: u64) -> u64 {
 
 /// In place of the lock: run, then told if it succeeded (its result is a byte).
 extern "system" fn locked(lock: u64, b: u64, c: u64, d: u64) -> u64 {
-    let result = original(Hook::Lock as usize)(lock, b, c, d);
+    let old=original(Hook::Lock as usize);
+    let result=match REPLACEMENTS.get(){Some(r)=>(r.lock)(old,lock,b,c,d),None=>old(lock,b,c,d)};
     if result & 0xff != 0
         && let Some(s) = SINKS.get()
     {
@@ -281,8 +292,6 @@ fn install_all(
 pub unsafe fn install(
     hash: &str, base: usize, size: usize, sinks: Sinks,
 ) -> Result<(), crate::detour::Error> {
-    use std::sync::atomic::AtomicBool;
-    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
     if hash != crate::root_sizes::BUILD_HASH {
         return Err(crate::detour::Error::UnsupportedBuild);
     }
@@ -299,6 +308,27 @@ pub unsafe fn install(
     );
     if result.is_ok() {transaction.commit();} else {drop(transaction);}
     result
+}
+
+// Used by the unified stopped-image Pager/Pieces transaction. Expose the
+// existing owners, not another installation of CREATE/LOCK.
+#[cfg(windows)]
+pub(crate) fn claim_install()->Result<(),crate::detour::Error>{
+    if ATTEMPTED.swap(true,Ordering::AcqRel){Err(crate::detour::Error::AlreadyAttempted)}else{Ok(())}
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::detour::Transaction)->Result<(),crate::detour::Error>{
+    for (hook,site,handler) in plan(){
+        unsafe{transaction.place(base,size,site,handler,&ORIGINAL[hook as usize])?;}
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn publish_pager(sinks:Sinks,replacements:Replacements){
+    assert!(SINKS.set(sinks).is_ok(),"lifecycle sinks already published");
+    assert!(REPLACEMENTS.set(replacements).is_ok(),"pager replacements already published");
 }
 
 #[cfg(test)]
