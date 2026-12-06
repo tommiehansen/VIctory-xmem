@@ -89,6 +89,7 @@ use crate::object::This;
 
 mod freed;
 mod remap;
+pub(crate) mod lean_real;
 use freed::AddressMap;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
@@ -10334,8 +10335,11 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
-    let Some(mgr) = manager() else { return };
     let range = (at as u64, (at as u64).saturating_add(len as u64));
+    // Lean-builder decisions happen before the HWRT tap, so they cannot
+    // wait for a gathered HWRT invalidation to be flushed.
+    crate::builder_lean::title_memory_freed(range.0, range.1);
+    let Some(mgr) = manager() else { return };
     if gathered_on() && GATHERING_FREES.get() && FREES.gather(range) {
         return;
     }
