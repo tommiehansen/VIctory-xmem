@@ -697,6 +697,21 @@ mod native_record_tests {
         assert_eq!(map.get(&vec![key.clone(), key]), None);
     }
 
+    fn prc_baseline_native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
+        mirror: impl FnOnce(u64, u64) -> Option<(usize, u64)>) -> Option<NativeRawKey>
+    {
+        if !victory_shader::emit::records_carry_ranges() { return None; }
+        let words = read_native_record(handle)?;
+        let view = crate::descriptor::view_of(words[1], words[2])?;
+        let (start, len) = native_raw_range(words, &view, kind)?;
+        let (buffer, offset) = mirror(start, u64::from(len))?;
+        if offset % 16 != 0 || offset.checked_add(u64::from(len)).is_none()
+            || read_native_record(handle)? != words
+            || crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(&view)
+        { return None; }
+        Some(NativeRawKey { handle, words, buffer, offset, len })
+    }
+    
     // Real D3D12 allocation/publication and recording-local reuse.
     // The fixture starts at the prepared-record boundary: it is not a
     // guest dispatch, UM admission, or a physical GPU timing.
@@ -731,6 +746,37 @@ mod native_record_tests {
                 assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 128)));
                 prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
                     offset: i as u64*128, len: 128});
+            }
+            let make_key = |p: &NativeRawPrepared, direct: bool| {
+                let mirror = |_, len| (len == u64::from(p.len))
+                    .then_some((p.buffer.as_raw() as usize, p.offset));
+                if direct {
+                    native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv, mirror)
+                } else {
+                    prc_baseline_native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv, mirror)
+                }.expect("exact proof")
+            };
+            for p in &prepared {
+                assert!(make_key(p, false) == make_key(p, true));
+            }
+            let measure = |direct: bool| {
+                let begin = std::time::Instant::now();
+                for _ in 0..2048 {
+                    for p in &prepared {
+                        std::hint::black_box(make_key(std::hint::black_box(p), direct));
+                    }
+                }
+                begin.elapsed().as_nanos() as f64 / (2048 * count) as f64
+            };
+            let _ = (measure(false), measure(true));
+            for pair in 0..8 {
+                let (baseline, candidate) = if pair % 2 == 0 {
+                    (measure(false), measure(true))
+                } else {
+                    let candidate = measure(true);
+                    (measure(false), candidate)
+                };
+                println!("PRC_IMMUTABLE_PROOF count={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
             }
             if count>=4 {
                 let list=host.new_list().expect("incremental recording");
