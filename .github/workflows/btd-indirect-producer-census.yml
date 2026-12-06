@@ -1,0 +1,14 @@
+name: Indirect producer consumer census
+on:
+  push:
+    branches: [btd/dr12-producer-census-20261206]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --features diagnostics --lib indirect_census_intervals_do_not_match_adjacent_or_overflowing_ranges -- --nocapture

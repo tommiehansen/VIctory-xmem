@@ -481,9 +481,35 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 }
 
 /// What one title list has set, and what its host list was last given.
+#[cfg(feature = "diagnostics")]
+#[derive(Debug)]
+struct IndirectProducer {
+    start: u64,
+    end: u64,
+    shader: String,
+    sequence: u64,
+    list: usize,
+    groups: Option<[u32; 3]>,
+}
+
+#[cfg(feature = "diagnostics")]
+fn indirect_overlap(start: u64, len: u64, p: &IndirectProducer) -> bool {
+    len != 0 && start.checked_add(len).is_some_and(|end| start < p.end && p.start < end)
+}
+
+#[cfg(feature = "diagnostics")]
+fn indirect_producer_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INDIRECT_PRODUCER_CENSUS").as_deref() == Ok("1"))
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    #[cfg(feature = "diagnostics")]
+    indirect_producers: std::collections::VecDeque<IndirectProducer>,
+    #[cfg(feature = "diagnostics")]
+    indirect_sequence: u64,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -4525,6 +4551,8 @@ impl State {
         self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
+        self.indirect_producer(list,p,Some([x,y,z]));
+        #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
         if let Some((seq, written)) = probed {
@@ -4545,6 +4573,77 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    // This is a bounded census of actual recorded dispatches and declared
+    // writable spans, not proof that the producer wrote each indirect word.
+    // Unknown/dynamic accesses and other command lists remain unproven.
+    #[cfg(feature = "diagnostics")]
+    fn indirect_producer(&mut self, list: &HostList, p: &HostPipeline, groups: Option<[u32;3]>) {
+        if !indirect_producer_census_on() { return; }
+        self.indirect_sequence = self.indirect_sequence.saturating_add(1);
+        let seq = self.indirect_sequence;
+        let mut spans = Vec::new();
+        for stage in &p.stages {
+            let t = stage.translated();
+            if !t.stores { continue; }
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav).take(64) {
+                let range = match (u.root, self.roots_ref(true).get(usize::from(u.slot))) {
+                    (RootType::Descriptor, Some(Root::View(at))) =>
+                        crate::shadow::find(*at, 1).map(|s| (*at, s.left(*at))),
+                    (RootType::Table, Some(Root::Table(table))) => (|| {
+                        let at = table.checked_add(u64::from(u.table_offset_dwords)*4)?;
+                        let heap = self.heap_of(at)?;
+                        if heap.samplers() { return None; }
+                        let view = crate::descriptor::checked_view(at)?;
+                        match &view {
+                            View::Unordered(..) => {},
+                            View::Placed(true, resource, _) if resource[0] == 1 => {},
+                            _ => return None,
+                        }
+                        crate::descriptor::host::buffer_range(&view)
+                    })(),
+                    _ => None,
+                };
+                if let Some((start,len)) = range
+                    && len != 0 && let Some(end) = start.checked_add(len)
+                {
+                    spans.push(IndirectProducer {start,end,shader:stage.shader.hash.to_string(),
+                        sequence:seq,list:std::ptr::from_ref(list) as usize,groups});
+                }
+            }
+        }
+        for span in spans {
+            if self.indirect_producers.len() == 128 { self.indirect_producers.pop_front(); }
+            self.indirect_producers.push_back(span);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn indirect_consumer(&mut self, list: &HostList, p: &HostPipeline,
+        kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64>) {
+        if !indirect_producer_census_on() { return; }
+        self.indirect_sequence = self.indirect_sequence.saturating_add(1);
+        static ROWS: AtomicU64 = AtomicU64::new(0);
+        if ROWS.fetch_add(1, Ordering::Relaxed) >= 4096 { return; }
+        let len = u64::from(stride)*u64::from(max);
+        let consumer = p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+");
+        let matches: Vec<_> = self.indirect_producers.iter().rev()
+            .filter(|s| indirect_overlap(arguments,len,s) ||
+                count.is_some_and(|at| indirect_overlap(at,4,s)))
+            .take(8).collect();
+        tracing::info!(target:"indirect_producer_census",frame=crate::frame::current(),
+            list=std::ptr::from_ref(list) as usize,sequence=self.indirect_sequence,
+            %consumer,kind,stride,max,arguments,?count,overlapping_candidates=matches.len(),
+            "INDIRECT_CONSUMER recorded; original clamp retained");
+        for s in matches {
+            tracing::info!(target:"indirect_producer_census",producer=%s.shader,
+                producer_sequence=s.sequence,consumer_sequence=self.indirect_sequence,
+                producer_list=s.list,start=s.start,end=s.end,groups=?s.groups,
+                args_overlap=indirect_overlap(arguments,len,s),
+                count_overlap=count.is_some_and(|at|indirect_overlap(at,4,s)),
+                "INDIRECT_PRODUCER_CANDIDATE declared span only");
+        }
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
@@ -5946,6 +6045,8 @@ impl State {
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
         );
+        #[cfg(feature = "diagnostics")]
+        self.indirect_consumer(list,p,kind,stride,max,arguments,count);
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -5969,6 +6070,8 @@ impl State {
             );
         }
         if kind == DISPATCH {
+            #[cfg(feature = "diagnostics")]
+            self.indirect_producer(list,p,None);
             self.buffers_written();
             #[cfg(feature = "diagnostics")]
             self.follow(list, true, "after");
@@ -6514,6 +6617,15 @@ fn plan_bindless_slot(
 #[cfg(test)]
 mod tests {
     use super::{BindlessSlotAction, plan_bindless_slot, staging_budget_per_frame};
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn indirect_census_intervals_do_not_match_adjacent_or_overflowing_ranges() {
+        let p = super::IndirectProducer {start:128,end:256,shader:"test".into(),sequence:1,list:0,groups:None};
+        for (start,len,expected) in [(0,128,false),(127,2,true),(128,128,true),(255,1,true),(256,1,false),(128,0,false),(u64::MAX,2,false)] {
+            assert_eq!(super::indirect_overlap(start,len,&p),expected);
+        }
+    }
 
     #[test]
     fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
