@@ -182,6 +182,20 @@ jobs:
               if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=32 warmup=16 bytes=$bytes" -Quiet)) { exit 1 }
             }
           }
+      - name: Two and four sent-ahead consumers with exact version readbacks
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
+          Remove-Item Env:DR15_REPLAY_MIB -ErrorAction SilentlyContinue
+          $env:DR15_REPLAY_SEPARATE = '0'
+          foreach ($mode in @('baseline','semantic','semantic','baseline')) {
+            $env:DR15_REPLAY_MODE = $mode
+            $log = "dr15-async-$mode-$([guid]::NewGuid().ToString('N')).log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_async_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path $log -Pattern 'DR15_ASYNC_EXACT mode=').Count -ne 2) { exit 1 }
+          }
       - name: Report tails, sensitivity, A/A and matched queue diagnostics
         if: always()
         shell: pwsh
@@ -201,5 +215,6 @@ jobs:
             dr15-queue-*.log
             dr15-aa-*.log
             dr15-large-*.log
+            dr15-async-*.log
             dr15-replay-diagnostics.md
           if-no-files-found: warn

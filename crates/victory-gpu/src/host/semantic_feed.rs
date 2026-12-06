@@ -525,3 +525,94 @@ fn dr15_submission_replay_exact() {
     }
     println!("DR15_REPLAY_EXACT mode={mode} frames={frames} warmup={WARM} bytes={n}");
 }
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="explicit WARP adapter; separate baseline/semantic process"]
+fn dr15_async_replay_exact() {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    use crate::semantic_observer as events;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let mode=std::env::var("DR15_REPLAY_MODE").expect("baseline or semantic");
+    assert!(mode=="baseline" || mode=="semantic");
+    let semantic=mode=="semantic";
+    let host=super::host().expect("WARP device");
+    const N:usize=1<<20;
+    const MEM_WRITE_WATCH:u32=0x20_0000;
+    let base=unsafe {VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    crate::watch::title_memory_allocated(base,N);
+    unsafe {std::ptr::write_bytes(base as *mut u8,0x31,N);}
+    let shadow=if semantic {
+        events::hooked();events::graphics_hooked();
+        events::reserved(base,N,0,0x27,0);
+        events::graphics_cards_own(&[]);
+        unsafe {admit(Span::new(base,N).unwrap(),host.uav_buffer(N as u64).unwrap(),false,false)}
+            .expect("isolated admission").shadow.clone()
+    }else{
+        crate::shadow::by_address(base as u64,N as u64).unwrap()
+    };
+    assert!(shadow.device_local_copy());
+    let lists:Vec<_>=(0..4).map(|_|host.new_list().unwrap()).collect();
+    let backs:Vec<_>=(0..4).map(|_|host.read_back_buffer(N as u64).unwrap()).collect();
+    let mut expected=vec![0x31u8;N];
+    for depth in [2usize,4] {
+        let mut maximum_outstanding=0u64;
+        let mut send_ns=0u64;
+        let mut drain_ns=0u64;
+        let mut flight_samples=Vec::new();
+        for batch in 0..17 {
+            let begin=std::time::Instant::now();
+            let mut snapshots=Vec::with_capacity(depth);
+            let mut last=0;
+            for i in 0..depth {
+                let value=(depth*32+batch*4+i) as u8;
+                // Overlapping generations, including the same range in
+                // adjacent flights. Every consumer gets its own version.
+                let at=((batch+i/2)%8)*65536;
+                let len=131072;
+                expected[at..at+len].fill(value);
+                unsafe {std::ptr::write_bytes((base+at) as *mut u8,value,len);}
+                if semantic {events::graphics_written(base+at,len,0);}
+                let list=&lists[i];
+                shadow.refresh(list,base as u64,N as u64);
+                list.keep(&shadow.buffer);
+                list.keep(&backs[i]);
+                unsafe {list.list.CopyBufferRegion(&backs[i],0,&shadow.buffer,0,N as u64);}
+                list.close();
+                let boundary=events::submission_boundary();
+                let number=events::with_submission_boundary(boundary,||host.execute_own(list));
+                assert!(number>last,"every consumer must be independently sent ahead");
+                last=number;
+                let submitted=*host.submitted.lock().unwrap_or_else(|e|e.into_inner());
+                let completed=unsafe{host.fence.GetCompletedValue()};
+                assert_ne!(completed,u64::MAX);
+                maximum_outstanding=maximum_outstanding.max(submitted.saturating_sub(completed));
+                snapshots.push(expected.clone());
+            }
+            let sent=begin.elapsed().as_nanos() as u64;
+            // No synchronous fence wait between consumers. Keep the lists,
+            // replica and distinct readbacks alive until the relay lands all.
+            let wait=std::time::Instant::now();
+            host.settle(super::WHY_SYNC);
+            let drained=wait.elapsed().as_nanos() as u64;
+            assert!(super::submissions().1>=last);
+            for i in 0..depth {
+                unsafe {
+                    let mut data=std::ptr::null_mut();
+                    backs[i].Map(0,None,Some(&mut data)).unwrap();
+                    assert!(!data.is_null());
+                    assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),snapshots[i].as_slice(),
+                        "mode={mode} depth={depth} batch={batch} flight={i}");
+                    backs[i].Unmap(0,None);
+                }
+                lists[i].reset();
+            }
+            if batch!=0 {send_ns+=sent;drain_ns+=drained;flight_samples.push(sent+drained);}
+        }
+        flight_samples.sort_unstable();
+        println!("DR15_ASYNC_EXACT mode={mode} depth={depth} batches=16 max_outstanding={maximum_outstanding} send_ns={send_ns} drain_ns={drain_ns} p50_batch_ns={} max_batch_ns={}",
+            flight_samples[7],flight_samples[15]);
+    }
+}
