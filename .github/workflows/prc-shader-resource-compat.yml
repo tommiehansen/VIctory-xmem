@@ -1,0 +1,63 @@
+name: Native Resource ABI and combined guest shader compatibility
+on:
+  push:
+    branches: [prc/shader-family-resource-abi-20261206]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p victory-shader --lib native_fixed_raw_srvs_use_bounded_handles -- --nocapture
+      - run: cargo test -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        enable: ['0','1']
+    env:
+      VICTORY_CLUSTER_GUEST_LOADS: ${{ matrix.enable }}
+      VICTORY_UNIFORM_GUEST_LOADS: ${{ matrix.enable }}
+      VICTORY_REUSE_GUEST_PAGES: ${{ matrix.enable }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check -p victory-gpu --all-targets
+      - run: cargo test -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
+      - run: cargo test -p victory-gpu --lib native_cbv_inline_record_requires_exact_bounded_header -- --nocapture
+      - run: cargo test -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_NATIVE_ABI_EXPORT="$(cygpath -w "$PWD/abi-export")"
+          cargo test --locked -p victory-shader --lib native_fixed_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
+          test "$(grep -c DR12_ABI_GPU_EXACT abi.log)" = 6
+          cargo test --locked -p victory-shader --lib native_structured_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-structured.log
+          test "$(grep -c 'DR12_ABI_GPU_EXACT structured=true' abi-structured.log)" = 6
+          cargo test --locked -p victory-shader --lib native_wide_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-wide.log
+          test "$(grep -c DR12_ABI_GPU_EXACT abi-wide.log)" = 18
+          cargo test --locked -p victory-shader --lib native_cbv_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-cbv.log
+          test "$(grep -c DR12_ABI_CBV_EXACT abi-cbv.log)" = 8
+      - name: Independent mixed guest vector/scalar oracle with native ABI code present
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat tools/benchmark-suite/targeted-351/semantic.rs >> crates/victory-shader/src/emit/raw_load_tests.rs
+          if [[ "${VICTORY_CLUSTER_GUEST_LOADS}" = 1 ]]; then export PRC_ARM=all; else export PRC_ARM=off; fi
+          cargo test --locked -p victory-shader --lib mixed_vector_scalar_directory_exact -- --ignored --nocapture --test-threads=1 | tee mixed.log
+          test "$(grep -c 'SHADER_FAMILY_EXACT case=' mixed.log)" = 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-abi-exact-export-${{ matrix.enable }}
+          path: |
+            abi.log
+            abi-structured.log
+            abi-wide.log
+            abi-cbv.log
+            abi-export/
+            mixed.log
