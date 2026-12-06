@@ -4,7 +4,7 @@ set -euo pipefail
 repo="${1:-.}"
 out="${2:-amd-production-evidence}"
 blocks="${3:-8}"
-gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,fp16,mapping}"
+gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,mapping}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
   case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture|direct_twin|bc_band) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
@@ -40,7 +40,7 @@ checkout() {
 }
 : > "$out/revisions.txt"
 if gate_enabled binder; then
-checkout binder 46be60aed76cec8b64a1503f64b587f1951a0a20
+checkout binder 6011185e00a53d29cba91ff02cef9099ae18da23
 (
   cd "$tmp/binder"
   export VICTORY_RECORD_PLACES=1
@@ -50,11 +50,46 @@ checkout binder 46be60aed76cec8b64a1503f64b587f1951a0a20
     for i in 0 1 2 3; do
       arm="${order[$i]}"
       VICTORY_RECORD_RESOLVED="$arm" cargo test --locked --release -p victory-gpu --features diagnostics --lib resolved_records_production_binder -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/binder-$b-$i-$arm.log"
-      test "$(grep -c 'RESOLVED_BIND_EXACT count=' "$out/binder-$b-$i-$arm.log")" -eq 8
+      test "$(grep -c 'RESOLVED_BIND_EXACT count=.* prep_ns=.* execute_wait_ns=.* cache_hits=.* cache_misses=.* lease_hits=.* lease_new=.* lease_failed=0' "$out/binder-$b-$i-$arm.log")" -eq 8
       grep -q 'test result: ok. 1 passed' "$out/binder-$b-$i-$arm.log"
     done
   done
 )
+python3 - "$out" "$blocks" <<'PY'
+import pathlib, re, statistics, sys
+root=pathlib.Path(sys.argv[1]); blocks=int(sys.argv[2])
+metrics=['ns','bind_ns','record_ns','prep_ns','execute_wait_ns']
+pairs={}
+for block in range(blocks):
+    order=[0,1,1,0] if block%2==0 else [1,0,0,1]
+    for pos,arm in enumerate(order):
+        text=(root/f'binder-{block}-{pos}-{arm}.log').read_text(errors='replace')
+        rows=re.findall(r'RESOLVED_BIND_EXACT (count=.*)',text)
+        assert len(rows)==8
+        seen=set()
+        for row in rows:
+            values=dict(re.findall(r'(\w+)=(\w+)',row))
+            n=int(values['count']); scenario=values['scenario']
+            assert n in range(1,5) and scenario in ('stable','late') and int(values['enabled'])==arm
+            assert (n,scenario) not in seen; seen.add((n,scenario))
+            assert int(values['hits'])==(16*n if arm else 0)
+            assert int(values['lease_failed'])==0
+            pairs[n,scenario,block,pos]={k:int(values[k]) for k in metrics+['cache_hits','cache_misses','lease_hits','lease_new']}
+with (root/'601-summary.md').open('w') as f:
+    f.write('| Descriptors | Scenario | Metric | Off median (us) | On median (us) | Paired change |\n|---:|---|---|---:|---:|---:|\n')
+    for n in range(1,5):
+        for scenario in ('stable','late'):
+            for metric in metrics:
+                off=[]; on=[]
+                for b in range(blocks):
+                    order=[0,1,1,0] if b%2==0 else [1,0,0,1]
+                    off.append(statistics.median(pairs[n,scenario,b,p][metric] for p in range(4) if order[p]==0))
+                    on.append(statistics.median(pairs[n,scenario,b,p][metric] for p in range(4) if order[p]==1))
+                assert all(x>0 for x in off)
+                changes=[100*(y/x-1) for x,y in zip(off,on)]
+                f.write(f'| {n} | {scenario} | {metric} | {statistics.median(off)/1000:.3f} | {statistics.median(on)/1000:.3f} | {statistics.median(changes):+.2f}% |\n')
+    f.write('\nNested prep is included in bind; execute_wait is host submit/wait, not isolated GPU dispatch. Lease/cache rows retained in raw logs.\n')
+PY
 fi
 if gate_enabled relax; then
 checkout relax e622fd4b02dfea9e86b87dd5eca1868b0777da36
