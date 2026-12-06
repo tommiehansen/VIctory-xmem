@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static GRAPHICS_EPOCH: AtomicU64 = AtomicU64::new(0);
+static GRAPHICS_REVISION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
@@ -21,6 +22,7 @@ fn with_registry(f: impl FnOnce(&mut Registry)) {
         .lock().unwrap_or_else(|e| e.into_inner());
     f(&mut registry);
     GRAPHICS_EPOCH.store(registry.graphics.published_epoch(), Ordering::Release);
+    GRAPHICS_REVISION.store(registry.graphics.revision(),Ordering::Release);
 }
 
 /// Called before title execution, only after all lifecycle hooks succeeded.
@@ -229,6 +231,32 @@ pub fn graphics_hooked() {
 pub fn graphics_on() -> bool { GRAPHICS_ACTIVE.load(Ordering::Acquire) }
 
 #[cfg(windows)]
+use crate::semantic_heap::Boundary;
+#[cfg(windows)]
+thread_local! {
+    static SUBMISSION_BOUNDARY:Cell<Option<Boundary>>=const{Cell::new(None)};
+}
+#[cfg(windows)]
+pub(crate) fn submission_boundary()->Boundary {
+    Boundary::at(if graphics_on(){GRAPHICS_REVISION.load(Ordering::Acquire)}else{0})
+}
+#[cfg(windows)]
+pub(crate) fn with_submission_boundary<T>(boundary:Boundary,f:impl FnOnce()->T)->T {
+    if !graphics_on() {return f();}
+    struct Restore(Option<Boundary>);
+    impl Drop for Restore {
+        fn drop(&mut self){SUBMISSION_BOUNDARY.with(|s|s.set(self.0));}
+    }
+    let _restore=Restore(SUBMISSION_BOUNDARY.with(|s|s.replace(Some(boundary))));
+    f()
+}
+#[cfg(all(windows,feature="diagnostics"))]
+pub(crate) fn audit_submission_boundary() {
+    if !graphics_on() {return;}
+    if let Some(b)=SUBMISSION_BOUNDARY.with(Cell::get) {with_registry(|r|r.graphics.note_boundary(b));}
+}
+
+#[cfg(windows)]
 fn read_exact(at:usize, bytes:&mut[u8])->bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -267,7 +295,8 @@ pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool) -> 
 #[cfg(windows)]
 pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<crate::semantic_heap::Captured,()> {
     let mut result=Err(());
-    with_registry(|r| { result=r.graphics.take(proof); });
+    let boundary=SUBMISSION_BOUNDARY.with(Cell::get);
+    with_registry(|r| { result=r.graphics.take_at(proof,boundary); });
     result
 }
 
@@ -296,8 +325,9 @@ pub fn graphics_flipped() {
         g.flips=g.flips.saturating_add(1);
         if g.flips.is_multiple_of(300) {
             let [asked,compared,mismatch,unreadable,unknown,dropped,resets,runs]=g.audit_stats();
+            let [submissions,advanced,mixed,reordered]=g.boundary_stats();
             tracing::info!(flips=g.flips, statements=g.statements, bytes=g.announced_bytes,
-                asked,compared,mismatch,unreadable,unknown,dropped,resets,runs,
+                asked,compared,mismatch,unreadable,unknown,dropped,resets,runs,submissions,advanced,mixed,reordered,
                 "semantic graphics event coverage (legacy binding retained; submission-time sample)");
         }
     });

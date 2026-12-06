@@ -114,7 +114,7 @@ pub(crate) fn gpu_write(address:usize,len:usize) {
 pub(super) fn prepare(host:&Host)->Option<send::EventUpload> {
     let replica=REPLICA.get()?;
     let captured=crate::semantic_observer::take_graphics(&replica.proof)
-        .unwrap_or_else(|_|fail(format_args!("semantic graphics proof invalidated after admission")));
+        .unwrap_or_else(|_|fail(format_args!("semantic graphics proof or original submission boundary invalidated after admission")));
     if captured.writes.is_empty() { return None; }
     let upload=send::EventUpload::from_capture(host,captured,replica.shadow.buffer.clone())
         .unwrap_or_else(||fail(format_args!("semantic graphics staging allocation failed after admission")));

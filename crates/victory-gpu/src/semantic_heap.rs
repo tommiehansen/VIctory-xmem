@@ -84,6 +84,23 @@ impl HeapProof {
     }
 }
 
+/// Event revisions at the original title submission boundaries, preserved
+/// through delayed translation, splitting and joining. Zero means unknown.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub(crate) struct Boundary {
+    pub(crate) first:u64,
+    pub(crate) last:u64,
+}
+impl Boundary {
+    pub(crate) fn at(revision:u64)->Self {Self{first:revision,last:revision}}
+    pub(crate) fn merge(self,other:Self)->Self {
+        Self{first:self.first.min(other.first),last:self.last.max(other.last)}
+    }
+    pub(crate) fn exact(self,revision:u64)->bool {
+        revision!=0 && self.first==revision && self.last==revision
+    }
+}
+
 pub(crate) struct Capture {
     pub(crate) offset: usize,
     pub(crate) bytes: Vec<u8>,
@@ -101,6 +118,9 @@ pub(crate) struct Graphics {
     // Exact GPU-only ranges announced by the engine's frame-heap flip.
     owned: Option<Vec<(usize, usize)>>,
     epoch: u64,
+    revision:u64,
+    last_boundary:u64,
+    boundary_stats:[u64;4],
     proof: Option<HeapProof>,
     pending: Vec<Capture>,
     pending_bytes: usize,
@@ -115,6 +135,17 @@ pub(crate) struct Graphics {
 
 impl Graphics {
     pub(crate) fn enable_audit(&mut self) { self.audit.get_or_insert_with(Audit::default); }
+    fn changed(&mut self) {self.revision=self.revision.checked_add(1).expect("semantic event revision exhausted");}
+    pub(crate) fn revision(&self)->u64 {self.revision}
+    pub(crate) fn boundary_stats(&self)->[u64;4] {self.boundary_stats}
+    pub(crate) fn note_boundary(&mut self,b:Boundary) {
+        if self.audit.is_none() || b.last==0 {return;}
+        self.boundary_stats[0]=self.boundary_stats[0].saturating_add(1);
+        if !b.exact(self.revision) {self.boundary_stats[1]=self.boundary_stats[1].saturating_add(1);}
+        if b.first!=b.last {self.boundary_stats[2]=self.boundary_stats[2].saturating_add(1);}
+        if b.first<self.last_boundary {self.boundary_stats[3]=self.boundary_stats[3].saturating_add(1);}
+        self.last_boundary=self.last_boundary.max(b.last);
+    }
 
     pub(crate) fn audit_stats(&self)->[u64;8] { self.audit.as_ref().map_or([0;8],|a|a.stats) }
 
@@ -135,6 +166,7 @@ impl Graphics {
 
     pub(crate) fn reserve(&mut self, span: Span) {
         if self.covered(span) { return; }
+        self.changed();
         if self.proof.as_ref().is_some_and(|p| p.span.overlaps(span)) {
             self.poisoned = true;
         }
@@ -156,6 +188,7 @@ impl Graphics {
 
     pub(crate) fn invalidate(&mut self, span: Span) {
         if self.parts.iter().any(|&(a,b)| a<span.end() && span.start()<b) {
+            self.changed();
             if let Some(audit)=&mut self.audit {audit.clear();}
         }
         if self.proof.as_ref().is_some_and(|p| p.span.overlaps(span)) {
@@ -164,6 +197,7 @@ impl Graphics {
     }
 
     pub(crate) fn invalidate_all(&mut self) {
+        self.changed();
         if self.proof.is_some() { self.poisoned = true; }
         self.parts.clear();
         self.owned = None;
@@ -172,6 +206,7 @@ impl Graphics {
 
     pub(crate) fn cards_own(&mut self, ranges: &[(usize,usize)]) {
         if ranges.iter().any(|&(a,b)| a == 0 || a >= b) {
+            self.changed();
             self.owned = None;
             if let Some(audit)=&mut self.audit {audit.clear();}
             if self.proof.is_some() { self.poisoned = true; }
@@ -179,6 +214,7 @@ impl Graphics {
         }
         let ranges = joined(ranges);
         if self.owned.as_ref()!=Some(&ranges) {
+            self.changed();
             if let Some(audit)=&mut self.audit {audit.clear();}
         }
         if let Some(proof) = &self.proof {
@@ -234,6 +270,7 @@ impl Graphics {
     }
 
     pub(crate) fn announced(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
+        if self.parts.iter().any(|&(a,b)|a<span.end() && span.start()<b) {self.changed();}
         self.statements=self.statements.saturating_add(1);
         self.announced_bytes=self.announced_bytes.saturating_add(span.len() as u64);
         if self.audit.is_some() && self.proof.is_none() {
@@ -289,7 +326,11 @@ impl Graphics {
     }
 
     pub(crate) fn take(&mut self, proof: &HeapProof) -> Result<Captured,()> {
-        if !self.current(proof) { return Err(()); }
+        self.take_at(proof,None)
+    }
+
+    pub(crate) fn take_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Captured,()> {
+        if !self.current(proof) || boundary.is_some_and(|b|!b.exact(self.revision)) {return Err(());}
         self.pending_bytes=0;
         Ok(Captured {proof:proof.clone(),writes:std::mem::take(&mut self.pending)})
     }
@@ -333,6 +374,23 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn deferred_and_joined_boundaries_cannot_drain_later_announcements() {
+        let mut g=fixture();g.enable_audit();
+        let p=g.begin(s(100,100),true,false,|_,b|{b.fill(1);true}).unwrap();
+        let old=Boundary::at(g.revision());
+        assert!(g.announced(s(110,10),|_,b|{b.fill(2);true}));
+        let new=Boundary::at(g.revision());
+        assert_ne!(old,new);
+        assert!(g.take_at(&p,Some(old)).is_err());
+        assert!(g.take_at(&p,Some(old.merge(new))).is_err());
+        assert!(g.take_at(&p,Some(Boundary::default().merge(new))).is_err());
+        let captured=g.take_at(&p,Some(new)).unwrap();
+        assert_eq!(captured.writes.len(),3);
+        g.note_boundary(new);g.note_boundary(old);g.note_boundary(old.merge(new));
+        assert_eq!(g.boundary_stats(),[3,2,1,2]);
     }
 
     #[test]

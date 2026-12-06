@@ -4735,6 +4735,8 @@ impl Host {
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists.
+        #[cfg(feature = "diagnostics")]
+        crate::semantic_observer::audit_submission_boundary();
         let card = self.card_before();
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.

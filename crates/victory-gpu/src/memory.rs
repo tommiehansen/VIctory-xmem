@@ -626,11 +626,10 @@ impl Memory {
         }
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
             if let Some(shadow) = crate::shadow::by_address(start, PAGE)
-                && let Some(n) = self.number(shadow.clone())
+                && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
-                let offset=start-shadow.span().0;
-                fill(self.entry(page), n, offset);
+                fill(self.entry(page), n, 0);
                 return true;
             }
             return false;
