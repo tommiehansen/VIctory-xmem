@@ -927,3 +927,7 @@ Use established English `Perf: GPU - <description>` or `Perf: Shader - <descript
 
 - BTD mixed projection 13d23cd and root tables e0a5c18: qualification on separate PRC branch 44e8d2a16add9d2897097cfa360c448d49d5510f. Actual projection guard/payload comparison in 72 alternating paired reconstruction timings, native-slot changes every 1/8/4096 operations, exact write count and final payload. Root tables: retain initial mutation/write gates, add real WARP HostList epoch separation and mutation invalidation. Root table actual preparation elapsed still unmeasured; projection microbenchmark not full stage. CI [[47704110784,"in_progress"]].
 - Current CI status [[47703340599,[[146252140016,"in_progress",null]]],[47703539845,[[146252759440,"in_progress",null]]],[47703651290,[[146253110508,"in_progress",null]]]]. HWRT Ready stack retained; no additional ray/indirect elapsed evidence this iteration; no upstream merge/force push. AMD UM parked, DR XV/#313 untouched.
+
+
+## PRC DR XIV — TL f790f0b, resume 7a44507
+- Delivered [#710](https://github.com/lobomfz/VIctory-xmem/pull/710) Ready at af8e787fc08b5fce3432bbeebaac09ebafa614fb, exact three GPU blobs from isolated 172a843, CI47703340599 passed both actual tests (no hidden failures), workflow omitted. Paired alloc -2.69/-73.16/-96.53%, map -10/-36.67/-82.25% (1/4/32), 32 allocation paired absolute -1.334ms. Title verified; initial mergeable=false, investigating upstream movement. No GPU wait or FPS claim.
