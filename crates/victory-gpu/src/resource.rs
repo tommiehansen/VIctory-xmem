@@ -691,6 +691,24 @@ impl PlacedFootprint {
             &&self.row_pitch==native.RowPitch
     }
 
+    /// A full, single-plane color subresource replacement. Restrict the
+    /// proof to uncompressed formats with known element size and PC layout.
+    #[cfg(windows)]
+    pub(crate) fn full_color_overwrite(&self, native: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let element = match self.format {
+            2 => 16u64, 10 | 11 => 8, 28 | 29 => 4,
+            _ => return false,
+        };
+        native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && native.DepthOrArraySize == 1 && native.MipLevels == 1
+            && native.SampleDesc.Count == 1 && native.Format.0 as u32 == self.format
+            && native.Width == u64::from(self.width) && native.Height == self.height
+            && self.depth == 1 && self.width != 0 && self.height != 0
+            && self.row_pitch.is_multiple_of(256)
+            && u64::from(self.row_pitch) >= u64::from(self.width) * element
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -3391,6 +3409,56 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A host's reduced or stand-in texture is not proof of a whole guest
+/// resource overwrite. Require the exact guest shape as well.
+#[cfg(windows)]
+pub(crate) fn full_overwrite_target(this: This, source: &PlacedFootprint, native: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+    if this.is_null() { return false; }
+    let d = &resource(this).desc;
+    d.dimension == 3 && d.depth_or_array_size == 1 && d.mip_levels == 1
+        && d.sample_count == 1 && d.format == source.format
+        && d.width == u64::from(source.width) && d.height == source.height
+        && source.full_color_overwrite(native)
+}
+
+/// Two complete single-plane color textures with identical guest and native
+/// dimensions, distinct allocations, and no overlapping guest backing.
+#[cfg(windows)]
+pub(crate) fn full_overwrite_texture_pair(
+    dst: This, src: This,
+    target: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    source: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+) -> bool {
+    if dst.is_null() || src.is_null() || dst == src { return false; }
+    let d = &resource(src).desc;
+    let element = match d.format { 2 => 16u64, 10 | 11 => 8, 28 | 29 => 4, _ => return false };
+    let Some(row_pitch) = d.width.checked_mul(element)
+        .and_then(|n| n.checked_next_multiple_of(256))
+        .and_then(|n| u32::try_from(n).ok()) else { return false; };
+    let Ok(width) = u32::try_from(d.width) else { return false; };
+    let footprint = PlacedFootprint { offset: 0, format: d.format, width,
+        height: d.height, depth: 1, row_pitch };
+    if !full_overwrite_target(src, &footprint, source)
+        || !full_overwrite_target(dst, &footprint, target) { return false; }
+    let (Some((a, n)), Some((b, m))) = (texture_copy_span(src), texture_copy_span(dst)) else {
+        return false;
+    };
+    a.checked_add(n).is_some_and(|end| end <= b)
+        || b.checked_add(m).is_some_and(|end| end <= a)
+}
+
+/// Exact allocation span for a texture with a known guest layout.
+#[cfg(windows)]
+pub(crate) fn texture_copy_span(this: This) -> Option<(u64, u64)> {
+    if this.is_null() { return None; }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    texture_layout(&r.desc)?;
+    let len = footprint(&r.desc)?.size;
+    let start = r.data() as u64;
+    (len != 0 && start != 0 && start.checked_add(len).is_some()).then_some((start, len))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
@@ -4679,15 +4747,51 @@ mod tests {
     /// then read back from the host GPU.
     #[cfg(windows)]
     #[test]
-    fn buffer_data_reaches_the_host_texture() {
+    fn full_overwrite_rejects_partial_and_multiplane() {
         use windows::Win32::Graphics::Direct3D12::*;
-        let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let footprint = PlacedFootprint { offset: 0, format: 28, width: 64, height: 8, depth: 1, row_pitch: 256 };
+        let native = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 8,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
         };
+        assert!(footprint.full_color_overwrite(&native));
+        assert!(!PlacedFootprint { width: 63, ..footprint }.full_color_overwrite(&native));
+        assert!(!PlacedFootprint { row_pitch: 128, ..footprint }.full_color_overwrite(&native));
+        assert!(!PlacedFootprint { depth: 2, ..footprint }.full_color_overwrite(&native));
+        assert!(!footprint.full_color_overwrite(&D3D12_RESOURCE_DESC { MipLevels: 2, ..native }));
+        assert!(!footprint.full_color_overwrite(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..native }));
+        assert!(!footprint.full_color_overwrite(&D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..native }));
+        assert!(!PlacedFootprint { format: 45, ..footprint }.full_color_overwrite(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_D24_UNORM_S8_UINT, ..native }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn buffer_data_reaches_the_host_texture() {
+        texture_copy_chain_exact(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_texture_overwrite_chain_exact() {
+        texture_copy_chain_exact(true);
+    }
+
+    #[cfg(windows)]
+    fn texture_copy_chain_exact(chain: bool) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let enabled = std::env::var("VICTORY_TEXTURE_FULL_OVERWRITE").as_deref() == Ok("1");
+        let Some(host) = crate::host::host() else {
+            assert!(!enabled, "host required for full-overwrite gate");
+            return;
+        };
+        let before_skips = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const COPY_DEST: u32 = 0x400;
-        let (mut image, mut source) = (null, null);
+        let (mut image, mut source, mut final_image) = (null, null, null);
         let rgba = texture(4, 4, 28, 1);
         assert_eq!(
             create_committed(
@@ -4715,6 +4819,10 @@ mod tests {
             ),
             S_OK
         );
+        if chain {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &rgba,
+                COPY_DEST, null.cast(), iid, &mut final_image), S_OK);
+        }
         let (data, _) = buffer_bytes(source).unwrap();
         // SAFETY: the buffer holds 1024 bytes.
         let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
@@ -4782,9 +4890,26 @@ mod tests {
         type Copy =
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+        if chain {
+            let target = Location { resource: final_image, kind: 0, footprint: to.footprint };
+            slot::<Copy>(list, 0x80)(list, &target, 0, 0, 0, &to, null.cast());
+        }
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        // Thin lists translate asynchronously, even after Close. Inspect
+        // the translated recording before queue submission can retire it.
+        let recordings = crate::list::thin::submitted(&[list]);
+        assert_eq!(recordings.len(), 1);
+        recordings[0].wait();
+        assert!(!recordings[0].back().is_null());
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
+        if chain {
+            assert!(std::sync::Arc::strong_count(&host_copy(final_image).unwrap()) > 2);
+        }
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        // Observe the state after the queued guest submission, not before it.
+        crate::queue::before_sync();
 
+        let image = if chain { final_image } else { image };
         // Read the host texture back into a readback buffer.
         let readback_heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
@@ -4821,8 +4946,6 @@ mod tests {
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
         let (_, before) = host_transition(image, 0x800).unwrap();
-        // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
@@ -4870,6 +4993,12 @@ mod tests {
         for row in 0..4 {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+        }
+        if enabled {
+            let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(after - before_skips, if chain { 2 } else { 1 }, "production full-overwrite activation");
+            if chain { println!("DR14_FULL_OVERWRITE_CHAIN_EXACT rows=4 skipped_zero=2"); }
+            else { println!("DR14_FULL_OVERWRITE_EXACT rows=4 skipped_zero=1"); }
         }
     }
 

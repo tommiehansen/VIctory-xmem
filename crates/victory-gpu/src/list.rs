@@ -1200,6 +1200,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        let full_base = to.base == 0;
         let to = &to.texture;
         if unlike(dst.resource, src.resource) {
             return;
@@ -1208,6 +1209,19 @@ extern "system" fn copy_texture_region(
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
+        let mut direct_source_bytes = None;
+        // Only the branch which would otherwise zero a fresh texture is
+        // admitted. Existing contents, staged reads and other subresources
+        // must continue to use their existing initialization contract.
+        let mut skip_zero = full_base && src.kind == FOOTPRINT && dst_sub == 0
+            && source_box.is_null() && x == 0 && y == 0 && z == 0
+            && full_overwrite_enabled()
+            && crate::texture::title_written(to)
+            && !crate::texture::host_wrote(dst.resource as usize)
+            && !list.used(dst.resource as usize)
+            && !crate::texture::is_staged(dst.resource)
+            && crate::resource::twin(dst.resource).is_none()
+            && crate::resource::full_overwrite_target(dst.resource, &src.footprint, &unsafe { to.GetDesc() });
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
@@ -1217,26 +1231,42 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
-                // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
-                None => {
-                    let Some((buffer, staging)) = list.upload(host, bytes) else {
-                        return;
-                    };
-                    // The list owns this mapped D3D12 upload buffer. Wine can
-                    // report its address as MEM_FREE, so use the host-upload
-                    // path.
-                    list.defer_fill(staging, data, bytes as usize);
-                    buffer
-                }
+            // A full overwrite of a GPU-writable target without a twin has
+            // no preparation writes between source admission and the copy.
+            // Retain the old staging snapshot for every uncertain case.
+            let direct = if list.direct_texture_source_enabled() && source_box.is_null() && x == 0 && y == 0 && z == 0
+                && (!crate::texture::title_written(to) || skip_zero)
+                && crate::resource::twin(dst.resource).is_none()
+            {
+                crate::resource::texture_copy_span(dst.resource).and_then(|span|
+                    list.direct_texture_source(data as u64, bytes, to, dst_sub, &src.footprint, span))
+            } else { None };
+            let (buffer, offset) = if let Some((buffer, offset)) = direct {
+                direct_source_bytes = Some(bytes);
+                (buffer, offset)
+            } else {
+                let buffer = match list.place_source(data as usize, bytes as usize) {
+                    // What shaders wrote to it, at this place of the list.
+                    Some(buffer) => buffer,
+                    None => {
+                        let Some((buffer, staging)) = list.upload(host, bytes) else {
+                            return;
+                        };
+                        // The list owns this mapped D3D12 upload buffer. Wine can
+                        // report its address as MEM_FREE, so use the host-upload
+                        // path.
+                        list.defer_fill(staging, data, bytes as usize);
+                        buffer
+                    }
+                };
+                (buffer, 0)
             };
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = offset;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
             }
             _upload = buffer;
         } else {
@@ -1245,6 +1275,7 @@ extern "system" fn copy_texture_region(
             else {
                 return;
             };
+            let source_full_base = texture.base == 0;
             let texture = &texture.texture;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
@@ -1260,6 +1291,19 @@ extern "system" fn copy_texture_region(
             }
             from.resource = texture.as_raw().cast_const().cast();
             from.footprint.offset = u64::from(src_sub);
+            // The source is now prepared. Do not initialize a fresh
+            // destination if this copy replaces its entire guest resource.
+            skip_zero = full_overwrite_enabled() && !same && full_base && source_full_base
+                && src.kind == 0 && dst.kind == 0 && src_sub == 0 && dst_sub == 0
+                && source_box.is_null() && x == 0 && y == 0 && z == 0
+                && crate::texture::title_written(to)
+                && !crate::texture::host_wrote(dst.resource as usize)
+                && !list.used(dst.resource as usize)
+                && !crate::texture::is_staged(dst.resource)
+                && crate::resource::twin(src.resource).is_none()
+                && crate::resource::twin(dst.resource).is_none()
+                && crate::resource::full_overwrite_texture_pair(dst.resource, src.resource,
+                    &unsafe { to.GetDesc() }, &unsafe { texture.GetDesc() });
         }
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1276,7 +1320,11 @@ extern "system" fn copy_texture_region(
         // writes 256x256 at most, was drawn over a character's face with other
         // textures' bytes wherever nothing was baked, runs n01 and textures-1.)
         let over = 2;
-        if over != 0
+        if skip_zero {
+            // Commit the same admission used by direct-source selection;
+            // never enqueue a later initialization after taking that source.
+            let _ = list.first_use(dst.resource as usize);
+        } else if over != 0
             && crate::texture::title_written(to)
             && !crate::texture::host_wrote(dst.resource as usize)
         {
@@ -1293,7 +1341,6 @@ extern "system" fn copy_texture_region(
             } else {
                 crate::texture::upload(list, dst.resource, to);
             }
-            // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
@@ -1341,6 +1388,12 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if skip_zero {
+            FULL_OVERWRITE_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(bytes) = direct_source_bytes {
+            list.finish_direct_texture_source(bytes);
+        }
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
         twin_copies(list, dst.resource, Some(dst_sub));
@@ -1349,6 +1402,16 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+#[cfg(windows)]
+pub(crate) static FULL_OVERWRITE_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn full_overwrite_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_FULL_OVERWRITE").as_deref() == Ok("1"))
 }
 
 #[cfg(windows)]
