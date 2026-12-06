@@ -10,7 +10,7 @@ permissions:
   contents: read
 concurrency:
   group: prc-paired-coverage-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   compare:
     strategy:
@@ -18,10 +18,10 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - {pr: 650, head: e6bca3983c2def5761a59baead29c13b83f3617b, os: windows-latest, mode: cpu}
+          - {pr: 650, head: 264219f732e8b58991db6dded8feef201edeef3d, os: windows-latest, mode: cpu}
           - {pr: 651, head: 62e9f08e59edda437335b8bb58d818ad7bae8218, os: windows-latest, mode: cpu}
-          - {pr: 652, head: deebb254d287983ff9e7be4e97f5de1e4ef7ffad, os: windows-latest, mode: cpu}
-          - {pr: 653, head: 71193b41dfa1e108d95c54173cf38b1f2f9dd68b, os: ubuntu-24.04, mode: software}
+          - {pr: 652, head: 878ee0cfca06bda5e359f1ddc513206820cd4ec2, os: windows-latest, mode: cpu}
+          - {pr: 653, head: b192578e20c0812d1998d4f63e8d6106fb89b5dd, os: ubuntu-24.04, mode: software}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     env:
@@ -72,6 +72,7 @@ jobs:
                   summary.write("No comparison report; coverage unresolved.\n")
                   raise SystemExit(1)
               data = json.loads(report.read_text(encoding="utf-8"))
+              print(json.dumps(data, indent=2)[:24000])
               summary.write(f"Status: {data.get('status')}\n\n")
               for phase in ("quick", "standard"):
                   item = data.get(phase)
