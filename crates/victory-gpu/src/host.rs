@@ -6699,6 +6699,11 @@ impl HostList {
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted and records its upload on the prelude if changed, keeping
     /// both staging and host texture alive until the list is reset.
+    #[cfg(test)]
+    pub(crate) fn dr15_has_texture_step(&self)->bool {
+        self.deferred().copies.iter().any(|s|matches!(s,Step::Texture(_)))
+    }
+
     pub(crate) fn defer_texture(&self, upload: crate::texture::PreludeUpload) {
         self.deferred().copies.push(Step::Texture(upload));
     }
@@ -6856,6 +6861,11 @@ impl HostList {
 static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_EMPTY_DEFERRED_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn dr15_take_empty_skips()->(u64,u64) {
+    (DR15_EMPTY_PREP_SKIPPED.swap(0,Ordering::Relaxed),DR15_EMPTY_DEFERRED_SKIPPED.swap(0,Ordering::Relaxed))
+}
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {

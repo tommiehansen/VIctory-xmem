@@ -4866,6 +4866,84 @@ mod tests {
         }
     }
 
+    // Run in a separate process: semantic admission is process-lifetime.
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="explicit WARP adapter"]
+    fn dr15_mixed_native_legacy_texture_exact() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        use crate::semantic_observer as events;
+        use crate::semantic_memory::Span;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        let null=std::ptr::null();
+        let mut image=null;
+        assert_eq!(create_committed(null,&PROPERTIES,0,&texture(8,8,28,1),
+            0x400,null.cast(),&RESOURCE_IIDS[0],&mut image),S_OK);
+        let host_image=host_resource(image).unwrap();
+        let (memory,desc)=texture_memory(image).unwrap();
+        let size=footprint(&desc).unwrap().size as usize;
+        const N:usize=8192;
+        let mut title=vec![0x31u8;N];
+        let base=title.as_ptr() as usize;
+        events::hooked();events::graphics_hooked();
+        events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
+        let card=host.uav_buffer(N as u64).unwrap();
+        let replica=unsafe{crate::host::semantic_feed::admit(Span::new(base,N).unwrap(),
+            card,false,false)}.expect("isolated semantic resource");
+        let back=host.read_back_buffer(N as u64).unwrap();
+        let image_back=host.read_back_buffer(2048).unwrap();
+        let list=host.new_list().unwrap();
+        let legacy=host.new_list().unwrap();
+        for (frame,split) in [false,true,false,true].into_iter().enumerate() {
+            if frame!=0 {list.reset();legacy.reset();}
+            let a=0x40+frame as u8;let b=0x80+frame as u8;
+            title.fill(a);
+            events::graphics_written(base,N,0);
+            unsafe{memory.cast_mut().write_bytes(b,size);}
+            crate::watch::wrote(memory as usize,size);
+            let tex_list=if split{&legacy}else{&list};
+            crate::texture::upload(tex_list,image,&host_image);
+            assert!(tex_list.dr15_has_texture_step(),"actual legacy texture upload");
+            replica.shadow.refresh(&list,base as u64,N as u64);
+            list.keep(&replica.shadow.buffer);list.keep(&back);
+            unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
+            list.close();
+            crate::host::dr15_take_empty_skips();
+            if split {legacy.close();host.execute(&[&list,&legacy]);}
+            else {host.execute(&[&list]);}
+            assert_eq!(crate::host::dr15_take_empty_skips(),(0,0),"mixed submission cannot skip legacy work");
+            unsafe{
+                let mut mapped=std::ptr::null_mut();
+                back.Map(0,None,Some(&mut mapped)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(mapped.cast::<u8>(),N),title.as_slice());
+                back.Unmap(0,None);
+            }
+            // Read the real texture separately after its deferred prelude.
+            #[repr(C)]
+            struct Location{resource:This,kind:u32,footprint:PlacedFootprint}
+            let read=host.new_list().unwrap();
+            let from=Location{resource:host_image.as_raw().cast_const().cast(),kind:0,
+                footprint:PlacedFootprint{offset:0,format:28,width:8,height:8,depth:1,row_pitch:256}};
+            let to=Location{resource:image_back.as_raw().cast_const().cast(),kind:1,
+                footprint:PlacedFootprint{offset:0,format:28,width:8,height:8,depth:1,row_pitch:256}};
+            unsafe{
+                if let Some((_,before))=host_transition(image,0x800) {
+                    read.list.ResourceBarrier(&[crate::host::transition(host_image.clone(),
+                        D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                read.list.CopyTextureRegion((&raw const to).cast(),0,0,0,(&raw const from).cast(),None);
+                read.close();host.execute(&[&read]);
+                let mut data=std::ptr::null_mut();image_back.Map(0,None,Some(&mut data)).unwrap();
+                let bytes=std::slice::from_raw_parts(data.cast::<u8>(),2048);
+                for row in 0..8 {assert!(bytes[row*256..row*256+32].iter().all(|&x|x==b));}
+                image_back.Unmap(0,None);
+            }
+        }
+        println!("DR15_MIXED_NATIVE_LEGACY_EXACT frames=4 bytes=8192");
+    }
+
     /// What the host GPU copied into a texture stays, level by level, when
     /// a list that asked for the texture's upload earlier is submitted
     /// after the copy's (`crate::texture::GpuWritten`). Two 8x8 textures of
