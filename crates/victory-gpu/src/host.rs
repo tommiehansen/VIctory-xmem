@@ -10222,6 +10222,35 @@ mod refresh_tests {
         }
     }
 
+    // Real write-watch and shadow update, not merely interval bookkeeping.
+    #[test]
+    #[ignore = "requires VICTORY_SHADOW_SPARSE_EPOCHS=1"]
+    fn fragmented_refresh_versions_exact() {
+        assert_eq!(std::env::var("VICTORY_SHADOW_SPARSE_EPOCHS").as_deref(),Ok("1"));
+        const LEN:usize=8*PAGE;
+        let region=title(LEN,false);
+        let data=memory(LEN);
+        let shadow=Shadow::unbacked(region as u64,data,LEN as u64);
+        unsafe{std::ptr::write_bytes(region as *mut u8,17,LEN);}
+        let ranges:Vec<_>=(0..4).map(|i|(region+i*PAGE+64,region+i*PAGE+128)).collect();
+        let refresh=||{
+            crate::watch::ask_once(&ranges);
+            let copied:usize=ranges.iter().map(|&(from,to)|shadow.update(from,to-from)).sum();
+            crate::watch::ask_once_end();
+            copied
+        };
+        assert_eq!(refresh(),256);
+        assert_eq!(refresh(),0);
+        unsafe{((ranges[1].0+8) as *mut u8).write_volatile(39);}
+        assert_eq!(refresh(),64);
+        assert_eq!(refresh(),0);
+        for &(from,to) in &ranges{
+            assert_eq!(unsafe{std::slice::from_raw_parts(from as *const u8,to-from)},
+                unsafe{std::slice::from_raw_parts(data.add(from-region),to-from)});
+        }
+        println!("SPARSE_EPOCH_EXACT ranges=4 initial=256 repeated=0 dirty=64");
+    }
+
     /// A range nothing wrote is known to be as it was, at its ends too, and
     /// is so no more once something wrote it.
     #[test]

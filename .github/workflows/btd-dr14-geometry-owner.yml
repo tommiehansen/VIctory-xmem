@@ -14,6 +14,17 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib shadow::card_tests -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib packed_scatter_uses_fewer_payload_bytes_only -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib front_spans_tests -- --nocapture
+      - name: Exact fragmented ownership and write-watch replay
+        shell: bash
+        env:
+          VICTORY_SHADOW_SPARSE_EPOCHS: '1'
+          VICTORY_SHADOW_SPARSE_FLUSH: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib sparse_copy_epochs_preserve_disjoint_versions -- --nocapture
+          cargo test --locked -p victory-gpu --lib refreshed_ranges_hold_title_memory -- --nocapture --test-threads=1
+          cargo test --locked -p victory-gpu --lib fragmented_refresh_versions_exact -- --ignored --nocapture --test-threads=1 | tee sparse-epochs.log
+          grep -q 'SPARSE_EPOCH_EXACT ranges=4 initial=256 repeated=0 dirty=64' sparse-epochs.log
       - name: Exact packed upload scatter replay
         shell: bash
         env:
@@ -47,3 +58,4 @@ jobs:
             packed-scatter.log
             geometry-replay.log
             geometry-arena.log
+            sparse-epochs.log
