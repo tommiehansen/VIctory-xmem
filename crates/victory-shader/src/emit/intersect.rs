@@ -983,6 +983,36 @@ impl<'a> Lower<'a> {
             }
         }
         if sort {
+            // Rays commonly enter zero or one box, including nonempty
+            // nodes. A sole hit has finite distance (enter < extent);
+            // the other distances are +infinity, so the exact sorted
+            // result is that child followed by NONE. Avoid the network.
+            static SPARSE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+            let sparse=*SPARSE.get_or_init(||std::env::var("VICTORY_BVH_SPARSE_HIT_SORT").as_deref()==Ok("1"));
+            let fast=if sparse{
+                let head=self.cur;
+                let mut mask=self.s.m.i32(0);
+                let mut sole=none;
+                for (n,&id) in ids.iter().enumerate(){
+                    let hit=self.s.m.cmp(head,pred::NE,id,none);
+                    let bit=self.s.m.i32(1<<n);
+                    let zero=self.s.m.i32(0);
+                    let bit=self.s.m.select(head,hit,bit,zero);
+                    mask=self.s.m.bin(head,Bin::Or,mask,bit);
+                    sole=self.s.m.select(head,hit,id,sole);
+                }
+                let one=self.s.m.i32(1);
+                let zero=self.s.m.i32(0);
+                let prev=self.s.m.bin(head,Bin::Sub,mask,one);
+                let multi=self.s.m.bin(head,Bin::And,mask,prev);
+                let sparse=self.s.m.cmp(head,pred::EQ,multi,zero);
+                let work=self.s.m.new_block();
+                let done=self.s.m.new_block();
+                self.s.m.terminate(head,Term::CondBr(sparse,done,work));
+                self.cur=work;
+                Some((head,done,sole))
+            }else{None};
+            let join=self.cur;
             for (a,b) in bvh::SORT{
                 let swap=self.s.m.cmp(join,pred::OLT,distances[b],distances[a]);
                 let (da,db)=(distances[a],distances[b]);
@@ -991,6 +1021,15 @@ impl<'a> Lower<'a> {
                 let (ia,ib)=(ids[a],ids[b]);
                 ids[a]=self.s.m.select(join,swap,ib,ia);
                 ids[b]=self.s.m.select(join,swap,ia,ib);
+            }
+            if let Some((head,done,sole))=fast{
+                self.s.m.terminate(join,Term::Br(done));
+                self.cur=done;
+                for (n,id) in ids.iter_mut().enumerate(){
+                    let result=self.s.m.phi(done,self.s.t.i32);
+                    self.s.m.set_phi(result,vec![(if n==0{sole}else{none},head),(*id,join)]);
+                    *id=result;
+                }
             }
         }
         if let Some((head,join))=node_skip{
