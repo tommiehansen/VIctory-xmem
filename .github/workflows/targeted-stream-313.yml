@@ -1,4 +1,4 @@
-name: Pressure-aware texture streaming lifecycle
+name: Pressure-aware material streaming lifecycle
 on:
   push:
     branches: [prc/313-pressure-validation-20261206]
@@ -16,26 +16,27 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 5d03b240c69d5e6b8fdc6ac37511755fb287c41e
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:5d03b240c69d5e6b8fdc6ac37511755fb287c41e; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 104805bbbdfe44bf5d9fdb8b6a4f4d45b1ff77d7 5d03b240c69d5e6b8fdc6ac37511755fb287c41e
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 previous:104805bbbdfe44bf5d9fdb8b6a4f4d45b1ff77d7 candidate:5d03b240c69d5e6b8fdc6ac37511755fb287c41e; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
             cat tools/benchmark-suite/targeted-313/stage.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/texture.rs"
             cat tools/benchmark-suite/targeted-313/queue.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/descriptor/host.rs"
-            cat "tools/benchmark-suite/targeted-313/$name.rs" >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
+            fixture="$name"; if [[ "$name" = previous ]]; then fixture=candidate; fi
+            cat "tools/benchmark-suite/targeted-313/$fixture.rs" >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
             (cd "$RUNNER_TEMP/$name" && cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle --no-run)
           done
           for b in 0 1 2 3 4 5 6 7; do
-            if ((b%2==0)); then order=(base disabled enabled enabled disabled base); else order=(enabled disabled base base disabled enabled); fi
-            for p in 0 1 2 3 4 5; do
+            if ((b%2==0)); then order=(base disabled previous enabled enabled previous disabled base); else order=(enabled previous disabled base base disabled previous enabled); fi
+            for p in 0 1 2 3 4 5 6 7; do
               arm="${order[$p]}"
-              if [[ "$arm" = base ]]; then tree=base; else tree=candidate; fi
-              if [[ "$arm" = enabled ]]; then on=1; else on=0; fi
+              if [[ "$arm" = base ]]; then tree=base; elif [[ "$arm" = previous ]]; then tree=previous; else tree=candidate; fi
+              if [[ "$arm" = enabled || "$arm" = previous ]]; then on=1; else on=0; fi
               (cd "$RUNNER_TEMP/$tree" && VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_STREAM_FRAME="$on" PRC_ARM="$arm" PRC_BLOCK="$b" PRC_POS="$p" cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/evidence.txt"
             done
           done
-          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 144
+          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 192
       - shell: bash
         run: |
           cd "$RUNNER_TEMP/candidate"
@@ -44,5 +45,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: production-stream-lifecycle
+          name: production-material-stream-lifecycle
           path: evidence.txt

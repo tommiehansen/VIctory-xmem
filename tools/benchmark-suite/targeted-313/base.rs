@@ -28,13 +28,19 @@ mod prc_stream_lifecycle {
             stamps[idx as usize]=heap.prc_stream_write(idx,frame,frame);
             heap.texture_slot_done(idx,old,None);
             assert_eq!(heap.prc_stream_pending(n),n as usize);
+            // current, stale, future and missing material references
+            let mut wanted: Vec<(u32,u64)> = (0..idx).step_by(2).take(64)
+                .map(|slot| (slot, stamps[slot as usize])).collect();
+            wanted.push((idx,old));
+            wanted.extend((n..n+64).map(|slot| (slot,u64::MAX)));
+            wanted.extend((n+future..n+future+16).map(|slot| (slot,u64::MAX)));
             while heap.prc_stream_pending(n)>0 {
                 assert!(frame-start_frame<512,"starvation");
                 let room=!pressure||frame>=start_frame+3;
                 let list=h.new_list().unwrap();
                 let t=Instant::now();
-                heap.wake_texture_stream(frame,room,&[]);
-                let before=Instant::now();let (due,census)=heap.texture_slots_wanted(frame,4096,&[]);scan_ns+=before.elapsed().as_nanos();let mut due=due.into_iter();let span=if census[1]>=1024{750}else{250};limits.push(span*1000u64);
+                heap.wake_texture_stream(frame,room,&wanted);
+                let before=Instant::now();let (due,census)=heap.texture_slots_wanted(frame,4096,&wanted);scan_ns+=before.elapsed().as_nanos();let mut due=due.into_iter();let span=if census[1]>=1024{750}else{250};limits.push(span*1000u64);
                 let mut completed=Vec::new();
                 loop {
                     let before=Instant::now();let next=if t.elapsed().as_millis()<span as u128{due.next()}else{None};scan_ns+=before.elapsed().as_nanos();
@@ -68,7 +74,7 @@ mod prc_stream_lifecycle {
             }
             assert!(finished.iter().all(|&x|x));assert_eq!(selected,n as usize);
             assert_eq!(heap.prc_stream_pending(n+future),future as usize);
-            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} admitted_frames=0 frame_ns={frame_ns:?} oracle=exact",frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
+            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} wanted={} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} admitted_frames=0 frame_ns={frame_ns:?} oracle=exact",wanted.len(),frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
         }
     }
 }

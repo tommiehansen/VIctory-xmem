@@ -28,17 +28,23 @@ mod prc_stream_lifecycle {
             stamps[idx as usize]=heap.prc_stream_write(idx,frame,frame);
             heap.texture_slot_done(idx,old,None);
             assert_eq!(heap.prc_stream_pending(n),n as usize);
+            // current, stale, future and missing material references
+            let mut wanted: Vec<(u32,u64)> = (0..idx).step_by(2).take(64)
+                .map(|slot| (slot, stamps[slot as usize])).collect();
+            wanted.push((idx,old));
+            wanted.extend((n..n+64).map(|slot| (slot,u64::MAX)));
+            wanted.extend((n+future..n+future+16).map(|slot| (slot,u64::MAX)));
             while heap.prc_stream_pending(n)>0 {
                 assert!(frame-start_frame<512,"starvation");
                 let room=!pressure||frame>=start_frame+3;
                 let list=h.new_list().unwrap();
                 let t=Instant::now();
-                heap.wake_texture_stream(frame,room,&[]);
+                heap.wake_texture_stream(frame,room,&wanted);
                 let enabled=adaptive_texture_stream();
                 if enabled {texture_stream_present(std::time::Duration::from_micros(if frame%2==0{16_667}else{33_333}));}
                 let before=Instant::now();
-                let admitted=if enabled && room {let (due,stats)=heap.texture_stream_priority(frame,&[]);admit_stream_pass(&stats,room).then_some((due,stats))}else{None};
-                let (due,stats)=match admitted{Some((due,stats))=>(due,Some(stats)),None=>(heap.texture_slots_wanted(frame,4096,&[]).0,None)};
+                let admitted=if enabled && room {let (due,stats)=heap.texture_stream_priority(frame,&wanted);admit_stream_pass(&stats,room).then_some((due,stats))}else{None};
+                let (due,stats)=match admitted{Some((due,stats))=>(due,Some(stats)),None=>(heap.texture_slots_wanted(frame,4096,&wanted).0,None)};
                 let on=stats.is_some();
                 if pressure || case=="sparse"{assert!(!on,"unprofitable queue admitted");}
                 if on {admitted_frames+=1;}
@@ -49,7 +55,7 @@ mod prc_stream_lifecycle {
                 limits.push(pass.as_ref().map_or(span*1000,|p|p.limit));
                 let mut completed=Vec::new();
                 loop {
-                    let before=Instant::now();let next=if on{due.next().or_else(||pass.as_mut().and_then(|p|p.next(&heap,frame,&[])))}else if t.elapsed().as_millis()<span as u128{due.next()}else{None};scan_ns+=before.elapsed().as_nanos();
+                    let before=Instant::now();let next=if on{due.next().or_else(||pass.as_mut().and_then(|p|p.next(&heap,frame,&wanted)))}else if t.elapsed().as_millis()<span as u128{due.next()}else{None};scan_ns+=before.elapsed().as_nanos();
                     let Some((slot,stamp))=next else{break;};
                     assert!(slot<n,"future slot selected");
                     let Some(lease)=heap.lease_texture(frame,slot,stamp) else{continue;};
@@ -80,7 +86,7 @@ mod prc_stream_lifecycle {
             }
             assert!(finished.iter().all(|&x|x));assert_eq!(selected,n as usize);
             assert_eq!(heap.prc_stream_pending(n+future),future as usize);
-            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} admitted_frames={admitted_frames} frame_ns={frame_ns:?} oracle=exact",frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
+            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} wanted={} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} admitted_frames={admitted_frames} frame_ns={frame_ns:?} oracle=exact",wanted.len(),frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
         }
     }
 }
