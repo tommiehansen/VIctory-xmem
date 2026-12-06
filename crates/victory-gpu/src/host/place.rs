@@ -342,6 +342,65 @@ impl HostList {
         Some(between)
     }
 
+    /// A texture copy into a genuine unified-memory destination needs
+    /// neither a readback allocation nor a CPU landing copy. Keep the
+    /// exact mapped generation and publish its writes using the normal
+    /// placed-buffer flight/fence path.
+    pub(crate) fn texture_to_placed(
+        &self, dst:usize, len:u64, texture:&ID3D12Resource, sub:u32,
+        guest:&crate::resource::PlacedFootprint,
+    )->bool{
+        static ON:OnceLock<bool>=OnceLock::new();
+        if !*ON.get_or_init(||std::env::var("VICTORY_TEXTURE_DIRECT_READBACK").as_deref()==Ok("1")){
+            return false;
+        }
+        let Some(host)=host() else{return false;};
+        let desc=unsafe{texture.GetDesc()};
+        if desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||desc.SampleDesc.Count!=1
+            ||desc.DepthOrArraySize!=1||sub>=u32::from(desc.MipLevels){return false;}
+        let mut footprint=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows=0u32;
+        let mut row=0u64;
+        let mut total=0u64;
+        unsafe{host.device.GetCopyableFootprints(&desc,sub,1,0,Some(&mut footprint),
+            Some(&mut rows),Some(&mut row),Some(&mut total));}
+        // No row repacking, partial box or unrepresentable padded span.
+        if !guest.exact_host_copy(&footprint.Footprint)
+            ||!direct_readback_span(row,rows,footprint.Footprint.RowPitch,len,total)
+            ||!crate::um::placeable(dst as u64,len){return false;}
+        let Some(to)=crate::shadow::find(dst as u64,len).filter(|s|s.in_place()) else{return false;};
+        let offset=to.offset(dst as u64);
+        if !offset.is_multiple_of(512)||offset.checked_add(len).is_none_or(|end|end>to.width()){
+            return false;
+        }
+        footprint.Offset=offset;
+        // Hold both the buffer and its opened heap until retirement;
+        // refresh on an in-place shadow is a lease, not an upload.
+        to.refresh(self,dst as u64,len);
+        let from=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(texture)},
+            Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:sub},
+        };
+        let target=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(&to.buffer)},
+            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint},
+        };
+        // Same synchronization contract as place_copy. The texture's
+        // COPY_SOURCE state is established by the caller.
+        unsafe{
+            wait_for_all(host,&self.list);
+            self.list.CopyTextureRegion(&target,0,0,0,&from,None);
+            wait_for_all(host,&self.list);
+        }
+        to.gpu_writes(self,dst as u64,len);
+        self.changed_something();
+        DIRECT_READBACK[0].fetch_add(1,Ordering::Relaxed);
+        DIRECT_READBACK[1].fetch_add(len,Ordering::Relaxed);
+        true
+    }
+
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
@@ -351,8 +410,25 @@ impl HostList {
     }
 }
 
+pub(crate) static DIRECT_READBACK:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+
+fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
+    row!=0&&rows!=0&&row==u64::from(pitch)&&pitch.is_multiple_of(256)
+        &&row.checked_mul(u64::from(rows))==Some(len)&&total==len
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_readback_requires_exact_unpadded_span(){
+        use super::direct_readback_span as ok;
+        assert!(ok(1024,256,1024,262144,262144));
+        assert!(!ok(80,1,256,80,80));
+        assert!(!ok(1024,256,1024,262140,262144));
+        assert!(!ok(1024,256,1024,262144,262400));
+        assert!(!ok(0,0,0,0,0));
+    }
+
     /// What copies with two sides cost to make: buffers of 64 KiB on the card
     /// and in the PC's memory.
     #[test]
