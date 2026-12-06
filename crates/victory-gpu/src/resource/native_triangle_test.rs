@@ -306,8 +306,15 @@ fn prc_guest_geometry_stream_replay() {
     println!("PRC_GUEST_ADAPTER backend={backend} adapter={adapter:?} driver={} timestamp_hz={frequency}",host.driver());
     let card_replay=std::env::var("PRC_CARD_REPLAY").as_deref()==Ok("1");
     assert!(!card_replay || thin);
+    let card_resources:usize=std::env::var("PRC_CARD_RESOURCES").ok().map(|x|x.parse().unwrap()).unwrap_or(2);
+    let blocks:usize=std::env::var("PRC_REPLAY_BLOCKS").ok().map(|x|x.parse().unwrap()).unwrap_or(10);
+    assert!((2..=32).contains(&card_resources)&&card_resources%2==0);
+    assert!((2..=10).contains(&blocks));
+    let card_bytes=card_resources as u64*4096;
+    let only_case=std::env::var("PRC_REPLAY_CASE").ok();
     for (case,tiles,pages) in [("dense_geometry",32u32,0usize),("world_streaming",8,16)] {
-        for block in 0..10 {
+        if only_case.as_deref().is_some_and(|c|c!=case){continue;}
+        for block in 0..blocks {
             let begin=std::time::Instant::now();
             let make_texture=|| {
                 let mut desc=texture(u64::from(WIDTH),WIDTH,28,1);
@@ -334,11 +341,12 @@ fn prc_guest_geometry_stream_replay() {
                 unsafe{std::ptr::write_bytes(initial.1,0x55,4096);}
                 let list=host.new_list().unwrap();
                 let mut shadows=Vec::new();
-                for (i,ranges) in [vec![(128usize,384usize)],vec![(16,80),(128,384),(512,1024),(1025,1031)]].into_iter().enumerate(){
+                for i in 0..card_resources{
+                    let ranges=if i%2==0{vec![(128usize,384usize)]}else{vec![(16,80),(128,384),(512,1024),(1025,1031)]};
                     let shadow=crate::shadow::by_address(0x10000000+(i as u64)*65536,4096).unwrap();
                     unsafe{list.list.CopyBufferRegion(&shadow.buffer,0,&initial.0,0,4096);}
                     let mut data=vec![0u8;4096];
-                    for (n,b) in data.iter_mut().enumerate(){*b=(n*17+block+3) as u8;}
+                    for (n,b) in data.iter_mut().enumerate(){*b=(n*17+block+3+i*31) as u8;}
                     let mut expected=vec![0x55u8;4096];
                     for &(a,b) in &ranges{expected[a..b].copy_from_slice(&data[a..b]);}
                     shadows.push((shadow,expected,ranges,data));
@@ -350,7 +358,7 @@ fn prc_guest_geometry_stream_replay() {
                     (shadow,expected)
                 }).collect::<Vec<_>>())
             }else{None};
-            let readback=host.read_back_buffer(IMAGE+32+if card.is_some(){8192}else{0}).unwrap();
+            let readback=host.read_back_buffer(IMAGE+32+if card.is_some(){card_bytes}else{0}).unwrap();
             let mut queries:Option<ID3D12QueryHeap>=None;
             unsafe {host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:4,NodeMask:0},&mut queries).unwrap();}
             let queries=queries.unwrap();
@@ -444,7 +452,7 @@ fn prc_guest_geometry_stream_replay() {
                     for (i,(_,expected)) in shadows.iter().enumerate(){
                         assert_eq!(std::slice::from_raw_parts(mapped.cast::<u8>().add(IMAGE as usize+32+i*4096),4096),expected.as_slice(),"actual card prelude bytes including untouched gaps");
                     }
-                    println!("PRC_CARD_REPLAY_EXACT block={block} resources=2 bytes=8192");
+                    println!("PRC_CARD_REPLAY_EXACT block={block} resources={card_resources} bytes={card_bytes}");
                 }
                 readback.Unmap(0,None);
                 assert_eq!(std::slice::from_raw_parts(src_ptr,pages*PAGE),std::slice::from_raw_parts(dst_ptr,pages*PAGE),"streamed bytes");
@@ -457,6 +465,14 @@ fn prc_guest_geometry_stream_replay() {
             let retire_ns=begin.elapsed().as_nanos();
             let ns=|ticks|u128::from(ticks)*1_000_000_000/u128::from(frequency);
             println!("PRC_GUEST_REPLAY backend={backend} mode={mode} case={case} block={block} draws={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} enqueue_ns={enqueue_ns} submit_wait_ns={submit_wait_ns} retire_ns={retire_ns} gpu_draw_ns={} gpu_copy_ns={} gpu_span_ns={} oracle=exact",tiles*tiles,pages*PAGE,ns(draw_ticks),ns(copy_ticks),ns(span_ticks));
+            if let Ok(round)=std::env::var("PRC_REPLAY_ROUND"){
+                assert!(card.is_some()&&case=="world_streaming");
+                let variant=std::env::var("PRC_REPLAY_VARIANT").unwrap();
+                let position=std::env::var("PRC_REPLAY_POSITION").unwrap();
+                let critical_ns=record_ns+submit_wait_ns;
+                let total_ns=prepare_ns+critical_ns+retire_ns;
+                println!("PRC_PAIRED_FRAME resources={card_resources} round={round} pos={position} variant={variant} block={block} critical_ns={critical_ns} total_ns={total_ns} submit_ns={submit_wait_ns} gpu_span_ns={} oracle=exact",ns(span_ticks));
+            }
         }
     }
     if thin{for object in [fence,queue,allocator]{slot::<Release>(object,0x10)(object);}}

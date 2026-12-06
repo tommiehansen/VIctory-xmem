@@ -1,0 +1,83 @@
+name: PRC paired production card-upload replay
+on:
+  push:
+    branches: [prc/dr14-upload-paired-20261206]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export PRC_CARD_REPLAY=1 PRC_UPLOAD_TRACE=1 PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1
+          export PRC_REPLAY_CASE=world_streaming PRC_REPLAY_BLOCKS=4
+          cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay --no-run
+          mkdir -p paired
+          for resources in 2 32; do
+            export PRC_CARD_RESOURCES="$resources"
+            for round in {0..7}; do
+              if (( round%2==0 )); then order=(0 1 1 0); else order=(1 0 0 1); fi
+              for pos in {0..3}; do
+                variant="${order[$pos]}"
+                flags=()
+                if [[ "$variant" = 1 ]]; then
+                  flags=(VICTORY_SEND_PACKED_RUNS=1 VICTORY_SEND_DIRECT_SINGLE=1 VICTORY_SEND_DIRECT_MULTI=1 VICTORY_NATIVE_RAW_SRV=1 VICTORY_NATIVE_GRAPHICS_ABI=1 VICTORY_NATIVE_INDIRECT_ABI=1 VICTORY_SHADOW_SPARSE_FRONT=1 VICTORY_SHADOW_SPARSE_FLUSH=1 VICTORY_SHADOW_SPARSE_EPOCHS=1 VICTORY_SHADOW_DIRTY_QUEUE=1 VICTORY_NATIVE_TEXTURE_SAMPLES=1 VICTORY_NATIVE_MIXED_TABLES=1 VICTORY_GEOMETRY_ALLOC_HINT=1)
+                fi
+                log="paired/$resources-$round-$pos-$variant.log"
+                env PRC_REPLAY_ROUND="$round" PRC_REPLAY_POSITION="$pos" PRC_REPLAY_VARIANT="$variant" "${flags[@]}" cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee "$log"
+                test "$(grep -c 'PRC_PAIRED_FRAME .*oracle=exact' "$log")" = 4
+                test "$(grep -c "PRC_CARD_REPLAY_EXACT .*resources=$resources bytes=$((resources*4096))" "$log")" = 4
+              done
+            done
+          done
+          python - <<'PY'
+          import json,re,statistics as st
+          from pathlib import Path
+          rows=[]
+          for path in sorted(Path('paired').glob('*.log')):
+              resources,round_,pos,variant=map(int,path.stem.split('-'))
+              text=path.read_text(errors='replace')
+              plans=[]
+              matched=0
+              for line in text.splitlines():
+                  m=re.search(r'PRC_UPLOAD_PLAN requested=(\d+) staged=(\d+) copies=(\d+) dispatches=(\d+) transitions=(\d+) packed=(\d+) resources=(\d+) fallback=(\d+)',line)
+                  if m: plans.append(tuple(map(int,m.groups())))
+                  m=re.search(r'PRC_PAIRED_FRAME resources=(\d+) round=(\d+) pos=(\d+) variant=(\d+) block=(\d+) critical_ns=(\d+) total_ns=(\d+) submit_ns=(\d+) gpu_span_ns=(\d+) oracle=exact',line)
+                  if m:
+                      r,rd,p,v,b,critical,total,submit,gpu=map(int,m.groups())
+                      assert (r,rd,p,v)==(resources,round_,pos,variant)
+                      assert b==matched and plans
+                      sums=[sum(x[k] for x in plans) for k in range(8)]
+                      assert sums[0]==resources//2*1094 and sums[6]==resources,(path,b,sums)
+                      rows.append(dict(resources=r,round=rd,pos=p,variant=v,block=b,critical_ns=critical,total_ns=total,submit_ns=submit,gpu_span_ns=gpu,requested=sums[0],staged=sums[1],copies=sums[2],dispatches=sums[3],transitions=sums[4],packed=sums[5],fallback=sums[7]))
+                      plans.clear()
+                      matched+=1
+              assert matched==4 and not plans,path
+          assert len(rows)==256
+          timed=[r for r in rows if r['block']>0]
+          assert len(timed)==192
+          for resources in (2,32):
+              for metric in ('critical_ns','total_ns','submit_ns','gpu_span_ns','staged','copies','dispatches','transitions','fallback'):
+                  pairs=[]
+                  for block in range(8):
+                      a=[r[metric] for r in timed if r['resources']==resources and r['round']==block and r['variant']==0]
+                      b=[r[metric] for r in timed if r['resources']==resources and r['round']==block and r['variant']==1]
+                      assert len(a)==len(b)==6
+                      x,y=st.median(a),st.median(b)
+                      pairs.append((x,y))
+                  print('PRC_PAIRED_SUMMARY',json.dumps(dict(resources=resources,metric=metric,baseline=st.median(x for x,y in pairs),candidate=st.median(y for x,y in pairs),delta=st.median(y-x for x,y in pairs),wins=sum(y<x for x,y in pairs))))
+          Path('paired/results.json').write_text(json.dumps(rows,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-card-replay
+          path: paired/
