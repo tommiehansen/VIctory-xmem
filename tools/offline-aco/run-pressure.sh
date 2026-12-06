@@ -22,6 +22,20 @@ for n in (4,96,192,320):
                   f'd.v[pc.base+{n}u+lane*{2*n}u+{2*i+1}u]=x{i};']
     lines += ['}']
     (out/f'pressure-{n}.comp').write_text('\n'.join(lines)+'\n')
+for n in (160,320):
+    lines=['#version 460','#extension GL_KHR_shader_subgroup_basic : require','#extension GL_KHR_shader_subgroup_ballot : require',
+           'layout(local_size_x=64) in;',
+           'layout(set=0,binding=0,std430) coherent volatile buffer Data { uint v[]; } d;',
+           'layout(push_constant) uniform Root { uint base; } pc;',
+           'void main() {','uint x=subgroupBroadcastFirst(d.v[pc.base]);']
+    for i in range(n):
+        lines += [f'uint y{i}=x*{i+3}u;']
+    lines += ['memoryBarrierBuffer(); barrier();','uint lane=gl_GlobalInvocationID.x;']
+    for i in range(n):
+        lines += [f'd.v[pc.base+1u+lane*{2*n}u+{2*i}u]=y{i};',
+                  f'd.v[pc.base+1u+lane*{2*n}u+{2*i+1}u]=x;']
+    lines += ['}']
+    (out/f'shared-{n}.comp').write_text('\n'.join(lines)+'\n')
 PY
 for source in "$out"/*.comp; do
   stem="${source%.comp}"
@@ -43,7 +57,11 @@ for f in sorted(out.glob('*.log')):
     stats=dict(re.findall(r'^ACO_STAT (.+?) = (.+)$',txt,re.M))
     assert stats, f
     source=f.stem.rsplit('-',2)[0]
-    rows[f.stem]={'stats':stats,'sha256':hashlib.sha256((out/(source+'.spv')).read_bytes()).hexdigest(),'placement':' '.join(re.findall(r'^DR11_SCALAR_SINK .+$',txt,re.M))}
+    rows[f.stem]={'stats':stats,'sha256':hashlib.sha256((out/(source+'.spv')).read_bytes()).hexdigest(),'placement':' '.join(re.findall(r'^DR11_(?:SCALAR_SINK|SINK_CENSUS|TEMP_REMAT) .+,txt,re.M))}
+assert len(rows)==36,len(rows)
+(out/'stats.json').write_text(json.dumps(rows,indent=2))
+PY
+,txt,re.M))}
 assert len(rows)==24,len(rows)
 (out/'stats.json').write_text(json.dumps(rows,indent=2))
 PY
