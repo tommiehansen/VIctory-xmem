@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - name: integrated
-            head: 080612c77af40775bd26d74b6e6297e424bc4b6f
+            head: 34f6c39a6380f00f3b61879aceb8274e94764f0c
             tests: 'hwrt::'
             benchmark: 'prc_hwrt_remap_indirect_lifecycle'
     steps:
@@ -47,13 +47,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib "$FILTER" -- --ignored --test-threads=1 --nocapture 2>&1 | tee remap-lifecycle.txt
-          test "$(grep -c HWRT_REMAP_LIFECYCLE remap-lifecycle.txt)" = 32
+          test "$(grep -c 'HWRT_REMAP_LIFECYCLE mode=direct_proxy.*oracle=exact' remap-lifecycle.txt)" = 32
           cat remap-lifecycle.txt >> native.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-${{ matrix.name }}
-          path: native.txt
+          path: |
+            native.txt
+            remap-lifecycle.txt
   compare:
     name: Paired benchmark ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -64,8 +66,8 @@ jobs:
       matrix:
         include:
           - name: streaming-preparation-increment
-            base: 20af69d478ed5af040c0234689342d6ae396a53c
-            head: 080612c77af40775bd26d74b6e6297e424bc4b6f
+            base: 080612c77af40775bd26d74b6e6297e424bc4b6f
+            head: 34f6c39a6380f00f3b61879aceb8274e94764f0c
             suite: raytracing
             base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
@@ -115,7 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 080612c77af40775bd26d74b6e6297e424bc4b6f
+          ref: 34f6c39a6380f00f3b61879aceb8274e94764f0c
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Foundation shader correctness
