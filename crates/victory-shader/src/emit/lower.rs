@@ -21301,6 +21301,41 @@ mod tests {
     }
 
     #[test]
+    fn native_fixed_compute_srv_separate_uav() {
+        use super::super::shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE};
+        let words = [
+            0xBE820300, 0xBE830380, // s[2:3] input table
+            0xBE840301, 0xBE850380, // s[4:5] output table
+            0xF4080201, 0xFA000000, // s[8:11] input descriptor
+            0xF4080402, 0xFA000000, // s[16:19] output descriptor
+            0xBF8CC07F,
+            0xE0300000, 0x80020200, // raw dword load
+            0xBF8C0F70,
+            0xE0700000, 0x80040200, // raw dword store
+            S_ENDPGM,
+        ];
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
+        let used = || [ResourceType::Srv, ResourceType::Uav].into_iter().enumerate()
+            .map(|(slot, kind)| UsedResource {
+                kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
+                stride: 1, dwords: 4, user_data: slot as u8, slot: slot as u8,
+            }).collect();
+        RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+        CARRY_RANGES_HERE.set(Some(true));
+        let baseline = lower_wave(&words, layout(), used(), false).unwrap();
+        let native = super::with_native_fixed(|| lower_wave(&words, layout(), used(), false)).unwrap();
+        assert_eq!(native.user_data.iter().filter(|u|
+            u.root == RootType::Other(super::super::USER_NATIVE_RAW_SRV)
+            && u.slot == 0 && u.dword == 0).count(), 1);
+        assert!(native.record_ranges.1 < baseline.record_ranges.1);
+        assert!(native.user_data.iter().all(|u| u.root != RootType::Table || u.slot != 0),
+            "native input must not need its original table pointer");
+        assert_ne!(baseline.dxil, native.dxil);
+        CARRY_RANGES_HERE.set(None);
+        RECORDS_HERE.set(None);
+    }
+
+    #[test]
     fn native_fixed_raw_srvs_use_bounded_handles() {
         use super::super::{container::SigElement, shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE}};
         let mut words = vec![0xBE82_0300u32, 0xBE83_0380];
