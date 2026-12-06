@@ -17,6 +17,13 @@ const TAIL:u64=1<<20;
 const UNIT:u64=256;
 const PAD:u64=256;
 const UNITS:u32=((LARGE-TAIL)/UNIT) as u32;
+const MIN_SLOT:u64=16<<20;
+
+// Keep the virtual address stride independent of committed VRAM.
+fn slot_bytes(used:usize)->Option<u64> {
+    let need=u64::from(units_for(used)?)*UNIT+TAIL;
+    Some(need.checked_next_power_of_two()?.max(MIN_SLOT).min(LARGE))
+}
 
 fn units_for(used:usize)->Option<u32> {
     let n=PAD.checked_add(u64::try_from(used.max(1)).ok()?)?.div_ceil(UNIT);
@@ -88,6 +95,7 @@ pub(crate) struct Book {
     base:u64,
     slots:u32,
     free:BTreeMap<u32,BTreeMap<u32,u32>>,
+    capacities:BTreeMap<u32,u32>,
     live:BTreeMap<u64,Placement>,
     resting:Vec<Arc<Piece>>,
 }
@@ -96,7 +104,7 @@ impl Book {
     pub(crate) fn new(base:u64,slots:u32)->Option<Self> {
         let end=base.checked_add(u64::from(slots).checked_mul(LARGE)?)?;
         if base==0 || !base.is_multiple_of(UNIT) || slots==0 || end>1u64<<40 {return None;}
-        Some(Self{base,slots,free:BTreeMap::new(),live:BTreeMap::new(),resting:Vec::new()})
+        Some(Self{base,slots,free:BTreeMap::new(),capacities:BTreeMap::new(),live:BTreeMap::new(),resting:Vec::new()})
     }
 
     pub(crate) fn next_slot(&self)->Option<u32> {
@@ -106,8 +114,14 @@ impl Book {
     /// The caller has already made this native buffer and proved its
     /// address slot. Never reset an existing buffer's free space.
     pub(crate) fn add_buffer(&mut self,slot:u32)->bool {
-        if slot>=self.slots || self.free.contains_key(&slot) {return false;}
-        self.free.insert(slot,BTreeMap::from([(0,UNITS)]));
+        self.add_buffer_sized(slot,LARGE)
+    }
+
+    fn add_buffer_sized(&mut self,slot:u32,bytes:u64)->bool {
+        if slot>=self.slots || self.free.contains_key(&slot) || !(MIN_SLOT..=LARGE).contains(&bytes) || !bytes.is_power_of_two(){return false;}
+        let units=((bytes-TAIL)/UNIT) as u32;
+        self.capacities.insert(slot,units);
+        self.free.insert(slot,BTreeMap::from([(0,units)]));
         true
     }
 
@@ -166,16 +180,17 @@ impl Book {
     // A fully coalesced slot has neither live nor resting units.
     fn empty_slots(&self)->impl Iterator<Item=u32>+'_ {
         self.free.iter().filter_map(|(&slot,runs)|
-            (runs.len()==1 && runs.get(&0)==Some(&UNITS)).then_some(slot))
+            (runs.len()==1 && runs.get(&0)==self.capacities.get(&slot)).then_some(slot))
     }
 
     fn remove_empty(&mut self,slot:u32)->bool {
-        if self.free.get(&slot).is_none_or(|runs|runs.len()!=1 || runs.get(&0)!=Some(&UNITS)){
+        if self.free.get(&slot).is_none_or(|runs|runs.len()!=1 || runs.get(&0)!=self.capacities.get(&slot)){
             return false;
         }
         debug_assert!(!self.live.values().any(|e|e.piece.slot==slot));
         debug_assert!(!self.resting.iter().any(|p|p.slot==slot));
         self.free.remove(&slot);
+        self.capacities.remove(&slot);
         true
     }
 
@@ -238,6 +253,7 @@ pub(crate) mod native {
     struct NativeSlot {
         buffer:ID3D12Resource,
         gpu:u64,
+        bytes:u64,
         // A mapped read-only slot cannot be a GPU producer destination.
         mapped:Option<usize>,
     }
@@ -254,25 +270,26 @@ pub(crate) mod native {
 
         // Larp/Mandy's large persistent buffers, allocated lazily in the
         // existing device-local allocator. No silent system-memory fallback.
-        fn add_slot(&mut self,host:&Host,mapped:bool)->Option<()> {
+        fn add_slot(&mut self,host:&Host,mapped:bool,used:usize)->Option<()> {
+            let bytes=slot_bytes(used)?;
             // Evict fully retired slots of either class before adding VRAM.
             self.trim_empty(false);
-            if !host.piece_budget_allows(LARGE) {
+            if !host.piece_budget_allows(bytes) {
                 self.trim_empty(true);
-                if !host.piece_budget_allows(LARGE){return None;}
+                if !host.piece_budget_allows(bytes){return None;}
             }
             let slot=self.book.next_slot().or_else(||{
                 self.trim_empty(true);
                 self.book.next_slot()
             })?;
             let (buffer,data)=if mapped {
-                let (buffer,data)=host.mapped_piece_buffer(LARGE)?;
+                let (buffer,data)=host.mapped_piece_buffer(bytes)?;
                 (buffer,Some(data as usize))
-            }else{(host.uav_buffer(LARGE)?,None)};
+            }else{(host.uav_buffer(bytes)?,None)};
             let gpu=unsafe{buffer.GetGPUVirtualAddress()};
-            if gpu==0 || !gpu.is_multiple_of(UNIT) || gpu.checked_add(LARGE).is_none() {return None;}
-            if !self.book.add_buffer(slot) {return None;}
-            self.slots.insert(slot,NativeSlot{buffer,gpu,mapped:data});
+            if gpu==0 || !gpu.is_multiple_of(UNIT) || gpu.checked_add(bytes).is_none() {return None;}
+            if !self.book.add_buffer_sized(slot,bytes) {return None;}
+            self.slots.insert(slot,NativeSlot{buffer,gpu,bytes,mapped:data});
             Some(())
         }
 
@@ -284,7 +301,7 @@ pub(crate) mod native {
             let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none()) {
                 Some(p)=>p,
                 None=>{
-                    self.add_slot(host,false)?;
+                    self.add_slot(host,false,version.span.len())?;
                     let slots=&self.slots;
                     self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none())?
                 }
@@ -310,7 +327,7 @@ pub(crate) mod native {
             let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some()){
                 Some(p)=>p,
                 None=>{
-                    self.add_slot(host,true)?;
+                    self.add_slot(host,true,version.span.len())?;
                     let slots=&self.slots;
                     self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some())?
                 }
@@ -372,8 +389,8 @@ pub(crate) mod native {
                 assert!(self.book.remove_empty(slot));
                 let old=self.slots.remove(&slot).expect("retired native slot");
                 if old.mapped.is_some(){unsafe{old.buffer.Unmap(0,None);}}
+                bytes+=old.bytes;
                 drop(old);
-                bytes+=LARGE;
             }
             bytes
         }
@@ -445,7 +462,8 @@ pub(crate) mod native {
         assert_eq!(next.0.piece.address,address);
         assert!(book.cancel(next));
         assert_eq!(book.settle(host),1);
-        let remaining=book.slots.len() as u64*LARGE;
+        let remaining=book.slots.values().map(|s|s.bytes).sum::<u64>();
+        assert_eq!(remaining,MIN_SLOT);
         assert_eq!(book.trim(host),remaining);
         assert!(book.slots.is_empty());
         assert!(book.book.free.is_empty());
@@ -485,6 +503,29 @@ mod tests {
         assert_eq!(b.settle(5),1);
         assert!(b.remove_empty(0));
         assert_eq!(b.next_slot(),Some(0));
+    }
+
+    #[test]
+    fn small_slots_keep_virtual_stride_and_report_fragmentation() {
+        let mut r=Registry::default();
+        let v=version(&mut r,1,0x10000,256);
+        let mut b=Book::new(BASE,2).unwrap();
+        assert_eq!(slot_bytes(4096),Some(MIN_SLOT));
+        assert_eq!(slot_bytes(20<<20),Some(32<<20));
+        assert_eq!(slot_bytes(usize::MAX),None);
+        assert!(b.add_buffer_sized(0,MIN_SLOT));
+        assert!(b.add_buffer_sized(1,32<<20));
+        let p=b.reserve_where(&r,v,|s|s==0).unwrap();
+        let q=b.reserve_where(&r,v,|s|s==0).unwrap();
+        let z=b.reserve_where(&r,v,|s|s==1).unwrap();
+        assert_eq!(z.address,BASE+LARGE+PAD);
+        assert!(b.release(p));assert_eq!(b.settle(0),1);
+        let (free,largest)=b.fragmentation(0).unwrap();
+        assert!(largest<free);
+        assert!(b.release(q));assert_eq!(b.settle(0),1);
+        assert!(b.remove_empty(0));
+        assert!(b.release(z));assert_eq!(b.settle(0),1);
+        assert!(b.remove_empty(1));
     }
 
     #[test]
