@@ -1,7 +1,7 @@
-name: Indirect producer consumer census
+name: PRC single-record clamp qualification
 on:
   push:
-    branches: [btd/dr12-producer-census-20261206]
+    branches: [handover/dr14-single-clamp-20261206]
 permissions:
   contents: read
 jobs:
@@ -27,7 +27,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib warp_single_clamp_exact_and_paired -- --nocapture --test-threads=1 | tee single-clamp.log
-          test "$(grep -c DR12_SINGLE_CLAMP single-clamp.log)" = 96
+          test "$(grep -c 'DR12_SINGLE_CLAMP.*backend=warp oracle=exact' single-clamp.log)" = 96
       - name: Production single-record budget oracle (WARP)
         shell: bash
         env:
