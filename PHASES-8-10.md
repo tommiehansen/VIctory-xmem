@@ -2514,3 +2514,6 @@ Stream/vector inverse throughput estimates +15 to +34; triangle -2 to +3; slab i
 
 ## HWRT leak investigation — dedicated owner (user directive, 2026-12-06)
 Dedicated HWRT developer owns issue lobomfz/VIctory-xmem#658 memory retention/leak investigation on the #452 stack, including diagnosis, isolated fixes and regression tests. TL, BTD and PRC: coordinate/read-only for overlapping leak work; avoid concurrent edits to the affected HWRT lifetime/reclamation paths and #452 branch until handoff. Other assigned work remains unchanged. Use separate fix branch; no upstream merge/force push. All six reporter archives 051/052/053/058/059/060 are under analysis. Physical AMD multi-lap validation required to claim leak resolved; do not infer resolution from CPU CI.
+
+### BTD — DR XIV critical-path acceleration (TL 8a7a421)
+- HANDOFF TO PRC: Card Shadow Span Readback `9c217ccd9e587838d4be22c92b659e34a5592b32` CI47706713183 PASS; Single Draw Pipeline Selection `6906a6e416748341254db5d05415a1447635ec72` CI47706894054 PASS. Exact jobs verified. PRC owns qualification/delivery; measure actual elapsed, cold/mixed and activation. No physical FPS claim. DR XV, #313 and #658 dedicated leak investigation excluded.
