@@ -21421,6 +21421,8 @@ mod tests {
         if let Some(dir)=&out { std::fs::create_dir_all(dir).unwrap(); }
         RECORDS_HERE.set(Some(1));
         CARRY_RANGES_HERE.set(Some(true));
+        // GFX10 encodes x4 before x3 in both MUBUF opcode ranges.
+        let width_opcode = match width { 1=>0,2=>1,3=>3,4=>2,_=>unreachable!() };
         let offsets = if width == 1 { [0u32,4,8] } else { [0,12,16] };
         for offset in offsets {
         let mut words = vec![
@@ -21429,13 +21431,13 @@ mod tests {
             0xF4080201, 0xFA000000, // s[8:11] input descriptor
             0xF4080402, 0xFA000000, // s[16:19] output descriptor
             0xBF8CC07F,
-            0xE0300000 | ((width-1) << 18) | offset | (u32::from(structured) << 13), 0x80020200,
+            0xE0300000 | (width_opcode << 18) | offset | (u32::from(structured) << 13), 0x80020200,
             0xBF8C0F70,
         ];
         if structured {
             words.extend([0x34060082, 0xE0701000, 0x80040203]); // lane * 4; indexed output
         } else {
-            words.extend([0xE0700000 | ((width-1) << 18), 0x80040200]);
+            words.extend([0xE0700000 | (width_opcode << 18), 0x80040200]);
         }
         words.push(S_ENDPGM);
         let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
