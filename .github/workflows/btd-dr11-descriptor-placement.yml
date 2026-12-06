@@ -1,0 +1,22 @@
+name: BTD DR XI descriptor placement
+on:
+  push:
+    branches: ['btd/dr11-descriptor-placement-20261206']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p victory-shader --lib
+  production:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo check --locked -p victory-gpu --all-targets

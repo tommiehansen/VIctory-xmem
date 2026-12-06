@@ -12127,6 +12127,50 @@ impl<'a> Lower<'a> {
     }
 
     /// A handle for the descriptor `src` read at `site`.
+    /// Only sink a single-use fixed raw SRV in a read-only acyclic shader
+    /// with a large descriptor working set. Keep the compact locator in the
+    /// entry and materialize the full view at its actual use.
+    fn late_fixed_descriptor(&self, site: Site, load: Site, first: u8, sampler: bool, props: (u32, u32)) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_LATE_FIXED_DESCRIPTOR").is_some_and(|v| v == "1"))
+            || super::shader::records() == 0
+            || sampler || props.0 != 11 || self.cur == self.s.entry
+            || self.writes_uavs || self.x.native.stage != HwStage::Ps
+            || self.x.native.used.iter().any(|u| !matches!(u.kind, ResourceType::Srv | ResourceType::Cbv))
+        {
+            return false;
+        }
+        let Some(a) = self.scalar.get(&load) else { return false; };
+        let Some(root) = self.x.native.layout.get(a.param) else { return false; };
+        if root.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some()
+            || a.offset % 4 != 0
+            || !self.x.native.used.iter().any(|u| u.kind == ResourceType::Srv
+                && u.root == RootType::Table && u.slot == root.slot && u.user_data == root.user_data
+                && u.dwords == 4 && u.table_offset_dwords == a.offset / 4 + u32::from(first))
+        {
+            return false;
+        }
+        let distinct: HashSet<_> = self.x.native.used.iter()
+            .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+            .map(|u| (u.slot, u.user_data, u.table_offset_dwords)).collect();
+        if distinct.len() < 8 {
+            return false;
+        }
+        if self.x.p.blocks.iter().enumerate().any(|(b, block)| {
+            self.block[b].is_some() && block.preds.iter().any(|&q|
+                self.block[q].is_some() && self.rpo[q] >= self.rpo[b])
+        }) || self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let name = i.name();
+            name.contains("store") || name.contains("atomic") || name.contains("barrier")
+        }) {
+            return false;
+        }
+        let mut uses = self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, first: f } if *l == load && *f == first)));
+        matches!(uses.next(), Some(d) if d.site == site && d.role == Role::Resource
+            && matches!(&d.source, Source::Loaded { .. })) && uses.next().is_none()
+    }
+
     fn handle(
         &mut self,
         site: Site,
@@ -12137,19 +12181,21 @@ impl<'a> Lower<'a> {
         match src {
             Source::Loaded { load, first } => {
                 let entry = self.s.entry;
+                let late = self.late_fixed_descriptor(site, *load, *first, sampler, props);
+                let placement = if late { self.cur } else { entry };
                 if super::shader::records() != 0
                     && !sampler
-                    && let Some(&h) = self.handles.get(&(entry, *load, *first, sampler, props))
+                    && let Some(&h) = self.handles.get(&(placement, *load, *first, sampler, props))
                 {
                     return Ok(h);
                 }
                 if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
-                    let here = std::mem::replace(&mut self.cur, entry);
+                    let here = std::mem::replace(&mut self.cur, placement);
                     let h = self.view_handle(src, locator, sampler, false, props);
                     self.cur = here;
                     let h = h?;
                     self.handles
-                        .insert((entry, *load, *first, sampler, props), h);
+                        .insert((placement, *load, *first, sampler, props), h);
                     return Ok(h);
                 }
                 let key = (self.cur, *load, *first, sampler, props);
