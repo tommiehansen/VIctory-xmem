@@ -2015,13 +2015,16 @@ impl State {
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
     fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV};
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
         let mut positions = Vec::new();
+        let mut textures = Vec::new();
+        let mut bindings = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
-            for u in t.host.user_data.iter().filter(|u| u.root == RootType::Other(USER_NATIVE_RAW_SRV)) {
+            for u in t.host.user_data.iter().filter(|u| matches!(u.root,
+                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV))) {
                 let Root::Table(table) = *self.roots_ref(true).get(usize::from(u.slot))? else {
                     return None;
                 };
@@ -2048,13 +2051,24 @@ impl State {
                 if positions.contains(&(u.slot, u.dword)) { continue; }
                 let kind = t.used.iter().find(|v| v.root == RootType::Table
                     && v.slot == u.slot && v.table_offset_dwords == u.dword)?.kind;
-                pending.push(crate::records::native_raw_snapshot(address, kind)?);
-                positions.push((u.slot, u.dword));
+                if u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV) {
+                    if kind != ResourceType::Srv { return None; }
+                    let lease = crate::records::native_texture_snapshot(address)?;
+                    bindings.push((u.slot,u.dword,lease.index()));
+                    textures.push(lease);
+                } else {
+                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
+                    positions.push((u.slot, u.dword));
+                }
             }
         }
-        let first = list.prepare_native_raw(&pending)?;
-        Some(positions.into_iter().enumerate().map(|(i,(slot, word))|
-            (slot, word, first+i as u32)).collect())
+        if !pending.is_empty() {
+            let first = list.prepare_native_raw(&pending)?;
+            bindings.extend(positions.into_iter().enumerate().map(|(i,(slot,word))|
+                (slot,word,first+i as u32)));
+        }
+        list.keep_native_textures(textures);
+        Some(bindings)
     }
 
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
@@ -2235,7 +2249,8 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
-                    if u.root == RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV) {
+                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
+                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV)) {
                         let Some(&(_, _, index)) = native.iter().find(|&&(slot, word, _)| slot == u.slot && word == u.dword) else {
                             return false;
                         };

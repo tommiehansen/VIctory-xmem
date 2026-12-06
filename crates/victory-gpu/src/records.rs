@@ -481,6 +481,42 @@ impl Drop for NativeRawLease {
     }
 }
 
+/// Pin the canonical generation for every execution of this recording.
+pub(crate) struct NativeTextureLease {
+    canon: &'static Canon,
+    slot: u32,
+}
+
+impl NativeTextureLease {
+    pub(crate) fn index(&self) -> u32 { self.slot }
+}
+
+impl Drop for NativeTextureLease {
+    fn drop(&mut self) { self.canon.release(self.slot); }
+}
+
+pub(crate) fn native_texture_snapshot(handle: u64) -> Option<NativeTextureLease> {
+    let words = read_native_record(handle)?;
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0
+        || words[4..6] != victory_shader::emit::record_place_offsets(words[1], words[2])
+    { return None; }
+    let view = crate::descriptor::view_of(words[1], words[2])?;
+    if !matches!(kind(&view), Kind::Texture) || !crate::descriptor::host::is_texture_view(&view) {
+        return None;
+    }
+    let c = canon();
+    let header = [words[0],words[1],words[2],words[3]];
+    let slot = resolve(c,&header);
+    let key = key_of(words[1],words[2]);
+    if slot == 0 || !c.hold(slot,key) { return None; }
+    let lease = NativeTextureLease { canon:c, slot };
+    // Match the shader's existing lookup, not just its stale slot hint.
+    if places()?.find(&c.keys,key) != slot || read_native_record(handle)? != words
+        || crate::descriptor::view_of(words[1],words[2]).as_ref() != Some(&view)
+    { return None; }
+    Some(lease)
+}
+
 pub(crate) struct NativeRawPrepared {
     handle: u64,
     words: [u32; 8],

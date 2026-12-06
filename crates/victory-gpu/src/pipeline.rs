@@ -526,7 +526,7 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::HostPipeline> {
     use victory_shader::{RootType, ResourceType};
-    use victory_shader::emit::USER_NATIVE_RAW_SRV;
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
     static ON: OnceLock<bool> = OnceLock::new();
     if this.is_null() || !*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_RAW_SRV").as_deref() == Ok("1")) {
         return None;
@@ -543,7 +543,10 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
         let words: Vec<_> = native.user_data.iter()
             .filter(|u| u.root == RootType::Other(USER_NATIVE_RAW_SRV))
             .map(|u| (u.slot, u.dword)).collect();
-        if words.is_empty() || words.len() > 8 || native.user_data_dwords() > 64 { return None; }
+        let textures = native.user_data.iter().filter(|u|
+            u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV)).count();
+        if words.len() + textures == 0 || words.len() + textures > 8
+            || native.user_data_dwords() > 64 { return None; }
         let specialized = |slot| words.iter().any(|&(s, _)| s == slot);
         // A whole table group must be covered: never retain the old shader
         // lookup chain for that group or remove unrelated descriptor work.
@@ -561,7 +564,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             stores: baseline.stores, stores_by_address: baseline.stores_by_address,
         };
         let mut key = blake3::Hasher::new();
-        key.update(b"native-raw-srv-v1");
+        key.update(b"native-resource-v2");
         key.update(&shader.container);
         let alternate = Arc::new(Shader {
             stage: shader.stage, hash: key.finalize().to_hex()[..16].to_owned(),

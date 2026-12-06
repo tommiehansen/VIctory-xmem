@@ -2424,6 +2424,7 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
+    native_textures: Vec<crate::records::NativeTextureLease>,
     native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -6431,6 +6432,10 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn keep_native_textures(&self, leases: Vec<crate::records::NativeTextureLease>) {
+        self.deferred().native_textures.extend(leases);
     }
 
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {

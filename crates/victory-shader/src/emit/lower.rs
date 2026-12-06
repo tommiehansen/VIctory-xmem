@@ -10595,7 +10595,7 @@ impl<'a> Lower<'a> {
     /// its output image's size from the second), for the second one too where its dwords
     /// are read as numbers: its own dwords from its own view (#30).
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        if self.native_fixed_descriptor(site).is_some() {
+        if self.native_fixed_descriptor(site).is_some() || self.native_texture_descriptor(site).is_some() {
             for &(_, v) in &inst.writes {
                 self.stale.insert(v);
                 self.vals.insert(v, Val::Missing("native resource descriptor used as data"));
@@ -12336,6 +12336,44 @@ impl<'a> Lower<'a> {
         Some((root.slot, word))
     }
 
+    // First texture family: a fixed eight-dword SRV, read only by image
+    // loads, with no numerical descriptor uses or waterfall selection.
+    fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
+        if !NATIVE_FIXED.get() || super::shader::records() == 0
+            || self.x.res.waterfall.loads.contains(&load)
+        { return None; }
+        let producer = &self.x.p.blocks[load.0].insts[load.1];
+        if producer.name() != "s_load_dwordx8"
+            || !matches!(&producer.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
+        { return None; }
+        let a = self.scalar.get(&load)?;
+        let root = self.x.native.layout.get(a.param)?;
+        if root.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some() || a.offset % 32 != 0
+        { return None; }
+        let word = a.offset / 4;
+        let mut entries = self.x.native.used.iter().filter(|u| u.root == RootType::Table
+            && u.user_data == root.user_data && u.table_offset_dwords == word);
+        let used = entries.next()?;
+        if entries.next().is_some() || used.kind != ResourceType::Srv || used.slot != root.slot || used.dwords != 8
+        { return None; }
+        let mut sites = HashSet::new();
+        for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, .. } if *l == load)))
+        {
+            if d.role != Role::Resource
+                || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
+                || self.x.p.blocks[d.site.0].insts[d.site.1].name() != "image_load"
+            { return None; }
+            sites.insert(d.site);
+        }
+        if sites.is_empty() || producer.writes.iter().any(|&(_, v)| {
+            self.idx.phi_uses.contains_key(&v)
+                || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|u| !sites.contains(u)))
+                || !self.descriptor_only(v)
+        }) { return None; }
+        Some((root.slot, word))
+    }
+
     fn handle(
         &mut self,
         site: Site,
@@ -12351,6 +12389,17 @@ impl<'a> Lower<'a> {
                     let key = (self.cur, *load, *first, sampler, props);
                     if let Some(&h) = self.handles.get(&key) { return Ok(h); }
                     let index = self.host_word(RootType::Other(super::USER_NATIVE_RAW_SRV), slot, word);
+                    let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
+                    self.handles.insert(key, h);
+                    return Ok(h);
+                }
+                if !sampler && *first == 0 && (1..=9).contains(&(props.0 & 0xFF))
+                    && props.0 & 0xF000 == 0
+                    && let Some((slot, word)) = self.native_texture_descriptor(*load)
+                {
+                    let key = (self.cur, *load, *first, sampler, props);
+                    if let Some(&h) = self.handles.get(&key) { return Ok(h); }
+                    let index = self.host_word(RootType::Other(super::USER_NATIVE_TEXTURE_SRV), slot, word);
                     let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
                     self.handles.insert(key, h);
                     return Ok(h);
@@ -21263,6 +21312,11 @@ mod tests {
         };
         let hashed = lowered(0);
         assert_eq!(hashed.record_places, (1, 0));
+        let native = super::with_native_fixed(|| lowered(1));
+        assert_eq!(native.record_places, (0,0), "fixed texture uses pinned host slot");
+        assert!(native.user_data.iter().any(|u|
+            u.root == RootType::Other(super::super::USER_NATIVE_TEXTURE_SRV) && u.slot == 0));
+        assert!(native.dxil.len() < hashed.dxil.len());
         for level in [1, 2] {
             let carried = lowered(level);
             assert_eq!(carried.record_places, (0, 1), "level {level}");

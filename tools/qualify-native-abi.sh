@@ -32,8 +32,6 @@ mkdir "$out"
   git -C deps/vkd3d rev-parse HEAD
   sha256sum patches/mesa*.patch patches/vkd3d*.patch
 } > "$out/provenance.txt"
-# Warm using the same baseline translation configuration for every arm.
-EXE="$exe" ./run.sh warm VICTORY_RECORD_RANGES=1 VICTORY_NATIVE_RAW_SRV=0 > "$out/warm.log" 2>&1
 case "$profile" in
   release) order=(legacy uncached cached cached uncached legacy); trace=0;;
   diag) order=(legacy uncached cached); trace=1;;
@@ -42,10 +40,17 @@ for i in "${!order[@]}"; do
   arm=${order[$i]}
   native=1; cache=1
   case "$arm" in legacy) native=0; cache=0;; uncached) cache=0;; esac
-  label="$id-$i-$arm"
-  log="$out/$i-$arm.log"
+  # Each arm starts from a separate empty cache and executes the same
+  # route twice: cold first, then variant-specific warm measurement.
+  cache_root="$out/cache-$i"
+  mkdir -p "$cache_root"/{victory,mesa,vkd3d}
+  cache_args=("VICTORY_CACHE_DIR=Z:${cache_root//\//\\\\}\\victory"
+    "MESA_SHADER_CACHE_DIR=$cache_root/mesa" "VKD3D_SHADER_CACHE_PATH=$cache_root/vkd3d")
+  for phase in cold warm; do
+  label="$id-$i-$arm-$phase"
+  log="$out/$i-$arm-$phase.log"
   echo "Starting $label"
-  EXE="$exe" ./run.sh play VICTORY_BENCH=rt VICTORY_BENCH_ROUTE=downtown \
+  EXE="$exe" ./run.sh play "${cache_args[@]}" VICTORY_BENCH=rt VICTORY_BENCH_ROUTE=downtown \
     VICTORY_BENCH_MINUTES="$minutes" VICTORY_BENCH_NATIVE_RES="$res" \
     VICTORY_BENCH_NATIVE_LABEL="$label" VICTORY_RECORD_RANGES=1 \
     VICTORY_NATIVE_RAW_SRV="$native" VICTORY_NATIVE_ABI_CACHE="$cache" \
@@ -63,8 +68,9 @@ for i in "${!order[@]}"; do
   if (( trace )) && (( native )); then
     grep -q 'native_dispatch_recorded' "$log" || { echo "no native recording activation: $log"; exit 1; }
   fi
-  cp "$stats" "$out/$i-$arm.stats"
-  if [ -f "$folder/screenshot.png" ]; then cp "$folder/screenshot.png" "$out/$i-$arm.png"; fi
+  cp "$stats" "$out/$i-$arm-$phase.stats"
+  if [ -f "$folder/screenshot.png" ]; then cp "$folder/screenshot.png" "$out/$i-$arm-$phase.png"; fi
+  done
 done
 echo "Evidence saved locally: $out"
 echo "Check actual internal resolution, visual equivalence and GPU execution before qualification."
