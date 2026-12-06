@@ -56,8 +56,10 @@ impl Drop for ComputePipeline {
     }
 }
 
-/// A complete dispatch's ordered storage-buffer bindings and root bytes.
-/// The shader must be validated for this exact descriptor/push ABI.
+/// Ordered storage-buffer bindings and root bytes, or retained allocation
+/// identities for a descriptor-free BDA dispatch. The caller must prove
+/// every physical address belongs to the retained identities and its span
+/// is inside the allocation. The shader must match the exact ABI.
 pub struct Dispatch<'a> {
     pub pipeline: PipelineId,
     pub buffers: &'a [BufferId],
@@ -312,9 +314,39 @@ fn exclusive_compute_domain_exact() {
             println!("VK_DOMAIN_EXACT block={block} arm={arm} mode={mode} ns={ns} output_bytes={} submissions={}",expected.len(),if mode==0 {2}else{1});
         }
     }
+    // Same resident buffers and equivalent integer shader, descriptor ABI
+    // versus physical device addresses supplied as root data.
+    let bda_path=std::env::var_os("VICTORY_VK_DOMAIN_BDA_SPV").expect("validated BDA SPIR-V");
+    let bda_words=ash::util::read_spv(&mut std::fs::File::open(bda_path).unwrap()).unwrap();
+    let bp=unsafe {domain.pipeline(&bda_words,0,24)}.unwrap();
+    let root_address=|src,dst,key:u32| {
+        let mut bytes=Vec::new();
+        bytes.extend(domain.device_address(src).unwrap().to_ne_bytes());
+        bytes.extend(domain.device_address(dst).unwrap().to_ne_bytes());
+        bytes.extend((N as u32).to_ne_bytes());
+        bytes.extend(key.to_ne_bytes());
+        bytes
+    };
+    let r0=root_address(a,b,7);
+    let r1=root_address(b,c,11);
+    assert!(domain.device_address(foreign).is_none());
+    let bda_ops=[Dispatch{pipeline:bp,buffers:&bindings,root:&r0,groups:[1024,1,1]},
+        Dispatch{pipeline:bp,buffers:&output,root:&r1,groups:[1024,1,1]}];
+    for block in 0..8 {
+        let order=if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
+        for (arm,mode) in order.into_iter().enumerate() {
+            let start=Instant::now();
+            unsafe {domain.dispatch(if mode==0 {&ops} else {&bda_ops})}.unwrap();
+            let ns=start.elapsed().as_nanos();
+            assert_eq!(domain.read(c).unwrap(),expected);
+            println!("VK_DOMAIN_BDA_EXACT block={block} arm={arm} mode={mode} ns={ns} output_bytes={}",expected.len());
+        }
+    }
     assert!(domain.release(b));
     assert!(!domain.release(b));
+    assert!(domain.device_address(b).is_none());
     assert!(unsafe {domain.dispatch(&ops)}.is_err());
+    assert!(unsafe {domain.dispatch(&bda_ops)}.is_err());
     assert!(domain.release(a));
     assert!(domain.release(c));
     assert_eq!(domain.allocated,0);
