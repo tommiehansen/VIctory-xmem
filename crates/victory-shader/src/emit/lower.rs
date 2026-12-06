@@ -12648,10 +12648,15 @@ impl<'a> Lower<'a> {
         // Only clear NonUniform when the actual SSA expression proves
         // dispatch-uniformity. An unproven EXEC/phi/wave source retains
         // the original lane-local descriptor selection.
-        let index=if NATIVE_FIXED.get(){
+        // This proof does not change the root ABI. Apply it independently
+        // of native resource specialization to mesh/pixel/compute shaders.
+        static UNIFORM:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let uniform=NATIVE_FIXED.get() || *UNIFORM.get_or_init(||
+            std::env::var("VICTORY_PROVEN_UNIFORM_VIEWS").as_deref()==Ok("1"));
+        let index=if uniform{
             self.s.m.collapse_uniform_descriptor_select(index,self.s.user_handle())
         }else{index};
-        let nonuniform = nonuniform && !(NATIVE_FIXED.get()
+        let nonuniform = nonuniform && !(uniform
             && self.s.m.uniform_descriptor_index(index, self.s.user_handle()));
         if super::shader::records() != 0 && !sampler {
             return self.record_handle(index, nonuniform, props);
