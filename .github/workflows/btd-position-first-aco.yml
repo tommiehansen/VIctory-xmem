@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
           test "$(find position-input/new -name 'texture-*.dxil' | wc -l)" = 13
           test "$(grep -c 'POSITION_FIRST_TEXTURE_EXACT wave64=' "$(find position-input/new -name texture.log -print -quit)")" = 8
-          git rev-parse HEAD > offline-export/production-revision.txt
+          git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
