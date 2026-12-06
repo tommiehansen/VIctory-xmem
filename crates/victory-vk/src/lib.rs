@@ -38,11 +38,13 @@ impl Drop for Context {
     }
 }
 impl Context {
-    fn new() -> Result<Self> {
+    fn new() -> Result<Self> { Self::new_mode(false) }
+
+    fn new_mode(device_address: bool) -> Result<Self> {
         unsafe {
             let entry = Entry::load().map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?;
             let info = vk::ApplicationInfo::default().application_name(c"VIctory private compute")
-                .api_version(vk::API_VERSION_1_1);
+                .api_version(if device_address {vk::API_VERSION_1_2} else {vk::API_VERSION_1_1});
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&info), None)?;
             let mut s = Self { _entry: entry, instance, device: None, memory: Default::default(),
                 queue: vk::Queue::null(), family: 0, pool: vk::CommandPool::null(),
@@ -53,6 +55,7 @@ impl Context {
                 let family = s.instance.get_physical_device_queue_family_properties(p).iter().position(|q|
                     q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE))?;
                 if props.limits.max_storage_buffer_range < MAX_BYTES as u32 { return None; }
+                if device_address && props.api_version < vk::API_VERSION_1_2 { return None; }
                 Some((p, family as u32))
             }).collect();
             let index = match std::env::var("VICTORY_VK_DEVICE") {
@@ -68,7 +71,16 @@ impl Context {
             s.memory = s.instance.get_physical_device_memory_properties(physical);
             let priority = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priority)];
-            s.device = Some(s.instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues), None)?);
+            let mut bda=vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+            let mut create=vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+            if device_address {
+                let mut features=vk::PhysicalDeviceFeatures2::default().push_next(&mut bda);
+                s.instance.get_physical_device_features2(physical,&mut features);
+                if bda.buffer_device_address==0 {return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);}
+                bda=vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
+                create=create.push_next(&mut bda);
+            }
+            s.device = Some(s.instance.create_device(physical, &create, None)?);
             let d = s.device.as_ref().unwrap();
             s.queue = d.get_device_queue(family,0);
             s.pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family)
