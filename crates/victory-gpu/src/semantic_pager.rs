@@ -464,20 +464,19 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &dyn Counters, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &dyn Counters, address: usize, n: u32, gpu: bool, trim_block: bool, what: &str) {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
-        if n == 0 || slot + n > 16 || !address.is_multiple_of(SLOT) {
+        if n == 0 || n > 16 || slot + n > 16 || !address.is_multiple_of(SLOT) {
             breach(format_args!("{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"));
             return;
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
-                Some(b) if b.order == 0 => {
-                    let gpu = b.kind == Kind::Gpu;
+                Some(b) if trim_block && b.order == 0 && b.committed == 1 && (b.kind == Kind::Gpu)==gpu => {
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
                     self.set_small(page, Small { gpu, used: u16::MAX, resting: 0 });
@@ -493,7 +492,7 @@ impl State {
         }
         let mut s = self.small[&page];
         let mask = (((1u32 << n) - 1) as u16) << slot;
-        if s.used & mask != mask {
+        if s.gpu != gpu || s.used & mask != mask {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x}, of which some were not handed out (page {:#06x}); nothing is \
                  given back",
@@ -582,7 +581,7 @@ pub(crate) unsafe fn alloc_map_in(st: &mut State, t: &dyn Counters, map: *mut u8
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+                st.unslot(t, at, slots_for(s), i>=virtuals, false, "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 if st.unblock(at, round64k(s), kind, "a refused map's hand-out back").is_some() {
@@ -620,6 +619,17 @@ pub(crate) unsafe fn free_map_in(st: &mut State, t: &dyn Counters, map: *mut u8)
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
+    // The reference trim ABI has only been established for a last virtual
+    // chunk with no physical chunks. Reject unsupported shapes before
+    // releasing anything, rather than misindexing the physical list.
+    if kept!=0 && (virtuals==0 || physicals!=0 || kept>16) {
+        breach(format_args!("unsupported resource map trim shape; nothing is given back"));
+        return;
+    }
+    if (0..virtuals+physicals).any(|i|field(i,2)>(PAGE as u64)<<MAX_ORDER) {
+        breach(format_args!("oversized resource map release; nothing is given back"));
+        return;
+    }
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
@@ -627,20 +637,12 @@ pub(crate) unsafe fn free_map_in(st: &mut State, t: &dyn Counters, map: *mut u8)
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         trim(st, t, at, size, kept);
         virtuals -= 1;
-    } else if kept != 0 {
-        breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
-    }
-    if kept != 0 && physicals != 0 {
-        breach(format_args!(
-            "a map with a page count and {physicals} physical chunks: the title's release walks its chunks from the \
-             first to one before the last, as here"
-        ));
     }
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(t, at, slots_for(size), "a map's small chunk");
+            st.unslot(t, at, slots_for(size), gpu, false, "a map's small chunk");
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -677,7 +679,7 @@ fn trim(st: &mut State, t: &dyn Counters, at: usize, size: u64, kept: u16) {
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), false, true, "a trim");
         }
         return;
     }
@@ -693,7 +695,7 @@ fn trim(st: &mut State, t: &dyn Counters, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), false, false, "a trim of a small chunk");
     }
 }
 
@@ -1097,7 +1099,7 @@ mod tests {
         assert_eq!(st.small.get(&page).map(|s| s.used), Some(0b111));
         assert!(log.lock().unwrap().committed.contains(&at[1]));
         // The kept slots given back empty the page.
-        st.unslot(&t, at[1], 3, "test");
+        st.unslot(&t, at[1], 3, false, false, "test");
         assert_eq!(t.used(), 0);
         assert!(log.lock().unwrap().committed.is_empty());
     }
@@ -1118,7 +1120,7 @@ mod tests {
         let mut kind = map(&[], &[2 * PAGE as u64], 0);
         kind[16 + 8..16 + 16].copy_from_slice(&(BASE as u64).to_le_bytes());
         free(&mut st, &t, &mut kind);
-        st.unslot(&t, BASE + SLOT, 1, "test");
+        st.unslot(&t, BASE + SLOT, 1, false, false, "test");
         assert!(BREACHES.load(Relaxed) >= before + 3);
         assert_eq!(t.used(), 2 * PAGE as u64);
         assert_eq!(log.lock().unwrap().committed.len(), 2, "the block is still there");
@@ -1200,6 +1202,42 @@ mod tests {
         free(&mut st, &t, &mut b);
         assert_eq!(t.used(), 0);
         assert_eq!(st.buddy.free_pages(), 1);
+    }
+
+    #[test]
+    fn wrong_class_small_release_and_partial_block_release_are_refused() {
+        let (mut st, log)=arena(4);
+        let t=Title::with_budget((4*PAGE) as u64);
+        let mut a=map(&[],&[4096],0);
+        let mut b=map(&[PAGE as u64],&[],0);
+        assert!(alloc(&mut st,&t,&mut a));
+        assert!(alloc(&mut st,&t,&mut b));
+        let a_at=destinations(&a)[0];
+        let b_at=destinations(&b)[0];
+        st.unslot(&t,a_at,1,false,false,"wrong class");
+        st.unslot(&t,b_at,1,false,false,"wrong shape");
+        assert_eq!(t.used(),(2*PAGE) as u64);
+        assert!(log.lock().unwrap().given_back.is_empty());
+        free(&mut st,&t,&mut a);
+        free(&mut st,&t,&mut b);
+        assert_eq!(t.used(),0);
+        assert_eq!(st.buddy.free_pages(),4);
+    }
+
+    #[test]
+    fn unsupported_mixed_trim_does_not_release_either_chunk() {
+        let (mut st,log)=arena(4);
+        let t=Title::with_budget((4*PAGE) as u64);
+        let mut m=map(&[PAGE as u64],&[4096],0);
+        assert!(alloc(&mut st,&t,&mut m));
+        m[2..4].copy_from_slice(&3u16.to_le_bytes());
+        free(&mut st,&t,&mut m);
+        assert_eq!(t.used(),(2*PAGE) as u64);
+        assert!(log.lock().unwrap().given_back.is_empty());
+        m[2..4].fill(0);
+        free(&mut st,&t,&mut m);
+        assert_eq!(t.used(),0);
+        assert_eq!(st.buddy.free_pages(),4);
     }
 
     #[test]
