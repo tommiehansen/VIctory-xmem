@@ -485,6 +485,8 @@ impl Drop for NativeRawLease {
 pub(crate) struct NativeTextureLease {
     canon: &'static Canon,
     slot: u32,
+    key: u64,
+    view: View,
 }
 
 impl NativeTextureLease {
@@ -495,26 +497,90 @@ impl Drop for NativeTextureLease {
     fn drop(&mut self) { self.canon.release(self.slot); }
 }
 
-pub(crate) fn native_texture_snapshot(handle: u64) -> Option<NativeTextureLease> {
+/// Return the already pinned slot for a validated generation. The canonical
+/// places directory remains authoritative even for retained leases. No new
+/// slot lookup registry is needed: the recording owns one lease per slot.
+pub(crate) fn native_texture_binding(handle: u64, retained: &mut HashMap<u32, NativeTextureLease>, reuse: bool) -> Option<u32> {
     let words = read_native_record(handle)?;
     if words[0] != VIEW_TAG || words[3] & BUFFER != 0
         || words[4..6] != victory_shader::emit::record_place_offsets(words[1], words[2])
     { return None; }
+    let c = canon();
+    let key = key_of(words[1],words[2]);
+    if reuse {
+        let slot = places()?.find(&c.keys, key);
+        if let Some(lease) = retained.get(&slot) {
+            if lease.key != key || !c.holds(slot, key) { return None; }
+            // Exact encoded placed shapes never change. Recycled object
+            // views still require a live generation and the original view.
+            if read_native_record(handle)? != words
+                || (!crate::descriptor::native_placed_record(words[2])
+                    && crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(&lease.view))
+            { return None; }
+            #[cfg(feature = "diagnostics")]
+            native_profile_end(native_profile_start(), "native_texture_retained", 1, true);
+            return Some(slot);
+        }
+    }
     let view = crate::descriptor::view_of(words[1], words[2])?;
     if !matches!(kind(&view), Kind::Texture) || !crate::descriptor::host::is_texture_view(&view) {
         return None;
     }
-    let c = canon();
     let header = [words[0],words[1],words[2],words[3]];
     let slot = resolve(c,&header);
-    let key = key_of(words[1],words[2]);
     if slot == 0 || !c.hold(slot,key) { return None; }
-    let lease = NativeTextureLease { canon:c, slot };
+    let lease = NativeTextureLease { canon:c, slot, key, view: view.clone() };
     // Match the shader's existing lookup, not just its stale slot hint.
     if places()?.find(&c.keys,key) != slot || read_native_record(handle)? != words
         || crate::descriptor::view_of(words[1],words[2]).as_ref() != Some(&view)
     { return None; }
-    Some(lease)
+    if let Some(previous) = retained.get(&slot) {
+        if previous.key != key || previous.view != view { return None; }
+        // The extra cold-path hold is balanced immediately.
+    } else {
+        retained.insert(slot, lease);
+    }
+    Some(slot)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn native_texture_recording_retains_one_lease() {
+    let c = canon();
+    let mut record = [0u64; 4];
+    let mut duplicate = [0u64; 4];
+    let handle = record.as_mut_ptr() as u64;
+    let alias = duplicate.as_mut_ptr() as u64;
+    // A placed texture record; no physical title texture is needed for
+    // this canonical-slot and recording-lease oracle.
+    let mut resource = [0u32; 14];
+    resource[0] = 3;
+    let mut desc = [0u32; 16];
+    desc[1] = 4;
+    desc[10] = 0x2100_0000;
+    desc[11] = 0x32;
+    crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+    duplicate.copy_from_slice(&record);
+    let mut retained = HashMap::new();
+    let slot = native_texture_binding(handle, &mut retained, true).expect("cold texture");
+    let refs = c.refs[slot as usize].load(Acquire);
+    assert_ne!(refs, 0);
+    for _ in 0..128 {
+        assert_eq!(native_texture_binding(alias, &mut retained, true), Some(slot));
+    }
+    assert_eq!(retained.len(), 1);
+    assert_eq!(c.refs[slot as usize].load(Acquire), refs);
+    assert_eq!(native_texture_binding(alias, &mut retained, false), Some(slot));
+    assert_eq!(c.refs[slot as usize].load(Acquire), refs);
+    let words = read_native_record(alias).unwrap();
+    let mut changed = words;
+    changed[3] |= BUFFER;
+    crate::descriptor::put_record(alias, changed[..4].try_into().unwrap());
+    assert!(native_texture_binding(alias, &mut retained, true).is_none());
+    drop(retained);
+    assert_eq!(c.refs[slot as usize].load(Acquire), refs - 1);
+    println!("DR14_TEXTURE_RETAINED_EXACT bindings=128 leases=1");
 }
 
 pub(crate) struct NativeRawPrepared {

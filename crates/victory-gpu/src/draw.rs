@@ -2124,7 +2124,7 @@ impl State {
             for u in t.host.user_data.iter().filter(|u| matches!(u.root,
                 RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV))) {
                 let position=(stage_index,u.root,u.slot,u.dword);
-                if positions.iter().any(|&(p,_)|p==position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
+                if positions.iter().any(|&(p,_)|p==position)||textures.iter().any(|&(p,_)|p==position){continue;}
                 let source=t.tables.native_source(u.slot)?;
                 let (table,max)=if let Some(&(_,table,max))=tables.iter().find(|&&(slot,_,_)|slot==u.slot){
                     (table,max)
@@ -2171,9 +2171,7 @@ impl State {
                 if u.root==RootType::Other(USER_NATIVE_DYNAMIC_RAW_SRV)&&kind!=ResourceType::Srv{return None;}
                 if matches!(u.root,RootType::Other(USER_NATIVE_TEXTURE_SRV|USER_NATIVE_DYNAMIC_TEXTURE)) {
                     if kind != ResourceType::Srv { return None; }
-                    let lease = crate::records::native_texture_snapshot(address)?;
-                    bindings.push((stage_index,u.root,u.slot,u.dword,lease.index()));
-                    textures.push(lease);
+                    textures.push((position,address));
                 } else {
                     let index=raw.intern(address,kind,|| Some((address,kind)))?;
                     positions.push((position,index));
@@ -2185,7 +2183,11 @@ impl State {
         let indices=raw.publish(|chunk|list.prepare_native_raw_requests(chunk))?;
         bindings.extend(positions.into_iter().map(|((stage,root,slot,word),i)|
             (stage,root,slot,word,indices[i])));
-        list.keep_native_textures(textures);
+        if !textures.is_empty() {
+            let slots = list.prepare_native_textures(textures.iter().map(|&(_,at)|at))?;
+            bindings.extend(textures.into_iter().zip(slots).map(|(((stage,root,slot,word),_),index)|
+                (stage,root,slot,word,index)));
+        }
         Some(bindings)
     }
 
