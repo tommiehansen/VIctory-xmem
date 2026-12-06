@@ -37,4 +37,4 @@ mod semantic_pager;
 mod semantic_pieces;
 
 #[path = "../../../crates/victory-loader/src/semantic_pager.rs"]
-mod semantic_pager;
+mod pager_hooks;
