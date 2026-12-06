@@ -275,11 +275,20 @@ pub mod borrowed {
                 };
                 (pool,set)
             };
-            let infos:Vec<_>=ranges.iter().map(|r|[vk::DescriptorBufferInfo::default()
-                .buffer(vk::Buffer::from_raw(r.handle)).offset(r.offset).range(r.bytes)]).collect();
-            let writes:Vec<_>=infos.iter().enumerate().map(|(i,info)|vk::WriteDescriptorSet::default().dst_set(set)
-                .dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info)).collect();
-            unsafe{d.update_descriptor_sets(&writes,&[]);}
+            // The admission gate already bounds all descriptor writes.
+            // Keep transient update metadata on the stack, not the allocator.
+            let mut infos=[vk::DescriptorBufferInfo::default();MAX_BINDINGS];
+            for (info,r) in infos.iter_mut().zip(ranges) {
+                *info=vk::DescriptorBufferInfo::default()
+                    .buffer(vk::Buffer::from_raw(r.handle)).offset(r.offset).range(r.bytes);
+            }
+            let mut writes=[vk::WriteDescriptorSet::default();MAX_BINDINGS];
+            for (i,info) in infos[..ranges.len()].iter().enumerate() {
+                writes[i]=vk::WriteDescriptorSet::default().dst_set(set)
+                    .dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info));
+            }
+            unsafe{d.update_descriptor_sets(&writes[..ranges.len()],&[]);}
             let descriptors=Arc::new(DescriptorLease{pipeline: pipeline.clone(),pool,set,
                 ranges:if share {ranges.to_vec()} else {Vec::new()},reuse});
             if share {

@@ -218,15 +218,20 @@ impl HostList {
         let mut state=INTEROP_STATE.get_or_init(||Mutex::new(Interop::open(&host.device)))
             .lock().unwrap_or_else(|e|e.into_inner());
         let Some(interop)=state.as_mut() else{return Ok(false);};
-        let Some(ranges)=bindings.iter().map(|b|interop.range(b.resource,b.offset,b.bytes)).collect::<Option<Vec<_>>>()
-            else{return Ok(false);};
+        if bindings.is_empty() || bindings.len()>8 {return Ok(false);}
+        let mut storage=[BufferRange{handle:0,offset:0,bytes:0};8];
+        for (range,b) in storage.iter_mut().zip(bindings) {
+            let Some(found)=interop.range(b.resource,b.offset,b.bytes) else{return Ok(false);};
+            *range=found;
+        }
+        let ranges=&storage[..bindings.len()];
         // A different COM resource may still share the same VkBuffer.
         // Never admit overlapping bindings in this first qualified family.
         for (i,a) in ranges.iter().enumerate() {
             if ranges[..i].iter().any(|b|a.handle==b.handle
                 && a.offset<b.offset+b.bytes && b.offset<a.offset+a.bytes){return Ok(false);}
         }
-        let Ok(dispatch)= (unsafe{interop.domain.prepare_shared_words(words,&ranges,root,groups)}) else{return Ok(false);};
+        let Ok(dispatch)= (unsafe{interop.domain.prepare_shared_words(words,ranges,root,groups)}) else{return Ok(false);};
         let resources=bindings.iter().map(|b|b.resource.clone()).collect();
         let owner=interop.owner.clone();
         let mut command=0;
