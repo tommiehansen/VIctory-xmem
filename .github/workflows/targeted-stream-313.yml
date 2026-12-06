@@ -16,8 +16,8 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 fe29c0dbdb85451a3a607a7cf9c750556e84cd66
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:fe29c0dbdb85451a3a607a7cf9c750556e84cd66; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 bd680c64ca4d783dfc173636339e9cd318c3373e
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:bd680c64ca4d783dfc173636339e9cd318c3373e; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
@@ -76,6 +76,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/candidate"
           cargo test --locked --release -p victory-gpu --lib stream_hardened -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib stream_exact_window -- --nocapture
           cargo test --locked --release -p victory-gpu --lib the_due_index_matches_a_walk_of_every_slot -- --nocapture
           cargo test --locked --release -p victory-gpu --lib the_texture_queue_serves -- --nocapture
       - uses: actions/upload-artifact@v4
