@@ -94,7 +94,7 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod semantic_memory;
-pub(crate) mod semantic_pager;
+pub mod semantic_pager;
 pub(crate) mod semantic_pieces;
 pub(crate) mod semantic_ranges;
 pub(crate) mod semantic_heap;

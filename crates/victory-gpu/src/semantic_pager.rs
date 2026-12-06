@@ -48,6 +48,121 @@ pub(crate) trait System: Send {
     fn given_back(&mut self, at: usize, len: usize);
 }
 
+// Title ABI adapter from Mandy #152. The entire group must be
+// preflighted before the title starts; lock order: title -> pager ->
+// exact release callbacks. Never fall back after native maps escape.
+#[cfg(windows)]
+pub mod title {
+    use super::*;
+    use std::sync::Mutex;
+pub struct Title {
+    /// `g_xmem_pager_lock` and the title's functions that take and give it
+    /// (`fn(&lock)`).
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    /// `g_mem_stream_pool_used`, `g_mem_stream_pool_budget` (eight bytes
+    /// each), `g_mem_stream_starved` (a byte), the used count's peak (eight
+    /// bytes).
+    pub used: usize,
+    pub budget: usize,
+    pub starved: usize,
+    pub peak: usize,
+}
+
+
+struct Locked<'a>(&'a Title);
+
+impl<'a> Locked<'a> {
+    fn take(t:&'a Title) -> Self {
+        // SAFETY: the title's lock function on its lock, as its pager calls it.
+        let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
+        lock(t.lock);
+        Locked(t)
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
+        unlock(self.0.lock);
+    }
+}
+
+impl Counters for Locked<'_> {
+    fn used(&self) -> u64 {
+        // SAFETY: the title's counter, eight bytes in its image; written
+        // under the lock this holds.
+        unsafe { (self.0.used as *const u64).read_volatile() }
+    }
+    fn set_used(&self, v: u64) {
+        // SAFETY: as above.
+        unsafe { (self.0.used as *mut u64).write_volatile(v) }
+    }
+    fn budget(&self) -> u64 {
+        // SAFETY: as above.
+        unsafe { (self.0.budget as *const u64).read_volatile() }
+    }
+    fn starve(&self) {
+        // SAFETY: the title's flag, a byte in its image.
+        unsafe { (self.0.starved as *mut u8).write_volatile(1) }
+    }
+    fn peak(&self) {
+        let used = self.used();
+        // SAFETY: the title's peak, eight bytes in its image.
+        unsafe {
+            let peak = self.0.peak as *mut u64;
+            if peak.read_volatile() < used {
+                peak.write_volatile(used);
+            }
+        }
+    }
+}
+
+
+    pub struct Pager {
+        title:Title,
+        base:usize,
+        len:usize,
+        state:Mutex<State>,
+    }
+
+    impl Pager {
+        /// # Safety
+        /// Title offsets/functions are validated against the pinned image.
+        /// The range is exclusively reserved for the pager for its lifetime.
+        /// Both callbacks obey title->pager lock order and cannot reenter.
+        pub unsafe fn new(title:Title,base:usize,len:usize,
+            in_flight:fn(usize,usize)->bool,release_pieces:fn(usize,usize))->Option<Self> {
+            if base==0 || len==0 || !base.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE)
+                || base.checked_add(len).is_none() {return None;}
+            let pages=u32::try_from(len/PAGE).ok()?;
+            Some(Self{title,base,len,state:Mutex::new(State::new(base,pages,
+                Box::new(NativeSystem{in_flight,release_pieces})))})
+        }
+        pub fn contains(&self,at:usize,len:usize)->bool {
+            len!=0 && at>=self.base && at.checked_add(len).is_some_and(|end|end<=self.base+self.len)
+        }
+        /// # Safety
+        /// Exact live title map ABI, including every chunk in the header.
+        pub unsafe fn alloc(&self,map:*mut u8)->bool {
+            if map.is_null(){return false;}
+            let t=Locked::take(&self.title);
+            let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+            unsafe{alloc_map_in(&mut state,&t,map)}
+        }
+        /// # Safety
+        /// Map is a live hand-out from this pager; original title lock not held.
+        pub unsafe fn free(&self,map:*mut u8) {
+            assert!(!map.is_null(),"null pager release");
+            let t=Locked::take(&self.title);
+            let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+            unsafe{free_map_in(&mut state,&t,map);}
+        }
+    }
+}
+
 // Native System adapter from Mandy #152, using the existing XMEM watch,
 // texture-readback and generation lifecycle. The frontend supplies exact
 // DirectStorage and Pieces callbacks; do not activate without both.

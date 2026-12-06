@@ -21,6 +21,8 @@ pub use victory_gpu::node_probe;
 
 pub mod modules;
 mod stream_dest;
+#[cfg(windows)]
+pub mod pager_front;
 mod registry;
 pub mod runtime;
 
