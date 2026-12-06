@@ -73,6 +73,8 @@ pub(crate) struct Shader {
     pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(all(windows,feature="direct-vulkan",target_pointer_width="64"))]
+    vk_title: OnceLock<Option<crate::host::vulkan::TitlePack>>,
     #[cfg(windows)]
     native_raw: OnceLock<Option<host::HostPipeline>>,
 }
@@ -141,6 +143,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(all(windows,feature="direct-vulkan",target_pointer_width="64"))]
+                vk_title: OnceLock::new(),
                 #[cfg(windows)]
                 native_raw: OnceLock::new(),
             })
@@ -168,6 +172,11 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+    pub(crate) fn vk_title(&self,dxil:&[u8])->Option<&crate::host::vulkan::TitlePack>{
+        self.vk_title.get_or_init(||crate::host::vulkan::TitlePack::load(dxil)).as_ref()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -587,6 +596,8 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             material_fields: None, container: shader.container.clone(), ambient: None,
             probe: None, bake: false, translated: OnceLock::from(Some(translated)),
             native_raw: OnceLock::new(),
+            #[cfg(all(windows,feature="direct-vulkan",target_pointer_width="64"))]
+            vk_title: OnceLock::new(),
         });
         host::HostPipeline::new(&[alternate], None)
     }).as_ref()

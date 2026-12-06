@@ -175,3 +175,67 @@ pub(crate) fn snap(list: &HostList, seq: u64, tag: &'static str, ranges: &[(u64,
         });
     }
 }
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn vk_capture_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_VK_CAPTURE").as_deref()==Ok("1"))
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn vk_capture_cap()->u64 {
+    probe().map_or(0,|p|p.cap.min(32<<20))
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn write_vk_capture(seq:u64,dxil:&[u8],manifest:&str)->bool {
+    let Some(p)=probe() else{return false;};
+    if dxil.is_empty()||dxil.len()>4<<20||manifest.len()>4096{return false;}
+    let write=|suffix:&str,bytes:&[u8]|->std::io::Result<()>{
+        std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(p.dir.join(format!("{seq:05}.{suffix}")))?.write_all(bytes)
+    };
+    write("dxil",dxil).is_ok()&&write("vk-capture",manifest.as_bytes()).is_ok()
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn vk_census_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_VK_CENSUS").as_deref()==Ok("1"))
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+#[derive(Default)]
+struct VkCensus {
+    rows:HashMap<(String,&'static str),u64>,
+    overflow:u64,
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+static VK_CENSUS:OnceLock<Mutex<VkCensus>>=OnceLock::new();
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn vk_census_note(hash:&str,reason:&'static str){
+    if !vk_census_enabled(){return;}
+    let mut census=VK_CENSUS.get_or_init(Default::default).lock().unwrap_or_else(|e|e.into_inner());
+    let key=(hash.to_owned(),reason);
+    if census.rows.len()>=4096&&!census.rows.contains_key(&key){
+        census.overflow=census.overflow.saturating_add(1);
+    }else{
+        let n=census.rows.entry(key).or_default();
+        *n=n.saturating_add(1);
+    }
+}
+
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) fn vk_census_flush(){
+    if !vk_census_enabled(){return;}
+    let Some(census)=VK_CENSUS.get() else{return;};
+    let interval=std::mem::take(&mut *census.lock().unwrap_or_else(|e|e.into_inner()));
+    for ((hash,reason),count) in interval.rows {
+        tracing::info!(shader=%hash,reason,count,"DIRECT_VK_CENSUS");
+    }
+    if interval.overflow!=0 {
+        tracing::info!(count=interval.overflow,"DIRECT_VK_CENSUS_OVERFLOW");
+    }
+}

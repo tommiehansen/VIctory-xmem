@@ -1,0 +1,105 @@
+name: PRC integrated direct Vulkan compute domain
+on:
+  push:
+    branches: ['prc/dr14-integrated-normal-frame-20261206']
+jobs:
+  vulkan:
+    runs-on: ubuntu-latest
+    env:
+      VICTORY_VK_COMPUTE: '1'
+      VICTORY_VK_DEVICE: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1 b3sum
+      - run: glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/detile.comp -o detile.spv && spirv-val --target-env vulkan1.1 detile.spv
+      - run: VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)" cargo test --locked -p victory-vk --features backend -- --nocapture
+      - name: Validate persistent compute dispatch domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/domain-test.comp -o domain.spv
+          spirv-val --target-env vulkan1.1 domain.spv
+          glslangValidator -V --target-env vulkan1.2 crates/victory-vk/shaders/domain-bda.comp -o domain-bda.spv
+          spirv-val --target-env vulkan1.2 domain-bda.spv
+          export VICTORY_VK_DOMAIN_BDA_SPV="$PWD/domain-bda.spv"
+          export VICTORY_VK_DOMAIN_SPV="$PWD/domain.spv"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+          cargo test --locked -p victory-vk --features backend exclusive_compute_domain_exact -- --ignored --nocapture --test-threads=1 | tee domain.log
+          test "$(grep -c 'VK_DOMAIN_EXACT block=' domain.log)" = 32
+          test "$(grep -c 'VK_DOMAIN_BDA_EXACT block=' domain.log)" = 32
+          test "$(grep -c 'VK_BORROWED_EXACT block=' domain.log)" = 32
+          test "$(grep -c 'VK_BORROWED_REUSE_EXACT block=' domain.log)" = 32
+          mkdir replay-fixture
+          python3 - <<'PY'
+          import struct,pathlib
+          p=pathlib.Path('replay-fixture')
+          n=64
+          source=[(i*65599)^0x12345678 for i in range(n)]
+          data=struct.pack('<64I',*source)
+          result=struct.pack('<64I',*((((x^7)*2654435761)+i)&0xffffffff for i,x in enumerate(source)))
+          (p/'00000.vk-capture').write_text('victory-vk-capture-v1\n'+'0'*64+'\ngroups 1 1 1\nroot 00000040 00000007\nsrv 1 256 1000\nuav 2 256 2000\n')
+          for tag,address,blob in [('pre','1000',data),('post','1000',data),('pre','2000',bytes(256)),('post','2000',result)]:
+              (p/f'00000-{tag}-{address}-100.bin').write_bytes(blob)
+          PY
+          VICTORY_VK_CAPTURE_MANIFEST="$PWD/replay-fixture/00000.vk-capture" VICTORY_VK_CAPTURE_SPV="$PWD/domain.spv" cargo test --locked -p victory-vk --features backend captured_raw_dispatch_exact -- --ignored --nocapture --test-threads=1 | tee replay.log
+          test "$(grep -c 'VK_CAPTURE_EXACT replay=' replay.log)" = 3
+          bash -n tools/qualify-vk-capture.sh tools/qualify-vk-capture-set.sh
+          # Independent synthetic input patterns for the pack assembler. This
+          # dummy DXIL identity is deliberately not a title shader.
+          printf 'synthetic assembler test, not DXIL' > replay-fixture/00000.dxil
+          cp replay-fixture/00000.dxil replay-fixture/00001.dxil
+          key="$(b3sum replay-fixture/00000.dxil | cut -d' ' -f1)"
+          sed -i "2c$key" replay-fixture/00000.vk-capture
+          python3 - <<'PY'
+          import struct,pathlib
+          p=pathlib.Path('replay-fixture')
+          src=[(i*8191)^0x76543210 for i in range(64)]
+          data=struct.pack('<64I',*src)
+          result=struct.pack('<64I',*((((x^11)*2654435761)+i)&0xffffffff for i,x in enumerate(src)))
+          (p/'00001.vk-capture').write_text((p/'00000.vk-capture').read_text().replace('00000007','0000000b'))
+          for tag,address,blob in [('pre','1000',data),('post','1000',data),('pre','2000',bytes(256)),('post','2000',result)]:
+              (p/f'00001-{tag}-{address}-100.bin').write_bytes(blob)
+          PY
+          bash tools/qualify-vk-capture-set.sh domain.spv pack-fixture replay-fixture/00000.vk-capture replay-fixture/00001.vk-capture
+          test "$(wc -l < "pack-fixture/$key.index")" = 1
+          grep -Fxq 'captures=2 variants=2' pack-fixture/evidence/status
+          test "$(grep -h 'VK_CAPTURE_EXACT replay=' pack-fixture/evidence/*.log | wc -l)" = 6
+          if bash tools/qualify-vk-capture-set.sh domain.spv duplicate-fixture replay-fixture/00000.vk-capture replay-fixture/00000.vk-capture; then exit 1; fi
+          test ! -e duplicate-fixture
+          echo 'block,arm,mode,ns,output_bytes' > borrowed.csv
+          grep 'VK_BORROWED_EXACT block=' domain.log | sed -E 's/.*VK_BORROWED_EXACT block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) output_bytes=([0-9]+).*/\1,\2,\3,\4,\5/' >> borrowed.csv
+          echo 'block,arm,mode,ns,output_bytes' > domain-bda.csv
+          grep 'VK_DOMAIN_BDA_EXACT block=' domain.log | sed -E 's/.*VK_DOMAIN_BDA_EXACT block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) output_bytes=([0-9]+).*/\1,\2,\3,\4,\5/' >> domain-bda.csv
+          echo "block,arm,mode,ns,output_bytes,submissions" > domain.csv
+          grep 'VK_DOMAIN_EXACT block=' domain.log | sed -E 's/.*VK_DOMAIN_EXACT block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) output_bytes=([0-9]+) submissions=([0-9]+).*/\1,\2,\3,\4,\5,\6/' >> domain.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compute-domain-evidence
+          path: |
+            domain.log
+            domain.csv
+            domain.spv
+            domain-bda.spv
+            domain-bda.csv
+            borrowed.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: detile-spv
+          path: detile.spv
+  production:
+    needs: vulkan
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: detile-spv
+      - shell: pwsh
+        run: |
+          $env:VICTORY_VK_SPIRV = Join-Path $PWD detile.spv
+          cargo check --locked -p victory --features direct-vulkan
+          cargo check --locked -p victory-gpu --features direct-vulkan,diagnostics
+          cargo test --locked -p victory-gpu --features direct-vulkan --lib exact_title_plan_rejects_mismatched_dispatch_and_abi -- --nocapture
