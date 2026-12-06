@@ -4931,7 +4931,7 @@ mod tests {
                 footprint:PlacedFootprint{offset:0,format:28,width:8,height:8,depth:1,row_pitch:256}};
             unsafe{
                 if let Some((_,before))=host_transition(image,0x800) {
-                    read.list.ResourceBarrier(&[crate::host::transition(host_image.clone(),
+                    read.list.ResourceBarrier(&[crate::host::transition(&host_image,
                         D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 }
                 read.list.CopyTextureRegion((&raw const to).cast(),0,0,0,(&raw const from).cast(),None);

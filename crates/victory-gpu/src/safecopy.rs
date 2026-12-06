@@ -411,13 +411,13 @@ mod tests {
                 scope.spawn(move||{
                     let from=Pages::new(2*PAGE);
                     let to=Pages::new(2*PAGE);
+                    gate.wait();
                     for round in 0..ROUNDS {
                         let value=(worker*37+round) as u8;
                         unsafe{
                             std::ptr::write_bytes(from.0,value,2*PAGE);
                             std::ptr::write_bytes(to.0,0xee,2*PAGE);
                         }
-                        gate.wait();
                         unsafe {
                             // Disjoint writers and faulting copies run in
                             // parallel, with the same handler installed once.
@@ -441,7 +441,6 @@ mod tests {
                             assert!(std::slice::from_raw_parts(to.0,PAGE).iter().all(|&b|b==value));
                             assert!(std::slice::from_raw_parts(to.0.add(PAGE),PAGE).iter().all(|&b|b==value.wrapping_add(1)));
                         }
-                        gate.wait();
                     }
                 });
             }
