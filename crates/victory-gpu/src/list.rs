@@ -1277,7 +1277,7 @@ extern "system" fn copy_texture_region(
 }
 
 #[cfg(windows)]
-fn source_subresource(
+pub(crate) fn source_subresource(
     this: This,
     sub: u32,
 ) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {

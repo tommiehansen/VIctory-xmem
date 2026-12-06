@@ -2,7 +2,7 @@
 //! Title pager frontend ported from iceboerg00/larp-amd 52b27468.
 //! The reference replaces the physical page pool with a single arena.
 //! Do not install independently of Pieces and the readback destination hook.
-use std::sync::{OnceLock,atomic::AtomicUsize};
+use std::sync::{OnceLock,atomic::{AtomicUsize,Ordering}};
 use victory_gpu::semantic_pager::title::{Pager,Title};
 use victory_loader::semantic_pager as table;
 
@@ -11,6 +11,8 @@ static PAGER:OnceLock<Option<Pager>>=OnceLock::new();
 pub static INIT:AtomicUsize=AtomicUsize::new(0);
 pub static SPAN:AtomicUsize=AtomicUsize::new(0);
 pub static READBACK:AtomicUsize=AtomicUsize::new(0);
+pub static ITEM_COPY:AtomicUsize=AtomicUsize::new(0);
+pub static ITEM_FREE:AtomicUsize=AtomicUsize::new(0);
 
 /// The renderer must provide native card-written readback allocation and
 /// copy/free integration before the unified pager hooks are installed.
@@ -56,7 +58,7 @@ pub unsafe fn prepare_native(base:usize,readback:Readback)->bool {
 }
 
 /// Start destination tracking before title execution, not after first read.
-/// The caller has committed the complete 53-site transaction and shared handlers.
+/// The caller has committed the complete 55-site transaction and shared handlers.
 pub unsafe fn activate_storage_tracking(){crate::stream_dest::track();}
 
 // Use the prereserved window size when the title already selected one.
@@ -216,6 +218,63 @@ pub extern "system" fn readback_dest(item: *mut u8) -> u64 {
         let size = if bytes != 0 { bytes } else { plain_size(item.add(8)) };
         item.add(0x24).cast::<u32>().write_unaligned(size);
         u64::from(size)
+    }
+}
+
+// Reference item_block and copy/free adapters. The original routines still
+// own ordinary title destinations; only committed native blocks use this path.
+unsafe fn native_item_block(item:usize,resource:usize,layout:usize)->u64{
+    assert_ne!(layout,0,"missing readback layout");
+    unsafe{
+        let methods=(layout as *const usize).read_unaligned();
+        let size:extern "system" fn(usize)->u64=std::mem::transmute(((methods+56) as *const usize).read_unaligned());
+        let offset:extern "system" fn(usize,u32,u32,u32,u32)->u64=std::mem::transmute(((methods+16) as *const usize).read_unaligned());
+        let get=|at:usize|((item+at) as *const u32).read_unaligned();
+        let pitch=get(0x58);
+        let layout_size=size(layout)&0xffff_ffff;
+        assert_eq!(offset(layout,0,1,0,0),u64::from(pitch),"readback row layout mismatch");
+        let want=layout_size.max(u64::from(get(0x24))) as u32;
+        let block=victory_gpu::semantic_copyback::item_block(resource,get(0x40),get(0x44),pitch,want)
+            .expect("native item readback allocation");
+        ((item+0x50) as *mut u64).write_unaligned(block as u64);
+        ((item+0x18) as *mut u64).write_unaligned(block as u64);
+        ((item+0x24) as *mut u32).write_unaligned(layout_size as u32);
+        layout_size
+    }
+}
+
+pub fn native_readback()->Readback{
+    Readback{card_written:victory_gpu::semantic_copyback::card_written,item_block:native_item_block}
+}
+
+pub extern "system" fn item_copy(context:usize,item:usize)->u64{
+    let config=CONFIG.get().expect("pager configured before title");
+    unsafe{
+        let destination=((item+0x50) as *const usize).read_unaligned();
+        if !victory_gpu::semantic_copyback::owns(destination){
+            let original:extern "system" fn(usize,usize)->u64=std::mem::transmute(ITEM_COPY.load(Ordering::Acquire));
+            return original(context,item);
+        }
+        let mut list=((context+0x127c8) as *const usize).read_unaligned();
+        if list==0{
+            let begin:extern "system" fn(usize)->u64=std::mem::transmute(config.base+0x18_8430);
+            begin(context+0x12780);
+            list=((context+0x127c8) as *const usize).read_unaligned();
+        }
+        assert_eq!(victory_gpu::semantic_copyback::item_copy(list,destination),Ok(true),"native item copy");
+        0
+    }
+}
+
+pub extern "system" fn item_free(item:usize)->u64{
+    unsafe{
+        let destination=((item+0x50) as *const usize).read_unaligned();
+        if victory_gpu::semantic_copyback::item_free(destination){
+            ((item+0x50) as *mut usize).write_unaligned(0);
+            return 0;
+        }
+        let original:extern "system" fn(usize)->u64=std::mem::transmute(ITEM_FREE.load(Ordering::Acquire));
+        original(item)
     }
 }
 

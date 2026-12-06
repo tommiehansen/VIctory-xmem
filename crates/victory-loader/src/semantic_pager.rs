@@ -34,6 +34,8 @@ pub const SPAN_ENCODE: Site = Site { at: 0x4FF_D920, len: 5, hash: FOUR_SHORT_PU
 
 /// `xmem_readback_item_alloc_dest_q(item) -> size`, replaced together with
 /// the single-window pager; six pushes (r15, r14, rsi, rdi, rbp, rbx).
+pub const ITEM_COPY: Site = Site { at: 0x97_9650, len: 7, hash: "f48b142acdb1234e1c550077a016e853968d4467db77e305b1d67f9d336d5ef3", rip_relative: &[] };
+pub const ITEM_FREE: Site = Site { at: 0x1F7_9130, len: 5, hash: "688a4227070969424c75f0a25532a498f39eb0365a47f67325c97781706004ad", rip_relative: &[] };
 pub const READBACK_DEST: Site = Site { at: 0x97_99E0, len: 8, hash: "76d1e71ce9e45dedfb57764dcc4c5b9456790bbe482252c548f46052dfdee99a", rip_relative: &[] };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,13 +244,15 @@ pub const PIECES: Pieces = Pieces {
 };
 
 /// Every function site of the group, named (the patches are [`LOADS`]).
-pub fn sites() -> [(&'static str, &'static Site); 14] {
+pub fn sites() -> [(&'static str, &'static Site); 16] {
     [
         ("xmem_pager_init", &PAGER_INIT),
         ("xmem_pager_alloc_resource_map", &ALLOC_MAP),
         ("xmem_pager_free_resource_map", &FREE_MAP),
         ("xmem_pager_span_encode", &SPAN_ENCODE),
         ("xmem_readback_item_alloc_dest_q", &READBACK_DEST),
+        ("gctx_copy_from_texture_memory_q", &ITEM_COPY),
+        ("tex_readback_item_free_copy_dest_q", &ITEM_FREE),
         ("gbuf_create_resource", &CREATE),
         ("tex_lock", &LOCK),
         ("gctx_set_root_srv", &GRAPHICS_ROOT_VIEW),
@@ -265,7 +269,7 @@ pub fn sites() -> [(&'static str, &'static Site); 14] {
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Owner { Lifecycle, Root, Pager }
 
-/// The 14 function hooks have exactly one owner; 13 additional rewrites
+/// The 16 function hooks have exactly one owner; 13 additional rewrites
 /// belong to Pager. The shared lifecycle/root handlers need explicit
 /// integration, not a second detour of their entrypoints.
 pub fn owner(site:&Site)->Owner {
@@ -288,6 +292,8 @@ pub struct Handlers {
     pub free_map:Handler,
     pub span_encode:Handler,
     pub readback_dest:Handler,
+    pub item_copy:Handler,
+    pub item_free:Handler,
     pub graphics_root:Handler,
     pub compute_root:Handler,
     pub bvh_geometry:Handler,
@@ -298,10 +304,11 @@ pub struct Handlers {
 
 #[cfg(windows)]
 impl Handlers {
-    fn plan(&self)->[(&'static Site,&Handler);12] {
+    fn plan(&self)->[(&'static Site,&Handler);14] {
         [(&PAGER_INIT,&self.pager_init),(&ALLOC_MAP,&self.alloc_map),
             (&FREE_MAP,&self.free_map),(&SPAN_ENCODE,&self.span_encode),
             (&READBACK_DEST,&self.readback_dest),
+            (&ITEM_COPY,&self.item_copy),(&ITEM_FREE,&self.item_free),
             (&GRAPHICS_ROOT_VIEW,&self.graphics_root),(&COMPUTE_ROOT_VIEW,&self.compute_root),
             (&BVH_GEOMETRY,&self.bvh_geometry),(&UAV_ALIAS,&self.uav_alias),
             (&FILLS[0],&self.fills[0]),(&FILLS[1],&self.fills[1]),(&FILLS[2],&self.fills[2])]
@@ -309,7 +316,7 @@ impl Handlers {
 }
 
 /// Install the complete reference group together with the existing
-/// lifecycle and HeapFeed owners (53 unique sites). The caller must choose this instead
+/// lifecycle and HeapFeed owners (55 unique sites). The caller must choose this instead
 /// of separate lifecycle/root installation, before any title thread runs.
 /// # Safety
 /// All replacements implement the pinned ABI; no partially wired Pieces
@@ -336,7 +343,7 @@ pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
     unsafe{crate::heap_events::preflight(base,size)?;}
     crate::semantic_events::claim_install()?;
     crate::heap_events::claim_install()?;
-    let mut transaction=detour::Transaction::new(53);
+    let mut transaction=detour::Transaction::new(55);
     unsafe{crate::semantic_events::place_in(base,size,&mut transaction)?;}
     for (site,h) in extra{
         unsafe{transaction.place(base,size,site,h.address,h.original)?;}
@@ -355,12 +362,12 @@ mod tests {
     fn overlap(a:usize,n:usize,b:usize,m:usize)->bool {a<b+m && b<a+n}
 
     #[test]
-    fn all_53_sites_including_cache_leaf_and_readback_are_disjoint(){
+    fn all_55_sites_including_cache_leaf_and_readback_are_disjoint(){
         let mut ranges:Vec<_>=crate::semantic_events::sites().iter().map(|s|(s.at,s.len)).collect();
         ranges.extend(sites().iter().filter(|(_,s)|owner(s)!=Owner::Lifecycle).map(|(_,s)|(s.at,s.len)));
         ranges.extend(LOADS.iter().map(|p|(p.at,p.len)));
         ranges.extend(crate::heap_events::ranges());
-        assert_eq!(ranges.len(),53);
+        assert_eq!(ranges.len(),55);
         ranges.sort_unstable();
         for pair in ranges.windows(2){assert!(pair[0].0+pair[0].1<=pair[1].0,"overlap: {pair:?}");}
     }
@@ -376,7 +383,7 @@ mod tests {
     #[test]
     fn reference_sites_have_one_owner_and_disjoint_rewrites() {
         let functions=sites();
-        assert_eq!(functions.len()+LOADS.len(),27);
+        assert_eq!(functions.len()+LOADS.len(),29);
         assert_eq!(functions.iter().filter(|(_,s)|owner(s)==Owner::Lifecycle).count(),2);
         assert_eq!(functions.iter().filter(|(_,s)|owner(s)==Owner::Root).count(),2);
         for (i,(name,site)) in functions.iter().enumerate() {

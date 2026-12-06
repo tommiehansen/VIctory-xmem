@@ -93,6 +93,8 @@ mod pull;
 mod residency;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+pub mod semantic_copyback;
 pub mod semantic_memory;
 pub mod semantic_pager;
 pub(crate) mod semantic_pieces;
