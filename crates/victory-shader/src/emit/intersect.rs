@@ -586,7 +586,7 @@ impl<'a> Lower<'a> {
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
-        let fast = super::lower::native_fixed_active();
+        let fast = super::native_fixed_active();
         let none = self.s.m.i32(bvh::NONE);
         // All four sentinel pointers imply a miss, irrespective of bounds or ray.
         let empty_join = if fast {
