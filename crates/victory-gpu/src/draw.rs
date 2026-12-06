@@ -6035,11 +6035,26 @@ impl State {
                 (bounded, 0)
             }
         };
+        // host_signature above has exactly one draw/mesh/dispatch argument
+        // and no root arguments. The selected PSO may therefore have its
+        // own root signature without interpreting any indirect data anew.
+        static INDIRECT_ABI:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let native_indirect=*INDIRECT_ABI.get_or_init(||
+            std::env::var("VICTORY_NATIVE_INDIRECT_ABI").as_deref()==Ok("1"));
+        let compute_variant=if native_indirect && kind==DISPATCH {
+            crate::pipeline::host_pipeline_for_native_raw(self.pipeline as This)
+                .and_then(|v|self.native_raw_bindings(list,v,true).map(|b|(v,b)))
+        }else{None};
         let ran = match kind {
-            DRAW | INDEXED => self.prepare_for(list, kind == INDEXED,false,false),
-            MESH => self.prepare_for(list, false, true,false),
+            DRAW | INDEXED => self.prepare_for(list, kind == INDEXED,false,native_indirect),
+            MESH => self.prepare_for(list, false,true,native_indirect),
             DISPATCH => {
-                self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true))
+                let bind=|state:&mut Self|{
+                    if let Some((v,b))=&compute_variant
+                        && state.bind_native(list,v,true,b){return true;}
+                    state.bind(list,p,true)
+                };
+                bind(self) && (!self.planes_due(list) || bind(self))
             }
             _ => false,
         };
@@ -6047,6 +6062,16 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // Attribute the execution and post-dispatch handling to the PSO
+        // that actually bound, not to an alternate that refused admission.
+        let p=if native_indirect{
+            let alternate=if kind==DISPATCH {
+                compute_variant.as_ref().map(|(v,_)|*v)
+            }else{
+                crate::pipeline::host_pipeline_for_native_graphics(self.pipeline as This,&self.native_targets)
+            };
+            alternate.filter(|v|v.pso.as_raw() as usize==self.host_pipeline).unwrap_or(p)
+        }else{p};
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(
