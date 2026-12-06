@@ -54,7 +54,8 @@ int main(int argc,char **argv){
         unsigned n=sizes[si],reps=pr==217?64:32;uint64_t elapsed=0,ingest=0,flush=0,total_lookups=0,total_writes=0,total_pages=0,total_ranges=0;
         for(unsigned rep=0;rep<reps;rep++){
             struct radv_amdgpu_um u={0};struct radv_amdgpu_winsys ws={0};struct radv_amdgpu_winsys_bo a={.id=1},b={.id=2};
-            init(&u,&a,n);
+            unsigned pages=pr==222?2*n:n;
+            init(&u,&a,pages);
             lookups=writes=copied_pages=emitted=0;
             uint32_t seed=0x9e3779b9u+rep;
             unsigned order[1024];for(unsigned i=0;i<n;i++)order[i]=i;
@@ -67,11 +68,11 @@ int main(int argc,char **argv){
                 if(c==4){radv_amdgpu_um_blank(&ws,&u,4096,(uint64_t)(n-1)*4096);radv_amdgpu_um_show(&ws,&u,0,(uint64_t)n*4096,&a,0);}
                 elapsed+=now()-t;
             }else{
-                for(unsigned p=0;p<n;p++)insert(&u.aliases,&b,p,1,(uint64_t)p*4096,false);
+                for(unsigned p=0;p<pages;p++)insert(&u.aliases,&b,p,1,(uint64_t)p*4096,false);
                 struct radv_amdgpu_um_range input[1024];
                 for(unsigned i=0;i<n;i++){
                     unsigned p=c==1?n-1-i:order[i];if(c==4&&i%8==7)p=i-3;
-                    unsigned start=c==3?p/2:p,end=start+(c==3?3:1);if(end>n)end=n;
+                    unsigned start=c==3?(p/4)*8+(p%4):p*2,end=start+(c==3?2:1);if(end>pages)end=pages;
                     input[i]=(struct radv_amdgpu_um_range){(uint64_t)start*4096,(uint64_t)end*4096};
                     for(unsigned k=start;k<end;k++){touched[k]=1;expected[k]=((uint64_t)b.id<<48)|((uint64_t)k*4096);}
                 }
@@ -80,10 +81,10 @@ int main(int argc,char **argv){
                 radv_amdgpu_um_flush_locked(&ws,&u);uint64_t e=now();
                 ingest+=m-t;flush+=e-m;elapsed+=e-t;CHECK(!u.dirty_count);
 #ifdef CENSUS
-                unsigned p=0,j=0;while(p<n){while(p<n&&!touched[p])p++;if(p==n)break;unsigned first=p;while(p<n&&touched[p])p++;CHECK(j<emitted&&intervals[j].start==(uint64_t)first*4096&&intervals[j].end==(uint64_t)p*4096);j++;}CHECK(j==emitted);
+                unsigned p=0,j=0;while(p<pages){while(p<pages&&!touched[p])p++;if(p==pages)break;unsigned first=p;while(p<pages&&touched[p])p++;CHECK(j<emitted&&intervals[j].start==(uint64_t)first*4096&&intervals[j].end==(uint64_t)p*4096);j++;}CHECK(j==emitted);
 #endif
             }
-            oracle(&u,n,&a,&b);
+            oracle(&u,pages,&a,&b);
             total_lookups+=lookups;total_writes+=writes;total_pages+=copied_pages;total_ranges+=emitted;
             clear(&u.aliases,false);clear(&u.shown,true);free(u.dirty);CHECK(!a.um_shown&&!b.um_shown);
         }
