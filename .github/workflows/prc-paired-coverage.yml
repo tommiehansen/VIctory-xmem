@@ -30,7 +30,7 @@ jobs:
   compare:
     needs: discover
     if: needs.discover.outputs.count != '0'
-    name: compare #${{ matrix.pr }} ${{ matrix.mode }} ${{ matrix.key }}
+    name: 'compare #${{ matrix.pr }} ${{ matrix.mode }} ${{ matrix.key }}'
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -119,7 +119,7 @@ jobs:
                   assert data[phase]["compatible"] is True
               assert data["quick"]["base_sha"] == data["standard"]["base_sha"]
               assert data["standard"]["rounds"] >= 8 and data["standard"]["interleaved"] is True
-              summary.write("\nGeneric workload coverage is not native activation evidence.\n")
+              summary.write("\nPaired time change: negative = faster, positive = slower. Generic workload coverage is not native activation evidence.\n")
               coverage = data["standard"].get("coverage", {})
               summary.write(f"Coverage classification: {coverage.get('status', 'unknown')}. A completed generic route does not satisfy a native activation or optimization-specific gate.\n")
           PY
