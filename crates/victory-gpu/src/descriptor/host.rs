@@ -1405,7 +1405,11 @@ impl TextureQueue {
 
     #[inline]
     fn scan_impl<const SLOT_ORDER: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        if self.slots.len() >= 1024
+        let slots = self.slots.len();
+        if slots == 0 {
+            return (Due::default(), [0; 7]);
+        }
+        if slots >= 1024
             && self.by_due.last().is_some_and(|&(due, _)| due <= frame)
         {
             return self.scan_all_due(frame, collect);
@@ -1501,6 +1505,48 @@ fn stream_hardened_all_due_matches_indexed_after_mutations() {
     for frame in [200, 201, 202, 203, u64::MAX] {
         for collect in [false, true] {
             assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_hardened_rolling_generations_match_legacy() {
+    let mut q = TextureQueue::default();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for slot in 0..12000u32 {
+        q.written(slot, 1, 1 + next(4), false);
+    }
+    for frame in 5..69u64 {
+        for _ in 0..96 {
+            let slot = next(14000) as u32;
+            let write = q.slots.get(&slot).map_or(0, |w| w.write);
+            match next(10) {
+                0 => q.written(slot, frame, frame + next(4), false),
+                1 => q.later(slot, write, frame, 1 + next(8)),
+                2 => q.hold(slot, write),
+                3 => q.partly(slot, write, frame + next(4), 4096),
+                4 => q.recheck(slot, write, frame + next(8), (4096,4096),17,1,frame,None),
+                5 => q.done(slot, write),
+                6 => { q.changed(slot, frame, frame + next(3)); q.done(slot, write); }
+                7 => q.wake(frame, next(2)==0, &[(slot, write + next(2))]),
+                8 if next(8)==0 => { q.room(frame); }
+                _ => {},
+            }
+        }
+        assert_eq!(q.by_due.len(), q.slots.len());
+        assert_eq!(q.kinds.iter().sum::<u64>(), q.slots.len() as u64);
+        for max in [0, 1, 64, 4096, 65536] {
+            let (old, old_counts) = q.scan_indexed(frame, max != 0);
+            let (new, new_counts) = q.scan_for_order(frame, max != 0);
+            assert_eq!(new_counts, old_counts);
+            assert_eq!(TextureQueue::ordered_due(new,max,frame), TextureQueue::in_order(old,max,frame), "frame={frame} max={max}");
         }
     }
 }
@@ -2336,6 +2382,9 @@ impl HostHeap {
     ) -> (Vec<(u32, u64)>, [u64; 7]) {
         let (due, census, mut priority) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            if textures.slots.is_empty() {
+                return (Vec::new(), [0; 7]);
+            }
             let priority: Vec<_> = wanted
                 .iter()
                 .filter_map(|&(slot, stamp)| {
