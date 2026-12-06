@@ -95,7 +95,7 @@ pub(crate) struct Book {
 impl Book {
     pub(crate) fn new(base:u64,slots:u32)->Option<Self> {
         let end=base.checked_add(u64::from(slots).checked_mul(LARGE)?)?;
-        if base==0 || !base.is_multiple_of(LARGE) || slots==0 || end>1u64<<40 {return None;}
+        if base==0 || !base.is_multiple_of(UNIT) || slots==0 || end>1u64<<40 {return None;}
         Some(Self{base,slots,free:BTreeMap::new(),live:BTreeMap::new(),resting:Vec::new()})
     }
 
@@ -337,6 +337,16 @@ mod tests {
 
     fn version(r:&mut Registry,object:usize,at:usize,len:usize)->Version {
         r.allocate(object,Span::new(at,len).unwrap(),true,true).unwrap()
+    }
+
+    #[test]
+    fn slot_addresses_need_cbv_alignment_not_large_buffer_alignment() {
+        let mut r=Registry::default();
+        let v=version(&mut r,1,0x10000,256);
+        let mut b=Book::new(BASE+65536,1).unwrap();
+        assert!(b.add_buffer(0));
+        assert_eq!(b.reserve(&r,v).unwrap().address,BASE+65536+PAD);
+        assert!(Book::new(BASE+1,1).is_none());
     }
 
     #[test]

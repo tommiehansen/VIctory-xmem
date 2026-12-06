@@ -4696,11 +4696,21 @@ impl Host {
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes:
-        // per copy, the span of its refreshed ranges.
-        {
+        // per copy, the span of its refreshed ranges. An exclusively native
+        // semantic consumer with no legacy CPU preparation needs neither a
+        // global write-watch asking nor an empty refresh-front pass.
+        let skip_empty_prep={
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut native=false;
+            let mut legacy=false;
             for list in runs {
-                for step in &list.deferred().copies {
+                let d=list.deferred();
+                native |= d.semantic_uses || d.piece_leases.is_some();
+                legacy |= !d.copies.is_empty() || !d.placed_views.is_empty()
+                    || !d.placed_view_copies.is_empty();
+                #[cfg(feature="diagnostics")]
+                {legacy |= !d.semantic_audit_reads.is_empty();}
+                for step in &d.copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
                     {
@@ -4715,16 +4725,31 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[split::FIND].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            let skip=native && !legacy;
+            if skip {
+                debug_assert!(ranges.is_empty());
+                // Preserve the boundary: no previous asking may stand.
+                crate::watch::ask_once_end();
+                #[cfg(test)]
+                DR15_EMPTY_PREP_SKIPPED.fetch_add(1,Ordering::Relaxed);
+            }else{
+                crate::watch::ask_once(&ranges);
+            }
             #[cfg(feature = "diagnostics")]
             split.part(split::ASK);
-        }
+            skip
+        };
         // What flights in the air may write.
         let air = line().written.clone();
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
-        batch.refresh_front(runs);
+        if skip_empty_prep {
+            // No Step or late placed view can supply a refresh.
+            batch.front=true;
+        }else{
+            batch.refresh_front(runs);
+        }
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
         let mut piece_uses=false;
@@ -4760,7 +4785,7 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
-        crate::watch::ask_once_end();
+        if !skip_empty_prep {crate::watch::ask_once_end();}
         #[cfg(feature = "diagnostics")]
         split.part(split::STEPS);
         #[cfg(feature = "diagnostics")]
@@ -6816,6 +6841,9 @@ impl HostList {
         uploads
     }
 }
+
+#[cfg(test)]
+static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {

@@ -346,6 +346,7 @@ fn dr15_submission_replay_exact() {
         send::STAGED_BYTES.store(0,Ordering::Relaxed);
         super::SUBMISSION_US[0].store(0,Ordering::Relaxed);
         super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
+        super::DR15_EMPTY_PREP_SKIPPED.store(0,Ordering::Relaxed);
         let begin=std::time::Instant::now();
         for (at,len) in ranges {
             let value=(frame+64) as u8;
@@ -373,6 +374,8 @@ fn dr15_submission_replay_exact() {
         // CardPlan/event preparation, queue execution and consumer fence.
         host.execute(&[&list]);
         let wall_ns=begin.elapsed().as_nanos() as u64;
+        assert_eq!(super::DR15_EMPTY_PREP_SKIPPED.swap(0,Ordering::Relaxed),u64::from(semantic),
+            "only native-only semantic submissions omit the empty watch/refresh plan");
         let prep_us=super::SUBMISSION_US[0].swap(0,Ordering::Relaxed);
         let gpu_interval_us=super::SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
