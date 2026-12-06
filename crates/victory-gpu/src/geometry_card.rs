@@ -70,7 +70,7 @@
 //! copies ended, buffers refused for want of room and for size, aliases
 //! pointed at a copy, locks of copied buffers.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -255,6 +255,61 @@ const ALIASED: usize = 5;
 const LOCKED: usize = 6;
 const MADE_AGAIN: usize = 7;
 
+// Track all open/closed/replayable recordings, including those not yet
+// submitted. HostList reset/recycle is after its last submission fence.
+#[derive(Default)]
+struct Recordings {
+    next: u64,
+    active: BTreeSet<u64>,
+}
+impl Recordings {
+    fn open(&mut self) -> u64 {
+        self.next = self.next.checked_add(1).expect("recording generation exhausted");
+        self.active.insert(self.next);
+        self.next
+    }
+    fn safe(&self, through: u64) -> bool {
+        self.active.first().is_none_or(|&old| old > through)
+    }
+}
+static RECORDINGS: Mutex<Recordings> = Mutex::new(Recordings { next:0,active:BTreeSet::new() });
+fn recordings() -> std::sync::MutexGuard<'static,Recordings> {
+    RECORDINGS.lock().unwrap_or_else(|e|e.into_inner())
+}
+fn fence_retire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| asked().is_some()
+        && std::env::var("VICTORY_GEOMETRY_FENCE_RETIRE").as_deref()==Ok("1"))
+}
+pub(crate) struct Recording(u64);
+impl Recording {
+    pub(crate) fn begin() -> Option<Self> {
+        fence_retire().then(|| Self(recordings().open()))
+    }
+}
+impl Drop for Recording {
+    fn drop(&mut self) { recordings().active.remove(&self.0); }
+}
+
+struct Resting {
+    frame: u64,
+    when: Instant,
+    region: u32,
+    first: u32,
+    units: u32,
+    through: Option<u64>,
+}
+impl Resting {
+    fn ready(&self, frame:u64, now:Instant, oldest:Option<u64>) -> bool {
+        if let Some(through)=self.through {
+            oldest.is_none_or(|old|old>through)
+        } else {
+            frame.saturating_sub(self.frame)>=REST_FRAMES
+                && now.saturating_duration_since(self.when)>=REST
+        }
+    }
+}
+
 struct Region {
     at: usize,
     /// Free units: first unit -> units, apart.
@@ -291,6 +346,7 @@ struct Held {
     /// their length.
     offset: usize,
     len: usize,
+    aliased: bool,
 }
 
 impl Held {
@@ -309,7 +365,8 @@ struct State {
     /// The longest system range alive (bounds the search by range).
     longest: usize,
     /// Ended copies' space: (frame, when, region, first unit, units).
-    resting: VecDeque<(u64, Instant, u32, u32, u32)>,
+    resting: VecDeque<Resting>,
+    alias_quarantine_bytes: u64,
     /// No more regions can be made (the cap, or the card's room).
     full: bool,
     live_bytes: u64,
@@ -392,13 +449,13 @@ impl State {
     /// What rested long enough is free again.
     fn settle(&mut self) {
         let frame = crate::frame::current();
-        while let Some(&(f, when, region, first, units)) = self.resting.front() {
-            if frame < f + REST_FRAMES || when.elapsed() < REST {
-                break;
-            }
-            self.resting.pop_front();
-            if let Some(r) = self.regions.get_mut(region as usize) {
-                r.give(first, units);
+        let now=Instant::now();
+        let oldest=if fence_retire() { recordings().active.first().copied() } else {None};
+        while let Some(entry)=self.resting.front() {
+            if !entry.ready(frame,now,oldest) { break; }
+            let entry=self.resting.pop_front().unwrap();
+            if let Some(r)=self.regions.get_mut(entry.region as usize) {
+                r.give(entry.first,entry.units);
             }
         }
     }
@@ -455,13 +512,17 @@ impl State {
             return false;
         };
         self.by_offset.remove(&(copy.offset, object));
-        self.resting.push_back((
-            crate::frame::current(),
-            Instant::now(),
-            copy.region,
-            copy.first,
-            copy.units,
-        ));
+        if fence_retire() && copy.aliased {
+            // Alias destruction is not tracked by the title hook. Never
+            // recycle this generation on a guessed date; the cap still holds.
+            self.alias_quarantine_bytes += u64::from(copy.units)*UNIT as u64;
+        } else {
+            self.resting.push_back(Resting {
+                frame:crate::frame::current(),when:Instant::now(),
+                region:copy.region,first:copy.first,units:copy.units,
+                through:fence_retire().then(|| recordings().next),
+            });
+        }
         self.live_bytes -= copy.len as u64;
         ALIVE.fetch_sub(1, Relaxed);
         STATS[ENDED].fetch_add(1, Relaxed);
@@ -532,6 +593,7 @@ unsafe fn created(buf: usize) {
             units,
             offset,
             len,
+            aliased:false,
         };
         let at = held.address(&s.regions);
         s.by_offset.insert((offset, buf), offset + len);
@@ -585,7 +647,15 @@ extern "system" fn alias(slot: usize, key: u64, source: usize) -> u64 {
         unsafe { std::mem::transmute(trampoline(ALIAS)) };
     // SAFETY: the source the title passed: +0x10 its buffer object or null.
     let buffer = unsafe { get::<usize>(source + 0x10) };
-    let Some(copy) = (buffer != 0).then(|| copy_of(buffer)).flatten() else {
+    let copy = if buffer!=0 && fence_retire() {
+        let mut guard=state();
+        guard.as_mut().and_then(|s|{
+            let c=s.by_object.get_mut(&buffer)?;
+            c.aliased=true;
+            Some(c.address(&s.regions))
+        })
+    } else { (buffer != 0).then(|| copy_of(buffer)).flatten() };
+    let Some(copy) = copy else {
         return original(slot, key, source);
     };
     STATS[ALIASED].fetch_add(1, Relaxed);
@@ -857,6 +927,8 @@ pub(crate) fn line() {
                 largest,
             )
         });
+    let active_recordings=recordings().active.len();
+    let alias_quarantine_mb=state().as_ref().map_or(0,|s|s.alias_quarantine_bytes>>20);
     let s = |i: usize| STATS[i].load(Relaxed);
     tracing::info!(
         target: "stats",
@@ -867,6 +939,9 @@ pub(crate) fn line() {
         regions_mb = regions * REGION >> 20,
         ended = s(ENDED),
         resting,
+        fence_retire = fence_retire(),
+        active_recordings,
+        alias_quarantine_mb,
         free_mb = free_units * UNIT as u64 >> 20,
         largest_free_kb = u64::from(largest_units) * UNIT as u64 >> 10,
         refused_room = s(NO_ROOM),
@@ -882,6 +957,26 @@ pub(crate) fn line() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_requires_every_older_recording_not_just_elapsed_time() {
+        let mut active=Recordings::default();
+        let a=active.open();
+        let b=active.open();
+        let now=Instant::now();
+        let retired=Resting {frame:1,when:now,region:0,first:0,units:4,through:Some(active.next)};
+        let c=active.open();
+        assert!(!retired.ready(100000,now+Duration::from_secs(60),active.active.first().copied()));
+        active.active.remove(&b);
+        assert!(!retired.ready(100000,now+Duration::from_secs(60),active.active.first().copied()));
+        active.active.remove(&a);
+        assert!(active.safe(b));
+        assert!(retired.ready(1,now,active.active.first().copied()));
+        assert!(active.active.contains(&c));
+        let old=Resting {through:None,..retired};
+        assert!(!old.ready(5,now,Some(c)));
+        assert!(old.ready(5,now+REST,Some(c)));
+    }
 
     #[test]
     fn free_units_join_and_split() {

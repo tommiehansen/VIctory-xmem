@@ -163,3 +163,8 @@ mentioned in its header. Diagnostics settings are listed under
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
+
+
+### Streamed geometry fence retirement (experimental)
+
+`VICTORY_GEOMETRY_FENCE_RETIRE=1` with `VICTORY_GEOMETRY_ON_CARD=1` replaces the 4-frame/500ms allocator reuse gate with command recording generations retained until reset/retirement. Unknown-lifetime aliased generations remain quarantined within the same cap; exhaustion falls back to original system-memory geometry. Compare against identical #611 without the flag. This is intentionally conservative and may reduce arena utilization when old recordings persist. No claim of title alias destruction tracking or physical performance until measured.

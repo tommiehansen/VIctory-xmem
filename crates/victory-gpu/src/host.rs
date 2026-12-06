@@ -1181,6 +1181,7 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
+    geometry_recording: Mutex<Option<crate::geometry_card::Recording>>,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -3966,6 +3967,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
+                geometry_recording: Mutex::new(crate::geometry_card::Recording::begin()),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -5114,6 +5116,15 @@ impl HostList {
         );
     }
 
+    pub(crate) fn geometry_idle(&self) {
+        self.geometry_recording.lock().unwrap_or_else(|e|e.into_inner()).take();
+    }
+
+    pub(crate) fn geometry_active(&self) {
+        let mut lease=self.geometry_recording.lock().unwrap_or_else(|e|e.into_inner());
+        if lease.is_none() { *lease=crate::geometry_card::Recording::begin(); }
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -5176,6 +5187,9 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        // Replace the old recording only after the actual command reset.
+        self.geometry_idle();
+        self.geometry_active();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(
             crate::copystat::C::ResetNs,

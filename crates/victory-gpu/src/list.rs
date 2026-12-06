@@ -250,7 +250,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _, _)) => Some(list),
+        Some(Idle(list, _, _)) => { list.geometry_active(); Some(list) },
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -297,6 +297,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
+        host.geometry_idle();
         let bytes = host.scratch_kept();
         // Idle lists are kept with the command memory they hold
         // (`crate::host::keep_host_buffers`), but past the card's budget.
