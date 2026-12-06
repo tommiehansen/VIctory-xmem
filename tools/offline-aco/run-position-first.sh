@@ -31,7 +31,13 @@ for case in visible culled; do
       for wave in 32 64; do
         for mode in 0 1 2; do
           stem="$out/$case-w$guest-$mode"
-          env LD_PRELOAD="$shim" AMDGPU_GPU_ID="$target" VK_DRIVER_FILES="$out/icd.json" MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats timeout 90 "$out/compile" "$stem.spv" 0 "$wave" "${target^^}" "$out/pixel.spv" 2>&1 | tee "$stem-$target-$wave.log"
+          layout="$stem.layout"
+          push=$(python3 tools/offline-aco/reflect-layout.py "$stem.spvasm" "$out/pixel.spvasm" "$layout")
+          if ! env ACO_LAYOUT="$layout" ACO_PUSH_BYTES="$push" LD_PRELOAD="$shim" AMDGPU_GPU_ID="$target" VK_DRIVER_FILES="$out/icd.json" MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats timeout 90 "$out/compile" "$stem.spv" 0 "$wave" "${target^^}" "$out/pixel.spv" 2>&1 | tee "$stem-$target-$wave.log"; then
+            command -v gdb || dnf install -y gdb
+            timeout 120 gdb -batch -ex "set environment ACO_LAYOUT $layout" -ex "set environment ACO_PUSH_BYTES $push" -ex "set environment LD_PRELOAD $shim" -ex "set environment AMDGPU_GPU_ID $target" -ex "set environment VK_DRIVER_FILES $out/icd.json" -ex "set environment MESA_SHADER_CACHE_DISABLE true" -ex run -ex "thread apply all bt full" --args "$out/compile" "$stem.spv" 0 "$wave" "${target^^}" "$out/pixel.spv" > "$stem-$target-$wave.backtrace.txt" 2>&1 || true
+            exit 1
+          fi
           grep -qx ACO_COMPILE_ONLY_OK "$stem-$target-$wave.log"
         done
       done
