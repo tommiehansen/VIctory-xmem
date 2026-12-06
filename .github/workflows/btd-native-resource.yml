@@ -38,6 +38,8 @@ jobs:
           test "$(grep -c DR12_ABI_GPU_EXACT abi.log)" = 6
           cargo test --locked -p victory-shader --lib native_structured_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-structured.log
           test "$(grep -c 'DR12_ABI_GPU_EXACT structured=true' abi-structured.log)" = 6
+          cargo test --locked -p victory-shader --lib native_wide_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-wide.log
+          test "$(grep -c DR12_ABI_GPU_EXACT abi-wide.log)" = 18
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -45,5 +47,6 @@ jobs:
           path: |
             abi.log
             abi-structured.log
+            abi-wide.log
             abi-prepared.log
             abi-export/

@@ -12259,8 +12259,9 @@ impl<'a> Lower<'a> {
         true
     }
 
-    // Only fixed table descriptors and aligned single-dword SRV reads.
-    // Structured indices lower to aligned byte offsets; no numeric descriptor
+    // Only fixed table descriptors and aligned dword SRV reads.
+    // Structured indices lower to aligned byte offsets for single dwords.
+    // Wide reads use a whole-access bounds check; no numeric descriptor
     // consumers, arbitrary byte offsets, stores or mixed descriptor sources.
     fn native_fixed_descriptor(&self, load: Site) -> Option<(u8, u32)> {
         if !NATIVE_FIXED.get() || super::shader::records() == 0
@@ -12292,12 +12293,14 @@ impl<'a> Lower<'a> {
             let consumer = &self.x.p.blocks[d.site.0].insts[d.site.1];
             if d.role != Role::Resource
                 || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
-                || consumer.name() != "buffer_load_dword"
+                || !matches!(consumer.name(), "buffer_load_dword" | "buffer_load_dwordx2"
+                    | "buffer_load_dwordx3" | "buffer_load_dwordx4")
                 || !matches!(&consumer.fields, Fields::Buffer {
                     idxen, offen: false, format: None, lds: false, tfe: false,
                     soffset: Operand::Const(128) | Operand::Scalar { code: NULL, .. },
                     offset, ..
-                } if *offset % 4 == 0 && (!*idxen || used.stride >= 4))
+                } if *offset % 4 == 0 && (!*idxen || used.stride >= 4
+                    && consumer.name() == "buffer_load_dword"))
             { return None; }
             sites.insert(d.site);
         }
@@ -12944,6 +12947,23 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.cmp(c, pred::IULT, end, len);
         let outside = self.s.m.i32(0xFFFF_FFF0);
         self.s.m.select(c, inside, at, outside)
+    }
+
+    /// A native bounded view returns zero for individual out-of-range dwords.
+    /// The original by-address path rejects the entire wide access. Keep
+    /// that behavior using the native byte extent, without record reconstruction.
+    fn native_wide_at(&mut self, h: V, off: V, bytes: u32) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let len = self.s.m.extract(c, d, 0);
+        let reach = self.s.m.i32(bytes - 1);
+        let end = self.s.m.bin(c, Bin::Add, off, reach);
+        let inside = self.s.m.cmp(c, pred::IULT, end, len);
+        let outside = self.s.m.i32(0xFFFF_FFF0);
+        self.s.m.select(c, inside, off, outside)
     }
 
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
@@ -18433,7 +18453,12 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    let off = self.at(h, off, 4 * count);
+                    let off = if count > 1 && !uav
+                        && matches!(src, Source::Loaded { load, first: 0 }
+                            if self.native_fixed_descriptor(*load).is_some())
+                    {
+                        self.native_wide_at(h, off, 4 * count)
+                    } else { self.at(h, off, 4 * count) };
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -21349,7 +21374,26 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn native_wide_compute_exact() {
+        for width in 2..=4 { native_fixed_compute_fixture_width(true, false, width); }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn native_wide_compute_export() {
+        for width in 2..=4 { native_fixed_compute_fixture_width(false, false, width); }
+    }
+
+    #[cfg(windows)]
     fn native_fixed_compute_fixture(execute: bool, structured: bool) {
+        native_fixed_compute_fixture_width(execute, structured, 1);
+    }
+
+    #[cfg(windows)]
+    fn native_fixed_compute_fixture_width(execute: bool, structured: bool, width: u32) {
         use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
             shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
                 CARRY_RANGES_HERE, record_range_words}};
@@ -21362,20 +21406,21 @@ mod tests {
         if let Some(dir)=&out { std::fs::create_dir_all(dir).unwrap(); }
         RECORDS_HERE.set(Some(1));
         CARRY_RANGES_HERE.set(Some(true));
-        for offset in [0u32,4,8] {
+        let offsets = if width == 1 { [0u32,4,8] } else { [0,12,16] };
+        for offset in offsets {
         let mut words = vec![
             0xBE820300, 0xBE830380, // s[2:3] input table
             0xBE840301, 0xBE850380, // s[4:5] output table
             0xF4080201, 0xFA000000, // s[8:11] input descriptor
             0xF4080402, 0xFA000000, // s[16:19] output descriptor
             0xBF8CC07F,
-            0xE0300000 | offset | (u32::from(structured) << 13), 0x80020200,
+            0xE0300000 | ((width-1) << 18) | offset | (u32::from(structured) << 13), 0x80020200,
             0xBF8C0F70,
         ];
         if structured {
             words.extend([0x34060082, 0xE0701000, 0x80040203]); // lane * 4; indexed output
         } else {
-            words.extend([0xE0700000, 0x80040200]);
+            words.extend([0xE0700000 | ((width-1) << 18), 0x80040200]);
         }
         words.push(S_ENDPGM);
         let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
@@ -21401,7 +21446,8 @@ mod tests {
                 };
                 validator.validate(&mut shader.dxil).unwrap();
                 if let Some(dir)=&out {
-                    let stem = if structured { "abi-structured" } else { "abi" };
+                    let stem = if width > 1 { format!("abi-wide{width}") }
+                        else if structured { "abi-structured".to_owned() } else { "abi".to_owned() };
                     std::fs::write(dir.join(format!("{stem}-{offset}-{mode}.dxil")),&shader.dxil).unwrap();
                     std::fs::write(dir.join(format!("{stem}-{offset}-{mode}.words")),shader.user_data_dwords().to_string()).unwrap();
                 }
@@ -21417,26 +21463,33 @@ mod tests {
                         _=>panic!("unexpected ABI root {u:?}"),
                     };
                 }
-                for data in [[0x12345678,0xdeadbeef],[0x89abcdef,0x01020304]] {
-                    let mut records=vec![0u32;18];
-                    for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,8),(u64::from(RECORDS_SPACE),lanes*4)].into_iter().enumerate() {
+                for pattern in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
+                    [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
+                    let data = &pattern[..if width == 1 { 2 } else { 4 }];
+                    let mut records=vec![0u32;16+data.len()];
+                    for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,data.len() as u32*4),
+                        (u64::from(RECORDS_SPACE),lanes*width*4)].into_iter().enumerate() {
                         let key=(n as u32+7,11);
                         let (tail,high)=record_range_words(key.0,key.1,address,len);
                         records[n*8..n*8+4].copy_from_slice(&[RECORD_TAG,key.0,key.1,(1<<31)|high]);
                         records[n*8+4..n*8+8].copy_from_slice(&tail);
                     }
-                    records[16..18].copy_from_slice(&data);
+                    records[16..].copy_from_slice(data);
                     let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
-                    views[0]=View::Buffer{data:&data,stride:Stride::Raw};
+                    views[0]=View::Buffer{data,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
-                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes*width);
                     let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
                         views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
-                    let expected: Vec<u32> = (0..lanes).map(|lane|
-                        data.get((offset/4+lane) as usize).copied().unwrap_or(0)).collect();
-                    assert_eq!(got,vec![expected], "structured={structured} offset={offset} mode={mode}");
+                    let expected: Vec<u32> = if width == 1 {
+                        (0..lanes).map(|lane| data.get((offset/4+lane) as usize).copied().unwrap_or(0)).collect()
+                    } else {
+                        data.get((offset/4) as usize..(offset/4+width) as usize)
+                            .map_or_else(|| vec![0; width as usize], |v| v.to_vec())
+                    };
+                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode}");
                 }
-                println!("DR12_ABI_GPU_EXACT structured={structured} offset={offset} mode={mode}");
+                println!("DR12_ABI_GPU_EXACT structured={structured} width={width} offset={offset} mode={mode}");
             }
         }
         CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);

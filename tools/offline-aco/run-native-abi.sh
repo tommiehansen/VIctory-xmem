@@ -8,8 +8,9 @@ import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
 new="$(dirname "$(find position-input/new -name abi-0-0.dxil -print -quit)")"
-for family in abi abi-structured; do
-for offset in 0 4 8; do
+for family in abi abi-structured abi-wide2 abi-wide3 abi-wide4; do
+if [[ "$family" == abi-wide* ]]; then offsets=(0 12 16); else offsets=(0 4 8); fi
+for offset in "${offsets[@]}"; do
   for mode in 0 1; do
     stem="$out/$family-$offset-$mode"
     cp "$new/$family-$offset-$mode.dxil" "$stem.dxil"
@@ -54,7 +55,7 @@ for f in sorted(out.glob('abi-*-*-*-*.log')):
         family,offset,mode,target,wave=f.stem.rsplit('-',4)
         assert f'wave={wave} ' in groups[i]
         rows.append(dict(family=family,offset=offset,mode=mode,target=target,requested_wave=wave,stats=stats))
-assert len(rows)==72 and len({(r['family'],r['offset'],r['mode'],r['target'],r['requested_wave']) for r in rows})==72
+assert len(rows)==180 and len({(r['family'],r['offset'],r['mode'],r['target'],r['requested_wave']) for r in rows})==180
 for r in rows: print('RESOURCE_ABI_ACO '+json.dumps(r,separators=(',',':')))
 (out/'resource-abi-stats.json').write_text(json.dumps(rows,indent=2))
 print('RESOURCE_ABI_COMPILE_ONLY',len(rows))
