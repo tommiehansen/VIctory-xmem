@@ -72,7 +72,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Relaxed,Acquire,Release}};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Memory::{
@@ -268,10 +268,16 @@ impl Recordings {
         self.active.insert(self.next);
         self.next
     }
+    fn safe_through(&self)->u64 {
+        self.active.first().map_or(self.next,|&old|old-1)
+    }
     fn safe(&self, through: u64) -> bool {
-        self.active.first().is_none_or(|&old| old > through)
+        self.safe_through()>=through
     }
 }
+// Only completed contiguous recording epochs are published. Opening a
+// new recording never moves the watermark backwards: it gets a new id.
+static SAFE_THROUGH:AtomicU64=AtomicU64::new(0);
 static RECORDINGS: Mutex<Recordings> = Mutex::new(Recordings { next:0,active:BTreeSet::new() });
 fn recordings() -> std::sync::MutexGuard<'static,Recordings> {
     RECORDINGS.lock().unwrap_or_else(|e|e.into_inner())
@@ -288,7 +294,12 @@ impl Recording {
     }
 }
 impl Drop for Recording {
-    fn drop(&mut self) { recordings().active.remove(&self.0); }
+    fn drop(&mut self) {
+        let mut r=recordings();
+        let was_oldest=r.active.first()==Some(&self.0);
+        r.active.remove(&self.0);
+        if was_oldest {SAFE_THROUGH.store(r.safe_through(),Release);}
+    }
 }
 
 struct Resting {
@@ -448,18 +459,24 @@ fn take(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
 impl State {
     /// What rested long enough is free again.
     fn settle(&mut self) {
-        if self.resting.is_empty() { return; }
-        let oldest=if fence_retire() { recordings().active.first().copied() } else {None};
-        self.settle_at(crate::frame::current(),Instant::now(),oldest);
+        let Some(front)=self.resting.front() else{return;};
+        if fence_retire(){
+            // The retirement epoch was captured under the recording mutex;
+            // this acquire observes only a completed prefix, never a guess.
+            let oldest=SAFE_THROUGH.load(Acquire).checked_add(1);
+            self.settle_at::<true>(0,front.when,oldest);
+        }else{
+            self.settle_at::<false>(crate::frame::current(),Instant::now(),None);
+        }
     }
 
-    fn settle_at(&mut self,frame:u64,now:Instant,oldest:Option<u64>){
+    fn settle_at<const COALESCE:bool>(&mut self,frame:u64,now:Instant,oldest:Option<u64>){
         while let Some(entry)=self.resting.front() {
             if !entry.ready(frame,now,oldest) { break; }
             let mut entry=self.resting.pop_front().unwrap();
             // Coalesce adjacent retired allocations before touching the free tree.
             // Never consume an unready entry, even when its address is adjacent.
-            while let Some(next)=self.resting.front() {
+            while COALESCE && let Some(next)=self.resting.front() {
                 if next.region!=entry.region || !next.ready(frame,now,oldest) {
                     break;
                 }
@@ -1018,7 +1035,7 @@ mod tests {
         state.full=true;
         state.resting.push_back(Resting{frame:0,when:now,region:0,first:0,units:16,through:Some(through)});
         let settle=|s:&mut State|{
-            s.settle_at(100,now+Duration::from_secs(60),recordings().active.first().copied());
+            s.settle_at::<true>(100,now+Duration::from_secs(60),SAFE_THROUGH.load(Acquire).checked_add(1));
         };
         settle(&mut state);
         assert!(state.room(16).is_none(),"unsubmitted recording retains its generation");
@@ -1057,7 +1074,8 @@ mod tests {
                     // of outstanding readers. Legacy rest is 500ms/4 frames.
                     for frame in 0..60u64{
                         let oldest=Some(frame.saturating_sub(2)+1);
-                        state.settle_at(frame,now+Duration::from_millis(frame*16),oldest);
+                        if fence {state.settle_at::<true>(frame,now+Duration::from_millis(frame*16),oldest);}
+                        else {state.settle_at::<false>(frame,now+Duration::from_millis(frame*16),oldest);}
                         for _ in 0..8{
                             if let Some((region,first))=state.room(units){
                                 admitted+=1;
@@ -1074,6 +1092,65 @@ mod tests {
     }
 
     #[test]
+    fn recording_watermark_never_advances_past_earlier_live_reader(){
+        let mut r=Recordings::default();
+        let a=r.open();
+        let b=r.open();
+        let c=r.open();
+        assert_eq!(r.safe_through(),0);
+        r.active.remove(&b);
+        assert_eq!(r.safe_through(),0);
+        r.active.remove(&a);
+        assert_eq!(r.safe_through(),c-1);
+        r.active.remove(&c);
+        assert_eq!(r.safe_through(),c);
+        let d=r.open();
+        assert_eq!(r.safe_through(),d-1);
+    }
+
+    #[test]
+    fn geometry_owner_equal_admission_cost(){
+        // Identical requests, admitted placements and bytes across all
+        // arms. Four cohorts spaced beyond the legacy retirement delay.
+        // 0 = original #611; 1 = epoch, old per-range give; 2 = epoch/coalesced.
+        for cap_mb in [128u64,512,1024] {
+            let per_frame=(cap_mb/8/8) as usize;
+            for block in 0..8 {
+                let order=if block%2==0{[0,1,2,2,1,0]}else{[2,1,0,0,1,2]};
+                for (pos,mode) in order.into_iter().enumerate(){
+                    let now=Instant::now();
+                    let mut state=State::default();
+                    let whole=(REGION/UNIT) as u32;
+                    for i in 0..cap_mb/128{
+                        state.regions.push(Region{at:i as usize*REGION,free:BTreeMap::from([(0,whole)]),largest:whole});
+                    }
+                    state.full=true;
+                    let units=((8<<20)/UNIT) as u32;
+                    let mut admitted=0;
+                    let mut requested=0;
+                    let began=Instant::now();
+                    for frame in 0..160u64 {
+                        let time=now+Duration::from_millis(frame*16);
+                        let oldest=Some(frame.saturating_sub(2)+1);
+                        if mode==2{state.settle_at::<true>(frame,time,oldest);}
+                        else{state.settle_at::<false>(frame,time,oldest);}
+                        if frame%40>=8{continue;}
+                        for _ in 0..per_frame{
+                            requested+=1;
+                            let (region,first)=state.room(units).expect("equal admission");
+                            admitted+=1;
+                            state.resting.push_back(Resting{frame,when:time,region,first,units,through:(mode!=0).then_some(frame+1)});
+                        }
+                    }
+                    assert_eq!(admitted,requested);
+                    assert_eq!(admitted,per_frame*32);
+                    println!("GEOMETRY_OWNER_EQUAL cap_mb={cap_mb} block={block} pos={pos} mode={mode} admitted={admitted} requested={requested} bytes={} ns={}",admitted as u64*(8<<20),began.elapsed().as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn retired_adjacent_ranges_coalesce_without_consuming_live_reader() {
         let now=Instant::now();
         let mut s=State::default();
@@ -1082,11 +1159,11 @@ mod tests {
         for (first,through) in [(0,1),(4,1),(8,2),(12,2)] {
             s.resting.push_back(Resting{frame:0,when:now,region:0,first,units:4,through:Some(through)});
         }
-        s.settle_at(0,now,Some(2));
+        s.settle_at::<true>(0,now,Some(2));
         assert_eq!(s.resting.len(),2);
         assert_eq!(s.room(8),Some((0,0)));
         assert_eq!(s.room(1),None);
-        s.settle_at(0,now,Some(3));
+        s.settle_at::<true>(0,now,Some(3));
         assert_eq!(s.room(8),Some((0,8)));
         assert_eq!(s.room(1),None);
     }
