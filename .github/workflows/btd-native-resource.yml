@@ -25,6 +25,7 @@ jobs:
       - run: cargo test -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
       - run: cargo test -p victory-gpu --lib native_cbv_inline_record_requires_exact_bounded_header -- --nocapture
       - run: cargo test -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+      - run: cargo test -p victory-gpu --lib native_stage_binding_preserves_independent_dynamic_proofs -- --nocapture
       - shell: bash
         run: |
           set -euo pipefail
