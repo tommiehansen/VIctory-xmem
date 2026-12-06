@@ -1,0 +1,13 @@
+name: DR XIV shadow IA bindings
+on:
+  push:
+    branches: ['btd/dr14-shadow-ia-bindings-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib exact_shadow_ia_bindings -- --nocapture

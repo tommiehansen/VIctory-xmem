@@ -480,6 +480,41 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+// Extend the existing recorded IA state, not the resource registry. Shadow
+// contents still refresh every time; only an identical driver binding may be left out.
+enum VertexBinding {
+    Direct(u32, u32),
+    Shadow {
+        count: usize,
+        views: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    },
+}
+
+enum IndexBinding {
+    Direct(u32),
+    Shadow(D3D12_INDEX_BUFFER_VIEW),
+}
+
+impl VertexBinding {
+    fn same_shadow(&self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
+        let Self::Shadow { count, views: previous } = self else { return false };
+        *count == views.len() && previous[..*count].iter().zip(views).all(|(a, b)| {
+            a.BufferLocation == b.BufferLocation
+                && a.SizeInBytes == b.SizeInBytes
+                && a.StrideInBytes == b.StrideInBytes
+        })
+    }
+}
+
+impl IndexBinding {
+    fn same_shadow(&self, view: &D3D12_INDEX_BUFFER_VIEW) -> bool {
+        let Self::Shadow(previous) = self else { return false };
+        previous.BufferLocation == view.BufferLocation
+            && previous.SizeInBytes == view.SizeInBytes
+            && previous.Format == view.Format
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -564,8 +599,8 @@ pub(crate) struct State {
     settled: (u64, usize, u32),
     vertex_stamp: u32,
     index_stamp: u32,
-    vertex_set: Option<(u32, u32)>,
-    index_set: Option<u32>,
+    vertex_set: Option<VertexBinding>,
+    index_set: Option<IndexBinding>,
 }
 
 impl Drop for State {
@@ -1893,7 +1928,9 @@ impl State {
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
-        if !(self.vertex_set == Some((self.vertex_stamp, p.slots))) {
+        if !matches!(&self.vertex_set, Some(VertexBinding::Direct(stamp, slots))
+            if *stamp == self.vertex_stamp && *slots == p.slots)
+        {
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
             let mut direct = true;
@@ -1928,15 +1965,22 @@ impl State {
                     StrideInBytes: v.stride,
                 };
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            let unchanged = !direct && self.vertex_set.as_ref()
+                .is_some_and(|old| old.same_shadow(&views[..count]));
+            // SAFETY: an open list; each shadow has already been retained
+            // and scheduled for refresh, even if the exact binding is unchanged.
+            if count > 0 && !unchanged {
+                unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
             }
-            self.vertex_set = direct.then_some((self.vertex_stamp, p.slots));
+            if direct {
+                self.vertex_set = Some(VertexBinding::Direct(self.vertex_stamp, p.slots));
+            } else if !unchanged {
+                self.vertex_set = Some(VertexBinding::Shadow { count, views });
+            }
         }
-        if indexed && !(self.index_set == Some(self.index_stamp)) {
+        if indexed && !matches!(&self.index_set, Some(IndexBinding::Direct(stamp))
+            if *stamp == self.index_stamp)
+        {
             let v = self.index;
             let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
                 crate::um::gpu_at(v.address, u64::from(v.size))
@@ -1963,9 +2007,17 @@ impl State {
                     }
                 }
             };
+            let unchanged = direct.is_none() && self.index_set.as_ref()
+                .is_some_and(|old| old.same_shadow(&view));
             // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.index_set = direct.is_some().then_some(self.index_stamp);
+            if !unchanged {
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
+            self.index_set = Some(if direct.is_some() {
+                IndexBinding::Direct(self.index_stamp)
+            } else {
+                IndexBinding::Shadow(view)
+            });
         }
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
@@ -6514,6 +6566,50 @@ fn plan_bindless_slot(
 #[cfg(test)]
 mod tests {
     use super::{BindlessSlotAction, plan_bindless_slot, staging_budget_per_frame};
+
+    #[test]
+    fn exact_shadow_ia_bindings() {
+        use super::{VertexBinding, IndexBinding, D3D12_VERTEX_BUFFER_VIEW, D3D12_INDEX_BUFFER_VIEW, DXGI_FORMAT};
+        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        views[0] = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: 0x10000, SizeInBytes: 512, StrideInBytes: 16,
+        };
+        views[2] = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: 0x20000, SizeInBytes: 1024, StrideInBytes: 32,
+        };
+        let state = VertexBinding::Shadow { count: 3, views };
+        assert!(state.same_shadow(&views[..3]));
+        assert!(!state.same_shadow(&views[..2]));
+        assert!(!state.same_shadow(&views[..4]));
+        assert!(!VertexBinding::Direct(1, 5).same_shadow(&views[..3]));
+        for field in 0..3 {
+            let mut changed = views;
+            match field {
+                0 => changed[2].BufferLocation += 16,
+                1 => changed[2].SizeInBytes -= 16,
+                _ => changed[2].StrideInBytes += 4,
+            }
+            assert!(!state.same_shadow(&changed[..3]));
+        }
+        let mut changed = views;
+        changed[1] = views[0];
+        assert!(!state.same_shadow(&changed[..3]));
+        let view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: 0x30000, SizeInBytes: 64, Format: DXGI_FORMAT(57),
+        };
+        let state = IndexBinding::Shadow(view);
+        assert!(state.same_shadow(&view));
+        assert!(!IndexBinding::Direct(1).same_shadow(&view));
+        for field in 0..3 {
+            let mut changed = view;
+            match field {
+                0 => changed.BufferLocation += 4,
+                1 => changed.SizeInBytes -= 4,
+                _ => changed.Format = DXGI_FORMAT(42),
+            }
+            assert!(!state.same_shadow(&changed));
+        }
+    }
 
     #[test]
     fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
