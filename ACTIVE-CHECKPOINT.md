@@ -31,9 +31,9 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Permanent ledger PHASES-8-10.md (this branch); PR-COMPLETION.md and PERFORMANCE-QUALIFICATION.md (tracking/pr-completion).
  
 ## PRC 50/40/10 — next
-- Frame 50%: P0 #608 return to Draft, diagnose sparse admission/cost and fix; P1 #356 actual pressure test with telemetry, no AMD UM reopening. Card span 3c63c59 fallback neutral, prove activation; qualify Card Fill Runs 59e5d21. Adjacent upload timing, Direct Regions placement, Snapshot connector block remain.
-- ABI/shader 40%: Mutation 6bbd1d8 -20.59..-98.26%; real host bind/fallback gate. Root batching singleton +13.28%, color repeated +35.30%/mixed +20.51%: redesign or park. Native Projection regressions, Root Table elapsed. Qualify Buffer Binding 0288d02, ordinary depth, #582 actual mappings and remaining handoffs.
-- Delivery 10%: #710/#712/#715/#716 delivered (#716 depends #703). #586 document new RX9060XT result, keep Draft. #574 core 3de9384 handed off; validate three modes, update PR, notify Milkhaus-tech after benefit; census pending. External follow-ups: PRC ledger dd949b8. Resume 9bdbe3c. PR-FORMAT.md mandatory; HWRT/DR XV/#313 excluded.
+- Frame 50%: P0 #608 still Ready; return Draft, diagnose/fix. P1 #356 actual pressure with telemetry, no AMD UM reopening. Card Fill 39c3310 CI47714699393, Card Span 8520939 CI47715011232 pending; strict actual activation/fallback, no simulated GPU timing claims. Direct Regions placement, Snapshot connector block remain. Adjacent reuse +2.21% singleton parked.
+- ABI/shader 40%: Mutation actual dispatch 7adee5f CI47714509743 pending. #574 cbf81b7 CI47714971246 36 ACO compilations pending; compare all 3 modes, no static-to-FPS inference. Census eee1d5d BTD pending. Root batching +13.28%, color +35.30% parked. Native Projection regressions, Root Table elapsed, #582 actual mappings, ordinary depth and remaining independent handoffs.
+- Delivery 10%: #717 Ready/mergeable, exact blobs verified; #710/#712/#715/#716 delivered (#716 depends #703). #586 document negative evidence, Draft. #574 update existing PR and notify Milkhaus-tech only after verified benefit. External follow-ups ledger dd949b8. Resume 0d7d819. PR-FORMAT.md; HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
 - 5eff04f: previous handoffs complete. #574 core 3de9384 CI47714292458 PASS/handed off; census eee1d5d CI47714718938 pending, hand off after pass. PRC owns core qualification/update/tester notification. 80/15/5; HWRT/DR XV/#313 excluded.
