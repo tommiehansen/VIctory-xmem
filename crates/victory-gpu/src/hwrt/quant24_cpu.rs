@@ -1,0 +1,98 @@
+//! Exact AVX2/FMA decode of tightly packed title Quant24 vertices.
+//! Other strides, short buffers and non-FMA hosts keep the original loop.
+use super::{position_class, PositionClass, NAN_BITS};
+
+#[inline]
+pub(super) fn available(count: usize, stride: usize) -> bool {
+    #[cfg(target_arch="x86_64")]
+    {
+        if count < 128 || stride != 8 || !std::arch::is_x86_feature_detected!("avx2")
+            || !std::arch::is_x86_feature_detected!("fma") {return false;}
+        // Preserve the scalar fallback under nonstandard rounding or
+        // flush/denormals-to-zero modes.
+        #[allow(deprecated)]
+        let csr=unsafe {std::arch::x86_64::_mm_getcsr()};
+        csr & 0xe040 == 0
+    }
+    #[cfg(not(target_arch="x86_64"))]
+    {let _=(count,stride);false}
+}
+
+#[inline]
+fn classify(p:[f32;3],classes:&mut [u64;5])->[f32;3] {
+    let c=position_class(p);
+    classes[c as usize]+=1;
+    if matches!(c,PositionClass::XNan|PositionClass::YzNan) {[f32::from_bits(NAN_BITS);3]} else {p}
+}
+
+pub(super) fn decode(vb:&[u8],count:usize,stride:usize,bias:[f32;3],scale:[f32;3],swizzle:u32,stage:&mut Vec<u8>)->Option<([f32;3],[u64;5])> {
+    if !available(count,stride)||count.checked_mul(8)?>vb.len(){return None;}
+    #[cfg(target_arch="x86_64")]
+    {Some(unsafe{decode_avx2(vb,count,bias,scale,swizzle,stage)})}
+    #[cfg(not(target_arch="x86_64"))]
+    {let _=(bias,scale,swizzle,stage);None}
+}
+
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx2,fma")]
+unsafe fn decode_avx2(vb:&[u8],count:usize,bias:[f32;3],scale:[f32;3],swizzle:u32,stage:&mut Vec<u8>)->([f32;3],[u64;5]) {
+    use std::arch::x86_64::*;
+    let mut classes=[0u64;5];
+    let mut first=[0.0f32;3];
+    stage.reserve(count*12);
+    let even=_mm256_setr_epi32(0,2,4,6,0,2,4,6);
+    let odd=_mm256_setr_epi32(1,3,5,7,1,3,5,7);
+    let mask16=_mm256_set1_epi32(0xffff);
+    let mask8=_mm256_set1_epi32(0xff);
+    let scales=scale.map(|v|_mm256_set1_ps(v));
+    let biases=bias.map(|v|_mm256_set1_ps(v));
+    let order=match swizzle {0=>[2,1,0],1=>[1,2,0],_=>[0,1,2]};
+    let mut i=0;
+    while i+8<=count {
+        // SAFETY: eight vertices occupy 64 verified bytes; loadu requires no alignment.
+        let (w0,w1)=unsafe {
+            let ptr=vb.as_ptr().add(i*8).cast::<__m256i>();
+            let a=_mm256_loadu_si256(ptr);
+            let b=_mm256_loadu_si256(ptr.add(1));
+            (_mm256_permute2x128_si256::<0x20>(_mm256_permutevar8x32_epi32(a,even),_mm256_permutevar8x32_epi32(b,even)),
+             _mm256_permute2x128_si256::<0x20>(_mm256_permutevar8x32_epi32(a,odd),_mm256_permutevar8x32_epi32(b,odd)))
+        };
+        let q0=_mm256_srli_epi32::<8>(w0);
+        let q1=_mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_and_si256(w1,mask16)),_mm256_and_si256(w0,mask8));
+        let q2=_mm256_srli_epi32::<16>(w1);
+        let xyz=[
+            _mm256_fmadd_ps(_mm256_cvtepi32_ps(q0),scales[0],biases[0]),
+            _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1),scales[1],biases[1]),
+            _mm256_fmadd_ps(_mm256_cvtepi32_ps(q2),scales[2],biases[2]),
+        ];
+        let mut values=[[0.0f32;8];3];
+        for axis in 0..3 {
+            // SAFETY: each row contains eight writable floats.
+            unsafe{_mm256_storeu_ps(values[axis].as_mut_ptr(),xyz[order[axis]]);}
+        }
+        let mut output=[0u8;96];
+        for lane in 0..8 {
+            let pos=classify([values[0][lane],values[1][lane],values[2][lane]],&mut classes);
+            if i==0&&lane==0{first=pos;}
+            for axis in 0..3 {
+                let at=lane*12+axis*4;
+                output[at..at+4].copy_from_slice(&pos[axis].to_le_bytes());
+            }
+        }
+        stage.extend_from_slice(&output);
+        i+=8;
+    }
+    while i<count {
+        let at=i*8;
+        let w0=u32::from_le_bytes(vb[at..at+4].try_into().unwrap());
+        let w1=u32::from_le_bytes(vb[at+4..at+8].try_into().unwrap());
+        let a=scale[0].mul_add((w0>>8) as f32,bias[0]);
+        let b=scale[1].mul_add((((w1&0xffff)<<8)|(w0&0xff)) as f32,bias[1]);
+        let c=scale[2].mul_add((w1>>16) as f32,bias[2]);
+        let p=match swizzle {0=>[c,b,a],1=>[b,c,a],_=>[a,b,c]};
+        let pos=classify(p,&mut classes);
+        for v in pos {stage.extend_from_slice(&v.to_le_bytes());}
+        i+=1;
+    }
+    (first,classes)
+}

@@ -5,7 +5,10 @@ use std::time::Instant;
 
 thread_local! {
     pub(super) static FORCE_CPU: Cell<bool> = const { Cell::new(false) };
+    pub(super) static FORCE_SCALAR: Cell<bool> = const { Cell::new(false) };
 }
+
+pub(super) static SIMD_JOBS: AtomicU64 = AtomicU64::new(0);
 
 // Instrumented diagnostic only; exclude this arm from net timing comparisons.
 thread_local! {
@@ -209,7 +212,7 @@ fn quant24_production_blas_net() {
     }
     eprintln!("QUANT24_STAGE manager_init");
     let mgr = manager().expect("VICTORY_HW_RT=1");
-    assert!(mgr.quant24_pso.is_some(),"VICTORY_HW_RT_QUANT24_GPU=1");
+    assert!(quant24_cpu::available(128,8),"AVX2+FMA required for candidate");
     assert!(!demote_on(),"benchmark requires demotion disabled");
     eprintln!("QUANT24_STAGE manager_ready");
     let code = oracle_code();
@@ -228,7 +231,8 @@ fn quant24_production_blas_net() {
     for refits in [0usize,4,8].into_iter().filter(|n| selected.is_none_or(|s| s == *n)) {
         let run = |gpu: bool| {
             eprintln!("QUANT24_STAGE arm gpu={gpu} refits={refits}");
-            FORCE_CPU.with(|v| v.set(!gpu));
+            FORCE_CPU.with(|v| v.set(true));
+            FORCE_SCALAR.with(|v| v.set(!gpu));
             let ids: Vec<_> = (0..N).map(|_| blas_identity(32 << 20)).collect();
             let make = |bytes: &[Vec<u8>], refs: usize| -> Vec<Planned> {
                 (0..N).map(|i| {
@@ -252,6 +256,7 @@ fn quant24_production_blas_net() {
             let plans = make(&updated,refits);
             let before = [STATS[0].load(Ordering::Relaxed),STATS[1].load(Ordering::Relaxed),
                 QUANT24_GPU[0].load(Ordering::Relaxed),NOT_DONE.load(Ordering::Relaxed),SANITY[2].load(Ordering::Relaxed)];
+            let simd_before=SIMD_JOBS.load(Ordering::Relaxed);
             let begin = Instant::now();
             eprintln!("QUANT24_STAGE record_batch");
             mgr.execute_blas_batch(&list,&mut bound,next_seq(),&plans);
@@ -267,9 +272,10 @@ fn quant24_production_blas_net() {
                 QUANT24_GPU[0].load(Ordering::Relaxed),NOT_DONE.load(Ordering::Relaxed),SANITY[2].load(Ordering::Relaxed)];
             assert_eq!(after[0]-before[0],(N-refits) as u64);
             assert_eq!(after[1]-before[1],refits as u64);
-            assert_eq!(after[2]-before[2],if gpu {
-                VERTICES.iter().filter(|&&n| n >= quant24_min_vertices()).count() as u64
-            } else {0});
+            assert_eq!(after[2]-before[2],0,"no GPU decoder dispatch in either arm");
+            assert_eq!(SIMD_JOBS.load(Ordering::Relaxed)-simd_before,if gpu {
+                VERTICES.iter().filter(|&&n| n>=128).count() as u64
+            } else {0},"production SIMD activation");
             assert_eq!(&after[3..],&before[3..]);
             assert_eq!(host.log_messages(),None);
             // The analytic ray oracle is outside the timing; checks every BLAS after every arm.
@@ -278,13 +284,14 @@ fn quant24_production_blas_net() {
             eprintln!("QUANT24_STAGE oracle_verified");
             list.reset();
             FORCE_CPU.with(|v| v.set(false));
+            FORCE_SCALAR.with(|v| v.set(false));
             (prep_ns,total_ns)
         };
         run(false); run(true);
         for block in 0..blocks {
             for gpu in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
                 let (prep,total) = run(gpu);
-                println!("QUANT24_BLAS_EXACT refits={refits} block={block} gpu={gpu} prep_ns={prep} total_ns={total}");
+                println!("QUANT24_SIMD_BLAS_EXACT refits={refits} block={block} simd={gpu} prep_ns={prep} total_ns={total}");
             }
         }
     }
