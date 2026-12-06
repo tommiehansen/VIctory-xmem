@@ -832,6 +832,7 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    native_local_sweep();
     const IDLE_FRAMES: u64 = 4;
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let keep = u64::MAX;
@@ -1894,6 +1895,34 @@ fn native_local_trim(pool: &mut std::collections::VecDeque<Arc<NativeLocal>>, ta
     }
 }
 
+// Existing submission sweep handles pressure even when no new native
+// descriptors are admitted. Live recordings and prelude-held copies stay.
+fn native_local_sweep() {
+    if NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed) == 0 { return; }
+    let Some([budget, used, shared_budget, shared_used]) =
+        crate::host::made_host().and_then(|host| host.video_memory()) else { return; };
+    let mut pool = NATIVE_LOCAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pressure = used >= budget / 100 * 95 || shared_used >= shared_budget / 100 * 95;
+    native_local_trim(&mut pool, if pressure { 0 } else { NATIVE_LOCAL_IDLE_CAP });
+    #[cfg(feature = "diagnostics")]
+    if crate::switch::on("VICTORY_NATIVE_LOCAL_SRV") {
+        let stats = NATIVE_LOCAL_STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
+        let idle: u64 = pool.iter().filter(|v| native_local_idle(v)).map(|v| v.reserved).sum();
+        tracing::info!(target:"native_local_srv",allocated=stats[0],source_bytes=stats[1],
+            upload_bytes=stats[2],dirty_spans=stats[3],reused=stats[4],evicted=stats[5],
+            reserved=NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed),idle,
+            budget,used,shared_budget,shared_used,pressure,"NATIVE_LOCAL_LIFECYCLE");
+    }
+}
+
+fn native_local_take_idle(pool: &mut std::collections::VecDeque<Arc<NativeLocal>>,
+    start: u64, len: u64) -> Option<Arc<NativeLocal>> {
+    let i = pool.iter().position(|v| v.shadow.span() == (start,len) && native_local_idle(v))?;
+    let version = pool.remove(i)?;
+    pool.push_back(version.clone());
+    Some(version)
+}
+
 impl Drop for NativeLocal {
     fn drop(&mut self) {
         NATIVE_LOCAL_RESERVED.fetch_sub(self.reserved, Ordering::Relaxed);
@@ -1964,11 +1993,7 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
     // Only an exact source span with no recording or outstanding card
     // prelude may reuse its private allocation. The deferred read still
     // compares every source byte, including aliases and recycled addresses.
-    if let Some(i) = pool.iter().position(|v|
-        v.shadow.span() == (start, len) && native_local_idle(v))
-    {
-        let version = pool.remove(i)?;
-        pool.push_back(version.clone());
+    if let Some(version) = native_local_take_idle(&mut pool,start,len) {
         NATIVE_LOCAL_STATS[4].fetch_add(1, Ordering::Relaxed);
         native_local_trim(&mut pool, NATIVE_LOCAL_IDLE_CAP);
         return Some(version);
@@ -2038,6 +2063,34 @@ mod native_local_tests {
         }
         drop(list);
         assert!(Arc::strong_count(&a) == 1 && Arc::strong_count(&b) == 1);
+
+        // Exercise the same pool operations used by actual admission.
+        let mut a = a;
+        let mut b = b;
+        const SIZE: u64 = 64 << 10;
+        Arc::get_mut(&mut a).unwrap().reserved = SIZE;
+        Arc::get_mut(&mut b).unwrap().reserved = SIZE;
+        NATIVE_LOCAL_RESERVED.fetch_add(2*SIZE,Ordering::Relaxed);
+        let a_id = a.shadow.id();
+        let b_id = b.shadow.id();
+        let mut pool = std::collections::VecDeque::from([a,b]);
+        let active = native_local_take_idle(&mut pool,start,1024).expect("retired exact span");
+        assert_eq!(active.shadow.id(),a_id);
+        let other = native_local_take_idle(&mut pool,start,1024).expect("second version");
+        assert_eq!(other.shadow.id(),b_id);
+        assert!(native_local_take_idle(&mut pool,start,1024).is_none());
+        assert!(native_local_take_idle(&mut pool,start,512).is_none());
+        native_local_trim(&mut pool,0);
+        assert_eq!(pool.len(),2,"active versions must not be evicted");
+        drop(active);
+        native_local_trim(&mut pool,0);
+        assert_eq!(pool.len(),1);
+        assert_eq!(pool[0].shadow.id(),b_id);
+        drop(other);
+        native_local_trim(&mut pool,0);
+        assert!(pool.is_empty());
+        assert_eq!(NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed),0);
+        println!("DR12_LOCAL_POOL_EXACT active=2 reused=2 evicted=2");
     }
 
     #[test]
