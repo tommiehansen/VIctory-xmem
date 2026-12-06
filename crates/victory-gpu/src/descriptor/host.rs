@@ -1409,20 +1409,34 @@ impl TextureQueue {
         if slots == 0 {
             return (Due::default(), [0; 7]);
         }
-        if slots >= 1024
-            && self.by_due.last().is_some_and(|&(due, _)| due <= frame)
-        {
-            return self.scan_all_due(frame, collect);
+        if slots >= 1024 {
+            if self.by_due.last().is_some_and(|&(due, _)| due <= frame) {
+                return self.scan_dense::<true>(frame, collect);
+            }
+            // Held slots have due == MAX. If no finite future entry exists,
+            // walking the slot map avoids thousands of indexed lookups even
+            // under pressure. Require enough non-held slots to justify it.
+            let unheld = slots.saturating_sub(self.held.len());
+            if !self.held.is_empty() && frame < u64::MAX
+                && unheld >= 1024 && unheld >= slots.div_ceil(4)
+                && self.by_due.range((
+                    std::ops::Bound::Excluded((frame, u32::MAX)),
+                    std::ops::Bound::Excluded((u64::MAX, 0)),
+                )).next().is_none()
+            {
+                return self.scan_dense::<false>(frame, collect);
+            }
         }
         self.scan_indexed_impl::<SLOT_ORDER>(frame, collect)
     }
 
-    fn scan_all_due(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+    fn scan_dense<const ALL_DUE: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
-        let (mut oldest, mut overdue) = (0, 0);
-        // Every slot is due, and slots already iterate in ascending slot order.
-        // Avoid one BTreeMap lookup per slot and the subsequent slot sort.
+        let (mut count, mut oldest, mut overdue) = (0, 0, 0);
+        // Slots already iterate in ascending slot order. No indexed lookup.
         for (&index, w) in &self.slots {
+            if !ALL_DUE && w.due > frame { continue; }
+            count += 1;
             oldest = oldest.max(frame.saturating_sub(w.written));
             overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
             if collect {
@@ -1432,7 +1446,7 @@ impl TextureQueue {
         }
         let [_, partly, rechecks, away] = self.kinds;
         let slots = self.slots.len() as u64;
-        (due, [slots, slots, away, partly, oldest, rechecks, overdue])
+        (due, [slots, count, away, partly, oldest, rechecks, overdue])
     }
 
     #[cfg(test)]
@@ -1457,9 +1471,10 @@ impl TextureQueue {
                 due[fresh].push((w.written, index, w.write));
             }
         }
-        // Production consumers sort by the unique write generation next.
-        // Only the queue census oracle needs this intermediate slot order.
-        if SLOT_ORDER {
+        // Small queues retain the original sorting behavior: ordered slot
+        // runs can make the subsequent generation sort cheaper.
+        // Large production consumers need only the unique generation order.
+        if SLOT_ORDER || due[0].len() + due[1].len() < 2048 {
             for d in &mut due {
                 d.sort_unstable_by_key(|v| v.1);
             }
@@ -1506,6 +1521,29 @@ fn stream_hardened_all_due_matches_indexed_after_mutations() {
         for collect in [false, true] {
             assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_hardened_dense_held_and_future_match_legacy() {
+    let mut q = TextureQueue::default();
+    for slot in 0..27000u32 {
+        q.written(slot, 1, 1 + u64::from(slot%7), false);
+        if slot%3==0 { q.hold(slot, u64::from(slot)+1); }
+        if slot%5==1 { q.partly(slot, u64::from(slot)+1, 8, 4096); }
+    }
+    for frame in [0, 1, 7, 8, 9, 100, u64::MAX-1, u64::MAX] {
+        for collect in [false, true] {
+            assert_eq!(q.scan(frame,collect), q.scan_indexed(frame,collect));
+        }
+    }
+    q.changed(19, 100, 1000);
+    for frame in [100, 999, 1000, u64::MAX] {
+        let (old,census)=q.scan_indexed(frame,true);
+        let (new,actual)=q.scan_for_order(frame,true);
+        assert_eq!(actual,census);
+        assert_eq!(TextureQueue::ordered_due(new,4096,frame),TextureQueue::in_order(old,4096,frame));
     }
 }
 
