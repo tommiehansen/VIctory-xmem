@@ -586,6 +586,30 @@ impl<'a> Lower<'a> {
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
+        let fast = super::native_fixed_active();
+        let none = self.s.m.i32(bvh::NONE);
+        // All four sentinel pointers imply a miss, irrespective of bounds or ray.
+        let empty_join = if fast {
+            let mut bits = children[0];
+            for &child in &children[1..] {
+                bits = self.s.m.bin(head, Bin::And, bits, child);
+            }
+            let empty = self.s.m.cmp(head, pred::EQ, bits, none);
+            let work = self.s.m.new_block();
+            let join = self.s.m.new_block();
+            self.s.m.terminate(head, Term::CondBr(empty, join, work));
+            self.cur = work;
+            Some((head, join))
+        } else {
+            None
+        };
+        let head = self.cur;
+        // Both node widths consume the same first 48 bytes.
+        let shared = if fast {
+            Some(self.bvh_node_words(at, None, 16, 12))
+        } else {
+            None
+        };
         let k5 = self.s.m.i32(5);
         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
         let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
@@ -596,9 +620,47 @@ impl<'a> Lower<'a> {
         // 32-bit floats: 24 dwords from byte 16.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let mut words = shared.clone().unwrap_or_else(|| self.bvh_node_words(at, None, 16, 12));
+        // Both children in the tail may be absent even when the first two
+        // are live. They always select NONE / infinity below, so avoid the
+        // second page lookup and payload reads in that case.
+        let (tail, second_mapped) = if fast {
+            let from = self.cur;
+            let bits = self.s.m.bin(from, Bin::And, children[2], children[3]);
+            let absent = self.s.m.cmp(from, pred::EQ, bits, none);
+            let load = self.s.m.new_block();
+            let merge = self.s.m.new_block();
+            self.s.m.terminate(from, Term::CondBr(absent, merge, load));
+            self.cur = load;
+            let second = self.bvh_second_half(at);
+            let payload = self.bvh_node_words(second, None, 0, 12);
+            let loaded = self.cur;
+            self.s.m.terminate(loaded, Term::Br(merge));
+            self.cur = merge;
+            let zero = self.s.m.i32(0);
+            let tail: Vec<V> = payload.into_iter().map(|word| {
+                let phi = self.s.m.phi(merge, self.s.t.i32);
+                self.s.m.set_phi(phi, vec![(zero, from), (word, loaded)]);
+                phi
+            }).collect();
+            let mapped = if let NodeAt::Memory { mapped, .. } = second {
+                let missing = self.s.m.bool(false);
+                let i1t = self.s.m.type_of(mapped);
+                let phi = self.s.m.phi(merge, i1t);
+                self.s.m.set_phi(phi, vec![(missing, from), (mapped, loaded)]);
+                Some(phi)
+            } else { None };
+            (tail, mapped)
+        } else {
+            let second = self.bvh_second_half(at);
+            let payload = self.bvh_node_words(second, None, 0, 12);
+            let mapped = match second {
+                NodeAt::Memory { mapped, .. } => Some(mapped),
+                _ => None,
+            };
+            (payload, mapped)
+        };
+        words.extend(tail);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -606,7 +668,7 @@ impl<'a> Lower<'a> {
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
         // of a dword first.
         self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
+        let words = shared.unwrap_or_else(|| self.bvh_node_words(at, None, 16, 12));
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
         for n in 0..24 {
@@ -629,8 +691,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
@@ -714,6 +776,17 @@ impl<'a> Lower<'a> {
                 let (ia, ib) = (ids[a], ids[b]);
                 ids[a] = self.s.m.select(c, swap, ib, ia);
                 ids[b] = self.s.m.select(c, swap, ia, ib);
+            }
+        }
+        if let Some((empty, join)) = empty_join {
+            let end = self.cur;
+            self.s.m.terminate(end, Term::Br(join));
+            self.cur = join;
+            let i32t = self.s.t.i32;
+            for id in &mut ids {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(none, empty), (*id, end)]);
+                *id = phi;
             }
         }
         ids
