@@ -915,3 +915,6 @@ Use established English `Perf: GPU - <description>` or `Perf: Shader - <descript
 ## PRC DR XIV — TL bb98c97, resume cf5cce0
 - Retained Texture Leases delivered [#707](https://github.com/lobomfz/VIctory-xmem/pull/707) Ready at f68cad7680e4edb6e9e6242d5b7f88e2a341e932; exact five qualified GPU blobs from 96e574a on #705 0f9d2f8, qualification workflow excluded. Dependency #693→#697→#704→#705→#707. CI47701865084 passed, all 24 wins; pooled cold/mixed/warm 115.99→104.74, 96.51→51.245, 93.53→37.425 ns; paired -12.31/-46.86/-59.50%. Title verified after publication; no new flag/FPS claim. Mergeability true.
 - Isolated Plan+Ordinals duplicate CBV import fixed 9168dce, CI47702892414 running.
+
+- Shared Readback qualification CI47701958062 passed on integrated parent; paired alloc -3.60/-71.74/-96.23%, map 0/-29.23/-82.99% for 1/4/32. Isolated production changes directly on upstream main 8c4e663, no upload arena/direct-readback dependency, retained real guest interleaved two-copy landing/padding oracle and paired allocation/map test, standalone checked 512-byte offset helper. 172a8431c9ab6f4ff24b7c43946fb3249b0bd181 CI47703340599 running. No publication before isolated gate.
+- Mutation-owned Payload CI47702047785 host passed; timing analysis and isolation pending.
