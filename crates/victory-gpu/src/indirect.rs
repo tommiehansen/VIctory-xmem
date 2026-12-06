@@ -402,10 +402,27 @@ fn one_dim() -> bool {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let code = compile_clamp_code(amd(device), source)?;
+    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            ..Default::default()
+        })?;
+        #[cfg(feature = "diagnostics")]
+        crate::host::name(&pso, || crate::replay::play::CLAMP.into());
+        Ok(Clamp { root, pso })
+    }
+}
+
+fn compile_clamp_code(is_amd: bool, source: &str) -> windows::core::Result<ID3DBlob> {
     let parallel = true;
     let source = &format!(
         "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define ONE_DIM {}\n{source}",
-        widest(amd(device)),
+        widest(is_amd),
         REST,
         u8::from(parallel),
         u32::from(one_dim())
@@ -441,24 +458,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         }
         return Err(e);
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
-    unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
-            },
-            ..Default::default()
-        })?;
-        #[cfg(feature = "diagnostics")]
-        crate::host::name(&pso, || crate::replay::play::CLAMP.into());
-        Ok(Clamp { root, pso })
-    }
+    code.ok_or_else(windows::core::Error::empty)
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
@@ -2551,6 +2551,19 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     println!("DR12_SINGLE_CLAMP initial={initial} block={block} pos={pos} optimized={} records={N} elapsed_ns={elapsed_ns} backend={backend} oracle=exact",u32::from(optimized));
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "compile-only production DXBC export for AMD qualification"]
+    fn export_consumer_clamp_dxbc() {
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_CLAMP_EXPORT").expect("export path"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name,prefix) in [("legacy",""),("single","#define SINGLE 1\n")] {
+            let code = compile_clamp_code(true,&format!("{prefix}{SOURCE}")).unwrap();
+            let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize()) };
+            std::fs::write(dir.join(format!("{name}.dxbc")),bytes).unwrap();
+            println!("DR12_CLAMP_DXBC {name} bytes={}",bytes.len());
         }
     }
 
