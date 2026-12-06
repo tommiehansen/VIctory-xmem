@@ -1169,12 +1169,60 @@ impl TextureQueue {
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
-    fn in_order([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+    fn in_order([again, fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+        let count = max.min(again.len() + fresh.len());
+        let newest = again.is_empty() || frame & 2 == 0;
+        Self::order_sorted(again, fresh, count, newest, frame & 1 == 0)
+    }
+
+    fn in_order_exact([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+        let count = max.min(again.len() + fresh.len());
+        let newest = again.is_empty() || frame & 2 == 0;
+        let retry = frame & 1 == 0;
+        if again.len() + fresh.len() > count.saturating_mul(2) {
+            // The original interleave consumes only these extremes. Do not
+            // sort thousands of entries that cannot appear in the pass.
+            let nominal_again = count / 2 + usize::from(retry && count % 2 != 0);
+            let take_again = nominal_again.clamp(
+                count.saturating_sub(fresh.len()),
+                again.len().min(count),
+            );
+            let take_fresh = count - take_again;
+            let take_new = take_fresh / 2 + usize::from(newest && take_fresh % 2 != 0);
+            let take_old = take_fresh - take_new;
+            if take_again == 0 {
+                again.clear();
+            } else if take_again < again.len() {
+                let start = again.len() - take_again;
+                again.select_nth_unstable_by_key(start, |v| v.2);
+                again.drain(..start);
+            }
+            if take_fresh == 0 {
+                fresh.clear();
+            } else if take_fresh < fresh.len() {
+                if take_old != 0 {
+                    fresh.select_nth_unstable_by_key(take_old, |v| v.2);
+                }
+                if take_new != 0 {
+                    let start = fresh.len() - take_new;
+                    fresh[take_old..].select_nth_unstable_by_key(start - take_old, |v| v.2);
+                    fresh.copy_within(start.., take_old);
+                }
+                fresh.truncate(take_fresh);
+            }
+        }
+        Self::order_sorted(again, fresh, count, newest, retry)
+    }
+
+    fn order_sorted(
+        mut again: Vec<(u64, u32, u64)>,
+        mut fresh: Vec<(u64, u32, u64)>,
+        count: usize,
+        mut newest: bool,
+        mut retry: bool,
+    ) -> Vec<(u32, u64)> {
         again.sort_unstable_by_key(|v| v.2);
         fresh.sort_unstable_by_key(|v| v.2);
-        let count = max.min(again.len() + fresh.len());
-        let mut newest = again.is_empty() || frame & 2 == 0;
-        let mut retry = frame & 1 == 0;
         let mut fresh = fresh.into_iter();
         let mut order = Vec::with_capacity(count);
         while order.len() < count {
@@ -1605,6 +1653,31 @@ fn stream_exact_material_order_rejects_dispersed_generations() {
     assert!(promote_stream_materials(&order, &[(1, 1)], 0, |_| panic!("unexpected promotion")).is_none());
     let order = [(1, 1), (2, 2)];
     assert!(promote_stream_materials(&order, &[(3, 1)], 0, |_| panic!("unexpected promotion")).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn stream_exact_window_matches_full_sort() {
+    let mut seed = 937u64;
+    let mut rand = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed >> 32
+    };
+    for (n, splits) in [(0, vec![0]), (17, vec![0,1,7,16,17]), (1024, vec![0,1,100,512,1023,1024]), (22000, vec![0,1,3000,11000,21999,22000])] {
+        let mut entries: Vec<_> = (0..n as u32).map(|i| (u64::from(i%7), i, u64::from(i)+1)).collect();
+        for i in (1..entries.len()).rev() {
+            entries.swap(i, rand() as usize % (i+1));
+        }
+        for split in splits {
+            let due = [entries[..split].to_vec(), entries[split..].to_vec()];
+            for frame in 0..4 {
+                for max in [0,1,2,3,7,64,512,4096,65536] {
+                    assert_eq!(TextureQueue::in_order(due.clone(), max, frame), TextureQueue::in_order_exact(due.clone(), max, frame),
+                        "n={n} split={split} frame={frame} max={max}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2443,7 +2516,11 @@ impl HostHeap {
             let (due, census) = textures.scan_impl(frame, max != 0, !exact_stream_order());
             (due, census, priority)
         };
-        let mut order = TextureQueue::in_order(due, max, frame);
+        let mut order = if exact_stream_order() {
+            TextureQueue::in_order_exact(due, max, frame)
+        } else {
+            TextureQueue::in_order(due, max, frame)
+        };
         if exact_stream_order() && order.len() >= 512 && priority.len() >= 64
             && let Some(promoted) = promote_stream_materials(&order, &priority, frame, |item| {
                 note_stream_promotion(frame, item);
