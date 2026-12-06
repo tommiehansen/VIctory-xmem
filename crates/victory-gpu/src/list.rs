@@ -677,7 +677,7 @@ fn new_list(
 #[cfg(all(test,windows))]
 pub(crate) fn prc_replay_eager_list(pipeline: This) -> This {
     let mut list=std::ptr::null();
-    assert_eq!(object::hand_out(LIST,boxed(0,pipeline,false),&crate::object::IUNKNOWN,&mut list),S_OK);
+    assert_eq!(object::hand_out(LIST,boxed(0,pipeline,false),&crate::object::IUNKNOWN,&LIST_IIDS,&mut list),S_OK);
     list
 }
 

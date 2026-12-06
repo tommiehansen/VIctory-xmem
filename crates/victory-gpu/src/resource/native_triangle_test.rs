@@ -298,7 +298,7 @@ fn prc_guest_geometry_stream_replay() {
         for block in 0..4 {
             let begin=std::time::Instant::now();
             let make_texture=|| {
-                let mut desc=texture(WIDTH,WIDTH,28,1);
+                let mut desc=texture(u64::from(WIDTH),WIDTH,28,1);
                 desc.flags|=1;
                 let mut resource=null;
                 assert_eq!(create_committed(null,&PROPERTIES,0,&desc,4,null.cast(),&RESOURCE_IIDS[0],&mut resource),S_OK);
