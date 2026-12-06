@@ -1,14 +1,15 @@
-name: BTD four-arm CFG VGPR offline ACO
+name: BTD Phase 13 NGG and LICM offline ACO
 on:
   push:
-    branches: ['btd/combined-cfg-aco-20261206']
+    branches: ['btd/phase13-ngg-aco-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
-      - 'crates/victory-shader/src/emit/wave64_tests.rs'
+      - 'crates/victory-shader/src/emit/mod.rs'
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   export:
     runs-on: windows-latest
@@ -18,23 +19,15 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - shell: bash
-        env:
-          VICTORY_SHADER_CENSUS: '1'
         run: |
-          set -o pipefail
-          export VICTORY_RELATIVE_EXPORT="$(cygpath -w "$PWD/offline-export")"
-          cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1
-          test "$(find offline-export -name '*.dxil' | wc -l)" -eq 8
-      - shell: bash
-        env:
-          VICTORY_RELATIVE_WARP: '1'
-        run: |
-          set -o pipefail
-          cargo test --locked -p victory-shader --lib bounded_relative_native_exact -- --ignored --nocapture --test-threads=1 | tee combined-exact.log
-          test "$(grep -c 'BOUNDED_RELATIVE_EXACT wave64=' combined-exact.log)" -eq 560
+          set -euo pipefail
+          export VICTORY_NGG_EXPORT="$(cygpath -w "$PWD/offline-export")"
+          cargo test --locked -p victory-shader --lib export_ngg_production_mesh -- --ignored --nocapture --test-threads=1 | tee export.log
+          test "$(grep -c 'NGG_EXPORT name=' export.log)" = 3
+          test "$(find offline-export -name '*.dxil' | wc -l)" = 4
       - uses: actions/upload-artifact@v4
         with:
-          name: bounded-relative-dxil
+          name: ngg-production-dxil
           path: offline-export/
   compile:
     needs: export
@@ -49,20 +42,23 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: bounded-relative-dxil
+          name: ngg-production-dxil
           path: offline-export
+      - uses: actions/download-artifact@v4
+        with:
+          name: licm-native
+          repository: tommiehansen/VIctory-xmem
+          run-id: 47581624986
+          github-token: ${{ github.token }}
+          path: licm-input
       - name: Preflight offline compiler dependencies
         run: |
           set -eu
           for tool in bash cmp cc python3 git cmake meson ninja spirv-val spirv-dis timeout tee grep; do
             command -v "$tool"
           done
-          for guest in 32 64; do
-            for arm in 0 1 2 3; do
-              cmp "offline-export/guest$guest-arm0.abi" "offline-export/guest$guest-arm$arm.abi"
-              test -s "offline-export/guest$guest-arm$arm.dxil"
-            done
-          done
+          for name in pixel lane-local edge-flags culled; do test -s "offline-export/$name.dxil"; done
+          test "$(find licm-input -name 'nested-licm-*.dxil' | wc -l)" = 2
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
@@ -120,10 +116,10 @@ jobs:
             test -s "$binary"
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
-      - name: Compile matched DXIL through SPIR-V and ACO
-        run: bash tools/offline-aco/run.sh
+      - name: Compile actual mesh and pinned LICM DXIL through SPIR-V and ACO
+        run: bash tools/offline-aco/run-ngg.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bounded-relative-aco-evidence
+          name: ngg-licm-aco-evidence
           path: offline-export/
