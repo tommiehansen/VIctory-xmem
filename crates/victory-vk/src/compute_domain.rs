@@ -10,8 +10,14 @@ use ash::{Device, vk};
 use std::collections::BTreeMap;
 
 const MAX_DOMAIN_BYTES: u64 = 256 << 20;
-// Vulkan 1.1 guarantees at least four per-stage storage buffers.
-const MAX_BINDINGS: usize = 4;
+// Title plans can describe up to eight bindings. Check actual device limits.
+const MAX_BINDINGS: usize = 8;
+
+fn storage_bindings_fit(count:usize,limits:&vk::PhysicalDeviceLimits)->bool {
+    count<=MAX_BINDINGS && count<=limits.max_per_stage_descriptor_storage_buffers as usize
+        && count<=limits.max_descriptor_set_storage_buffers as usize
+        && count<=limits.max_per_stage_resources as usize
+}
 const MAX_PIPELINES: usize = 128;
 const MAX_DISPATCHES: usize = 256;
 const MAX_PUSH_BYTES: usize = 128;
@@ -191,7 +197,7 @@ pub mod borrowed {
         {
             use ash::vk::Handle;
             let limits=&self.handles.limits;
-            if ranges.is_empty() || ranges.len()>MAX_BINDINGS
+            if ranges.is_empty() || !storage_bindings_fit(ranges.len(),limits)
                 || root.len()>MAX_PUSH_BYTES || root.len()%4!=0
                 || groups.iter().zip(limits.max_compute_work_group_count).any(|(&n,max)|n==0||n>max)
                 || ranges.iter().any(|r|r.handle==0||r.bytes==0||r.bytes>u64::from(limits.max_storage_buffer_range)
@@ -342,8 +348,9 @@ impl ComputeDomain {
     /// SPIR-V must be valid for the selected Vulkan device and the exact
     /// fixed storage-buffer/push-constant ABI, with no other resource access.
     pub unsafe fn pipeline(&mut self, words:&[u32], bindings:usize, push_bytes:usize) -> Result<PipelineId> {
+        let limits=unsafe{self.context.instance.get_physical_device_properties(self.context.physical)}.limits;
         if words.first()!=Some(&0x07230203) || words.len()>1<<20
-            || bindings>MAX_BINDINGS || push_bytes>MAX_PUSH_BYTES || push_bytes%4!=0
+            || !storage_bindings_fit(bindings,&limits) || push_bytes>MAX_PUSH_BYTES || push_bytes%4!=0
         {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
         if let Some((&id,_))=self.pipelines.iter().find(|(_,p)|p.words==words&&p.bindings==bindings&&p.push_bytes==push_bytes) {
             return Ok(id);

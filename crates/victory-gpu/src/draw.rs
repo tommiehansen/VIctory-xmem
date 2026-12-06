@@ -4483,7 +4483,7 @@ impl State {
             };
         }
         let count=t.host.root_srvs.len()+t.host.root_uavs.len();
-        if count==0||count>4||t.host.root_uavs.is_empty(){return None;}
+        if count==0||count>8||t.host.root_uavs.is_empty(){return None;}
         let heap=crate::descriptor::heap(*self.heaps.first().filter(|&&h|h!=0)? as This);
         let heap_key=std::ptr::from_ref(heap) as usize;
         let mut bindings=Vec::with_capacity(count);
