@@ -20,7 +20,7 @@ mod prc_stream_lifecycle {
             let seed_ns=begin.elapsed().as_nanos();
             let mut frame=start_frame;let mut selected=0usize;let mut copied=0usize;let mut aged=0u64;let mut max_frame_ns=0u128;
             let mut prepare_ns=0u128;let mut submit_ns=0u128;let mut scan_ns=0u128;let mut refresh_ns=0u128;let mut limits=Vec::new();
-            let mut finished=vec![false;n as usize];
+            let mut finished=vec![false;n as usize];let mut frame_ns=Vec::new();let mut admitted_frames=0usize;
             // Process a rewritten pending generation and reject completion of its old write.
             let idx=n-1;
             let old=stamps[idx as usize];
@@ -34,10 +34,14 @@ mod prc_stream_lifecycle {
                 let list=h.new_list().unwrap();
                 let t=Instant::now();
                 heap.wake_texture_stream(frame,room,&[]);
-                let on=adaptive_texture_stream();
-                if on {texture_stream_present(std::time::Duration::from_micros(if frame%2==0{16_667}else{33_333}));}
+                let enabled=adaptive_texture_stream();
+                if enabled {texture_stream_present(std::time::Duration::from_micros(if frame%2==0{16_667}else{33_333}));}
                 let before=Instant::now();
-                let (due,stats)=if on{let (due,stats)=heap.texture_stream_priority(frame,&[]);(due,Some(stats))}else{(heap.texture_slots_wanted(frame,4096,&[]).0,None)};
+                let admitted=if enabled && room {let (due,stats)=heap.texture_stream_priority(frame,&[]);admit_stream_pass(&stats,room).then_some((due,stats))}else{None};
+                let (due,stats)=match admitted{Some((due,stats))=>(due,Some(stats)),None=>(heap.texture_slots_wanted(frame,4096,&[]).0,None)};
+                let on=stats.is_some();
+                if pressure || case=="sparse"{assert!(!on,"unprofitable queue admitted");}
+                if on {admitted_frames+=1;}
                 scan_ns+=before.elapsed().as_nanos();
                 let mut due=due.into_iter();
                 let mut pass=stats.and_then(|s|TextureStreamPass::start(frame,s,room));
@@ -61,7 +65,7 @@ mod prc_stream_lifecycle {
                 }
                 drop(pass);
                 list.close();
-                let prep=t.elapsed().as_nanos();prepare_ns+=prep;max_frame_ns=max_frame_ns.max(prep);
+                let prep=t.elapsed().as_nanos();prepare_ns+=prep;max_frame_ns=max_frame_ns.max(prep);frame_ns.push(prep);
                 let before=Instant::now();
                 if !completed.is_empty(){h.execute(&[&list]);}
                 submit_ns+=before.elapsed().as_nanos();
@@ -76,7 +80,7 @@ mod prc_stream_lifecycle {
             }
             assert!(finished.iter().all(|&x|x));assert_eq!(selected,n as usize);
             assert_eq!(heap.prc_stream_pending(n+future),future as usize);
-            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} oracle=exact",frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
+            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} admitted_frames={admitted_frames} frame_ns={frame_ns:?} oracle=exact",frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
         }
     }
 }

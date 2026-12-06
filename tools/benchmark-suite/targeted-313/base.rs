@@ -20,7 +20,7 @@ mod prc_stream_lifecycle {
             let seed_ns=begin.elapsed().as_nanos();
             let mut frame=start_frame;let mut selected=0usize;let mut copied=0usize;let mut aged=0u64;let mut max_frame_ns=0u128;
             let mut prepare_ns=0u128;let mut submit_ns=0u128;let mut scan_ns=0u128;let mut refresh_ns=0u128;let mut limits=Vec::new();
-            let mut finished=vec![false;n as usize];
+            let mut finished=vec![false;n as usize];let mut frame_ns=Vec::new();
             // Process a rewritten pending generation and reject completion of its old write.
             let idx=n-1;
             let old=stamps[idx as usize];
@@ -53,7 +53,7 @@ mod prc_stream_lifecycle {
                 }
                 
                 list.close();
-                let prep=t.elapsed().as_nanos();prepare_ns+=prep;max_frame_ns=max_frame_ns.max(prep);
+                let prep=t.elapsed().as_nanos();prepare_ns+=prep;max_frame_ns=max_frame_ns.max(prep);frame_ns.push(prep);
                 let before=Instant::now();
                 if !completed.is_empty(){h.execute(&[&list]);}
                 submit_ns+=before.elapsed().as_nanos();
@@ -68,7 +68,7 @@ mod prc_stream_lifecycle {
             }
             assert!(finished.iter().all(|&x|x));assert_eq!(selected,n as usize);
             assert_eq!(heap.prc_stream_pending(n+future),future as usize);
-            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} oracle=exact",frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
+            println!("STREAM313 arm={arm} block={block} pos={pos} case={case} selected={selected} frames={} max_age={aged} seed_ns={seed_ns} prepare_ns={prepare_ns} scan_ns={scan_ns} refresh_ns={refresh_ns} max_frame_ns={max_frame_ns} submit_ns={submit_ns} bytes={copied} budget_min={} budget_max={} admitted_frames=0 frame_ns={frame_ns:?} oracle=exact",frame-start_frame,limits.iter().min().copied().unwrap_or(0),limits.iter().max().copied().unwrap_or(0));
         }
     }
 }
