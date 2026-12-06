@@ -151,6 +151,12 @@ jobs:
               test "$(grep -c 'RESIDENCY_303_EXACT .*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 144
               ;;
 
+            356)
+              cargo test --locked -p victory-gpu --lib production_residency_telemetry_controls -- --nocapture 2>&1 | tee "$RUNNER_TEMP/native/residency.log"
+              grep -q 'RESIDENCY_TELEMETRY controls=11 oracle=exact' "$RUNNER_TEMP/native/residency.log"
+              cargo test --locked -p victory-gpu --lib pressure_budget
+              printf 'Production telemetry decisions, not actual GPU migration or performance.\n' >> "$GITHUB_STEP_SUMMARY"
+              ;;
             352)
               cargo test --locked -p victory-shader --lib wide_smem_and_uniform_shifted_guest_loads -- --nocapture 2>&1 | tee "$RUNNER_TEMP/native/lowering.log"
               grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/native/lowering.log"

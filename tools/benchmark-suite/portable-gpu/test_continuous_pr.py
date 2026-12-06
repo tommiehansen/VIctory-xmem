@@ -10,9 +10,9 @@ def pr(n, head="a", base="b", title="perf(gpu): test"):
 
 class Discovery(unittest.TestCase):
 	def test_targeted_missing_coverage(self):
-		rows,pending=plan([pr(352),pr(381),pr(646),pr(408)],{},20)
-		self.assertEqual(pending,3)
-		self.assertEqual({(r["pr"],r["mode"]) for r in rows},{(352,"native"),(381,"native"),(646,"native")})
+		rows,pending=plan([pr(352),pr(356),pr(381),pr(646),pr(408)],{},20)
+		self.assertEqual(pending,4)
+		self.assertEqual({(r["pr"],r["mode"]) for r in rows},{(352,"native"),(356,"native"),(381,"native"),(646,"native")})
 
 	def test_bespoke_bc7_thin_and_mesh_handover(self):
 		rows,pending=plan([pr(565),pr(599),pr(586),pr(606),pr(664)],{},20)

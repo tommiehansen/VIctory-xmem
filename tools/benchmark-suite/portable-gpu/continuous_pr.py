@@ -14,6 +14,7 @@ PARKED = {402, 584, 585, 586, 595, 598, 618, 648, 650, 652}
 # These are explicit non-generic gates, not silently parked PRs.
 # Reopen a generic route only with a workload that reaches the mechanism.
 EXCLUDED_GENERIC = {
+	356: "Actual residency telemetry decision/fallback control; physical migration cost remains open.",
 	352: "Lowering activation only; independent semantic execution still required.",
 	381: "Native guard-path paired fixture; no generic substitution.",
 	646: "Native full translation cost, not generic mapping workload.",
@@ -24,7 +25,7 @@ EXCLUDED_GENERIC = {
 	664: "Position-first mesh: targeted render/clip correctness, physical wave and profitability gate.",
 	670: "Early depth rejection: actual WARP occlusion invocation and render parity, physical AMD/title activation pending.",
 }
-NATIVE = {352: "ubuntu-latest", 381: "windows-latest", 646: "windows-latest", 303: "ubuntu-24.04", 565: "windows-latest", 599: "windows-latest", 663: "windows-latest", 664: "windows-latest", 670: "windows-latest", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
+NATIVE = {356: "windows-latest", 352: "ubuntu-latest", 381: "windows-latest", 646: "windows-latest", 303: "ubuntu-24.04", 565: "windows-latest", 599: "windows-latest", 663: "windows-latest", 664: "windows-latest", 670: "windows-latest", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
 LEGACY = re.compile(r"compare #(\d+) ([0-9a-f]{40}) ([0-9a-f]{40}) (cpu|software|native)")
