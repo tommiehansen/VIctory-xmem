@@ -565,6 +565,10 @@ impl State {
 
     /// `object`'s copy ends; its space rests.
     fn end(&mut self, object: usize) -> bool {
+        self.end_at(object, None)
+    }
+
+    fn end_at(&mut self, object: usize, batch_epoch: Option<u64>) -> bool {
         let Some(copy) = self.by_object.remove(&object) else {
             return false;
         };
@@ -577,7 +581,7 @@ impl State {
             self.resting.push_back(Resting {
                 frame:crate::frame::current(),when:Instant::now(),
                 region:copy.region,first:copy.first,units:copy.units,
-                through:fence_retire().then(|| recordings().next),
+                through:batch_epoch.or_else(|| fence_retire().then(|| recordings().next)),
             });
         }
         self.live_bytes -= copy.len as u64;
@@ -588,6 +592,10 @@ impl State {
 
     /// The copies whose system bytes meet window offsets `[a, b)` end.
     fn end_meeting(&mut self, a: usize, b: usize) {
+        self.end_meeting_at(a,b,None);
+    }
+
+    fn end_meeting_at(&mut self, a:usize,b:usize,epoch:Option<u64>){
         let from = a.saturating_sub(self.longest);
         let hit: Vec<usize> = self
             .by_offset
@@ -596,8 +604,21 @@ impl State {
             .map(|(&(_, object), _)| object)
             .collect();
         for object in hit {
-            self.end(object);
+            self.end_at(object,epoch);
         }
+    }
+
+    // State is held by the caller; prevent new recordings while all ranges
+    // of this one map release are removed. A single completed-prefix epoch
+    // then protects every non-aliased generation, even overlapping chunks.
+    fn end_meeting_batch(&mut self,ranges:&[(usize,usize)]){
+        debug_assert!(fence_retire());
+        let active=recordings();
+        let epoch=active.next;
+        for &(a,b) in ranges {
+            self.end_meeting_at(a,b,Some(epoch));
+        }
+        drop(active);
     }
 }
 
@@ -774,9 +795,24 @@ extern "system" fn map_released(manager: usize, map: usize) -> u64 {
         // size} from +16, the physical after the virtual.
         unsafe {
             let (virtual_, physical) = (get::<u8>(map) as usize, get::<u8>(map + 1) as usize);
-            for i in virtual_..virtual_ + physical {
-                let chunk = map + 16 + 24 * i;
-                taken_back(get::<usize>(chunk + 8), get::<usize>(chunk + 16));
+            if fence_retire() && (2..=32).contains(&physical) {
+                let mut ranges=Vec::with_capacity(physical);
+                for i in virtual_..virtual_+physical {
+                    let chunk=map+16+24*i;
+                    let len=get::<usize>(chunk+16);
+                    if len!=0 && let Some(a)=window_offset(get::<usize>(chunk+8))
+                        && let Some(b)=a.checked_add(len) {
+                        ranges.push((a,b));
+                    }
+                }
+                if !ranges.is_empty() && let Some(s)=state().as_mut(){
+                    s.end_meeting_batch(&ranges);
+                }
+            } else {
+                for i in virtual_..virtual_ + physical {
+                    let chunk = map + 16 + 24 * i;
+                    taken_back(get::<usize>(chunk + 8), get::<usize>(chunk + 16));
+                }
             }
         }
     }
@@ -1079,7 +1115,23 @@ mod tests {
         let mut state=State::default();
         state.regions.push(Region{at:src as usize,free:BTreeMap::new(),largest:0});
         state.full=true;
-        state.resting.push_back(Resting{frame:0,when:now,region:0,first:0,units:16,through:Some(through)});
+        // Two real reader-backed generations, and one quarantined alias.
+        for (object,first,units,aliased) in [(1usize,0u32,8u32,false),(2,8,8,false),(3,16,1,true)] {
+            let offset=first as usize*UNIT;
+            let len=units as usize*UNIT;
+            state.by_offset.insert((offset,object),offset+len);
+            state.by_object.insert(object,Held{region:0,first,units,offset,len,aliased});
+            state.longest=state.longest.max(len);
+            state.live_bytes+=len as u64;
+            ALIVE.fetch_add(1,Relaxed);
+        }
+        state.end_meeting_batch(&[(0,2048),(1024,4096),(4096,4352)]);
+        assert!(state.by_object.is_empty() && state.by_offset.is_empty());
+        assert_eq!(state.live_bytes,0);
+        assert_eq!(state.alias_quarantine_bytes,UNIT as u64);
+        assert_eq!(state.resting.len(),2,"overlap must not retire twice");
+        assert!(state.resting.iter().all(|r|r.through.is_some_and(|e|e>=through)));
+        println!("GEOMETRY_OWNER_MAP_BATCH_EXACT ranges=3 retired=2 aliases=1");
         let settle=|s:&mut State|{
             s.settle_at::<true>(100,now+Duration::from_secs(60),SAFE_THROUGH.load(Acquire).checked_add(1));
         };
