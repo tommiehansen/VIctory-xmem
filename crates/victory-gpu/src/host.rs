@@ -6210,12 +6210,13 @@ impl HostList {
         // Committed buffers are allocation-granular at 64 KiB. Reuse
         // their tail instead of allocating a new resource for every copy.
         let capacity = size.next_multiple_of(64 << 10);
-        drop(d);
+        // Creation/mapping never accesses this recording. Keep its guard
+        // through publication rather than lock it twice on every cold upload.
         let Some((buffer, data)) = host.shared_buffer(capacity) else {
+            drop(d);
             return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
         };
-        name(&buffer, || format!("list texture upload {capacity:#x}"));
-        let mut d = self.deferred();
+        name(&buffer, || format!("list upload {capacity:#x}"));
         let index = d.uploads.len();
         d.hold_upload(buffer.clone(), capacity);
         d.texture_upload_cursor = Some(TextureUploadCursor { index, data: data as usize, used: size, capacity });
