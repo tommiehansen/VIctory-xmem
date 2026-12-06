@@ -2272,7 +2272,7 @@ impl State {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
                         | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV)) {
-                        let Some(&(_,_,_,_,index))=native.iter().find(|&&(stage,root,slot,word,_)|stage==stage_index&&root==u.root&&slot==u.slot&&word==u.dword) else {
+                        let Some(index)=native_stage_binding(native,stage_index,u.root,u.slot,u.dword) else {
                             return false;
                         };
                         values[u.index as usize] = index;
@@ -6159,6 +6159,24 @@ impl State {
         }
         true
     }
+}
+
+// A proof number is local to the translated shader stage, not the PSO.
+fn native_stage_binding(bindings:&[(usize,RootType,u8,u32,u32)],stage:usize,
+    root:RootType,slot:u8,word:u32)->Option<u32>{
+    bindings.iter().find(|&&(s,r,sl,w,_)|s==stage&&r==root&&sl==slot&&w==word)
+        .map(|&(_,_,_,_,index)|index)
+}
+
+#[cfg(test)]
+#[test]
+fn native_stage_binding_preserves_independent_dynamic_proofs(){
+    let root=RootType::Other(victory_shader::emit::USER_NATIVE_DYNAMIC_CBV);
+    let bindings=[(0,root,3,0,17),(1,root,3,0,42)];
+    assert_eq!(native_stage_binding(&bindings,0,root,3,0),Some(17));
+    assert_eq!(native_stage_binding(&bindings,1,root,3,0),Some(42));
+    assert_eq!(native_stage_binding(&bindings,2,root,3,0),None);
+    assert_eq!(native_stage_binding(&bindings,1,root,3,1),None);
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit
