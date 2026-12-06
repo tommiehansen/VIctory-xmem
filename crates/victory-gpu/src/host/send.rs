@@ -638,6 +638,18 @@ impl EventStaging {
 
     pub(crate) fn exhausted(&self)->bool { self.exhausted }
 
+    // Reuse the same hot upload span when the previous batch's consumer
+    // actually retired. Do not rotate through a megabyte of cold cache
+    // lines on synchronous or shallow-flight workloads. Pending/flight
+    // captures retain Arc ownership, so no reset before their fence.
+    pub(crate) fn rewind_if_idle(&mut self)->bool {
+        if self.used==0{return true;}
+        if std::sync::Arc::get_mut(&mut self.memory).is_none(){return false;}
+        self.used=0;
+        self.exhausted=false;
+        true
+    }
+
     // Match Larp's arena lifetime: append across submissions, not one
     // arena checkout per consumer. Reset only with exclusive ownership;
     // pending versions and submitted GPU reads retain strong references.
@@ -1083,7 +1095,12 @@ fn dr15_event_upload_warp_exact() {
     let beside=arena.capture(source.as_ptr() as usize,64).unwrap().unwrap();
     assert_eq!(beside.offset,64);
     assert!(std::sync::Arc::ptr_eq(&next.memory,&beside.memory));
+    assert!(!arena.rewind_if_idle(),"live pieces prevent early overwrite");
     drop(beside);drop(next);
+    assert!(arena.rewind_if_idle());
+    let reused=arena.capture(source.as_ptr() as usize,64).unwrap().unwrap();
+    assert_eq!(reused.offset,0);
+    drop(reused);
     if let Ok(memory)=std::sync::Arc::try_unwrap(arena.memory) {give_back(memory);}
     const N:usize=8192;
     let card=host.uav_buffer(N as u64).expect("persistent replica");

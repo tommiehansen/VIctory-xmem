@@ -461,6 +461,13 @@ impl Graphics {
         let from=span.start().max(base);
         let to=span.end().min(proof.span.end());
         if from>=to { return true; }
+        // One exclusivity check per newly opened capture batch, rather
+        // than each individual event. Multiple in-flight revisions keep
+        // their exact bytes while already retired batches reuse hot space.
+        #[cfg(windows)]
+        if self.pending.is_empty() {
+            if let Some(arena)=&mut self.staging {arena.rewind_if_idle();}
+        }
         for (a,b) in outside_iter(from-base,to-base,&proof.excluded) {
             let n=b-a;
             if self.pending_bytes.checked_add(n).is_none_or(|v| v>MAX_PENDING)
