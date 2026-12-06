@@ -74,12 +74,38 @@ int main(int argc, char **argv)
     VkDeviceCreateInfo dci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.pNext=&features,.queueCreateInfoCount=1,.pQueueCreateInfos=&q,.enabledExtensionCount=mesh ? 2 : 1,.ppEnabledExtensionNames=extensions};
     VkDevice device;
     CHECK(vkCreateDevice(physical,&dci,NULL,&device));
-    VkDescriptorSetLayoutBinding binding={.binding=0,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=16,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
-    VkDescriptorSetLayoutCreateInfo dlci={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=1,.pBindings=&binding};
-    VkDescriptorSetLayout set;
-    CHECK(vkCreateDescriptorSetLayout(device,&dlci,NULL,&set));
+    // Explicit, reflected set/binding/type/count tuples for compute fixtures.
+    // The existing one-binding layout is retained for earlier harness users.
+    VkDescriptorSetLayoutBinding bindings[8][32]={0};
+    uint32_t counts[8]={0}, set_count=1;
+    const char *spec=getenv("ACO_DESCRIPTOR_LAYOUT");
+    if (spec && !mesh) {
+        char *copy=strdup(spec); REQUIRE(copy);
+        char *save=NULL;
+        for (char *part=strtok_r(copy,",",&save);part;part=strtok_r(NULL,",",&save)) {
+            unsigned s,b,type,count; char extra;
+            REQUIRE(sscanf(part,"%u:%u:%u:%u%c",&s,&b,&type,&count,&extra)==4);
+            REQUIRE(s<8 && s<props.properties.limits.maxBoundDescriptorSets && counts[s]<32 &&
+                count>0 && count<=256 && (type==0 || type==1));
+            for (uint32_t i=0;i<counts[s];++i) REQUIRE(bindings[s][i].binding!=b);
+            bindings[s][counts[s]++]=(VkDescriptorSetLayoutBinding){
+                .binding=b,.descriptorType=type ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount=count,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
+            if(s+1>set_count) set_count=s+1;
+        }
+        free(copy);
+        REQUIRE(counts[0] || set_count>1);
+    } else {
+        bindings[0][0]=(VkDescriptorSetLayoutBinding){.binding=0,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=16,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
+        counts[0]=1;
+    }
+    VkDescriptorSetLayout sets[8]={0};
+    for(uint32_t s=0;s<set_count;++s) {
+        VkDescriptorSetLayoutCreateInfo dlci={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=counts[s],.pBindings=bindings[s]};
+        CHECK(vkCreateDescriptorSetLayout(device,&dlci,NULL,&sets[s]));
+    }
     VkPushConstantRange pc={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.size=words*4};
-    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=mesh ? 0 : 1,.pSetLayouts=mesh ? NULL : &set,.pushConstantRangeCount=mesh ? 0 : 1,.pPushConstantRanges=mesh ? NULL : &pc};
+    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=mesh ? 0 : set_count,.pSetLayouts=mesh ? NULL : sets,.pushConstantRangeCount=mesh ? 0 : 1,.pPushConstantRanges=mesh ? NULL : &pc};
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(device,&plci,NULL,&layout));
     VkShaderModuleCreateInfo smci={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=(size_t)len,.pCode=code};
@@ -175,7 +201,7 @@ int main(int argc, char **argv)
     if (fragment) vkDestroyShaderModule(device,fragment,NULL);
     vkDestroyShaderModule(device,module,NULL);
     vkDestroyPipelineLayout(device,layout,NULL);
-    vkDestroyDescriptorSetLayout(device,set,NULL);
+    for(uint32_t s=0;s<set_count;++s) vkDestroyDescriptorSetLayout(device,sets[s],NULL);
     vkDestroyDevice(device,NULL);
     vkDestroyInstance(instance,NULL);
     puts("ACO_COMPILE_ONLY_OK");

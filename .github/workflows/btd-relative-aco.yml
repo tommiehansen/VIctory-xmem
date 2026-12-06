@@ -25,41 +25,28 @@ jobs:
         with:
           name: descriptor-opt-63
           repository: tommiehansen/VIctory-xmem
-          run-id: 47599287372
+          run-id: 47601522965
           github-token: ${{ github.token }}
           path: compute-input/descriptor0
       - uses: actions/download-artifact@v4
         with:
           name: descriptor-opt-575
           repository: tommiehansen/VIctory-xmem
-          run-id: 47599287372
+          run-id: 47601522965
           github-token: ${{ github.token }}
           path: compute-input/descriptor1
-      - uses: actions/download-artifact@v4
-        with:
-          name: licm-native
-          repository: tommiehansen/VIctory-xmem
-          run-id: 47599537235
-          github-token: ${{ github.token }}
-          path: compute-input/licm
-      - uses: actions/download-artifact@v4
-        with:
-          name: fp16-scale-exact
-          repository: tommiehansen/VIctory-xmem
-          run-id: 47599472392
-          github-token: ${{ github.token }}
-          path: compute-input/fp16
-      - name: Verify exact fixture exports
+      - name: Verify pinned descriptor exports
         shell: bash
         run: |
           set -euxo pipefail
           mkdir -p offline-export
           for arm in 0 1; do
             cp "$(find compute-input/descriptor$arm -name descriptor-pressure.dxil -print -quit)" "offline-export/descriptor-$arm.dxil"
-            cp "$(find compute-input/licm -name pressure-licm-$arm.dxil -print -quit)" "offline-export/licm-$arm.dxil"
-            cp "$(find compute-input/fp16 -name scale-chain-$arm.dxil -print -quit)" "offline-export/fp16-$arm.dxil"
+            log="$(find compute-input/descriptor$arm -name pressure.txt -print -quit)"
+            test "$(grep -c 'DESCRIPTOR_PRESSURE_EXACT .*oracle=exact' "$log")" -eq 6
+            cp "$log" "offline-export/descriptor-$arm-exact.txt"
           done
-          printf '%s\n' '606 2d2f3eda476aca1aa0407244a9cca153ef4afea4 47599287372' '598 d92b12a84af1188020920c12404e5dc55c1dcf8d 47599537235' '586 e5dc5b1d912427f3e69afce7b97334877a956501 47599472392' > offline-export/production-revision.txt
+          printf '%s\n' '606 716f22ef5a837617eb67c06ad9f4e62c21eaa933 47601522965' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
