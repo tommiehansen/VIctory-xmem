@@ -2033,12 +2033,16 @@ impl NativeLocalDemand {
 }
 
 fn native_local_demand(start: u64, len: u64) -> bool {
+    native_local_demand_at(start,len,crate::frame::current())
+}
+
+fn native_local_demand_at(start: u64, len: u64, frame: u64) -> bool {
     if len < 16 << 10 { return false; }
     static DEMAND: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64,u64),NativeLocalDemand>>> =
         std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
     let mut entries = DEMAND.lock().unwrap_or_else(|e| e.into_inner());
     if entries.len() >= 4096 && !entries.contains_key(&(start,len)) { entries.clear(); }
-    entries.entry((start,len)).or_default().observe(crate::frame::current())
+    entries.entry((start,len)).or_default().observe(frame)
 }
 
 /// Strict first family: the ordinary path would copy a CPU-only SRV into
@@ -2284,6 +2288,66 @@ mod native_local_tests {
                         source_bytes * READERS as u64);
                     crate::host::private_copy_combine_test(None);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "independent legacy memory copy qualification"]
+    fn native_aside_direct_lifecycle_paired() {
+        let host=host().expect("WARP required");
+        for len in [4096usize,16384,65536,262144] {
+            let (shared,mapped)=host.shared_buffer(len as u64).unwrap();
+            let (back,readback)=host.shared_buffer(len as u64).unwrap();
+            for block in 0..8 {
+                let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                for (pos,direct) in order.into_iter().enumerate() {
+                    let mut source=vec![0x31u8;len];
+                    let start=source.as_mut_ptr() as u64;
+                    let prep=std::time::Instant::now();
+                    let list=host.new_list().unwrap();
+                    crate::records::defer_aside_copy_mode(&list,start,mapped as usize,len,direct);
+                    unsafe { list.list.CopyBufferRegion(&back,0,&shared,0,len as u64); }
+                    list.close();
+                    let prepare_ns=prep.elapsed().as_nanos();
+                    let mut submit_ns=0u128;
+                    for i in 0..8 {
+                        source.fill(0x31+i);
+                        let submit=std::time::Instant::now();
+                        host.execute(&[&list]);
+                        submit_ns+=submit.elapsed().as_nanos();
+                        assert_eq!(unsafe {std::slice::from_raw_parts(readback,len)}, &source[..]);
+                    }
+                    let retire=std::time::Instant::now();
+                    drop(list);
+                    let retire_ns=retire.elapsed().as_nanos();
+                    println!("DR12_ASIDE_DIRECT len={len} block={block} pos={pos} direct={} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns}",
+                        u32::from(direct));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_local_demand_cost_and_rejection() {
+        // Real production demand map and lock, but no synthetic UM admission
+        // or GPU allocation. Unique addresses isolate every block.
+        for family in ["small","cold","stable"] {
+            for block in 0..8u64 {
+                let start=0x1000_0000 + block*0x1000_0000;
+                let begin=std::time::Instant::now();
+                let mut accepted=0usize;
+                for i in 0..1024u64 {
+                    let (at,len,frame)=match family {
+                        "small"=>(start+i*65536,4096,i),
+                        "cold"=>(start+i*65536+0x2000000,65536,i),
+                        _=>(start+0x8000000,65536,i),
+                    };
+                    accepted+=usize::from(native_local_demand_at(at,len,frame));
+                }
+                let ns=begin.elapsed().as_nanos();
+                assert_eq!(accepted,if family=="stable" {1022} else {0});
+                println!("DR12_DEMAND_COST family={family} block={block} calls=1024 accepted={accepted} ns={ns}");
             }
         }
     }

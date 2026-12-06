@@ -1152,9 +1152,18 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
 
 /// Copy the complete CPU source at submission, as used by the aside ring.
 pub(crate) fn defer_aside_copy(list: &crate::host::HostList, from: u64, to: usize, len: usize) {
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    let direct = *DIRECT.get_or_init(|| std::env::var("VICTORY_MEMORY_ASIDE_DIRECT").as_deref()==Ok("1"));
+    defer_aside_copy_mode(list,from,to,len,direct);
+}
+
+/// The production legacy path with an independently selectable copy
+/// implementation; no native resource ABI or private GPU allocation.
+pub(crate) fn defer_aside_copy_mode(list: &crate::host::HostList, from: u64, to: usize, len: usize, direct: bool) {
     list.defer_host(move || {
         let into = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len) };
-        crate::host::read_there(from as *const u8, into);
+        if direct { crate::host::read_there_direct(from as *const u8, into); }
+        else { crate::host::read_there(from as *const u8, into); }
     });
 }
 

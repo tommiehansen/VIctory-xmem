@@ -7582,13 +7582,24 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// and by pieces where that fails; memory it has no record of by pieces.
 #[track_caller]
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
-    dst.fill(0);
+    read_there_inner(src,dst,false)
+}
+
+/// Avoid the redundant full destination write when the existing mapping
+/// census already covers every byte. Preserve zero-fill on failed reads.
+pub(crate) fn read_there_direct(src: *const u8, dst: &mut [u8]) -> usize {
+    read_there_inner(src,dst,true)
+}
+
+fn read_there_inner(src: *const u8, dst: &mut [u8], direct: bool) -> usize {
+    if !direct { dst.fill(0); }
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
     let mut runs = crate::inplace::shown_runs(start, len);
     if runs.is_empty() {
         runs.push((start, len));
     }
+    if direct && runs.as_slice() != [(start,len)] { dst.fill(0); }
     for (at, n) in runs {
         let piece = &mut dst[at - start..at - start + n];
         if read_into(at as *const u8, piece) {

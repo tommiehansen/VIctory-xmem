@@ -32,6 +32,16 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib native_local_lifecycle_paired -- --ignored --nocapture --test-threads=1 | tee local-paired.log
           test "$(grep -c DR12_LOCAL_COMBINED local-paired.log)" = 256
+      - name: Independent memory-only legacy copy and demand cost
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib native_aside_direct_lifecycle_paired -- --ignored --nocapture --test-threads=1 | tee aside-direct.log
+          test "$(grep -c DR12_ASIDE_DIRECT aside-direct.log)" = 128
+          cargo test --locked --release -p victory-gpu --lib native_local_demand_cost_and_rejection -- --nocapture --test-threads=1 | tee demand-cost.log
+          test "$(grep -c DR12_DEMAND_COST demand-cost.log)" = 24
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -39,3 +49,5 @@ jobs:
           path: |
             local-replay.log
             local-paired.log
+            aside-direct.log
+            demand-cost.log
