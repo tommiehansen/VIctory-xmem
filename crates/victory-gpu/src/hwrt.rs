@@ -5554,7 +5554,7 @@ pub(crate) fn report_line(frames: f64) {
         entries = cache_stats.entries, charged_bytes = cache_stats.bytes, peak_charged_bytes = cache_stats.peak,
         budget_bytes = meshlet_cache::BUDGET, pressure_touches = cache_stats.hits, decoded_admissions = cache_stats.misses,
         evicted = cache_stats.evicted, expired = cache_stats.expired, freed = cache_stats.freed,
-        oversized = cache_stats.oversized, blocks_made = upload_stats.made,
+        oversized = cache_stats.oversized, pressure_bypassed = cache_stats.bypassed, blocks_made = upload_stats.made,
         blocks_owned = upload_stats.live, packed_block_bytes_owned = upload_stats.bytes,
         "hardware RT decoded meshlet upload cache (unique committed blocks; excludes list/retired references)"
     );

@@ -71,6 +71,28 @@ impl Groups {
     fn is_empty(&self)->bool {self.last.is_none()&&self.rest.is_empty()}
 }
 
+// Bounded probation for one-pass streaming once the cache is full.
+// This stores only keys, never decoded data or GPU references.
+const PROBATION_SLOTS:usize=4096;
+struct Probation {
+    slots:Box<[Option<(Key,u64)>]>,
+}
+impl Probation {
+    fn new()->Self {Self {slots:vec![None;PROBATION_SLOTS].into_boxed_slice()}}
+    fn seen(&mut self,key:Key,serial:u64,window:u64)->bool {
+        let shape=(u64::from(key.1)<<1)|u64::from(key.2);
+        let mut h=(key.0>>2)^shape.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h=(h^(h>>30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let at=((h^(h>>27)) as usize)&(PROBATION_SLOTS-1);
+        let slot=&mut self.slots[at];
+        if slot.is_some_and(|(k,stamp)|k==key&&serial.saturating_sub(stamp)<=window) {
+            *slot=None; true
+        } else {
+            *slot=Some((key,serial)); false
+        }
+    }
+}
+
 pub(super) struct Stats {
     pub entries: usize,
     pub bytes: u64,
@@ -81,6 +103,7 @@ pub(super) struct Stats {
     pub expired: u64,
     pub freed: u64,
     pub oversized: u64,
+    pub bypassed: u64,
 }
 
 pub(super) struct MeshletCache<T> {
@@ -93,6 +116,7 @@ pub(super) struct MeshletCache<T> {
     epoch_policy: bool,
     // Created only after actual pressure. Stale keys are generation checked.
     eviction: Option<VecDeque<(Key,u64)>>,
+    probation: Option<Probation>,
     entries: usize,
     // committed block address -> (charge, number of cache entries)
     groups: Groups,
@@ -104,15 +128,16 @@ pub(super) struct MeshletCache<T> {
     expired: u64,
     freed: u64,
     oversized: u64,
+    bypassed: u64,
     last_sweep: u64,
 }
 
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
-            evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
+            evicted: 0, expired: 0, freed: 0, oversized: 0, bypassed: 0, last_sweep: 0,
         }
     }
 
@@ -252,6 +277,20 @@ impl<T> MeshletCache<T> {
         } else if let Some(g) = group.filter(|g| self.groups.contains(g.get())) {
             self.add_charge(Some(g), charge)
         } else {
+            // One-pass misses must not repeatedly displace useful cached
+            // data. At full capacity admit new keys only after a second
+            // observation; replacements and already owned groups retain
+            // their existing behavior. The caller/list still owns bytes.
+            if self.epoch_policy && self.map.get_inline(&key).is_none() {
+                let serial=self.misses;
+                let window=self.entries.max(PROBATION_SLOTS) as u64;
+                let probation=self.probation.get_or_insert_with(Probation::new);
+                if !probation.seen(key,serial,window) {
+                    self.bypassed+=1;
+                    dropped.push(value);
+                    return dropped;
+                }
+            }
             self.remove(&key, &mut dropped);
             let room = self.budget - charge;
             if self.bytes > room {
@@ -319,7 +358,7 @@ impl<T> MeshletCache<T> {
         self.entries -= removed;
         self.tracking=self.bytes>=self.track_at;
         self.freed += removed as u64;
-        if self.entries==0 { self.eviction=None; }
+        if self.entries==0 { self.eviction=None; self.probation=None; }
         else if self.eviction.as_ref().is_some_and(|q|q.len()>self.entries.saturating_mul(2).saturating_add(1024)) {
             self.rebuild_eviction();
         }
@@ -343,7 +382,7 @@ impl<T> MeshletCache<T> {
         Stats {
             entries: self.entries, bytes: self.bytes, peak: self.peak,
             hits: self.hits.load(Ordering::Relaxed), misses: self.misses,
-            evicted: self.evicted, expired: self.expired, freed: self.freed, oversized: self.oversized,
+            evicted: self.evicted, expired: self.expired, freed: self.freed, oversized: self.oversized, bypassed:self.bypassed,
         }
     }
 }
@@ -370,9 +409,38 @@ mod tests {
     }
 
     #[test]
+    fn hwrt_meshlet_cache_probation_preserves_hot_and_admits_new_working_set() {
+        let mut c=MeshletCache::new_packed(true,4*64);
+        for i in 1..=4u64 {c.insert_packed((i*256,3,false),i,None,64);}
+        let hot=(256,3,false);
+        for i in 5..=100u64 {
+            assert_eq!(c.get_packed(&hot),Some(&1));
+            let key=(i*256,3,false);
+            assert_eq!(c.insert_packed(key,i,None,64),vec![i]);
+            assert!(c.get_packed(&key).is_none());
+        }
+        assert_eq!(c.stats().bypassed,96);
+        assert_eq!(c.stats().evicted,0);
+        let new=(0x100000,3,false);
+        c.insert_packed(new,101,None,64);
+        assert!(c.get_packed(&new).is_none());
+        c.insert_packed(new,102,None,64);
+        assert_eq!(c.get_packed(&new),Some(&102));
+        assert_eq!(c.get_packed(&hot),Some(&1));
+        assert!(c.stats().bytes<=256);
+        assert!(c.stats().evicted>0);
+        c.invalidate(&Spans::One((0,u64::MAX)));
+        assert!(c.probation.is_none());
+    }
+
+    #[test]
     fn hwrt_meshlet_cache_pressure_queue_stale_generations_are_bounded() {
         let mut c = MeshletCache::new_packed(true, 4*64);
-        for i in 1..=8u64 { c.insert_packed((i*256,3,false),i,None,64); }
+        for i in 1..=8u64 {
+            let key=(i*256,3,false);
+            c.insert_packed(key,i,None,64);
+            if c.get_packed(&key).is_none() {c.insert_packed(key,i,None,64);}
+        }
         assert!(c.eviction.is_some());
         for i in 0..5000u64 {
             let key=(0x10000,3,false);
