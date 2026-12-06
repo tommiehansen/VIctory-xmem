@@ -215,3 +215,175 @@ fn native_triangle_selects_its_target_variant_on_each_draw() {
     slot::<Release>(heap, 0x10)(heap);
     slot::<Release>(pipeline, 0x10)(pipeline);
 }
+
+
+/// Synthetic guest command/resource stream through the actual eager list
+/// translation path. Not a captured title frame or a physical RT benchmark.
+#[test]
+#[ignore = "guest workload replay requires a D3D12 adapter"]
+fn prc_guest_geometry_stream_replay() {
+    use victory_shader::native::{header, primitive_header as prim};
+    victory_core::logging::init("warn");
+    let cache = tempfile::tempdir().unwrap();
+    crate::pipeline::use_pipeline_cache(cache.path().into());
+    let host = crate::host::host().expect("a D3D12 device");
+    let mut regs = [0u32; 128];
+    regs[prim::VS_OUT_CONFIG / 4] = 0x80;
+    regs[prim::POS_FORMAT / 4] = 4;
+    regs[prim::COL_FORMAT / 4] = 9;
+    regs[(header::SHADER_MASK + prim::STATE_SHIFT) / 4] = 15;
+    regs[(header::CB_COLOR_CONTROL + prim::STATE_SHIFT) / 4] = 0xcc0010;
+    regs[(header::CB_TARGET_MASK + prim::STATE_SHIFT) / 4] = 15;
+    // GFX10 merged-stage procedural triangle, one primitive indexing
+    // vertices 0,1,2. Derive a full-screen triangle from the vertex ID.
+    let primitive: &[u32] = &[
+        0xbefc03ff, 0x1003, 0xbf900009, // m0 = 3 vertices + 1 primitive, alloc
+        0x36040a81, 0x36060a82, // v2 = v5 & 1, v3 = v5 & 2
+        0x7e040d02, 0x7e060d03, // convert to float
+        0x100804ff, 0x40800000, 0x060808f3, // x = 4 * x - 1
+        0x100a06ff, 0x40000000, 0x060a0af3, // y = 2 * y - 1
+        0x7e0c02f0, 0x7e0e02f2, // z = .5, w = 1
+        0x7e1202ff, 0x00200400, // v9 = triangle indices
+        0xf8000941, 9, 0xf80008cf, 0x07060504, 0xbf810000,
+    ];
+    let pixel: &[u32] = &[0x7e0002f2, 0xf800180f, 0, 0xbf810000]; // white
+    let meta = |n: usize| {
+        let mut words = [0u32; 12];
+        words[..5].copy_from_slice(&[2, 36, n as u32, 0x440, 0x43]);
+        words
+    };
+    let (vs_meta, ps_meta) = (meta(primitive.len()), meta(pixel.len()));
+    let mut desc = [0usize; 17];
+    desc[1..3].copy_from_slice(&[regs.as_ptr() as usize, size_of_val(&regs)]);
+    desc[5..9].copy_from_slice(&[
+        pixel.as_ptr() as usize,
+        size_of_val(pixel),
+        ps_meta.as_ptr() as usize,
+        size_of_val(&ps_meta),
+    ]);
+    desc[13..17].copy_from_slice(&[
+        primitive.as_ptr() as usize,
+        size_of_val(primitive),
+        vs_meta.as_ptr() as usize,
+        size_of_val(&vs_meta),
+    ]);
+    let null = std::ptr::null();
+    let mut pipeline = null;
+    assert_eq!(
+        crate::device::native_graphics(
+            desc.as_ptr() as usize,
+            123,
+            &crate::object::IUNKNOWN,
+            &mut pipeline
+        ),
+        S_OK
+    );
+
+    let physical=std::env::var("PRC_REPLAY_AMD").as_deref()==Ok("1");
+    let adapter=host.adapter_id();
+    if physical { assert_eq!(u32::from_le_bytes(adapter[..4].try_into().unwrap()),0x1002); }
+    else { assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1")); }
+    let frequency=host.prc_replay_timestamp_frequency();
+    assert!(frequency>0);
+    let heap_desc = [1u64 | (1 << 32), 1, 0, 0];
+    let mut heap = null;
+    assert_eq!(crate::descriptor::create_heap(null,heap_desc.as_ptr().cast(),&crate::object::IUNKNOWN,&mut heap),S_OK);
+    const WIDTH:u32=128;
+    const ROW:u32=WIDTH*4;
+    const IMAGE:u64=(ROW*WIDTH) as u64;
+    const PAGE:usize=65536;
+    let backend=if physical{"amd"}else{"warp"};
+    println!("PRC_GUEST_ADAPTER backend={backend} adapter={adapter:?} driver={} timestamp_hz={frequency}",host.driver());
+    for (case,tiles,pages) in [("dense_geometry",32u32,0usize),("world_streaming",8,16)] {
+        for block in 0..4 {
+            let begin=std::time::Instant::now();
+            let make_texture=|| {
+                let mut desc=texture(WIDTH,WIDTH,28,1);
+                desc.flags|=1;
+                let mut resource=null;
+                assert_eq!(create_committed(null,&PROPERTIES,0,&desc,4,null.cast(),&RESOURCE_IIDS[0],&mut resource),S_OK);
+                resource
+            };
+            let source=make_texture();
+            let dest=make_texture();
+            let src_buf=crate::resource::test_buffer((pages.max(1)*PAGE) as u64);
+            let dst_buf=crate::resource::test_buffer((pages.max(1)*PAGE) as u64);
+            let (src_ptr,_)=crate::resource::buffer_bytes(src_buf).unwrap();
+            let (dst_ptr,_)=crate::resource::buffer_bytes(dst_buf).unwrap();
+            unsafe {
+                for i in 0..pages*PAGE {src_ptr.add(i).write((i.wrapping_mul(13).wrapping_add(i/PAGE+block)) as u8);}
+                std::ptr::write_bytes(dst_ptr,0xa5,pages*PAGE);
+            }
+            let mut slot_record=[0u64;16];
+            let handle=slot_record.as_mut_ptr() as u64;
+            crate::descriptor::create_rtv(null,source,std::ptr::null(),handle);
+            let readback=host.read_back_buffer(IMAGE+32).unwrap();
+            let mut queries:Option<ID3D12QueryHeap>=None;
+            unsafe {host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:4,NodeMask:0},&mut queries).unwrap();}
+            let queries=queries.unwrap();
+            let guest=crate::list::prc_replay_eager_list(pipeline);
+            let list=crate::list::host_list(guest).expect("eager list");
+            let prepare_ns=begin.elapsed().as_nanos();
+            let begin=std::time::Instant::now();
+            slot::<extern "system" fn(This,u32,*const This)>(guest,0x100)(guest,1,&heap);
+            slot::<extern "system" fn(This,u32)>(guest,0xa0)(guest,4);
+            slot::<extern "system" fn(This,u32,*const u64,i32,*const u64)>(guest,0x190)(guest,1,&handle,0,null.cast());
+            slot::<extern "system" fn(This,u64,*const [f32;4],u32,*const RECT)>(guest,0x1a0)(guest,handle,&[0.;4],0,null.cast());
+            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,0);}
+            let drawn=crate::draw::drawn();
+            for y in 0..tiles {
+                for x in 0..tiles {
+                    let viewport=D3D12_VIEWPORT{TopLeftX:(x*4) as f32,TopLeftY:(y*4) as f32,Width:4.,Height:4.,MaxDepth:1.,..Default::default()};
+                    let rect=RECT{left:(x*4) as i32,top:(y*4) as i32,right:(x*4+4) as i32,bottom:(y*4+4) as i32};
+                    slot::<extern "system" fn(This,u32,*const D3D12_VIEWPORT)>(guest,0xa8)(guest,1,&viewport);
+                    slot::<extern "system" fn(This,u32,*const RECT)>(guest,0xb0)(guest,1,&rect);
+                    slot::<extern "system" fn(This,u32,u32,u32,u32)>(guest,0x60)(guest,3,1,0,0);
+                }
+            }
+            assert_eq!(crate::draw::drawn()-drawn,u64::from(tiles*tiles),"actual host draw activation");
+            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,1);}
+            for i in 0..pages {
+                let offset=(i*PAGE) as u64;
+                slot::<extern "system" fn(This,This,u64,This,u64,u64)>(guest,0x78)(guest,dst_buf,offset,src_buf,offset,PAGE as u64);
+            }
+            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,2);}
+            slot::<extern "system" fn(This,This,This)>(guest,0x88)(guest,dest,source);
+            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,3);}
+            crate::list::ensure_state(list,dest,D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+            let target=host_resource(dest).expect("copied render target");
+            let mut from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::ManuallyDrop::new(Some(target.clone())),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,..Default::default()};
+            let mut to=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::ManuallyDrop::new(Some(readback.clone())),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT(28),Width:WIDTH,Height:WIDTH,Depth:1,RowPitch:ROW}}}};
+            unsafe {
+                list.list.CopyTextureRegion(&to,0,0,0,&from,None);
+                list.list.ResolveQueryData(&queries,D3D12_QUERY_TYPE_TIMESTAMP,0,4,&readback,IMAGE);
+                std::mem::ManuallyDrop::drop(&mut from.pResource);std::mem::ManuallyDrop::drop(&mut to.pResource);
+            }
+            assert_eq!(slot::<extern "system" fn(This)->HRESULT>(guest,0x48)(guest),S_OK);
+            let record_ns=begin.elapsed().as_nanos();
+            let begin=std::time::Instant::now();
+            host.execute(&[list]);
+            let submit_wait_ns=begin.elapsed().as_nanos();
+            let mut mapped=std::ptr::null_mut();
+            let (draw_ticks,copy_ticks,span_ticks)=unsafe {
+                readback.Map(0,None,Some(&mut mapped)).unwrap();
+                for y in 0..WIDTH as usize {for x in 0..WIDTH as usize {
+                    let expect=if x<(tiles*4) as usize && y<(tiles*4) as usize {255}else{0};
+                    assert_eq!(*mapped.cast::<u8>().add(y*ROW as usize+x*4),expect,"{case} pixel {x},{y}");
+                }}
+                let t=std::slice::from_raw_parts(mapped.cast::<u8>().add(IMAGE as usize).cast::<u64>(),4);
+                assert!(t.windows(2).all(|p|p[1]>=p[0])&&t[3]>t[0],"ordered timestamps");
+                let out=(t[1]-t[0],t[3]-t[2],t[3]-t[0]);readback.Unmap(0,None);
+                assert_eq!(std::slice::from_raw_parts(src_ptr,pages*PAGE),std::slice::from_raw_parts(dst_ptr,pages*PAGE),"streamed bytes");
+                out
+            };
+            let begin=std::time::Instant::now();
+            slot::<Release>(guest,0x10)(guest);
+            for resource in [source,dest,src_buf,dst_buf] {slot::<Release>(resource,0x10)(resource);}
+            drop(readback);drop(queries);
+            let retire_ns=begin.elapsed().as_nanos();
+            let ns=|ticks|u128::from(ticks)*1_000_000_000/u128::from(frequency);
+            println!("PRC_GUEST_REPLAY backend={backend} case={case} block={block} draws={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_wait_ns={submit_wait_ns} retire_ns={retire_ns} gpu_draw_ns={} gpu_copy_ns={} gpu_span_ns={} oracle=exact",tiles*tiles,pages*PAGE,ns(draw_ticks),ns(copy_ticks),ns(span_ticks));
+        }
+    }
+    slot::<Release>(heap,0x10)(heap);slot::<Release>(pipeline,0x10)(pipeline);
+}
