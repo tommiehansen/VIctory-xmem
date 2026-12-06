@@ -1924,21 +1924,29 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
         crate::rootsize::invalidate(true);
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
         crate::rootsize::invalidate(false);
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
+    #[cfg(feature = "diagnostics")]
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
-        let size = crate::rootsize::bound(true, address);
-        with_state(this, |_, s| s.set_sized_view(true, slot, address, size));
+        let _ = crate::rootsize::bound(true, address);
+        with_state(this, |_, s| s.set_view(true, slot, address));
     }
+    #[cfg(feature = "diagnostics")]
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
-        let size = crate::rootsize::bound(false, address);
-        with_state(this, |_, s| s.set_sized_view(false, slot, address, size));
+        let _ = crate::rootsize::bound(false, address);
+        with_state(this, |_, s| s.set_view(false, slot, address));
     }
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) use self::compute_view as compute_srv;
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) use self::graphics_view as graphics_srv;
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));

@@ -450,7 +450,7 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
-    #[cfg(windows)]
+    #[cfg(all(windows,feature="diagnostics"))]
     if execute && victory_loader::root_sizes::wanted() {
         // SAFETY: the mapped title has not executed yet.
         let result = unsafe {
@@ -465,7 +465,7 @@ pub fn run(
             tracing::warn!(%why, "semantic memory: root-size hooks inactive");
         }
     }
-    #[cfg(windows)]
+    #[cfg(all(windows,feature="diagnostics"))]
     if execute && victory_loader::root_sizes::wanted() {
         use victory_hle::semantic_observer as events;
         let sinks = victory_loader::semantic_events::Sinks {
@@ -481,7 +481,7 @@ pub fn run(
             Err(why) => tracing::warn!(%why, "semantic memory: lifecycle events inactive"),
         }
     }
-    #[cfg(windows)]
+    #[cfg(all(windows,feature="diagnostics"))]
     if execute && victory_loader::root_sizes::wanted() && victory_hle::semantic_observer::graphics_requested() {
         use victory_hle::semantic_observer as events;
         let sinks=victory_loader::heap_events::Sinks {

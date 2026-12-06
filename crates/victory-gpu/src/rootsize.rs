@@ -19,14 +19,10 @@
 //! larp's measurements (a builder's binds matched an address some other
 //! view of another size once had).
 //!
-//! **What it is used for.** A view with a size records the potential narrowed extent, but until
-//! identity and coverage are qualified [`refresh_len`] returns the full legacy
-//! extent. The view itself still runs to its copy's end. Without one (no setter ran for it, another address,
-//! another thread, a constant buffer, an unordered access view, the hooks
-//! not placed) all that is left is brought up to date, as before.
-//!
-//! What it assumes: a shader reads no further than the engine's size. If one
-//! does, the bytes past it stay as they were at an earlier refresh.
+//! **Observation only.** Count matching size hints at the API boundary.
+//! No size or extra state is carried into the renderer; the root view and
+//! its complete legacy refresh are unchanged. A future narrower range
+//! requires slot, resource generation and complete read coverage proof.
 //!
 //! Enabled only after complete hook installation under VICTORY_SEMANTIC_MEMORY=1.
 
@@ -42,14 +38,12 @@ thread_local! {
     static SET: [Cell<(u64, u64, u64)>; 2] = const { [Cell::new((0, 0, 0)), Cell::new((0, 0, 0))] };
 }
 
-/// Counts since the last line: setter calls, binds with a size, binds
-/// without, bytes brought up to date by size, and the bytes all that was
-/// left would have been.
+/// Counts since the last line: setter calls, matched/unmatched binds,
+/// and raw matched size hints (not a measured refresh saving).
 static LEARNED: AtomicU64 = AtomicU64::new(0);
 static SIZED: AtomicU64 = AtomicU64::new(0);
 static UNSIZED: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
-static LEFT: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// Presents between lines.
 const LINE_PRESENTS: u64 = 300;
@@ -101,21 +95,9 @@ pub(crate) fn bound(compute: bool, address: u64) -> u64 {
         UNSIZED.fetch_add(1, Relaxed);
     } else {
         SIZED.fetch_add(1, Relaxed);
+        BYTES.fetch_add(size, Relaxed);
     }
     size
-}
-
-/// Retain legacy refresh and count the potential narrowed extent for a root view with `size`
-/// (0: none) where `left` bytes of its copy lie from its address on.
-pub(crate) fn refresh_len(size: u64, left: u64) -> u64 {
-    // An address match is not a resource-generation or slot identity proof.
-    // Until the ownership/event consumer can prove it, measure the potential
-    // extent but keep legacy freshness. Never read a stale tail on a guess.
-    if size != 0 {
-        BYTES.fetch_add(size.min(left), Relaxed);
-        LEFT.fetch_add(left, Relaxed);
-    }
-    left
 }
 
 /// A non-SRV root bind invalidates a pending hint of the same kind.
@@ -126,17 +108,15 @@ pub(crate) fn invalidate(compute: bool) {
 }
 
 /// The line, from the counts over `frames` frames.
-fn line(frames: u64, learned: u64, sized: u64, unsized_: u64, bytes: u64, left: u64) -> String {
+fn line(frames: u64, learned: u64, sized: u64, unsized_: u64, bytes: u64) -> String {
     let f = frames.max(1) as f64;
     format!(
         "root sizes (the engine's setters, VICTORY_SEMANTIC_MEMORY), per frame: {:.0} setter \
-         calls, {:.0} root view binds with a size, {:.0} without; {:.1} MB proposed by size where all \
-         to the copy's end would be {:.1} MB",
+         calls, {:.0} root view binds with a size, {:.0} without; {:.1} MB in matched size hints (not a refresh saving)",
         learned as f64 / f,
         sized as f64 / f,
         unsized_ as f64 / f,
-        bytes as f64 / 1e6 / f,
-        left as f64 / 1e6 / f
+        bytes as f64 / 1e6 / f
     )
 }
 
@@ -152,7 +132,6 @@ pub(crate) fn presented() {
         SIZED.swap(0, Relaxed),
         UNSIZED.swap(0, Relaxed),
         BYTES.swap(0, Relaxed),
-        LEFT.swap(0, Relaxed),
     );
     if on() {
         tracing::info!("{text} (observation only; legacy refresh retained)");
@@ -215,17 +194,10 @@ mod tests {
     }
 
     #[test]
-    fn unproven_size_never_shrinks_legacy_refresh() {
-        assert_eq!(refresh_len(0, 6 << 20), 6 << 20, "no size: all that is left, as before");
-        assert_eq!(refresh_len(0x300, 6 << 20), 6 << 20);
-        assert_eq!(refresh_len(8 << 20, 6 << 20), 6 << 20, "never past the copy's end");
-    }
-
-    #[test]
     fn the_line_gives_per_frame_counts() {
-        let text = line(300, 3000, 2700, 300, 300 * 2_000_000, 300 * 40_000_000);
+        let text = line(300, 3000, 2700, 300, 300 * 2_000_000);
         assert!(text.contains("10 setter calls, 9 root view binds with a size, 1 without"), "{text}");
-        assert!(text.contains("2.0 MB proposed by size where all to the copy's end would be 40.0 MB"), "{text}");
-        assert!(line(0, 0, 0, 0, 0, 0).contains("0 setter calls"));
+        assert!(text.contains("2.0 MB in matched size hints (not a refresh saving)"), "{text}");
+        assert!(line(0, 0, 0, 0, 0).contains("0 setter calls"));
     }
 }

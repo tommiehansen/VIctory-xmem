@@ -113,7 +113,7 @@ enum Root {
     Table(u64),
     Constants(Vec<u32>),
     /// A root view's GPU address.
-    View(u64, u64),
+    View(u64),
 }
 
 #[repr(C)]
@@ -1013,10 +1013,10 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex streams of
 /// a cutscene frame reach further, and what lay past the first megabyte was
 /// never brought up to date - meshes without bodies, exploded triangles.
-fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64> {
+fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let shadow = crate::shadow::find(address, 1)?;
     let len = if srv {
-        crate::rootsize::refresh_len(size, shadow.left(address))
+        shadow.left(address)
     } else {
         shadow.left(address).min(1 << 16)
     };
@@ -1347,12 +1347,8 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        self.set_sized_view(compute, slot, address, 0);
-    }
-
-    pub(crate) fn set_sized_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         crate::um::cpu_ask(address, 1, "recorded root CBV/SRV/UAV");
-        set(self.roots(compute), slot, Root::View(address, size));
+        set(self.roots(compute), slot, Root::View(address));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -1671,8 +1667,8 @@ impl State {
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address, _)) if kind == USER_ROOT_ADDRESS => address as u32,
-                Some(&Root::View(address, _)) => (address >> 32) as u32,
+                Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address)) => (address >> 32) as u32,
                 _ => 0,
             };
         }
@@ -1681,7 +1677,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address, _)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                     ((s.gpu(address) - base) & 15) as u32
@@ -1750,7 +1746,7 @@ impl State {
             .iter()
             .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
             .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address, _)) => Some(address),
+                Some(&Root::View(address)) => Some(address),
                 _ => None,
             })
             .collect();
@@ -1758,7 +1754,7 @@ impl State {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
-                Root::View(address, _) if use_ != crate::memory::Use::Reads => {
+                Root::View(address) if use_ != crate::memory::Use::Reads => {
                     addresses.push(*address)
                 }
                 Root::Constants(values) => constants.extend_from_slice(values),
@@ -2285,11 +2281,11 @@ impl State {
                         continue;
                     }
                     let tabled = srv;
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false, 0) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
                             return false;
                         }
                         continue;
@@ -2301,12 +2297,12 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased, size) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv, size) else {
+                    let Some(mut gpu) = root_view(list, address, srv) else {
                         continue;
                     };
                     if biased {
@@ -2349,7 +2345,7 @@ impl State {
                     continue;
                 }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address, _)) => Some(address),
+                    Some(&Root::View(address)) => Some(address),
                     _ => {
                         once!(
                             slot,
@@ -2397,7 +2393,7 @@ impl State {
         slot: u8,
         writable: bool,
     ) -> u32 {
-        let Some(&Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) else {
+        let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return 0;
         };
         let cpu = crate::um::cpu_ask(address, 4, "root buffer");
@@ -2432,7 +2428,7 @@ impl State {
             .iter()
             .filter(|u| u.root == RootType::Descriptor && u.kind == ResourceType::Uav)
         {
-            let Some(&Root::View(address, _)) = self.roots_ref(compute).get(usize::from(u.slot))
+            let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(u.slot))
             else {
                 continue;
             };
@@ -2529,7 +2525,7 @@ impl State {
                 Root::Table(table) => {
                     let _ = write!(text, "\n  root {slot} table {table:#x}");
                 }
-                Root::View(address, _) => {
+                Root::View(address) => {
                     let _ = write!(text, "\n  root {slot} view {address:#x}");
                 }
                 Root::None => {}
@@ -3058,7 +3054,6 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
-        size: u64,
     ) -> bool {
         let heap = match self.heaps[0] {
             0 => None,
@@ -3111,10 +3106,11 @@ impl State {
                 (index, shadow)
             }
         };
-        // Record engine size hints without shrinking refresh until their
-        // context and generation are proved. Keep the descriptor extent unchanged.
+        // As for root descriptors (`root_view`): all that is left of the
+        // buffer is brought up to date. The first 1 MiB only left what lay
+        // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, crate::rootsize::refresh_len(size, s.left(*a)));
+            s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -4383,7 +4379,7 @@ impl State {
                     Root::Constants(v) => {
                         let _ = write!(text, " {slot}=constants {:x?}", &v[..v.len().min(48)]);
                     }
-                    Root::View(a, _) => {
+                    Root::View(a) => {
                         let _ = write!(text, " {slot}=view {a:#x}");
                         match crate::shadow::extent(*a) {
                             Some((start, len)) => {
@@ -4968,7 +4964,7 @@ impl State {
                 .chain(&stage.root_srvs)
                 .chain(&stage.root_uavs)
             {
-                if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) {
+                if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
