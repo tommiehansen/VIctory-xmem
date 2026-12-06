@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [stock, production, candidate, sink]
+        arm: [stock, production, candidate, sink, combined]
     steps:
       - run: dnf install -y zstd diffutils coreutils findutils grep git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
       - uses: actions/checkout@v4
@@ -38,18 +38,37 @@ jobs:
         if: matrix.arm != 'stock'
         shell: bash
         env:
-          VICTORY_ACO_REMAT: ${{ matrix.arm == 'candidate' && '1' || '0' }}
+          VICTORY_ACO_REMAT: ${{ (matrix.arm == 'candidate' || matrix.arm == 'combined') && '1' || '0' }}
           VICTORY_ACO_PRESSURE_REPORT: '1'
         run: |
           set -euxo pipefail
           ninja -C mesa-build -j 2 src/amd/compiler/tests/aco_tests
-          LD_PRELOAD="$PWD/mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so" mesa-build/src/amd/compiler/tests/aco_tests --no-check regalloc.dr11_temp_remat 2>&1 | tee pressure-export/focused.txt
-          grep -q '^DR11_FOCUSED_RELOADS ' pressure-export/focused.txt
+          # Mesa's unchecked runner deliberately returns 99. Accept only the
+          # complete, independently checked output from the single selected test.
+          set +e
+          LD_PRELOAD="$PWD/mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so" mesa-build/src/amd/compiler/tests/aco_tests --no-check regalloc.dr11_temp_remat > pressure-export/focused.txt 2>&1
+          rc=$?
+          set -e
+          cat pressure-export/focused.txt
+          test "$rc" = 99
+          python3 - <<'PY'
+          import os, pathlib
+          enabled = os.environ['VICTORY_ACO_REMAT'] == '1'
+          expected = [
+              'DR11_TEMP_REMAT recipes=160 reloads=53 unavailable=0' if enabled else 'DR11_TEMP_REMAT recipes=0 reloads=0 unavailable=0',
+              "Running 'regalloc.dr11_temp_remat'",
+              "Running 'regalloc.dr11_temp_remat/gfx11'",
+              'DR11_FOCUSED_RELOADS 0' if enabled else 'DR11_FOCUSED_RELOADS 53',
+              'Tests ran',
+          ]
+          actual = pathlib.Path('pressure-export/focused.txt').read_text().splitlines()
+          assert actual == expected, (actual, expected)
+          PY
       - name: Compile pressure workloads
         shell: bash
         env:
-          VICTORY_ACO_SINK: ${{ matrix.arm == 'sink' && '1' || '0' }}
-          VICTORY_ACO_REMAT: ${{ matrix.arm == 'candidate' && '1' || '0' }}
+          VICTORY_ACO_SINK: ${{ (matrix.arm == 'sink' || matrix.arm == 'combined') && '1' || '0' }}
+          VICTORY_ACO_REMAT: ${{ (matrix.arm == 'candidate' || matrix.arm == 'combined') && '1' || '0' }}
           VICTORY_ACO_PRESSURE_REPORT: '1'
         run: bash tools/offline-aco/run-pressure.sh
       - uses: actions/upload-artifact@v4
@@ -72,7 +91,8 @@ jobs:
           a=json.loads(pathlib.Path('dr11-pressure-production/stats.json').read_text())
           sink=json.loads(pathlib.Path('dr11-pressure-sink/stats.json').read_text())
           b=json.loads(pathlib.Path('dr11-pressure-candidate/stats.json').read_text())
-          assert a.keys()==b.keys()==stock.keys()==sink.keys()
+          combined=json.loads(pathlib.Path('dr11-pressure-combined/stats.json').read_text())
+          assert len(a)==36 and a.keys()==b.keys()==stock.keys()==sink.keys()==combined.keys()
           import re
           def focused(arm):
               return int(re.search(r'^DR11_FOCUSED_RELOADS (\d+)',pathlib.Path(f'dr11-pressure-{arm}/focused.txt').read_text(),re.M)[1])
@@ -82,8 +102,8 @@ jobs:
           assert any(int(x['stats']['Spilled SGPRs'])>0 for x in a.values()), 'no spill-positive stock case'
           assert any(int(x['stats']['Spilled SGPRs'])==0 for x in a.values()), 'no zero-spill stock control'
           for k in a:
-              assert a[k]['sha256']==b[k]['sha256']
-              print(k, stock[k]['stats'], a[k]['stats'], b[k]['stats'], sink[k]['placement'], b[k]['placement'])
+              assert len({arm[k]['sha256'] for arm in (stock,a,sink,b,combined)})==1, k
+              print(k, {name: arm[k] for name,arm in [('stock',stock),('production',a),('sink',sink),('remat',b),('combined',combined)]})
           assert any(int(b[k]['stats']['Spilled SGPRs']) < int(a[k]['stats']['Spilled SGPRs']) for k in a), 'no actual SGPR spill reduction'
           assert all(int(b[k]['stats']['Spilled SGPRs']) <= int(a[k]['stats']['Spilled SGPRs']) for k in a), 'SGPR spill regression'
           PY
