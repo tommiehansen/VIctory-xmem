@@ -8,6 +8,9 @@ Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay
 ## Exclusive #313 ownership — user directive
 #313 Dev owns #313 exclusively (100% allocation, no other PRs): production, CI, qualification and delivery. TL/BTD/PRC must not edit #313 or its branches, launch its CI, or promote it; read-only coordination/handoff only. Dev uses isolated dev/313-* branches, reuses pinned PRC evidence, and keeps independent checkpoints. No shared branch/ledger edits or upstream merge/force push.
 
+## Mandatory benchmark presentation
+All comparative results in PRs/reports/handoffs: Markdown tables (metric, baseline, candidate, absolute and % change, units); single metric may use a short structured list. Separate counts/bytes, timings, compiler stats and FPS; label paired vs pooled statistics, show regressions and scope. CI/commits/limits below; commands in fenced code blocks. BTD authors readable handoffs/PRs; PRC reformats existing open PRs, #633 first, preserves evidence, no reruns solely for formatting. #313 Dev exclusive. Full standard: ledger c701dda6.
+
 ## Context discipline (all roles)
 - Fetch ledger/log content inside Code Mode, filter/aggregate there, emit only compact summaries, relevant source ranges and exact errors. Never emit entire register or raw CI logs into chat. Fetch full content internally for SHA-guarded append if needed, without printing it. Read relevant historical evidence on demand; no need to re-ingest unchanged history.
 - Keep active checkpoint <= 8 KiB; retain all branch SHAs, run IDs and negative evidence in permanent history. Checkpoint before context exhaustion; new chats resume from this file + latest own checkpoint/role. Report <= 250 words per cycle unless user requests detail. Continue work during CI, no repetitive unchanged reruns.
@@ -21,8 +24,8 @@ Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay
  
 ## PRC 35/30/25/10 — next
 - Frame replay 35%: eager/thin CI47662997157/47663980778 passed WARP; not paired proof. Build ONE normal-path HWRT+ABI+ownership workload, baseline/combined/isolation, GPU timestamps and complete critical path; reuse existing capture interface. AMD package is follow-up.
-- HWRT 30%: CI47665144824 32 exact rows, 8/8, batch frees 32.95→19.70us pooled median, paired -40.55%, limited ledger benchmark. Qualify integrated sustained streaming and actual ray/indirect execution; public #429/#452 conflict, preserve candidates c1f08fd2f90345c27b21e440224ef1e2d63fade1 / 1929c9b643183d18a843184e8330d9ee2edfb225; #468 contributor foundation dependency must be documented. Prior WARP lifecycle -20.34%, synthetic sustained snapshots -14.81%, invalidation-only +9.55% inconclusive.
-- Shader combination 25%: CI47664209841/47664664536 exact WARP and ACO passed; dynamic CBV ISA -35.44%, visibility -71.14%, zero spills. Prior cross/missing total regressions; latest elapsed wins noisy. Verify production binding, candidate-specific semantic issues, strict Wave32 where supported. Single clamp CI47664819379 ISA -19.83%, VGPR -75%; CI47668579456 exact WARP consumer passed. No multi-clamp reopening.
+- HWRT 30%: qualify sustained streaming and actual ray/indirect execution; #468 foundation and #429/#452/#634 dependency/conflict order retained. Prior WARP lifecycle -20.34%, snapshots -14.81%, invalidation-only +9.55% inconclusive; detailed pins in ledger.
+- Shader 25%: CI47664209841/47664664536 exact WARP/ACO passed; dynamic CBV ISA -35.44%, visibility -71.14%, zero spills; elapsed mixed. Verify production binding, semantic issues, strict Wave32 where supported. Single clamp CI47664819379 ISA -19.83%, VGPR -75%; CI47668579456 exact WARP consumer passed. No multi-clamp reopening.
 - Remaining 10%: qualify other drafts; #313 transferred exclusively to #313 Dev.
  
 ## BTD 50/35/15 — next
