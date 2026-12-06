@@ -7,9 +7,9 @@ python3 - "$PWD/mesa-build/src/amd/vulkan/libvulkan_radeon.so" "$out/icd.json" <
 import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
-new="$(dirname "$(find position-input/new -name 'aligned-base.dxil' -print -quit)")"
+new="$(dirname "$(find position-input/new -name '*-base.dxil' -print -quit)")"
 expected=72
-for case in aligned cross missing; do
+for case in ${PRC_CASES:-aligned cross missing}; do
   for arm in base abi shader both; do
     stem="$out/abi-$case-$arm"
     cp "$new/$case-$arm.dxil" "$stem.dxil"

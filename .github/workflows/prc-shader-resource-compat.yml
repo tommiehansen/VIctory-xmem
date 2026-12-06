@@ -2,6 +2,9 @@ name: Warm paired four-arm resource ABI and guest memory
 on:
   push:
     branches: [prc/shader-family-resource-abi-20261206]
+    paths:
+      - 'tools/benchmark-suite/targeted-351/abi-factorial.rs'
+      - 'crates/victory-shader/src/emit/**'
   workflow_dispatch:
 permissions:
   contents: read
