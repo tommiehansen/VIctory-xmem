@@ -1,0 +1,19 @@
+name: DR XIV triangle vertex dataflow
+on:
+  push:
+    branches: ['btd/dr14-triangle-dataflow-20261206']
+jobs:
+  shader:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - name: Baseline and streamed triangle exactness
+        shell: bash
+        run: |
+          set -o pipefail
+          VICTORY_BVH_TRIANGLE_VERTEX_STREAM=0 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee baseline.log
+          grep -q '4 passed; 0 failed' baseline.log
+          VICTORY_BVH_TRIANGLE_VERTEX_STREAM=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee stream.log
+          grep -q '4 passed; 0 failed' stream.log

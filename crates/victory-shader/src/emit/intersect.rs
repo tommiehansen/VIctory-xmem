@@ -1159,6 +1159,9 @@ impl<'a> Lower<'a> {
         static EARLY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         let early=*EARLY.get_or_init(||std::env::var("VICTORY_BVH_TRIANGLE_EARLY").as_deref()==Ok("1"))
             && !self.ray_probe && !self.loop_probe;
+        static STREAM:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let stream=*STREAM.get_or_init(||std::env::var("VICTORY_BVH_TRIANGLE_VERTEX_STREAM").as_deref()==Ok("1"))
+            && !self.ray_probe && !self.loop_probe;
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The triangle's byte of the dword at byte 60: which of its
@@ -1172,7 +1175,14 @@ impl<'a> Lower<'a> {
         let j = self.s.m.bin(c, Bin::And, j, k3);
         // The node's vertices the triangle is made of, four bits each.
         let (k0, k1) = (k(self, 0), k(self, 1));
-        let maps: [V; 4] = std::array::from_fn(|n| k(self, bvh::vertex_map(n as u32)));
+        // Precompute byte offsets instead of multiplying three dynamic
+        // vertex indices. The packed offsets fit in three bytes.
+        let maps: [V; 4] = std::array::from_fn(|n| {
+            let map=bvh::vertex_map(n as u32);
+            k(self,if stream {
+                (0..3).fold(0,|bits,i|bits|(((map>>(4*i))&15)*12)<<(8*i))
+            } else {map})
+        });
         let (is0, is1, is2) = (
             self.s.m.cmp(c, pred::EQ, kind, k0),
             self.s.m.cmp(c, pred::EQ, kind, k1),
@@ -1181,22 +1191,28 @@ impl<'a> Lower<'a> {
         let map = self.s.m.select(c, is2, maps[2], maps[3]);
         let map = self.s.m.select(c, is1, maps[1], map);
         let map = self.s.m.select(c, is0, maps[0], map);
-        let mut p = Vec::with_capacity(3);
-        for n in 0..3 {
-            let nibble = k(self, 4 * n);
-            let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
-            let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
-            // Relative to the ray's origin.
-            let r: Vec<V> = (0..3)
-                .map(|a| {
-                    let f = self.as_float(words[a]);
-                    self.s.m.bin(c, Bin::Sub, f, ray.origin[a])
-                })
-                .collect();
-            p.push([r[0], r[1], r[2]]);
-        }
+        let read_vertex = |l: &mut Self,n: u32| -> [V;3] {
+            let shift=k(l,if stream{8*n}else{4*n});
+            let vertex=l.s.m.bin(c,Bin::LShr,map,shift);
+            let byte=if stream {
+                let mask=k(l,255);
+                l.s.m.bin(c,Bin::And,vertex,mask)
+            } else {
+                let vertex=l.s.m.bin(c,Bin::And,vertex,k15);
+                l.s.m.bin(c,Bin::Mul,vertex,k12)
+            };
+            let words=l.bvh_node_words(at,Some(byte),0,3);
+            std::array::from_fn(|a| {
+                let f=l.as_float(words[a]);
+                l.s.m.bin(c,Bin::Sub,f,ray.origin[a])
+            })
+        };
+        // Baseline materializes all relative coordinates before the shear.
+        // Streaming keeps one raw vertex live at a time; no pruning or
+        // change to intersection arithmetic or memory addresses.
+        let p:Option<[[V;3];3]>=if stream{None}else{
+            Some(std::array::from_fn(|n|read_vertex(self,n as u32)))
+        };
         // The ray's largest axis z, and x and y after it in an order that
         // keeps the winding.
         let fzero = self.s.m.f32(0);
@@ -1230,7 +1246,8 @@ impl<'a> Lower<'a> {
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
         let mut sheared = Vec::with_capacity(3);
-        for r in p {
+        for n in 0..3 {
+            let r=match p {Some(p)=>p[n],None=>read_vertex(self,n as u32)};
             let r = axes(self, r);
             let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
             let x = self.s.m.bin(c, Bin::Sub, r[0], x);
