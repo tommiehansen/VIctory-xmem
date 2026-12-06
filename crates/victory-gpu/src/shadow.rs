@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -37,14 +37,8 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
-    /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Page and partial-range freshness share one ownership lock.
+    copied: Mutex<CopyEpochs>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// When the copy was last asked for (`crate::host::moment`): a window
@@ -77,6 +71,19 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
 }
 
+// Both freshness tables were always accessed under the page lock.
+// Keep them in the same epoch so a read needs no nested synchronization.
+struct CopyEpochs {
+    pages: Vec<u64>,
+    ranged: [(usize,usize,u64);2],
+}
+
+impl CopyEpochs {
+    fn ranged(&self,from:usize,to:usize)->u64 {
+        self.ranged.iter().filter(|r|r.0<=from&&to<=r.1).map(|r|r.2).max().unwrap_or(0)
+    }
+}
+
 /// What a copy in the card's memory ([`by_address`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -89,6 +96,7 @@ struct Card {
     dirty: Mutex<Vec<(usize, usize)>>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    owner: OnceLock<Weak<Shadow>>,
     /// The buffers' bytes.
     size: u64,
     /// Whether the side shaders see is in the card's own memory (else in
@@ -107,7 +115,35 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 }
 
 /// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+static CARDED: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
+type DirtyQueue=Mutex<Vec<Weak<Shadow>>>;
+static DIRTY:DirtyQueue=Mutex::new(Vec::new());
+static DIRTY_DRAIN:Mutex<()>=Mutex::new(());
+
+fn dirty_queue_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_SHADOW_DIRTY_QUEUE").as_deref()==Ok("1"))
+}
+
+// Drain the sparse set without holding the queue lock while taking any
+// shadow's dirty lock. Publishing and clearing touched happen under that
+// shadow's lock: a later write either joins this snapshot or enqueues anew.
+fn card_dirty_queued(queue:&DirtyQueue)->Vec<(Arc<Shadow>,Vec<(usize,usize)>)>{
+    let pending=std::mem::take(&mut *queue.lock().unwrap_or_else(|e|e.into_inner()));
+    let mut out=Vec::with_capacity(pending.len());
+    for weak in pending {
+        let Some(shadow)=weak.upgrade() else{continue;};
+        let Some(card)=shadow.card.as_ref() else{continue;};
+        let ranges={
+            let mut dirty=card.dirty.lock().unwrap_or_else(|e|e.into_inner());
+            card.touched.store(false,Ordering::Release);
+            std::mem::take(&mut *dirty)
+        };
+        if !ranges.is_empty(){out.push((shadow,joined(ranges)));}
+    }
+    out.sort_unstable_by_key(|(shadow,_)|shadow.id);
+    out
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were.
@@ -132,6 +168,10 @@ pub(crate) fn card_stats() -> [u64; 4] {
 /// they touch. The ranges are taken: the caller copies them to the card's
 /// side (`Host::card_before`).
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if dirty_queue_enabled(){
+        let _drain=DIRTY_DRAIN.lock().unwrap_or_else(|e|e.into_inner());
+        return card_dirty_queued(&DIRTY);
+    }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
@@ -185,12 +225,12 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect()
+    let mut carded=CARDED.lock().unwrap_or_else(|e|e.into_inner());
+    let mut out=Vec::with_capacity(carded.len());
+    carded.retain(|weak|{
+        if let Some(shadow)=weak.upgrade(){out.push(shadow);true}else{false}
+    });
+    out
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -211,6 +251,30 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod card_tests {
     use super::joined;
+
+    #[test]
+    fn sparse_dirty_queue_drains_and_rearms_exact_ranges(){
+        use super::{DirtyQueue,Shadow,card_dirty_queued};
+        let queue=DirtyQueue::default();
+        let a=Shadow::unbacked(0,std::ptr::null_mut(),4096);
+        let b=Shadow::unbacked(4096,std::ptr::null_mut(),4096);
+        a.card_changed_runs_with_queue([(8,16),(24,32)].into_iter(),Some(&queue));
+        a.card_changed_runs_with_queue([(12,28)].into_iter(),Some(&queue));
+        b.card_changed_runs_with_queue([(0,0)].into_iter(),Some(&queue));
+        assert_eq!(queue.lock().unwrap().len(),1);
+        let first=card_dirty_queued(&queue);
+        assert_eq!(first.len(),1);
+        assert_eq!(first[0].0.id,a.id);
+        assert_eq!(first[0].1,[(8,32)]);
+        assert!(card_dirty_queued(&queue).is_empty());
+        a.card_changed_runs_with_queue([(40,48)].into_iter(),Some(&queue));
+        b.card_changed_runs_with_queue([(0,4)].into_iter(),Some(&queue));
+        let next=card_dirty_queued(&queue);
+        assert_eq!(next.len(),2);
+        assert_eq!(next[0].1,[(40,48)]);
+        assert_eq!(next[1].1,[(0,4)]);
+        assert!(card_dirty_queued(&queue).is_empty());
+    }
 
     #[test]
     fn ranges_join_where_they_touch() {
@@ -771,7 +835,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+        let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
@@ -1063,8 +1127,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            copied: Mutex::new(CopyEpochs{pages:vec![0; pages as usize],ranged:[(0,0,0);2]}),
             watched: AtomicU8::new(0),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -1147,7 +1210,7 @@ impl Shadow {
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same =
-            crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+            crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from,to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -1155,18 +1218,6 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
-    }
-
-    /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copied`'s lock.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged
-            .iter()
-            .filter(|r| r.0 <= from && to <= r.1)
-            .map(|r| r.2)
-            .max()
-            .unwrap_or(0)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -1226,7 +1277,7 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = self.ranged(from, to);
+        let ranged = copied.ranged(from,to);
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -1239,7 +1290,7 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied[page - base];
+            let at = &mut copied.pages[page - base];
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
@@ -1268,15 +1319,15 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
-        {
-            // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+        let bytes=if runs.is_empty() {0} else {
+            let runs=by_parts(runs,&again_at,&crate::watch::parts_written(&again_at));
+            self.take_all(runs)
+        };
+        // All of the range is in the copy as of this asking. Publish both
+        // epoch tables under the same lock only after all copies finish.
+        copied.ranged[0]=(from,to,now);
+        if to-from>=copied.ranged[1].1-copied.ranged[1].0 {
+            copied.ranged[1]=(from,to,now);
         }
         bytes
     }
@@ -1396,6 +1447,10 @@ impl Shadow {
 
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        self.card_changed_runs_with_queue(runs,dirty_queue_enabled().then_some(&DIRTY));
+    }
+
+    fn card_changed_runs_with_queue(&self,runs:impl Iterator<Item=(usize,usize)>,queue:Option<&DirtyQueue>){
         let Some(card) = &self.card else {
             return;
         };
@@ -1415,7 +1470,12 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        if let Some(queue)=queue {
+            if !card.touched.swap(true,Ordering::AcqRel) {
+                let owner=card.owner.get().expect("carded shadow registered before use");
+                queue.lock().unwrap_or_else(|e|e.into_inner()).push(owner.clone());
+            }
+        } else {card.touched.store(true,Ordering::Release);}
     }
 
     /// `bytes` were put into title memory at `address`, and the submission
@@ -1843,10 +1903,12 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         staging,
         dirty: Mutex::default(),
         touched: Default::default(),
+        owner:OnceLock::new(),
         size,
         on_card,
     });
     let shadow = Arc::new(shadow);
+    shadow.card.as_ref().unwrap().owner.set(Arc::downgrade(&shadow)).ok().expect("new card owner");
     CARDED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1958,10 +2020,12 @@ impl Shadow {
             staging: none(),
             dirty: Mutex::default(),
             touched: Default::default(),
+        owner:OnceLock::new(),
             size: len,
             on_card: false,
         });
         let shadow = Arc::new(shadow);
+        shadow.card.as_ref().unwrap().owner.set(Arc::downgrade(&shadow)).ok().expect("new card owner");
         std::mem::forget(shadow.clone());
         shadow
     }

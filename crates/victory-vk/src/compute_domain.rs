@@ -93,7 +93,7 @@ impl ComputePipeline {
 /// or queue submission is transferred to this object.
 pub mod borrowed {
     use super::*;
-    use std::sync::{Arc,Mutex,OnceLock};
+    use std::sync::{Arc,Mutex,OnceLock,Weak};
     use ash::{Entry,Instance};
 
     const MAX_IDLE_DESCRIPTORS:usize=16;
@@ -107,7 +107,9 @@ pub mod borrowed {
 
     struct Pipeline {
         inner:ComputePipeline,
+        source:Option<Arc<[u32]>>,
         idle:Mutex<Vec<(vk::DescriptorPool,vk::DescriptorSet)>>,
+        live:Mutex<Vec<Weak<DescriptorLease>>>,
         _owner:Arc<Handles>,
     }
     impl Drop for Pipeline {
@@ -121,7 +123,7 @@ pub mod borrowed {
 
     /// The range is relative to the real Vulkan buffer, not the D3D12
     /// resource. Suballocation offsets must be obtained from the owner.
-    #[derive(Clone,Copy,Debug)]
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub struct BufferRange {
         pub handle:u64,
         pub offset:u64,
@@ -131,15 +133,24 @@ pub mod borrowed {
     /// Prepared pipeline and descriptor storage retained by the host
     /// command-list lease. Never destroys or waits for the borrowed device.
     pub struct PreparedDispatch {
+        descriptors:Arc<DescriptorLease>,
+        root:Vec<u8>,
+        groups:[u32;3],
+    }
+
+    // Immutable descriptor contents may be shared by recorded dispatches.
+    // The host retains all bound resources for each recording independently.
+    // Only weak entries survive in the lookup cache; an expired handle is
+    // never considered a match, even if the driver reuses its numeric value.
+    struct DescriptorLease {
         pipeline:Arc<Pipeline>,
         pool:vk::DescriptorPool,
         set:vk::DescriptorSet,
-        root:Vec<u8>,
-        groups:[u32;3],
+        ranges:Vec<BufferRange>,
         reuse:bool,
     }
 
-    impl Drop for PreparedDispatch {
+    impl Drop for DescriptorLease {
         fn drop(&mut self){
             // The caller has retired every recording and submission using this set.
             if self.reuse {
@@ -186,14 +197,43 @@ pub mod borrowed {
         pub unsafe fn prepare(&mut self,words:&[u32],ranges:&[BufferRange],
             root:&[u8],groups:[u32;3])->Result<PreparedDispatch>
         {
+            let (reuse,share)=Self::descriptor_policy();
+            unsafe{self.prepare_with_policy(words,ranges,root,groups,reuse,share)}
+        }
+
+        fn descriptor_policy()->(bool,bool){
             static REUSE:OnceLock<bool>=OnceLock::new();
             let reuse=*REUSE.get_or_init(||std::env::var("VICTORY_VK_DESCRIPTOR_REUSE").as_deref()!=Ok("0"));
-            unsafe{self.prepare_with_reuse(words,ranges,root,groups,reuse)}
+            static SHARE:OnceLock<bool>=OnceLock::new();
+            let share=*SHARE.get_or_init(||std::env::var("VICTORY_VK_DESCRIPTOR_SHARE").as_deref()==Ok("1"));
+            (reuse,share)
+        }
+
+        /// Same safety contract as prepare. The immutable title pack owns
+        /// the exact SPIR-V allocation; retain it to avoid hot-path code
+        /// comparisons without trusting an address after it is freed.
+        pub unsafe fn prepare_shared_words(&mut self,words:&Arc<[u32]>,ranges:&[BufferRange],
+            root:&[u8],groups:[u32;3])->Result<PreparedDispatch>
+        {
+            let (reuse,share)=Self::descriptor_policy();
+            unsafe{self.prepare_inner(words,Some(words),ranges,root,groups,reuse,share)}
         }
 
         // Separate control for matched qualification of the same production path.
         pub(super) unsafe fn prepare_with_reuse(&mut self,words:&[u32],ranges:&[BufferRange],
             root:&[u8],groups:[u32;3],reuse:bool)->Result<PreparedDispatch>
+        {
+            unsafe{self.prepare_with_policy(words,ranges,root,groups,reuse,false)}
+        }
+
+        pub(super) unsafe fn prepare_with_policy(&mut self,words:&[u32],ranges:&[BufferRange],
+            root:&[u8],groups:[u32;3],reuse:bool,share:bool)->Result<PreparedDispatch>
+        {
+            unsafe{self.prepare_inner(words,None,ranges,root,groups,reuse,share)}
+        }
+
+        unsafe fn prepare_inner(&mut self,words:&[u32],source:Option<&Arc<[u32]>>,ranges:&[BufferRange],
+            root:&[u8],groups:[u32;3],reuse:bool,share:bool)->Result<PreparedDispatch>
         {
             use ash::vk::Handle;
             let limits=&self.handles.limits;
@@ -203,16 +243,26 @@ pub mod borrowed {
                 || ranges.iter().any(|r|r.handle==0||r.bytes==0||r.bytes>u64::from(limits.max_storage_buffer_range)
                     || r.offset.checked_add(r.bytes).is_none() || r.offset%limits.min_storage_buffer_offset_alignment.max(1)!=0)
             {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
-            let pipeline=if let Some(p)=self.pipelines.iter().find(|p|p.inner.words==words
-                && p.inner.bindings==ranges.len() && p.inner.push_bytes==root.len()) {
+            let matches_abi=|p:&Pipeline|p.inner.bindings==ranges.len()&&p.inner.push_bytes==root.len();
+            let cached=source.and_then(|source|self.pipelines.iter().find(|p|matches_abi(p)
+                && p.source.as_ref().is_some_and(|cached|Arc::ptr_eq(cached,source))));
+            let pipeline=if let Some(p)=cached.or_else(||self.pipelines.iter().find(|p|matches_abi(p)&&p.inner.words==words)) {
                 p.clone()
             } else {
                 if self.pipelines.len()>=MAX_PIPELINES{return Err(vk::Result::ERROR_TOO_MANY_OBJECTS);}
                 let inner=ComputePipeline::create(&self.handles.device,words,ranges.len(),root.len())?;
-                let p=Arc::new(Pipeline{inner,idle:Mutex::new(Vec::new()),_owner:self.handles.clone()});
+                let p=Arc::new(Pipeline{inner,source:source.cloned(),idle:Mutex::new(Vec::new()),live:Mutex::new(Vec::new()),_owner:self.handles.clone()});
                 self.pipelines.push(p.clone());
                 p
             };
+            if share {
+                let mut live=pipeline.live.lock().unwrap_or_else(|e|e.into_inner());
+                live.retain(|entry|entry.strong_count()!=0);
+                if let Some(descriptors)=live.iter().filter_map(Weak::upgrade)
+                    .find(|entry|entry.ranges.as_slice()==ranges) {
+                    return Ok(PreparedDispatch{descriptors,root:root.to_vec(),groups});
+                }
+            }
             let d=&pipeline.inner.device;
             let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(ranges.len() as u32)];
             let cached=if reuse {pipeline.idle.lock().unwrap_or_else(|e|e.into_inner()).pop()} else {None};
@@ -225,19 +275,34 @@ pub mod borrowed {
                 };
                 (pool,set)
             };
-            let infos:Vec<_>=ranges.iter().map(|r|[vk::DescriptorBufferInfo::default()
-                .buffer(vk::Buffer::from_raw(r.handle)).offset(r.offset).range(r.bytes)]).collect();
-            let writes:Vec<_>=infos.iter().enumerate().map(|(i,info)|vk::WriteDescriptorSet::default().dst_set(set)
-                .dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info)).collect();
-            unsafe{d.update_descriptor_sets(&writes,&[]);}
-            Ok(PreparedDispatch{pipeline,pool,set,root:root.to_vec(),groups,reuse})
+            // The admission gate already bounds all descriptor writes.
+            // Keep transient update metadata on the stack, not the allocator.
+            let mut infos=[vk::DescriptorBufferInfo::default();MAX_BINDINGS];
+            for (info,r) in infos.iter_mut().zip(ranges) {
+                *info=vk::DescriptorBufferInfo::default()
+                    .buffer(vk::Buffer::from_raw(r.handle)).offset(r.offset).range(r.bytes);
+            }
+            let mut writes=[vk::WriteDescriptorSet::default();MAX_BINDINGS];
+            for (i,info) in infos[..ranges.len()].iter().enumerate() {
+                writes[i]=vk::WriteDescriptorSet::default().dst_set(set)
+                    .dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info));
+            }
+            unsafe{d.update_descriptor_sets(&writes[..ranges.len()],&[]);}
+            let descriptors=Arc::new(DescriptorLease{pipeline: pipeline.clone(),pool,set,
+                ranges:if share {ranges.to_vec()} else {Vec::new()},reuse});
+            if share {
+                let mut live=pipeline.live.lock().unwrap_or_else(|e|e.into_inner());
+                if live.len()<64 {live.push(Arc::downgrade(&descriptors));}
+            }
+            Ok(PreparedDispatch{descriptors,root:root.to_vec(),groups})
         }
     }
 
     impl PreparedDispatch {
         #[cfg(test)]
         pub(super) fn descriptor_identity(&self)->(vk::DescriptorPool,vk::DescriptorSet){
-            (self.pool,self.set)
+            (self.descriptors.pool,self.descriptors.set)
         }
 
         /// Record without a separate queue submission or any CPU copy.
@@ -250,7 +315,7 @@ pub mod borrowed {
         pub unsafe fn record(&self,command:u64) {
             use ash::vk::Handle;
             let cmd=vk::CommandBuffer::from_raw(command);
-            let p=&self.pipeline.inner;
+            let p=&self.descriptors.pipeline.inner;
             let d=&p.device;
             let before=[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ|vk::AccessFlags::SHADER_WRITE)];
@@ -260,7 +325,7 @@ pub mod borrowed {
                 d.cmd_pipeline_barrier(cmd,vk::PipelineStageFlags::ALL_COMMANDS,vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),&before,&[],&[]);
                 d.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,p.pipeline);
-                d.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,p.layout,0,&[self.set],&[]);
+                d.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,p.layout,0,&[self.descriptors.set],&[]);
                 if !self.root.is_empty(){d.cmd_push_constants(cmd,p.layout,vk::ShaderStageFlags::COMPUTE,0,&self.root);}
                 d.cmd_dispatch(cmd,self.groups[0],self.groups[1],self.groups[2]);
                 d.cmd_pipeline_barrier(cmd,vk::PipelineStageFlags::COMPUTE_SHADER,vk::PipelineStageFlags::ALL_COMMANDS,
@@ -560,6 +625,21 @@ fn exclusive_compute_domain_exact() {
         assert_ne!(recycled.descriptor_identity(),prepared0.descriptor_identity());
         assert_ne!(recycled.descriptor_identity(),prepared1.descriptor_identity());
         drop((recycled,simultaneous));
+        // Identical immutable descriptors share a live lease, but changing
+        // a range must not mutate any existing recording.
+        let shared0=unsafe{borrowed.prepare_with_policy(&words,&left,&root,[1024,1,1],true,true)}.unwrap();
+        let shared1=unsafe{borrowed.prepare_with_policy(&words,&left,&next,[1024,1,1],true,true)}.unwrap();
+        let distinct=unsafe{borrowed.prepare_with_policy(&words,&right,&next,[1024,1,1],true,true)}.unwrap();
+        assert_eq!(shared0.descriptor_identity(),shared1.descriptor_identity());
+        assert_ne!(shared0.descriptor_identity(),distinct.descriptor_identity());
+        drop(shared1);
+        domain.submit(0,0,|_,cmd,_|{
+            unsafe{shared0.record(cmd.as_raw());distinct.record(cmd.as_raw());}
+            Ok(())
+        }).unwrap();
+        assert_eq!(domain.read(c).unwrap(),expected);
+        drop((shared0,distinct));
+        println!("VK_BORROWED_SHARED_EXACT");
         // Compare complete prepare/record/submit/retire, including descriptor updates.
         // Retained original sets must remain unchanged while other sets are recycled.
         let poison=vec![0u8;N*4];
