@@ -11057,6 +11057,215 @@ mod tests {
         }
     }
 
+
+    // Physical streaming/remap -> TLAS -> inline ray query. The two BLASes
+    // are retained for the whole fixture; this is not a title lifetime soak.
+    #[test]
+    #[ignore = "physical AMD DXR 1.1 and compiled ray query required"]
+    fn prc_hwrt_remap_ray_hit_equivalence() {
+        let h = host().expect("requested host");
+        let device = &h.device;
+        let adapter = h.adapter_id();
+        assert_eq!(u32::from_le_bytes(adapter[..4].try_into().unwrap()),0x1002);
+        assert!(raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0);
+        let device5: ID3D12Device5 = device.cast().unwrap();
+        let ray_code = std::fs::read(std::env::var_os("PRC_RAY_QUERY_DXIL").expect("compiled ray query")).unwrap();
+        let remap_code = crate::host::compile(REMAP_HLSL,s!("remap"),s!("cs_5_1")).unwrap();
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0,&remap_code).unwrap() };
+        let ray_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0,&ray_code).unwrap() };
+        let pso = root_pipeline(device,&remap_code,&root).unwrap();
+        let ray_pso = root_pipeline(device,&ray_code,&ray_root).unwrap();
+        let sig = remap_command_signature(device,&root).unwrap();
+        let make = |bytes,state| create_default_buffer(device,bytes,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,state).unwrap();
+        let va = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
+        let (vertices,ptr) = h.upload_buffer(72).unwrap();
+        let mut blases = Vec::new();
+        for (i,z) in [2.0f32,4.0].into_iter().enumerate() {
+            let verts = [-1.0f32,-1.0,z, 1.0,-1.0,z, 0.0,1.0,z];
+            unsafe { std::ptr::copy_nonoverlapping(verts.as_ptr(),ptr.cast::<f32>().add(i*9),9); }
+            let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0, IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0, VertexCount: 3, IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: va(&vertices)+i as u64*36, StrideInBytes: 12,
+                        },
+                    },
+                },
+            };
+            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                NumDescs: 1, DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geom },
+            };
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut info); }
+            assert!(info.ResultDataMaxSizeInBytes > 0 && info.ScratchDataSizeInBytes > 0);
+            let dest = make(info.ResultDataMaxSizeInBytes,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            let scratch = make(info.ScratchDataSizeInBytes,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let list = h.new_list().unwrap();
+            let l = list4(&list).unwrap();
+            unsafe {
+                l.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: va(&dest), Inputs: inputs,
+                    SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: va(&scratch),
+                },None);
+                l.ResourceBarrier(&[uav_barrier()]);
+            }
+            list.close();
+            h.execute(&[&list]);
+            blases.push(dest);
+        }
+        let (source,source_ptr) = h.upload_buffer(128).unwrap();
+        let (zeros,zero_ptr) = h.upload_buffer(256).unwrap();
+        unsafe { std::ptr::write_bytes(zero_ptr,0,256); }
+        let instances = make(128,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let stats = make(256,D3D12_RESOURCE_STATE_COPY_DEST);
+        let output = make(256,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let read = h.read_back_buffer(256).unwrap();
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 2, DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: va(&instances) },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut info); }
+        assert!(info.ResultDataMaxSizeInBytes > 0 && info.ScratchDataSizeInBytes > 0);
+        let tlas = make(info.ResultDataMaxSizeInBytes,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        let scratch = make(info.ScratchDataSizeInBytes,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        println!("HWRT_RAY_ADAPTER adapter={adapter:?} driver={} tier={}",h.driver(),raytracing_tier(device).0);
+        for block in 0..8 {
+            let order = if block%2==0 {[0,1,2,2,1,0]} else {[2,1,0,0,1,2]};
+            for (pos,arm) in order.into_iter().enumerate() {
+                let reuse = arm==2;
+                let mut ledger = Ledger::<usize>::new();
+                ledger.map = AddressMap::new(arm!=0);
+                let mut cache = remap::TableCache::<ID3D12Resource,Vec<ID3D12Resource>>::default();
+                let mut run = remap::RemapRun::default();
+                let (args,args_ptr) = h.upload_buffer(REMAP_ARGS).unwrap();
+                unsafe { args_ptr.add(12).cast::<[u32;3]>().write_unaligned([1,1,1]); }
+                let keys = [0x10000u64,0x20000];
+                let mut owners = [0usize,1];
+                let mut prepare_ns=0u128;
+                let mut record_ns=0u128;
+                let mut submit_ns=0u128;
+                let mut retire_ns=0u128;
+                for generation in 1..=16u64 {
+                    let started=std::time::Instant::now();
+                    if generation==1 || generation%4==0 {
+                        if generation!=1 { owners.swap(0,1); }
+                        for (i,&key) in keys.iter().enumerate() {
+                            if generation!=1 { ledger.free(generation,key,key+256); }
+                            ledger.catch_up(generation+1);
+                            ledger.put(key,Placed::new(generation*2+i as u64,owners[i],true,0,Vec::new()));
+                        }
+                    }
+                    let mut expected = Vec::new();
+                    for i in 0..2 {
+                        let mut words = [0u32;16];
+                        words[0]=1f32.to_bits(); words[5]=1f32.to_bits(); words[10]=1f32.to_bits();
+                        words[3]=(i as f32*4.0).to_bits();
+                        words[12]=0xff000000|(10+i as u32);
+                        words[14]=keys[i] as u32; words[15]=(keys[i]>>32) as u32;
+                        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(),source_ptr.cast::<u32>().add(i*16),16); }
+                        let addr=va(&blases[owners[i]]);
+                        words[14]=addr as u32; words[15]=(addr>>32) as u32;
+                        expected.extend(words);
+                    }
+                    let table=cache.prepare_remap(ledger.version,reuse,
+                        |buf| {
+                            let mut refs=Vec::new();
+                            for (key,p) in ledger.placed_blases() {
+                                buf.push((key,va(&blases[p.host]))); refs.push(p.host);
+                            }
+                            (refs,0)
+                        },
+                        |named,refs| named.iter().map(|&i| blases[refs[i]].clone()).collect(),
+                        |entries| {
+                            let size=std::mem::size_of_val(entries) as u64;
+                            let (buffer,ptr)=h.upload_buffer(size)?;
+                            unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr().cast::<u8>(),ptr,size as usize); }
+                            let addr=va(&buffer);
+                            Some((buffer,addr,size))
+                        },drop,drop).expect("table allocation");
+                    let bound=run.bind_no_wait(table,generation,generation-1,
+                        |addr,mask| unsafe {args_ptr.cast::<u64>().write_unaligned(addr);args_ptr.add(8).cast::<u32>().write_unaligned(mask);},
+                        drop,drop,drop);
+                    assert!(!bound.prior_in_flight && !bound.same_sub_conflict);
+                    prepare_ns+=started.elapsed().as_nanos();
+                    let started=std::time::Instant::now();
+                    let list=h.new_list().unwrap();
+                    let l=list4(&list).unwrap();
+                    unsafe {
+                        l.CopyBufferRegion(&stats,0,&zeros,0,256);
+                        l.ResourceBarrier(&[crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        l.SetComputeRootSignature(&root);
+                        l.SetPipelineState(&pso);
+                        l.SetComputeRoot32BitConstants(0,4,[2u32,0,0,1].as_ptr().cast(),0);
+                        l.SetComputeRootShaderResourceView(1,va(&source));
+                        l.SetComputeRootUnorderedAccessView(3,va(&instances));
+                        l.SetComputeRootUnorderedAccessView(4,va(&stats));
+                        l.ExecuteIndirect(&sig,1,&args,0,None::<&ID3D12Resource>,0);
+                        l.ResourceBarrier(&[crate::host::transition(&instances,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                        l.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                            DestAccelerationStructureData: va(&tlas),Inputs: inputs,
+                            SourceAccelerationStructureData:0,ScratchAccelerationStructureData:va(&scratch),
+                        },None);
+                        l.ResourceBarrier(&[uav_barrier()]);
+                        l.SetComputeRootSignature(&ray_root);
+                        l.SetPipelineState(&ray_pso);
+                        l.SetComputeRootShaderResourceView(0,va(&tlas));
+                        l.SetComputeRootUnorderedAccessView(1,va(&output));
+                        l.Dispatch(1,1,1);
+                        l.ResourceBarrier(&[
+                            crate::host::transition(&instances,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            crate::host::transition(&stats,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        ]);
+                        l.CopyBufferRegion(&read,0,&instances,0,128);
+                        l.CopyBufferRegion(&read,128,&stats,0,8);
+                        l.CopyBufferRegion(&read,136,&output,0,36);
+                        l.ResourceBarrier(&[
+                            crate::host::transition(&instances,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                            crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST),
+                            crate::host::transition(&output,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        ]);
+                    }
+                    list.close();
+                    record_ns+=started.elapsed().as_nanos();
+                    let started=std::time::Instant::now();
+                    h.execute(&[&list]);
+                    submit_ns+=started.elapsed().as_nanos();
+                    unsafe {
+                        let mut ptr=std::ptr::null_mut();
+                        read.Map(0,None,Some(&mut ptr)).unwrap();
+                        let got=std::slice::from_raw_parts(ptr.cast::<u32>(),43);
+                        assert_eq!(&got[..32],expected.as_slice());
+                        assert_eq!(&got[32..34],&[2,0]);
+                        let depth=|i:usize| [2.0f32,4.0][owners[i]].to_bits();
+                        assert_eq!(&got[34..43],&[1,10,depth(0),1,11,depth(1),0,u32::MAX,0]);
+                        read.Unmap(0,None);
+                    }
+                    let started=std::time::Instant::now();
+                    drop(bound);drop(list);
+                    retire_ns+=started.elapsed().as_nanos();
+                }
+                let counters=cache.stats;
+                assert_eq!(counters.snapshot_hits,if reuse {11}else{0});
+                let started=std::time::Instant::now();
+                drop(run);drop(cache);drop(args);
+                retire_ns+=started.elapsed().as_nanos();
+                println!("HWRT_RAY_CHAIN arm={arm} block={block} pos={pos} submissions=16 rays=48 hits=32 snapshot_hits={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",counters.snapshot_hits,counters.copied_bytes);
+            }
+        }
+    }
+
     #[test]
     fn every_live_blas_is_found_in_the_remap_table() {
         let live: Vec<(u64, u64)> = (1..=3000u64).map(|k| (k * 0x1_0000, 0xA000_0000 + k * 0x100)).collect();
