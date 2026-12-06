@@ -834,6 +834,9 @@ impl<'a> Lower<'a> {
         let first=mapped(at);
         static BLOCK:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         let vector_loads=*BLOCK.get_or_init(||std::env::var("VICTORY_BVH_STREAM_VECTOR_LOADS").as_deref()==Ok("1"));
+        static EMPTY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let empty_prune=*EMPTY.get_or_init(||std::env::var("VICTORY_BVH_EMPTY_CHILD_PRUNE").as_deref()==Ok("1"))
+            && !self.ray_probe && !self.loop_probe;
         let mut results=[([none;4],[infinity;4]);2];
         let mut ends=[wb,hb];
         for (arm,block) in [wb,hb].into_iter().enumerate(){
@@ -855,6 +858,23 @@ impl<'a> Lower<'a> {
                     };
                     if vector_loads{block_words=self.bvh_node_words(half,None,0,12);}
                 }
+                // The original slab result is unconditionally NONE when
+                // the child is absent or either required page is unmapped.
+                // Skip its coordinate loads (non-vector path), decoding
+                // and all slab work before creating their live ranges.
+                let skip=if empty_prune{
+                    let head=self.cur;
+                    let valid=self.s.m.cmp(head,pred::NE,children[n],none);
+                    let valid=match there{
+                        Some(mapped)=>self.s.m.bin(head,Bin::And,valid,mapped),
+                        None=>valid,
+                    };
+                    let work=self.s.m.new_block();
+                    let join=self.s.m.new_block();
+                    self.s.m.terminate(head,Term::CondBr(valid,work,join));
+                    self.cur=work;
+                    Some((head,join))
+                }else{None};
                 let bx:Vec<V>=if arm==0 {
                     let words=if vector_loads{
                         let start=(n%2)*6;
@@ -878,6 +898,16 @@ impl<'a> Lower<'a> {
                     bx
                 };
                 let (id,dist)=self.bvh_box_slab(&bx,children[n],there,ray,inverse,none,infinity,fzero);
+                let (id,dist)=if let Some((head,join))=skip{
+                    let end=self.cur;
+                    self.s.m.terminate(end,Term::Br(join));
+                    self.cur=join;
+                    let child=self.s.m.phi(join,self.s.t.i32);
+                    self.s.m.set_phi(child,vec![(none,head),(id,end)]);
+                    let distance=self.s.m.phi(join,self.s.t.f32);
+                    self.s.m.set_phi(distance,vec![(infinity,head),(dist,end)]);
+                    (child,distance)
+                }else{(id,dist)};
                 results[arm].0[n]=id;
                 results[arm].1[n]=dist;
             }
