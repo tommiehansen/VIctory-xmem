@@ -1,0 +1,43 @@
+name: Targeted production texture streaming lifecycle
+on:
+  push:
+    branches: [prc/313-native-stream-lifecycle-20261206]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 8627a990a489e3ccc62879868d30d5662197df54
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:8627a990a489e3ccc62879868d30d5662197df54; do
+            name="${pair%%:*}"; sha="${pair#*:}"
+            git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
+            test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
+            cat tools/benchmark-suite/targeted-313/stage.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/texture.rs"
+            cat tools/benchmark-suite/targeted-313/queue.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/descriptor/host.rs"
+            cat "tools/benchmark-suite/targeted-313/$name.rs" >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
+            (cd "$RUNNER_TEMP/$name" && cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle --no-run)
+          done
+          for b in 0 1 2 3 4 5 6 7; do
+            if ((b%2==0)); then order=(base disabled enabled enabled disabled base); else order=(enabled disabled base base disabled enabled); fi
+            for p in 0 1 2 3 4 5; do
+              arm="${order[$p]}"
+              if [[ "$arm" = base ]]; then tree=base; else tree=candidate; fi
+              if [[ "$arm" = enabled ]]; then on=1; else on=0; fi
+              (cd "$RUNNER_TEMP/$tree" && VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_STREAM_FRAME="$on" PRC_ARM="$arm" PRC_BLOCK="$b" PRC_POS="$p" cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/evidence.txt"
+            done
+          done
+          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 144
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: production-stream-lifecycle
+          path: evidence.txt
