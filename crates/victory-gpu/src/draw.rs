@@ -1794,16 +1794,16 @@ impl State {
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
+        self.prepare_for(list, indexed, false, true)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches. A
     /// depth plane the draw uses before the pass that gives it its twin's
     /// contents is given them first, and the draw prepared again.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        let done = self.prepare_for_once(list, indexed, mesh);
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool, allow_native:bool) -> bool {
+        let done = self.prepare_for_once(list, indexed, mesh,allow_native);
         if done && self.planes_due(list) {
-            return self.prepare_for_once(list, indexed, mesh);
+            return self.prepare_for_once(list, indexed, mesh,allow_native);
         }
         done
     }
@@ -1879,7 +1879,7 @@ impl State {
         });
     }
 
-    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool,allow_native:bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -1899,9 +1899,15 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        if !self.bind(list, p, false) {
-            return false;
-        }
+        // The baseline PSO is available throughout. Native admission uses
+        // the graphics roots and the same exact snapshot/lease checks as CS.
+        let alternate=if allow_native {
+            crate::pipeline::host_pipeline_for_native_graphics(self.pipeline as This,&self.native_targets)
+                .filter(|v|!v.compute&&v.mesh==p.mesh&&v.rects==p.rects&&v.slots==p.slots)
+                .and_then(|v|self.native_raw_bindings(list,v,false).map(|b|(v,b)))
+        }else{None};
+        let native_bound=alternate.as_ref().is_some_and(|(v,b)|self.bind_native(list,v,false,b));
+        if !native_bound && !self.bind(list,p,false){return false;}
         let l = &list.list;
         // Vertex buffers the input layout reads.
         if !(self.vertex_set == Some((self.vertex_stamp, p.slots))) {
@@ -2025,7 +2031,7 @@ impl State {
 
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
-    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(RootType,u8,u32,u32)>> {
+    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline,compute:bool) -> Option<Vec<(RootType,u8,u32,u32)>> {
         use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
@@ -2036,7 +2042,7 @@ impl State {
             let t = stage.translated();
             for u in t.host.user_data.iter().filter(|u| matches!(u.root,
                 RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV))) {
-                let Root::Table(table) = *self.roots_ref(true).get(usize::from(u.slot))? else {
+                let Root::Table(table) = *self.roots_ref(compute).get(usize::from(u.slot))? else {
                     return None;
                 };
                 if table % 32 != 0 { return None; }
@@ -2061,7 +2067,7 @@ impl State {
                 let word=if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV) {
                     let proof=t.host.root_indexed_views.get(u.dword as usize)?;
                     if proof.table_slot!=u.slot||proof.shift!=5{return None;}
-                    let value=self.user_value(true,proof.constant_slot,RootType::Constants,proof.constant_dword);
+                    let value=self.user_value(compute,proof.constant_slot,RootType::Constants,proof.constant_dword);
                     // The guest uses wrapping arithmetic; only specialize
                     // the subset proven inside the snapshotted declared table.
                     let at=value.checked_mul(32)?.checked_add(proof.byte_offset)?;
@@ -4781,7 +4787,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let alternate = variant
-            .and_then(|variant| self.native_raw_bindings(list, variant).map(|bindings| (variant, bindings)));
+            .and_then(|variant| self.native_raw_bindings(list, variant,true).map(|bindings| (variant, bindings)));
         #[cfg(feature = "diagnostics")]
         if variant.is_some() {
             crate::records::native_profile_end(started,"guest_admission_and_prepare",
@@ -5559,7 +5565,7 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = self.prepare_for(list, false, true,true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -6263,11 +6269,26 @@ impl State {
                 (bounded, 0)
             }
         };
+        // host_signature above has exactly one draw/mesh/dispatch argument
+        // and no root arguments. The selected PSO may therefore have its
+        // own root signature without interpreting any indirect data anew.
+        static INDIRECT_ABI:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let native_indirect=*INDIRECT_ABI.get_or_init(||
+            std::env::var("VICTORY_NATIVE_INDIRECT_ABI").as_deref()==Ok("1"));
+        let compute_variant=if native_indirect && kind==DISPATCH {
+            crate::pipeline::host_pipeline_for_native_raw(self.pipeline as This)
+                .and_then(|v|self.native_raw_bindings(list,v,true).map(|b|(v,b)))
+        }else{None};
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare_for(list, kind == INDEXED,false,native_indirect),
+            MESH => self.prepare_for(list, false,true,native_indirect),
             DISPATCH => {
-                self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true))
+                let bind=|state:&mut Self|{
+                    if let Some((v,b))=&compute_variant
+                        && state.bind_native(list,v,true,b){return true;}
+                    state.bind(list,p,true)
+                };
+                bind(self) && (!self.planes_due(list) || bind(self))
             }
             _ => false,
         };
@@ -6275,6 +6296,16 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // Attribute the execution and post-dispatch handling to the PSO
+        // that actually bound, not to an alternate that refused admission.
+        let p=if native_indirect{
+            let alternate=if kind==DISPATCH {
+                compute_variant.as_ref().map(|(v,_)|*v)
+            }else{
+                crate::pipeline::host_pipeline_for_native_graphics(self.pipeline as This,&self.native_targets)
+            };
+            alternate.filter(|v|v.pso.as_raw() as usize==self.host_pipeline).unwrap_or(p)
+        }else{p};
         // (The title's traversal programs run indirect too: counted as a
         // direct dispatch is.)
         if kind == DISPATCH

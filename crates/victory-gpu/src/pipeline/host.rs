@@ -100,6 +100,20 @@ pub(crate) struct Bound {
 }
 
 impl GraphicsState {
+    pub(super) fn copy_for_native(&self)->Option<Self>{
+        if self.names.len()!=self.inputs.len(){return None;}
+        let names=self.names.clone();
+        let inputs=self.inputs.iter().zip(&names).map(|(e,name)|D3D12_INPUT_ELEMENT_DESC{
+            SemanticName:PCSTR(name.as_ptr().cast()),..*e
+        }).collect();
+        Some(Self{
+            blend:self.blend,sample_mask:self.sample_mask,rasterizer:self.rasterizer,
+            depth:self.depth,depth_bounds:self.depth_bounds,inputs,names,
+            strip_cut:self.strip_cut,topology:self.topology,targets:self.targets,
+            depth_format:self.depth_format,samples:self.samples,
+        })
+    }
+
     pub(crate) fn from_render_state(r: &victory_shader::native::RenderState, bound: &Bound) -> Result<GraphicsState, &'static str> {
         let mut g = GraphicsState::default();
         let factor = |f: u32| -> Result<D3D12_BLEND, &'static str> {

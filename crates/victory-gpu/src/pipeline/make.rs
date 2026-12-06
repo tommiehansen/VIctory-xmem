@@ -44,6 +44,9 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    native_resources:bool,
+    native_draws:AtomicUsize,
+    native_candidate:OnceLock<Option<Arc<Pending>>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -75,6 +78,9 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            native_resources:false,
+            native_draws:AtomicUsize::new(0),
+            native_candidate:OnceLock::new(),
         }
     }
 
@@ -102,7 +108,12 @@ impl Pending {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = super::prepared::restoring(&self.key, || {
-                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                    if self.native_resources{
+                        super::native_graphics_shaders(&self.shaders)
+                            .and_then(|shaders|HostPipeline::new(&shaders,self.graphics.as_deref()))
+                    }else{
+                        HostPipeline::new(&self.shaders,self.graphics.as_deref())
+                    }
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
@@ -409,6 +420,31 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
+}
+
+// Never wait for an optional graphics PSO or compile it on a title thread.
+// Queue only repeated normal-path workloads and bound the experimental set.
+pub(super) fn ready_native_graphics(p:&Arc<Pending>)->Option<&HostPipeline>{
+    if p.native_resources || !p.made.get().is_some_and(|m|m.is_some())
+        || !p.shaders.iter().any(|s|matches!(s.stage,"mesh"|"pixel")){return None;}
+    let graphics=p.graphics.as_ref()?;
+    if p.native_candidate.get().is_none() {
+        if p.native_draws.fetch_add(1,Ordering::Relaxed)<15 || !workers(){return None;}
+    }
+    let candidate=p.native_candidate.get_or_init(||{
+        static COUNT:AtomicUsize=AtomicUsize::new(0);
+        COUNT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|(n<128).then_some(n+1)).ok()?;
+        let mut candidate=Pending::new(p.shaders.clone(),Some(Box::new(graphics.copy_for_native()?)));
+        candidate.native_resources=true;
+        let mut key=blake3::Hasher::new();
+        key.update(b"native-graphics-abi-v1");
+        key.update(p.key.as_bytes());
+        candidate.key=key.finalize().to_hex()[..32].to_owned();
+        let candidate=Arc::new(candidate);
+        start(&candidate,EARLY);
+        Some(candidate)
+    }).as_ref()?;
+    candidate.made.get()?.as_ref()
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
