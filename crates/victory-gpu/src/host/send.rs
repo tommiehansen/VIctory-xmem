@@ -367,6 +367,8 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    #[cfg(test)]
+    planned_bytes: u64,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -380,9 +382,21 @@ pub(super) fn take(
     static PACK:OnceLock<bool>=OnceLock::new();
     static DIRECT:OnceLock<bool>=OnceLock::new();
     static MULTI:OnceLock<bool>=OnceLock::new();
-    take_with_policy(host,dirty,*PACK.get_or_init(||std::env::var("VICTORY_SEND_PACKED_RUNS").as_deref()==Ok("1")),
+    let result=take_with_policy(host,dirty,*PACK.get_or_init(||std::env::var("VICTORY_SEND_PACKED_RUNS").as_deref()==Ok("1")),
         *DIRECT.get_or_init(||std::env::var("VICTORY_SEND_DIRECT_SINGLE").as_deref()==Ok("1")),
-        *MULTI.get_or_init(||std::env::var("VICTORY_SEND_DIRECT_MULTI").as_deref()==Ok("1")))
+        *MULTI.get_or_init(||std::env::var("VICTORY_SEND_DIRECT_MULTI").as_deref()==Ok("1")));
+    #[cfg(test)]
+    if std::env::var("PRC_UPLOAD_TRACE").as_deref()==Ok("1"){
+        let requested:usize=dirty.iter().flat_map(|(_,ranges)|ranges).map(|&(a,b)|b-a).sum();
+        if let Some(own)=&result{
+            let copies:usize=own.copies.iter().map(|c|c.runs.len()).sum();
+            let dispatches:u64=own.copies.iter().map(|c|u64::from(c.pairs.1).div_ceil(if c.packed{65535}else{64*65535})).sum();
+            let barriers=own.copies.iter().filter(|c|c.pairs.1>0&&!c.runs.is_empty()).count();
+            let packed=own.copies.iter().filter(|c|c.packed).count();
+            println!("PRC_UPLOAD_PLAN requested={requested} staged={} copies={copies} dispatches={dispatches} transitions={barriers} packed={packed} resources={} fallback=0",own.planned_bytes,own.copies.len());
+        }else{println!("PRC_UPLOAD_PLAN requested={requested} fallback=1");}
+    }
+    result
 }
 
 fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)],pack:bool,direct:bool,multi:bool)->Option<Own>{
@@ -493,7 +507,7 @@ fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)
     );
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, #[cfg(test)] planned_bytes:at })
 }
 
 impl Own {

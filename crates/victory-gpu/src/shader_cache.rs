@@ -126,6 +126,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_STREAM_BOXES",
             "VICTORY_BVH_STREAM_VECTOR_LOADS",
             "VICTORY_BVH_TRIANGLE_EARLY",
+            "VICTORY_PROVEN_UNIFORM_VIEWS",
             "VICTORY_GUEST_WAVE32_FIRSTLANE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
