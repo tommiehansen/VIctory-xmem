@@ -827,7 +827,14 @@ impl EventBatch {
 /// snapshot. No title pointers or mutable staging survive detachment.
 // A semantic upload has exactly one destination; no vector of per-copy
 // plans is needed. Retain the same shared send-pool memory and recorder.
-enum EventData { Direct(EventBatch), Packed(Memory,Copy,(u64,u64)), Mapped(MappedUpload) }
+enum EventData {
+    Direct(EventBatch),
+    Packed(Memory,Copy,(u64,u64)),
+    Mapped(MappedUpload),
+    // Larp-style ordered native copies: the detached event records are
+    // already the copy plan. Do not allocate a second set of range records.
+    Ordered(Vec<crate::semantic_heap::Capture>,u64),
+}
 
 // Larp a02f9164 heapfeed queues native contiguous copies, not word pairs.
 // Try a bounded direct batch before paying for scatter encoding and dispatch.
@@ -851,6 +858,31 @@ impl EventUpload {
     pub(super) fn from_capture(host:&Host, captured:crate::semantic_heap::Captured, dest:ID3D12Resource) -> Option<Self> {
         let began=crate::clock::Instant::now();
         let proof=captured.proof;
+        // The registry has clipped every capture against its immutable
+        // exclusions. Recheck exact bounds and disjointness in one pass;
+        // preserve announcement order on any overlap by using the overlay.
+        let mut previous_end=0usize;
+        let mut logical=0u64;
+        let ordered=!captured.writes.is_empty() && captured.writes.iter().all(|w| {
+            let Some(staged)=&w.staged else{return false;};
+            let Some(end)=w.offset.checked_add(staged.len) else{return false;};
+            if staged.len==0 || w.offset<previous_end || end>proof.span.len()
+                || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b)
+                || staged.offset.checked_add(staged.len).is_none_or(|n|n as u64>staged.memory.size) {
+                return false;
+            }
+            previous_end=end;
+            logical+=staged.len as u64;
+            true
+        });
+        if ordered {
+            STATS[0].fetch_add(logical,Ordering::Relaxed);
+            STATS[1].fetch_add(captured.writes.len() as u64,Ordering::Relaxed);
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
+            #[cfg(test)]
+            STAGED_BYTES.fetch_add(logical,Ordering::Relaxed);
+            return Some(Self{data:EventData::Ordered(captured.writes,logical),dest,excluded:Vec::new(),proof:Some(proof)});
+        }
         // Overlay before staging: overwritten bytes are never packed or
         // copied to upload memory. Use the existing native Copy/Own layout.
         let range=|i:usize,w:&crate::semantic_heap::Capture| {
@@ -928,6 +960,7 @@ impl EventUpload {
             EventData::Direct(batch)=>batch.copies.iter().fold((0,0),|(bytes,runs),r|(bytes+(r.end-r.at) as u64,runs+1)),
             EventData::Packed(_,_,counts)=>*counts,
             EventData::Mapped(mapped)=>(mapped.bytes,mapped.runs.len() as u64),
+            EventData::Ordered(writes,bytes)=>(*bytes,writes.len() as u64),
         }
     }
 
@@ -943,6 +976,15 @@ impl EventUpload {
                 true
             }
             EventData::Mapped(mapped)=>{unsafe {mapped.record(list,&self.dest);} true}
+            EventData::Ordered(writes,_)=>{
+                for w in writes {
+                    let s=w.staged.as_ref().expect("validated mapped piece");
+                    // SAFETY: disjoint destinations, immutable mapped pieces
+                    // and the same consumer-fence lifetime as MappedUpload.
+                    unsafe {list.CopyBufferRegion(&self.dest,w.offset as u64,&s.memory.buffer,s.offset as u64,s.len as u64);}
+                }
+                true
+            }
         }
     }
 
@@ -953,6 +995,12 @@ impl EventUpload {
             EventData::Direct(batch)=>unsafe{batch.finished()},
             EventData::Packed(memory,_,_)=>give_back(memory),
             EventData::Mapped(mapped)=>unsafe{mapped.finished()},
+            EventData::Ordered(writes,_)=>{
+                for w in writes {
+                    let s=w.staged.expect("validated mapped piece");
+                    if let Ok(memory)=std::sync::Arc::try_unwrap(s.memory) {give_back(memory);}
+                }
+            }
         }
     }
 }
