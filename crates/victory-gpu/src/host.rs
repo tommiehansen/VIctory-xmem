@@ -3812,6 +3812,12 @@ pub(crate) mod indirects;
 pub mod node_test;
 mod panel;
 mod place;
+
+#[cfg(test)]
+pub(crate) fn prc_direct_copy_counters() -> [u64;4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [place::DIRECT_SOURCE[0].load(Relaxed),place::DIRECT_SOURCE[1].load(Relaxed),place::DIRECT_READBACK[0].load(Relaxed),place::DIRECT_READBACK[1].load(Relaxed)]
+}
 pub(crate) mod rec;
 #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
 pub(crate) mod vulkan;

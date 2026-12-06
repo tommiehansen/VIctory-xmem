@@ -4787,12 +4787,17 @@ mod tests {
             assert!(!enabled, "host required for full-overwrite gate");
             return;
         };
+        let measure = std::env::var("PRC_TEXTURE_CHAIN_BLOCK").ok();
+        let wide = measure.is_some();
+        let width = if wide { 64 } else { 4 };
+        let row_bytes = if wide { 256 } else { 16 };
+        let before_direct = crate::host::prc_direct_copy_counters();
         let before_skips = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const COPY_DEST: u32 = 0x400;
         let (mut image, mut source, mut final_image) = (null, null, null);
-        let rgba = texture(4, 4, 28, 1);
+        let rgba = texture(width, 4, 28, 1);
         assert_eq!(
             create_committed(
                 null,
@@ -4872,7 +4877,7 @@ mod tests {
         let rows = PlacedFootprint {
             offset: 0,
             format: 28,
-            width: 4,
+            width,
             height: 4,
             depth: 1,
             row_pitch: 256,
@@ -4889,6 +4894,7 @@ mod tests {
         };
         type Copy =
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        let record_begin = std::time::Instant::now();
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
         if chain {
             let target = Location { resource: final_image, kind: 0, footprint: to.footprint };
@@ -4897,6 +4903,8 @@ mod tests {
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         // Thin lists translate asynchronously, even after Close. Inspect
         // the translated recording before queue submission can retire it.
+        let record_us = record_begin.elapsed().as_secs_f64()*1e6;
+        let translate_begin = std::time::Instant::now();
         let recordings = crate::list::thin::submitted(&[list]);
         assert_eq!(recordings.len(), 1);
         recordings[0].wait();
@@ -4905,9 +4913,12 @@ mod tests {
         if chain {
             assert!(std::sync::Arc::strong_count(&host_copy(final_image).unwrap()) > 2);
         }
+        let translate_us = translate_begin.elapsed().as_secs_f64()*1e6;
+        let submit_begin = std::time::Instant::now();
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
         // Observe the state after the queued guest submission, not before it.
         crate::queue::before_sync();
+        let submit_us = submit_begin.elapsed().as_secs_f64()*1e6;
 
         let image = if chain { final_image } else { image };
         // Read the host texture back into a readback buffer.
@@ -4974,7 +4985,9 @@ mod tests {
             );
         }
         back.close();
+        let readback_begin = std::time::Instant::now();
         host.execute(&[&back]);
+        let readback_us = readback_begin.elapsed().as_secs_f64()*1e6;
         let mut mapped = std::ptr::null_mut();
         // SAFETY: the copy finished (execute waits); the buffer is 1024 bytes.
         let read = unsafe {
@@ -4992,10 +5005,15 @@ mod tests {
         };
         for row in 0..4 {
             let at = row * 256;
-            assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+            assert_eq!(read[at..at + row_bytes], bytes[at..at + row_bytes], "row {row}");
+        }
+        let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after - before_skips, if enabled { if chain { 2 } else { 1 } } else { 0 });
+        if let Some(block) = measure {
+            let direct = crate::host::prc_direct_copy_counters();
+            println!("PRC_TEXTURE_CHAIN block={block} enabled={enabled} record_us={record_us:.3} translate_us={translate_us:.3} submit_us={submit_us:.3} readback_us={readback_us:.3} skipped={} source={} source_bytes={} destination={} destination_bytes={} exact_bytes={}", after-before_skips, direct[0]-before_direct[0],direct[1]-before_direct[1],direct[2]-before_direct[2],direct[3]-before_direct[3], row_bytes*4);
         }
         if enabled {
-            let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
             assert_eq!(after - before_skips, if chain { 2 } else { 1 }, "production full-overwrite activation");
             if chain { println!("DR14_FULL_OVERWRITE_CHAIN_EXACT rows=4 skipped_zero=2"); }
             else { println!("DR14_FULL_OVERWRITE_EXACT rows=4 skipped_zero=1"); }
