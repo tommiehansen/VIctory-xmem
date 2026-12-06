@@ -27,4 +27,8 @@ function Run-Test($Name,$Log,$Marker,$Rows) {
 	if ($count -ne $Rows) { throw "incomplete evidence: $Name $count/$Rows" }
 }
 Run-Test "prc_hwrt_remap_indirect_lifecycle" (Join-Path $Output "remap.txt") "HWRT_REMAP_LIFECYCLE mode=indirect.*oracle=exact" 32
-Run-Test "prc_hwrt_remap_ray_hit_equivalence" (Join-Path $Output "ray-chain.txt") "HWRT_RAY_CHAIN .*oracle=exact" 48
+foreach ($n in @(2,256,1024)) {
+	$env:PRC_RAY_INSTANCES="$n"
+	Run-Test "prc_hwrt_remap_ray_hit_equivalence" (Join-Path $Output "ray-chain-$n.txt") "HWRT_RAY_CHAIN .*instances=$n .*oracle=exact" 48
+}
+Remove-Item Env:PRC_RAY_INSTANCES -ErrorAction SilentlyContinue

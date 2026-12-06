@@ -1,11 +1,16 @@
 RaytracingAccelerationStructure scene : register(t0);
 RWByteAddressBuffer result : register(u0);
 
-[RootSignature("SRV(t0), UAV(u0)")]
-[numthreads(3,1,1)]
+cbuffer Replay : register(b0) { uint instances; uint rays; };
+
+[RootSignature("SRV(t0), UAV(u0), RootConstants(num32BitConstants=2,b0)")]
+[numthreads(64,1,1)]
 void main(uint3 tid : SV_DispatchThreadID) {
+    if(tid.x>=rays) return;
+    bool miss=tid.x>=instances;
+    uint i=miss ? (tid.x-instances)*4 : tid.x;
     RayDesc ray;
-    ray.Origin=float3(float(tid.x)*4.0,0,0);
+    ray.Origin=float3(float(i)*4.0,miss ? 3.0 : 0.0,0);
     ray.Direction=float3(0,0,1);
     ray.TMin=0.1;
     ray.TMax=10.0;

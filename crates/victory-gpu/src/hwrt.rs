@@ -11121,17 +11121,25 @@ mod tests {
             h.execute(&[&list]);
             blases.push(dest);
         }
-        let (source,source_ptr) = h.upload_buffer(128).unwrap();
+        let n = std::env::var("PRC_RAY_INSTANCES").map_or(2, |v| v.parse::<usize>().expect("instance count"));
+        assert!([2,256,1024].contains(&n), "qualified synthetic replay sizes");
+        let misses = (n/4).max(1);
+        let rays = n + misses;
+        let instance_bytes = n as u64 * 64;
+        let ray_bytes = rays as u64 * 12;
+        let remap_groups = (n as u32).div_ceil(64);
+        let ray_groups = (rays as u32).div_ceil(64);
+        let (source,source_ptr) = h.upload_buffer(instance_bytes).unwrap();
         let (zeros,zero_ptr) = h.upload_buffer(256).unwrap();
         unsafe { std::ptr::write_bytes(zero_ptr,0,256); }
-        let instances = make(128,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let instances = make(instance_bytes,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         let stats = make(256,D3D12_RESOURCE_STATE_COPY_DEST);
-        let output = make(256,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        let read = h.read_back_buffer(256).unwrap();
+        let output = make(ray_bytes,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let read = h.read_back_buffer(instance_bytes+8+ray_bytes).unwrap();
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            NumDescs: 2, DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            NumDescs: n as u32, DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: va(&instances) },
         };
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
@@ -11149,9 +11157,9 @@ mod tests {
                 let mut cache = remap::TableCache::<ID3D12Resource,Vec<ID3D12Resource>>::default();
                 let mut run = remap::RemapRun::default();
                 let (args,args_ptr) = h.upload_buffer(REMAP_ARGS).unwrap();
-                unsafe { args_ptr.add(12).cast::<[u32;3]>().write_unaligned([1,1,1]); }
-                let keys = [0x10000u64,0x20000];
-                let mut owners = [0usize,1];
+                unsafe { args_ptr.add(12).cast::<[u32;3]>().write_unaligned([remap_groups,1,1]); }
+                let keys: Vec<u64> = (1..=n as u64).map(|i| i*0x10000).collect();
+                let mut owners: Vec<usize> = (0..n).map(|i| i%2).collect();
                 let mut prepare_ns=0u128;
                 let mut record_ns=0u128;
                 let mut submit_ns=0u128;
@@ -11159,15 +11167,21 @@ mod tests {
                 for generation in 1..=16u64 {
                     let started=std::time::Instant::now();
                     if generation==1 || generation%4==0 {
-                        if generation!=1 { owners.swap(0,1); }
-                        for (i,&key) in keys.iter().enumerate() {
-                            if generation!=1 { ledger.free(generation,key,key+256); }
+                        let changed = |i: usize| generation==1 || n==2 || i%4==(generation as usize/4)%4;
+                        if generation!=1 {
+                            for (i,&key) in keys.iter().enumerate() {
+                                if changed(i) { ledger.free(generation,key,key+256); owners[i]^=1; }
+                            }
                             ledger.catch_up(generation+1);
-                            ledger.put(key,Placed::new(generation*2+i as u64,owners[i],true,0,Vec::new()));
+                        }
+                        for (i,&key) in keys.iter().enumerate() {
+                            if changed(i) {
+                                ledger.put(key,Placed::new(generation*n as u64+i as u64,owners[i],true,0,Vec::new()));
+                            }
                         }
                     }
-                    let mut expected = Vec::new();
-                    for i in 0..2 {
+                    let mut expected = Vec::with_capacity(n*16);
+                    for i in 0..n {
                         let mut words = [0u32;16];
                         words[0]=1f32.to_bits(); words[5]=1f32.to_bits(); words[10]=1f32.to_bits();
                         words[3]=(i as f32*4.0).to_bits();
@@ -11207,7 +11221,7 @@ mod tests {
                         l.ResourceBarrier(&[crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                         l.SetComputeRootSignature(&root);
                         l.SetPipelineState(&pso);
-                        l.SetComputeRoot32BitConstants(0,4,[2u32,0,0,1].as_ptr().cast(),0);
+                        l.SetComputeRoot32BitConstants(0,4,[n as u32,0,0,remap_groups].as_ptr().cast(),0);
                         l.SetComputeRootShaderResourceView(1,va(&source));
                         l.SetComputeRootUnorderedAccessView(3,va(&instances));
                         l.SetComputeRootUnorderedAccessView(4,va(&stats));
@@ -11222,15 +11236,16 @@ mod tests {
                         l.SetPipelineState(&ray_pso);
                         l.SetComputeRootShaderResourceView(0,va(&tlas));
                         l.SetComputeRootUnorderedAccessView(1,va(&output));
-                        l.Dispatch(1,1,1);
+                        l.SetComputeRoot32BitConstants(2,2,[n as u32,rays as u32].as_ptr().cast(),0);
+                        l.Dispatch(ray_groups,1,1);
                         l.ResourceBarrier(&[
                             crate::host::transition(&instances,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE),
                             crate::host::transition(&stats,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
                             crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
                         ]);
-                        l.CopyBufferRegion(&read,0,&instances,0,128);
-                        l.CopyBufferRegion(&read,128,&stats,0,8);
-                        l.CopyBufferRegion(&read,136,&output,0,36);
+                        l.CopyBufferRegion(&read,0,&instances,0,instance_bytes);
+                        l.CopyBufferRegion(&read,instance_bytes,&stats,0,8);
+                        l.CopyBufferRegion(&read,instance_bytes+8,&output,0,ray_bytes);
                         l.ResourceBarrier(&[
                             crate::host::transition(&instances,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                             crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST),
@@ -11245,11 +11260,18 @@ mod tests {
                     unsafe {
                         let mut ptr=std::ptr::null_mut();
                         read.Map(0,None,Some(&mut ptr)).unwrap();
-                        let got=std::slice::from_raw_parts(ptr.cast::<u32>(),43);
-                        assert_eq!(&got[..32],expected.as_slice());
-                        assert_eq!(&got[32..34],&[2,0]);
+                        let got=std::slice::from_raw_parts(ptr.cast::<u32>(),n*16+2+rays*3);
+                        assert_eq!(&got[..n*16],expected.as_slice());
+                        assert_eq!(&got[n*16..n*16+2],&[n as u32,0]);
                         let depth=|i:usize| [2.0f32,4.0][owners[i]].to_bits();
-                        assert_eq!(&got[34..43],&[1,10,depth(0),1,11,depth(1),0,u32::MAX,0]);
+                        for i in 0..n {
+                            let at=n*16+2+i*3;
+                            assert_eq!(&got[at..at+3],&[1,10+i as u32,depth(i)],"instance {i} generation {generation}");
+                        }
+                        for i in n..rays {
+                            let at=n*16+2+i*3;
+                            assert_eq!(&got[at..at+3],&[0,u32::MAX,0],"miss {i}");
+                        }
                         read.Unmap(0,None);
                     }
                     let started=std::time::Instant::now();
@@ -11261,7 +11283,7 @@ mod tests {
                 let started=std::time::Instant::now();
                 drop(run);drop(cache);drop(args);
                 retire_ns+=started.elapsed().as_nanos();
-                println!("HWRT_RAY_CHAIN arm={arm} block={block} pos={pos} submissions=16 rays=48 hits=32 snapshot_hits={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",counters.snapshot_hits,counters.copied_bytes);
+                println!("HWRT_RAY_CHAIN arm={arm} block={block} pos={pos} submissions=16 instances={n} rays={} hits={} snapshot_hits={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",rays*16,n*16,counters.snapshot_hits,counters.copied_bytes);
             }
         }
     }
