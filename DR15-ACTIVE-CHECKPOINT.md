@@ -8,7 +8,7 @@ Owner: DR XV Dev (Semantic GPU Memory PR chat). Resume here first; reconcile liv
 - [Full technical implementation history and limitations](https://github.com/tommiehansen/VIctory-xmem/blob/dev/dr15-semantic-memory-20261206/docs/dr15-semantic-memory.md)
 - [Development branch](https://github.com/tommiehansen/VIctory-xmem/tree/dev/dr15-semantic-memory-20261206)
 - Base upstream main: 8c4e6633098326b94873f86140974306824b0cce.
-- Latest development commit: f4eea24510e4687645f14aac6019465372f7f0fd. [Fork-only draft #14](https://github.com/tommiehansen/VIctory-xmem/pull/14), 45 commits/32 files, base fork main 8c4e6633. No upstream PR or merge; keep one draft until user authorizes publication.
+- Latest development commit: 0e2e97984a0fcd0b2dea2cc0064b0a030403db7d; [fork-only draft #14](https://github.com/tommiehansen/VIctory-xmem/pull/14), base fork main 8c4e6633. No upstream publication or merge.
 - Prior audited head: 504fe529071a184a55e9e113a95df99fbd2cca6a.
 
 ## Mandatory performance reference (user directive, 2026-12-06)
@@ -19,21 +19,22 @@ New reference discovery: [Mandy #152](https://github.com/BoyfriendOfMandy/victor
 Hash-checked transactional hooks, root length observation, unified generations/lifetime, diagnostics/independent audit; persistent GPU replica, immutable revision payloads, shared CardPlan/send pool, GPU exclusions, monotonic consumer versions, strict fences, GPU copies. Rollback/alias/lock/resource/legacy guards. VICTORY_SEMANTIC_MEMORY=1 master opt-in; diagnostics separate. No live title admission; WARP fixture only. Details in technical history.
 
 ## CI / benchmark evidence
-Historical exact runs 47691327232/47693635762/47694009294/47694445504 failed strict performance; 47694009294 sparse p95 +1.14%. Evidence retained in Git history (336609ae). No promotion.
-[Run 47694578739](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694578739) at 2e586be4: native/portable PASS, 2048 exact 1 MiB replay readbacks; strict FAIL (inconclusive).
-Pooled means (us), candidate vs baseline:
-| Scenario | CPU prep baseline | Candidate | Wall baseline | Candidate | Wall change | p95 change |
-|---|---:|---:|---:|---:|---:|---:|
-| clean | 15.707 | 6.770 | 520.165 | 447.947 | -13.88% | -8.34% |
-| sparse | 65.156 | 40.059 | 557.786 | 485.488 | -12.96% | -4.92% |
-| dense | 149.801 | 46.668 | 812.790 | 550.229 | -32.30% | -23.70% |
-| burst | 79.582 | 52.676 | 583.472 | 512.268 | -12.20% | -8.57% |
-Sparse p95 809.1->769.3 us; previous adverse direction not reproduced, no universal claim. Dense p95 paired direction inconclusive. Burst packing 0.059->0.988 us (+0.930 us, regression); clean empty announce timer 0.052->0.054 us (no events, timing noise possible). All four pooled wall means improved but gate remains failed.
+All previous exact replay runs failed strict performance; preserve historical tables and negative evidence in Git, e.g. 0126a872 and 336609ae. No promotion.
+[CI 47696867442](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47696867442) at f4eea245: portable PASS; 2048 exact 1 MiB replay readbacks and staging activation assertions PASS; strict FAIL (inconclusive); native pending at inspection.
+| Scenario | CPU prep baseline (us) | Candidate | Wall baseline (us) | Candidate | Wall change |
+|---|---:|---:|---:|---:|---:|
+| clean | 12.094 | 5.492 | 612.596 | 447.507 | -26.95% |
+| sparse | 62.855 | 38.383 | 539.123 | 464.519 | -13.84% |
+| dense | 124.023 | 40.609 | 774.441 | 537.531 | -30.59% |
+| burst | 77.102 | 44.621 | 556.279 | 484.324 | -12.94% |
+Clean/burst p95 paired inconclusive; sparse announcement +0.062 us, burst packing/plan timing +1.059 us regression (no payload re-pack on mapped path; timer includes range planning). Dense packing 3.750->0 us at timer resolution. No game FPS claim.
 
 ## Current candidates and reference research
 - 35a5f364 inline <=64-byte capture; 8cea566c direct single copy; 9dbe843a asynchronous heap-view proof fix; 2e586be4 aside activation oracle. 5e44cd8d bounded direct batches; 531fb781 tests. [CI 47695504992](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47695504992): native/portable PASS, exact replay, strict FAIL (inconclusive); pooled wall clean/sparse/dense/burst -17.22/-15.42/-19.38/-17.18%, clean p95 inconclusive, dense/burst packing +1.168/+1.273 us regression. Full historical evidence in Git.
 - Larp a02f9164 heapfeed.rs/staging.rs: direct mapped upload at event time, exact copies, allocation outside feed lock, submission retirement. Mandy #151 heapfeed.rs/shadow/fed.rs: persistent CPU shadow, dirty intervals, actual outer allocation, direct CBV 256-byte alignment/padded extent. Do not copy zero-on-read-failure or unproved ordering. 
-- f4eea245 implements first native direct staging slice across five files in one atomic commit: pre-reserve 1 MiB from shared send pool outside registry, capture directly into mapped immutable pieces via exact kernel read, no CPU reread/repack; overlay across staged and CPU fallback, disjoint raw copies; Arc-held arena versions survive partial deferred detach and real consumer fences, last finished owner may return to pool. Diagnostic model remains old CPU path; capacity exhaustion retains immutable CPU capture. Replay asserts direct-staged byte count for every noninitial frame and 32-range warm-up. [CI 47696867442](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47696867442) pending. This is not a verified gain yet; fragmented direct copy cost, arena capacity, retained memory, mixed fallback, partial detachment, concurrent publication and full title admission need qualification. Do not claim 100% correctness or game FPS.
+- f4eea245 direct event-time mapped upload via existing shared 1 MiB arena; immutable versions, exact reads, overlay, CPU fallback on capacity exhaustion, Arc fence ownership. No CPU read of mapped upload; diagnostic path remains old model. Mixed/partial/failure/lifetime and actual title admission need further qualification. 
+- 0e2e9798 removes Step::Placed host preparation for semantic replica-to-replica GPU copies, retaining GPU ordering, same-resource scratch and resource lifetime; native exact test asserts zero CPU upload/placed prep. [CI 47697475220](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47697475220) running. All 32 PR patches checked for admission call sites: only test callers. Actual production admission absent; not a completed port.
+- User architecture clarification: GPU-resident data remains GPU-resident, no CPU readback/staging, duplicate refresh, scan, needless intermediate or CPU wait. Larp heapfeed explicitly uploads CPU-produced initial/announced bytes only, GPU-owned ranges excluded; pager/pieces keep immutable streamed resources on device. Do not equate fewer CPU copies with whole target. Prioritize direct resource binding, GPU-to-GPU paths and exact production activation. Same-resource D3D12 scratch remains until a safe direct alternative is proven.
 - User requires draft fork only, one consolidated PR, no upstream publication before permission, no regression or weaker gate. 
 
 ## Next work (source-first; independent work during CI)
