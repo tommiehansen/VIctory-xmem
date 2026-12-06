@@ -802,7 +802,7 @@ mod native_record_tests {
                 println!("PRC_IMMUTABLE_PROOF count={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
             }
             // Compare actual publication and identical recording lifetimes
-            // against the previous cache-on implementation, not cache-off.
+            // against the exact #705 cache-on publication implementation, not cache-off.
             for operations in [1usize, 128] {
                 for pair in 0..8 {
                     let mut times = [0u128; 2];

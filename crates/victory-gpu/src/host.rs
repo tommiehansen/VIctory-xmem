@@ -2425,7 +2425,7 @@ struct Deferred {
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: Vec<crate::records::NativeTextureLease>,
-    native_raw_first: Option<(Vec<crate::records::NativeRawKey>, Vec<u32>)>,
+    native_raw_first: Option<(Vec<crate::records::NativeRawKey>, u32)>,
     native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, Vec<u32>>,
     native_raw_entries: std::collections::HashMap<crate::records::NativeRawKey,u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
@@ -6494,11 +6494,15 @@ impl HostList {
         let mut deferred = self.deferred();
         // A recording that sees only one group needs no hash tables.
         if cache {
-            if let Some((first_key, first_indices)) = deferred.native_raw_first.as_ref() {
-                if first_key == &key { return Some(first_indices.clone()); }
+            if let Some((first_key, first)) = deferred.native_raw_first.as_ref() {
+                if first_key == &key {
+                    return Some((*first..=*first + (key.len() - 1) as u32).collect());
+                }
             }
             // Promote only when a distinct group actually needs entry reuse.
-            if let Some((first_key, first_indices)) = deferred.native_raw_first.take() {
+            if let Some((first_key, first)) = deferred.native_raw_first.take() {
+                let first_indices: Vec<u32> =
+                    (first..=first + (first_key.len() - 1) as u32).collect();
                 for (k, &index) in first_key.iter().zip(&first_indices) {
                     deferred.native_raw_entries.entry(k.clone()).or_insert(index);
                 }
@@ -6513,14 +6517,14 @@ impl HostList {
         // On the first publication (or cache-disabled path), every entry
         // is missing. Avoid the per-entry lookup and Option-index staging.
         if !cache || deferred.native_raw_entries.is_empty() {
-            let missing: Vec<usize> = (0..key.len()).collect();
-            let lease = publish(&missing, &key)?;
+            const MISSING: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+            let lease = publish(&MISSING[..key.len()], &key)?;
             let first = lease.index();
-            let indices = (0..key.len()).map(|i| first.checked_add(i as u32))
-                .collect::<Option<Vec<_>>>()?;
+            let last = first.checked_add((key.len() - 1) as u32)?;
+            let indices = (first..=last).collect();
             deferred.native_raw.push(lease);
             if cache {
-                deferred.native_raw_first = Some((key, indices.clone()));
+                deferred.native_raw_first = Some((key, first));
             }
             return Some(indices);
         }
@@ -6568,27 +6572,6 @@ impl HostList {
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },key.len(),hit.is_some());
         if let Some(indices) = hit { return Some(indices); }
-        // On the first publication (or cache-disabled path), every entry
-        // is missing. Avoid the per-entry lookup and Option-index staging.
-        if !cache || deferred.native_raw_entries.is_empty() {
-            let missing: Vec<usize> = (0..key.len()).collect();
-            let lease = publish(&missing, &key)?;
-            let first = lease.index();
-            let indices = (0..key.len()).map(|i| first.checked_add(i as u32))
-                .collect::<Option<Vec<_>>>()?;
-            deferred.native_raw.push(lease);
-            if cache {
-                for (k, &index) in key.iter().zip(&indices) {
-                    if deferred.native_raw_entries.len() < 8192 {
-                        deferred.native_raw_entries.entry(k.clone()).or_insert(index);
-                    }
-                }
-                if deferred.native_raw_cache.len() < 1024 {
-                    deferred.native_raw_cache.insert(key, indices.clone());
-                }
-            }
-            return Some(indices);
-        }
         // Each key was validated against the current guest words, view and
         // mirror identity above. Only missing entries need publication.
         let mut indices:Vec<Option<u32>>=key.iter().map(|k|
