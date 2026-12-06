@@ -677,3 +677,55 @@ Preserve all original tracks, six Phase 13 workstreams, DR XII/XIII, historical 
 - Integrated precompiled ABI table 754fc53 (CI47677461248 passed) and qualified mip/gradient fixtures 54daff1/c4a8a01 (CI47677359391/47677359430 passed, 24 exact markers including LOD0/0.5/1 and gradients) via context-matched hunks at 7f097c3dbfdf7245f74afb0e1718fb486890973e on prc/dr14-integrated-normal-frame-20261206. Deliberately whitelist only qualified image_sample_lz/l/d/lz_o plus previous image_load, not untested sample families; expanded exact gate 6→24. CI47678707168/47678707127 pending at initial observation. Persistent range ownership f77f25f/0ed0160 CI47677276777/47677640672 passed: widened exact 65664 requested/65536 copied, next repeat 0; integrated at db814369e4adc6e30ca94d569a01a3120b63b6f5 with separate exact marker gate. CI47678779516/47678779512 pending. These are logical copy reductions, not bus or latency proof. Need actual production ABI activation and independent proof-cost measurement.
 - Actual translated BVH ACO CI47677190341 passed (72d28e9, 36 final compiler rows, 18 pairs, Navi31/GFX1200/GFX1201, exact requested Wave32/64). Combined stream/vector/triangle/slab Wave32 VGPR allocation 96→48 for all three cases, Wave64 table 48→48 and whole-address 48→36; zero spills both, compiler-estimated subgroups/SIMD unchanged 16/32. Static instructions +22.52% to +49.82%, VMEM counts identical (66 or 73), inverse throughput estimates worse. No demonstrated occupancy or dynamic net gain; combined candidate not advanced for performance, keep independent opt-in paths pending isolation. Added test/qualification-only 0219a29cef0b8781d6228aab27cbc6b54504ff9f on prc/dr14-bvh-aco-delivery-20261206, CI47679118923 pending: 72 final ACO rows baseline vs stream/vector vs triangle vs slab; identical DXIL recorded as negative instead of dropping; actual translated exact CPU reference WARP timestamp test baseline/three isolated/combined, 8 balanced rotated blocks, two table widths, 80 expected exact rows, first-batch warmup and identical outputs. No physical AMD elapsed claim. Group prune d886c35 initial CI passed but its final ACO export does not establish new flag-specific benefit; hold further integration pending isolated dynamic net benefit.
 - Actual ray traversal/indirect execution gain remains open: WARP resource-management evidence not DXR, prior signature refusal not repeated; no adaptive/rolling policy tuning. No actual title FPS or measured absolute full-frame saving verified. Next: assess paired card and isolated BVH CI, repair any exact failures, verify production native ABI counters and persistent memory proof cost, pursue actual traversal/indirect acceleration and actionable near-ready drafts. Physical AMD/gameplay follow-up only; keep no hardware-only Draft holds.
+
+
+### PRC checkpoint — DR XIV paired upload qualification / benchmark presentation (2026-12-06)
+
+- Resumed TL requested `7c46d9dad4b417d19a4ecbd5392afe712eac769a` and live ACTIVE-CHECKPOINT; P0 first; 35/30/25/10 retained as priorities. #313 and DR XV Dev exclusive: no edits, CI, status changes, or competing semantic-memory work. No upstream merges/force pushes.
+- P0: updated #633 body at unchanged `9e475bf8ebd0d16a343c24a2c0f26665dba07c13` with separate resource/count and timing tables (baseline/optimized/absolute/percentage; paired vs pooled clearly labeled) and fenced primary reproduction. Also reformatted existing #659/#655/#653/#652/#650/#648/#429/#452 benchmark tables (14 tables across eight PRs); all returned bodies and unchanged heads verified. #659/#655/#653/#648 primary tables made narrow per-metric rows. Preserve earlier evidence/limitations/commands. No format-only CI. Continue P0 sweep for other PRs/historical prose, not yet exhaustive.
+- [Paired card replay CI 47679337481](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47679337481) on `11f71171446c00f78643950da5b26eaced0b1e54` succeeded. Independently counted 256 actual exact card readbacks and 256 upload plan rows, 192 warmed frames per declared gate, 8 mirrored blocks/shape. Medians of block medians; paired absolute change is separately computed median of within-block differences. Timings are WARP host path, not physical title FPS.
+
+| Resources / interval | Baseline (ms) | Candidate (ms) | Median difference (ms) | Paired absolute change (ms) | Paired wins |
+|---|---:|---:|---:|---:|---:|
+| 2 / record + submit_wait | 1.787075 | 1.739725 | -0.047350 | -0.047350 | 8/8 |
+| 32 / record + submit_wait | 2.134625 | 2.020400 | -0.114225 | -0.109725 | 8/8 |
+| 2 / total prep + critical + retire | 3.347025 | 3.273125 | -0.073900 | -0.089050 | 7/8 |
+| 32 / total prep + critical + retire | 6.915575 | 6.682900 | -0.232675 | -0.184325 | 7/8 |
+
+Critical median ratios -2.65%/-5.35%, total -2.21%/-3.36%; these are ratios of reported medians, NOT paired percentage estimators. GPU span excludes card prelude and wins only 4/8 and 5/8; no independent robust GPU gain. Critical and total intervals overlap and must not be added.
+
+| Per frame / resources | Baseline | Candidate | Absolute change | Change |
+|---|---:|---:|---:|---:|
+| Staged B / 2 | 1680 | 1104 | -576 | -34.29% |
+| Staged B / 32 | 26880 | 17664 | -9216 | -34.29% |
+| Copies / 2 | 2 | 5 | +3 | +150% |
+| Copies / 32 | 32 | 80 | +48 | +150% |
+| Scatter dispatches / 2 | 2 | 0 | -2 | -100% |
+| Scatter dispatches / 32 | 32 | 0 | -32 | -100% |
+| Mixed transitions / 2 | 1 | 0 | -1 | -100% |
+| Mixed transitions / 32 | 16 | 0 | -16 | -100% |
+
+Fallback zero both. Logical staging extent not measured bus bytes. [Raw artifact](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47679337481/artifacts/16000577584).
+
+- ABI/sampling `7f097c3` CI47678707168/47678707127 and persistent memory `db814369` CI47678779516/47678779512 all passed, including respective explicit sample/range exact gates. Still separate fixtures; simultaneous normal-title ABI activation/critical-path savings unproven. Integrated BTD's GPU-owned refresh skip/defer (`d62a83b14911bab59de229805aa9aa239b9736e6`, `97131080e07a4e80f12ace287af1ceaf1cc55823`, host CI47678295735/47678454243 passed) via uniquely matching source hunks into PRC branch `prc/dr14-integrated-normal-frame-20261206` commit `f296b7c7129f284869dbb6c4e0abbb48ceef0548`. Added gpu_written_tests gate and opt-in owner skip flag to enabled replay, preserved existing gates. CI [47680295972](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47680295972) / [47680295929](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47680295929) running. Mask semantics passed BTD; no measured real consumer skip/defer activation, end-to-end texture refresh latency, or eliminated GPU copy bytes. Already spared uploads are not additional savings. Next add real producer/consumer ordering oracle and activation counters before claiming production benefit.
+- [Isolated BVH CI47679118923](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47679118923) at `0219a29cef0b8781d6228aab27cbc6b54504ff9f`: all jobs passed. Independently extracted 80 exact timed rows and 72 final AMD compiler rows; 8 matched blocks per width/mode, 18 ACO pairs per isolated mode.
+
+| WARP workload/mode | Baseline median (µs) | Candidate median (µs) | Difference (µs) | Paired change | Wins |
+|---|---:|---:|---:|---:|---:|
+| Narrow stream/vector | 867.60 | 848.95 | -18.65 | +1.26% | 4/8 |
+| Narrow triangle | 867.60 | 860.95 | -6.65 | -0.79% | 5/8 |
+| Narrow slab | 867.60 | 856.90 | -10.70 | -0.26% | 4/8 |
+| Narrow combined | 867.60 | 845.50 | -22.10 | +0.72% | 3/8 |
+| Wide stream/vector | 789.50 | 816.55 | +27.05 | +2.59% | 4/8 |
+| Wide triangle | 789.50 | 793.20 | +3.70 | +0.80% | 4/8 |
+| Wide slab | 789.50 | 806.15 | +16.65 | +3.18% | 4/8 |
+| Wide combined | 789.50 | 814.40 | +24.90 | +7.17% | 3/8 |
+
+| Isolated mode / final ACO (18 pairs each) | Instruction delta range | VGPR delta range | Spill delta | Occupancy delta | VMEM delta |
+|---|---:|---:|---:|---:|---:|
+| Stream/vector | +79 to +165 | -24 to 0 | 0 | 0 | 0 |
+| Triangle | +4 to +14 | 0 | 0 | 0 | 0 |
+| Slab | 0 | 0 | 0 | 0 | 0 |
+
+Stream/vector inverse throughput estimates +15 to +34; triangle -2 to +3; slab identical. Reject all these tested variants as performance-qualified additions; leave prior opt-in code/evidence intact, do not advance combined activation as a win; no repeated equivalent timing without materially different candidate. Actual costly dynamic pruning/coherence and live-range changes remain priority.
+- Live author inventory rechecked: 20 PRC-relevant drafts, unchanged; no new promotion. #664 ISA/VGPR regression, #653 physical regression, #652 unchanged bytes/no net gain, #650 no replicated gain, #648 execution regression, #630 no executed lane oracle, #618 parked baseline regression, #617 whole-container dispatch evidence absent, #606 same final ISA, #604 transfer regression, #598 same final ISA/weak proxy, #595 no complete BLAS gain, #586 instruction regression, #585 dominant regression, #584 weak/no robust gain, #574 no altered-wave execution evidence, #408 CPU preflight regression, #402 no net gain, #356 controller overhead, #312 no net native benefit. No hardware-only hold. Eight promoted overall; #633 ready with existing foundation conflict. Actual ray traversal/ExecuteIndirect acceleration remains unresolved; no new HWRT mechanism or submission-policy tuning this cycle. Preserve #468/#429/#452/#602/#633/#634 order. No actual title FPS or integrated complete-frame critical path established; +30–40 FPS target remains unverified.
