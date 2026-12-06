@@ -1,7 +1,7 @@
-name: BTD guest Wave64 mesh lane-count ACO
+name: Final-head guest Wave64 mesh lane-count ACO
 on:
   push:
-    branches: ['btd/phase13-mesh-wave64-count-20261206']
+    branches: ['prc/wave64-final-head-aco-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -11,26 +11,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  export:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
-        run: |
-          set -euo pipefail
-          export VICTORY_NGG_EXPORT="$(cygpath -w "$PWD/offline-export")"
-          cargo test --locked -p victory-shader --lib mesh_lane_count64_exact -- --ignored --nocapture --test-threads=1 | tee export.log
-          test "$(grep -c 'MESH_W64_RENDER_EXACT case=' export.log)" = 4
-          test "$(find offline-export -name '*.dxil' | wc -l)" = 9
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ngg-production-dxil
-          path: offline-export/
   compile:
-    needs: export
     runs-on: ubuntu-24.04
     container: fedora:44
     timeout-minutes: 45
@@ -40,10 +21,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify exact successful export provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          def get(path):
+              req=urllib.request.Request("https://api.github.com/repos/tommiehansen/VIctory-xmem/"+path,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"]})
+              return json.load(urllib.request.urlopen(req))
+          run=get("actions/runs/47595108854")
+          assert run["head_sha"]=="e61fdabe4d2dde49e845274f71c8f39a7e28bb27" and run["conclusion"]=="success"
+          a=get("actions/artifacts/15964297663")
+          assert not a["expired"] and a["workflow_run"]["id"]==47595108854
+          PY
       - uses: actions/download-artifact@v4
         with:
-          name: ngg-production-dxil
-          path: offline-export
+          github-token: ${{ github.token }}
+          run-id: 47595108854
+          name: isolated-wave64-evidence
+          path: wave-input
+      - name: Stage exact final-head export
+        run: |
+          set -euo pipefail
+          mkdir -p offline-export
+          for name in pixel low-0 low-1 high-0 high-1 edge-0 edge-1 cull-0 cull-1; do
+            f="$(find wave-input -name "$name.dxil" -print -quit)"
+            test -s "$f"
+            cp "$f" "offline-export/$name.dxil"
+          done
+          printf '%s\n' '660 e61fdabe4d2dde49e845274f71c8f39a7e28bb27 47595108854 15964297663' > offline-export/production-revision.txt
       - name: Preflight offline compiler dependencies
         run: |
           set -eu
