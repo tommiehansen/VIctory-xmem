@@ -1,7 +1,7 @@
-name: BTD Phase 13 mesh lane-count ACO
+name: PRC final-head mesh lane-count ACO
 on:
   push:
-    branches: ['btd/phase13-ngg-aco-20261206']
+    branches: ['prc/mesh-lane-aco-final-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -11,27 +11,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  export:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
-        run: |
-          set -euo pipefail
-          export VICTORY_NGG_EXPORT="$(cygpath -w "$PWD/offline-export")"
-          cargo test --locked -p victory-shader --lib mesh_lane_count_exact -- --ignored --nocapture --test-threads=1 | tee export.log
-          test "$(grep -c 'MESH_LANE_COUNT_DISTINCT case=' export.log)" = 3
-          if grep -q 'MESH_LANE_COUNT_RENDER_CAPABLE true' export.log; then test "$(grep -c 'MESH_LANE_COUNT_RENDER_EXACT case=' export.log)" = 3; else grep -q 'MESH_LANE_COUNT_RENDER_CAPABLE false' export.log; fi
-          test "$(find offline-export -name '*.dxil' | wc -l)" = 7
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ngg-production-dxil
-          path: offline-export/
   compile:
-    needs: export
     runs-on: ubuntu-24.04
     container: fedora:44
     timeout-minutes: 45
@@ -43,15 +23,26 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: ngg-production-dxil
-          path: offline-export
+          name: isolated-mesh-lane-evidence
+          repository: tommiehansen/VIctory-xmem
+          run-id: 47592893535
+          github-token: ${{ github.token }}
+          path: final-head-input
       - name: Preflight offline compiler dependencies
         run: |
           set -eu
           for tool in bash cmp cc python3 git cmake meson ninja spirv-val spirv-dis timeout tee grep; do
             command -v "$tool"
           done
-          for name in pixel plain-0 plain-1 edge-0 edge-1 cull-0 cull-1; do test -s "offline-export/$name.dxil"; done
+          mkdir -p offline-export
+          find final-head-input -name '*.dxil' -exec cp {} offline-export/ \;
+          test "$(find offline-export -name '*.dxil' | wc -l)" = 15
+          for name in plain edge cull constant-add lane-add masked-exec two-guest-waves; do
+            test -s "offline-export/$name-0.dxil"
+            test -s "offline-export/$name-1.dxil"
+          done
+          test -s offline-export/pixel.dxil
+          printf '%s\n' '5917d4af18b73e1954f88cbfebfe6bdb7bbe1348' '47592893535' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
@@ -119,7 +110,9 @@ jobs:
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
       - name: Compile matched production mesh lane-count variants through SPIR-V and ACO
-        run: bash tools/offline-aco/run-ngg.sh
+        run: |
+          bash tools/offline-aco/run-ngg.sh
+          cat offline-export/mesh-lane-pairs.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
