@@ -603,6 +603,7 @@ mod tests {
 pub(crate) struct EventStaging {
     memory: std::sync::Arc<Memory>,
     used: usize,
+    exhausted: bool,
 }
 
 #[derive(Clone)]
@@ -629,11 +630,26 @@ impl EventStaging {
     }
 
     fn reserve_size(host:&Host,size:u64)->Option<Self> {
-        Some(Self{memory:std::sync::Arc::new(memory(host,size)?),used:0})
+        Some(Self{memory:std::sync::Arc::new(memory(host,size)?),used:0,exhausted:false})
     }
 
-    pub(crate) fn owns(&self,capture:&StagedCapture)->bool {
-        std::sync::Arc::ptr_eq(&self.memory,&capture.memory)
+    pub(crate) fn exhausted(&self)->bool { self.exhausted }
+
+    // Match Larp's arena lifetime: append across submissions, not one
+    // arena checkout per consumer. Reset only with exclusive ownership;
+    // pending versions and submitted GPU reads retain strong references.
+    fn cut_offset(&mut self,len:usize)->Option<usize> {
+        let offset=self.used.checked_add(15)? & !15;
+        if offset.checked_add(len)? as u64<=self.memory.size {
+            return Some(offset);
+        }
+        if len as u64<=self.memory.size && std::sync::Arc::get_mut(&mut self.memory).is_some() {
+            self.used=0;
+            self.exhausted=false;
+            return Some(0);
+        }
+        self.exhausted=true;
+        None
     }
 
     // Ok(None) means no room: use the existing immutable CPU capture.
@@ -641,9 +657,8 @@ impl EventStaging {
     pub(crate) fn capture(&mut self,src:usize,len:usize)->Result<Option<StagedCapture>,()> {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        let offset=self.used.checked_add(15).ok_or(())? & !15;
+        let Some(offset)=self.cut_offset(len) else {return Ok(None);};
         let end=offset.checked_add(len).ok_or(())?;
-        if end as u64>self.memory.size {return Ok(None);}
         let dst=self.memory.data.checked_add(offset).ok_or(())?;
         let mut done=0usize;
         // SAFETY: this append-only piece is not exposed yet, disjoint from
@@ -1022,6 +1037,25 @@ fn dr15_event_upload_warp_exact() {
     assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
     let host=host().expect("WARP device");
     let _submission=host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    // A mapped arena with a live piece cannot reset its cursor. Once
+    // the last external owner is released, it can reuse the same storage.
+    // These are unsubmitted pieces; submitted pieces use the fence path.
+    let mut arena=EventStaging::reserve(host).unwrap();
+    let size=arena.memory.size as usize;
+    let source=vec![0x6au8;size];
+    let held=arena.capture(source.as_ptr() as usize,size).unwrap().unwrap();
+    assert_eq!(held.offset,0);
+    assert!(arena.capture(source.as_ptr() as usize,1).unwrap().is_none());
+    assert!(arena.exhausted());
+    drop(held);
+    let next=arena.capture(source.as_ptr() as usize,64).unwrap().unwrap();
+    assert_eq!(next.offset,0);
+    assert!(!arena.exhausted());
+    let beside=arena.capture(source.as_ptr() as usize,64).unwrap().unwrap();
+    assert_eq!(beside.offset,64);
+    assert!(std::sync::Arc::ptr_eq(&next.memory,&beside.memory));
+    drop(beside);drop(next);
+    if let Ok(memory)=std::sync::Arc::try_unwrap(arena.memory) {give_back(memory);}
     const N:usize=8192;
     let card=host.uav_buffer(N as u64).expect("persistent replica");
     let back=host.read_back_buffer(N as u64).expect("readback");

@@ -517,9 +517,10 @@ impl Graphics {
         self.submitted_revision=target;
         #[cfg(windows)]
         let replenish={
-            // Detach the arena when its first piece reaches a consumer.
-            // Later pending versions keep their immutable pieces alive.
-            if self.staging.as_ref().is_some_and(|arena|writes.iter().any(|w|w.staged.as_ref().is_some_and(|s|arena.owns(s)))) {
+            // Keep the append-only arena across consumers. Only capacity
+            // exhaustion rotates it; older versions/flight references
+            // prevent reuse until the real fence has completed.
+            if self.staging.as_ref().is_some_and(|arena|arena.exhausted()) {
                 self.staging=None;
             }
             self.model.is_none() && self.staging.is_none()
