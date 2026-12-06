@@ -395,6 +395,59 @@ mod tests {
         }
     }
 
+    // Each event producer owns its source until publication, as required
+    // by the engine's statement boundary. Concurrent remaps of another
+    // source must not enter the normal fault/materialization path.
+    #[test]
+    fn dr15_event_capture_concurrent_writes_guards_and_remaps() {
+        assert!(on());
+        const PAGE:usize=4096;
+        const THREADS:usize=4;
+        const ROUNDS:usize=128;
+        let gate=std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope|{
+            for worker in 0..THREADS {
+                let gate=&gate;
+                scope.spawn(move||{
+                    let from=Pages::new(2*PAGE);
+                    let to=Pages::new(2*PAGE);
+                    for round in 0..ROUNDS {
+                        let value=(worker*37+round) as u8;
+                        unsafe{
+                            std::ptr::write_bytes(from.0,value,2*PAGE);
+                            std::ptr::write_bytes(to.0,0xee,2*PAGE);
+                        }
+                        gate.wait();
+                        unsafe {
+                            // Disjoint writers and faulting copies run in
+                            // parallel, with the same handler installed once.
+                            assert!(copy_event(to.0,from.0,2*PAGE));
+                            assert!(std::slice::from_raw_parts(to.0,2*PAGE).iter().all(|&b|b==value));
+                            let tail=from.0.add(PAGE);
+                            let mut old=0;
+                            assert_ne!(VirtualProtect(tail.cast(),PAGE,PAGE_READWRITE|PAGE_GUARD,&mut old),0);
+                            assert!(!copy_event(to.0,from.0,2*PAGE));
+                            let mut info:MEMORY_BASIC_INFORMATION=std::mem::zeroed();
+                            assert_ne!(VirtualQuery(tail.cast(),&mut info,std::mem::size_of_val(&info)),0);
+                            assert_ne!(info.Protect&PAGE_GUARD,0,"guard restored after exact read refusal");
+                            assert_ne!(VirtualProtect(tail.cast(),PAGE,PAGE_READWRITE,&mut old),0);
+                            assert_ne!(VirtualFree(tail.cast(),PAGE,MEM_DECOMMIT),0);
+                            assert!(!copy_event(to.0,from.0,2*PAGE));
+                            assert_eq!(VirtualAlloc(tail.cast(),PAGE,MEM_COMMIT,PAGE_READWRITE),tail.cast());
+                            // A new mapping at the same address supplies new
+                            // bytes, not any retained generation's contents.
+                            std::ptr::write_bytes(tail,value.wrapping_add(1),PAGE);
+                            assert!(copy_event(to.0,from.0,2*PAGE));
+                            assert!(std::slice::from_raw_parts(to.0,PAGE).iter().all(|&b|b==value));
+                            assert!(std::slice::from_raw_parts(to.0.add(PAGE),PAGE).iter().all(|&b|b==value.wrapping_add(1)));
+                        }
+                        gate.wait();
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     fn copies_every_length_and_alignment() {
         assert!(on());

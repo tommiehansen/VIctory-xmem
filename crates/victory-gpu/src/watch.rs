@@ -3024,7 +3024,6 @@ pub(crate) fn try_install()->bool {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
-        let _fault = crate::timeline::span("a fault looked at");
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
@@ -3039,6 +3038,9 @@ pub(crate) fn try_install()->bool {
             unsafe {(*(*info).ContextRecord).Rip=exit as u64;}
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Event failures returned above must not enter timeline or
+        // ordinary watch paths while the ownership registry is locked.
+        let _fault = crate::timeline::span("a fault looked at");
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && crate::um::lazy::pending(r.ExceptionInformation[1])

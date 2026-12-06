@@ -4911,7 +4911,8 @@ mod tests {
             unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
             list.close();
             crate::host::dr15_take_empty_skips();
-            if split {legacy.close();host.execute(&[&list,&legacy]);}
+            legacy.close();
+            if split {host.execute(&[&list,&legacy]);}
             else {host.execute(&[&list]);}
             assert_eq!(crate::host::dr15_take_empty_skips(),(0,0),"mixed submission cannot skip legacy work");
             unsafe{

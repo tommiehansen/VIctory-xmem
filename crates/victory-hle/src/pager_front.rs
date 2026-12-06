@@ -49,7 +49,7 @@ pub extern "system" fn pager_init(window_size:u64,pool_size:u64)->u64 {
         if pager.is_none() || !(c.open_pieces)(size) {
             // Nothing has been handed out. Refuse initialization rather
             // than switching between incompatible allocator layouts.
-            unsafe{windows_sys::Win32::System::Memory::VirtualFree(base as *mut _,0,0x8000);}
+            crate::modules::xmem::title_virtual_free(base as *mut _,0,0x8000);
             return None;
         }
         pager
