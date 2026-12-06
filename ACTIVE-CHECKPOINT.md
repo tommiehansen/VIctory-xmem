@@ -33,9 +33,9 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Delivery 10%: #703/#704/#705/#707/#708 Ready/mergeable; #707/#708 titles verified. Publish independently qualified mechanisms; no repeat. Title prefix mandatory. #692 external FPS evidence ledger 5731561. #313 closed, DR XV exclusive. PRC resume 7a44507.
 
 ## BTD 50/35/15 — next
-- BTD 54d965e: snapshot 953e24e and state runs bf17589 handed off. Shadow 7cff984 CI47705426936 and precise roots 2681f18 CI47705657261 PASS; hand off. Work estimate 80/15/5, tech 65/35/0 (not timed). Keep budgets; DR XV exclusive; #313 closed.
-- ABI: root batching/state runs and precise mutations reduce repeated command work. Target remaining expensive per-command and per-draw/dispatch operations across production paths; rank by absolute cost and frequency. Preserve exact ordering, mutation, lifetime and fallback; no parallel caches. Global memory::ready bypass and clamp/Vulkan interop parked.
-- Ownership: direct shadow fill removes intermediate N-byte transfer; PRC qualifies actual elapsed. Target GPU-resident readback/transfer elimination only with proven physical ownership, exact dirty ranges and lifecycle. Fragment batching requires new evidence; no unsafe watched bypass or same-buffer copy; no DR XV overlap.
+- BTD a5b35ad: shadow 7cff984 and precise roots 2681f18 handed off. Card span 9c217cc CI47706713183 and single pipeline 6906a6e CI47706894054 pending; BTD owns. Work allocation not timed; retain budgets. DR XV exclusive; #313 closed.
+- ABI: single pipeline selection carries prepared variant through draw/indexed/mesh, replay reselects. Finish initial gate. Target remaining expensive command/dispatch preparation with existing profiling and exact ordering, mutation, lifetime/fallback. No parallel caches; global memory::ready bypass and clamp/Vulkan interop parked.
+- Ownership: card span 9c217cc batches eligible GPU pulls (256KiB 4→1, bytes unchanged); finish initial gate. Target whole readback/transfer elimination with proven physical ownership, exact dirty ranges and lifecycle. Preserve failed bulk fallback; no unsafe watched bypass or same-buffer copy; no DR XV overlap.
 - Shader: no credible independent candidate last cycle. Investigate only concrete high-cost dataflow/RT/indirect mechanisms with new evidence, hard cap 15%, unused to ABI. No rejected variants or repeat fork analysis.
 
 ## Outstanding follow-up evidence (not hardware-only promotion blockers)
