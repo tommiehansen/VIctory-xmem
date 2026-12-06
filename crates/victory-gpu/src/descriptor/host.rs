@@ -2315,7 +2315,7 @@ impl HostHeap {
         let (sampled_oldest_write, oldest_overdue) = q.stream_ready.as_ref()
             .map_or((due_age, due_age), |ready| ready.ages(frame));
         if due_sample < crate::descriptor::stream_policy::BACKLOG_THRESHOLD / 2
-            || oldest_overdue >= 2
+            || oldest_overdue >= crate::descriptor::stream_policy::STREAM_OVERDUE_LIMIT
         {
             q.stream_ready = None;
             q.stream_cursor = Default::default();

@@ -9,6 +9,8 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 /// Due-count threshold at which frame upload and time budgets scale up 3x.
 pub(crate) const BACKLOG_THRESHOLD: usize = 1024;
+/// Once a ready generation has waited a frame, defer to the legacy scheduler.
+pub(crate) const STREAM_OVERDUE_LIMIT: u64 = 1;
 
 /// Maximum `by_due` entries inspected per short lock acquisition.
 pub(crate) const STREAM_STEP_MAX: usize = 32;
@@ -220,7 +222,7 @@ pub(crate) fn sample_due(
 
 /// Keep small, pressured or overdue queues on the original scheduler.
 pub(crate) fn admit_stream_pass(stats: &StreamQueueStats, room: bool) -> bool {
-    room && stats.due_sample >= BACKLOG_THRESHOLD / 2 && stats.oldest_overdue < 2
+    room && stats.due_sample >= BACKLOG_THRESHOLD / 2 && stats.oldest_overdue < STREAM_OVERDUE_LIMIT
 }
 
 pub(crate) fn texture_stream_micros(interval_us: u64, due_pending: usize, room: bool) -> u64 {
@@ -270,6 +272,8 @@ mod tests {
         stats.oldest_overdue = 2;
         assert!(!admit_stream_pass(&stats, true));
         stats.oldest_overdue = 1;
+        assert!(!admit_stream_pass(&stats, true));
+        stats.oldest_overdue = 0;
         stats.due_sample = BACKLOG_THRESHOLD / 2 - 1;
         assert!(!admit_stream_pass(&stats, true));
         stats.due_sample += 1;
