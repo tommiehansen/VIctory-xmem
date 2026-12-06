@@ -10,6 +10,8 @@ on:
       - 'crates/victory-hle/**'
       - 'apps/victory/**'
       - '.github/workflows/dr15-semantic-memory.yml'
+      - 'validation/dr15-*'
+      - 'validation/dr15-*/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,6 +25,7 @@ jobs:
       # Upstream's native loader contains unconditional Win32 modules.
       # Compile the exact portable production sources in isolation on Linux.
       - run: cargo test --manifest-path validation/dr15-portable/Cargo.toml
+      - run: python3 validation/dr15-replay-assess.py --self-test
   native:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -82,7 +85,7 @@ jobs:
         run: |
           python validation/dr15-replay-assess.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python validation/dr15-replay-assess.py
+          python validation/dr15-replay-assess.py --require-no-regression
           $status = $LASTEXITCODE
           if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           exit $status

@@ -5,12 +5,14 @@ import pathlib
 import re
 import statistics
 import sys
+import tempfile
 import unittest
 
 ORDER = ("baseline", "semantic", "semantic", "baseline",
          "semantic", "baseline", "baseline", "semantic")
 SCENARIOS = ("clean", "sparse", "dense", "burst")
 FIELDS = ("wall_ns", "prep_us", "announce_ns", "gpu_interval_us", "pack_us")
+COUNTS = ("logical_bytes", "ranges", "raw_bytes", "raw_runs", "scatter_words")
 
 def percentile(values, numerator):
 	values = sorted(values)
@@ -32,7 +34,22 @@ def value(rows, name):
 def load_block(path, mode):
 	groups = {k: [] for k in SCENARIOS}
 	seen = set()
+	summaries = {}
+	exact = 0
 	for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+		if "DR15_REPLAY_EXACT mode=" in line:
+			fields = dict(re.findall(r"(\w+)=([\w.]+)", line))
+			if fields != {"mode": mode, "frames": "256", "warmup": "16", "bytes": "1048576"}:
+				raise ValueError(f"{path}: invalid exact marker")
+			exact += 1
+			continue
+		if "DR15_REPLAY mode=" in line:
+			fields = dict(re.findall(r"(\w+)=([\w.]+)", line))
+			kind = fields.get("scenario")
+			if fields.get("mode") != mode or kind not in SCENARIOS or kind in summaries or fields.get("exact") != "1":
+				raise ValueError(f"{path}: invalid/duplicate scenario summary")
+			summaries[kind] = fields
+			continue
 		if "DR15_SAMPLE mode=" not in line:
 			continue
 		fields = dict(re.findall(r"(\w+)=([\w.]+)", line))
@@ -44,21 +61,32 @@ def load_block(path, mode):
 			raise ValueError(f"{path}: invalid/duplicate frame {frame}")
 		seen.add(frame)
 		groups[SCENARIOS[kind]].append({k: int(fields[k]) for k in FIELDS})
-	if len(seen) != 256 or any(len(rows) != 64 for rows in groups.values()):
-		raise ValueError(f"{path}: incomplete samples: {len(seen)}")
+	if exact != 1 or len(summaries) != 4 or len(seen) != 256 or any(len(rows) != 64 for rows in groups.values()):
+		raise ValueError(f"{path}: incomplete correctness evidence: {len(seen)} frames, {exact} exact markers")
+	for kind, rows in groups.items():
+		summary = summaries[kind]
+		if int(summary["frames"]) != len(rows):
+			raise ValueError(f"{path}: mismatched frame count for {kind}")
+		for k in FIELDS:
+			if int(summary[k]) != sum(r[k] for r in rows):
+				raise ValueError(f"{path}: inconsistent {kind}/{k}")
+		counts = {k: int(summary[k]) for k in COUNTS}
+		if any(v < 0 for v in counts.values()) or counts["raw_bytes"] + counts["scatter_words"] * 4 != counts["logical_bytes"]:
+			raise ValueError(f"{path}: inconsistent logical/native upload accounting")
 	return groups
 
 def assess(blocks, name):
 	# A single noisy runner wait is not enough to assign a causal regression.
-	# Require consistent direction in ABBA and BAAB and non-overlap of block
-	# values before a strong conclusion. Mixed evidence remains inconclusive.
+	# Require consistent direction in both ABBA and BAAB. Overlapping
+	# block distributions do not erase an observed paired regression.
+	# Mixed directions remain inconclusive, and never pass the strict gate.
 	base = [value(rows, name) for mode, rows in zip(ORDER, blocks) if mode == "baseline"]
 	candidate = [value(rows, name) for mode, rows in zip(ORDER, blocks) if mode == "semantic"]
 	pairs = [statistics.mean(candidate[:2]) - statistics.mean(base[:2]),
 	         statistics.mean(candidate[2:]) - statistics.mean(base[2:])]
 	b = value([r for mode, rows in zip(ORDER, blocks) if mode == "baseline" for r in rows], name)
 	c = value([r for mode, rows in zip(ORDER, blocks) if mode == "semantic" for r in rows], name)
-	if min(pairs) > 0 and min(candidate) > max(base):
+	if min(pairs) > 0 and c > b:
 		status = "regression"
 	elif max(pairs) <= 0 and c <= b:
 		status = "non-regressed"
@@ -97,7 +125,26 @@ class TestAssessment(unittest.TestCase):
 			         candidate[2], base[2], base[3], candidate[3])]
 		self.assertEqual(assess(blocks([10]*4, [11]*4), "wall_ns")[2], "regression")
 		self.assertEqual(assess(blocks([10]*4, [9]*4), "wall_ns")[2], "non-regressed")
-		self.assertEqual(assess(blocks([10, 30, 10, 30], [20]*4), "wall_ns")[2], "inconclusive")
+		self.assertEqual(assess(blocks([10, 30, 10, 30], [20]*4), "wall_ns")[2], "non-regressed")
+		self.assertEqual(assess(blocks([10, 30, 10, 30], [21]*4), "wall_ns")[2], "regression")
+		self.assertEqual(assess(blocks([10, 10, 30, 30], [20]*4), "wall_ns")[2], "inconclusive")
+
+	def test_complete_frame_evidence_and_native_counts(self):
+		lines = []
+		for i in range(16, 272):
+			lines.append(f"DR15_SAMPLE mode=baseline scenario={i%4} frame={i} " + " ".join(f"{k}=1" for k in FIELDS))
+		for kind in SCENARIOS:
+			lines.append(f"DR15_REPLAY mode=baseline scenario={kind} frames=64 exact=1 " +
+			             " ".join(f"{k}=64" for k in FIELDS) + " " +
+			             " ".join(f"{k}=0" for k in COUNTS))
+		lines.append("DR15_REPLAY_EXACT mode=baseline frames=256 warmup=16 bytes=1048576")
+		with tempfile.TemporaryDirectory() as tmp:
+			path = pathlib.Path(tmp) / "block.log"
+			path.write_text("\n".join(lines), encoding="utf-8")
+			self.assertEqual(sum(map(len, load_block(path, "baseline").values())), 256)
+			path.write_text("\n".join(lines[:-1]), encoding="utf-8")
+			with self.assertRaises(ValueError):
+				load_block(path, "baseline")
 
 def main():
 	p = argparse.ArgumentParser()
