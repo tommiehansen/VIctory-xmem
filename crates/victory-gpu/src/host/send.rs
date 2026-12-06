@@ -401,8 +401,8 @@ pub(super) fn take(
 
 fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)],pack:bool,direct:bool,multi:bool)->Option<Own>{
     let began=crate::clock::Instant::now();
-    pass(host)?;
-    let pack=pack&&scatter_pass(host,true).is_some();
+    // Copy-only submissions need no compute PSO. Resolve scatter PSOs
+    // only when the selected representation actually uses them.
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -416,8 +416,11 @@ fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)
             let mut runs=Vec::with_capacity(ranges.len());
             for &(a,b) in ranges {
                 runs.push((a,at,b-a));
-                at+=((b-a) as u64).next_multiple_of(16);
+                at=at.checked_add((b-a) as u64)?;
             }
+            // CopyBufferRegion takes byte offsets. Only the next shader
+            // payload needs alignment, not every direct copy interval.
+            at=at.checked_add(15)?&!15;
             copies.push(Copy{runs,pairs:(at,0),packed:false});
             continue;
         }
@@ -431,7 +434,7 @@ fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)
             .filter(|r| short(r))
             .map(|r| (r.1 - r.0) / 4)
             .sum();
-        let packed=if pack {packed_runs_fit(ranges)}else{None};
+        let packed=if pack{packed_runs_fit(ranges).filter(|_|scatter_pass(host,true).is_some())}else{None};
         let (count,bytes)=packed.map_or((words,words*8),|(n,b)|(n,n*12+b));
         // Header offsets and payload addresses are 32-bit in the shader.
         let packed=packed.is_some() && at.saturating_add(bytes as u64)<=u32::MAX as u64;
@@ -442,6 +445,7 @@ fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)
     if at == 0 {
         return None;
     }
+    if copies.iter().any(|c|c.pairs.1>0&&!c.packed){pass(host)?;}
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
@@ -653,11 +657,12 @@ mod tests {
         list.close();
         host.execute(&[&list]);
         list.reset();
-        let ranges=vec![(0,16),(32,64),(512,1024),(1025,1031)];
+        let ranges=vec![(0,16),(32,51),(512,1024),(1025,1031)];
         let dirty=vec![(shadow.clone(),ranges.clone())];
         let own=take_with_policy(host,&dirty,true,true,true).unwrap();
         assert_eq!(own.copies[0].pairs.1,0);
         assert_eq!(own.copies[0].runs.len(),4);
+        assert_eq!(own.copies[0].runs.iter().map(|r|r.1).collect::<Vec<_>>(),[0,16,35,547]);
         unsafe{own.record(host,&list.list,&dirty);}
         list.close();
         host.execute(&[&list]);
