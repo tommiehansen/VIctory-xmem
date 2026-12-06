@@ -16,8 +16,8 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 c14636469a3f88e581a6ea1ccea114b36a49df93
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:c14636469a3f88e581a6ea1ccea114b36a49df93; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 104805bbbdfe44bf5d9fdb8b6a4f4d45b1ff77d7
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:104805bbbdfe44bf5d9fdb8b6a4f4d45b1ff77d7; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
@@ -36,6 +36,11 @@ jobs:
             done
           done
           test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 144
+      - shell: bash
+        run: |
+          cd "$RUNNER_TEMP/candidate"
+          cargo test --locked -p victory-gpu --lib stream_policy -- --nocapture
+          cargo test --locked -p victory-gpu --lib background_cursor_skips_future_slots -- --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
