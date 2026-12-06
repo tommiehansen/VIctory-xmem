@@ -22293,7 +22293,7 @@ mod tests {
                     let warm=if measure{Some(host.dispatch(&root,&pso,&dispatch).unwrap())}else{None};
                     let (got,ns)=host.dispatch_measured(&root,&pso,&dispatch,measure).unwrap();
                     if let Some(warm)=warm{assert_eq!(warm,got);}
-                    if measure{elapsed+=ns.expect("timestamp");}
+                    if measure{assert!(ns>0);elapsed+=ns;}
                     assert_eq!(got,vec![vec![if selected==0{a.to_bits()}else{b.to_bits()}]]);
                 }
                 println!("DR14_DYNAMIC_TEXTURE_EXACT mode={mode} selected={selected}");
