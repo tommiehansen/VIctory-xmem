@@ -498,7 +498,7 @@ fn indirect_overlap(start: u64, len: u64, p: &IndirectProducer) -> bool {
 }
 
 #[cfg(feature = "diagnostics")]
-fn indirect_producer_census_on() -> bool {
+pub(crate) fn indirect_producer_census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_INDIRECT_PRODUCER_CENSUS").as_deref() == Ok("1"))
 }

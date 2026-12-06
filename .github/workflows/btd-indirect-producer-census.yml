@@ -12,3 +12,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --features diagnostics --lib indirect_census_intervals_do_not_match_adjacent_or_overflowing_ranges -- --nocapture
+      - name: Prove cumulative budget depends on earlier consumers
+        shell: bash
+        env:
+          VICTORY_INDIRECT_PRODUCER_CENSUS: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib host_list_budget_starts_empty_at_each_submission -- --nocapture | tee indirect-budget.log
+          grep -q 'INDIRECT_BUDGET_ORACLE same_arguments=1 exhausted_hits=0 fresh_hits=1' indirect-budget.log

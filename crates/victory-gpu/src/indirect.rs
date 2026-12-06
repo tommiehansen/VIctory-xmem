@@ -612,6 +612,18 @@ fn record_clamp(
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
+            #[cfg(feature = "diagnostics")]
+            if crate::draw::indirect_producer_census_on() {
+                static ROWS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4096 {
+                    tracing::info!(target: "indirect_producer_census",
+                        kind, stride, records, groups = records.div_ceil(64),
+                        src_gpu, src_offset, dst_gpu, budget, count_gpu, has_count,
+                        count_offset, ahead,
+                        "INDIRECT_CLAMP_DISPATCH recorded");
+                }
+            }
         }
         match around {
             Around::States(_) => l.ResourceBarrier(&[
@@ -3094,6 +3106,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: the list has run; a mapped buffer.
         let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
         assert_eq!(hits, 1, "the budget starts empty at the next submission");
+        println!("INDIRECT_BUDGET_ORACLE same_arguments=1 exhausted_hits=0 fresh_hits=1");
     }
 
     /// Records the dispatch records `groups` (three words each, `step`
