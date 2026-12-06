@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
-fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
+pub(crate) fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
 fn with_registry(f: impl FnOnce(&mut Registry)) {
     if !active() { return; }
@@ -184,16 +184,27 @@ pub unsafe fn buffer_releasing(object: usize) {
 }
 
 pub fn reserved(at: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+    if !active() { return; }
     if let Some(span) = Span::new(at, len) {
         with_registry(|r| r.reserve(span, kind, flags, protect));
     }
 }
 
 pub fn invalidated(at: usize, len: usize) {
+    if !active() { return; }
     if let Some(span) = Span::new(at, len) {
         with_registry(|r| r.invalidate(span));
     } else if len != 0 {
         with_registry(Registry::invalidate_all);
+    }
+}
+
+pub fn remapped(at: usize, len: usize) {
+    if !active() { return; }
+    if let Some(span) = Span::new(at, len) {
+        with_registry(|r| r.forget_reservations(span));
+    } else if len != 0 {
+        with_registry(|r| r.free_memory(at, len));
     }
 }
 

@@ -1094,7 +1094,9 @@ impl Shadow {
     /// stays on the card.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // Recording a possible GPU write revokes CPU-final admission; it is not submitted ownership.
-        crate::semantic_observer::invalidated(address as usize, len.min(self.left(address)) as usize);
+        if crate::semantic_observer::active() {
+            crate::semantic_observer::invalidated(address as usize, len.min(self.left(address)) as usize);
+        }
         if self.place.is_some() {
             let len = len.min(self.left(address));
             list.defer_placed_write(self, address as usize, len as usize);

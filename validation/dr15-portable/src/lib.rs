@@ -20,3 +20,6 @@ mod semantic_memory;
 
 #[path = "../../../crates/victory-gpu/src/semantic_observer.rs"]
 mod semantic_observer;
+
+#[path = "../../../crates/victory-loader/src/heap_events.rs"]
+mod heap_events;

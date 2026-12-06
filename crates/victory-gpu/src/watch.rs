@@ -2861,7 +2861,7 @@ pub fn title_memory_remapping() -> Remapping {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    crate::semantic_observer::invalidated(at, len);
+    crate::semantic_observer::remapped(at, len);
     crate::texback::remapped(at, len);
     open(
         &mut title_memory_changed(at, len),
@@ -2876,7 +2876,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    crate::semantic_observer::invalidated(at, len);
+    crate::semantic_observer::remapped(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
