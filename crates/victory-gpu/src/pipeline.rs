@@ -539,6 +539,10 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
     if shader.stage != "compute" || shader.ambient.is_some() || shader.probe.is_some() {
         return None;
     }
+    static ASYNC:OnceLock<bool>=OnceLock::new();
+    if *ASYNC.get_or_init(||std::env::var("VICTORY_NATIVE_ASYNC_COMPUTE").as_deref()==Ok("1")){
+        return make::ready_native_compute(&p.host);
+    }
     shader.native_raw.get_or_init(|| {
         let alternate=native_resource_shader(shader)?;
         host::HostPipeline::new(&[alternate],None)

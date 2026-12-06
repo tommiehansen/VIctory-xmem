@@ -4574,14 +4574,21 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let baseline_hash = p.stages.first().map(|stage| stage.shader.hash.as_str()).unwrap_or("");
-        let (p, native) = match &alternate {
-            Some((variant, bindings)) => (*variant, bindings.as_slice()),
-            None => (p, &[][..]),
+        let baseline=p;
+        let (mut p,mut native)=match &alternate{
+            Some((variant,bindings))=>(*variant,bindings.as_slice()),
+            None=>(baseline,&[][..]),
         };
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
-        let bound = self.bind_native(list, p, true, native)
-            && (!self.planes_due(list) || self.bind_native(list, p, true, native));
+        let mut bound=self.bind_native(list,p,true,native)
+            && (!self.planes_due(list)||self.bind_native(list,p,true,native));
+        // A refused alternate must not lose a dispatch the baseline can run.
+        if !bound&&!native.is_empty(){
+            p=baseline;
+            native=&[];
+            bound=self.bind(list,p,true)&&(!self.planes_due(list)||self.bind(list,p,true));
+        }
         #[cfg(feature = "diagnostics")]
         {
             crate::records::native_profile_end(started,
