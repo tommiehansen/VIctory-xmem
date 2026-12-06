@@ -17,7 +17,11 @@ fn prc_same_shader_abi_factorial_exact() {
     RECORDS_HERE.set(Some(1)); CARRY_RANGES_HERE.set(Some(true));
     let dir=std::env::var_os("PRC_EXPORT").map(std::path::PathBuf::from);
     if let Some(dir)=&dir{std::fs::create_dir_all(dir).unwrap();}
-    let host=if dir.is_none(){Some(Host::new(true).expect("WARP host"))}else{None};
+    let physical=std::env::var("PRC_SHADER_AMD").as_deref()==Ok("1");
+    let host=Some(Host::new(!physical).expect("qualification adapter"));
+    if physical {assert_eq!(host.as_ref().unwrap().translation_caps(),Some((64,true)),"AMD RDNA required");}
+    let block=std::env::var("PRC_BLOCK").unwrap_or_else(|_|"0".into());
+    let pos=std::env::var("PRC_POS").unwrap_or_else(|_|"0".into());
     if let Some(h)=&host {println!("SHADER_FAMILY_ADAPTER {:?}",h.adapter_name());}
     let page=0x40000usize;
     let a:Vec<u32>=(0..16388u32).map(|i|0xa1000000^i.wrapping_mul(37)).collect();
@@ -78,7 +82,6 @@ fn prc_same_shader_abi_factorial_exact() {
         if let Some(dir)=&dir{
             std::fs::write(dir.join(format!("{name}-{arm}.dxil")),&shader.dxil).unwrap();
             std::fs::write(dir.join(format!("{name}-{arm}.words")),shader.user_data_dwords().max(1).to_string()).unwrap();
-            continue;
         }
         let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data{ud[u.index as usize]=match u.root{RootType::Other(k) if k==USER_MEMORY_BASE=>2+RECORDS_CHUNKS,RootType::Other(k) if k==native_kind=>0,RootType::Table=>if u.slot==1{if dynamic{64}else{32}}else{0},RootType::Constants=>if dynamic&&u.slot==0&&u.dword==0{selected}else{0},_=>panic!("unexpected binding {u:?}")};}
@@ -126,12 +129,15 @@ fn prc_same_shader_abi_factorial_exact() {
         views[(2+RECORDS_CHUNKS) as usize]=View::RawUavData(&zero);
         views[(3+RECORDS_CHUNKS) as usize]=View::RawUavData(&a);
         views[(4+RECORDS_CHUNKS) as usize]=View::RawUavData(&b);
+        let dispatch=Dispatch{roots,views:&views,samplers:&[],groups:[1,1,1]};
+        for sample in 0..5{
         let begin=std::time::Instant::now();
-        let out=h.dispatch(&root,&pso,&Dispatch{roots,views:&views,samplers:&[],groups:[1,1,1]}).expect("dispatch");
+        let (out,gpu_ns)=h.dispatch_measured(&root,&pso,&dispatch,true).expect("dispatch");
         let elapsed_ns=begin.elapsed().as_nanos();
         assert_eq!(out.len(),5);
         assert_eq!(out[0],expected,"{name}/{arm}");assert_eq!(out[1],zero);assert_eq!(out[2],a);assert_eq!(out[3],b);assert_eq!(out[4],faults);
-        println!("PRC_ABI_FACTORIAL_EXACT case={name} arm={arm} dynamic={} selected={selected} words={} handles={handles} elapsed_ns={elapsed_ns} oracle=exact",u8::from(dynamic),expected.len());
+        println!("PRC_ABI_FACTORIAL_EXACT case={name} arm={arm} dynamic={} selected={selected} words={} handles={handles} elapsed_ns={elapsed_ns} gpu_ns={gpu_ns} physical={physical} block={block} pos={pos} sample={sample} oracle=exact",u8::from(dynamic),expected.len());
+        }
     }
     RECORDS_HERE.set(None); CARRY_RANGES_HERE.set(None);
 }
