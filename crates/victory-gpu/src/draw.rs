@@ -2009,6 +2009,44 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_native(list, p, compute, &[])
+    }
+
+    /// The baseline snapshots CPU-only/out-of-reach tables at recording.
+    /// Never specialize a directly GPU-readable mutable table.
+    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV};
+        const REACH: u64 = 0xE000_0000;
+        let mut pending = Vec::new();
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in t.host.user_data.iter().filter(|u| u.root == RootType::Other(USER_NATIVE_RAW_SRV)) {
+                let Root::Table(table) = *self.roots_ref(true).get(usize::from(u.slot))? else {
+                    return None;
+                };
+                if table % 32 != 0 { return None; }
+                let heap = self.heap_of(table)?;
+                if heap.samplers() { return None; }
+                let max = t.used.iter().filter(|v| v.root == RootType::Table && v.slot == u.slot)
+                    .map(|v| v.table_offset_dwords).max()?;
+                let bytes = u64::from(max) * 4 + 32;
+                let n = u64::from(max / 8 + 1);
+                if u64::from(heap.index(table)?) + n > u64::from(heap.count()) { return None; }
+                if table.checked_sub(u64::from(RECORDS_SPACE))
+                    .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
+                { return None; }
+                let address = table.checked_add(u64::from(u.dword) * 4)?;
+                pending.push((u.slot, u.dword, crate::records::native_raw_snapshot(address)?));
+            }
+        }
+        if pending.is_empty() { return None; }
+        Some(pending.into_iter().map(|(slot, word, lease)|
+            (slot, word, list.hold_native_raw(lease))).collect())
+    }
+
+    fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
+        native: &[(u8, u32, u32)]) -> bool
+    {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2184,6 +2222,13 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
+                    if u.root == RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV) {
+                        let Some(&(_, _, index)) = native.iter().find(|&&(slot, word, _)| slot == u.slot && word == u.dword) else {
+                            return false;
+                        };
+                        values[u.index as usize] = index;
+                        continue;
+                    }
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::USER_ROOT_ADDRESS;
                         values[u.index as usize] =
@@ -4464,7 +4509,14 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
-        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        let alternate = crate::pipeline::host_pipeline_for_native_raw(self.pipeline as This)
+            .and_then(|variant| self.native_raw_bindings(list, variant).map(|bindings| (variant, bindings)));
+        let (p, native) = match &alternate {
+            Some((variant, bindings)) => (*variant, bindings.as_slice()),
+            None => (p, &[][..]),
+        };
+        let bound = self.bind_native(list, p, true, native)
+            && (!self.planes_due(list) || self.bind_native(list, p, true, native));
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
