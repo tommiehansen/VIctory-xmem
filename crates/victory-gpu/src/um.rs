@@ -1490,6 +1490,16 @@ pub(crate) fn touches_card(at: usize, len: usize) -> bool {
     a < b && pte_words(a, b).any(|(i, mask)| VRAM_PTES[i].load(Ordering::Acquire) & mask != 0)
 }
 
+/// Admission only: every intersecting physical 4 KiB page is card-backed.
+/// The pull still validates the live mirror and retains its resource.
+pub(crate) fn card_covers(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else { return false; };
+    len != 0 && at >= SPACE.0 && end <= SPACE.1
+        && at >= VRAM_LOW.load(Ordering::Relaxed)
+        && end <= VRAM_HIGH.load(Ordering::Relaxed)
+        && pte_words(at, end).all(|(i, mask)| VRAM_PTES[i].load(Ordering::Acquire) & mask == mask)
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn card_pages(at: usize, len: usize) -> usize {
     if len == 0 || !inside(at, len) {
