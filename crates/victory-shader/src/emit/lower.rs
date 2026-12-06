@@ -21592,6 +21592,95 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    #[ignore = "translated texture SRV execution including OOB"]
+    fn native_texture_compute_exact() { native_texture_compute_fixture(true); }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "fixed texture compile-only export"]
+    fn native_texture_compute_export() { native_texture_compute_fixture(false); }
+
+    #[cfg(windows)]
+    fn native_texture_compute_fixture(execute: bool) {
+        use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
+            shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
+                CARRY_RANGES_HERE, CARRY_PLACES_HERE, record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=execute.then(|| Host::new(true).expect("WARP"));
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&out { std::fs::create_dir_all(dir).unwrap(); }
+        RECORDS_HERE.set(Some(1)); CARRY_RANGES_HERE.set(Some(true)); CARRY_PLACES_HERE.set(Some(1));
+        for offset in [0u32,4,8] {
+            let words = [
+                0xBE820300, 0xBE830380,
+                0xF40C0201, 0xFA000000, // fixed texture
+                0xF4080401, 0xFA000040, // UAV at word 16
+                0xBF8CC07F,
+                0x7E000280 | offset/4, 0x7E020280, // x and y
+                0xF0000108, 0x00020200, // image_load v2, v[0:1]
+                0xE0700000, 0x80040200, // buffer_store_dword v2 at zero
+                S_ENDPGM,
+            ];
+            let (layout,used)=texture_and_uav_tables();
+            let base=lower_group_with_lds(&words,layout.clone(),used.clone(),false,[1,1,1],0).unwrap();
+            let native=super::with_native_fixed(|| lower_group_with_lds(&words,layout,used,false,[1,1,1],0)).unwrap();
+            assert_eq!(native.record_places,(0,0));
+            assert!(native.user_data.iter().any(|u|u.root==RootType::Other(super::super::USER_NATIVE_TEXTURE_SRV)));
+            for (mode,lowered) in [base,native].into_iter().enumerate() {
+                let mut shader=HostShader {
+                    stage: HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+                    samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
+                    root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![],half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                if let Some(dir)=&out {
+                    let stem=format!("abi-texture-{offset}-{mode}");
+                    std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+                }
+                let Some(host)=host.as_ref() else {continue;};
+                let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    constants[u.index as usize]=match (u.root,u.slot) {
+                        (RootType::Table,0)=>0,
+                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_TEXTURE_SRV=>3,
+                        _=>panic!("unexpected texture root {u:?}"),
+                    };
+                }
+                for pixels in [[[0.25f32,0.,0.,1.],[0.75,0.,0.,1.]],
+                    [[-0.5f32,0.,0.,1.],[17.,0.,0.,1.]]] {
+                    let mut records=vec![0u32;24];
+                    // Synthetic valid record whose key hashes to place 0.
+                    // Both shader lookup and host-slot arm resolve slot 3.
+                    records[..4].copy_from_slice(&[RECORD_TAG,0,0,3]);
+                    let (tail,high)=record_range_words(7,11,u64::from(RECORDS_SPACE),4);
+                    records[16..20].copy_from_slice(&[RECORD_TAG,7,11,(1<<31)|high]);
+                    records[20..24].copy_from_slice(&tail);
+                    let places=[0u32,0,3,0];
+                    let mut views:Vec<_>=(0..3+2*RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
+                    views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[3]=View::Texture(2,1,&pixels);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
+                    views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
+                    let got=host.dispatch(&root,&pso,&Dispatch {
+                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let expected=pixels.get((offset/4) as usize).map_or(0,|p|p[0].to_bits());
+                    assert_eq!(got,vec![vec![expected]],"texture offset={offset} mode={mode}");
+                }
+                println!("DR12_ABI_TEXTURE_EXACT offset={offset} mode={mode}");
+            }
+        }
+        CARRY_PLACES_HERE.set(None); CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    #[cfg(windows)]
     #[ignore = "translated fixed CBV execution and partial OOB oracle"]
     fn native_cbv_compute_exact() {
         native_cbv_compute_fixture(true);

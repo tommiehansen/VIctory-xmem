@@ -44,7 +44,8 @@ for i in "${!order[@]}"; do
   # route twice: cold first, then variant-specific warm measurement.
   cache_root="$out/cache-$i"
   mkdir -p "$cache_root"/{victory,mesa,vkd3d}
-  cache_args=("VICTORY_CACHE_DIR=Z:${cache_root//\//\\\\}\\victory"
+  printf -v win_cache 'Z:%s' "${cache_root//\//\\}"
+  cache_args=("VICTORY_CACHE_DIR=$win_cache\\victory"
     "MESA_SHADER_CACHE_DIR=$cache_root/mesa" "VKD3D_SHADER_CACHE_PATH=$cache_root/vkd3d")
   for phase in cold warm; do
   label="$id-$i-$arm-$phase"
