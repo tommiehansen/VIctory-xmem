@@ -71,6 +71,8 @@ struct Block {
 struct Small {
     gpu: bool,
     used: u16,
+    // Released slots still written by an outstanding storage read.
+    resting: u16,
 }
 
 /// The longest run of free slots in a small page's bitmap: its start and
@@ -182,6 +184,7 @@ pub(crate) struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    resting_small: BTreeSet<u32>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -200,6 +203,7 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            resting_small: BTreeSet::new(),
             counted: 0,
             committed: 0,
             sys,
@@ -329,7 +333,8 @@ impl State {
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
+        let busy = s.used | s.resting;
+        let run = if busy == u16::MAX { 0 } else { longest_free(busy).1 } as usize;
         if run == 0 {
             return;
         }
@@ -346,6 +351,29 @@ impl State {
             self.index(page, old, false);
         }
         self.index(page, s, true);
+        if s.resting != 0 { self.resting_small.insert(page); }
+        else { self.resting_small.remove(&page); }
+    }
+
+    // The existing per-page bitmap/index also tracks sub-page storage
+    // writes. Check only pages with outstanding released slots.
+    fn settle_small(&mut self) {
+        if self.resting_small.is_empty() { return; }
+        let pages = std::mem::take(&mut self.resting_small);
+        for page in pages {
+            let Some(mut s) = self.small.get(&page).copied() else { continue; };
+            let mut left = s.resting;
+            while left != 0 {
+                let start = left.trailing_zeros();
+                let n = (left >> start).trailing_ones();
+                let mask = (((1u32 << n) - 1) as u16) << start;
+                if !self.sys.written(self.address(page) + start as usize * SLOT, n as usize * SLOT) {
+                    s.resting &= !mask;
+                }
+                left &= !mask;
+            }
+            self.set_small(page, s);
+        }
     }
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
@@ -353,10 +381,11 @@ impl State {
     /// unless it stands at the budget.
     fn slots(&mut self, t: &dyn Counters, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
+            self.settle_small();
             let found = (n as usize..=16).filter_map(|run| self.runs[usize::from(gpu)][run].first().copied()).min();
             if let Some(page) = found {
                 let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+                let slot = first_fit(s.used | s.resting, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
@@ -377,7 +406,7 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
+        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, resting: 0 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -402,7 +431,7 @@ impl State {
                     let gpu = b.kind == Kind::Gpu;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
+                    self.set_small(page, Small { gpu, used: u16::MAX, resting: 0 });
                     add(MADE_SMALL, 1);
                 }
                 _ => {
@@ -426,11 +455,13 @@ impl State {
         s.used &= !mask;
         self.sys.given_back(address, (n as usize) << 12);
         if s.used != 0 {
+            if self.sys.written(address, (n as usize) * SLOT) { s.resting |= mask; }
             self.set_small(page, s);
             return;
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
+        self.resting_small.remove(&page);
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
@@ -1097,6 +1128,29 @@ mod tests {
         assert_eq!(t.used(), 0);
         assert!(log.lock().unwrap().committed.is_empty());
         assert_eq!(st.buddy.free_pages(), 256);
+    }
+
+    #[test]
+    fn released_small_slots_remain_unavailable_during_storage_reads() {
+        let (mut st, log) = arena(1);
+        let t = Title::with_budget(PAGE as u64);
+        let mut a = map(&[4096], &[], 0);
+        let mut b = map(&[61440], &[], 0);
+        assert!(alloc(&mut st, &t, &mut a));
+        // Allocate through slots directly: map's conservative preflight
+        // estimates a new page even when one already has enough room.
+        let b_at = st.slots(&t, 15, false).unwrap();
+        b[24..32].copy_from_slice(&(b_at as u64).to_le_bytes());
+        log.lock().unwrap().in_flight.push((BASE, SLOT));
+        free(&mut st, &t, &mut a);
+        assert_eq!(st.small[&0].resting, 1);
+        assert!(st.slots(&t, 1, false).is_none());
+        log.lock().unwrap().in_flight.clear();
+        assert_eq!(st.slots(&t, 1, false), Some(BASE));
+        free(&mut st, &t, &mut a);
+        free(&mut st, &t, &mut b);
+        assert_eq!(t.used(), 0);
+        assert_eq!(st.buddy.free_pages(), 1);
     }
 
     #[test]
