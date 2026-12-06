@@ -10286,6 +10286,87 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// Inline constant keys are self-contained. Specialize the frequent
+    /// case before generic carried-range decoding and use only the already
+    /// stable canonical mirror chunks, so no finite per-view slot cache.
+    fn inline_constant_smem(&mut self, src: &Source, offset: u32, count: u32) -> Option<Vec<V>> {
+        use super::shader::{RECORD_TAG, RECORDS_SPACE, RECORDS_CHUNKS};
+        if !super::inline_constant_span() || super::shader::records()==0
+            || !super::shader::records_carry_ranges() || !matches!(count,4|8|16)
+            || offset % 4 != 0 { return None; }
+        let end = offset.checked_add(count * 4)?;
+        if end > 0x80000000 { return None; }
+        let Source::Loaded { load, first } = src else { return None; };
+        let locator = self.fixed_locator(*load, *first, false)?;
+        let c = self.cur;
+        let [tag, lo, second, _] = self.record_load(locator);
+        let k = |s: &mut Self, v: u32| s.s.m.i32(v);
+        let k30=k(self,30);
+        let kind=self.s.m.bin(c,Bin::LShr,second,k30);
+        let k15=k(self,15);
+        let mask15=k(self,0x7fff);
+        let hi=self.s.m.bin(c,Bin::And,second,mask15);
+        let code=self.s.m.bin(c,Bin::LShr,second,k15);
+        let code=self.s.m.bin(c,Bin::And,code,mask15);
+        let small=k(self,0x4000);
+        let plain=self.s.m.cmp(c,pred::IULT,code,small);
+        let low14=k(self,0x3fff);
+        let units=self.s.m.bin(c,Bin::And,code,low14);
+        let k8=k(self,8);
+        let large=self.s.m.bin(c,Bin::Shl,units,k8);
+        let len=self.s.m.select(c,plain,code,large);
+        let space=k(self,RECORDS_SPACE);
+        let sub=self.s.m.bin(c,Bin::Sub,lo,space);
+        let below=self.s.m.cmp(c,pred::IULT,lo,space);
+        let zero=k(self,0);
+        let one=k(self,1);
+        let above_first=self.s.m.cmp(c,pred::NE,hi,zero);
+        let at_or_after=self.s.m.cmp(c,pred::IUGE,lo,space);
+        let in_start=self.s.m.bin(c,Bin::Or,above_first,at_or_after);
+        let top=k(self,RECORDS_CHUNKS/2);
+        let below_top=self.s.m.cmp(c,pred::IULT,hi,top);
+        let at_top=self.s.m.cmp(c,pred::EQ,hi,top);
+        let tail=self.s.m.bin(c,Bin::And,at_top,below);
+        let in_end=self.s.m.bin(c,Bin::Or,below_top,tail);
+        let low31=k(self,0x7fffffff);
+        let base=self.s.m.bin(c,Bin::And,sub,low31);
+        let last=k(self,0x80000000-end);
+        let three=k(self,3);
+        let alignment=self.s.m.bin(c,Bin::And,base,three);
+        let end=k(self,end);
+        let expected=k(self,RECORD_TAG);
+        let checks=[
+            self.s.m.cmp(c,pred::EQ,tag,expected),
+            self.s.m.cmp(c,pred::EQ,kind,one),
+            self.s.m.cmp(c,pred::IUGE,len,end),
+            in_start,in_end,
+            self.s.m.cmp(c,pred::IULE,base,last),
+            self.s.m.cmp(c,pred::EQ,alignment,zero),
+        ];
+        let guard=checks.into_iter().reduce(|a,b|self.s.m.bin(c,Bin::And,a,b))?;
+        let (fast,slow,join)=(self.s.m.new_block(),self.s.m.new_block(),self.s.m.new_block());
+        self.s.m.terminate(c,Term::CondBr(guard,fast,slow));
+        self.cur=fast;
+        let (h,base)=self.address_view(lo,hi,false,0);
+        let off=k(self,offset);
+        let at=self.s.m.bin(fast,Bin::Add,base,off);
+        let direct=self.raw_dwords(h,at,count);
+        let fast_end=self.cur;
+        self.s.m.terminate(fast_end,Term::Br(join));
+        self.cur=slow;
+        let h=self.record_handle(locator,false,(11,0)).ok()?;
+        let off=k(self,offset);
+        let fallback=self.raw_dwords(h,off,count);
+        let slow_end=self.cur;
+        self.s.m.terminate(slow_end,Term::Br(join));
+        self.cur=join;
+        Some(direct.into_iter().zip(fallback).map(|(a,b)|{
+            let phi=self.s.m.phi(join,self.s.t.i32);
+            self.s.m.set_phi(phi,vec![(a,fast_end),(b,slow_end)]);
+            phi
+        }).collect())
+    }
+
     /// Full original scalar access, rather than a proof per dword or
     /// per four-dword group. All arithmetic is checked by subtraction
     /// before forming the descriptor-relative address.
@@ -10545,6 +10626,13 @@ impl<'a> Lower<'a> {
                 }
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
+            return Ok(());
+        }
+        if matches!(kind,Some(u) if u.kind==ResourceType::Cbv)
+            && extra.is_none() && matches!(soffset,Operand::Scalar{code:NULL,..})
+            && let Some(values)=self.inline_constant_smem(src,*offset as u32,count)
+        {
+            for (k,x) in values.into_iter().enumerate(){self.write(inst,Reg::S(code+k as u8),x,None);}
             return Ok(());
         }
         if let Some(h) = self.constants_raw(site, src)? {
@@ -21205,15 +21293,15 @@ mod tests {
     #[test]
     #[cfg(windows)]
     #[ignore = "strict wide scalar full-span WARP execution"]
-    fn full_span_smem_exact() {
-        use super::super::{HostShader,TEST_FULL_SPAN_SMEM};
+    fn inline_constant_span_exact() {
+        use super::super::{HostShader,TEST_FULL_SPAN_SMEM,TEST_INLINE_CONSTANT_SPAN};
         use super::super::shader::{RECORDS_HERE,CARRY_RANGES_HERE,RECORD_TAG,RECORDS_SPACE,record_range_words};
         use super::super::host::{Host,Root,Dispatch,View,Stride};
         let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
         let host=Host::new(true).expect("WARP");
         let mut validator=super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref()).expect("DXIL validator");
-        let export=std::env::var_os("VICTORY_FULL_SPAN_EXPORT").map(std::path::PathBuf::from);
+        let export=std::env::var_os("VICTORY_INLINE_SPAN_EXPORT").map(std::path::PathBuf::from);
         if let Some(dir)=&export {std::fs::create_dir_all(dir).unwrap();}
         const REC:u32=8;
         let values:Vec<u32>=(0..32u32).map(|i|i.wrapping_mul(65599)^0x12345678).collect();
@@ -21234,7 +21322,8 @@ mod tests {
                 }
                 words.push(0xBF810000);
                 let mut shaders=Vec::new();
-                for on in [false,true] {
+                for mode in 0..3 {
+                    let on=mode==1;
                     let (layout,mut used)=texture_and_uav_tables();
                     used[0].kind=ResourceType::Cbv;
                     used[0].dwords=4;
@@ -21242,6 +21331,7 @@ mod tests {
                     RECORDS_HERE.set(Some(REC));
                     CARRY_RANGES_HERE.set(Some(true));
                     TEST_FULL_SPAN_SMEM.set(Some(on));
+                    TEST_INLINE_CONSTANT_SPAN.set(Some(mode==2));
                     let production=lower_wave(&words,layout.clone(),used.clone(),wave64).unwrap();
                     let max_wave=host.translation_caps().expect("wave capabilities").0;
                     let portable=production.wave_size.is_some_and(|wave| wave>max_wave);
@@ -21257,16 +21347,18 @@ mod tests {
                     println!("SCALAR_FIXTURE_CAPS max_wave={max_wave} portable={portable} guest_wave64={wave64}");
                     RECORDS_HERE.set(None);CARRY_RANGES_HERE.set(None);
                     TEST_FULL_SPAN_SMEM.set(None);
+                    TEST_INLINE_CONSTANT_SPAN.set(None);
                     let mut shader=HostShader{
                         stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
                         static_samplers:Vec::new(),root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
                         root_uavs:l.root_uavs,root_indexed_views:Vec::new(),half_views:l.half_views,
                     };
                     validator.validate(&mut shader.dxil).unwrap();
-                    if let Some(dir)=&export {std::fs::write(dir.join(format!("w{}-count{count}-off{offset}-{}.dxil",if wave64{64}else{32},u8::from(on))),&production_dxil).unwrap();}
+                    if let Some(dir)=&export {std::fs::write(dir.join(format!("w{}-count{count}-off{offset}-{}.dxil",if wave64{64}else{32},mode)),&production_dxil).unwrap();}
                     shaders.push(shader);
                 }
                 assert_ne!(shaders[0].dxil,shaders[1].dxil);
+                assert_ne!(shaders[0].dxil,shaders[2].dxil);
                 let pipelines=shaders.iter().enumerate().map(|(mode,s)|host.compute_pipeline(s).unwrap_or_else(|e|panic!("mode={mode} wave64={wave64} offset={offset} user_data={:?} cbvs={:?} srvs={:?} uavs={:?}: {e}",s.user_data_dwords(),s.root_cbvs,s.root_srvs,s.root_uavs))).collect::<Vec<_>>();
                 for len in [4u32,16,32,64,128] {
                     {
@@ -21294,7 +21386,7 @@ mod tests {
                             let start=std::time::Instant::now();
                             let got=host.dispatch(root,pso,&Dispatch{roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
                             assert_eq!(got[0],expected,"wave64={wave64} offset={offset} len={len} count={count} mode={mode}");
-                            println!("FULL_SPAN_SMEM_EXACT wave64={wave64} offset={offset} len={len} count={count} mode={mode} ns={}",start.elapsed().as_nanos());
+                            println!("INLINE_CONSTANT_SPAN_EXACT wave64={wave64} offset={offset} len={len} count={count} mode={mode} ns={}",start.elapsed().as_nanos());
                             rows+=1;
                         }
                     }
@@ -21302,7 +21394,7 @@ mod tests {
             }
         }
         }
-        assert_eq!(rows,240);
+        assert_eq!(rows,360);
     }
 
     /// A typed buffer hashes its key's places at any `VICTORY_RECORD_PLACES` level with

@@ -225,6 +225,20 @@ pub fn uniform_guest_loads() -> bool {
     }
 
 /// One overflow-safe full-span proof for wide scalar buffer loads.
+/// Inline constant keys name an address and extent, not a recyclable
+/// resource generation. Reuse immutable mirror chunks without per-view slots.
+pub fn inline_constant_span() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INLINE_CONSTANT_SPAN.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_INLINE_CONSTANT_SPAN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INLINE_CONSTANT_SPAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn full_span_smem() -> bool {
     #[cfg(test)]
     if let Some(on)=TEST_FULL_SPAN_SMEM.get(){return on;}

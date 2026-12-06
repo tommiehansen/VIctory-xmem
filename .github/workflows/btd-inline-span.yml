@@ -1,0 +1,31 @@
+name: BTD full span scalar memory
+on:
+  push:
+    branches: ['btd/dr9-inline-constant-span-20261206']
+jobs:
+  exact:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_D3D12_DEBUG=1
+          export VICTORY_INLINE_SPAN_EXPORT="$(cygpath -w "$PWD/offline-export")"
+          cargo test --locked -p victory-shader --lib inline_constant_span_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
+          test "$(grep -c 'INLINE_CONSTANT_SPAN_EXACT wave64=' exact.log)" = 360
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inline-constant-span-evidence
+          path: |
+            exact.log
+            offline-export/
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
