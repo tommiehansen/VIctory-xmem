@@ -33,6 +33,19 @@ pub(crate) struct TablePlan {
     // Full original declarations, including groups removed from scanning.
     // Present only for a native variant, compiled once with the shader.
     native_sources:Vec<NativeTableSource>,
+    native_bindings:Vec<NativeBinding>,
+}
+
+// Compiled once with the translated shader. Dynamic words are still resolved
+// and validated against current title roots at recording time.
+struct NativeBinding {
+    root: RootType,
+    slot: u8,
+    word: u32,
+    source: usize,
+    table_index: usize,
+    dynamic: Option<RootIndexedView>,
+    kind: Option<ResourceType>,
 }
 
 struct NativeTableSource {
@@ -99,10 +112,13 @@ impl TablePlan {
                 .map(|&(k, _)| k)
                 .collect();
         }
-        Self { groups,native_sources:Vec::new() }
+        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new() }
     }
 
-    pub(crate) fn with_native_sources(mut self,used:&[UsedResource])->Self{
+    pub(crate) fn with_native_sources(mut self, used: &[UsedResource],
+        user_data: impl Iterator<Item=(RootType,u8,u32)>, indexed: &[RootIndexedView]) -> Option<Self> {
+        use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,
+            USER_NATIVE_DYNAMIC_CBV, USER_NATIVE_DYNAMIC_TEXTURE, USER_NATIVE_DYNAMIC_RAW_SRV};
         let mut sources=std::collections::BTreeMap::<u8,std::collections::BTreeMap<u32,ResourceType>>::new();
         for u in used.iter().filter(|u|u.root==RootType::Table){
             // Preserve the original first declaration for duplicate words.
@@ -111,12 +127,60 @@ impl TablePlan {
         self.native_sources=sources.into_iter().map(|(slot,kinds)|NativeTableSource{
             slot,max_dword:*kinds.last_key_value().unwrap().0,kinds:kinds.into_iter().collect(),
         }).collect();
-        self
+        let mut selected = Vec::new();
+        for (root,slot,word) in user_data.filter(|&(root,_,_)| matches!(root,
+            RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV |
+                USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV))) {
+            if self.native_bindings.iter().any(|b| (b.root,b.slot,b.word)==(root,slot,word)) {
+                continue;
+            }
+            let source = self.native_sources.binary_search_by_key(&slot, |s| s.slot).ok()?;
+            let table_index = if let Some(i) = selected.iter().position(|&s| s==source) {
+                i
+            } else {
+                if selected.len() == 8 { return None; }
+                selected.push(source);
+                selected.len()-1
+            };
+            let dynamic = if matches!(root,RootType::Other(USER_NATIVE_DYNAMIC_CBV |
+                USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV)) {
+                let proof = *indexed.get(word as usize)?;
+                if proof.table_slot != slot || proof.shift != 5 { return None; }
+                Some(proof)
+            } else { None };
+            let kind = if dynamic.is_none() {
+                let kind = self.native_sources[source].kind(word)?;
+                if root == RootType::Other(USER_NATIVE_TEXTURE_SRV) && kind != ResourceType::Srv {
+                    return None;
+                }
+                Some(kind)
+            } else { None };
+            self.native_bindings.push(NativeBinding { root,slot,word,source,table_index,dynamic,kind });
+        }
+        Some(self)
     }
+}
 
-    fn native_source(&self,slot:u8)->Option<&NativeTableSource>{
-        self.native_sources.binary_search_by_key(&slot,|s|s.slot).ok().map(|i|&self.native_sources[i])
-    }
+#[test]
+fn native_compiled_binding_plan_preserves_order_and_admission() {
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV, USER_NATIVE_DYNAMIC_RAW_SRV};
+    let raw = RootType::Other(USER_NATIVE_RAW_SRV);
+    let tex = RootType::Other(USER_NATIVE_TEXTURE_SRV);
+    let dynamic = RootType::Other(USER_NATIVE_DYNAMIC_RAW_SRV);
+    let srv = UsedResource { kind: ResourceType::Srv, root: RootType::Table,
+        table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 2 };
+    let cbv = UsedResource { kind: ResourceType::Cbv, table_offset_dwords: 8, ..srv };
+    let second = UsedResource { slot: 7, ..srv };
+    let used = [srv,cbv,second];
+    let entries = [(raw,7,0),(RootType::Table,2,0),(tex,2,0),(raw,7,0),(raw,2,8)];
+    let plan = TablePlan::new(&[],&[]).with_native_sources(&used,entries.into_iter(),&[]).unwrap();
+    let actual: Vec<_> = plan.native_bindings.iter().map(|b|
+        (b.root,b.slot,b.word,b.table_index,b.kind)).collect();
+    assert_eq!(actual,vec![(raw,7,0,0,Some(ResourceType::Srv)),
+        (tex,2,0,1,Some(ResourceType::Srv)),(raw,2,8,1,Some(ResourceType::Cbv))]);
+    assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(tex,2,8)].into_iter(),&[]).is_none());
+    assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(raw,2,16)].into_iter(),&[]).is_none());
+    assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(dynamic,2,0)].into_iter(),&[]).is_none());
 }
 
 impl NativeTableSource{
@@ -2106,7 +2170,7 @@ impl State {
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
     fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline,compute:bool) -> Option<Vec<(usize,RootType,u8,u32,u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE,USER_NATIVE_DYNAMIC_RAW_SRV};
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE,USER_NATIVE_DYNAMIC_RAW_SRV};
         const REACH: u64 = 0xE000_0000;
         let mut textures = Vec::new();
         let mut bindings = Vec::new();
@@ -2119,20 +2183,18 @@ impl State {
         // every descriptor still receives its own exact snapshot validation.
         let mut admitted:Few<(u64,u32),8>=Few::default();
         for (stage_index,stage) in p.stages.iter().enumerate() {
-            let mut tables:Few<(u8,u64,u32),8>=Few::default();
+            let mut tables = [None; 8];
             let t = stage.translated();
-            for u in t.host.user_data.iter().filter(|u| matches!(u.root,
-                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV))) {
-                let position=(stage_index,u.root,u.slot,u.dword);
-                if positions.iter().any(|&(p,_)|p==position)||textures.iter().any(|&(p,_)|p==position){continue;}
-                let source=t.tables.native_source(u.slot)?;
-                let (table,max)=if let Some(&(_,table,max))=tables.iter().find(|&&(slot,_,_)|slot==u.slot){
-                    (table,max)
+            for binding in &t.tables.native_bindings {
+                let position=(stage_index,binding.root,binding.slot,binding.word);
+                let source=&t.tables.native_sources[binding.source];
+                let max=source.max_dword;
+                let table=if let Some(table)=tables[binding.table_index] {
+                    table
                 }else{
-                    let Root::Table(table) = *self.roots_ref(compute).get(usize::from(u.slot))? else {
+                    let Root::Table(table) = *self.roots_ref(compute).get(usize::from(binding.slot))? else {
                         return None;
                     };
-                    let max=source.max_dword;
                     if !admitted.contains(&(table,max)){
                         if table % 32 != 0 { return None; }
                         let heap = self.heap_of(table)?;
@@ -2152,24 +2214,22 @@ impl State {
                         }
                         admitted.push((table,max));
                     }
-                    tables.push((u.slot,table,max));
-                    (table,max)
+                    tables[binding.table_index]=Some(table);
+                    table
                 };
-                let word=if matches!(u.root,RootType::Other(USER_NATIVE_DYNAMIC_CBV|USER_NATIVE_DYNAMIC_TEXTURE|USER_NATIVE_DYNAMIC_RAW_SRV)) {
-                    let proof=t.host.root_indexed_views.get(u.dword as usize)?;
-                    if proof.table_slot!=u.slot||proof.shift!=5{return None;}
+                let word=if let Some(proof)=&binding.dynamic {
                     let value=self.user_value(compute,proof.constant_slot,RootType::Constants,proof.constant_dword);
                     // The guest uses wrapping arithmetic; only specialize
                     // the subset proven inside the snapshotted declared table.
                     let at=value.checked_mul(32)?.checked_add(proof.byte_offset)?;
                     if at%32!=0||at/4>max{return None;}
                     at/4
-                } else {u.dword};
+                } else {binding.word};
                 let address=table.checked_add(u64::from(word)*4)?;
-                let kind=source.kind(word)?;
-                if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}
-                if u.root==RootType::Other(USER_NATIVE_DYNAMIC_RAW_SRV)&&kind!=ResourceType::Srv{return None;}
-                if matches!(u.root,RootType::Other(USER_NATIVE_TEXTURE_SRV|USER_NATIVE_DYNAMIC_TEXTURE)) {
+                let kind=match binding.kind { Some(kind)=>kind, None=>source.kind(word)? };
+                if binding.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}
+                if binding.root==RootType::Other(USER_NATIVE_DYNAMIC_RAW_SRV)&&kind!=ResourceType::Srv{return None;}
+                if matches!(binding.root,RootType::Other(USER_NATIVE_TEXTURE_SRV|USER_NATIVE_DYNAMIC_TEXTURE)) {
                     if kind != ResourceType::Srv { return None; }
                     textures.push((position,address));
                 } else {
