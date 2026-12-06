@@ -610,6 +610,25 @@ fn native_wave64_retry_needed<T>(
         && matches!(original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
 }
 
+fn retry_exact_wave64<T>(
+    native: &NativeProgram, p: &ir::Program,
+    mut emit_recovered: impl FnMut(&ir::Program, &structure::Structured, &io::Io, &resource::Resources)
+        -> Result<(T, Option<u32>), ShaderError>,
+) -> Option<T> {
+    for form in [ir::without_early_outs(p), ir::without_skips(p, false)] {
+        let Some(recovered) = form else { continue };
+        let Ok(st) = structure::structure(&recovered) else { continue };
+        let Ok(io) = io::raise(&recovered, native) else { continue };
+        let Ok(res) = resource::track(&recovered, &native.layout, native.stage, Some(&st)) else { continue };
+        lower::take_needs();
+        if let Ok((shader, Some(64))) = emit_recovered(&recovered, &st, &io, &res) {
+            return Some(shader);
+        }
+    }
+    lower::take_needs();
+    None
+}
+
 #[cfg(test)]
 #[test]
 fn native_wave64_retry_refuses_every_unproven_case() {
@@ -669,17 +688,11 @@ pub(crate) fn emit(
     if native_wave64_retry()
         && native_wave64_retry_needed(native.stage, native.wave64, lower::host_max_wave(), &original)
     {
-        for form in [ir::without_early_outs(p), ir::without_skips(p, false)] {
-            let Some(recovered) = form else { continue };
-            let Ok(st) = structure::structure(&recovered) else { continue };
-            let Ok(io) = io::raise(&recovered, native) else { continue };
-            let Ok(res) = resource::track(&recovered, &native.layout, native.stage, Some(&st)) else { continue };
-            lower::take_needs();
-            if let Ok((shader, Some(64))) = emit_program(c, native, &recovered, &st, &io, &res) {
-                return Ok(shader);
-            }
+        if let Some(shader) = retry_exact_wave64(native, p, |recovered, st, io, res|
+            emit_program(c, native, recovered, st, io, res))
+        {
+            return Ok(shader);
         }
-        lower::take_needs();
     }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every

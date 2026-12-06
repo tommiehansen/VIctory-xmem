@@ -1350,6 +1350,37 @@ fn a_far_early_out_is_left_out_and_the_gate_counts_the_lanes_of_both_halves() {
     eprintln!("ran on the hardware device: the gate's count over both halves of each console wave");
 }
 
+/// Exercise the same recovery selection used by the production emitter;
+/// the actual recovered native program must request Wave64. A physical
+/// semantic result is only printed after every independent readback passes.
+#[test]
+fn native_wave64_retry_recovered_far_gate() {
+    let native = far_early_out(&[], false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    lower::take_needs();
+    let original = lowered_sized(&native, &p, &HashSet::new(), 64, false);
+    assert!(super::native_wave64_retry_needed(native.stage, native.wave64, 64, &original),
+        "fixture must exercise the refused native Wave64 path");
+    let shader = super::retry_exact_wave64(&native, &p, |recovered, _, _, _|
+        lowered_sized(&native, recovered, &HashSet::new(), 64, false)
+            .map(|(wave, shader)| (shader, wave)))
+        .expect("exact native Wave64 recovery");
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator");
+    let mut copy = shader.dxil.clone();
+    validator.validate(&mut copy).expect("recovered shader validation");
+    println!("DR13_WAVE64_RECOVERED_DXIL");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (below, failing) in [(128,40),(128,100),(128,63),(40,50),(40,10),(33,32),(1,0),(0,5)] {
+        let Some(got) = whole_uav(&shader, [below, failing], 128) else {
+            println!("DR13_WAVE64_PHYSICAL_NOT_AVAILABLE");
+            return;
+        };
+        assert_eq!(got, gate_expected(below, failing));
+    }
+    println!("DR13_WAVE64_PHYSICAL_EXACT cases=8");
+}
+
 #[test]
 fn a_far_jump_that_does_work_is_not_an_early_out() {
     // work in the jump's block, and work between the jump's target and the end

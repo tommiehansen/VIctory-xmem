@@ -19,3 +19,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-shader --lib native_wave64_retry_recovered_far_gate -- --nocapture --test-threads=1
