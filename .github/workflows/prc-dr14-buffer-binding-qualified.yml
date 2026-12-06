@@ -1,7 +1,9 @@
-name: DR XIV independent buffer binding path
+name: PRC isolated real buffer binding
 on:
   push:
-    branches: ['btd/dr14-buffer-binding-path-20261206']
+    branches: ['prc/dr14-buffer-binding-qualified-20261206']
+permissions:
+  contents: read
 jobs:
   host:
     runs-on: windows-latest
@@ -12,3 +14,8 @@ jobs:
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --lib actual_buffer_has_no_texture_preparation -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib bindless_alias_routes_through_readable_and_skips_cpu_upload -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib prc_buffer_binding_real_paired -- --ignored --nocapture --test-threads=1 | tee bindings.log
+          test "$(grep -c 'PRC_BUFFER_BINDING mode=' bindings.log)" -eq 48
