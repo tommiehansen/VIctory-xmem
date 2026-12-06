@@ -1141,14 +1141,8 @@ mod tests {
             state.live_bytes+=len as u64;
             ALIVE.fetch_add(1,Relaxed);
         }
-        // A single physical chunk touches both reader-backed generations.
-        state.end_meeting(0,3072);
-        assert_eq!(state.release_epoch_locks,1);
-        assert_eq!(state.release_epoch_retired,2);
-        assert_eq!(state.resting.len(),2);
-        // Releasing overlapping chunks must not retire them twice.
         state.end_meeting_batch(&[(0,2048),(1024,4096),(4096,4352)]);
-        assert_eq!(state.release_epoch_locks,2);
+        assert_eq!(state.release_epoch_locks,1);
         assert_eq!(state.release_epoch_retired,2);
         assert!(state.by_object.is_empty() && state.by_offset.is_empty());
         assert_eq!(state.live_bytes,0);
@@ -1156,7 +1150,6 @@ mod tests {
         assert_eq!(state.resting.len(),2,"overlap must not retire twice");
         assert!(state.resting.iter().all(|r|r.through.is_some_and(|e|e>=through)));
         println!("GEOMETRY_OWNER_MAP_BATCH_EXACT ranges=3 retired=2 aliases=1");
-        println!("GEOMETRY_OWNER_CHUNK_EPOCH_EXACT locks=1 retired=2");
         let settle=|s:&mut State|{
             s.settle_at::<true>(100,now+Duration::from_secs(60),SAFE_THROUGH.load(Acquire).checked_add(1));
         };
@@ -1172,6 +1165,31 @@ mod tests {
         settle(&mut state);
         assert_eq!(state.room(16),Some((0,0)),"actual reset after fence permits reuse");
         println!("GEOMETRY_OWNER_REPLAY_EXACT replays=2 bytes=4096");
+        // Re-record a real reader over the same reclaimed allocations.
+        unsafe{list.list.CopyBufferRegion(&back,0,&source,0,4096);}
+        list.close();
+        for (object,first) in [(4usize,0u32),(5,8)] {
+            let offset=first as usize*UNIT;
+            let len=8*UNIT;
+            state.by_offset.insert((offset,object),offset+len);
+            state.by_object.insert(object,Held{region:0,first,units:8,offset,len,aliased:false});
+            state.live_bytes+=len as u64;
+            ALIVE.fetch_add(1,Relaxed);
+        }
+        state.end_meeting(0,3072);
+        assert_eq!(state.release_epoch_locks,2);
+        assert_eq!(state.release_epoch_retired,4);
+        assert_eq!(state.resting.len(),2);
+        settle(&mut state);
+        assert!(state.room(16).is_none());
+        host.execute(&[&list]);
+        assert!(unsafe{std::slice::from_raw_parts(dst,4096)}.iter().all(|&b|b==0x39));
+        settle(&mut state);
+        assert!(state.room(16).is_none());
+        list.reset();
+        settle(&mut state);
+        assert_eq!(state.room(16),Some((0,0)));
+        println!("GEOMETRY_OWNER_CHUNK_EPOCH_EXACT locks=1 retired=2 replays=1 bytes=4096");
     }
 
     #[test]
