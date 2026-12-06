@@ -14,6 +14,7 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib native_local_dirty_spans_are_exact_and_coalesced -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_local_demand_rejects_cold_and_same_frame -- --nocapture
       - name: Exact private snapshot ordering and replay (WARP)
         shell: bash
         env:
@@ -30,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib native_local_lifecycle_paired -- --ignored --nocapture --test-threads=1 | tee local-paired.log
-          test "$(grep -c DR12_LOCAL_PAIRED local-paired.log)" = 128
+          test "$(grep -c DR12_LOCAL_ADAPTIVE local-paired.log)" = 192
       - uses: actions/upload-artifact@v4
         if: always()
         with:

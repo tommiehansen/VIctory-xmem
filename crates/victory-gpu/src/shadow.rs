@@ -1865,8 +1865,24 @@ fn two_sided(start: u64, len: u64, by_address: bool, recording_snapshot: bool) -
 /// A retired version may be reused for the identical source span.
 pub(crate) struct NativeLocal {
     pub(crate) shadow: Arc<Shadow>,
-    scratch: Mutex<(bool, Vec<u8>)>,
+    scratch: Mutex<NativeLocalScratch>,
     reserved: u64,
+    uploaded_fraction: std::sync::atomic::AtomicU32,
+}
+
+struct NativeLocalScratch {
+    initialized: bool,
+    current: Vec<u8>,
+    // The optimized mode compares ordinary CPU memory, not GPU-mapped staging.
+    // None retains the original algorithm for a matched control.
+    previous: Option<Vec<u8>>,
+}
+
+impl NativeLocalScratch {
+    fn new(len: usize, optimized: bool) -> Self {
+        Self { initialized: false, current: vec![0; len],
+            previous: optimized.then(|| vec![0; len]) }
+    }
 }
 
 static NATIVE_LOCAL_RESERVED: AtomicU64 = AtomicU64::new(0);
@@ -1956,17 +1972,27 @@ impl NativeLocal {
         // CPU preparation, rather than hoisting it into refresh_front.
         list.defer_host_read(start as usize, len as usize, move || {
             let mut state = own.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let (initialized, bytes) = &mut *state;
-            crate::host::read_there(start as *const u8, bytes);
-            // The CPU side is private to this recording/version. card_before
-            // captures changed bytes into submission-owned send storage.
-            let old = unsafe { std::slice::from_raw_parts_mut(own.shadow.data, bytes.len()) };
-            let runs = native_local_dirty(bytes, old, *initialized);
+            let NativeLocalScratch { initialized, current, previous } = &mut *state;
+            crate::host::read_there(start as *const u8, current);
+            // The staging bytes are private to this recording/version.
+            // card_before captures them into submission-owned send storage.
+            let staging = unsafe { std::slice::from_raw_parts_mut(own.shadow.data, current.len()) };
+            let runs = native_local_dirty(current,
+                previous.as_deref().unwrap_or(staging), *initialized);
             let mut sent = 0u64;
             for &(a,b) in &runs {
-                old[a..b].copy_from_slice(&bytes[a..b]);
-                own.shadow.card_changed(a,b);
+                staging[a..b].copy_from_slice(&current[a..b]);
+                if previous.is_none() { own.shadow.card_changed(a,b); }
                 sent += (b-a) as u64;
+            }
+            if let Some(previous) = previous {
+                // One dirty-list lock per submission, no mapped reads and
+                // no copy of unchanged data into a CPU comparison buffer.
+                own.shadow.card_changed_runs(runs.iter().copied());
+                std::mem::swap(current, previous);
+            }
+            if *initialized {
+                own.uploaded_fraction.store((sent * 100 / len) as u32, Ordering::Relaxed);
             }
             *initialized = true;
             NATIVE_LOCAL_STATS[1].fetch_add(len, Ordering::Relaxed);
@@ -1974,6 +2000,36 @@ impl NativeLocal {
             NATIVE_LOCAL_STATS[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
         });
     }
+}
+
+// Experimental economic admission, not a correctness oracle. Observations
+// are bounded, count distinct frames, and never replace the exact byte
+// comparison. First-use and tiny spans keep the legacy path.
+#[derive(Default)]
+struct NativeLocalDemand {
+    frame: u64,
+    frames: u8,
+}
+
+impl NativeLocalDemand {
+    fn observe(&mut self, frame: u64) -> bool {
+        if self.frames == 0 || self.frame != frame {
+            self.frames = if self.frames != 0 && frame.saturating_sub(self.frame) <= 8 {
+                self.frames.saturating_add(1)
+            } else { 1 };
+            self.frame = frame;
+        }
+        self.frames >= 3
+    }
+}
+
+fn native_local_demand(start: u64, len: u64) -> bool {
+    if len < 16 << 10 { return false; }
+    static DEMAND: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64,u64),NativeLocalDemand>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let mut entries = DEMAND.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.len() >= 4096 && !entries.contains_key(&(start,len)) { entries.clear(); }
+    entries.entry((start,len)).or_default().observe(crate::frame::current())
 }
 
 /// Strict first family: the ordinary path would copy a CPU-only SRV into
@@ -1986,6 +2042,9 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
         || (len >= 16<<10 && len % 256 != 0)
         || !crate::um::cpu_only_span(start,len) || crate::um::covers(start,len)
     { return None; }
+    static ORIGINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let optimized = !*ORIGINAL.get_or_init(|| std::env::var("VICTORY_NATIVE_LOCAL_POLICY").as_deref()==Ok("original"));
+    if optimized && !native_local_demand(start,len) { return None; }
     let size = len.next_multiple_of(64<<10);
     let [budget, used, shared_budget, shared_used] = host()?.video_memory()?;
     let limit = budget / 100 * 95;
@@ -1998,6 +2057,13 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
     // Only an exact source span with no recording or outstanding card
     // prelude may reuse its private allocation. The deferred read still
     // compares every source byte, including aliases and recycled addresses.
+    if optimized && pool.iter().any(|v| v.shadow.span() == (start,len)
+        && (!native_local_idle(v) || v.uploaded_fraction.load(Ordering::Relaxed) >= 50))
+    {
+        // Do not allocate a second private version for an active span or
+        // continue migrating a recently dense version. Retain the legacy path.
+        return None;
+    }
     if let Some(version) = native_local_take_idle(&mut pool,start,len) {
         NATIVE_LOCAL_STATS[4].fetch_add(1, Ordering::Relaxed);
         native_local_trim(&mut pool, NATIVE_LOCAL_IDLE_CAP);
@@ -2014,22 +2080,24 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
     if used.checked_add(size)? >= budget / 100 * 95
         || (shared_budget != 0 && shared_used.checked_add(size)? >= shared_budget / 100 * 95)
     { return None; }
-    let version = native_local_allocate(start, len)?;
+    let version = native_local_allocate(start, len, optimized)?;
     pool.push_back(version.clone());
     Some(version)
 }
 
 // Allocation shared by the production pool and the post-admission
 // lifecycle fixture. Guest eligibility remains in native_local.
-fn native_local_allocate(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
+fn native_local_allocate(start: u64, len: u64, optimized: bool) -> Option<Arc<NativeLocal>> {
     let size = len.next_multiple_of(64<<10);
     reserve_card(&NATIVE_LOCAL_RESERVED, size, NATIVE_LOCAL_CAP, || {
         let shadow = two_sided(start,len,false,true)?;
         if !shadow.card.as_ref().is_some_and(|c| c.on_card) { return None; }
-        // Initialize mapped memory before comparing even the first version.
-        unsafe { std::ptr::write_bytes(shadow.data,0,len as usize); }
+        // The original comparator reads mapped staging. Initialize it for
+        // that control. The new path's first read uploads the complete span.
+        if !optimized { unsafe { std::ptr::write_bytes(shadow.data,0,len as usize); } }
         NATIVE_LOCAL_STATS[0].fetch_add(1,Ordering::Relaxed);
-        Some(Arc::new(NativeLocal {shadow,scratch:Mutex::new((false,vec![0;len as usize])),reserved:size}))
+        Some(Arc::new(NativeLocal {shadow,scratch:Mutex::new(NativeLocalScratch::new(len as usize, optimized)),
+            reserved:size,uploaded_fraction:std::sync::atomic::AtomicU32::new(0)}))
     })
 }
 
@@ -2050,7 +2118,8 @@ mod native_local_tests {
             let shadow = two_sided(start, 1024, false, true).expect("private snapshot allocation");
             unsafe { std::ptr::write_bytes(shadow.data, 0, 1024); }
             // Test the production synchronization and submission after admission.
-            Arc::new(NativeLocal {shadow, scratch: Mutex::new((false, vec![0; 1024])), reserved: 0})
+            Arc::new(NativeLocal {shadow, scratch: Mutex::new(NativeLocalScratch::new(1024,true)),
+                reserved: 0, uploaded_fraction: std::sync::atomic::AtomicU32::new(0)})
         };
         let a = make();
         let b = make();
@@ -2122,8 +2191,10 @@ mod native_local_tests {
         let (readback, mapped) = host.shared_buffer((LEN * READERS) as u64).expect("readback");
         for workload in ["cold", "stable", "sparse", "dense"] {
             for block in 0..8 {
-                let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
-                for (pos, local) in order.into_iter().enumerate() {
+                let order = if block % 2 == 0 { [0,1,2,2,1,0] } else { [2,1,0,0,1,2] };
+                for (pos, mode) in order.into_iter().enumerate() {
+                    let local = mode != 0;
+                    let optimized = mode == 2;
                     let mut source = vec![0x11u8; LEN];
                     let start = source.as_mut_ptr() as u64;
                     let recordings = if workload == "cold" { 1 } else { 2 };
@@ -2131,6 +2202,7 @@ mod native_local_tests {
                     let mut pool = std::collections::VecDeque::new();
                     let before = NATIVE_LOCAL_STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
                     let mut prepare_ns = 0u128;
+                    let mut acquire_ns = 0u128;
                     let mut submit_ns = 0u128;
                     let mut retire_ns = 0u128;
                     let mut reused = 0usize;
@@ -2142,11 +2214,12 @@ mod native_local_tests {
                                 reused += 1;
                                 v
                             } else {
-                                let v = native_local_allocate(start, LEN as u64).expect("private device backing");
+                                let v = native_local_allocate(start, LEN as u64, optimized).expect("private device backing");
                                 pool.push_back(v.clone());
                                 v
                             })
                         } else { None };
+                        acquire_ns += prep.elapsed().as_nanos();
                         let list = host.new_list().expect("recording");
                         if let Some(v) = &version { v.schedule(&list); }
                         else { crate::records::defer_aside_copy(&list, start, shared_data as usize, LEN); }
@@ -2194,11 +2267,23 @@ mod native_local_tests {
                         assert_eq!(after[5] - before[5], 1);
                     }
                     assert_eq!(NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed), 0);
-                    println!("DR12_LOCAL_PAIRED workload={workload} block={block} pos={pos} local={} operations={operations} readers={READERS} source_bytes={source_bytes} copied_bytes={copied_bytes} consumed_bytes={} reused={reused} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns}",
-                        u32::from(local), source_bytes * READERS as u64);
+                    println!("DR12_LOCAL_ADAPTIVE workload={workload} block={block} pos={pos} mode={mode} operations={operations} readers={READERS} source_bytes={source_bytes} copied_bytes={copied_bytes} consumed_bytes={} reused={reused} acquire_ns={acquire_ns} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns}",
+                        source_bytes * READERS as u64);
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_local_demand_rejects_cold_and_same_frame() {
+        let mut d = NativeLocalDemand::default();
+        for _ in 0..100 { assert!(!d.observe(10)); }
+        assert!(!d.observe(11));
+        assert!(d.observe(12));
+        assert!(d.observe(12));
+        assert!(!d.observe(21));
+        assert!(!d.observe(22));
+        assert!(d.observe(23));
     }
 
     #[test]
