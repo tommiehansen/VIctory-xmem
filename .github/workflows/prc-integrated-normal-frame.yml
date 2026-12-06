@@ -24,6 +24,8 @@ jobs:
           test "$(grep -c 'PRC_GUEST_REPLAY backend=warp mode=thin.*oracle=exact' guest.log)" = 20
           PRC_HWRT_SUSTAINED=1 VICTORY_D3D12_WARP=1 VICTORY_GEOMETRY_ON_CARD=1 VICTORY_GEOMETRY_FENCE_RETIRE=1 cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle -- --ignored --nocapture --test-threads=1 | tee sustained.log
           test "$(grep -c 'PRC_HWRT_SUSTAINED .*oracle=exact' sustained.log)" = 48
+          PRC_HWRT_OVERLAP=1 PRC_HWRT_SUSTAINED=1 VICTORY_D3D12_WARP=1 VICTORY_GEOMETRY_ON_CARD=1 VICTORY_GEOMETRY_FENCE_RETIRE=1 cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle -- --ignored --nocapture --test-threads=1 | tee overlap.log
+          test "$(grep -c 'PRC_HWRT_OVERLAP .*depth=4 max_pending=4 .*oracle=exact' overlap.log)" = 48
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -31,3 +33,4 @@ jobs:
           path: |
             guest.log
             sustained.log
+            overlap.log

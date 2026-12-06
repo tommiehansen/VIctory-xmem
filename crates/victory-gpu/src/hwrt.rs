@@ -10958,7 +10958,10 @@ mod tests {
         let mode = if physical { "indirect" } else { "direct_proxy" };
         println!("HWRT_REMAP_ADAPTER mode={mode} vendor={vendor:#x} adapter={adapter:?} driver={} tier={}",h.driver(),raytracing_tier(device).0);
         let sustained=std::env::var("PRC_HWRT_SUSTAINED").as_deref()==Ok("1");
+        let overlap=std::env::var("PRC_HWRT_OVERLAP").as_deref()==Ok("1");
+        assert!(!overlap || sustained,"overlap requires sustained mode");
         let generations=if sustained{192u64}else{16};
+        let flight_depth=if overlap{4usize}else{1};
         let n = 256usize;
         let bytes = (n * 64) as u64;
         let (source, source_ptr) = h.upload_buffer(bytes).unwrap();
@@ -11025,12 +11028,37 @@ mod tests {
                 list
                 };
                 let indirect_list = (physical&&!sustained).then(|| record(0,0));
+                // Each flight owns its mutable GPU input/output, indirect arguments,
+                // remap snapshot and guest allocator until a completed fence.
+                let mut flights=Vec::new();
+                if overlap {
+                    for _ in 0..flight_depth {
+                        let (input,input_ptr)=h.upload_buffer(bytes).unwrap();
+                        let output=create_default_buffer(device,bytes,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
+                        let counts=create_default_buffer(device,256,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+                        let read=h.read_back_buffer(bytes).unwrap();let counter=h.read_back_buffer(256).unwrap();
+                        let (args,ptr)=h.upload_buffer(REMAP_ARGS).unwrap();
+                        unsafe{ptr.add(12).cast::<[u32;3]>().write_unaligned([4,1,1]);}
+                        let mut alloc=null;
+                        assert_eq!(crate::list::create_allocator(null,0,&crate::object::IUNKNOWN,&mut alloc),crate::object::S_OK);
+                        flights.push((input,input_ptr,output,counts,read,counter,args,ptr,remap::RemapRun::default(),alloc));
+                    }
+                }
+                let mut pending:Vec<Box<dyn FnOnce()>>=Vec::new();
+                let mut completed_generation=0u64;let mut max_pending=0usize;
+                let mut batch_started=std::time::Instant::now();let mut batch_ns=Vec::new();
                 let mut prepare_ns=0u128;
                 let mut submit_ns=0u128;
                 let mut record_ns=0u128;
                 let mut retire_ns=0u128;
                 let mut frame_ns=Vec::new();let mut batch_events=0u64;let mut snapshot_oracle=0u64;let mut prior_version=None;
+                let arm_started=std::time::Instant::now();
                 for generation in 1..=generations {
+                    if pending.is_empty(){batch_started=std::time::Instant::now();}
+                    let (source,source_ptr,dst,stats,read,counters,args,args_ptr,run,alloc)=if overlap {
+                        let (s,sp,d,t,r,c,a,ap,run,alloc)=&mut flights[(generation as usize-1)%flight_depth];
+                        (&*s,*sp,&*d,&*t,&*r,&*c,&*a,*ap,run,*alloc)
+                    }else{(&source,source_ptr,&dst,&stats,&read,&counters,&args,args_ptr,&mut run,allocator)};
                     let started=std::time::Instant::now();
                     if generation==1 {
                         for i in 1..=1024u64 {
@@ -11095,7 +11123,7 @@ mod tests {
                             let va=unsafe {buffer.GetGPUVirtualAddress()};
                             Some((buffer,va,size))
                         },drop,drop).expect("remap upload");
-                    let bound=run.bind_no_wait(table,generation,generation-1,
+                    let bound=run.bind_no_wait(table,generation,if overlap{completed_generation}else{generation-1},
                         |va,mask| unsafe {args_ptr.cast::<u64>().write_unaligned(va);args_ptr.add(8).cast::<u32>().write_unaligned(mask);},
                         drop,drop,drop);
                     assert!(!bound.prior_in_flight && !bound.same_sub_conflict);
@@ -11109,7 +11137,7 @@ mod tests {
                     };
                     if sustained {
                         let mut guest=null;
-                        assert_eq!(crate::list::create_list(null,0,0,allocator,null,&crate::object::IUNKNOWN,&mut guest),crate::object::S_OK);
+                        assert_eq!(crate::list::create_list(null,0,0,alloc,null,&crate::object::IUNKNOWN,&mut guest),crate::object::S_OK);
                         assert!(crate::list::host_list(guest).is_none());
                         let (src_buf,dst_buf)=(crate::resource::test_buffer(65536),crate::resource::test_buffer(65536));
                         let (sp,_)=crate::resource::buffer_bytes(src_buf).unwrap();
@@ -11117,7 +11145,7 @@ mod tests {
                         unsafe{std::ptr::write_bytes(sp,generation as u8,65536);std::ptr::write_bytes(dp,0,65536);}
                         let copy:extern "system" fn(This,This,u64,This,u64,u64)=unsafe{std::mem::transmute(slot(guest,0x78))};
                         copy(guest,dst_buf,0,src_buf,0,65536);
-                        let (root,pso,stats,zeros,source,dst,read,counters,args,sig)=(root.clone(),pso.clone(),stats.clone(),zeros.clone(),source.clone(),dst.clone(),read.clone(),counters.clone(),args.clone(),sig.clone());
+                        let (root,pso,stats,zeros,source,dst,readback,countback,indirect,sig)=(root.clone(),pso.clone(),(*stats).clone(),zeros.clone(),(*source).clone(),(*dst).clone(),(*read).clone(),(*counters).clone(),(*args).clone(),sig.clone());
                         let va=unsafe{args_ptr.cast::<u64>().read_unaligned()};let mask=unsafe{args_ptr.add(8).cast::<u32>().read_unaligned()};
                         assert!(crate::list::external(guest,Box::new(move |list,_|{
                             let l=list4(list).expect("command list4");
@@ -11131,7 +11159,7 @@ mod tests {
                     l.SetComputeRootUnorderedAccessView(3,dst.GetGPUVirtualAddress());
                     l.SetComputeRootUnorderedAccessView(4,stats.GetGPUVirtualAddress());
                     if let Some(sig) = &sig {
-                        l.ExecuteIndirect(sig,1,&args,0,None::<&ID3D12Resource>,0);
+                        l.ExecuteIndirect(sig,1,&indirect,0,None::<&ID3D12Resource>,0);
                     } else {
                         l.SetComputeRoot32BitConstant(0,mask,1);
                         l.SetComputeRootShaderResourceView(2,va);
@@ -11141,8 +11169,8 @@ mod tests {
                         crate::host::transition(&dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
                         crate::host::transition(&stats,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
                     ]);
-                    l.CopyBufferRegion(&read,0,&dst,0,bytes);
-                    l.CopyBufferRegion(&counters,0,&stats,0,256);
+                    l.CopyBufferRegion(&readback,0,&dst,0,bytes);
+                    l.CopyBufferRegion(&countback,0,&stats,0,256);
                     l.ResourceBarrier(&[
                         crate::host::transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                         crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST),
@@ -11158,6 +11186,32 @@ mod tests {
                         let signal:extern "system" fn(This,This,u64)->crate::object::HRESULT=unsafe{std::mem::transmute(slot(queue,if crate::device::newer(){0x80}else{0x70}))};
                         execute(queue,1,&guest);fence_value+=1;
                         assert_eq!(signal(queue,fence,fence_value),crate::object::S_OK);
+                        if overlap {
+                            let elapsed=started.elapsed().as_nanos();submit_ns+=elapsed;frame_ns.push(elapsed);
+                            let read=(*read).clone();let counters=(*counters).clone();
+                            pending.push(Box::new(move || {
+                                unsafe {
+                                    assert_eq!(std::slice::from_raw_parts(sp,65536),std::slice::from_raw_parts(dp,65536));
+                                    let mut ptr=std::ptr::null_mut();read.Map(0,None,Some(&mut ptr)).unwrap();
+                                    assert_eq!(std::slice::from_raw_parts(ptr.cast::<u32>(),n*16),expected);read.Unmap(0,None);
+                                    counters.Map(0,None,Some(&mut ptr)).unwrap();let got=std::slice::from_raw_parts(ptr.cast::<u32>(),4);
+                                    assert_eq!(&got[..2],&[found,missing]);
+                                    if missing!=0{assert!(missing_keys.contains(&(u64::from(got[2])|(u64::from(got[3])<<32))));}
+                                    counters.Unmap(0,None);
+                                }
+                                for object in [guest,src_buf,dst_buf]{let release:extern "system" fn(This)->u32=unsafe{std::mem::transmute(slot(object,0x10))};release(object);}
+                            }));
+                            max_pending=max_pending.max(pending.len());
+                            if pending.len()==flight_depth || generation==generations {
+                                let wait=std::time::Instant::now();
+                                crate::queue::before_sync();crate::host::settle_for_fence();
+                                assert_eq!(crate::fence::completed(fence),fence_value);
+                                submit_ns+=wait.elapsed().as_nanos();completed_generation=generation;
+                                batch_ns.push(batch_started.elapsed().as_nanos());
+                                let retire=std::time::Instant::now();for check in pending.drain(..){check();}retire_ns+=retire.elapsed().as_nanos();
+                            }
+                            continue;
+                        }
                         crate::queue::before_sync();crate::host::settle_for_fence();
                         assert_eq!(crate::fence::completed(fence),fence_value);
                         let elapsed=started.elapsed().as_nanos();submit_ns+=elapsed;frame_ns.push(elapsed);
@@ -11188,12 +11242,20 @@ mod tests {
                         counters.Unmap(0,None);
                     }
                 }
+                let arm_wall_ns=arm_started.elapsed().as_nanos();
+                assert!(pending.is_empty());
+                if overlap {
+                    assert_eq!(max_pending,flight_depth);assert_eq!(completed_generation,generations);
+                    batch_ns.sort_unstable();
+                    println!("PRC_HWRT_OVERLAP mode={mode} block={block} pos={pos} arm={arm} submissions={generations} depth={flight_depth} max_pending={max_pending} arm_wall_ns={arm_wall_ns} batch_p50_ns={} batch_p95_ns={} oracle=exact",batch_ns[batch_ns.len()/2],batch_ns[(batch_ns.len()*95).div_ceil(100)-1]);
+                    for (_,_,_,_,_,_,_,_,_,alloc) in flights{let release:extern "system" fn(This)->u32=unsafe{std::mem::transmute(slot(alloc,0x10))};release(alloc);}
+                }
                 let stats=cache.stats;
                 let t=std::time::Instant::now();
                 drop(run);drop(cache);drop(indirect_list);drop(args);
                 retire_ns+=t.elapsed().as_nanos();
                 assert_eq!(stats.snapshot_hits,snapshot_oracle);
-                if sustained{
+                if sustained && !overlap{
                     frame_ns.sort_unstable();
                     println!("PRC_HWRT_SUSTAINED mode={mode} block={block} pos={pos} arm={arm} submissions={generations} free_notices={batch_events} guest_bytes={} hits={} allocations={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} submit_p50_ns={} submit_p95_ns={} oracle=exact",generations*65536,stats.snapshot_hits,stats.upload_allocs,frame_ns[frame_ns.len()/2],frame_ns[(frame_ns.len()*95).div_ceil(100)-1]);
                 }
