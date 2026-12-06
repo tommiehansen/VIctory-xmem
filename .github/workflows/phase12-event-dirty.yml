@@ -1,7 +1,7 @@
 name: Phase 12 event-driven dirty shadows
 on:
   push:
-    branches: [perf/phase12-event-dirty-shadows-20261205]
+    branches: ['prc/dr14-event-dirty-census-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,3 +35,4 @@ jobs:
           path: |
             event.txt
             upload.txt
+
