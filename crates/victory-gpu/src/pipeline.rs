@@ -1245,3 +1245,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn prc_fixture_constant_shader(span: bool) -> Arc<Shader> {
+    use victory_shader::{RootType, emit::{HostShader, UserData}};
+    let user_data = (0..4).map(|index| UserData {
+        index, slot: 2, root: RootType::Constants,
+        dword: if span { index } else { index * 2 },
+    }).collect();
+    Arc::new(Shader {
+        stage: "compute", hash: "prc-constant-fixture".into(), container: Vec::new(),
+        material_fields: None, ambient: None, probe: None, bake: false,
+        translated: OnceLock::from(Some(Translated {
+            constant_span: span.then_some((2,0,4)),
+            host: HostShader {
+                stage: victory_shader::native::HwStage::Cs, dxil: Vec::new(),
+                user_data, samplers: Vec::new(), static_samplers: Vec::new(),
+                root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            threads: Some([1,1,1]), used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false, stores_by_address: false,
+        })),
+        native_raw: OnceLock::new(),
+    })
+}
