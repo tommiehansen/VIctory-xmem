@@ -163,6 +163,8 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
     if let Err(e) = std::fs::write(folder.join("bench_stats.txt"), text) {
         tracing::warn!(error = %e, "benchmark: figures not written");
     }
+    #[cfg(feature = "diagnostics")]
+    crate::pipeline::write_wave32_census(&folder.join("wave32-census.csv"));
     tracing::info!(folder = %folder.display(), "benchmark: done, closing");
     std::process::exit(0);
 }

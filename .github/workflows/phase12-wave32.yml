@@ -12,3 +12,5 @@ jobs:
       - run: cargo test --locked -p victory-shader --lib rdna_wave32_relaxation_is_exact_and_opt_in -- --nocapture
       - run: cargo test --locked -p victory-shader --release --lib rdna_wave32_relaxation_is_exact_and_opt_in -- --nocapture
       - run: cargo check --locked -p victory-shader
+      - run: cargo check --locked -p victory-gpu
+      - run: cargo test --locked -p victory-gpu --features diagnostics --lib wave32_census_psv -- --nocapture
