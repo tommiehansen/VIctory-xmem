@@ -1207,12 +1207,8 @@ impl<'a> Lower<'a> {
                 l.s.m.bin(c,Bin::Sub,f,ray.origin[a])
             })
         };
-        // Baseline materializes all relative coordinates before the shear.
-        // Streaming keeps one raw vertex live at a time; no pruning or
-        // change to intersection arithmetic or memory addresses.
-        let p:Option<[[V;3];3]>=if stream{None}else{
-            Some(std::array::from_fn(|n|read_vertex(self,n as u32)))
-        };
+        // Keep the baseline load schedule; isolate packed byte offsets.
+        let p: [[V; 3]; 3] = std::array::from_fn(|n| read_vertex(self, n as u32));
         // The ray's largest axis z, and x and y after it in an order that
         // keeps the winding.
         let fzero = self.s.m.f32(0);
@@ -1247,7 +1243,7 @@ impl<'a> Lower<'a> {
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
         let mut sheared = Vec::with_capacity(3);
         for n in 0..3 {
-            let r=match p {Some(p)=>p[n],None=>read_vertex(self,n as u32)};
+            let r = p[n];
             let r = axes(self, r);
             let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
             let x = self.s.m.bin(c, Bin::Sub, r[0], x);
