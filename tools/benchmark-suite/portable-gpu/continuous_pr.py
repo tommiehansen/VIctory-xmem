@@ -11,7 +11,7 @@ UPSTREAM = "lobomfz/VIctory-xmem"
 FORK = "tommiehansen/VIctory-xmem"
 BRANCH = "prc/continuous-benchmark-coverage-20261206"
 PARKED = {402, 584, 585, 595, 618, 648, 650, 652}
-NATIVE = {651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
+NATIVE = {303: "ubuntu-24.04", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
 LEGACY = re.compile(r"compare #(\d+) ([0-9a-f]{40}) ([0-9a-f]{40}) (cpu|software|native)")
@@ -54,7 +54,7 @@ def routes(p):
 	title = p["title"].lower()
 	# the private Vulkan path already failed software timing; native here
 	# means the targeted capability/exactness fixture, not physical AMD.
-	if n != 653:
+	if n not in (303, 653):
 		mode = "software" if "shader" in title or n in (656, 660) else "cpu"
 		os_name = "ubuntu-24.04" if mode == "software" else "windows-latest"
 		yield mode, os_name
