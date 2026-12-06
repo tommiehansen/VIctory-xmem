@@ -13,7 +13,7 @@ def structure(source,name):
 print(structure(src,'radv_amdgpu_um_alias'))
 print(structure(hdr,'radv_amdgpu_um_range'))
 print('struct radv_amdgpu_um { struct rb_tree aliases,shown; struct radv_amdgpu_um_range *dirty; uint32_t dirty_count,dirty_capacity; bool dirty_unsorted,keep,audit; uint64_t counts[5]; };')
-print('static uint64_t lookups,writes,copied_pages,emitted; static uint64_t mapped[16384],expected[16384],touched[16384]; static struct radv_amdgpu_um_range intervals[16384];')
+print('static uint64_t lookups,writes,copied_pages,emitted,sort_calls,sort_ns; static uint64_t mapped[16384],expected[16384],touched[16384]; static struct radv_amdgpu_um_range intervals[16384];')
 print('static int radv_amdgpu_um_mirrors_update(struct radv_amdgpu_winsys *ws,struct radv_amdgpu_um *um,uint64_t start,uint64_t size,struct radv_amdgpu_winsys_bo *bo,uint64_t offset) { (void)ws;(void)um; ++writes; copied_pages+=size/4096; for(uint64_t a=start;a<start+size;a+=4096) mapped[a/4096]=bo?((uint64_t)bo->id<<48)|(offset+a-start):0; return 0; }')
 names=['radv_amdgpu_um_alias_cmp_key','radv_amdgpu_um_alias_cmp','radv_amdgpu_um_tree_first','radv_amdgpu_um_first_overlap','radv_amdgpu_um_next_overlap','radv_amdgpu_um_dirty','radv_amdgpu_um_range_cmp','radv_amdgpu_um_shown_drop']
 if 'radv_amdgpu_um_assert_disjoint(' in src: names+=['radv_amdgpu_um_assert_disjoint']
@@ -32,4 +32,16 @@ print(fn('radv_amdgpu_um_flush_range').replace('radv_amdgpu_um_flush_range(', 'a
 print('static void radv_amdgpu_um_flush_range(struct radv_amdgpu_winsys *ws,struct radv_amdgpu_um *um,uint64_t start,uint64_t end) {')
 print('#ifdef CENSUS\n intervals[emitted++]=(struct radv_amdgpu_um_range){start,end};\n#endif')
 print('actual_flush_range(ws,um,start,end); }')
+print('''
+#ifdef CENSUS
+static void measured_sort(void *base,size_t count,size_t size,int (*cmp)(const void *,const void *)){
+    struct timespec a,b;clock_gettime(CLOCK_MONOTONIC,&a);
+    qsort(base,count,size,cmp);
+    clock_gettime(CLOCK_MONOTONIC,&b);
+    sort_calls++;sort_ns+=(uint64_t)(b.tv_sec-a.tv_sec)*1000000000+b.tv_nsec-a.tv_nsec;
+}
+#define qsort measured_sort
+#endif
+''')
 print(fn('radv_amdgpu_um_flush_locked'))
+print('#ifdef CENSUS\n#undef qsort\n#endif')

@@ -51,12 +51,12 @@ int main(int argc,char **argv){
     const char *map_cases[]={"cached","sequential","random","partial_replace","invalidate"};
     const char *sort_cases[]={"ordered","reversed","random","overlap","partial"};
     for(unsigned si=0;si<3;si++)for(unsigned c=0;c<5;c++){
-        unsigned n=sizes[si],reps=pr==217?64:32;uint64_t elapsed=0,ingest=0,flush=0,total_lookups=0,total_writes=0,total_pages=0,total_ranges=0;
+        unsigned n=sizes[si],reps=pr==217?64:32;uint64_t elapsed=0,ingest=0,flush=0,total_lookups=0,total_writes=0,total_pages=0,total_ranges=0,total_sort_calls=0,total_sort_ns=0;
         for(unsigned rep=0;rep<reps;rep++){
             struct radv_amdgpu_um u={0};struct radv_amdgpu_winsys ws={0};struct radv_amdgpu_winsys_bo a={.id=1},b={.id=2};
             unsigned pages=pr==222?2*n:n;
             init(&u,&a,pages);
-            lookups=writes=copied_pages=emitted=0;
+            lookups=writes=copied_pages=emitted=sort_calls=sort_ns=0;
             uint32_t seed=0x9e3779b9u+rep;
             unsigned order[1024];for(unsigned i=0;i<n;i++)order[i]=i;
             if(c==2)for(unsigned i=n-1;i;i--){unsigned j=rng(&seed)%(i+1),tmp=order[i];order[i]=order[j];order[j]=tmp;}
@@ -85,11 +85,11 @@ int main(int argc,char **argv){
 #endif
             }
             oracle(&u,pages,&a,&b);
-            total_lookups+=lookups;total_writes+=writes;total_pages+=copied_pages;total_ranges+=emitted;
+            total_lookups+=lookups;total_writes+=writes;total_pages+=copied_pages;total_ranges+=emitted;total_sort_calls+=sort_calls;total_sort_ns+=sort_ns;
             clear(&u.aliases,false);clear(&u.shown,true);free(u.dirty);CHECK(!a.um_shown&&!b.um_shown);
         }
 #ifdef CENSUS
-        printf("MESA_CENSUS pr=%u arm=%s n=%u case=%s reps=%u lookups=%lu writes=%lu pages=%lu ranges=%lu oracle=exact\n",pr,arm,n,pr==217?map_cases[c]:sort_cases[c],reps,total_lookups,total_writes,total_pages,total_ranges);
+        printf("MESA_CENSUS pr=%u arm=%s n=%u case=%s reps=%u lookups=%lu writes=%lu pages=%lu ranges=%lu sort_calls=%lu sort_ns=%lu oracle=exact\n",pr,arm,n,pr==217?map_cases[c]:sort_cases[c],reps,total_lookups,total_writes,total_pages,total_ranges,total_sort_calls,total_sort_ns);
 #else
         printf("MESA_TIMING pr=%u arm=%s n=%u case=%s block=%u reps=%u ns=%lu ingest_ns=%lu flush_ns=%lu oracle=exact\n",pr,arm,n,pr==217?map_cases[c]:sort_cases[c],block,reps,elapsed,ingest,flush);
 #endif
