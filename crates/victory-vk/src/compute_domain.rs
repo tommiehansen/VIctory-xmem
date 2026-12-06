@@ -1,0 +1,247 @@
+//! Direct compute resource domain. Buffers belong exclusively to Vulkan;
+//! do not admit title resources until their producer/consumer ownership
+//! and queue ordering have been transferred by the host backend.
+//!
+//! Design reference: Boxon docs/direct-vulkan-backend.md and greenfield/vkback
+//! (GPL-3.0-or-later). This implementation uses the existing XMEM ash device.
+
+use super::{Buffer, Context, Result, Submission};
+use ash::{Device, vk};
+use std::collections::BTreeMap;
+
+const MAX_DOMAIN_BYTES: u64 = 256 << 20;
+const MAX_BINDINGS: usize = 16;
+const MAX_PIPELINES: usize = 128;
+const MAX_DISPATCHES: usize = 256;
+const MAX_PUSH_BYTES: usize = 128;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct BufferId(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct PipelineId(u64);
+
+struct LocalBuffer {
+    device: Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    bytes: u64,
+    allocation: u64,
+}
+impl Drop for LocalBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+struct ComputePipeline {
+    device: Device,
+    set: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    words: Vec<u32>,
+    bindings: usize,
+    push_bytes: usize,
+}
+impl Drop for ComputePipeline {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_set_layout(self.set, None);
+        }
+    }
+}
+
+/// A complete dispatch's ordered storage-buffer bindings and root bytes.
+/// The shader must be validated for this exact descriptor/push ABI.
+pub struct Dispatch<'a> {
+    pub pipeline: PipelineId,
+    pub buffers: &'a [BufferId],
+    pub root: &'a [u8],
+    pub groups: [u32;3],
+}
+
+/// Exclusive Vulkan buffers survive across submissions; no D3D12 pointer,
+/// CPU snapshot, or implicit fallback is accepted here.
+pub struct ComputeDomain {
+    buffers: BTreeMap<BufferId, LocalBuffer>,
+    pipelines: BTreeMap<PipelineId, ComputePipeline>,
+    allocated: u64,
+    next: u64,
+    context: Context,
+}
+
+impl ComputeDomain {
+    pub fn new() -> Result<Self> {
+        Ok(Self {buffers:BTreeMap::new(),pipelines:BTreeMap::new(),allocated:0,next:1,context:Context::new()?})
+    }
+
+    fn next_id(&mut self) -> Result<u64> {
+        let id=self.next;
+        self.next=self.next.checked_add(1).ok_or(vk::Result::ERROR_TOO_MANY_OBJECTS)?;
+        Ok(id)
+    }
+
+    pub fn allocate(&mut self, bytes: u64) -> Result<BufferId> {
+        if bytes==0 || bytes>super::MAX_BYTES as u64 {return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);}
+        let id=BufferId(self.next_id()?);
+        let d=self.context.device.as_ref().unwrap();
+        let mut b=LocalBuffer{device:d.clone(),buffer:vk::Buffer::null(),memory:vk::DeviceMemory::null(),bytes,allocation:0};
+        unsafe {
+            b.buffer=d.create_buffer(&vk::BufferCreateInfo::default().size(bytes)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE),None)?;
+            let req=d.get_buffer_memory_requirements(b.buffer);
+            if self.allocated.checked_add(req.size).is_none_or(|n|n>MAX_DOMAIN_BYTES) {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            let props=&self.context.memory;
+            let index=(0..props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0 &&
+                props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+            b.memory=d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index),None)?;
+            d.bind_buffer_memory(b.buffer,b.memory,0)?;
+            b.allocation=req.size;
+        }
+        self.allocated+=b.allocation;
+        self.buffers.insert(id,b);
+        Ok(id)
+    }
+
+    pub fn release(&mut self, id:BufferId) -> bool {
+        // Every submitted batch is fenced before returning.
+        if let Some(b)=self.buffers.remove(&id) {self.allocated-=b.allocation;true} else {false}
+    }
+
+    /// Cache exact SPIR-V and resource ABI, not a caller-supplied hash.
+    /// No arbitrary shader reflection or descriptor arrays are assumed.
+    pub fn pipeline(&mut self, words:&[u32], bindings:usize, push_bytes:usize) -> Result<PipelineId> {
+        if words.first()!=Some(&0x07230203) || words.len()>1<<20
+            || !(1..=MAX_BINDINGS).contains(&bindings) || push_bytes>MAX_PUSH_BYTES || push_bytes%4!=0
+        {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
+        if let Some((&id,_))=self.pipelines.iter().find(|(_,p)|p.words==words&&p.bindings==bindings&&p.push_bytes==push_bytes) {
+            return Ok(id);
+        }
+        if self.pipelines.len()>=MAX_PIPELINES {return Err(vk::Result::ERROR_TOO_MANY_OBJECTS);}
+        let id=PipelineId(self.next_id()?);
+        let d=self.context.device.as_ref().unwrap();
+        let mut p=ComputePipeline{device:d.clone(),set:vk::DescriptorSetLayout::null(),layout:vk::PipelineLayout::null(),
+            pipeline:vk::Pipeline::null(),words:words.to_vec(),bindings,push_bytes};
+        unsafe {
+            let b:Vec<_>=(0..bindings).map(|i|vk::DescriptorSetLayoutBinding::default().binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+            p.set=d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b),None)?;
+            let sets=[p.set];
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(push_bytes as u32)];
+            let push=if push_bytes==0 {&push[..0]} else {&push[..]};
+            p.layout=d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(push),None)?;
+            let shader=d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words),None)?;
+            let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(c"main");
+            let made=d.create_compute_pipelines(vk::PipelineCache::null(),&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(p.layout)],None);
+            d.destroy_shader_module(shader,None);
+            p.pipeline=match made {Ok(p)=>p[0],Err((p,e))=>{for v in p {d.destroy_pipeline(v,None);}return Err(e);}};
+        }
+        self.pipelines.insert(id,p);
+        Ok(id)
+    }
+
+    fn submit(&self, descriptors:u32, sets:u32, record:impl FnOnce(&Device,vk::CommandBuffer,vk::DescriptorPool)->Result<()>) -> Result<()> {
+        let d=self.context.device.as_ref().unwrap();
+        unsafe {
+            let mut s=Submission{d,pool:self.context.pool,cmd:vk::CommandBuffer::null(),descriptors:vk::DescriptorPool::null(),fence:vk::Fence::null(),sent:false};
+            if sets!=0 {
+                let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(descriptors)];
+                s.descriptors=d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&sizes),None)?;
+            }
+            s.cmd=d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(s.pool)
+                .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?[0];
+            d.begin_command_buffer(s.cmd,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            record(d,s.cmd,s.descriptors)?;
+            d.end_command_buffer(s.cmd)?;
+            s.fence=d.create_fence(&vk::FenceCreateInfo::default(),None)?;
+            let cmds=[s.cmd];
+            d.queue_submit(self.context.queue,&[vk::SubmitInfo::default().command_buffers(&cmds)],s.fence)?;
+            s.sent=true;
+            d.wait_for_fences(&[s.fence],true,u64::MAX)?;
+            s.sent=false;
+        }
+        Ok(())
+    }
+
+    /// Explicit domain ingress, not a per-dispatch CPU bridge.
+    pub fn upload(&mut self,id:BufferId,bytes:&[u8]) -> Result<()> {
+        let dst=self.buffers.get(&id).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+        if bytes.len() as u64!=dst.bytes {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
+        let d=self.context.device.as_ref().unwrap();
+        let src=Buffer::new(d,&self.context.memory,bytes.len())?;
+        unsafe {std::ptr::copy_nonoverlapping(bytes.as_ptr(),src.ptr,bytes.len());}
+        self.submit(0,0,|d,cmd,_| {
+            unsafe {
+                d.cmd_copy_buffer(cmd,src.buffer,dst.buffer,&[vk::BufferCopy::default().size(dst.bytes)]);
+                let b=[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ|vk::AccessFlags::SHADER_WRITE|vk::AccessFlags::TRANSFER_READ)];
+                d.cmd_pipeline_barrier(cmd,vk::PipelineStageFlags::TRANSFER,vk::PipelineStageFlags::ALL_COMMANDS,vk::DependencyFlags::empty(),&b,&[],&[]);
+            }
+            Ok(())
+        })
+    }
+
+    /// Validate the complete batch before recording or submitting anything.
+    /// Conservative full compute dependency preserves producer/consumer
+    /// visibility, including repeated buffer bindings and read/write aliases.
+    pub fn dispatch(&mut self, batch:&[Dispatch<'_>]) -> Result<()> {
+        if batch.is_empty() || batch.len()>MAX_DISPATCHES {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
+        let mut descriptors=0;
+        for op in batch {
+            let p=self.pipelines.get(&op.pipeline).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+            if p.bindings!=op.buffers.len() || p.push_bytes!=op.root.len()
+                || op.groups.iter().any(|&v|v==0||v>65535)
+                || op.buffers.iter().any(|id|!self.buffers.contains_key(id))
+            {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
+            descriptors+=p.bindings as u32;
+        }
+        self.submit(descriptors,batch.len() as u32,|d,cmd,pool| {
+            unsafe {
+                for op in batch {
+                    let p=&self.pipelines[&op.pipeline];
+                    let sets=[p.set];
+                    let set=d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sets))?[0];
+                    let infos:Vec<_>=op.buffers.iter().map(|id| {
+                        let b=&self.buffers[id];
+                        [vk::DescriptorBufferInfo::default().buffer(b.buffer).range(b.bytes)]
+                    }).collect();
+                    let writes:Vec<_>=infos.iter().enumerate().map(|(i,info)|vk::WriteDescriptorSet::default().dst_set(set)
+                        .dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info)).collect();
+                    d.update_descriptor_sets(&writes,&[]);
+                    d.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,p.pipeline);
+                    d.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,p.layout,0,&[set],&[]);
+                    if !op.root.is_empty(){d.cmd_push_constants(cmd,p.layout,vk::ShaderStageFlags::COMPUTE,0,op.root);}
+                    d.cmd_dispatch(cmd,op.groups[0],op.groups[1],op.groups[2]);
+                    let b=[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ|vk::AccessFlags::SHADER_WRITE|vk::AccessFlags::TRANSFER_READ)];
+                    d.cmd_pipeline_barrier(cmd,vk::PipelineStageFlags::COMPUTE_SHADER,vk::PipelineStageFlags::ALL_COMMANDS,vk::DependencyFlags::empty(),&b,&[],&[]);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Explicit domain egress for validation or a CPU consumer.
+    pub fn read(&mut self,id:BufferId) -> Result<Vec<u8>> {
+        let src=self.buffers.get(&id).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+        let d=self.context.device.as_ref().unwrap();
+        let dst=Buffer::new(d,&self.context.memory,src.bytes as usize)?;
+        self.submit(0,0,|d,cmd,_| {
+            unsafe {
+                d.cmd_copy_buffer(cmd,src.buffer,dst.buffer,&[vk::BufferCopy::default().size(src.bytes)]);
+                let b=[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+                d.cmd_pipeline_barrier(cmd,vk::PipelineStageFlags::TRANSFER,vk::PipelineStageFlags::HOST,vk::DependencyFlags::empty(),&b,&[],&[]);
+            }
+            Ok(())
+        })?;
+        Ok(unsafe {std::slice::from_raw_parts(dst.ptr,src.bytes as usize)}.to_vec())
+    }
+}
