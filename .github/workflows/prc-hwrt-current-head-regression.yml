@@ -1,0 +1,31 @@
+name: PRC published HWRT heads regression
+on:
+  push:
+    branches: ['prc/dr14-hwrt-current-head-regression-20261206']
+jobs:
+  layer:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pr: 691, ref: '407d82fed8649c83467db511618db05accbd5e49'}
+          - {pr: 429, ref: '8afe8afa07f1965c52bfe3fef7e5b9a91442a120'}
+          - {pr: 452, ref: 'ec8bd644cf6e35a5f153ac278850aacf2df55e7d'}
+          - {pr: 602, ref: 'a51d2ac82fc7a69112f0d35b3f35cf281b661d3a'}
+          - {pr: 633, ref: 'fb8c1d48787fc435dd956d1c7e418143adf32f6c'}
+          - {pr: 634, ref: '2f09fcfbca47e4b548e219558319979361f06561'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace --lib --bins
+          cargo test --locked -p victory-shader --lib rayquery_tests -- --nocapture
+          cargo test --locked -p victory-shader --lib structure -- --nocapture
+      - if: matrix.pr != 691
+        shell: bash
+        run: cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
