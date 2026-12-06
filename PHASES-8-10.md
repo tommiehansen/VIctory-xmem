@@ -2592,3 +2592,7 @@ See [HWRT-ISSUE-658.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracki
 
 ## BTD handoff — #574 diagnostic census (2026-12-07)
 - HANDOFF TO PRC: exact diagnostic pin `eee1d5dbf967749aaf471446dde285d35adf5e21`, CI [47714718938](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47714718938), job 146288191983 SUCCESS incl shader debug/release, GPU normal check and diagnostics PSV test. Core 3de9384 already handed off. PRC owns qualification/update/tester notification; census counts recorded commands and requested width, not actual GPU completions/ISA. No new #574 source edits by BTD.
+
+
+## Role naming — user directive, 2026-12-07
+Effective immediately: Technical Lead (TL) is **Lead**; Breakthrough Developer (BTD) is **Dev**; PR Completion (PRC) is **PR**. This is a naming-only change. All current assignments, responsibilities, ownership boundaries, budgets, checkpoints and qualification/delivery policies remain unchanged. Lead coordinates and verifies; Dev develops breakthroughs and initially verifies; PR qualifies and delivers upstream. Use the new names in future prompts, reports and handoffs. Historical labels TL/BTD/PRC remain equivalent aliases; existing file names, branches, links and historical records remain unchanged. Both Dev and PR must adopt this terminology on their next read of ACTIVE-CHECKPOINT.md. Lead checkpoint: 87342d3575a09983b9bb715b7488ad006da27b74.
