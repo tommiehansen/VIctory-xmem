@@ -2867,6 +2867,52 @@ mod tests {
         println!("MESH_LANE_COUNT_RENDER_CAPABLE {capable}");
     }
 
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "physical AMD mesh timing; never software"]
+    fn mesh_lane_physical_exact() {
+        use super::host::{Draw,Host,Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        assert_eq!(std::env::var("VICTORY_MESH_PHYSICAL").as_deref(),Ok("1"));
+        let blocks=std::env::var("VICTORY_MESH_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap();
+        assert!(matches!(blocks,4|8));
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(false).expect("physical AMD adapter");
+        assert!(host.translation_caps().is_some_and(|(_,amd)|amd),"RDNA hardware required");
+        println!("MESH_PHYSICAL_ADAPTER pr=656 {:?}",host.adapter_name());
+        let mut validator=super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
+        let mut ps=constant_color();
+        validator.validate(&mut ps).unwrap();
+        for (case,prim,_threads,_extra) in [("plain",TRIANGLE,32,0),("edge",TRIANGLE|EDGE_FLAGS,32,0),("cull",TRIANGLE|CULL,32,0),("constant-add",TRIANGLE,32,1),("lane-add",TRIANGLE,32,2),("masked-exec",TRIANGLE,32,3),("two-guest-waves",TRIANGLE,64,2)] {
+            let threads=_threads;
+            let extra=_extra;
+            let shaders=[false,true].map(|enabled|{
+                let old=super::TEST_MESH_LANE_COUNT.replace(Some(enabled));
+                let mut ms=if extra==0 {triangle_mesh(prim).unwrap()}else{triangle_mesh_extended(prim,4.0,false,false,threads,extra).unwrap()};
+                super::TEST_MESH_LANE_COUNT.set(old);
+                validator.validate(&mut ms.dxil).unwrap();
+                ms
+            });
+            assert_ne!(shaders[0].dxil,shaders[1].dxil,"activation");
+            let pipes=shaders.iter().map(|ms|{
+                let root=host.root_signature_for(&[(ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                (root,pso)
+            }).collect::<Vec<_>>();
+            for block in 0..blocks {
+                let order=if block%2==0{[0,1,1,0]}else{[1,0,0,1]};
+                for (pos,arm) in order.into_iter().enumerate() {
+                    let (root,pso)=&pipes[arm];
+                    println!("MESH_PHYSICAL_ARM pr=656 case={case} block={block} pos={pos} arm={arm}");
+                    let pixels=host.draw(root,pso,&Draw{roots:vec![(0,Root::Constants(vec![0]))],textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1}).unwrap();
+                    if case=="cull"{assert!(pixels.iter().all(|t|t[3]==0.0));}
+                    else{assert!(pixels.iter().all(|t|*t==[1.0,0.5,0.25,1.0]));}
+                    println!("MESH_PHYSICAL_EXACT pr=656 case={case} block={block} pos={pos} arm={arm} oracle=exact");
+                }
+            }
+        }
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices

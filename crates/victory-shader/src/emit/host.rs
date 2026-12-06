@@ -1033,11 +1033,32 @@ impl Host {
                     }]),
                 );
             }
+            let timed=std::env::var("VICTORY_MESH_PHYSICAL").as_deref()==Ok("1") && d.mesh_groups>0;
+            let timing=if timed {
+                let mut query=None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+                },&mut query).map_err(err)?;
+                let query:ID3D12QueryHeap=query.ok_or("missing timestamp query")?;
+                let buffer=make(D3D12_HEAP_TYPE_READBACK,&buf_desc(16),D3D12_RESOURCE_STATE_COPY_DEST,None)?;
+                let frequency=queue.GetTimestampFrequency().map_err(err)?;
+                if frequency==0 {return Err("zero timestamp frequency".into());}
+                list.EndQuery(&query,D3D12_QUERY_TYPE_TIMESTAMP,0);
+                Some((query,buffer,frequency))
+            } else {None};
             if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
-                list6.DispatchMesh(d.mesh_groups, 1, 1);
+                // Amortize timestamp resolution. This measures whole draw work,
+                // including raster/colour output, not an isolated mesh stage.
+                for _ in 0..if timed {128}else{1} {
+                    list6.DispatchMesh(d.mesh_groups, 1, 1);
+                }
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
+            }
+            if let Some((query,buffer,_))=&timing {
+                list.EndQuery(query,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                list.ResolveQueryData(query,D3D12_QUERY_TYPE_TIMESTAMP,0,2,buffer,0);
             }
             list.ResourceBarrier(&[transition(
                 &target,
@@ -1102,6 +1123,15 @@ impl Host {
                 out.extend_from_slice(row);
             }
             readback.Unmap(0, None);
+            if let Some((_,buffer,frequency))=timing {
+                let mut p=std::ptr::null_mut();
+                buffer.Map(0,None,Some(&mut p)).map_err(err)?;
+                let t=std::slice::from_raw_parts(p.cast::<u64>(),2);
+                let ticks=t[1].checked_sub(t[0]).ok_or("reversed timestamps")?;
+                buffer.Unmap(0,None);
+                if ticks==0 {return Err("zero timestamp interval".into());}
+                println!("MESH_PHYSICAL_QUERY draws=128 ticks={ticks} frequency={frequency}");
+            }
             drop(keep);
             Ok(out)
         }

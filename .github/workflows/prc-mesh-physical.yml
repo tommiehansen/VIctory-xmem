@@ -1,0 +1,16 @@
+name: Mesh lane physical qualification 656
+on:
+  push:
+    branches: [prc/mesh32-physical-20261206]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile physical-only fixture without software timing
+        run: cargo test --locked -p victory-shader --lib mesh_lane_physical_exact --no-run
