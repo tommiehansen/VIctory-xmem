@@ -1,0 +1,19 @@
+name: PRC isolated card shadow span readback
+on:
+  push:
+    branches: ['prc/dr14-card-shadow-span-isolated-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib first_shadow_fill_is_exact_and_preserves_known_gpu_stores -- --nocapture
+      - name: Real non-card fallback and simulated bulk scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib prc_card_span_paired -- --ignored --nocapture --test-threads=1 | tee card.log
+          test "$(grep -c PRC_CARD_SPAN card.log)" -eq 32
