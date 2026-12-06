@@ -12167,9 +12167,9 @@ impl<'a> Lower<'a> {
     }
 
     /// A handle for the descriptor `src` read at `site`.
-    /// Only sink a single-use fixed raw SRV in a read-only acyclic shader
-    /// with a large descriptor working set. Keep the compact locator in the
-    /// entry and materialize the full view at its actual use.
+    /// Only sink fixed raw SRVs with direct uses confined to one non-entry
+    /// block in a read-only acyclic shader with a large descriptor working set.
+    /// Keep the compact locator in the entry; reuse the full view locally.
     fn late_fixed_descriptor(&self, site: Site, load: Site, first: u8, sampler: bool, props: (u32, u32)) -> bool {
         if !late_fixed_descriptor_on()
             || super::shader::records() == 0
@@ -12182,14 +12182,26 @@ impl<'a> Lower<'a> {
             return false;
         }
         let producer = &self.x.p.blocks[load.0].insts[load.1];
-        let consumer = &self.x.p.blocks[site.0].insts[site.1];
-        if producer.name() != "s_load_dwordx4"
+        let mut sites = HashSet::new();
+        for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, first: f } if *l == load && *f == first)))
+        {
+            let consumer = &self.x.p.blocks[d.site.0].insts[d.site.1];
+            if d.site.0 != site.0 || d.role != Role::Resource
+                || !matches!(&d.source, Source::Loaded { load: l, first: f } if *l == load && *f == first)
+                || !matches!(&consumer.fields, Fields::Buffer { idxen: false, format: None, .. })
+                || !consumer.name().starts_with("buffer_load_dword")
+            {
+                return false;
+            }
+            sites.insert(d.site);
+        }
+        if !sites.contains(&site)
+            || producer.name() != "s_load_dwordx4"
             || !matches!(&producer.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
-            || !matches!(&consumer.fields, Fields::Buffer { idxen: false, format: None, .. })
-            || !consumer.name().starts_with("buffer_load_dword")
             || producer.writes.iter().any(|&(_, v)| {
                 self.idx.phi_uses.contains_key(&v)
-                    || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|&u| u != site))
+                    || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|u| !sites.contains(u)))
                     || !self.descriptor_only(v)
             })
         {
@@ -12220,10 +12232,7 @@ impl<'a> Lower<'a> {
         }) {
             return false;
         }
-        let mut uses = self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
-            matches!(leaf, Source::Loaded { load: l, first: f } if *l == load && *f == first)));
-        matches!(uses.next(), Some(d) if d.site == site && d.role == Role::Resource
-            && matches!(&d.source, Source::Loaded { .. })) && uses.next().is_none()
+        true
     }
 
     fn handle(
@@ -21211,6 +21220,64 @@ mod tests {
             assert_eq!(arms[0].user_data, arms[1].user_data);
             assert_ne!(arms[0].dxil, arms[1].dxil);
             println!("DR11_DESCRIPTOR_ACTIVATION ranges={ranges} early_skipped=8 late_views=8");
+        }
+        CARRY_RANGES_HERE.set(None);
+        RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    fn late_fixed_descriptor_reuses_eight_raw_srvs_locally() {
+        use super::super::{container::SigElement, shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE}};
+        let mut words = vec![0xBE82_0300u32, 0xBE83_0380];
+        for i in 0..8u32 {
+            words.extend([0xF408_0201 + (i << 8), 0xFA00_0000 + i * 32]);
+        }
+        words.extend([0xBF8C_C07F, 0x7E00_0280, 0xBF06_8001, 0xBF85_0001, 0x7E00_0284]);
+        for i in 0..8u32 {
+            words.extend([0xE030_1000, 0x8002_0200 + (i << 16) + (i << 8)]);
+        }
+        for i in 0..8u32 {
+            words.extend([0xE030_1004, 0x8002_0A00 + (i << 16) + (i << 8)]);
+        }
+        words.extend([0xF800_000F, 0x0504_0302, 0xF800_001F, 0x0908_0706,
+            0xF800_002F, 0x0D0C_0B0A, 0xF800_183F, 0x1110_0F0E, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 24,
+            layout: vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)],
+            used: (0..8u32).map(|i| UsedResource {
+                kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: i * 8,
+                lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0,
+            }).collect(),
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![], formats: None },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 24).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(res.descriptors.len(), 16);
+        let outputs = (0..4).map(|n| SigElement {
+            name: "SV_Target".into(), index: n, kind: 16, comp: 9, interp: 0,
+            row: Some(n), col: 0, cols: 4, usage: 15, half: false,
+        }).collect::<Vec<_>>();
+        let parts = Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs, prims: vec![], mesh_stride: 0 };
+        RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+        for ranges in [false, true] {
+            CARRY_RANGES_HERE.set(Some(ranges));
+            let arms = [false, true].map(|on| {
+                super::LATE_FIXED_DESCRIPTOR_HERE.set(Some(on));
+                let l = lower(&parts);
+                super::LATE_FIXED_DESCRIPTOR_HERE.set(None);
+                l.unwrap()
+            });
+            assert_eq!(arms[0].late_fixed_counts, (0,0));
+            assert_eq!(arms[1].late_fixed_counts, (8,8));
+            assert_eq!(arms[0].user_data, arms[1].user_data);
+            assert_ne!(arms[0].dxil, arms[1].dxil);
+            println!("DR11_DESCRIPTOR_LOCAL_REUSE ranges={ranges} early_skipped=8 late_views=8");
         }
         CARRY_RANGES_HERE.set(None);
         RECORDS_HERE.set(None);
