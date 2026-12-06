@@ -2458,115 +2458,105 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                // Initial admission is deliberately restricted to single-stage
-                // pipelines with a complete constant-only projection.
-                let span = stage.constant_payload;
-                let admitted = span.is_some();
-                if !admitted || self.published_root_constants[usize::from(compute)] & (1u64 << param) == 0 {
-                // Borrow an exact live constant range directly for a mutated payload.
-                // D3D12 consumes the words during the call; no staging copy is needed.
-                let direct = if admitted {
-                    span.and_then(|(slot,start,n)| {
-                        let Root::Constants(words) = self.roots_ref(compute).get(slot as usize)? else {return None;};
-                        let start=start as usize;
-                        words.get(start..start.checked_add(n)?)
-                    })
-                } else {None};
-                if let Some(values) = direct {
-                    unsafe {
-                        if compute {
-                            l.SetComputeRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
-                        } else {
-                            l.SetGraphicsRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
+                'payload: {
+                    if let Some((slot,start,n)) = stage.constant_payload {
+                        let bit=1u64 << param;
+                        let bind=usize::from(compute);
+                        if self.published_root_constants[bind] & bit != 0 {break 'payload;}
+                        if let Some(Root::Constants(words)) = self.roots_ref(compute).get(slot as usize)
+                            && let Some(values)=words.get(start as usize..start as usize+n) {
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
+                                } else {
+                                    l.SetGraphicsRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
+                                }
+                            }
+                            self.published_root_constants[bind] |= bit;
+                            break 'payload;
                         }
                     }
-                    self.published_root_constants[usize::from(compute)] |= 1u64 << param;
-                } else {
-                // (A root signature holds 64 dwords.)
-                let mut room = [0u32; 64];
-                let mut more = Vec::new();
-                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
-                    Some(values) => values,
-                    None => {
-                        more.resize(dwords as usize, 0);
-                        &mut more
-                    }
-                };
-                {
-                for (user_index,u) in t.host.user_data.iter().enumerate() {
-                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
-                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
-                        | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
-                        | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE)) {
-                        let Some(index)=native_stage_binding(native,stage_base,&t.tables.native_user_slots,user_index) else {
-                            return false;
-                        };
-                        values[u.index as usize] = index;
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        use victory_shader::emit::USER_ROOT_ADDRESS;
-                        values[u.index as usize] =
-                            if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
-                                self.root_word(
-                                    list,
-                                    compute,
-                                    kind == USER_ROOT_ADDRESS,
-                                    u.slot,
-                                    t.used.iter().any(|v| {
-                                        v.slot == u.slot
-                                            && v.root == RootType::Descriptor
-                                            && v.kind == ResourceType::Uav
-                                    }),
-                                )
-                            } else {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                            };
-                        continue;
-                    }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match fresh {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                    // Preserve the original projection and publication on the nonadmitted path.
+                    // (A root signature holds 64 dwords.)
+                    let mut room = [0u32; 64];
+                    let mut more = Vec::new();
+                    let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                        Some(values) => values,
+                        None => {
+                            more.resize(dwords as usize, 0);
+                            &mut more
+                        }
                     };
-                }
-                }
-                if let Some(fields) = stage.shader.material_fields
-                    && t.host
-                        .user_data
-                        .iter()
-                        .any(|u| u.index == 8 && u.root == RootType::Table && u.slot == 0)
-                    && t.host
-                        .user_data
-                        .iter()
-                        .any(|u| u.index == 14 && u.root == RootType::Constants)
-                    && let Some(&Root::Table(table)) = self.roots_ref(false).first()
-                    && let Some(heap) = self.heap_of(table).filter(|h| !h.samplers())
-                    && let (Some(&bound), Some(&record)) = (values.get(8), values.get(14))
-                {
-                    canon
-                        .host
-                        .materials
-                        .record(list, heap, canon.host, table, bound, record, fields);
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    self.user.clear();
-                    self.user.extend_from_slice(values);
-                }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    for (user_index,u) in t.host.user_data.iter().enumerate() {
+                        if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
+                            | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
+                            | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
+                            | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE)) {
+                            let Some(index)=native_stage_binding(native,stage_base,&t.tables.native_user_slots,user_index) else {
+                                return false;
+                            };
+                            values[u.index as usize] = index;
+                            continue;
+                        }
+                        if let RootType::Other(kind) = u.root {
+                            use victory_shader::emit::USER_ROOT_ADDRESS;
+                            values[u.index as usize] =
+                                if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                                    self.root_word(
+                                        list,
+                                        compute,
+                                        kind == USER_ROOT_ADDRESS,
+                                        u.slot,
+                                        t.used.iter().any(|v| {
+                                            v.slot == u.slot
+                                                && v.root == RootType::Descriptor
+                                                && v.kind == ResourceType::Uav
+                                        }),
+                                    )
+                                } else {
+                                    self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                                };
+                            continue;
+                        }
+                        let fresh = made
+                            .iter()
+                            .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                        values[u.index as usize] = match fresh {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        };
                     }
-                }
-                // Nonadmitted stages never publish this bit; PSO/root changes clear it.
-                if admitted { self.published_root_constants[usize::from(compute)] |= 1u64 << param; }
-                }
+                    if let Some(fields) = stage.shader.material_fields
+                        && t.host
+                            .user_data
+                            .iter()
+                            .any(|u| u.index == 8 && u.root == RootType::Table && u.slot == 0)
+                        && t.host
+                            .user_data
+                            .iter()
+                            .any(|u| u.index == 14 && u.root == RootType::Constants)
+                        && let Some(&Root::Table(table)) = self.roots_ref(false).first()
+                        && let Some(heap) = self.heap_of(table).filter(|h| !h.samplers())
+                        && let (Some(&bound), Some(&record)) = (values.get(8), values.get(14))
+                    {
+                        canon
+                            .host
+                            .materials
+                            .record(list, heap, canon.host, table, bound, record, fields);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        self.user.clear();
+                        self.user.extend_from_slice(values);
+                    }
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
+                    }
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
