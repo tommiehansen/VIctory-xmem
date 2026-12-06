@@ -13,3 +13,4 @@ jobs:
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo test --locked -p victory-gpu --lib native_local_dirty_spans_are_exact_and_coalesced -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture

@@ -12259,8 +12259,9 @@ impl<'a> Lower<'a> {
         true
     }
 
-    // Only statically addressed single-dword raw SRV reads. No numeric
-    // descriptor consumers, indexed accesses, stores or mixed descriptor sources.
+    // Only fixed table descriptors and aligned single-dword SRV reads.
+    // Structured indices lower to aligned byte offsets; no numeric descriptor
+    // consumers, arbitrary byte offsets, stores or mixed descriptor sources.
     fn native_fixed_descriptor(&self, load: Site) -> Option<(u8, u32)> {
         if !NATIVE_FIXED.get() || super::shader::records() == 0
             || !super::shader::records_carry_ranges()
@@ -12276,9 +12277,13 @@ impl<'a> Lower<'a> {
             || a.offset % 32 != 0
         { return None; }
         let word = a.offset / 4;
-        if !self.x.native.used.iter().any(|u| u.kind == ResourceType::Srv
-            && u.root == RootType::Table && u.slot == root.slot && u.user_data == root.user_data
-            && u.dwords == 4 && u.stride == 1 && u.table_offset_dwords == word)
+        let mut entries = self.x.native.used.iter().filter(|u|
+            u.root == RootType::Table && u.user_data == root.user_data
+                && u.table_offset_dwords == word);
+        let used = entries.next()?;
+        if entries.next().is_some() || used.kind != ResourceType::Srv
+            || used.slot != root.slot || used.dwords != 4
+            || !(used.stride == 1 || used.stride >= 4 && used.stride.is_multiple_of(4))
         { return None; }
         let mut sites = HashSet::new();
         for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
@@ -12289,10 +12294,10 @@ impl<'a> Lower<'a> {
                 || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
                 || consumer.name() != "buffer_load_dword"
                 || !matches!(&consumer.fields, Fields::Buffer {
-                    idxen: false, offen: false, format: None, lds: false, tfe: false,
+                    idxen, offen: false, format: None, lds: false, tfe: false,
                     soffset: Operand::Const(128) | Operand::Scalar { code: NULL, .. },
                     offset, ..
-                } if *offset % 4 == 0)
+                } if *offset % 4 == 0 && (!*idxen || used.stride >= 4))
             { return None; }
             sites.insert(d.site);
         }

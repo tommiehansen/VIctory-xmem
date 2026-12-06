@@ -2042,9 +2042,8 @@ impl State {
                 positions.push((u.slot, u.dword));
             }
         }
-        let lease = crate::records::native_raw_publish(&pending)?;
+        let first = list.prepare_native_raw(&pending)?;
         for p in &pending { p.schedule(list); }
-        let first = list.hold_native_raw(lease);
         Some(positions.into_iter().enumerate().map(|(i,(slot, word))|
             (slot, word, first+i as u32)).collect())
     }

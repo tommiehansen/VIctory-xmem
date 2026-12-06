@@ -6,6 +6,7 @@ use std::sync::atomic::{
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::descriptor::host::HostHeap;
 use crate::descriptor::{Heap, VIEW_TAG, View};
@@ -476,13 +477,32 @@ fn read_native_record(handle: u64) -> Option<[u32; 8]> {
         std::array::from_fn(|i| u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap())))
 }
 
-/// Publish only a complete prepared table. No partial allocations or binds.
+/// Exact recording-local identity: a reused address with a different
+/// record, resource object or extent must not reuse a descriptor.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct NativeRawKey {
+    handle: u64,
+    words: [u32; 8],
+    buffer: usize,
+    offset: u64,
+    len: u32,
+}
+
+pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
+    if prepared.is_empty() || prepared.len() > 8 { return None; }
+    prepared.iter().map(|p| {
+        if read_native_record(p.handle) != Some(p.words)
+            || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view)
+        { return None; }
+        Some(NativeRawKey { handle: p.handle, words: p.words,
+            buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
+    }).collect()
+}
+
+/// Publish only a complete prepared table after exact key validation.
 pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
     let count = u32::try_from(prepared.len()).ok()?;
-    if count == 0 || count > 8 || prepared.iter().any(|p|
-        read_native_record(p.handle) != Some(p.words)
-        || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view))
-    { return None; }
+    if count == 0 || count > 8 { return None; }
     let heap = canon().host;
     let slot = heap.dynamic(count)?;
     for (i,p) in prepared.iter().enumerate() {
@@ -533,6 +553,26 @@ pub(crate) fn native_raw_snapshot(handle: u64) -> Option<NativeRawPrepared> {
 #[cfg(test)]
 mod native_record_tests {
     use super::*;
+    #[test]
+    fn native_recording_key_requires_exact_identity() {
+        let key = NativeRawKey { handle: 32, words: [1; 8], buffer: 64, offset: 16, len: 128 };
+        let mut map = HashMap::new();
+        map.insert(vec![key.clone()], 7);
+        assert_eq!(map.get(&vec![key.clone()]), Some(&7));
+        for n in 0..8 {
+            let mut changed = key.clone();
+            changed.words[n] ^= 1;
+            assert_eq!(map.get(&vec![changed]), None);
+        }
+        for changed in [
+            NativeRawKey { handle: 64, ..key.clone() },
+            NativeRawKey { buffer: 128, ..key.clone() },
+            NativeRawKey { offset: 32, ..key.clone() },
+            NativeRawKey { len: 64, ..key.clone() },
+        ] { assert_eq!(map.get(&vec![changed]), None); }
+        assert_eq!(map.get(&vec![key.clone(), key]), None);
+    }
+
     #[test]
     fn native_snapshot_requires_exact_full_record() {
         let start = 0x1234_5670;
