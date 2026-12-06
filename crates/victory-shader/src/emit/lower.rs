@@ -15959,10 +15959,14 @@ impl<'a> Lower<'a> {
                 // For a literal full half-mask, the count is a clamped
                 // console lane, not a population count. Mesh thread IDs
                 // retain guest lane numbering even with a different host wave.
-                if self.s.mesh.is_some() && wave64 && super::mesh_lane_count64()
+                let eligible_mesh_count64 = self.s.mesh.is_some() && wave64
                     && self.src0.is_none()
-                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
-                {
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))));
+                #[cfg(feature = "diagnostics")]
+                if self.s.mesh.is_some() && wave64 {
+                    super::note_mesh_lane_count64(eligible_mesh_count64);
+                }
+                if eligible_mesh_count64 && super::mesh_lane_count64() {
                     let lane=self.console_lane();
                     let k32=k(self,32);
                     let low=self.s.m.cmp(c,pred::IULT,lane,k32);
@@ -15974,6 +15978,21 @@ impl<'a> Lower<'a> {
                         self.s.m.select(c,low,zero,high)
                     };
                     return Ok(self.s.m.bin(c,Bin::Add,count,b));
+                }
+                // A mesh shader's console lane index is already available
+                // from the flattened invocation ID. Counting a literal
+                // all-ones mask below that lane is exactly the lane number
+                // for Wave32. Avoid rebuilding it via bitmask + popcount.
+                let eligible_mesh_count = self.s.mesh.is_some() && !wave64
+                    && name == "v_mbcnt_lo_u32_b32"
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))));
+                #[cfg(feature = "diagnostics")]
+                if self.s.mesh.is_some() && !wave64 {
+                    super::note_mesh_lane_count(eligible_mesh_count);
+                }
+                if eligible_mesh_count && super::mesh_lane_count() {
+                    let lane = self.console_lane();
+                    return Ok(self.s.m.bin(c, Bin::Add, lane, b));
                 }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
