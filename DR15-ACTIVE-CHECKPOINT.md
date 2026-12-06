@@ -15,7 +15,7 @@ Owner: DR XV Dev (Semantic GPU Memory PR chat). Resume here first; reconcile liv
 Reference provenance: Mandy #149-151, Larp a02f9164, BTD f77f25f/0ed0160. Hash-checked transactional hooks, original writeback preserved; root lengths observation-only. Unified generation/lifetime registry, diagnostic graphics callbacks and independent bounded coverage audit. Persistent GPU-local replica, immutable revision-tagged payloads, shared CardPlan/send staging/retirement, GPU exclusions, monotonic consumer versions, strict fences, GPU-to-GPU copies. Audit hardened rollback, lock/alias provenance, native resources, legacy overlaps and strict parser. Master opt-in VICTORY_SEMANTIC_MEMORY=1; diagnostics separate. No live title admission; WARP is test fixture qualification. Full implementation history in linked technical doc.
 
 ## CI / benchmark evidence
-Historical exact replay runs 47691327232, 47693635762 and 47694009294 failed strict performance; latter sparse p95 +1.14%. Run 47694445504 at 8cea566c: native/portable PASS, replay exact, strict inconclusive; historical tables/negative evidence retained in tracking history (336609ae etc.). No promotion.
+Historical exact runs 47691327232/47693635762/47694009294/47694445504 failed strict performance; 47694009294 sparse p95 +1.14%. Evidence retained in Git history (336609ae). No promotion.
 [Run 47694578739](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694578739) at 2e586be4: native/portable PASS, 2048 exact 1 MiB replay readbacks; strict FAIL (inconclusive).
 Pooled means (us), candidate vs baseline:
 | Scenario | CPU prep baseline | Candidate | Wall baseline | Candidate | Wall change | p95 change |
