@@ -21319,12 +21319,24 @@ mod tests {
     #[cfg(windows)]
     #[ignore = "strict translated compute resource ABI GPU output"]
     fn native_fixed_compute_exact() {
+        native_fixed_compute_fixture(true);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "compile-only DXIL export, not execution evidence"]
+    fn native_fixed_compute_export() {
+        native_fixed_compute_fixture(false);
+    }
+
+    #[cfg(windows)]
+    fn native_fixed_compute_fixture(execute: bool) {
         use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
             shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
                 CARRY_RANGES_HERE, record_range_words}};
         use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
         let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
-        let host=Host::new(true).expect("WARP");
+        let host=execute.then(|| Host::new(true).expect("WARP"));
         let mut validator=super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref()).unwrap();
         let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
@@ -21367,6 +21379,7 @@ mod tests {
                     std::fs::write(dir.join(format!("abi-{offset}-{mode}.dxil")),&shader.dxil).unwrap();
                     std::fs::write(dir.join(format!("abi-{offset}-{mode}.words")),shader.user_data_dwords().to_string()).unwrap();
                 }
+                let Some(host)=host.as_ref() else { continue; };
                 let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
                 let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap_or_else(|e|panic!("mode={mode} offset={offset} adapter={:?} caps={:?}: {e}",host.adapter_name(),host.translation_caps()));
                 let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
