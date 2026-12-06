@@ -2372,7 +2372,24 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 =
 static CARD_LISTS: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
 /// What a submission does for copies in the card's memory.
+#[cfg(test)]
+thread_local! {
+    static PRIVATE_COPY_COMBINE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn private_copy_combine_test(on: Option<bool>) { PRIVATE_COPY_COMBINE_TEST.set(on); }
+#[cfg(test)]
+pub(crate) static PRIVATE_COPY_COMBINED: AtomicU64 = AtomicU64::new(0);
+
+fn private_copy_combine() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PRIVATE_COPY_COMBINE_TEST.get() { return on; }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_LOCAL_COMBINE").as_deref()==Ok("1"))
+}
+
 struct CardPlan {
+    combined: bool,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -4137,7 +4154,12 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = send::take(self, &dirty);
+        // Private read-only snapshots can use a copy-only upload list
+        // inside the consumer's ExecuteCommandLists call. All other
+        // shadows retain the separate submission and its implicit decay.
+        let private = private_copy_combine() && dirty.iter().all(|(s,_)| s.is_recording_snapshot());
+        let own = send::take(self, &dirty, private);
+        let combined = private && own.as_ref().is_some_and(|o| o.copy_only());
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -4178,8 +4200,16 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                 }
+                if combined {
+                    // In a single ExecuteCommandLists call buffers do not
+                    // decay between lists. Explicitly restore COMMON so
+                    // the private read-only consumers can promote as before.
+                    let barriers: Vec<_> = dirty.iter().map(|(s,_)| transition(
+                        &s.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)).collect();
+                    list.ResourceBarrier(&barriers);
+                }
                 list.Close()?;
-                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                if !combined { self.queue.ExecuteCommandLists(&[Some(list.cast()?)]); }
                 Ok(())
             })()
         };
@@ -4189,6 +4219,7 @@ impl Host {
             ));
         }
         Some(CardPlan {
+            combined,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             list: sync,
             sends: own.map(send::Own::memory),
@@ -4700,6 +4731,18 @@ impl Host {
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists.
         let card = self.card_before();
+        if let Some(plan) = &card {
+            if plan.combined {
+                // Keep the command allocator, destination and captured
+                // upload bytes in CardPlan until the consumer fence lands.
+                let upload: ID3D12CommandList = plan.list.1.cast().unwrap_or_else(|e|
+                    fail(format_args!("private upload list interface ({e})")));
+                lists.insert(0, Some(upload));
+                firsts.iter_mut().for_each(|first| *first += 1);
+                #[cfg(test)]
+                PRIVATE_COPY_COMBINED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {

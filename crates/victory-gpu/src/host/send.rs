@@ -336,12 +336,13 @@ const RUNS_AT_A_TIME: usize = 4096;
 pub(super) fn take(
     host: &Host,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    private_copy_only: bool,
 ) -> Option<Own> {
     let began = crate::clock::Instant::now();
-    pass(host)?;
+    if !private_copy_only { pass(host)?; }
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let short = |&(a, b): &(usize, usize)| !private_copy_only && short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
@@ -446,8 +447,8 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+            if self.copies.iter().any(|c| c.pairs.1 > 0)
+                && let Some(pass) = pass(host)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
@@ -471,6 +472,10 @@ impl Own {
                 }
             }
         }
+    }
+
+    pub(super) fn copy_only(&self) -> bool {
+        self.copies.iter().all(|c| c.pairs.1 == 0)
     }
 
     /// The memory, to be kept until the submission has run.

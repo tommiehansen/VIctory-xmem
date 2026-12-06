@@ -1449,6 +1449,8 @@ impl Shadow {
         self.data
     }
 
+    pub(crate) fn is_recording_snapshot(&self) -> bool { self.recording_snapshot }
+
     /// Of a copy in the card's memory: the CPU's side (PC memory).
     pub(crate) fn card_side(&self) -> Option<&ID3D12Resource> {
         Some(&self.card.as_ref()?.staging)
@@ -2198,10 +2200,12 @@ mod native_local_tests {
         let (readback, mapped) = host.shared_buffer((LEN * READERS) as u64).expect("readback");
         for workload in ["cold", "stable", "sparse", "dense"] {
             for block in 0..8 {
-                let order = if block % 2 == 0 { [0,1,2,2,1,0] } else { [2,1,0,0,1,2] };
+                let order = if block % 2 == 0 { [0,1,2,3,3,2,1,0] } else { [3,2,1,0,0,1,2,3] };
                 for (pos, mode) in order.into_iter().enumerate() {
                     let local = mode != 0;
-                    let optimized = mode == 2;
+                    let optimized = mode >= 2;
+                    crate::host::private_copy_combine_test(Some(mode == 3));
+                    let combined_before = crate::host::PRIVATE_COPY_COMBINED.load(Ordering::Relaxed);
                     let mut source = vec![0x11u8; LEN];
                     let start = source.as_mut_ptr() as u64;
                     let recordings = if workload == "cold" { 1 } else { 2 };
@@ -2274,8 +2278,11 @@ mod native_local_tests {
                         assert_eq!(after[5] - before[5], 1);
                     }
                     assert_eq!(NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed), 0);
-                    println!("DR12_LOCAL_ADAPTIVE workload={workload} block={block} pos={pos} mode={mode} operations={operations} readers={READERS} source_bytes={source_bytes} copied_bytes={copied_bytes} consumed_bytes={} reused={reused} acquire_ns={acquire_ns} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns}",
+                    let combined = crate::host::PRIVATE_COPY_COMBINED.load(Ordering::Relaxed)-combined_before;
+                    assert_eq!(combined, if mode != 3 {0} else if workload == "stable" {1} else {operations as u64});
+                    println!("DR12_LOCAL_COMBINED workload={workload} block={block} pos={pos} mode={mode} operations={operations} readers={READERS} source_bytes={source_bytes} copied_bytes={copied_bytes} consumed_bytes={} reused={reused} combined={combined} acquire_ns={acquire_ns} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns}",
                         source_bytes * READERS as u64);
+                    crate::host::private_copy_combine_test(None);
                 }
             }
         }

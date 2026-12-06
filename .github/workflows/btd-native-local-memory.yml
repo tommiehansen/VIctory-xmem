@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib native_local_lifecycle_paired -- --ignored --nocapture --test-threads=1 | tee local-paired.log
-          test "$(grep -c DR12_LOCAL_ADAPTIVE local-paired.log)" = 192
+          test "$(grep -c DR12_LOCAL_COMBINED local-paired.log)" = 256
       - uses: actions/upload-artifact@v4
         if: always()
         with:
