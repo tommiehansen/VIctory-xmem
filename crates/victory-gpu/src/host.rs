@@ -10501,6 +10501,23 @@ mod refresh_tests {
                 unsafe{std::slice::from_raw_parts(data.add(from-region),to-from)});
         }
         println!("SPARSE_EPOCH_EXACT ranges=4 initial=256 repeated=0 dirty=64");
+        // Separate partial pages are retained while a wider request fills
+        // only its previously unowned middle page.
+        let left=region+5*PAGE-64;
+        let right=region+6*PAGE;
+        let edges=[(left,left+64),(right,right+64)];
+        crate::watch::ask_once(&edges);
+        assert_eq!(shadow.update(left,64),64);
+        assert_eq!(shadow.update(right,64),64);
+        crate::watch::ask_once_end();
+        let widened=(left,right+64);
+        crate::watch::ask_once(&[widened]);
+        assert_eq!(shadow.update(widened.0,widened.1-widened.0),PAGE);
+        assert_eq!(shadow.update(widened.0,widened.1-widened.0),0);
+        crate::watch::ask_once_end();
+        assert_eq!(unsafe{std::slice::from_raw_parts(widened.0 as *const u8,widened.1-widened.0)},
+            unsafe{std::slice::from_raw_parts(data.add(widened.0-region),widened.1-widened.0)});
+        println!("SPARSE_WIDENED_EXACT requested={} copied={PAGE}",PAGE+128);
     }
 
     /// A range nothing wrote is known to be as it was, at its ends too, and

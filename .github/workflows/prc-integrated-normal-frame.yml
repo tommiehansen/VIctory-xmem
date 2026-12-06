@@ -48,6 +48,7 @@ jobs:
           cargo test --locked -p victory-gpu --lib front_spans_tests -- --nocapture
           VICTORY_SHADOW_SPARSE_EPOCHS=1 VICTORY_D3D12_WARP=1 cargo test --locked -p victory-gpu --lib fragmented_refresh_versions_exact -- --ignored --nocapture --test-threads=1 | tee epoch.log
           grep -q 'SPARSE_EPOCH_EXACT ranges=4 initial=256 repeated=0 dirty=64' epoch.log
+          grep -q 'SPARSE_WIDENED_EXACT requested=65664 copied=65536' epoch.log
           cargo test --locked -p victory-gpu --lib packed_scatter_uses_fewer_payload_bytes_only -- --nocapture
           VICTORY_D3D12_WARP=1 cargo test --locked -p victory-gpu --lib packed_scatter_exact_gpu_replay -- --ignored --nocapture --test-threads=1 | tee upload.log
           grep -q 'PACKED_SCATTER_EXACT arms=2 bytes=4096' upload.log

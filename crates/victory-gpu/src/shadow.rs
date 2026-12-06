@@ -83,8 +83,28 @@ struct CopyEpochs {
 
 impl CopyEpochs {
     fn ranged(&self,from:usize,to:usize)->u64 {
-        self.ranged.iter().chain(&self.sparse)
-            .filter(|r|r.0<=from&&to<=r.1).map(|r|r.2).max().unwrap_or(0)
+        let single=self.ranged.iter().chain(&self.sparse)
+            .filter(|r|r.0<=from&&to<=r.1).map(|r|r.2).max().unwrap_or(0);
+        if single!=0||self.sparse.is_empty(){return single;}
+        self.covered_epoch(from,to)
+    }
+
+    // Adjacent or overlapping proofs can cover a larger read at the
+    // oldest epoch in the cover. The write watch still checks that epoch
+    // on every page; a gap or missing version is never treated as fresh.
+    fn covered_epoch(&self,from:usize,to:usize)->u64{
+        if from>=to{return 0;}
+        let (mut at,mut epoch)=(from,u64::MAX);
+        while at<to{
+            let Some(&(a,b,e))=self.ranged.iter().chain(&self.sparse)
+                .filter(|&&(a,b,e)|a<=at&&at<b&&e!=0)
+                .max_by_key(|&&(_,b,e)|(b,e))
+            else{return 0;};
+            debug_assert!(a<=at&&at<b);
+            at=b;
+            epoch=epoch.min(e);
+        }
+        epoch
     }
 
     fn remember(&mut self,from:usize,to:usize,now:u64,sparse:bool){
@@ -150,7 +170,9 @@ fn sparse_copy_epochs_preserve_disjoint_versions(){
     epochs.remember_sparse(144,160,6);
     assert_eq!(epochs.ranged(128,160),6);
     epochs.remember_sparse(160,176,7);
-    assert_eq!(epochs.ranged(128,176),0);
+    assert_eq!(epochs.ranged(128,176),6);
+    assert_eq!(epochs.ranged(127,176),0);
+    assert_eq!(epochs.ranged(128,177),0);
     for i in 0..32{epochs.remember(256+i*32,272+i*32,8+i as u64,true);}
     assert!(epochs.sparse.len()<=8);
     assert_eq!(epochs.ranged(256+31*32,272+31*32),39);
@@ -1432,6 +1454,7 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = copied.ranged(from,to);
+        let sparse=sparse_copy_epochs();
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -1444,8 +1467,14 @@ impl Shadow {
                 }
                 _ => 0,
             };
+            // A widened request may cover both known and previously
+            // untouched pages. Keep the known partial-page versions even
+            // when the complete request has no continuous ownership proof.
+            let local=if sparse&&ranged==0{
+                copied.ranged(from.max(page*PAGE),to.min((page+1)*PAGE))
+            }else{ranged};
             let at = &mut copied.pages[page - base];
-            let taken = (*at).max(ranged);
+            let taken = (*at).max(local);
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
