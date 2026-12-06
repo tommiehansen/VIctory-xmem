@@ -10286,6 +10286,74 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// Full original scalar access, rather than a proof per dword or
+    /// per four-dword group. All arithmetic is checked by subtraction
+    /// before forming the descriptor-relative address.
+    fn full_span_smem(&mut self,h:V,addr:V,count:u32,wide_fallback:bool)->Option<Vec<V>> {
+        if !super::full_span_smem() || !matches!(count,4|8|16) {return None;}
+        let (base,Some(len))=*self.based.get(&h)? else{return None;};
+        let c=self.cur;
+        let bytes=self.s.m.i32(count*4);
+        let last=self.s.m.i32(0x80000000-count*4);
+        let zero=self.s.m.i32(0);
+        let three=self.s.m.i32(3);
+        let remain=self.s.m.bin(c,Bin::Sub,len,bytes);
+        let room=self.s.m.bin(c,Bin::Sub,last,base);
+        let alignment=self.s.m.bin(c,Bin::Or,base,addr);
+        let alignment=self.s.m.bin(c,Bin::And,alignment,three);
+        let checks=[
+            self.s.m.cmp(c,pred::IUGE,len,bytes),
+            self.s.m.cmp(c,pred::IULE,addr,remain),
+            self.s.m.cmp(c,pred::IULE,base,last),
+            self.s.m.cmp(c,pred::IULE,addr,room),
+            self.s.m.cmp(c,pred::EQ,alignment,zero),
+        ];
+        let guard=checks.into_iter().reduce(|a,b|self.s.m.bin(c,Bin::And,a,b))?;
+        let (fast,slow,join)=(self.s.m.new_block(),self.s.m.new_block(),self.s.m.new_block());
+        self.s.m.terminate(c,Term::CondBr(guard,fast,slow));
+        self.cur=fast;
+        let start=self.s.m.bin(fast,Bin::Add,base,addr);
+        let (u,al)=(self.s.m.undef(self.s.t.i32),self.s.m.i32(4));
+        let mut direct=Vec::with_capacity(count as usize);
+        for first in (0..count).step_by(4) {
+            let n=(count-first).min(4);
+            let off=self.s.m.i32(first*4);
+            let at=self.s.m.bin(fast,Bin::Add,start,off);
+            let mask=self.s.m.i8((1u8<<n)-1);
+            let raw=self.s.op(fast,"rawBufferLoad.f32",Attr::ReadOnly,self.s.t.res_ret,139,&[h,at,u,mask,al]);
+            for i in 0..n {
+                let x=self.s.m.extract(fast,raw,i);
+                direct.push(self.as_int(x));
+            }
+        }
+        let fast_end=self.cur;
+        self.s.m.terminate(fast_end,Term::Br(join));
+        self.cur=slow;
+        // Preserve the selected original lowering on every boundary or
+        // uncertain case, including original guest dword wrap behavior.
+        let fallback=if wide_fallback {self.raw_dwords(h,addr,count)}else {
+            let mut out=Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let off=self.s.m.i32(k*4);
+                let a=self.s.m.bin(slow,Bin::Add,addr,off);
+                let a=self.at(h,a,4);
+                let mask=self.s.m.i8(1);
+                let raw=self.s.op(slow,"rawBufferLoad.f32",Attr::ReadOnly,self.s.t.res_ret,139,&[h,a,u,mask,al]);
+                let x=self.s.m.extract(slow,raw,0);
+                out.push(self.as_int(x));
+            }
+            out
+        };
+        let slow_end=self.cur;
+        self.s.m.terminate(slow_end,Term::Br(join));
+        self.cur=join;
+        Some(direct.into_iter().zip(fallback).map(|(a,b)|{
+            let phi=self.s.m.phi(join,self.s.t.i32);
+            self.s.m.set_phi(phi,vec![(a,fast_end),(b,slow_end)]);
+            phi
+        }).collect())
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -10443,6 +10511,10 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
+            if let Some(values)=self.full_span_smem(h,addr,count,Self::wide_loads()) {
+                for (k,x) in values.into_iter().enumerate(){self.write(inst,Reg::S(code+k as u8),x,None);}
+                return Ok(());
+            }
             if count > 1 && Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
@@ -10476,7 +10548,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(h) = self.constants_raw(site, src)? {
-            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+            let values=self.full_span_smem(h,addr,count,true).unwrap_or_else(||self.raw_dwords(h,addr,count));
+            for (k, x) in values.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
