@@ -9,6 +9,7 @@ use std::num::NonZeroU64;
 pub(super) const BUDGET: u64 = 512 << 20;
 const IDLE_MS: u64 = 30_000;
 const SWEEP_MS: u64 = 5_000;
+const REUSED: u64 = 1 << 63;
 type Key = (u64, u32, bool);
 
 struct Entry<T> {
@@ -36,6 +37,7 @@ pub(super) struct MeshletCache<T> {
     budget: u64,
     track_at: u64,
     epoch_shift: u32,
+    epoch_policy: bool,
     // committed block address -> (charge, number of cache entries)
     groups: HashMap<u64, (u64, usize), DirectHashBuilder>,
     bytes: u64,
@@ -52,7 +54,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), groups: HashMap::with_hasher(DirectHashBuilder::seeded()), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, groups: HashMap::with_hasher(DirectHashBuilder::seeded()), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
@@ -61,6 +63,7 @@ impl<T> MeshletCache<T> {
     pub(super) fn new_packed(indexed: bool, budget: u64) -> Self {
         let mut cache = Self::new(indexed, budget);
         cache.track_at = budget / 2;
+        cache.epoch_policy = true;
         cache
     }
 
@@ -90,7 +93,7 @@ impl<T> MeshletCache<T> {
     pub(super) fn get_packed(&self, key: &Key) -> Option<&T> {
         let entry = self.map.get(key)?;
         if self.bytes >= self.track_at {
-            let epoch = (self.misses >> self.epoch_shift) + 1;
+            let epoch = ((self.misses >> self.epoch_shift) + 1) | REUSED;
             if epoch > entry.used.load(Ordering::Relaxed) {
                 entry.used.fetch_max(epoch, Ordering::Relaxed);
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -175,8 +178,17 @@ impl<T> MeshletCache<T> {
             let room = self.budget - charge;
             if self.bytes > room {
                 let target = room.min(self.budget - self.budget / 4);
+                let epoch = (self.misses >> self.epoch_shift) + 1;
+                let window = ((self.map.len().max(64) as u64) >> self.epoch_shift).max(1);
                 let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
-                    (entry.used.load(Ordering::Relaxed), *key)
+                    let mut used = entry.used.load(Ordering::Relaxed);
+                    // Reused entries are protected against a one-pass scan.
+                    // Expire the protection, not the entry, after enough
+                    // intervening admissions to preserve changing hot sets.
+                    if self.epoch_policy && epoch.saturating_sub(used & !REUSED) > window {
+                        used &= !REUSED;
+                    }
+                    (used, *key)
                 }).collect();
                 // Partition into oldest quarters rather than sorting the
                 // entire registry. Sort only the next eviction chunk to
