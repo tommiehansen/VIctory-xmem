@@ -944,3 +944,20 @@ fn mask_operations_on_a_joined_number_give_the_number() {
         eprintln!("not run on a device; lowered only");
     }
 }
+
+#[test]
+#[ignore = "export matched translated software BVH shaders for offline AMD compilation"]
+fn prc_export_bvh_aco() {
+    let dir=std::path::PathBuf::from(std::env::var_os("PRC_BVH_EXPORT").expect("export directory"));
+    let mode=std::env::var("PRC_BVH_MODE").unwrap();
+    assert!(mode=="0" || mode=="1");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (offset,wide,descriptor) in [(0,false,Descriptor::Table),(4,true,Descriptor::Table),(8,true,WHOLE)] {
+        let (shader,res)=build(wide,descriptor).unwrap();
+        assert_eq!(res.bvh.len(),1);
+        let stem=format!("abi-bvh-{offset}-{mode}");
+        std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
+        std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+        println!("PRC_BVH_EXPORT case={offset} mode={mode} words={} bytes={}",shader.user_data_dwords(),shader.dxil.len());
+    }
+}

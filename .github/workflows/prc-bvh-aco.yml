@@ -1,0 +1,134 @@
+name: PRC combined software BVH final AMD ISA
+on:
+  push:
+    branches: ['prc/dr14-bvh-aco-delivery-20261206']
+    paths:
+      - 'crates/victory-shader/**'
+      - 'tools/offline-aco/**'
+      - 'patches/vkd3d*'
+      - '.github/workflows/prc-bvh-aco.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  export:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export PRC_BVH_EXPORT="$(cygpath -w "$PWD/abi-export")"
+          PRC_BVH_MODE=0 cargo test --locked -p victory-shader --lib prc_export_bvh_aco -- --ignored --nocapture --test-threads=1 | tee abi.log
+          PRC_BVH_MODE=1 VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 VICTORY_BVH_TRIANGLE_EARLY=1 VICTORY_BVH_SLAB_PRUNE=1 cargo test --locked -p victory-shader --lib prc_export_bvh_aco -- --ignored --nocapture --test-threads=1 | tee -a abi.log
+          test "$(grep -c PRC_BVH_EXPORT abi.log)" = 6
+          test "$(find abi-export -name '*.dxil' | wc -l)" = 6
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abi-compile-export
+          path: |
+            abi.log
+            abi-export/
+  compile:
+    needs: export
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 45
+    steps:
+      - run: dnf install -y zstd diffutils coreutils findutils grep git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
+      - run: dnf upgrade -y zstd libzstd
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reuse the qualified compiler harness at exact revision
+        run: |
+          git -c safe.directory="$PWD" fetch --no-tags origin fa05cfd66f0279c2844891f7ff1d0660ea864239
+          git -c safe.directory="$PWD" archive fa05cfd66f0279c2844891f7ff1d0660ea864239 tools/offline-aco | tar -x
+      - uses: actions/download-artifact@v4
+        with:
+          name: abi-compile-export
+          path: position-input/new
+      - run: mkdir -p offline-export
+      - name: Verify matched native ABI DXIL exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find position-input/new -name 'abi-bvh-*.dxil' | wc -l)" = 6
+          git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
+      - name: Preflight compiler harness and cache compression
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cc -O2 -Wall -Wextra -Werror tools/offline-aco/compile.c -lvulkan -o /tmp/aco-compile-preflight
+          printf 'cache-preflight' | zstdmt -q -c | zstd -q -d -c | grep -qx cache-preflight
+      - name: Identify compiler environment
+        id: compiler-env
+        shell: bash
+        run: |
+          echo "rpm_hash=$(rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n' | sort | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: compiler-cache
+        with:
+          path: |
+            dxil-build/dxil-spirv
+            dxil-build/libdxil-spirv-c-shared.so*
+            dxil-build/**/libdxil-spirv-c-shared.so*
+            mesa-build/src/amd/vulkan/libvulkan_radeon.so
+            mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so
+            compiler-provenance/
+          key: aco-v2-fedora44-fec8830-b540c8a-${{ steps.compiler-env.outputs.rpm_hash }}-${{ hashFiles('patches/vkd3d.dxil-spirv.patch', 'tools/offline-aco/derive-gfx1200.py') }}
+      - name: Build exact XMEM dxil-spirv revision
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/HansKristian-Work/dxil-spirv.git dxil-src
+          git -C dxil-src checkout b540c8a2484eecc7c2155994c806bbd8a8706f41
+          git -C dxil-src submodule update --init --recursive
+          git -C dxil-src apply "$PWD/patches/vkd3d.dxil-spirv.patch"
+          cmake -S dxil-src -B dxil-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build dxil-build --target dxil-spirv -j 2
+      - name: Build pinned RADV with AMD DRM shim
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa-src
+          mkdir -p compiler-provenance
+          test "$(git -C mesa-src rev-parse HEAD)" = fec8830e9c94b1d67f3d8469467d5529fb2978cd
+          git -C mesa-src rev-parse HEAD | tee compiler-provenance/mesa-revision.txt
+          python3 tools/offline-aco/derive-gfx1200.py mesa-src/src/amd/common/amdgpu_devices.c | tee compiler-provenance/gfx1200-profile.txt
+          git -C mesa-src diff -- src/amd/common/amdgpu_devices.c > compiler-provenance/gfx1200-profile.diff
+          meson setup mesa-build mesa-src --buildtype release -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=enabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers= -Dtools=drm-shim
+          ninja -C mesa-build -j 2 src/amd/vulkan/libvulkan_radeon.so src/amd/drm-shim/libamdgpu_noop_drm_shim.so
+      - uses: actions/cache/save@v4
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            dxil-build/dxil-spirv
+            dxil-build/libdxil-spirv-c-shared.so*
+            dxil-build/**/libdxil-spirv-c-shared.so*
+            mesa-build/src/amd/vulkan/libvulkan_radeon.so
+            mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so
+            compiler-provenance/
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Verify and record compiler provenance
+        run: |
+          test "$(cat compiler-provenance/mesa-revision.txt)" = fec8830e9c94b1d67f3d8469467d5529fb2978cd
+          cp compiler-provenance/* offline-export/
+          libdir="$(dirname "$(find dxil-build -name 'libdxil-spirv-c-shared.so.2' -print -quit)")"
+          test -e "$libdir/libdxil-spirv-c-shared.so.2"
+          echo "LD_LIBRARY_PATH=$PWD/$libdir" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$PWD/$libdir" ldd dxil-build/dxil-spirv | tee offline-export/dxil-ldd.txt
+          ! grep -q 'not found' offline-export/dxil-ldd.txt
+          for binary in dxil-build/dxil-spirv mesa-build/src/amd/vulkan/libvulkan_radeon.so mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so; do
+            test -s "$binary"
+            sha256sum "$binary" >> offline-export/compiler-sha256.txt
+          done
+      - name: Compile matched native resource ABI variants through SPIR-V and ACO
+        run: bash tools/offline-aco/run-native-abi.sh abi-bvh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-resource-abi-aco-evidence
+          path: offline-export/
