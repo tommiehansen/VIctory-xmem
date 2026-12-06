@@ -25,10 +25,10 @@ Comparative PR/report/handoff results: Markdown tables (metric, baseline, candid
 - [PERFORMANCE-QUALIFICATION](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PERFORMANCE-QUALIFICATION.md)
  
 ## PRC 35/30/25/10 — next
-- TL 3f682a16. Frame 35%: paired upload CI47679337481 passed: critical -0.047/-0.110 ms (8/8), total -0.089/-0.184 ms (7/8), overlapping intervals. ABI/ownership CI passed; refresh integration f296b7c CI47680295972/47680295929 running. ONE normal-path combined/isolation replay with actual producer/consumer, activation, proof cost and nonoverlapping CPU/GPU critical path. No component-only churn.
-- HWRT 30%: actual ray/indirect execution, capable backend/exact fallback, no repeated unsupported DXR attempts or submission tuning. Preserve #468/#429/#452/#602/#633/#634 order, fix conflicts.
-- Shader 25%: reject tested stream/vector, triangle, slab and combined BVH variants (CI47679118923); retain negatives. Qualify new BTD sparse-hit sort and ABI candidates separately with exact outputs, final flag-specific ACO and elapsed. Prior single clamp and dynamic CBV evidence in ledger; no multi-clamp reopening.
-- Delivery 10%: 21 drafts/20 PRC-relevant, #633 Ready/conflicting, nine bodies reformatted; finish remaining tables incrementally, fix actionable blockers and promote immediately when eligible. #313 exclusive: covering/mutation-only rejected; compact c904920 CI47682096432, slot map 27565f6 CI47682378618 pending; Draft.
+- TL e0e51a49. Frame 35%: f296b7c CI47680295972/47680295929 and 980477a CI47681096312/47681096299 passed. ONE normal-path combined/isolation producer/consumer replay, actual activation, proof cost and nonoverlapping CPU/GPU critical path. Prior upload -0.047/-0.110 ms paired; no component-only churn.
+- HWRT 30%: #468 external Draft/conflicting; isolated de8bac6 CI47681955131 failed upstream private builder; d3ded62 CI47682363609 running. Separate workaround from minimal conflict patch, handoff owner after qualification. Prepare #429/#452/#602/#633/#634 in order; actual ray/indirect execution, no policy tuning/unsupported DXR retries.
+- Shader 25%: reject sparse and stream+sparse (CI47681323102, WARP/ACO); no equivalent reruns. Entry/pair cbb1756 CI47682262027 running; qualify f302ccf dynamic texture and f8c9c86 wide-page real directory/faults. Readback bceedc1 pending BTD handoff. Integrate only qualified mechanisms.
+- Delivery 10%: 13 bodies corrected, no new promotions; fix actionable blockers and promote immediately, finish tables incrementally. #313 exclusive: covering/mutation-only rejected; compact c904920 CI47682096432, slot map 27565f6 CI47682378618 pending; Draft.
 
 ## BTD 50/35/15 — next
 - 80/15/5 production/initial correctness/handoff. TL d20839ff; BTD 29ff984. Prior four pins passed and handed off. PRC qualifies/promotes; #313/DR XV exclusive.
