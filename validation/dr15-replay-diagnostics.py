@@ -93,13 +93,13 @@ def main():
 	out = ["# DR XV supplemental diagnostics",
 	       "Raw observations remain authoritative. p99 at small n may equal max. Within-block intervals are descriptive. Timestamp lists add diagnostic overhead; one-call samples keep one ExecuteCommandLists. Gap is nonnegative separation, not proof of no overlap. CPU normalized preparation subtracts only the measured pre-consumer queue call. No causal attribution to runner or GPU without evidence."]
 	for prefix,labels in [
-		("replay",["baseline","inline","inline","baseline","inline","baseline","baseline","inline"]),
+		("replay",["baseline","copy","copy","baseline","copy","baseline","baseline","copy"]),
 		("aa",["A","A-control","A-control","A"]),
 		("queue",["separate","inline","inline","separate","inline","separate","separate","inline"]),
 		("timing",["baseline","inline","inline","baseline"]),
 		("queue-timing",["separate","inline","inline","separate"]),
-		("large-64",["baseline","inline","inline","baseline"]),
-		("large-256",["baseline","inline","inline","baseline"])]:
+		("large-64",["baseline","copy","copy","baseline"]),
+		("large-256",["baseline","copy","copy","baseline"])]:
 		paths=[pathlib.Path(f"dr15-{prefix}-{i}.log") for i in range(len(labels))]
 		out.append(f"\n## {prefix}")
 		try:

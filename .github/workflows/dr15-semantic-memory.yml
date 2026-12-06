@@ -170,7 +170,7 @@ jobs:
         shell: pwsh
         run: |
           Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
-          $env:DR15_REPLAY_SEPARATE = '0'
+          Remove-Item Env:DR15_REPLAY_SEPARATE -ErrorAction SilentlyContinue
           foreach ($mib in @(64,256)) {
             $env:DR15_REPLAY_MIB = "$mib"
             $blocks = @('baseline','semantic','semantic','baseline')

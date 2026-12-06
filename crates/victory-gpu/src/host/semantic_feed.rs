@@ -380,6 +380,11 @@ fn dr15_submission_replay_exact() {
     let semantic=mode=="semantic";
     let separate=std::env::var("DR15_REPLAY_SEPARATE").as_deref()==Ok("1");
     super::DR15_SEPARATE_UPLOAD.set(separate);
+    // Historical timestamp pairs use the direct queue clock. The strict
+    // uninstrumented replay qualifies the actual copy-lane default.
+    let copy_queue=std::env::var_os("DR15_REPLAY_SEPARATE").is_none()
+        && std::env::var("DR15_REPLAY_TIMESTAMPS").as_deref()!=Ok("1");
+    super::DR15_COPY_QUEUE.set(copy_queue);
     let host=super::host().expect("WARP device");
     let mib=std::env::var("DR15_REPLAY_MIB").ok().map(|s|s.parse::<usize>().unwrap()).unwrap_or(1);
     assert!([1,64,256].contains(&mib));
@@ -475,8 +480,10 @@ fn dr15_submission_replay_exact() {
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
         assert_eq!(super::DR15_INLINE_UPLOADS.swap(0,Ordering::Relaxed),
-            u64::from(semantic && !separate && bytes>0),
-            "native-only copy batches share the consumer queue call unless control mode requests separation");
+            u64::from(semantic && !copy_queue && !separate && bytes>0),
+            "historical direct queue control");
+        assert_eq!(super::DR15_COPY_UPLOADS.swap(0,Ordering::Relaxed),
+            u64::from(semantic && copy_queue && bytes>0),"copy-lane path must actually execute");
         if semantic && frame==3 {
             assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
         }
@@ -537,6 +544,7 @@ fn dr15_async_replay_exact() {
     let mode=std::env::var("DR15_REPLAY_MODE").expect("baseline or semantic");
     assert!(mode=="baseline" || mode=="semantic");
     let semantic=mode=="semantic";
+    super::DR15_COPY_QUEUE.set(true);
     let host=super::host().expect("WARP device");
     const N:usize=1<<20;
     const MEM_WRITE_WATCH:u32=0x20_0000;
@@ -582,7 +590,9 @@ fn dr15_async_replay_exact() {
                 unsafe {list.list.CopyBufferRegion(&backs[i],0,&shadow.buffer,0,N as u64);}
                 list.close();
                 let boundary=events::submission_boundary();
+                super::DR15_COPY_UPLOADS.store(0,std::sync::atomic::Ordering::Relaxed);
                 let number=events::with_submission_boundary(boundary,||host.execute_own(list));
+                assert_eq!(super::DR15_COPY_UPLOADS.swap(0,std::sync::atomic::Ordering::Relaxed),u64::from(semantic),"actual copy queue per flight");
                 assert!(number>last,"every consumer must be independently sent ahead");
                 last=number;
                 let submitted=*host.submitted.lock().unwrap_or_else(|e|e.into_inner());

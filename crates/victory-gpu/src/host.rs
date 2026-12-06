@@ -40,6 +40,8 @@ const RTV_RING: u32 = 1024;
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    // lazily created: legacy-only sessions do not allocate another queue.
+    semantic_copy: OnceLock<Option<SemanticCopy>>,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
@@ -1020,6 +1022,7 @@ fn create() -> windows::core::Result<Host> {
         Ok(Host {
             device,
             queue,
+            semantic_copy: OnceLock::new(),
             fence,
             submitted: Mutex::new(0),
             event,
@@ -2373,6 +2376,37 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 =
 /// have their own.
 static CARD_LISTS: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
+// Adapted from iceboerg00/larp-amd 52b27468, host.rs copy_send/behind_copies
+// (GPL-3.0-or-later). VIctory has one direct queue and one persistent mutable
+// replica; its previous consumer must precede the next overwrite.
+struct SemanticCopy {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    lists: Mutex<Vec<Prelude>>,
+}
+impl SemanticCopy {
+    fn new(device:&ID3D12Device)->Option<Self> {
+        unsafe {
+            Some(Self {
+                queue:device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type:D3D12_COMMAND_LIST_TYPE_COPY,..Default::default()
+                }).ok()?,
+                fence:device.CreateFence(0,D3D12_FENCE_FLAG_NONE).ok()?,
+                lists:Mutex::new(Vec::new()),
+            })
+        }
+    }
+    fn list(&self,device:&ID3D12Device)->Option<Prelude> {
+        if let Some(list)=self.lists.lock().unwrap_or_else(|e|e.into_inner()).pop(){return Some(list);}
+        unsafe {
+            let allocator:ID3D12CommandAllocator=device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+            let list:ID3D12GraphicsCommandList=device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_COPY,&allocator,None).ok()?;
+            list.Close().ok()?;
+            Some((allocator,list))
+        }
+    }
+}
+
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
@@ -2387,6 +2421,7 @@ struct CardPlan {
     events: Option<send::EventUpload>,
     // Native copy-only prelude recorded for the consumer's own queue call.
     inline: bool,
+    copy_queue: bool,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4159,10 +4194,14 @@ impl Host {
         self.card_before_events(semantic_feed::prepare(self), false)
     }
 
-    /// One prelude for normal card sends and semantic event copies. The
-    /// caller holds the submission lock, with ownership resolved before
-    /// this call. No separate queue or fence is introduced.
-    fn card_before_events(&self, events: Option<send::EventUpload>, allow_inline: bool) -> Option<CardPlan> {
+    #[cfg(test)]
+    fn card_before_events(&self,events:Option<send::EventUpload>,allow_inline:bool)->Option<CardPlan>{
+        self.card_before_events_after(events,allow_inline,None)
+    }
+
+    /// The caller holds the submission lock. Native copy-only events can
+    /// use the reference copy lane; mixed legacy/scatter plans stay direct.
+    fn card_before_events_after(&self, events: Option<send::EventUpload>, allow_inline: bool, prior:Option<u64>) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
@@ -4173,6 +4212,40 @@ impl Host {
         if let Some(events) = &events {
             if dirty.iter().any(|(shadow, _)| shadow.buffer == *events.destination()) {
                 fail(format_args!("semantic replica also has legacy dirty sends"));
+            }
+        }
+        // The copy lane has its own allocator pool and GPU-GPU fence edges.
+        #[cfg(test)]
+        let prior=prior.filter(|_|DR15_COPY_QUEUE.get());
+        if dirty.is_empty() && events.as_ref().is_some_and(send::EventUpload::copy_only) {
+            if let Some(prior)=prior {
+                if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
+                    let upload=events.as_ref().expect("copy-only event");
+                    if let Some(sync)=lane.list(&self.device) {
+                        let required=prior.checked_add(1).unwrap_or_else(||fail(format_args!("semantic copy fence exhausted")));
+                        let sent=unsafe{(||->windows::core::Result<()> {
+                            sync.0.Reset()?;
+                            sync.1.Reset(&sync.0,None)?;
+                            if !upload.record(self,&sync.1){fail(format_args!("semantic copy proof invalid"));}
+                            sync.1.Close()?;
+                            let completed=self.fence.GetCompletedValue();
+                            if completed==u64::MAX{fail(format_args!("device removed before semantic copy"));}
+                            // no CPU wait: the last direct consumer protects this mutable replica.
+                            if completed<prior {lane.queue.Wait(&self.fence,prior)?;}
+                            lane.queue.ExecuteCommandLists(&[Some(sync.1.cast()?)]);
+                            lane.queue.Signal(&lane.fence,required)?;
+                            self.queue.Wait(&lane.fence,required)?;
+                            Ok(())
+                        })()};
+                        if let Err(e)=sent{fail(format_args!("semantic copy queue submission failed: {e}"));}
+                        let (bytes,ranges)=upload.counts();
+                        crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
+                        crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
+                        #[cfg(test)]
+                        DR15_COPY_UPLOADS.fetch_add(1,Ordering::Relaxed);
+                        return Some(CardPlan{_synced:Vec::new(),list:sync,sends:None,events,inline:false,copy_queue:true});
+                    }
+                }
             }
         }
         // Only a copy-only semantic destination may share the consumer call.
@@ -4264,6 +4337,7 @@ impl Host {
             sends: own.map(send::Own::memory),
             events,
             inline,
+            copy_queue:false,
         })
     }
 
@@ -4280,10 +4354,10 @@ impl Host {
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
-        CARD_LISTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(plan.list);
+        let pool=if plan.copy_queue {
+            &self.semantic_copy.get().and_then(Option::as_ref).expect("copy lane").lists
+        }else{&CARD_LISTS};
+        pool.lock().unwrap_or_else(|e|e.into_inner()).push(plan.list);
     }
 
     /// On the thread that lands flights ([`relay_worker`]): `items` are the first
@@ -4839,7 +4913,7 @@ impl Host {
         // A single native-only body with no part boundary can consume its
         // copy prelude in the same queue call; no extra fence or list lifetime.
         let allow_inline = skip_empty_prep && lists.len()==1 && parts.is_empty();
-        let card=self.card_before_events(if semantic {semantic_feed::prepare(self)}else{None},allow_inline);
+        let card=self.card_before_events_after(if semantic {semantic_feed::prepare(self)}else{None},allow_inline,Some(*submitted));
         if let Some(plan)=card.as_ref().filter(|p|p.inline) {
             let upload=plan.list.1.cast::<ID3D12CommandList>()
                 .unwrap_or_else(|e|fail(format_args!("semantic inline prelude cast failed: {e}")));
@@ -6923,6 +6997,10 @@ static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::A
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
+#[cfg(test)]
+thread_local! { static DR15_COPY_QUEUE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)}; }
+#[cfg(test)]
+static DR15_COPY_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_EMPTY_DEFERRED_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
