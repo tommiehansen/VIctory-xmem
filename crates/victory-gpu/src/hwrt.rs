@@ -4338,7 +4338,9 @@ impl<T: Clone> Ledger<T> {
 
     /// The frees made before call `seq`, applied; the events after are
     /// call `seq`'s.
-    fn catch_up(&mut self, seq: u64) {
+    fn catch_up(&mut self, seq: u64) { self.catch_up_mode(seq,true); }
+
+    fn catch_up_mode(&mut self, seq: u64, batch:bool) {
         self.at = seq;
         if self.frees.first().is_none_or(|f| f.0 >= seq) {
             return;
@@ -4347,7 +4349,7 @@ impl<T: Clone> Ledger<T> {
         // No events can observe the ledger between these eligible frees.
         // For a bounded burst, visit the address map once, while attributing
         // each removed BLAS to its first original notice for exact versions.
-        if (4..=32).contains(&n) {
+        if batch && (4..=32).contains(&n) {
             let notices=&self.frees[..n];
             let union=freed::Spans::joined(notices.iter().flat_map(|(_,s)|s.as_slice().iter().copied()).collect());
             let mut touched=0u32;
@@ -10955,6 +10957,8 @@ mod tests {
         let sig = physical.then(|| remap_command_signature(device, &root).expect("physical indirect signature"));
         let mode = if physical { "indirect" } else { "direct_proxy" };
         println!("HWRT_REMAP_ADAPTER mode={mode} vendor={vendor:#x} adapter={adapter:?} driver={} tier={}",h.driver(),raytracing_tier(device).0);
+        let sustained=std::env::var("PRC_HWRT_SUSTAINED").as_deref()==Ok("1");
+        let generations=if sustained{192u64}else{16};
         let n = 256usize;
         let bytes = (n * 64) as u64;
         let (source, source_ptr) = h.upload_buffer(bytes).unwrap();
@@ -10966,9 +10970,20 @@ mod tests {
             D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
         let read = h.read_back_buffer(bytes).unwrap();
         let counters = h.read_back_buffer(256).unwrap();
+        let null=std::ptr::null();
+        let mut allocator=null;let mut queue=null;let mut fence=null;let mut fence_value=0u64;
+        let slot=|object:This,offset:usize|unsafe{*(*object.cast::<*const usize>()).add(offset/8)};
+        if sustained{
+            assert_eq!(crate::list::create_allocator(null,0,&crate::object::IUNKNOWN,&mut allocator),crate::object::S_OK);
+            let desc=[0u32;4];
+            assert_eq!(crate::queue::create(null,desc.as_ptr().cast(),&crate::object::IUNKNOWN,&mut queue),crate::object::S_OK);
+            assert_eq!(crate::fence::create(null,0,0,&crate::object::IUNKNOWN,&mut fence),crate::object::S_OK);
+        }
         for block in 0..8 {
-            let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
-            for (pos,reuse) in order.into_iter().enumerate() {
+            let mut order=if sustained{vec![0,1,2,2,1,0]}else{vec![0,2,2,0]};
+            if block%2!=0{let half=order.len()/2;order.rotate_left(half);}
+            for (pos,arm) in order.into_iter().enumerate() {
+                let reuse=arm!=0;let batch=arm==2;
                 let mut ledger = Ledger::<u64>::new();
                 ledger.map = AddressMap::new(reuse);
                 let mut oracle = std::collections::BTreeMap::new();
@@ -11009,12 +11024,13 @@ mod tests {
                 list.close();
                 list
                 };
-                let indirect_list = physical.then(|| record(0,0));
+                let indirect_list = (physical&&!sustained).then(|| record(0,0));
                 let mut prepare_ns=0u128;
                 let mut submit_ns=0u128;
                 let mut record_ns=0u128;
                 let mut retire_ns=0u128;
-                for generation in 1..=16u64 {
+                let mut frame_ns=Vec::new();let mut batch_events=0u64;let mut snapshot_oracle=0u64;let mut prior_version=None;
+                for generation in 1..=generations {
                     let started=std::time::Instant::now();
                     if generation==1 {
                         for i in 1..=1024u64 {
@@ -11026,9 +11042,18 @@ mod tests {
                     } else if generation%4==0 {
                         let lo=(generation*7)*256;
                         let hi=lo+4096;
-                        ledger.free(generation,lo,hi);
-                        ledger.catch_up(generation+1);
-                        oracle.retain(|&key,_| key<lo||key>=hi);
+                        if sustained{
+                            let seq=generation*16;
+                            for k in 0..8u64{
+                                let start=lo+k*512;let end=start+4096;
+                                ledger.free(seq+k,start,end);oracle.retain(|&key,_|key<start||key>=end);
+                            }
+                            ledger.catch_up_mode(seq+8,batch);batch_events+=8;
+                        }else{
+                            ledger.free(generation,lo,hi);
+                            ledger.catch_up(generation+1);
+                            oracle.retain(|&key,_| key<lo||key>=hi);
+                        }
                         let value=0x20000000+generation*512;
                         ledger.put(lo,Placed::new(2048+generation,value,true,0,Vec::new()));
                         oracle.insert(lo,value);
@@ -11054,6 +11079,8 @@ mod tests {
                         }
                         expected.extend(words);
                     }
+                    if reuse && prior_version==Some(ledger.version){snapshot_oracle+=1;}
+                    prior_version=Some(ledger.version);
                     let table=cache.prepare_remap(ledger.version,reuse,
                         |buf| {
                             let mut refs=Vec::with_capacity(oracle.len());
@@ -11074,17 +11101,78 @@ mod tests {
                     assert!(!bound.prior_in_flight && !bound.same_sub_conflict);
                     prepare_ns+=started.elapsed().as_nanos();
                     let started=std::time::Instant::now();
-                    let direct_list = if physical { None } else {
+                    let direct_list = if physical || sustained { None } else {
                         // Read the same bound arguments that production ExecuteIndirect consumes.
                         let va = unsafe { args_ptr.cast::<u64>().read_unaligned() };
                         let mask = unsafe { args_ptr.add(8).cast::<u32>().read_unaligned() };
                         Some(record(va,mask))
                     };
-                    let list = indirect_list.as_ref().or(direct_list.as_ref()).unwrap();
-                    record_ns+=started.elapsed().as_nanos();
-                    let started=std::time::Instant::now();
-                    h.execute(&[list]);
-                    submit_ns+=started.elapsed().as_nanos();
+                    if sustained {
+                        let mut guest=null;
+                        assert_eq!(crate::list::create_list(null,0,0,allocator,null,&crate::object::IUNKNOWN,&mut guest),crate::object::S_OK);
+                        assert!(crate::list::host_list(guest).is_none());
+                        let (src_buf,dst_buf)=(crate::resource::test_buffer(65536),crate::resource::test_buffer(65536));
+                        let (sp,_)=crate::resource::buffer_bytes(src_buf).unwrap();
+                        let (dp,_)=crate::resource::buffer_bytes(dst_buf).unwrap();
+                        unsafe{std::ptr::write_bytes(sp,generation as u8,65536);std::ptr::write_bytes(dp,0,65536);}
+                        let copy:extern "system" fn(This,This,u64,This,u64,u64)=unsafe{std::mem::transmute(slot(guest,0x78))};
+                        copy(guest,dst_buf,0,src_buf,0,65536);
+                        let (root,pso,stats,zeros,source,dst,read,counters,args,sig)=(root.clone(),pso.clone(),stats.clone(),zeros.clone(),source.clone(),dst.clone(),read.clone(),counters.clone(),args.clone(),sig.clone());
+                        let va=unsafe{args_ptr.cast::<u64>().read_unaligned()};let mask=unsafe{args_ptr.add(8).cast::<u32>().read_unaligned()};
+                        assert!(crate::list::external(guest,Box::new(move |list,_|{
+                            let l=list4(list).expect("command list4");
+                            unsafe {
+                    l.CopyBufferRegion(&stats, 0, &zeros, 0, 256);
+                    l.ResourceBarrier(&[crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    l.SetComputeRootSignature(&root);
+                    l.SetPipelineState(&pso);
+                    l.SetComputeRoot32BitConstants(0,4,[n as u32,0,0,4].as_ptr().cast(),0);
+                    l.SetComputeRootShaderResourceView(1,source.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(3,dst.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(4,stats.GetGPUVirtualAddress());
+                    if let Some(sig) = &sig {
+                        l.ExecuteIndirect(sig,1,&args,0,None::<&ID3D12Resource>,0);
+                    } else {
+                        l.SetComputeRoot32BitConstant(0,mask,1);
+                        l.SetComputeRootShaderResourceView(2,va);
+                        l.Dispatch(4,1,1);
+                    }
+                    l.ResourceBarrier(&[
+                        crate::host::transition(&dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        crate::host::transition(&stats,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                    l.CopyBufferRegion(&read,0,&dst,0,bytes);
+                    l.CopyBufferRegion(&counters,0,&stats,0,256);
+                    l.ResourceBarrier(&[
+                        crate::host::transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                }
+                            true
+                        })));
+                        let close:extern "system" fn(This)->crate::object::HRESULT=unsafe{std::mem::transmute(slot(guest,0x48))};
+                        assert_eq!(close(guest),crate::object::S_OK);
+                        record_ns+=started.elapsed().as_nanos();
+                        let started=std::time::Instant::now();
+                        let execute:extern "system" fn(This,u32,*const This)=unsafe{std::mem::transmute(slot(queue,0x50))};
+                        let signal:extern "system" fn(This,This,u64)->crate::object::HRESULT=unsafe{std::mem::transmute(slot(queue,if crate::device::newer(){0x80}else{0x70}))};
+                        execute(queue,1,&guest);fence_value+=1;
+                        assert_eq!(signal(queue,fence,fence_value),crate::object::S_OK);
+                        crate::queue::before_sync();crate::host::settle_for_fence();
+                        assert_eq!(crate::fence::completed(fence),fence_value);
+                        let elapsed=started.elapsed().as_nanos();submit_ns+=elapsed;frame_ns.push(elapsed);
+                        unsafe{assert_eq!(std::slice::from_raw_parts(sp,65536),std::slice::from_raw_parts(dp,65536));}
+                        for object in [guest,src_buf,dst_buf]{
+                            let release:extern "system" fn(This)->u32=unsafe{std::mem::transmute(slot(object,0x10))};
+                            release(object);
+                        }
+                    }else{
+                        let list = indirect_list.as_ref().or(direct_list.as_ref()).unwrap();
+                        record_ns+=started.elapsed().as_nanos();
+                        let started=std::time::Instant::now();
+                        h.execute(&[list]);
+                        submit_ns+=started.elapsed().as_nanos();
+                    }
                     let started=std::time::Instant::now();
                     drop(direct_list);
                     retire_ns+=started.elapsed().as_nanos();
@@ -11104,10 +11192,15 @@ mod tests {
                 let t=std::time::Instant::now();
                 drop(run);drop(cache);drop(indirect_list);drop(args);
                 retire_ns+=t.elapsed().as_nanos();
-                assert_eq!(stats.snapshot_hits,if reuse {11}else{0});
+                assert_eq!(stats.snapshot_hits,snapshot_oracle);
+                if sustained{
+                    frame_ns.sort_unstable();
+                    println!("PRC_HWRT_SUSTAINED mode={mode} block={block} pos={pos} arm={arm} submissions={generations} free_notices={batch_events} guest_bytes={} hits={} allocations={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} submit_p50_ns={} submit_p95_ns={} oracle=exact",generations*65536,stats.snapshot_hits,stats.upload_allocs,frame_ns[frame_ns.len()/2],frame_ns[(frame_ns.len()*95).div_ceil(100)-1]);
+                }
                 println!("HWRT_REMAP_LIFECYCLE mode={mode} block={block} pos={pos} reuse={} submissions=16 words={} hits={} allocations={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",u32::from(reuse),16*n*16,stats.snapshot_hits,stats.upload_allocs,stats.copied_bytes);
             }
         }
+        if sustained{for object in [allocator,queue,fence]{let release:extern "system" fn(This)->u32=unsafe{std::mem::transmute(slot(object,0x10))};release(object);}}
     }
 
 
