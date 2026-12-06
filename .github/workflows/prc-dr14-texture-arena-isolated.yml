@@ -20,7 +20,7 @@ jobs:
           set -o pipefail
           cargo test --locked --release -p victory-gpu --lib texture_upload_arena_exact_offsets -- --ignored --nocapture --test-threads=1 | tee arena.log
           grep -q DR14_TEXTURE_UPLOAD_ARENA_EXACT arena.log
-          test "$(grep -c PRC_TEXTURE_ARENA arena.log)" -eq 16
+          test "$(grep -c PRC_TEXTURE_ARENA arena.log)" -eq 24
       - name: Nonzero footprint offset readback and placement regressions
         env:
           VICTORY_D3D12_WARP: '1'

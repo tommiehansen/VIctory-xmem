@@ -2426,14 +2426,20 @@ fn texture_upload_offset(used: u64, capacity: u64, size: u64) -> Option<u64> {
 fn texture_upload_arena_exact_offsets() {
     let host = host().expect("D3D12 host");
     let list = host.new_list().expect("recording");
-    let (a, x, p) = list.texture_upload(host, 777).expect("first upload");
-    let (b, y, q) = list.texture_upload(host, 513).expect("second upload");
+    let (first, zero, first_data) = list.texture_upload(host, 777).expect("first upload");
+    assert_eq!(zero, 0);
+    assert_eq!(unsafe { first.GetDesc().Width }, 777);
+    unsafe { first_data.write_bytes(0x71, 777); }
+    let (a, x, p) = list.texture_upload(host, 777).expect("arena upload");
+    let (b, y, q) = list.texture_upload(host, 513).expect("second arena upload");
+    assert_ne!(first.as_raw(), a.as_raw());
     assert_eq!(a.as_raw(), b.as_raw());
     assert_eq!((x, y), (0, 1024));
     assert_eq!(q as usize - p as usize, y as usize);
     unsafe {
         p.write_bytes(0x35, 777);
         q.write_bytes(0x9a, 513);
+        assert!(std::slice::from_raw_parts(first_data, 777).iter().all(|&b| b == 0x71));
         assert!(std::slice::from_raw_parts(p, 777).iter().all(|&b| b == 0x35));
         assert!(std::slice::from_raw_parts(q, 513).iter().all(|&b| b == 0x9a));
     }
@@ -2442,9 +2448,9 @@ fn texture_upload_arena_exact_offsets() {
     assert_eq!(z, 0);
     assert_eq!(texture_upload_offset(u64::MAX, u64::MAX, 1), None);
     assert_eq!(texture_upload_offset(65535, 65536, 1), None);
-    assert_eq!(list.deferred().uploads.len(), 2);
-    println!("DR14_TEXTURE_UPLOAD_ARENA_EXACT allocations=2 requests=3 second_offset=1024");
-    for requests in [1usize, 32] {
+    assert_eq!(list.deferred().uploads.len(), 3);
+    println!("DR14_TEXTURE_UPLOAD_ARENA_EXACT allocations=3 requests=4 second_offset=1024");
+    for requests in [1usize, 2, 32] {
         for pair in 0..8 {
             let mut timings = [0u128; 2];
             for mode in [pair % 2, 1 - pair % 2] {
@@ -2462,7 +2468,7 @@ fn texture_upload_arena_exact_offsets() {
                     slices.push((buffer, offset, data, size));
                 }
                 timings[mode] = started.elapsed().as_nanos();
-                assert_eq!(recording.deferred().uploads.len(), if mode == 0 { requests } else { 1 });
+                assert_eq!(recording.deferred().uploads.len(), if mode == 0 { requests } else { requests.min(2) });
                 for (i, (_, offset, data, size)) in slices.iter().enumerate() {
                     assert_eq!(offset % 512, 0);
                     assert!(unsafe { std::slice::from_raw_parts(*data, *size as usize) }.iter().all(|&b| b == i as u8));
@@ -2481,6 +2487,7 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    texture_upload_seen: bool,
     texture_upload_cursor: Option<TextureUploadCursor>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -6199,6 +6206,15 @@ impl HostList {
             return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
         }
         let mut d = self.deferred();
+        // Keep the first upload exactly sized. Only a repeated request
+        // justifies allocating a recording-local arena.
+        if !d.texture_upload_seen {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            d.hold_upload(buffer.clone(), size);
+            d.texture_upload_seen = true;
+            return Some((buffer, 0, data));
+        }
         if let Some(cursor) = d.texture_upload_cursor.as_mut() {
             if let Some(at) = texture_upload_offset(cursor.used, cursor.capacity, size) {
                 cursor.used = at + size;
