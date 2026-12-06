@@ -2052,7 +2052,7 @@ impl State {
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
     fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline,compute:bool) -> Option<Vec<(usize,RootType,u8,u32,u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE};
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE,USER_NATIVE_DYNAMIC_RAW_SRV};
         const REACH: u64 = 0xE000_0000;
         let mut textures = Vec::new();
         let mut bindings = Vec::new();
@@ -2068,7 +2068,7 @@ impl State {
             let mut tables:Few<(u8,u64,u32),8>=Few::default();
             let t = stage.translated();
             for u in t.host.user_data.iter().filter(|u| matches!(u.root,
-                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE))) {
+                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV))) {
                 let position=(stage_index,u.root,u.slot,u.dword);
                 if positions.contains(&position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
                 let source=t.tables.native_source(u.slot)?;
@@ -2101,7 +2101,7 @@ impl State {
                     tables.push((u.slot,table,max));
                     (table,max)
                 };
-                let word=if matches!(u.root,RootType::Other(USER_NATIVE_DYNAMIC_CBV|USER_NATIVE_DYNAMIC_TEXTURE)) {
+                let word=if matches!(u.root,RootType::Other(USER_NATIVE_DYNAMIC_CBV|USER_NATIVE_DYNAMIC_TEXTURE|USER_NATIVE_DYNAMIC_RAW_SRV)) {
                     let proof=t.host.root_indexed_views.get(u.dword as usize)?;
                     if proof.table_slot!=u.slot||proof.shift!=5{return None;}
                     let value=self.user_value(compute,proof.constant_slot,RootType::Constants,proof.constant_dword);
@@ -2114,6 +2114,7 @@ impl State {
                 let address=table.checked_add(u64::from(word)*4)?;
                 let kind=source.kind(word)?;
                 if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}
+                if u.root==RootType::Other(USER_NATIVE_DYNAMIC_RAW_SRV)&&kind!=ResourceType::Srv{return None;}
                 if matches!(u.root,RootType::Other(USER_NATIVE_TEXTURE_SRV|USER_NATIVE_DYNAMIC_TEXTURE)) {
                     if kind != ResourceType::Srv { return None; }
                     let lease = crate::records::native_texture_snapshot(address)?;
@@ -2315,7 +2316,8 @@ impl State {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
                         | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
-                        | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE)) {
+                        | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE
+                        | victory_shader::emit::USER_NATIVE_DYNAMIC_RAW_SRV)) {
                         let Some(index)=native_stage_binding(native,stage_index,u.root,u.slot,u.dword) else {
                             return false;
                         };

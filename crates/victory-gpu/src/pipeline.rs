@@ -552,7 +552,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
 #[cfg(windows)]
 fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
     use victory_shader::{RootType, ResourceType};
-    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE};
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE,USER_NATIVE_DYNAMIC_RAW_SRV};
     shader.native_stage.get_or_init(|| {
         let baseline = shader.translated()?;
         let native = victory_shader::emit::translate_native_resource(&shader.container).ok()??;
@@ -561,7 +561,7 @@ fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
             .map(|u| (u.slot, u.dword)).collect();
         let textures = native.user_data.iter().filter(|u|
             u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV)).count();
-        let dynamic:Vec<_>=native.user_data.iter().filter(|u|matches!(u.root,RootType::Other(USER_NATIVE_DYNAMIC_CBV|USER_NATIVE_DYNAMIC_TEXTURE))).collect();
+        let dynamic:Vec<_>=native.user_data.iter().filter(|u|matches!(u.root,RootType::Other(USER_NATIVE_DYNAMIC_CBV|USER_NATIVE_DYNAMIC_TEXTURE|USER_NATIVE_DYNAMIC_RAW_SRV))).collect();
         let count=words.len()+textures+dynamic.len();
         if count==0||count>8||native.user_data_dwords()>64||native.stage!=baseline.host.stage{return None;}
         if dynamic.iter().any(|u|native.root_indexed_views.get(u.dword as usize)
