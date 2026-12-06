@@ -588,17 +588,35 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 struct HostRootState {
     signature: usize,
     payloads: Vec<(u32, Vec<u32>)>,
+    // Root parameters whose pure constant projection is already published.
+    constant_payloads: u64,
 }
 
 impl HostRootState {
     fn invalidate(&mut self) {
         self.signature = 0;
-        self.payloads.clear();
+        self.clear_payloads();
     }
 
     fn set_signature(&mut self, signature: usize) {
         self.signature = signature;
+        self.clear_payloads();
+    }
+
+    fn clear_payloads(&mut self) {
         self.payloads.clear();
+        self.constant_payloads = 0;
+    }
+
+    fn constant_published(&self, param: u32) -> bool {
+        1u64.checked_shl(param).is_some_and(|bit| self.constant_payloads & bit != 0)
+    }
+
+    fn publish_constant(&mut self, param: u32, pure: bool) {
+        if let Some(bit) = 1u64.checked_shl(param) {
+            if pure { self.constant_payloads |= bit; }
+            else { self.constant_payloads &= !bit; }
+        }
     }
 
     fn payload_changed(&mut self, param: u32, values: &[u32]) -> bool {
@@ -634,6 +652,32 @@ fn native_root_payload_exact_and_invalidated() {
     graphics.invalidate();
     assert_eq!(graphics.signature, 0);
     assert!(graphics.payload_changed(2, &[1, 2]));
+}
+
+#[cfg(test)]
+#[test]
+fn pure_constant_payload_mutation_boundaries() {
+    let mut state = State::default();
+    state.host_roots[0].set_signature(1);
+    state.host_roots[1].set_signature(2);
+    state.host_roots[0].publish_constant(3,true);
+    state.host_roots[1].publish_constant(3,true);
+    assert!(state.host_roots[0].constant_published(3));
+    assert!(state.host_roots[1].constant_published(3));
+    state.set_constants(false, 0, &[7], 0);
+    assert!(!state.host_roots[0].constant_published(3));
+    assert!(state.host_roots[1].constant_published(3));
+    state.host_roots[0].publish_constant(3,true);
+    state.host_roots[0].publish_constant(3,false);
+    assert!(!state.host_roots[0].constant_published(3));
+    state.host_roots[0].publish_constant(63,true);
+    state.host_roots[0].publish_constant(64,true);
+    assert!(state.host_roots[0].constant_published(63));
+    assert!(!state.host_roots[0].constant_published(64));
+    state.host_roots[0].set_signature(4);
+    assert!(!state.host_roots[0].constant_published(63));
+    state.external_compute();
+    assert!(!state.host_roots[1].constant_published(3));
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -1490,6 +1534,9 @@ impl State {
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
+        // Every guest root mutation (including replacing a constant with a
+        // table/view) invalidates the pure constant projection for this bind point.
+        self.host_roots[usize::from(compute)].constant_payloads = 0;
         if compute {
             &mut self.compute
         } else {
@@ -2346,7 +2393,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            self.host_roots[usize::from(compute)].payloads.clear();
+            self.host_roots[usize::from(compute)].clear_payloads();
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -2387,7 +2434,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
-                self.host_roots[1].payloads.clear();
+                self.host_roots[1].clear_payloads();
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2440,6 +2487,12 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                // A pure constant payload has no descriptor, memory, or
+                // material side effects. Keep resource preparation outside
+                // this gate; only the entire redundant projection is skipped.
+                let pure = !cfg!(feature = "diagnostics") && t.constant_payload
+                    && stage.shader.material_fields.is_none();
+                if !(pure && self.host_roots[usize::from(compute)].constant_published(param)) {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
                 let mut more = Vec::new();
@@ -2532,6 +2585,8 @@ impl State {
                 if !native.is_empty() {
                     crate::records::native_profile_end(crate::records::native_profile_start(),
                         "native_root_payload", 1, !changed);
+                }
+                self.host_roots[usize::from(compute)].publish_constant(param, pure);
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -4838,7 +4893,7 @@ impl State {
                     list.list
                         .SetComputeRoot32BitConstant(param, threads[0], word)
                 };
-                self.host_roots[1].payloads.clear();
+                self.host_roots[1].clear_payloads();
             }
         }
         #[cfg(feature = "diagnostics")]
