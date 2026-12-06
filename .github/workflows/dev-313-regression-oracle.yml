@@ -13,9 +13,9 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 41ed2d1ce73b243ff31090c1520d362d273b893d
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 bd680c64ca4d783dfc173636339e9cd318c3373e
           git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
-          git show 41ed2d1ce73b243ff31090c1520d362d273b893d:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
+          git show bd680c64ca4d783dfc173636339e9cd318c3373e:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
           python3 - <<'PY'
           from pathlib import Path
           def extract(path, mod, call, scan):
@@ -58,7 +58,7 @@ jobs:
               let mut seed=0x5a17u64;
               let mut rand=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed>>32};
               let mut rows=0;
-              for (n,ready,max) in [(0usize,0usize,4096usize),(64,64,4096),(4096,64,4096),(27000,150,4096),(27000,1024,4096),(1024,1024,4096),(4096,4096,4096),(27000,22000,4096),(27000,27000,4096),(27000,27000,65536),(27000,27000,0),(27000,27000,512)] {
+              for (n,ready,max) in [(0usize,0usize,4096usize),(64,64,4096),(4096,64,4096),(27000,150,4096),(27000,1024,4096),(1024,1024,4096),(4096,4096,4096),(27000,22000,4096),(27000,27000,4096),(27000,27000,65536),(27000,27000,0),(27000,27000,512),(1,1,4096),(128,128,4096),(1023,1023,4096),(4095,4095,4096),(8192,8192,4096),(8193,8193,4096),(27000,0,4096),(27000,150,0)] {
                   for pattern in 0..5 {
                       for mix in 0..2 {
                           let mut order:Vec<u32>=(0..n as u32).collect();
@@ -90,16 +90,16 @@ jobs:
                           };
                           run(false);run(true);
                           for block in 0..8 {
-                              let mut b=Vec::new();let mut c=Vec::new();
-                              let seq=if block%2==0{[false,true,true,false]}else{[true,false,false,true]};
-                              for mode in seq{let t=run(mode);if mode{c.push(t);}else{b.push(t);}}
-                              println!("DEV313_FULL n={n} ready={ready} max={max} pattern={pattern} mix={mix} block={block} base_ns={:.1} candidate_ns={:.1}",(b[0]+b[1])/2.,(c[0]+c[1])/2.);
+                              let mut b=Vec::new();let mut c=Vec::new();let mut control=Vec::new();
+                              let seq=if block%2==0{[0,1,2,2,1,0]}else{[2,1,0,0,1,2]};
+                              for mode in seq{let t=run(mode==1);match mode{0=>b.push(t),1=>c.push(t),_=>control.push(t)}}
+                              println!("DEV313_FULL n={n} ready={ready} max={max} pattern={pattern} mix={mix} block={block} base_ns={:.1} candidate_ns={:.1} control_ns={:.1}",(b[0]+b[1])/2.,(c[0]+c[1])/2.,(control[0]+control[1])/2.);
                               rows+=1;
                           }
                       }
                   }
               }
-              assert_eq!(rows,960);
+              assert_eq!(rows,1600);
           }
           RS
           rustc --edition 2024 --test -O -Awarnings /tmp/queue.rs -o /tmp/queue
@@ -108,20 +108,22 @@ jobs:
           import re,collections,statistics
           by=collections.defaultdict(list)
           for line in open("evidence.txt"):
-              m=re.search(r"DEV313_FULL n=(\d+) ready=(\d+) max=(\d+) pattern=(\d+) mix=(\d+) block=(\d+) base_ns=([\d.]+) candidate_ns=([\d.]+)",line)
+              m=re.search(r"DEV313_FULL n=(\d+) ready=(\d+) max=(\d+) pattern=(\d+) mix=(\d+) block=(\d+) base_ns=([\d.]+) candidate_ns=([\d.]+) control_ns=([\d.]+)",line)
               if m:
-                  *case,block,b,c=m.groups()
-                  by[tuple(case)].append((float(b),float(c)))
-          assert len(by)==120
+                  *case,block,b,c,control=m.groups()
+                  by[tuple(case)].append((float(b),float(c),float(control)))
+          assert len(by)==200
           failed=[]
           for case,rows in by.items():
               assert len(rows)==8
-              ratios=[100*(c/max(b,1)-1) for b,c in rows]
-              delta=statistics.median(c-b for b,c in rows)
+              samples=[((b+control)/2,c,abs(b-control)) for b,c,control in rows]
+              ratios=[100*(c/max(b,1)-1) for b,c,_ in samples]
+              delta=statistics.median(c-b for b,c,_ in samples)
+              noise=statistics.median(d for _,_,d in samples)
               pct=statistics.median(ratios)
-              wins=sum(c<b for b,c in rows)
-              print("DEV313_GATE",*case,f"delta_ns={delta:.1f} pct={pct:.2f} wins={wins}/8")
-              if pct>5 and delta>2000 and wins<=1: failed.append((case,pct,delta))
+              wins=sum(c<b for b,c,_ in samples)
+              print("DEV313_GATE",*case,f"delta_ns={delta:.1f} pct={pct:.2f} wins={wins}/8 control_noise_ns={noise:.1f}")
+              if pct>3 and delta>max(500,3*noise) and wins<=1: failed.append((case,pct,delta,noise))
           assert not failed,failed
           PY
       - uses: actions/upload-artifact@v4
