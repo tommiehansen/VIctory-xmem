@@ -70,6 +70,12 @@ impl Copies {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item=&CopyRange> { self.0.values() }
+
+    pub(crate) fn intersecting(&self, from:usize, to:usize) -> impl Iterator<Item=&CopyRange> {
+        let first=self.0.range(..=from).next_back().filter(|(_,r)|r.end>from)
+            .map_or(from,|(&k,_)|k);
+        self.0.range(first..to).map(|(_,r)|r)
+    }
 }
 
 #[cfg(test)]

@@ -4,11 +4,66 @@
 //! owned by the unified Registry, not a second global ownership map.
 //! Host upload allocation is deliberately outside the registry lock.
 
-use crate::semantic_ranges::{joined, outside};
+use crate::semantic_ranges::{joined, outside, Copies, CopyRange};
 use crate::semantic_memory::Span;
 
 const MAX_PENDING: usize = 512 << 20;
 const MAX_EVENTS: usize = 262_144;
+const AUDIT_BYTES:usize=64<<20;
+const AUDIT_EVENTS:usize=65_536;
+
+// Diagnostics only: bounded event-time bytes, never used to repair title memory.
+// A reset loses evidence, not correctness. Unknown bytes are counted separately.
+#[derive(Default)]
+struct Audit {
+    pieces:Copies,
+    snapshots:Vec<Vec<u8>>,
+    bytes:usize,
+    stats:[u64;8],
+}
+
+impl Audit {
+    fn clear(&mut self) {
+        self.pieces=Copies::default(); self.snapshots.clear(); self.bytes=0;
+        self.stats[6]=self.stats[6].saturating_add(1);
+    }
+    fn capture(&mut self, from:usize, to:usize, mut read:impl FnMut(usize,&mut[u8])->bool) {
+        let n=to-from;
+        if n>AUDIT_BYTES || self.bytes.checked_add(n).is_none_or(|v|v>AUDIT_BYTES)
+            || self.snapshots.len()>=AUDIT_EVENTS { self.clear(); }
+        if n>AUDIT_BYTES { self.stats[5]=self.stats[5].saturating_add(n as u64);return; }
+        let mut bytes=Vec::new();
+        if bytes.try_reserve_exact(n).is_err() || self.snapshots.try_reserve(1).is_err() {
+            self.clear();self.stats[5]=self.stats[5].saturating_add(n as u64);return;
+        }
+        bytes.resize(n,0);
+        if !read(from,&mut bytes) { self.clear();self.stats[5]=self.stats[5].saturating_add(n as u64);return; }
+        let source=self.snapshots.len();
+        assert!(self.pieces.insert(CopyRange{at:from,end:to,source,offset:0}));
+        self.snapshots.push(bytes); self.bytes+=n;
+    }
+    fn compare(&mut self, from:usize,to:usize, mut read:impl FnMut(usize,&mut[u8])->bool) {
+        self.stats[0]=self.stats[0].saturating_add((to-from) as u64);
+        let mut known=0usize;
+        let mut scratch=[0u8;4096];
+        for r in self.pieces.intersecting(from,to) {
+            let a=r.at.max(from);let b=r.end.min(to);
+            known+=b-a;
+            for start in (a..b).step_by(scratch.len()) {
+                let n=(b-start).min(scratch.len());
+                let offset=r.offset+(start-r.at);
+                if read(start,&mut scratch[..n]) {
+                    let expected=&self.snapshots[r.source][offset..offset+n];
+                    let mismatch=scratch[..n].iter().zip(expected).filter(|(x,y)|x!=y).count() as u64;
+                    self.stats[1]=self.stats[1].saturating_add(n as u64);
+                    self.stats[2]=self.stats[2].saturating_add(mismatch);
+                } else {self.stats[3]=self.stats[3].saturating_add(n as u64);}
+            }
+        }
+        self.stats[4]=self.stats[4].saturating_add((to-from-known) as u64);
+        self.stats[7]=self.stats[7].saturating_add(1);
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HeapProof {
@@ -40,12 +95,32 @@ pub(crate) struct Graphics {
     poisoned: bool,
     // Optional independent byte oracle; never allocated in normal operation.
     model: Option<Vec<u8>>,
+    audit: Option<Audit>,
     pub(crate) statements: u64,
     pub(crate) announced_bytes: u64,
     pub(crate) flips: u64,
 }
 
 impl Graphics {
+    pub(crate) fn enable_audit(&mut self) { self.audit.get_or_insert_with(Audit::default); }
+
+    pub(crate) fn audit_stats(&self)->[u64;8] { self.audit.as_ref().map_or([0;8],|a|a.stats) }
+
+    // Only successful graphics reservations with known CPU ownership are sampled.
+    fn audit_ranges(&self,span:Span)->Vec<(usize,usize)> {
+        let Some(own)=&self.owned else {return Vec::new()};
+        self.parts.iter().flat_map(|&(a,b)| {
+            let a=a.max(span.start());let b=b.min(span.end());
+            if a>=b {Vec::new()} else {outside(a,b,own)}
+        }).collect()
+    }
+    pub(crate) fn audit_read(&mut self,span:Span,mut read:impl FnMut(usize,&mut[u8])->bool) {
+        if self.audit.is_none() || self.proof.is_some() {return;}
+        let ranges=self.audit_ranges(span);
+        let audit=self.audit.as_mut().unwrap();
+        for (a,b) in ranges {audit.compare(a,b,&mut read);}
+    }
+
     pub(crate) fn reserve(&mut self, span: Span) {
         if self.covered(span) { return; }
         if self.proof.as_ref().is_some_and(|p| p.span.overlaps(span)) {
@@ -68,6 +143,9 @@ impl Graphics {
     }
 
     pub(crate) fn invalidate(&mut self, span: Span) {
+        if self.parts.iter().any(|&(a,b)| a<span.end() && span.start()<b) {
+            if let Some(audit)=&mut self.audit {audit.clear();}
+        }
         if self.proof.as_ref().is_some_and(|p| p.span.overlaps(span)) {
             self.poisoned = true;
         }
@@ -77,15 +155,20 @@ impl Graphics {
         if self.proof.is_some() { self.poisoned = true; }
         self.parts.clear();
         self.owned = None;
+        if let Some(audit)=&mut self.audit {audit.clear();}
     }
 
     pub(crate) fn cards_own(&mut self, ranges: &[(usize,usize)]) {
         if ranges.iter().any(|&(a,b)| a == 0 || a >= b) {
             self.owned = None;
+            if let Some(audit)=&mut self.audit {audit.clear();}
             if self.proof.is_some() { self.poisoned = true; }
             return;
         }
         let ranges = joined(ranges);
+        if self.owned.as_ref()!=Some(&ranges) {
+            if let Some(audit)=&mut self.audit {audit.clear();}
+        }
         if let Some(proof) = &self.proof {
             // A GPU->CPU handoff requires an explicit fence/readback or a
             // complete new producer write. Never silently upload stale CPU bytes.
@@ -138,9 +221,14 @@ impl Graphics {
         Some(proof)
     }
 
-    pub(crate) fn announced(&mut self, span: Span, read: impl FnMut(usize,&mut[u8])->bool) -> bool {
+    pub(crate) fn announced(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
         self.statements=self.statements.saturating_add(1);
         self.announced_bytes=self.announced_bytes.saturating_add(span.len() as u64);
+        if self.audit.is_some() && self.proof.is_none() {
+            let ranges=self.audit_ranges(span);
+            let audit=self.audit.as_mut().unwrap();
+            for (a,b) in ranges {audit.capture(a,b,&mut read);}
+        }
         self.capture(span,read)
     }
 
@@ -233,6 +321,22 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn legacy_audit_reports_unknown_missed_and_gpu_excluded_bytes() {
+        let mut g=fixture();g.enable_audit();
+        let mut title=[1u8;100];
+        g.announced(s(120,40),|a,b|{b.copy_from_slice(&title[a-100..a-100+b.len()]);true});
+        title[25]=2; // deliberately omitted write event
+        g.audit_read(s(100,100),|a,b|{b.copy_from_slice(&title[a-100..a-100+b.len()]);true});
+        let stats=g.audit_stats();
+        assert_eq!(&stats[..5],&[90,30,1,0,60]);
+        g.cards_own(&[(130,145)]);
+        g.audit_read(s(100,100),|_,_|panic!("stale snapshot used"));
+        let stats=g.audit_stats();
+        assert_eq!(&stats[..5],&[175,30,1,0,145]);
+        assert_eq!(stats[6],1);
     }
 
     #[test]

@@ -222,7 +222,10 @@ pub fn graphics_requested() -> bool {
     cfg!(feature="diagnostics") && active()
         && std::env::var("VICTORY_SEMANTIC_MEMORY_DIAGNOSTICS").as_deref()==Ok("1")
 }
-pub fn graphics_hooked() { GRAPHICS_ACTIVE.store(true,Ordering::Release); }
+pub fn graphics_hooked() {
+    if graphics_requested() {with_registry(|r|r.graphics.enable_audit());}
+    GRAPHICS_ACTIVE.store(true,Ordering::Release);
+}
 pub fn graphics_on() -> bool { GRAPHICS_ACTIVE.load(Ordering::Acquire) }
 
 #[cfg(windows)]
@@ -280,14 +283,22 @@ pub(crate) fn check_graphics(span:Span) -> bool {
     result
 }
 
+#[cfg(all(windows,feature="diagnostics"))]
+pub(crate) fn graphics_audit_read(at:usize,len:usize) {
+    if !graphics_on() {return;}
+    if let Some(span)=Span::new(at,len) {with_registry(|r|r.graphics.audit_read(span,read_exact));}
+}
+
 pub fn graphics_flipped() {
     if !graphics_on() { return; }
     with_registry(|r| {
         let g=&mut r.graphics;
         g.flips=g.flips.saturating_add(1);
         if g.flips.is_multiple_of(300) {
+            let [asked,compared,mismatch,unreadable,unknown,dropped,resets,runs]=g.audit_stats();
             tracing::info!(flips=g.flips, statements=g.statements, bytes=g.announced_bytes,
-                "semantic graphics events observed (legacy binding retained)");
+                asked,compared,mismatch,unreadable,unknown,dropped,resets,runs,
+                "semantic graphics event coverage (legacy binding retained; submission-time sample)");
         }
     });
 }

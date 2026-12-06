@@ -2436,6 +2436,8 @@ struct Deferred {
     >,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
+    #[cfg(feature = "diagnostics")]
+    semantic_audit_reads: std::collections::BTreeSet<(usize,usize)>,
     refreshed: std::collections::HashSet<
         (usize, usize, usize),
         std::hash::BuildHasherDefault<AddressHash>,
@@ -2509,6 +2511,10 @@ impl Deferred {
     }
 
     fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        #[cfg(feature = "diagnostics")]
+        if crate::semantic_observer::graphics_on() && !shadow.fed() && self.semantic_audit_reads.len()<4096 {
+            self.semantic_audit_reads.insert((address,len));
+        }
         if shadow.fed() && !semantic_feed::diagnostic() {
             semantic_feed::read_proof(address,len,false);
             self.hold_placed(shadow.clone());
@@ -6703,6 +6709,10 @@ impl HostList {
             };
             us += started.elapsed();
             bytes += copied as u64;
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::semantic_observer::graphics_on() {
+            for &(at,len) in &d.semantic_audit_reads {crate::semantic_observer::graphics_audit_read(at,len);}
         }
         drop(d);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
