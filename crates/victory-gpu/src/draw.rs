@@ -183,6 +183,57 @@ fn native_compiled_binding_plan_preserves_order_and_admission() {
     assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(dynamic,2,0)].into_iter(),&[]).is_none());
 }
 
+#[test]
+fn prc_compiled_binding_plan_paired() {
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
+    let raw = RootType::Other(USER_NATIVE_RAW_SRV);
+    let tex = RootType::Other(USER_NATIVE_TEXTURE_SRV);
+    for count in [1u8, 4, 8] {
+        let mut used = Vec::new();
+        let mut entries = Vec::new();
+        for slot in 0..count {
+            for word in [0, 8, 16, 24] {
+                used.push(UsedResource { kind: ResourceType::Srv, root: RootType::Table,
+                    table_offset_dwords: word, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot });
+                entries.push((if word % 16 == 0 { raw } else { tex }, slot, word));
+                entries.push(*entries.last().unwrap());
+            }
+        }
+        let plan = TablePlan::new(&[], &[]).with_native_sources(&used, entries.iter().copied(), &[]).unwrap();
+        let old = || {
+            let mut selected = Vec::new();
+            let mut out = Vec::new();
+            for &(root, slot, word) in &entries {
+                if out.iter().any(|&(r,s,w,_,_,_)| (r,s,w) == (root,slot,word)) { continue; }
+                let source = &plan.native_sources[plan.native_sources.binary_search_by_key(&slot, |s| s.slot).unwrap()];
+                let table_index = selected.iter().position(|&s| s == slot).unwrap_or_else(|| {
+                    selected.push(slot);
+                    selected.len()-1
+                });
+                out.push((root, slot, word, table_index, source.max_dword, source.kind(word)));
+            }
+            out
+        };
+        let compiled = || plan.native_bindings.iter().map(|b|
+            (b.root,b.slot,b.word,b.table_index,plan.native_sources[b.source].max_dword,b.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(old(),compiled());
+        let measure = |candidate: bool| {
+            let started = std::time::Instant::now();
+            for _ in 0..2048 {
+                std::hint::black_box(if candidate { compiled() } else { old() });
+            }
+            started.elapsed().as_nanos() as f64 / 2048.0
+        };
+        let _ = (measure(false),measure(true));
+        for pair in 0..8 {
+            let (baseline,candidate) = if pair % 2 == 0 { (measure(false),measure(true)) }
+                else { let candidate = measure(true); (measure(false),candidate) };
+            println!("PRC_COMPILED_PLAN tables={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
+        }
+    }
+}
+
 impl NativeTableSource{
     fn kind(&self,word:u32)->Option<ResourceType>{
         self.kinds.binary_search_by_key(&word,|&(w,_)|w).ok().map(|i|self.kinds[i].1)
