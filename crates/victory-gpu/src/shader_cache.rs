@@ -109,6 +109,7 @@ fn build() -> [u8; 32] {
             "VICTORY_KILL_CONTINUE",
             "VICTORY_PROVEN_UNIFORM_VIEWS",
             "VICTORY_BVH_STREAM_BOXES",
+            "VICTORY_BVH_STREAM_VECTOR_LOADS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

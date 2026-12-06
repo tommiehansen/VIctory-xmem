@@ -832,12 +832,20 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(head,Term::CondBr(wide,wb,hb));
         let mapped=|at:NodeAt|match at {NodeAt::Memory{mapped,..}=>Some(mapped),_=>None};
         let first=mapped(at);
+        static BLOCK:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let vector_loads=*BLOCK.get_or_init(||std::env::var("VICTORY_BVH_STREAM_VECTOR_LOADS").as_deref()==Ok("1"));
         let mut results=[([none;4],[infinity;4]);2];
         let mut ends=[wb,hb];
         for (arm,block) in [wb,hb].into_iter().enumerate(){
             self.cur=block;
             let mut half=at;
             let mut there=first;
+            // Keep the original three dwordx4 loads per 48-byte payload.
+            // Decode/test the children sequentially, not all coordinates
+            // across the width join. The second page is loaded only later.
+            let mut block_words=if vector_loads{
+                self.bvh_node_words(at,None,16,12)
+            }else{Vec::new()};
             for n in 0..4 {
                 if arm==0 && n==2 {
                     half=self.bvh_second_half(at);
@@ -845,12 +853,20 @@ impl<'a> Lower<'a> {
                         (Some(a),Some(b))=>Some(self.s.m.bin(self.cur,Bin::And,a,b)),
                         _=>None,
                     };
+                    if vector_loads{block_words=self.bvh_node_words(half,None,0,12);}
                 }
                 let bx:Vec<V>=if arm==0 {
-                    let offset=if n<2 {16+24*n as u32} else {24*(n-2) as u32};
-                    self.bvh_node_words(half,None,offset,6).into_iter().map(|w|self.as_float(w)).collect()
+                    let words=if vector_loads{
+                        let start=(n%2)*6;
+                        block_words[start..start+6].to_vec()
+                    }else{
+                        let offset=if n<2 {16+24*n as u32} else {24*(n-2) as u32};
+                        self.bvh_node_words(half,None,offset,6)
+                    };
+                    words.into_iter().map(|w|self.as_float(w)).collect()
                 }else{
-                    let words=self.bvh_node_words(at,None,16+12*n as u32,3);
+                    let words=if vector_loads{block_words[n*3..n*3+3].to_vec()}
+                    else{self.bvh_node_words(at,None,16+12*n as u32,3)};
                     let shift=self.s.m.i32(16);
                     let mut bx=Vec::with_capacity(6);
                     for w in words {
