@@ -3039,6 +3039,11 @@ mod tests {
         s.m.terminate(s.entry,Term::Ret);
         let mut ps=s.finish();
         validator.validate(&mut ps).unwrap();
+        let out = std::env::var_os("VICTORY_POSITION_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("texture-pixel.dxil"), &ps).unwrap();
+        }
         for wave64 in [false,true] {
             for (case,prim) in [("visible",TRIANGLE),("culled",TRIANGLE|CULL)] {
                 let mut shaders=[(false,false),(true,false),(true,true)].map(|(enabled,defer)|{
@@ -3051,7 +3056,12 @@ mod tests {
                 });
                 assert_ne!(shaders[0].dxil,shaders[1].dxil,"actual position-first activation");
                 assert_ne!(shaders[1].dxil,shaders[2].dxil,"actual texture deferral activation");
-                for ms in &mut shaders { validator.validate(&mut ms.dxil).unwrap(); }
+                for (mode, ms) in shaders.iter_mut().enumerate() {
+                    validator.validate(&mut ms.dxil).unwrap();
+                    if let Some(dir) = &out {
+                        std::fs::write(dir.join(format!("texture-{case}-w{}-{mode}.dxil", if wave64 {64} else {32})), &ms.dxil).unwrap();
+                    }
+                }
                 for red in [0.125f32,0.75] {
                     let texels=[[red,0.25,0.5,1.0]];
                     let expected=if case=="culled" {[0.0;4]} else {[red+48.0,0.5,1.0,1.0]};
