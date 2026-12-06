@@ -15,7 +15,8 @@ jobs:
           export VICTORY_D3D12_DEBUG=1
           export VICTORY_BOUNDED_EXPORT="$(cygpath -w "$PWD/offline-export")"
           cargo test --locked -p victory-shader --lib bounded_constant_record_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
-          test "$(grep -c 'BOUNDED_CONSTANT_EXACT wave64=' exact.log)" = 320
+          test "$(grep -c 'BOUNDED_CONSTANT_EXACT wave64=' exact.log)" = 960
+          grep -q 'BOUNDED_CONSTANT_DIRECT_SENTINEL 12' exact.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

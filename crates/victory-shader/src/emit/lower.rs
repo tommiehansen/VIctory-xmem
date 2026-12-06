@@ -21224,7 +21224,11 @@ mod tests {
         const KEYS:u32=4;
         const SLOT:u32=5;
         let values=[0x12345678,0x76543210,0x7f123456,0x81abcdef,0x11111111,0x22222222,0x33333333,0x44444444];
+        // A different SRV payload proves the guard actually selects the direct
+        // descriptor. Ordinary arms retain the independent exact-value oracle.
+        let sentinel=values.map(|v| v ^ 0x5a5aa5a5);
         let mut rows=0;
+        let mut direct_rows=0;
         for wave64 in [false,true] {
             for offset in [0u32,8,16,24,32] {
                 let mut words=vec![
@@ -21276,42 +21280,50 @@ mod tests {
                 assert_ne!(shaders[0].dxil,shaders[1].dxil);
                 let pipelines=shaders.iter().enumerate().map(|(mode,s)|host.compute_pipeline(s).unwrap_or_else(|e|panic!("mode={mode} wave64={wave64} offset={offset} user_data={:?} cbvs={:?} srvs={:?} uavs={:?}: {e}",s.user_data_dwords(),s.root_cbvs,s.root_srvs,s.root_uavs))).collect::<Vec<_>>();
                 for len in [4u32,16,24,32] {
-                    for shape in 0..4 {
+                    for shape in 0..6 {
+                        for divergent_payload in [false,true] {
                         let first=RECORDS_SPACE+128;
                         let second=(1<<30)|(len<<15);
                         let mut memory=vec![0u32;64];
-                        memory[..4].copy_from_slice(&[RECORD_TAG,first,second,if shape==1{0}else{SLOT}]);
+                        memory[..4].copy_from_slice(&[RECORD_TAG,first,second,match shape {1=>0,5=>KEYS+3,_=>SLOT}]);
                         // Output is a carried record in the second 2GiB chunk.
                         let (tail,high)=record_range_words(7,1,u64::from(RECORDS_SPACE)+(1u64<<31),16);
                         memory[16..20].copy_from_slice(&[RECORD_TAG,7,1,high]);
                         memory[20..24].copy_from_slice(&tail);
                         memory[32..40].copy_from_slice(&values);
-                        let metadata=[if shape==2{first+16}else{first},if shape==3{second^0x8000}else{second},len,1,0,0,0,0];
+                        let metadata=[if shape==2{first+16}else{first},if shape==3{second^0x8000}else{second},len,if shape==4{0}else{1},0,0,0,0];
+                        let direct_values=if divergent_payload{&sentinel}else{&values};
                         let views:Vec<_>=(0..REC+64+2).map(|i|match i{
                             KEYS=>View::Buffer{data:&metadata,stride:Stride::Raw},
-                            SLOT=>View::Buffer{data:&values[..len as usize/4],stride:Stride::Raw},
+                            SLOT=>View::Buffer{data:&direct_values[..len as usize/4],stride:Stride::Raw},
                             REC=>View::Buffer{data:&memory,stride:Stride::Raw},
                             i if i==REC+64+1=>View::RawUav(4),
                             _=>View::NullTexture,
                         }).collect();
-                        let expected:Vec<_>=(0..4).map(|i| {
-                            let at=offset+4*i;
-                            if at+4<=len{values[at as usize/4]}else{0}
-                        }).collect();
                         for (mode,shader) in shaders.iter().enumerate() {
+                            let direct=mode==1 && shape==0 && offset+16<=len;
+                            let source=if direct{direct_values}else{&values};
+                            let expected:Vec<_>=(0..4).map(|i| {
+                                let at=offset+4*i;
+                                if at+4<=len{source[at as usize/4]}else{0}
+                            }).collect();
+                            if direct && divergent_payload{direct_rows+=1;}
                             let (root,pso)=&pipelines[mode];
                             let ud=vec![0;shader.user_data_dwords().max(1) as usize];
                             let start=std::time::Instant::now();
                             let got=host.dispatch(root,pso,&Dispatch{roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
-                            assert_eq!(got[0],expected,"wave64={wave64} offset={offset} len={len} shape={shape} mode={mode}");
-                            println!("BOUNDED_CONSTANT_EXACT wave64={wave64} offset={offset} len={len} shape={shape} mode={mode} ns={}",start.elapsed().as_nanos());
+                            assert_eq!(got[0],expected,"wave64={wave64} offset={offset} len={len} shape={shape} mode={mode} sentinel={divergent_payload} direct={direct}");
+                            println!("BOUNDED_CONSTANT_EXACT wave64={wave64} offset={offset} len={len} shape={shape} mode={mode} sentinel={divergent_payload} direct={direct} ns={}",start.elapsed().as_nanos());
                             rows+=1;
+                        }
                         }
                     }
                 }
             }
         }
-        assert_eq!(rows,320);
+        assert_eq!(rows,960);
+        assert_eq!(direct_rows,12);
+        println!("BOUNDED_CONSTANT_DIRECT_SENTINEL {direct_rows}");
     }
 
     /// A typed buffer hashes its key's places at any `VICTORY_RECORD_PLACES` level with
