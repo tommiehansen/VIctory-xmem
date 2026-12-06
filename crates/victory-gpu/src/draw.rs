@@ -511,6 +511,60 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+/// Root signature and the exact native-stage constants last emitted for it.
+/// This is host binding state, never a proof of resource validity.
+#[derive(Default)]
+struct HostRootState {
+    signature: usize,
+    payloads: Vec<(u32, Vec<u32>)>,
+}
+
+impl HostRootState {
+    fn invalidate(&mut self) {
+        self.signature = 0;
+        self.payloads.clear();
+    }
+
+    fn set_signature(&mut self, signature: usize) {
+        self.signature = signature;
+        self.payloads.clear();
+    }
+
+    fn payload_changed(&mut self, param: u32, values: &[u32]) -> bool {
+        if let Some((_, previous)) = self.payloads.iter_mut().find(|(p, _)| *p == param) {
+            if previous.as_slice() == values {
+                return false;
+            }
+            previous.clear();
+            previous.extend_from_slice(values);
+        } else {
+            self.payloads.push((param, values.to_vec()));
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_root_payload_exact_and_invalidated() {
+    let mut graphics = HostRootState::default();
+    let mut compute = HostRootState::default();
+    graphics.set_signature(1);
+    compute.set_signature(1);
+    assert!(graphics.payload_changed(2, &[1, 2, 3]));
+    assert!(!graphics.payload_changed(2, &[1, 2, 3]));
+    assert!(compute.payload_changed(2, &[1, 2, 3]));
+    assert!(graphics.payload_changed(3, &[1, 2, 3]));
+    assert!(graphics.payload_changed(2, &[1, 2, 4]));
+    assert!(graphics.payload_changed(2, &[1, 2]));
+    assert!(!graphics.payload_changed(2, &[1, 2]));
+    graphics.set_signature(2);
+    assert!(graphics.payload_changed(2, &[1, 2]));
+    graphics.invalidate();
+    assert_eq!(graphics.signature, 0);
+    assert!(graphics.payload_changed(2, &[1, 2]));
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -570,7 +624,7 @@ pub(crate) struct State {
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
-    host_roots: [usize; 2],
+    host_roots: [HostRootState; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1361,7 +1415,7 @@ impl State {
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        self.host_roots.iter_mut().for_each(HostRootState::invalidate);
         self.host_heaps = [usize::MAX; 2];
     }
 
@@ -1598,7 +1652,7 @@ impl State {
         self.index_set = None;
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        self.host_roots.iter_mut().for_each(HostRootState::invalidate);
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -2067,6 +2121,8 @@ impl State {
         const REACH: u64 = 0xE000_0000;
         let mut textures = Vec::new();
         let mut bindings = Vec::new();
+        let mut raw = NativeRawBatch::new();
+        let mut positions = Vec::new();
         // Keep each stage's dynamic proof index in its own namespace.
         // Each raw lease remains within the existing eight-view limit.
         // Admission depends on the table and its declared extent, not on
@@ -2074,14 +2130,12 @@ impl State {
         // every descriptor still receives its own exact snapshot validation.
         let mut admitted:Few<(u64,u32),8>=Few::default();
         for (stage_index,stage) in p.stages.iter().enumerate() {
-            let mut pending=Vec::new();
-            let mut positions=Vec::new();
             let mut tables:Few<(u8,u64,u32),8>=Few::default();
             let t = stage.translated();
             for u in t.host.user_data.iter().filter(|u| matches!(u.root,
                 RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV))) {
                 let position=(stage_index,u.root,u.slot,u.dword);
-                if positions.contains(&position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
+                if positions.iter().any(|&(p,_)|p==position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
                 let source=t.tables.native_source(u.slot)?;
                 let (table,max)=if let Some(&(_,table,max))=tables.iter().find(|&&(slot,_,_)|slot==u.slot){
                     (table,max)
@@ -2131,16 +2185,17 @@ impl State {
                     bindings.push((stage_index,u.root,u.slot,u.dword,lease.index()));
                     textures.push(lease);
                 } else {
-                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
-                    positions.push(position);
+                    let index=raw.intern(address,kind,||
+                        crate::records::native_raw_snapshot(address,kind))?;
+                    positions.push((position,index));
                 }
             }
-            if !pending.is_empty() {
-                let first=list.prepare_native_raw(&pending)?;
-                bindings.extend(positions.into_iter().enumerate().map(|(i,(stage,root,slot,word))|
-                    (stage,root,slot,word,first+i as u32)));
-            }
         }
+        // Publish once per unique record, across the complete selected PSO.
+        // Each chunk retains the original exact snapshot/generation check.
+        let indices=raw.publish(|chunk|list.prepare_native_raw(chunk))?;
+        bindings.extend(positions.into_iter().map(|((stage,root,slot,word),i)|
+            (stage,root,slot,word,indices[i])));
         list.keep_native_textures(textures);
         Some(bindings)
     }
@@ -2195,7 +2250,7 @@ impl State {
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+            self.host_roots.iter_mut().for_each(HostRootState::invalidate);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2205,8 +2260,13 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        // Fallback still publishes every root parameter. Do not retain a native
+        // payload across it or bypass any of the resource proof work above.
+        if native.is_empty() {
+            self.host_roots[usize::from(compute)].payloads.clear();
+        }
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if self.host_roots[usize::from(compute)].signature != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2215,7 +2275,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[usize::from(compute)].set_signature(root);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2223,6 +2283,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_roots[usize::from(compute)].payloads.clear();
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -2260,6 +2321,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
+                self.host_roots[1].payloads.clear();
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2383,13 +2445,25 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                // Compare the entire emitted payload, not just native indices:
+                // dynamic root constants and translated table addresses may change.
+                // All resource validation and lease retention already ran.
+                let changed = native.is_empty()
+                    || self.host_roots[usize::from(compute)].payload_changed(param, values);
+                if changed {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
+                }
+                #[cfg(feature = "diagnostics")]
+                if !native.is_empty() {
+                    crate::records::native_profile_end(crate::records::native_profile_start(),
+                        "native_root_payload", 1, !changed);
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -4908,6 +4982,7 @@ impl State {
                     list.list
                         .SetComputeRoot32BitConstant(param, threads[0], word)
                 };
+                self.host_roots[1].payloads.clear();
             }
         }
         if crate::hwrt::requested()
@@ -4983,7 +5058,7 @@ impl State {
                 self.follow(list, true, "after-ambient");
             }
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.host_roots[1].invalidate();
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -5273,7 +5348,7 @@ impl State {
         };
         if done {
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.host_roots[1].invalidate();
         }
     }
 
@@ -6086,7 +6161,7 @@ impl State {
         let (mut table, scratch) =
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        self.host_roots[1].invalidate();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -6308,7 +6383,7 @@ impl State {
                     return false;
                 };
                 self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.host_roots[1].invalidate();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -6451,6 +6526,63 @@ impl State {
 /// rehydration stage of the structure builder ran up to 64 times its threads
 /// and stored over the structures after its own (runs light-1 to light-9).
 const THREAD_DIMENSIONS: u32 = 0x20;
+
+// Recording-local only: no reuse of unvalidated guest records across draws.
+struct NativeRawBatch<T> {
+    keys: Vec<(u64,ResourceType)>,
+    prepared: Vec<T>,
+}
+
+impl<T> NativeRawBatch<T> {
+    fn new() -> Self {
+        Self { keys:Vec::new(),prepared:Vec::new() }
+    }
+
+    fn intern(&mut self,address:u64,kind:ResourceType,prepare:impl FnOnce()->Option<T>)->Option<usize>{
+        if let Some(i)=self.keys.iter().position(|&k|k==(address,kind)){return Some(i);}
+        let value=prepare()?;
+        let i=self.prepared.len();
+        self.keys.push((address,kind));
+        self.prepared.push(value);
+        Some(i)
+    }
+
+    fn publish(&self,mut publish:impl FnMut(&[T])->Option<Vec<u32>>)->Option<Vec<u32>>{
+        let mut indices=Vec::with_capacity(self.prepared.len());
+        // Independent entries may reuse noncontiguous retained slots.
+        for chunk in self.prepared.chunks(8){
+            let slots=publish(chunk)?;
+            if slots.len()!=chunk.len(){return None;}
+            indices.extend(slots);
+        }
+        Some(indices)
+    }
+}
+
+#[test]
+fn native_raw_batch_independent_indices_and_chunk_bounds(){
+    let mut batch=NativeRawBatch::new();
+    let mut prepares=0;
+    for i in 0..10u64 {
+        assert_eq!(batch.intern(32*i,ResourceType::Srv,||{prepares+=1;Some(i)}),Some(i as usize));
+    }
+    // Two stages/proofs selecting the same record share the validated lease.
+    assert_eq!(batch.intern(64,ResourceType::Srv,||{prepares+=1;Some(99)}),Some(2));
+    assert_eq!(batch.intern(64,ResourceType::Cbv,||{prepares+=1;Some(100)}),Some(10));
+    assert_eq!(batch.intern(999,ResourceType::Srv,||None),None);
+    assert_eq!(prepares,11);
+    let mut chunks=Vec::new();
+    let slots=batch.publish(|values|{
+        chunks.push(values.to_vec());
+        Some(if chunks.len()==1{vec![100,101,102,103,104,105,106,107]}else{vec![200,201,202]})
+    }).unwrap();
+    assert_eq!(chunks,vec![(0..8).collect::<Vec<_>>(),vec![8,9,100]]);
+    assert_eq!(slots,vec![100,101,102,103,104,105,106,107,200,201,202]);
+    assert!(batch.publish(|_|None).is_none());
+    assert!(batch.publish(|_|Some(vec![u32::MAX])).is_none());
+    assert_eq!(NativeRawBatch::<u32>::new().publish(|_|panic!("empty batch")),Some(vec![]));
+}
+
 
 /// The groups of `size` threads that hold `threads`.
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
