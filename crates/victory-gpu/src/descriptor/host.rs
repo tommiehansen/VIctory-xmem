@@ -1436,34 +1436,23 @@ impl TextureQueue {
             {
                 return self.scan_dense::<false>(frame, collect);
             }
-            // Four small slot-map samples estimate density without walking
-            // the due index twice. This is only a cost decision; both paths
-            // compute the exact same census and slot order.
-            if slots >= 8192 && self.dense_sample(frame) {
-                return self.scan_dense::<false>(frame, collect);
+            // Pressure leaves many slots held at MAX. In this case even a
+            // smaller ready fraction can justify the contiguous slot walk.
+            // Admission counts actual due entries, not the held estimate.
+            if slots >= 8192 {
+                if self.by_due.first().is_some_and(|&(due, _)| due > frame) {
+                    let [_, partly, rechecks, away] = self.kinds;
+                    return (Due::default(), [slots as u64, 0, away, partly, 0, rechecks, 0]);
+                }
+                let divisor = if self.held.len() >= slots.div_ceil(4) { 12 } else { 4 };
+                if self.by_due.range(..=(frame, u32::MAX))
+                    .nth(slots.div_ceil(divisor) - 1).is_some()
+                {
+                    return self.scan_dense::<false>(frame, collect);
+                }
             }
         }
         self.scan(frame, collect)
-    }
-
-    fn dense_sample(&self, frame: u64) -> bool {
-        let (Some((&first, _)), Some((&last, _))) =
-            (self.slots.first_key_value(), self.slots.last_key_value())
-        else { return false; };
-        let span = u64::from(last) - u64::from(first);
-        let mut previous = None;
-        let mut observed = 0;
-        let mut ready = 0;
-        for offset in [1, 3, 5, 7] {
-            let at = first + (span * offset / 8) as u32;
-            for (&slot, waiting) in self.slots.range(at..).take(8) {
-                if previous.is_some_and(|prev| slot <= prev) { continue; }
-                previous = Some(slot);
-                observed += 1;
-                ready += usize::from(waiting.due <= frame);
-            }
-        }
-        observed >= 16 && ready >= 8 && ready * 4 >= observed
     }
 
     fn scan_dense<const ALL_DUE: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
