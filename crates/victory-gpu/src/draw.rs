@@ -181,6 +181,31 @@ pub(crate) fn texture_stream_present(interval: std::time::Duration) {
 
 /// One optional queue pass at a time. Never wait here. Material requests
 /// and bake passes don't acquire this budget or wait for its owner.
+/// Exact wanted-stamp lookup for an admitted pass; tiny sets remain allocation-free.
+fn stream_wanted_index(wanted: &[(u32,u64)]) -> Option<std::collections::HashMap<u32,u64>> {
+    if wanted.len()<32 { return None; }
+    let mut index=std::collections::HashMap::<u32,u64>::with_capacity(wanted.len());
+    for &(slot,stamp) in wanted {
+        index.entry(slot).and_modify(|v| *v=(*v).max(stamp)).or_insert(stamp);
+    }
+    Some(index)
+}
+
+#[cfg(test)]
+#[test]
+fn stream_wanted_index_matches_linear_stamps() {
+    let mut wanted:Vec<_>=(0..64u32).map(|i|(i,u64::from(i)+1)).collect();
+    wanted.extend([(3,100),(3,2),(50,0),(70,u64::MAX)]);
+    assert!(stream_wanted_index(&wanted[..8]).is_none());
+    let index=stream_wanted_index(&wanted).unwrap();
+    for slot in 0..80 {
+        for write in [0,1,4,50,100,101,u64::MAX] {
+            assert_eq!(index.get(&slot).is_some_and(|&stamp| write<=stamp),
+                wanted.iter().any(|&(i,stamp)| i==slot && write<=stamp));
+        }
+    }
+}
+
 struct TextureStreamPass {
     budget: std::sync::MutexGuard<'static, (u64, u64)>,
     started: crate::clock::Instant,
@@ -191,6 +216,7 @@ struct TextureStreamPass {
     scanned: usize,
     selected: usize,
     overdue: u64,
+    wanted_index: Option<std::collections::HashMap<u32,u64>>,
 }
 
 impl TextureStreamPass {
@@ -214,6 +240,7 @@ impl TextureStreamPass {
             scanned: 0,
             selected: 0,
             overdue: 0,
+            wanted_index: None,
         })
     }
 
@@ -227,6 +254,11 @@ impl TextureStreamPass {
         frame: u64,
         wanted: &[(u32, u64)],
     ) -> Option<(u32, u64)> {
+        // The material stamps are fixed for the lifetime of this pass.
+        // Build only when background scanning actually begins and charge it to the same budget.
+        if self.wanted_index.is_none() && !self.expired() && self.remaining!=0 {
+            self.wanted_index=stream_wanted_index(wanted);
+        }
         while self.remaining != 0 && !self.expired() {
             let (candidate, visited) = host.texture_stream_next(frame, self.remaining)?;
             if visited == 0 {
@@ -236,7 +268,9 @@ impl TextureStreamPass {
             self.scanned = self.scanned.saturating_add(visited);
             self.remaining = self.remaining.saturating_sub(visited);
             if let Some((slot, write, age)) = candidate
-                && !wanted.iter().any(|&(i, stamp)| i == slot && write <= stamp)
+                && !self.wanted_index.as_ref().map_or_else(
+                    || wanted.iter().any(|&(i, stamp)| i == slot && write <= stamp),
+                    |index| index.get(&slot).is_some_and(|&stamp| write <= stamp))
             {
                 // This work is indivisible: check before scanning the next
                 // candidate instead of repeatedly deferring a ready slot.
