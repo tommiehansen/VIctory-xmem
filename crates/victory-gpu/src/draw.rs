@@ -689,6 +689,7 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    published_root_constants: [u64; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1466,6 +1467,9 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        if self.pipeline != pipeline as usize {
+            self.published_root_constants = [0; 2];
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -1473,6 +1477,7 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.published_root_constants = [0; 2];
         self.host_heaps = [usize::MAX; 2];
     }
 
@@ -1487,6 +1492,7 @@ impl State {
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
+        self.published_root_constants[usize::from(compute)] = 0;
         if compute {
             &mut self.compute
         } else {
@@ -1710,6 +1716,7 @@ impl State {
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.published_root_constants = [0; 2];
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -1739,6 +1746,29 @@ impl State {
 
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
+    fn copy_constant_span(&self, compute: bool, slot: u8, start: u32, values: &mut [u32]) -> bool {
+        let Some(Root::Constants(words)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return false;
+        };
+        let start = start as usize;
+        let Some(end) = start.checked_add(values.len()) else { return false; };
+        let Some(source) = words.get(start..end) else { return false; };
+        values.copy_from_slice(source);
+        true
+    }
+
+    fn constant_published(&self, compute: bool, param: u32) -> bool {
+        param < 64 && self.published_root_constants[usize::from(compute)] & (1u64 << param) != 0
+    }
+
+    fn publish_constant(&mut self, compute: bool, param: u32, admitted: bool) {
+        if param < 64 {
+            let bits = &mut self.published_root_constants[usize::from(compute)];
+            *bits &= !(1u64 << param);
+            if admitted { *bits |= 1u64 << param; }
+        }
+    }
+
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
@@ -2305,6 +2335,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+        self.published_root_constants = [0; 2];
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2325,6 +2356,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.published_root_constants[usize::from(compute)] = 0;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2332,6 +2364,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            self.published_root_constants = [0; 2];
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -2372,6 +2405,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
+                self.published_root_constants[1] = 0;
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2424,6 +2458,12 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                // Initial admission is deliberately restricted to single-stage
+                // pipelines with a complete constant-only projection.
+                let span = t.constant_span.filter(|&(_,_,n)| n == dwords as usize);
+                let admitted = !cfg!(feature = "diagnostics") && p.stages.len() == 1
+                    && stage.shader.material_fields.is_none() && span.is_some() && param < 64;
+                if !admitted || !self.constant_published(compute, param) {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
                 let mut more = Vec::new();
@@ -2434,6 +2474,8 @@ impl State {
                         &mut more
                     }
                 };
+                if !(admitted && span.is_some_and(|(slot,start,_)|
+                    self.copy_constant_span(compute,slot,start,values))) {
                 for (user_index,u) in t.host.user_data.iter().enumerate() {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
@@ -2473,6 +2515,7 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                }
                 if let Some(fields) = stage.shader.material_fields
                     && t.host
                         .user_data
@@ -2503,6 +2546,8 @@ impl State {
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
+                }
+                self.publish_constant(compute,param,admitted);
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -4802,6 +4847,7 @@ impl State {
                     list.list
                         .SetComputeRoot32BitConstant(param, threads[0], word)
                 };
+                self.published_root_constants[1] = 0;
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4871,6 +4917,7 @@ impl State {
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -5161,6 +5208,7 @@ impl State {
         if done {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
         }
     }
 
@@ -5974,6 +6022,7 @@ impl State {
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -6192,6 +6241,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -6979,4 +7029,86 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+
+pub(crate) fn constant_payload_span(mut words: impl Iterator<Item=(RootType,u8,u32,usize)>) -> Option<(u8,u32,usize)> {
+    let (root,slot,start,index)=words.next()?;
+    if root!=RootType::Constants || index!=0 {return None;}
+    let mut count=1usize;
+    for (root,source,dword,index) in words {
+        if root!=RootType::Constants || source!=slot || index!=count
+            || start.checked_add(count as u32)!=Some(dword) || count>=64 {return None;}
+        count+=1;
+    }
+    Some((slot,start,count))
+}
+
+#[cfg(test)]
+#[test]
+fn prc_constant_span_publication_exact() {
+    let c=RootType::Constants;
+    assert_eq!(constant_payload_span([(c,2,4,0),(c,2,5,1)].into_iter()),Some((2,4,2)));
+    assert!(constant_payload_span([(c,2,4,0),(c,3,5,1)].into_iter()).is_none());
+    assert!(constant_payload_span([(c,2,4,0),(c,2,6,1)].into_iter()).is_none());
+    let mut state=State::default();
+    state.set_constants(false,2,&[10,20,30,40],0);
+    let mut out=[0;2];
+    assert!(state.copy_constant_span(false,2,1,&mut out));
+    assert_eq!(out,[20,30]);
+    assert!(!state.copy_constant_span(false,2,3,&mut out));
+    state.publish_constant(false,3,true);
+    state.publish_constant(true,3,true);
+    assert!(state.constant_published(false,3));
+    state.set_constants(false,2,&[21],1);
+    assert!(!state.constant_published(false,3));
+    assert!(state.constant_published(true,3));
+    state.publish_constant(false,3,true);
+    state.set_pipeline(8usize as This);
+    assert!(!state.constant_published(false,3));
+    assert!(!state.constant_published(true,3));
+    state.publish_constant(false,3,true);
+    state.publish_constant(false,3,false);
+    assert!(!state.constant_published(false,3));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "release paired CPU preparation timings"]
+fn prc_constant_span_paired() {
+    for dwords in [4usize,16,64] {
+        for stride in [1usize,8,4096] {
+            for pair in 0..8 {
+                let mut times=[0u128;2];
+                let mut writes=[0usize;2];
+                let mut finals=[[0u32;64];2];
+                for mode in [pair%2,1-pair%2] {
+                    let mut state=State::default();
+                    let mut words=[0u32;64];
+                    let mut payload=[0u32;64];
+                    let began=std::time::Instant::now();
+                    for i in 0..4096 {
+                        if i%stride==0 {
+                            words[0]=i as u32;
+                            state.set_constants(false,2,&words[..dwords],0);
+                        }
+                        if mode==1 && state.constant_published(false,3) {continue;}
+                        if mode==0 || !state.copy_constant_span(false,2,0,&mut payload[..dwords]) {
+                            for (word,v) in payload[..dwords].iter_mut().enumerate() {
+                                *v=state.user_value(false,2,RootType::Constants,word as u32);
+                            }
+                        }
+                        std::hint::black_box(&payload[..dwords]);
+                        writes[mode]+=1;
+                        if mode==1 {state.publish_constant(false,3,true);}
+                    }
+                    times[mode]=began.elapsed().as_nanos();
+                    finals[mode]=payload;
+                }
+                assert_eq!(finals[0],finals[1]);
+                assert_eq!(writes,[4096,4096usize.div_ceil(stride)]);
+                println!("PRC_CONSTANT_SPAN dwords={dwords} stride={stride} pair={pair} baseline_ns={} candidate_ns={} baseline_writes={} candidate_writes={}",times[0],times[1],writes[0],writes[1]);
+            }
+        }
+    }
 }
