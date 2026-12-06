@@ -40,9 +40,10 @@ impl Real for LeanReal {
 }
 #[derive(Clone,Copy)]
 enum Op { Copy(u64,u64), Contains(u64), Insert(u64), Remove(u64), Free(u64,u64) }
-fn addr(i:u64, dispersed:bool)->u64 {
-    if dispersed { 0x100000000 + (i*0x9e3779b9 % 100003)*0x1000000 + i*256 % 0x1000000 }
-    else { 0x100000000 + i*256 }
+fn addr(i:u64, dispersed:bool, mixed:bool)->u64 {
+    let base=if dispersed { 0x100000000 + (i*0x9e3779b9 % 100003)*0x1000000 + i*256 % 0x1000000 }
+    else { 0x100000000 + i*256 };
+    base+if mixed && i%7==0 {i%255+1} else {0}
 }
 fn run<R:Real>(seed:&[u64],ops:&[Op])->(u128,u64,usize) {
     let mut r=R::default(); for &key in seed {r.insert(key);}
@@ -62,21 +63,23 @@ fn run<R:Real>(seed:&[u64],ops:&[Op])->(u128,u64,usize) {
 }
 fn main(){
     println!("lean_real,scenario,block,variant,ns,digest,entries");
-    for (name,n,dispersed,stream) in [
-        ("hot_1k",1024,false,false),
-        ("hot_32k",32768,false,false),
-        ("hot_110k",110000,false,false),
-        ("dispersed_110k",110000,true,false),
-        ("streaming_110k",110000,false,true),
-        ("streaming_dispersed",110000,true,true),
+    for (name,n,dispersed,stream,mixed) in [
+        ("hot_1k",1024,false,false,false),
+        ("hot_32k",32768,false,false,false),
+        ("hot_110k",110000,false,false,false),
+        ("dispersed_110k",110000,true,false,false),
+        ("streaming_110k",110000,false,true,false),
+        ("streaming_dispersed",110000,true,true,false),
+        ("mixed_110k",110000,false,false,true),
+        ("streaming_mixed",110000,true,true,true),
     ] {
-        let seed:Vec<_>=(0..n).map(|i|addr(i,dispersed)).collect();
+        let seed:Vec<_>=(0..n).map(|i|addr(i,dispersed,mixed)).collect();
         let mut ops=Vec::new();
         let mut state=0x9e3779b97f4a7c15u64;
         for i in 0..300000u64 {
             state^=state<<13;state^=state>>7;state^=state<<17;
-            let src=addr(state%n,dispersed);
-            let dst=addr((state>>17)%n,dispersed);
+            let src=addr(state%n,dispersed,mixed);
+            let dst=addr((state>>17)%n,dispersed,mixed);
             match i%10 {
                 0=>ops.push(Op::Insert(dst)),
                 1=>ops.push(Op::Remove(dst)),
@@ -84,7 +87,7 @@ fn main(){
                 _=>ops.push(Op::Contains(src))
             }
             if stream && i%128==0 {
-                let base=addr(n+i/128*16,false);
+                let base=addr(n+i/128*16,false,false);
                 for k in 0..16 {ops.push(Op::Insert(base+k*256));}
                 ops.push(Op::Free(base,base+16*256));
             }
@@ -94,7 +97,7 @@ fn main(){
             let mut rows=Vec::new();
             for arm in if b%2==0 {[0,1,2]} else {[2,1,0]} {
                 let result=match arm {0=>run::<HashSet<u64>>(&seed,&ops),1=>run::<BTreeSet<u64>>(&seed,&ops),_=>run::<LeanReal>(&seed,&ops)};
-                println!("lean_real,{name},{b},{},{},{},{}",["hash","tree","index"][arm],result.0,result.1,result.2);
+                println!("lean_real,{name},{b},{},{},{},{}",["hash","tree","range_hash"][arm],result.0,result.1,result.2);
                 rows.push(result);
             }
             assert!(rows.iter().all(|r|r.1==rows[0].1&&r.2==rows[0].2));

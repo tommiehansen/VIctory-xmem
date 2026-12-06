@@ -16,6 +16,8 @@ jobs:
           cd crates/victory-gpu/src/hwrt
           rustc +stable --edition=2024 -O lean_real_bench.rs -o /tmp/lean-bench
           /tmp/lean-bench
+          rustc +stable --edition=2024 --test -O lean_real_bench.rs -o /tmp/lean-tests
+          /tmp/lean-tests --nocapture
   windows:
     runs-on: windows-latest
     steps:
