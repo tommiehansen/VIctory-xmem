@@ -2517,3 +2517,7 @@ Dedicated HWRT developer owns issue lobomfz/VIctory-xmem#658 memory retention/le
 
 ### BTD — DR XIV critical-path acceleration (TL 8a7a421)
 - HANDOFF TO PRC: Card Shadow Span Readback `9c217ccd9e587838d4be22c92b659e34a5592b32` CI47706713183 PASS; Single Draw Pipeline Selection `6906a6e416748341254db5d05415a1447635ec72` CI47706894054 PASS. Exact jobs verified. PRC owns qualification/delivery; measure actual elapsed, cold/mixed and activation. No physical FPS claim. DR XV, #313 and #658 dedicated leak investigation excluded.
+
+
+## HWRT #658 — dedicated owner first candidate
+[HWRT-ISSUE-658.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md) contains six-archive analysis, owner/coordination and next gates. All native archives have REUSE=1; 060 GTT 20480 MiB vs live AS 1536 MiB, remap 12 MiB. Decoded meshlet committed upload cache unbounded in tested #452 and #634. Isolated candidate `hwrt/issue-658-bounded-meshlet-cache` at 9463c94, based on #634 2f09fcfb: 512 MiB cache-owned bound, 30s expiry, existing list/fence ownership, telemetry. CI47707919276 native 22/22 debug/release passed; Windows pending. Not physical leak proof; no public PR/head edit. Dedicated owner handles next gates; TL/BTD/PRC avoid duplicate overlapping lifetime work.
