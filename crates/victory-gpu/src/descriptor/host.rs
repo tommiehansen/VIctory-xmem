@@ -945,7 +945,7 @@ fn index_waiting(
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    slots: std::collections::HashMap<u32, Waiting>,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1046,7 +1046,7 @@ impl TextureQueue {
     }
 
     fn rewrite(&mut self, index: u32, frame: u64, due: u64, seen: bool, keep_due: bool) {
-        use std::collections::btree_map::Entry;
+        use std::collections::hash_map::Entry;
         let entry = self.slots.entry(index);
         if seen && matches!(&entry, Entry::Occupied(_)) { return; }
         if let Some(write) = self.held.remove(&index) {
@@ -1162,7 +1162,7 @@ impl TextureQueue {
 
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
-        use std::collections::btree_map::Entry;
+        use std::collections::hash_map::Entry;
         if let Entry::Occupied(entry) = self.slots.entry(index)
             && entry.get().write == write
         {
@@ -1377,6 +1377,7 @@ fn stream_mutation_only_matches_slot_oracle() {
         assert_eq!(q.kinds,kinds);
         let [_,partly,rechecks,away]=kinds;
         let census=[q.slots.len() as u64,count,away,partly,oldest,rechecks,overdue];
+        for lane in &mut expected { lane.sort_unstable_by_key(|v| v.1); }
         assert_eq!(q.scan(frame,true),(expected,census));
         assert_eq!(q.scan(frame,false),(Due::default(),census));
     }
@@ -2258,12 +2259,12 @@ impl HostHeap {
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures
-            .slots
-            .iter()
+        let mut due: Vec<_> = textures.slots.iter()
             .filter(|(_, w)| w.due <= frame)
             .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
-            .collect()
+            .collect();
+        due.sort_unstable_by_key(|v| v.0);
+        due
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
@@ -5927,6 +5928,7 @@ mod tests {
                 due[fresh].push((w.written, index, w.write));
             }
         }
+        for lane in &mut due { lane.sort_unstable_by_key(|v| v.1); }
         let slots = q.slots.len() as u64;
         (due, [slots, count, away, partly, oldest, rechecks, overdue])
     }
