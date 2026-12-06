@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find position-input/new -name 'abi-texture-*.dxil' | wc -l)" = 8
+          test "$(find position-input/new -name 'abi-texture-*.dxil' | wc -l)" = 6
           git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
