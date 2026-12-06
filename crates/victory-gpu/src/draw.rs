@@ -1836,7 +1836,7 @@ impl State {
         self.targets.clear();
         // D3D12 has at most eight render targets. Keep the existing
         // overflow behavior for title input outside that limit.
-        let mut views = Few::<(Option<&ID3D12Resource>, Option<crate::descriptor::RtvRecord>), 8>::default();
+        let mut records = Few::<(Option<&ID3D12Resource>, Option<crate::descriptor::RtvRecord>, Option<D3D12_RENDER_TARGET_VIEW_DESC>), 8>::default();
         let mut keys = Few::<TargetKey, 8>::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
@@ -1856,8 +1856,8 @@ impl State {
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if null.is_some() {
-                    views.push((None, Some(record)));
+                if let Some(desc) = null {
+                    records.push((None, None, Some(desc)));
                     keys.push((0, record.key()));
                 }
                 continue;
@@ -1870,7 +1870,7 @@ impl State {
             list.render_target_written(record.resource);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            views.push((Some(texture), Some(record)));
+            records.push((Some(texture), Some(record), None));
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
@@ -1900,6 +1900,10 @@ impl State {
         }
         self.settled = (u64::MAX, 0, 0);
         let now = (keys.to_vec(), depth_key);
+        let mut views = Few::<(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>), 8>::default();
+        for &(texture, record, null) in records.iter() {
+            views.push((texture, record.and_then(|r| r.desc()).or(null)));
+        }
         // Tests can construct a native pipeline directly through the device entry point.
         if crate::device::native_graphics_on() || cfg!(test) {
             let mut samples = None;
@@ -1918,7 +1922,7 @@ impl State {
             self.native_targets.targets.clear();
             self.native_targets
                 .targets
-                .extend(views.iter().map(|(r, v)| format(*r, v.and_then(|d| d.desc()).map(|d| d.Format))));
+                .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format))));
             self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v)| {
                 format(Some(r), v.depth_desc().map(|d| d.Format))
             });
@@ -1927,7 +1931,7 @@ impl State {
         self.host_targets = Some(now);
         let rtvs: Vec<_> = views
             .iter()
-            .map(|(texture, record)| host.rtv(*texture, record.and_then(|r| r.desc()).as_ref()))
+            .map(|(texture, desc)| host.rtv(*texture, desc.as_ref()))
             .collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
