@@ -8,12 +8,9 @@ Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay
 ## Exclusive DR XV ownership — user directive
 [DR XV Dev](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-XV-SEMANTIC-MEMORY.md) exclusively owns semantic event-driven memory replacement, CI and one upstream PR on `dev/dr15-semantic-*`. TL/BTD/PRC: read-only coordination/pinned handoffs; no edits, CI, promotion or competing HeapFeed/registry. Existing DR XIV allocations/scoped candidates continue; no premature supersession. DR XV latest recorded sparse wall regression +16.23%; admission disabled, owner resolves. #313 development closed.
 
-## Exclusive full HWRT ownership — superseding user directive (2026-12-06)
-Dedicated HWRT developer now owns the entire HWRT stack, not just #658: all related PRs (including #691/#429/#452/#602/#633/#634 and other HWRT dependencies), research, source fixes, benchmarks/CI, upstream publication and PR descriptions/review follow-up. TL coordinates/read-only; BTD and PRC must not perform HWRT development, qualification, publication or overlapping edits; transfer their HWRT work to this owner and reallocate those budgets to non-HWRT tracks under TL. Preserve attribution, pinned evidence and merge restrictions; no force pushes or upstream merges. Follow PR-FORMAT.md. Dedicated checkpoint HWRT-ISSUE-658.md remains authoritative for HWRT. User authorizes publishing fixes upstream via PRs and updating existing author-owned PRs. Physical gameplay claims require physical evidence.
+## Exclusive full HWRT ownership — user directive
+Dedicated HWRT developer owns entire stack (#691/#429/#452/#602/#633/#634, dependencies and #658): research, fixes, CI, benchmarks, PR publication/descriptions and reviews. TL read-only coordination; BTD/PRC no HWRT work or overlapping edits; reallocate HWRT budget to non-HWRT under TL. Preserve attribution, pinned evidence, PR-FORMAT.md; no upstream merge/force push. [HWRT-ISSUE-658.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md) authoritative: six archives 051/052/053/058/059/060; 9463c94 CI47707919276 native passed, Windows pending at last recorded observation. Separate fix branches; physical AMD multi-lap evidence required for leak resolution.
 
-## HWRT leak investigation — dedicated owner (user directive, 2026-12-06)
-[Dedicated HWRT checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md): archive analysis + candidate 9463c94, CI47707919276 native passed; Windows pending. See dedicated file for evidence and next gates.
-Dedicated HWRT developer owns issue lobomfz/VIctory-xmem#658 memory retention/leak investigation on the #452 stack, including diagnosis, isolated fixes and regression tests. TL, BTD and PRC: coordinate/read-only for overlapping leak work; avoid concurrent edits to the affected HWRT lifetime/reclamation paths and #452 branch until handoff. Other assigned work remains unchanged. Use separate fix branch; no upstream merge/force push. All six reporter archives 051/052/053/058/059/060 are under analysis. Physical AMD multi-lap validation required to claim leak resolved; do not infer resolution from CPU CI.
 
 ## #313 development closed — user directive
 #313 Dev assignment ended at user request (2026-12-06); dedicated chat closed, no active owner or further development. PR #313 remains Ready/mergeable at da258ab; CPU47684147128 and WARP47684232628 passed. Previous exclusive ownership restriction is revoked. TL may assign PRC/BTD or another developer if conflicts, regressions or review issues arise. Otherwise leave #313 untouched. Preserve verified evidence; no upstream merge/force push.
@@ -35,15 +32,15 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
  
 ## PRC 35/30/25/10 — next
 - Frame 35%: AMD UM parked. Readback isolated 172a843 CI47703340599 passed; alloc -2.69/-73.16/-96.53%, map -10/-36.67/-82.25% (1/4/32); deliver. Upload fd6c550 CI47703539845 green despite host texture Arc lifetime assertion failure; resolve before delivery, paired 1/2/32 -0.45/+0.53/-93.20%. Raw f123378 CI47703651290 known WARP failure; inspect parent A/B. Qualify BTD direct region f7390cd and snapshot 953e24e.
-- HWRT 30%: #691/#429/#452/#602/#633/#634 Ready/mergeable, CI47687897221 current-head matrix passed without workaround. Split proposal posted to maintainer; preserve attribution/default-off, no duplicate layers or repeated conflict work. Actual ray/indirect elapsed.
+- Former HWRT 30%: reserved for TL reallocation to non-HWRT; dedicated HWRT owner exclusively handles stack. No PRC HWRT edits/CI/publication.
 - Shader 25%: #707/#708 delivered, preserve #693→#697→#704→#705→#707→#708. Mutation payload continuous mutation +3.67..10.35%; fix. Projection/root tables 44e8d2a CI47704110784 pending; actual table elapsed needed. Qualify root batching e930428, actual activation and singleton/mixed timing. Preserve rejected candidates.
 - Delivery 10%: #703/#704/#705/#707/#708 Ready/mergeable; #707/#708 titles verified. Publish independently qualified mechanisms; no repeat. Title prefix mandatory. #692 external FPS evidence ledger 5731561. #313 closed, DR XV exclusive. PRC resume 7a44507.
 
 ## BTD 50/35/15 — next
-- a5b35ad: prior handoffs complete. 9c217cc CI47706713183 and 6906a6e CI47706894054 PASS; hand off. 80/15/5; unused shader to ABI. DR XV/#313/#658 leak ownership respected.
-- ABI: eliminate draw/dispatch preparation; exact ordering/mutation/lifetime. No new caches; ready bypass/clamp/Vulkan interop parked.
-- Ownership: eliminate pulls/transfers with exact ownership/dirty/lifecycle proof and fallback. No unsafe watched bypass or same-buffer copy.
-- Shader: credible new evidence only.
+- d276074: prior handoffs complete. Streamed roots 0734079 CI47708125878 and direct readback e04a849 CI47708489950 PASS; hand off. 80/15/5; unused shader to ABI. No HWRT/DR XV/#313 edits.
+- ABI: eliminate high-frequency dispatch/draw prep beyond streamed roots; keep exact memory::ready and mutation/lifetime checks. No extra caches.
+- Ownership: expand transfer/readback elimination only with proven exact physical ownership, pitch/alias/lifetime/fallback. No unsafe watched bypass or same-buffer copies.
+- Shader: credible new non-HWRT evidence only.
 
 ## Outstanding follow-up evidence (not hardware-only promotion blockers)
 No physical AMD execution for new candidates, actual title capture/activation, integrated frame acceleration or proven spill elimination. #692 external reported FPS is scoped. Prior parked negatives preserved. Do not equate static ISA/WARP with gameplay. Prioritize absolute nonoverlapping frame critical-path savings (60 FPS = 16.67ms). 
