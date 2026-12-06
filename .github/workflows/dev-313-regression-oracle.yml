@@ -13,9 +13,9 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 3729928d7cbd3ec0ee12264cc435098b058b4eea
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 b2307340835a345a9603f490801814d0f02f4582
           git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
-          git show 3729928d7cbd3ec0ee12264cc435098b058b4eea:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
+          git show b2307340835a345a9603f490801814d0f02f4582:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
           python3 - <<'PY'
           from pathlib import Path
           def extract(path, mod, call, scan):
