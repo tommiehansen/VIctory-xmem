@@ -431,6 +431,78 @@ pub(crate) fn carried_range(view: &View) -> Option<(u64, u32)> {
     }
 }
 
+/// An immutable descriptor slot owned by the recording, not by a submission.
+pub(crate) struct NativeRawLease {
+    heap: &'static HostHeap,
+    slot: u32,
+}
+
+impl NativeRawLease {
+    pub(crate) fn index(&self) -> u32 { self.slot }
+}
+
+impl Drop for NativeRawLease {
+    fn drop(&mut self) { self.heap.release(self.slot, 1); }
+}
+
+/// Validate the complete carried record, not just its tag or slot hint.
+/// Only exact read-only placed buffer views are admitted initially.
+fn native_record_range(words: [u32; 8], start: u64, len: u64) -> Option<(u64, u32)> {
+    let len = u32::try_from(len).ok()?;
+    if start == 0 || start >> 40 != 0 || start % 16 != 0 || len == 0 || len % 4 != 0
+        || start.checked_add(u64::from(len)).is_none() || words[0] != VIEW_TAG
+    { return None; }
+    let (tail, high) = victory_shader::emit::record_range_words(words[1], words[2], start, len);
+    (words[3] == BUFFER | high && words[4..] == tail).then_some((start, len))
+}
+
+/// Prepare one native view from the exact CPU snapshot of a table that
+/// the baseline already copies at record time. Direct GPU-read tables
+/// must never call this: their contents may change before execution.
+pub(crate) fn native_raw_snapshot(handle: u64) -> Option<NativeRawLease> {
+    if !victory_shader::emit::records_carry_ranges() { return None; }
+    let read = || {
+        let mut bytes = [0u8; 32];
+        crate::host::read_into(handle as *const u8, &mut bytes).then(||
+            std::array::from_fn::<u32, 8, _>(|i| u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap())))
+    };
+    let words = read()?;
+    let view = crate::descriptor::view_of(words[1], words[2])?;
+    if !matches!(&view, View::Placed(false, resource, _) if resource[0] == 1) { return None; }
+    let (start, len) = crate::descriptor::host::buffer_range(&view)?;
+    let (start, len) = native_record_range(words, start, len)?;
+    let (buffer, offset) = crate::um::mirror_at(start, u64::from(len))?;
+    if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
+        || read()? != words
+    { return None; }
+    let heap = canon().host;
+    let slot = heap.dynamic(1)?;
+    heap.raw_at(slot, &buffer, offset, u64::from(len));
+    Some(NativeRawLease { heap, slot })
+}
+
+#[cfg(test)]
+mod native_record_tests {
+    use super::*;
+    #[test]
+    fn native_snapshot_requires_exact_full_record() {
+        let start = 0x1234_5670;
+        let len = 128;
+        let (tail, high) = victory_shader::emit::record_range_words(7, 11, start, len);
+        let mut words = [VIEW_TAG, 7, 11, BUFFER | high, 0, 0, 0, 0];
+        words[4..].copy_from_slice(&tail);
+        assert_eq!(native_record_range(words, start, u64::from(len)), Some((start, len)));
+        for i in 0..8 {
+            let mut changed = words;
+            changed[i] ^= 1;
+            assert_eq!(native_record_range(changed, start, u64::from(len)), None, "word {i}");
+        }
+        assert_eq!(native_record_range(words, start + 16, u64::from(len)), None);
+        assert_eq!(native_record_range(words, start, u64::from(len) + 4), None);
+        assert_eq!(native_record_range(words, start, 0), None);
+    }
+}
+
 pub(crate) fn entry_made(i: u32, view: Option<&View>) {
     if i < victory_shader::emit::RECORDS_ENTRIES - 1 {
         row(i as usize, view);
