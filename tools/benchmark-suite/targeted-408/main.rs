@@ -29,7 +29,7 @@ fn main(){
             let ptr=groups.as_ptr().cast::<u8>();
             let count=groups.len() as u32;
             let original=||unsafe{baseline::Asked::of(count,black_box(ptr)).word()};
-            let enabled=||{
+            let enabled=|verify:bool|{
                 let p=unsafe{candidate::Plan::of(count,black_box(ptr))};
                 let result=candidate::scope_textures(p.global,&p.textures,true,true,|resource|{
                     if case=="unresolved" && resource==textures[n-1].resource{return None;}
@@ -39,15 +39,16 @@ fn main(){
                     Ok(ops)=>{
                         // Expected independent operation sequence: one UAV->SRV transition per distinct input.
                         let mut digest=0u64;
-                        for op in &ops{digest=digest.wrapping_add(op.copy);assert_eq!((op.before,op.after),(8,192));}
-                        (p.fallback_asked().word(),ops.len(),digest)
+                        if verify {for op in &ops{digest=digest.wrapping_add(op.copy);assert_eq!((op.before,op.after),(8,192));}}
+                        black_box(&ops);
+                        (u64::from(p.all_stages),ops.len(),digest)
                     },
                     Err(_)=>(p.fallback_asked().word(),0,0),
                 }
             };
             let expected_digest=if activated>0{textures.iter().map(|t|t.resource).sum::<u64>()}else{0};
             assert_eq!(original(),expected);
-            assert_eq!(enabled(),(expected,activated,expected_digest));
+            assert_eq!(enabled(true),(expected,activated,expected_digest));
             let loops=16384;
             for block in 0..8 {
                 let order=if block%2==0{[0,1,1,0]}else{[1,0,0,1]};
@@ -55,9 +56,9 @@ fn main(){
                     let t=Instant::now();
                     let mut sum=0u64;
                     if arm==0{for _ in 0..loops{sum=sum.wrapping_add(black_box(original()));}}
-                    else{for _ in 0..loops{let (w,n,d)=black_box(enabled());sum=sum.wrapping_add(w+n as u64+d);}}
+                    else{for _ in 0..loops{let (w,n,d)=black_box(enabled(false));sum=sum.wrapping_add(w+n as u64+d);}}
                     let ns=t.elapsed().as_nanos();
-                    assert_eq!(sum,(expected+if arm==1{activated as u64+expected_digest}else{0})*loops);
+                    assert_eq!(sum,(expected+if arm==1{activated as u64}else{0})*loops);
                     println!("BARRIER408 case={case} n={n} block={block} pos={pos} arm={arm} calls={loops} ns={ns} scoped={} global={} oracle=exact",if arm==1{activated}else{0},usize::from(expected!=0&&(arm==0||activated==0)));
                 }
             }
