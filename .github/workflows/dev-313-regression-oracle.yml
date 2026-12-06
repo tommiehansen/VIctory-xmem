@@ -13,11 +13,12 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 41ed2d1ce73b243ff31090c1520d362d273b893d
           git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
+          git show 41ed2d1ce73b243ff31090c1520d362d273b893d:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
           python3 - <<'PY'
           from pathlib import Path
-          def extract(path, mod, call):
+          def extract(path, mod, call, scan):
               s=Path(path).read_text()
               start=s.index("#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Waiting")
               end=s.index("/// Whether `view` is of a texture the title may fill itself:",start)
@@ -42,13 +43,13 @@ jobs:
               q
           }
           pub fn run(q:&TextureQueue,frame:u64,max:usize)->(Vec<(u32,u64)>,[u64;7]){
-              let (due,census)=q.scan(frame,max!=0);
+              let (due,census)=q.SCAN(frame,max!=0);
               (TextureQueue::CALL(due,max,frame),census)
           }
           }
-          """.replace("CALL",call)
+          """.replace("CALL",call).replace("SCAN",scan)
           p=Path("/tmp/queue.rs")
-          p.write_text("mod host { pub fn now_ms()->u64 { 1 } }\n"+extract("/tmp/base-host.rs","base","in_order")+extract("crates/victory-gpu/src/descriptor/host.rs","candidate","ordered_due"))
+          p.write_text("mod host { pub fn now_ms()->u64 { 1 } }\n"+extract("/tmp/base-host.rs","base","in_order","scan")+extract("/tmp/candidate-host.rs","candidate","ordered_due","scan_for_order"))
           PY
           cat >> /tmp/queue.rs <<'RS'
           #[test]
