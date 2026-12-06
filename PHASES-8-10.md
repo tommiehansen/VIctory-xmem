@@ -2550,3 +2550,5 @@ See [HWRT-ISSUE-658.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracki
 
 ### BTD — DR XIV independent critical-path acceleration (TL 4cbd519)
 - HANDOFF TO PRC: Ordinary Depth Bindings `cb03b96d836c67ec5129636ac48e29df378a9541` CI47711324803 PASS. Exact jobs verified. PRC owns qualification/delivery; activation, cold/mixed and elapsed unmeasured.
+
+- HANDOFF TO PRC: Card Fill Runs `64c01214c4c555511a84c64e15b017a933ecb145` CI47711546463 PASS, job146278152226 verified. Preserve exact run boundaries, full fallback and destinations; qualify cold/mixed and physical activation. Production dependency: adjacent-upload stack is test/parent context only; isolate host.rs fill changes and pull.rs on base with card_covers (or independently port exact PTE proof); no adjacent reuse dependency in mechanism.
