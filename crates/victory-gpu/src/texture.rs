@@ -3971,6 +3971,7 @@ fn stream_prelude_flight_exact() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_BC1_UNORM,DXGI_SAMPLE_DESC};
     use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE};
     let host=host().expect("selected D3D12 host");
+    for committed in [true, false] {
     for (width,element_bytes,block,swizzle,format) in [
         (256u32,4,1,Swizzle::LINEAR,DXGI_FORMAT_R8G8B8A8_UNORM),
         (4096,8,4,Swizzle::SW_4KB_S,DXGI_FORMAT_BC1_UNORM),
@@ -3993,8 +3994,21 @@ fn stream_prelude_flight_exact() {
             layout.detile(&tiled,0,0,&mut reference,fp.Footprint.RowPitch as usize,total as usize).unwrap();
             let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()};
             let mut texture:Option<ID3D12Resource>=None;
-            unsafe{host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();}
-            let copy=crate::resource::HostTexture::test_host_copy(texture.unwrap(),0x400);
+            let mut owner:Option<ID3D12Heap>=None;
+            unsafe {
+                if committed {
+                    host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();
+                } else {
+                    let allocation=host.device.GetResourceAllocationInfo(0,&[desc]);
+                    let heap_desc=D3D12_HEAP_DESC {
+                        SizeInBytes:allocation.SizeInBytes,Properties:heap,Alignment:allocation.Alignment,
+                        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                    };
+                    host.device.CreateHeap(&heap_desc,&mut owner).unwrap();
+                    host.device.CreatePlacedResource(owner.as_ref().unwrap(),0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();
+                }
+            }
+            let copy=crate::resource::HostTexture::test_host_copy(texture.unwrap(),0x400,committed);
             let (buffer,data)=host.texture_staging(total).unwrap();
             STAGED[0].fetch_add(1,Relaxed);STAGED[1].fetch_add(total,Relaxed);
             let staging=Arc::new(Staging{buffer,base:0,_piece:None,data,from_recheck:Default::default(),
@@ -4018,13 +4032,15 @@ fn stream_prelude_flight_exact() {
             // The deferred production upload is the sole staging owner here.
             assert!(weak.upgrade().is_some());
             host.execute_late(vec![crate::list::Detached::test_from_host(list)],vec![0]);
-            pending.push((readback,out,reference));
+            pending.push((readback,out,reference,owner));
         }
         crate::host::settle_for_fence();
-        for (_,out,reference) in pending {
+        for (_,out,reference,_owner) in pending {
             assert_eq!(unsafe{std::slice::from_raw_parts(out,total as usize)},reference);
         }
         assert_ne!(unsafe{VirtualFree(memory.cast(),0,MEM_RELEASE)},0);
-        println!("STREAM_FLIGHT_EXACT width={width} swizzle={} submissions=3 oracle=exact",swizzle.0);
+        assert!(host.log_messages().is_none(),"D3D12 debug-layer error after retirement");
+        println!("STREAM_FLIGHT_EXACT width={width} swizzle={} committed={committed} submissions=3 oracle=exact",swizzle.0);
+    }
     }
 }
