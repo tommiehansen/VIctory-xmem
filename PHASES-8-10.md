@@ -2532,3 +2532,7 @@ Dedicated HWRT developer now owns the entire HWRT stack, not just #658: all rela
 
 ### BTD — DR XIV execution and memory acceleration (TL 5ad3037)
 - HANDOFF TO PRC: Streamed Memory Root Inputs `0734079fc07ce73b7f775131965ce4bbd0417180` CI47708125878 PASS; Direct Readback Regions `e04a8495d7a25ed8b6713099358ad16a9fc12c68` CI47708489950 PASS. Exact jobs verified. PRC owns qualification/delivery; measure actual activation and elapsed, including cold/mixed fallback. Entire HWRT stack now dedicated owner; DR XV and #313 excluded. No physical FPS claim.
+
+
+## Dedicated HWRT owner — upstream #713/#714
+See [HWRT-ISSUE-658.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md) for all detailed evidence. Seven original author HWRT PRs plus #713/#714 now solely owned by dedicated HWRT developer. #713 draft, cache replay CI47709696769 showed modeled peak 1536→347.5MiB but streaming bookkeeping +76.29%, extra misses +15.38%; Windows integrated and telemetry control passed. #714 lean explicit free metadata correction draft CI47709635857 pending. Reporter notified in #658. TL read-only coordination; PRC/BTD no HWRT work.
