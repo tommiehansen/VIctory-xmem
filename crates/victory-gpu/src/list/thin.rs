@@ -853,11 +853,13 @@ extern "system" fn copy_texture_region_x(
 // one host-list lookup and state lock. No run crosses a cancellation check,
 // chunk boundary, draw, dispatch, barrier or any other observing command.
 #[inline]
+#[inline(always)]
 fn root_mutation(op:u64)->bool {
-    op==COMPUTE_CONSTANTS || op==GRAPHICS_CONSTANTS ||
-    op==Plain::COMPUTE_CONSTANT as u64 || op==Plain::GRAPHICS_CONSTANT as u64 ||
-    op==Plain::COMPUTE_TABLE as u64 || op==Plain::GRAPHICS_TABLE as u64 ||
-    op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64
+    // All six plain root setters are consecutive; keep the two packed
+    // constants commands separate from the plain opcode interval.
+    op.wrapping_sub(Plain::COMPUTE_TABLE as u64) <=
+        Plain::GRAPHICS_VIEW as u64 - Plain::COMPUTE_TABLE as u64
+        || op.wrapping_sub(COMPUTE_CONSTANTS) <= GRAPHICS_CONSTANTS-COMPUTE_CONSTANTS
 }
 
 fn root_run_end(stream:&[u64], mut end:usize, max_more:u64)->(usize,u64) {
@@ -931,8 +933,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         // A singleton keeps the old path. Diagnostics retain per-call
         // attribution. The next cancellation observation remains exact.
-        if !cfg!(feature="diagnostics") && root_mutation(op)
-            && i<stream.len() && calls%64!=63 && root_mutation(stream[i]&0xffff) {
+        if !cfg!(feature="diagnostics") && i<stream.len()
+            && root_mutation(stream[i]&0xffff) && root_mutation(op) && calls%64!=63 {
             let max_more=63-calls%64;
             let (end,more)=root_run_end(stream,i,max_more);
             if more!=0 {
