@@ -1,7 +1,7 @@
-name: 313 covering index full cost and exactness oracle
+name: 313 compact covering index full cost oracle
 on:
   push:
-    branches: [dev/313-covering-oracle-20261206]
+    branches: [dev/313-compact-oracle-20261206]
 permissions:
   contents: read
 jobs:
@@ -13,9 +13,9 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 eb42245da524d10c33fcab7ea1523f6654c103c1
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 c904920f0ae5e7fd6994cb204c7ffd9c9b563d63
           git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
-          git show eb42245da524d10c33fcab7ea1523f6654c103c1:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
+          git show c904920f0ae5e7fd6994cb204c7ffd9c9b563d63:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
           python3 - <<'PY'
           from pathlib import Path
           def extract(path, mod, call, scan):
