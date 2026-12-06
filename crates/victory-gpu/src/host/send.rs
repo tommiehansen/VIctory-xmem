@@ -643,12 +643,12 @@ mod tests {
         list.close();
         host.execute(&[&list]);
         list.reset();
-        let ranges=vec![(0,16),(32,64),(512,1024),(1025,1031)];
+        let ranges=vec![(0,16),(32,51),(512,1024),(1025,1031)];
         let dirty=vec![(shadow.clone(),ranges.clone())];
         let own=take_with_policy(host,&dirty,true,true,true).unwrap();
         assert_eq!(own.copies[0].pairs.1,0);
         assert_eq!(own.copies[0].runs.len(),4);
-        assert_eq!(own.copies[0].runs.iter().map(|r|r.1).collect::<Vec<_>>(),[0,16,48,560]);
+        assert_eq!(own.copies[0].runs.iter().map(|r|r.1).collect::<Vec<_>>(),[0,16,35,547]);
         unsafe{own.record(host,&list.list,&dirty);}
         list.close();
         host.execute(&[&list]);
