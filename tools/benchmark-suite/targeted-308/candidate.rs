@@ -46,7 +46,7 @@ mod prc_host_front_lifecycle {
                 let t=Instant::now();
                 for l in &lists{l.close();}
                 close_ns+=t.elapsed().as_nanos();
-                if arm=="enabled" {for l in &lists {assert!(l.deferred().cached_refresh_front().is_some());hits+=1;}} else {for l in &lists {assert!(l.deferred().cached_refresh_front().is_none());}}
+                for l in &lists {assert!(l.deferred().cached_refresh_front().is_none(),"no close-time cache");}
                 for replay in 0..replays {
                     generation=generation.wrapping_add(1);
                     for (i,(_,at,_)) in shadows.iter().enumerate(){unsafe{std::ptr::write_bytes(*at,generation.wrapping_add(i as u8),page);}}
@@ -62,6 +62,12 @@ mod prc_host_front_lifecycle {
                     h.execute(&runs);
                     submit_ns+=t.elapsed().as_nanos();
                     prep_us+=SUBMISSION_US[0].load(Ordering::Relaxed)-before;
+                    for (i,l) in lists.iter().enumerate() {
+                        let cached=l.deferred().cached_refresh_front().is_some();
+                        let expected=arm=="enabled" && n*steps>=WIDE_PLAN_STEPS && replay>=1 && !(mutate && i==0 && replay==1);
+                        assert_eq!(cached,expected,"{case}/{arm}/{replay}/{i}");
+                        if cached {hits+=1;}
+                    }
                     assert!(unsafe{h.fence.GetCompletedValue()}>=*h.submitted.lock().unwrap_or_else(|e|e.into_inner()));
                     for i in 0..n{
                         for j in 0..steps{
