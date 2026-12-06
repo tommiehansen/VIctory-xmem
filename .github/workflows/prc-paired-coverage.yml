@@ -55,7 +55,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
+          for attempt in 1 2 3 4; do
+            if gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json.tmp"; then
+              mv "$RUNNER_TEMP/pr.json.tmp" "$RUNNER_TEMP/pr.json"
+              break
+            fi
+            test "$attempt" -lt 4 || exit 1
+            sleep "$((attempt * 15))"
+          done
           python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['base']['sha']==os.environ['EXPECTED_BASE'] and p['state']=='open'"
       - name: Fetch and verify exact comparison ancestor
         shell: bash
@@ -143,6 +150,56 @@ jobs:
               test "$(grep -c 'RESIDENCY_303_EXACT .*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 144
               ;;
 
+            565)
+              export VICTORY_BCPACK_SCALAR=0
+              for mode in default packed scalar; do
+                case "$mode" in
+                  default) fast=0; scalar=0; expected=0;;
+                  packed) fast=1; scalar=0; expected=1;;
+                  scalar) fast=1; scalar=1; expected=0;;
+                esac
+                VICTORY_BCPACK_FAST_BC7="$fast" VICTORY_BCPACK_SCALAR="$scalar" PRC_BC7_EXPECT_PACKED="$expected" cargo test --locked --release -p victory-formats --lib prc_bc7_public_decode_activation -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/activation-$mode.log"
+                test "$(grep -c "PRC_BC7_ACTIVATION packed=$expected oracle=exact" "$RUNNER_TEMP/native/activation-$mode.log")" -eq 1
+              done
+              for blocks in 4 8; do
+                PRC_BC7_BLOCKS="$blocks" cargo test --locked --release -p victory-formats --lib prc_bc7_current_simd_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/bc7-$blocks.log"
+                test "$(grep -c 'PRC_BC7_PAIRED scope=.*oracle=exact' "$RUNNER_TEMP/native/bc7-$blocks.log")" -eq "$((9 * blocks))"
+              done
+              ;;
+            599)
+              export VICTORY_D3D12_WARP=1 VICTORY_THIN_SPLIT_CENSUS=1
+              cargo test --locked --release -p victory-gpu --features diagnostics --lib phase8_thin_translation_baseline --no-run
+              for block in 0 1 2 3 4 5 6 7; do
+                if (( block % 2 == 0 )); then order=(0 1 1 0); else order=(1 0 0 1); fi
+                for pos in 0 1 2 3; do
+                  arm="${order[$pos]}"
+                  log="$RUNNER_TEMP/native/thin-$block-$pos-$arm.log"
+                  VICTORY_THIN_SPLIT="$arm" cargo test --locked --release -p victory-gpu --features diagnostics --lib phase8_thin_translation_baseline -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$log"
+                  test "$(grep -c 'PHASE8_THIN_BASELINE .*oracle=exact' "$log")" -eq 3
+                  grep -Eq 'PHASE8_THIN_BASELINE draws=256 .* splits=0 ' "$log"
+                  if [ "$arm" = 1 ]; then
+                    grep -Eq 'PHASE8_THIN_BASELINE draws=4096 .* splits=[1-9][0-9]* ' "$log"
+                  else
+                    grep -Eq 'PHASE8_THIN_BASELINE draws=4096 .* splits=0 ' "$log"
+                  fi
+                done
+              done
+              ;;
+            663)
+              export VICTORY_D3D12_WARP=1
+              VICTORY_MESH_COSTS=0 cargo test --locked --release -p victory-gpu --lib --features diagnostics mesh_timestamp_disabled_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/disabled.log"
+              test "$(grep -c 'MESH_DISABLED_COST .*oracle=exact' "$RUNNER_TEMP/native/disabled.log")" -eq 32
+              VICTORY_MESH_COSTS=1 cargo test --locked --release -p victory-gpu --lib --features diagnostics mesh_timestamp_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/enabled.log"
+              test "$(grep -c 'MESH_PROFILE_COST .*oracle=exact' "$RUNNER_TEMP/native/enabled.log")" -eq 32
+              ;;
+            664)
+              for family in render texture clip; do
+                cargo test --locked -p victory-shader --lib "position_first_${family}_exact" -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/mesh-$family.log"
+              done
+              test "$(grep -c 'POSITION_FIRST_RENDER_EXACT wave64=' "$RUNNER_TEMP/native/mesh-render.log")" -eq 8
+              test "$(grep -c 'POSITION_FIRST_TEXTURE_EXACT wave64=' "$RUNNER_TEMP/native/mesh-texture.log")" -eq 8
+              test "$(grep -c 'POSITION_FIRST_CLIP_EXACT wave64=' "$RUNNER_TEMP/native/mesh-clip.log")" -eq 18
+              ;;
             601)
               cargo test --locked --release -p victory-gpu --lib resolved_record_component_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/components.log"
               test "$(grep -c 'RESOLVED_COMPONENT .*oracle=exact' "$RUNNER_TEMP/native/components.log")" -eq 128
@@ -222,7 +279,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr-after.json"
+          for attempt in 1 2 3 4; do
+            if gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr-after.json.tmp"; then
+              mv "$RUNNER_TEMP/pr-after.json.tmp" "$RUNNER_TEMP/pr-after.json"
+              break
+            fi
+            test "$attempt" -lt 4 || exit 1
+            sleep "$((attempt * 15))"
+          done
           python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr-after.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['base']['sha']==os.environ['EXPECTED_BASE'] and p['state']=='open', 'stale revision: rediscover'"
       - name: Write qualified route identity
         if: success()
