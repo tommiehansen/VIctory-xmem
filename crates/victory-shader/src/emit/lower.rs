@@ -21375,7 +21375,7 @@ mod tests {
                         records[n*8+4..n*8+8].copy_from_slice(&tail);
                     }
                     records[16..18].copy_from_slice(&data);
-                    let mut views=vec![View::NullTexture; (2+RECORDS_CHUNKS) as usize];
+                    let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
                     views[0]=View::Buffer{data:&data,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
