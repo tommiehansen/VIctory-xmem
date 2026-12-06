@@ -1855,8 +1855,8 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
 }
 
 /// Private, read-only resource versions for CPU-only copied descriptors.
-    /// Each recording owns its own version; aliased guest addresses never
-    /// share a mutable device-local allocation across recordings.
+/// Live recordings never share a mutable device-local allocation.
+/// A retired version may be reused for the identical source span.
 pub(crate) struct NativeLocal {
     pub(crate) shadow: Arc<Shadow>,
     scratch: Mutex<(bool, Vec<u8>)>,
@@ -1864,7 +1864,30 @@ pub(crate) struct NativeLocal {
 }
 
 static NATIVE_LOCAL_RESERVED: AtomicU64 = AtomicU64::new(0);
-static NATIVE_LOCAL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static NATIVE_LOCAL_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const NATIVE_LOCAL_CAP: u64 = 64 << 20;
+const NATIVE_LOCAL_IDLE_CAP: u64 = 16 << 20;
+static NATIVE_LOCAL_POOL: Mutex<std::collections::VecDeque<Arc<NativeLocal>>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn native_local_idle(version: &Arc<NativeLocal>) -> bool {
+    // The recording owns a NativeLocal until its last submission retires.
+    // The card prelude can independently hold the Shadow until its fence.
+    Arc::strong_count(version) == 1 && Arc::strong_count(&version.shadow) == 1
+}
+
+fn native_local_trim(pool: &mut std::collections::VecDeque<Arc<NativeLocal>>, target: u64) {
+    let mut idle_bytes: u64 = pool.iter().filter(|v| native_local_idle(v)).map(|v| v.reserved).sum();
+    let mut i = 0;
+    while idle_bytes > target && i < pool.len() {
+        if native_local_idle(&pool[i]) {
+            if let Some(version) = pool.remove(i) {
+                idle_bytes -= version.reserved;
+                NATIVE_LOCAL_STATS[5].fetch_add(1, Ordering::Relaxed);
+            }
+        } else { i += 1; }
+    }
+}
 
 impl Drop for NativeLocal {
     fn drop(&mut self) {
@@ -1926,18 +1949,44 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
         || !crate::um::cpu_only_span(start,len) || crate::um::covers(start,len)
     { return None; }
     let size = len.next_multiple_of(64<<10);
-    // Hard cap on this experiment, in addition to the existing global
-    // two-sided allocation and live adapter budget checks.
-    reserve_card(&NATIVE_LOCAL_RESERVED,size,64<<20,|| {
-        let [budget,used,..] = host()?.video_memory()?;
-        if used.checked_add(size)? >= budget/100*95 { return None; }
+    let [budget, used, ..] = host()?.video_memory()?;
+    let limit = budget / 100 * 95;
+    let mut pool = NATIVE_LOCAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if used >= limit {
+        native_local_trim(&mut pool, 0);
+        return None;
+    }
+    // Only an exact source span with no recording or outstanding card
+    // prelude may reuse its private allocation. The deferred read still
+    // compares every source byte, including aliases and recycled addresses.
+    if let Some(i) = pool.iter().position(|v|
+        v.shadow.span() == (start, len) && native_local_idle(v))
+    {
+        let version = pool.remove(i)?;
+        pool.push_back(version.clone());
+        NATIVE_LOCAL_STATS[4].fetch_add(1, Ordering::Relaxed);
+        native_local_trim(&mut pool, NATIVE_LOCAL_IDLE_CAP);
+        return Some(version);
+    }
+    // Release idle allocations under pressure, but never evict a recording.
+    native_local_trim(&mut pool, NATIVE_LOCAL_IDLE_CAP);
+    if NATIVE_LOCAL_RESERVED.load(Ordering::Relaxed).checked_add(size)? > NATIVE_LOCAL_CAP
+        || used.checked_add(size)? >= limit
+    { native_local_trim(&mut pool, 0); }
+    // Re-query the live budget after eviction; the driver may not have
+    // accounted for freed memory yet. Conservative fallback in that case.
+    let [budget, used, ..] = host()?.video_memory()?;
+    if used.checked_add(size)? >= budget / 100 * 95 { return None; }
+    let version = reserve_card(&NATIVE_LOCAL_RESERVED, size, NATIVE_LOCAL_CAP, || {
         let shadow = two_sided(start,len,false)?;
         if !shadow.card.as_ref().is_some_and(|c| c.on_card) { return None; }
         // Initialize mapped memory before comparing even the first version.
         unsafe { std::ptr::write_bytes(shadow.data,0,len as usize); }
         NATIVE_LOCAL_STATS[0].fetch_add(1,Ordering::Relaxed);
         Some(Arc::new(NativeLocal {shadow,scratch:Mutex::new((false,vec![0;len as usize])),reserved:size}))
-    })
+    })?;
+    pool.push_back(version.clone());
+    Some(version)
 }
 
 #[cfg(test)]

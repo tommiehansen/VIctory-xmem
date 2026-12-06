@@ -436,6 +436,8 @@ pub(crate) struct NativeRawLease {
     heap: &'static HostHeap,
     slot: u32,
     count: u32,
+    _buffers: Vec<ID3D12Resource>,
+    _local_versions: Vec<std::sync::Arc<crate::shadow::NativeLocal>>,
 }
 
 impl NativeRawLease {
@@ -486,7 +488,9 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
     for (i,p) in prepared.iter().enumerate() {
         heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
     }
-    Some(NativeRawLease { heap, slot, count })
+    Some(NativeRawLease { heap, slot, count,
+        _buffers: prepared.iter().map(|p| p.buffer.clone()).collect(),
+        _local_versions: prepared.iter().filter_map(|p| p.local.clone()).collect() })
 }
 
 /// Validate the complete carried record, not just its tag or slot hint.
