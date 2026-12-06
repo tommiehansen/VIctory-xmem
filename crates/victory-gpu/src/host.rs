@@ -4527,20 +4527,30 @@ impl Host {
         // One write-watch asking for everything the submission refreshes:
         // per copy, the span of its refreshed ranges.
         {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+            let ranges:Vec<(usize,usize)>=if sparse_flush_enabled()||sparse_front_enabled(){
+                let mut touches=Vec::new();
+                for list in runs{
+                    for step in &list.deferred().copies{
+                        if let Step::Refresh(shadow,address,len)=step && shadow.asked_ahead(){
+                            touches.push((std::sync::Arc::as_ptr(shadow) as usize,*address,*address+*len));
+                        }
                     }
                 }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+                sparse_front_spans(touches.into_iter()).into_iter()
+                    .map(|(_,from,to)|(from,to)).collect()
+            }else{
+                let mut spans:ByCopy<(usize,usize)>=ByCopy::default();
+                for list in runs{
+                    for step in &list.deferred().copies{
+                        if let Step::Refresh(shadow,address,len)=step && shadow.asked_ahead(){
+                            let span=spans.entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((*address,*address+*len));
+                            *span=(span.0.min(*address),span.1.max(*address+*len));
+                        }
+                    }
+                }
+                spans.into_values().collect()
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[split::FIND].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -6870,9 +6880,13 @@ fn sparse_front_spans(steps:impl Iterator<Item=(usize,usize,usize)>)->Vec<(usize
     out
 }
 
-fn plan_front_spans(steps:impl Iterator<Item=(usize,usize,usize)>)->Vec<(usize,usize,usize)>{
+fn sparse_front_enabled()->bool{
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    if *ON.get_or_init(||std::env::var("VICTORY_SHADOW_SPARSE_FRONT").as_deref()==Ok("1")){
+    *ON.get_or_init(||std::env::var("VICTORY_SHADOW_SPARSE_FRONT").as_deref()==Ok("1"))
+}
+
+fn plan_front_spans(steps:impl Iterator<Item=(usize,usize,usize)>)->Vec<(usize,usize,usize)>{
+    if sparse_front_enabled(){
         sparse_front_spans(steps)
     }else{front_spans(steps)}
 }
