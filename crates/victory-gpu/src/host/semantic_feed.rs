@@ -314,6 +314,7 @@ fn dr15_submission_replay_exact() {
     let mut expected=vec![0x31u8;N];
     unsafe {std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,N);}
     let span=Span::new(base,N).unwrap();
+    send::DIRECT_CAPTURE_BYTES.store(0,Ordering::Relaxed);
     let shadow=if semantic {
         events::hooked();events::graphics_hooked();
         events::reserved(base,N,0,0x27,0);
@@ -386,6 +387,8 @@ fn dr15_submission_replay_exact() {
         if semantic {
             assert_eq!(send::STAGED_BYTES.swap(0,Ordering::Relaxed),bytes,
                 "initial fill and every announced byte in this bounded replay must use event-time upload memory");
+            assert_eq!(send::DIRECT_CAPTURE_BYTES.swap(0,Ordering::Relaxed),bytes,
+                "readable mapped event payloads must avoid kernel copies");
         }
         unsafe {
             assert!(host.device.GetDeviceRemovedReason().is_ok());

@@ -149,19 +149,51 @@ impl std::ops::Deref for CaptureBytes {
     }
 }
 
+// A mapped event is already its payload. Do not initialize a dummy
+// 64-byte CPU snapshot or carry both representations in each queue entry.
+enum Payload {
+    Cpu(CaptureBytes),
+    #[cfg(windows)]
+    Staged(crate::host::send::StagedCapture),
+}
+
 pub(crate) struct Capture {
     revision:u64,
     pub(crate) offset: usize,
-    pub(crate) bytes: CaptureBytes,
-    #[cfg(windows)]
-    pub(crate) staged: Option<crate::host::send::StagedCapture>,
+    payload:Payload,
 }
 
 impl Capture {
     pub(crate) fn len(&self)->usize {
-        #[cfg(windows)]
-        if let Some(s)=&self.staged {return s.len();}
-        self.bytes.len()
+        match &self.payload {
+            Payload::Cpu(bytes)=>bytes.len(),
+            #[cfg(windows)]
+            Payload::Staged(s)=>s.len(),
+        }
+    }
+
+    pub(crate) fn cpu_bytes(&self)->Option<&[u8]> {
+        match &self.payload {
+            Payload::Cpu(bytes)=>Some(bytes),
+            #[cfg(windows)]
+            Payload::Staged(_)=>None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn staged(&self)->Option<&crate::host::send::StagedCapture> {
+        match &self.payload {
+            Payload::Cpu(_)=>None,
+            Payload::Staged(s)=>Some(s),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn into_staged(self)->Option<crate::host::send::StagedCapture> {
+        match self.payload {
+            Payload::Cpu(_)=>None,
+            Payload::Staged(s)=>Some(s),
+        }
     }
 }
 
@@ -443,7 +475,7 @@ impl Graphics {
                 match arena.capture(base+a,n) {
                     Ok(Some(staged))=>{
                         self.pending.push_back(Capture{revision:self.revision,offset:a,
-                            bytes:CaptureBytes::Inline{len:0,data:[0;INLINE_CAPTURE]},staged:Some(staged)});
+                            payload:Payload::Staged(staged)});
                         self.pending_bytes+=n;
                         continue;
                     }
@@ -464,9 +496,7 @@ impl Graphics {
             if let Some(model)=&mut self.model {
                 model[a..b].copy_from_slice(&bytes);
             }
-            self.pending.push_back(Capture {revision:self.revision,offset:a,bytes,
-                #[cfg(windows)]
-                staged:None});
+            self.pending.push_back(Capture {revision:self.revision,offset:a,payload:Payload::Cpu(bytes)});
             self.pending_bytes+=n;
         }
         true
@@ -570,7 +600,7 @@ mod tests {
         g.reserve(s(100,256));g.cards_own(&[]);
         let p=g.begin(s(100,256),false,false,|_,b|{b.fill(0);true}).unwrap();
         let initial=g.take(&p).unwrap();
-        assert!(matches!(&initial.writes[0].bytes,CaptureBytes::Heap(_)));
+        assert!(matches!(&initial.writes[0].payload,Payload::Cpu(CaptureBytes::Heap(_))));
         for (i,n) in [1,63,64,65,129].into_iter().enumerate() {
             assert!(g.announced(s(100,n),|_,b| {
                 assert_eq!(b.len(),n);
@@ -581,9 +611,9 @@ mod tests {
         let c=g.take(&p).unwrap();
         assert_eq!(g.pending_bytes,0);
         for (i,(w,n)) in c.writes.iter().zip([1,63,64,65,129]).enumerate() {
-            assert_eq!(w.bytes.len(),n);
-            assert!(w.bytes.iter().all(|&b|b==i as u8+1));
-            assert_eq!(matches!(&w.bytes,CaptureBytes::Inline{..}),n<=INLINE_CAPTURE);
+            assert_eq!(w.len(),n);
+            assert!(w.cpu_bytes().unwrap().iter().all(|&b|b==i as u8+1));
+            assert_eq!(matches!(&w.payload,Payload::Cpu(CaptureBytes::Inline{..})),n<=INLINE_CAPTURE);
             if i>0 {assert!(w.revision>c.writes[i-1].revision);}
         }
     }
@@ -611,12 +641,12 @@ mod tests {
         assert!(g.take_at(&p,Some(Boundary::at(new.last+1))).is_err());
         let earlier=g.take_at(&p,Some(old)).unwrap();
         assert_eq!(earlier.writes.len(),2);
-        assert!(earlier.writes.iter().all(|w|w.bytes.iter().all(|&b|b==1)));
+        assert!(earlier.writes.iter().all(|w|w.cpu_bytes().unwrap().iter().all(|&b|b==1)));
         assert!(g.take_at(&p,Some(old)).unwrap().writes.is_empty());
         assert_eq!(g.pending_bytes,10);
         let captured=g.take_at(&p,Some(new)).unwrap();
         assert_eq!(captured.writes.len(),1);
-        assert_eq!(&*captured.writes[0].bytes,&[2;10]);
+        assert_eq!(captured.writes[0].cpu_bytes().unwrap(),&[2;10]);
         assert_eq!(g.pending_bytes,0);
         assert!(g.take_at(&p,Some(old)).is_err());
         g.note_boundary(new);g.note_boundary(old);g.note_boundary(old.merge(new));
@@ -681,7 +711,7 @@ mod tests {
             b.fill(7);true
         }).unwrap();
         let c=g.take(&p).unwrap();
-        assert_eq!(c.writes.iter().map(|w|(w.offset,w.bytes.len())).collect::<Vec<_>>(),[(0,30),(40,60)]);
+        assert_eq!(c.writes.iter().map(|w|(w.offset,w.len())).collect::<Vec<_>>(),[(0,30),(40,60)]);
         assert!(g.take(&p).unwrap().writes.is_empty());
     }
 
@@ -698,7 +728,7 @@ mod tests {
         let update=g.take(&p).unwrap();
         let mut actual=[99u8;100];
         for w in init.writes.into_iter().chain(update.writes) {
-            actual[w.offset..w.offset+w.bytes.len()].copy_from_slice(&w.bytes);
+            actual[w.offset..w.offset+w.len()].copy_from_slice(w.cpu_bytes().unwrap());
         }
         title[30..40].fill(99);
         assert_eq!(actual,title);

@@ -708,7 +708,7 @@ impl MappedUpload {
         for r in ranges {
             let w=&writes[r.source];
             let len=r.end-r.at;
-            let source=w.staged.clone();
+            let source=w.staged().cloned();
             let offset=if let Some(s)=&source {
                 if r.offset.checked_add(len)?>s.len {return None;}
                 s.offset.checked_add(r.offset)? as u64
@@ -723,7 +723,7 @@ impl MappedUpload {
         let fallback=if needed==0 {None}else{Some(memory(host,needed)?)};
         for (r,run) in ranges.iter().zip(&runs) {
             if run.source.is_none() {
-                let src=writes[r.source].bytes.get(r.offset..r.offset+run.len)?;
+                let src=writes[r.source].cpu_bytes()?.get(r.offset..r.offset+run.len)?;
                 let dest=fallback.as_ref()?;
                 // SAFETY: fallback pieces are exclusive, disjoint and sized.
                 unsafe {std::ptr::copy_nonoverlapping(src.as_ptr(),(dest.data+run.offset as usize) as *mut u8,run.len);}
@@ -902,7 +902,7 @@ impl EventUpload {
         let mut previous_end=0usize;
         let mut logical=0u64;
         let ordered=!captured.writes.is_empty() && captured.writes.iter().all(|w| {
-            let Some(staged)=&w.staged else{return false;};
+            let Some(staged)=w.staged() else{return false;};
             let Some(end)=w.offset.checked_add(staged.len) else{return false;};
             if staged.len==0 || w.offset<previous_end || end>proof.span.len()
                 || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b)
@@ -941,7 +941,7 @@ impl EventUpload {
             multiple=crate::semantic_ranges::final_ranges(ranges)?;
             &multiple
         };
-        if captured.writes.iter().any(|w|w.staged.is_some()) {
+        if captured.writes.iter().any(|w|w.staged().is_some()) {
             let mapped=MappedUpload::new(host,&captured.writes,final_ranges)?;
             STATS[0].fetch_add(mapped.bytes,Ordering::Relaxed);
             STATS[1].fetch_add(mapped.runs.len() as u64,Ordering::Relaxed);
@@ -966,7 +966,7 @@ impl EventUpload {
         let mut raw=runs.iter();let mut pair_at=at as usize;
         for r in final_ranges.iter() {
             let len=r.end-r.at;
-            let source=&captured.writes[r.source].bytes[r.offset..r.offset+len];
+            let source=captured.writes[r.source].cpu_bytes()?.get(r.offset..r.offset+len)?;
             if short_run(r) {
                 for (i,word) in source.chunks_exact(4).enumerate() {
                     let value=u32::from_le_bytes(word.try_into().ok()?);
@@ -1016,7 +1016,7 @@ impl EventUpload {
             EventData::Mapped(mapped)=>{unsafe {mapped.record(list,&self.dest);} true}
             EventData::Ordered(writes,_)=>{
                 for w in writes {
-                    let s=w.staged.as_ref().expect("validated mapped piece");
+                    let s=w.staged().expect("validated mapped piece");
                     // SAFETY: disjoint destinations, immutable mapped pieces
                     // and the same consumer-fence lifetime as MappedUpload.
                     unsafe {list.CopyBufferRegion(&self.dest,w.offset as u64,&s.memory.buffer,s.offset as u64,s.len as u64);}
@@ -1035,7 +1035,7 @@ impl EventUpload {
             EventData::Mapped(mapped)=>unsafe{mapped.finished()},
             EventData::Ordered(writes,_)=>{
                 for w in writes {
-                    let s=w.staged.expect("validated mapped piece");
+                    let s=w.into_staged().expect("validated mapped piece");
                     if let Ok(memory)=std::sync::Arc::try_unwrap(s.memory) {give_back(memory);}
                 }
             }
