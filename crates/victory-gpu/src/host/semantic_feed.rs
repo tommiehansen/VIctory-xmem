@@ -14,7 +14,8 @@ use std::sync::{Arc,Mutex,OnceLock};
 
 pub(crate) struct Replica {
     pub(crate) shadow:Arc<Shadow>,
-    identity:IUnknown,
+    // Canonical COM identity; the live ID3D12Resource keeps it valid.
+    identity:usize,
     diagnostic:bool,
     pub(crate) proof:HeapProof,
 }
@@ -40,7 +41,7 @@ pub(crate) unsafe fn admit(
     }
     // SAFETY: caller provides a live resource.
     if unsafe { buffer.GetDesc() }.Width < span.len() as u64 { return None; }
-    let identity=buffer.cast::<IUnknown>().ok()?;
+    let identity=buffer.cast::<IUnknown>().ok()?.as_raw() as usize;
     let proof=crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic)?;
     assert!(REPLICA.set(Replica{shadow:Arc::new(Shadow::semantic_replica(buffer,span)),identity,proof,diagnostic}).is_ok(),"semantic replica published twice");
     REPLICA.get()
@@ -88,7 +89,7 @@ pub(crate) fn reject_legacy_overlap(start:u64,len:u64) {
 pub(crate) fn admitted()->bool {REPLICA.get().is_some()}
 
 pub(crate) fn is_resource(object:&IUnknown)->bool {
-    REPLICA.get().is_some_and(|r|r.identity==*object)
+    REPLICA.get().is_some_and(|r|r.identity==object.as_raw() as usize)
 }
 
 pub(crate) fn diagnostic()->bool {

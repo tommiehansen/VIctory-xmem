@@ -4146,6 +4146,7 @@ impl Host {
     /// the last submission goes to their card side (a list of ours, run
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
+    #[cfg(test)]
     fn card_before(&self) -> Option<CardPlan> {
         self.card_before_events(semantic_feed::prepare(self))
     }
