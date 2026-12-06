@@ -7,8 +7,8 @@ python3 - "$PWD/mesa-build/src/amd/vulkan/libvulkan_radeon.so" "$out/icd.json" <
 import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
-for case in shifted multiply stride_cross page_cross missing; do
-  for arm in base disabled enabled; do
+for case in aligned cross missing; do
+  for arm in off base vector scalar combined reuse all; do
     stem="$out/$case-$arm"
     words="$(cat "$stem.words")"
     test "$words" -gt 0
@@ -21,7 +21,7 @@ for case in shifted multiply stride_cross page_cross missing; do
   done
   for wave in 32 64; do
     # Match pipeline layout across the two arms; an unused binding may disappear.
-    layout="$(python3 - "$out/$case-base-$wave.layout" "$out/$case-enabled-$wave.layout" "$out/$case-disabled-$wave.layout" <<'PY'
+    layout="$(python3 - "$out/$case-off-$wave.layout" "$out/$case-base-$wave.layout" "$out/$case-vector-$wave.layout" "$out/$case-scalar-$wave.layout" "$out/$case-combined-$wave.layout" "$out/$case-reuse-$wave.layout" "$out/$case-all-$wave.layout" <<'PY'
 import sys
 entries={}
 for path in sys.argv[1:]:
@@ -33,10 +33,9 @@ print(','.join(f'{s}:{b}:{k}:{n}' for (s,b),(k,n) in sorted(entries.items())))
 PY
 )"
     words="$(cat "$out/$case-base.words")"
-    test "$words" = "$(cat "$out/$case-enabled.words")"
-    test "$words" = "$(cat "$out/$case-disabled.words")"
+    for arm in off base vector scalar combined reuse all; do test "$words" = "$(cat "$out/$case-$arm.words")"; done
     for target in navi31 gfx1201 gfx1200; do
-      for arm in base disabled enabled; do
+      for arm in off base vector scalar combined reuse all; do
         stem="$out/$case-$arm"
         log="$stem-$target-$wave.log"
         env ACO_DESCRIPTOR_LAYOUT="$layout" LD_PRELOAD="$shim" AMDGPU_GPU_ID="$target" VK_DRIVER_FILES="$out/icd.json" MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats timeout 90 "$out/compile" "$stem-$wave.spv" "$words" "$wave" "${target^^}" 2>&1 | tee "$log"
@@ -55,6 +54,6 @@ for f in sorted(out.glob('*-*-*-*.log')):
     stats=dict(re.findall(r'^ACO_STAT (.+?) = (.+)$',txt,re.M))
     rows.append({'case':f.stem, 'compile_ok':'ACO_COMPILE_ONLY_OK' in txt, 'stats':stats})
 (out/'cluster351-pairs.json').write_text(json.dumps(rows,indent=2))
-for row in rows: print('CLUSTER351_ACO '+json.dumps(row))
-assert len(rows)==90 and all(row['compile_ok'] and row['stats'] for row in rows)
+for row in rows: print('SHADER_FAMILY_ACO '+json.dumps(row))
+assert len(rows)==126 and all(row['compile_ok'] and row['stats'] for row in rows)
 PY

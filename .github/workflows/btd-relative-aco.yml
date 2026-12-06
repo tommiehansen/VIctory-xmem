@@ -1,7 +1,7 @@
-name: Guest address cluster semantic and final AMD ISA
+name: Combined shader family mixed workload qualification
 on:
   push:
-    branches: ['prc/351-native-semantic-aco-20261206']
+    branches: ['prc/shader-family-validation-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -22,8 +22,8 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git 8c4e6633098326b94873f86140974306824b0cce 4fcb8769f47d316107f1b0125e0328ec84b284b8
-          for pair in base:8c4e6633098326b94873f86140974306824b0cce candidate:4fcb8769f47d316107f1b0125e0328ec84b284b8; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git 8c4e6633098326b94873f86140974306824b0cce c3c3f663743d0f71e29bad1c478f78ac86a3cb43 376aa905bd68c4fee3fc0ace6258f7ebf218512f 35bce50cb99965a69cedf9a5b275d948e58675b1
+          for pair in base:8c4e6633098326b94873f86140974306824b0cce vector:c3c3f663743d0f71e29bad1c478f78ac86a3cb43 scalar:376aa905bd68c4fee3fc0ace6258f7ebf218512f combined:35bce50cb99965a69cedf9a5b275d948e58675b1; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
@@ -31,11 +31,12 @@ jobs:
             cat tools/benchmark-suite/targeted-351/semantic.rs >> "$RUNNER_TEMP/$name/crates/victory-shader/src/emit/raw_load_tests.rs"
           done
           mkdir -p "$GITHUB_WORKSPACE/cluster-export"
-          for arm in base disabled enabled; do
-            if [[ "$arm" = base ]]; then tree=base; else tree=candidate; fi
-            (cd "$RUNNER_TEMP/$tree" && PRC_ARM="$arm" PRC_EXPORT="$GITHUB_WORKSPACE/cluster-export" cargo test --locked -p victory-shader --lib shifted_strided_saddr_directory_exact -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/export.txt"
+          for arm in off base vector scalar combined reuse all; do
+            tree="$arm"; reuse=0
+            case "$arm" in off) tree=base ;; reuse) tree=base; reuse=1 ;; all) tree=combined; reuse=1 ;; esac
+            (cd "$RUNNER_TEMP/$tree" && VICTORY_REUSE_GUEST_PAGES="$reuse" PRC_ARM="$arm" PRC_EXPORT="$GITHUB_WORKSPACE/cluster-export" cargo test --locked -p victory-shader --lib mixed_vector_scalar_directory_exact -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/export.txt"
           done
-          test "$(grep -c 'CLUSTER351_ACTIVATION case=' export.txt)" = 15
+          test "$(grep -c 'SHADER_FAMILY_ACTIVATION case=' export.txt)" = 21
       - uses: actions/upload-artifact@v4
         with:
           name: cluster351-export
@@ -46,11 +47,12 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          for arm in base disabled enabled; do
-            if [[ "$arm" = base ]]; then tree=base; else tree=candidate; fi
-            (cd "$RUNNER_TEMP/$tree" && PRC_ARM="$arm" cargo test --locked -p victory-shader --lib shifted_strided_saddr_directory_exact -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/semantic.txt"
+          for arm in off base vector scalar combined reuse all; do
+            tree="$arm"; reuse=0
+            case "$arm" in off) tree=base ;; reuse) tree=base; reuse=1 ;; all) tree=combined; reuse=1 ;; esac
+            (cd "$RUNNER_TEMP/$tree" && VICTORY_REUSE_GUEST_PAGES="$reuse" PRC_ARM="$arm" cargo test --locked -p victory-shader --lib mixed_vector_scalar_directory_exact -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/semantic.txt"
           done
-          test "$(grep -c 'CLUSTER351_EXACT case=' semantic.txt)" = 15
+          test "$(grep -c 'SHADER_FAMILY_EXACT case=' semantic.txt)" = 21
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -78,9 +80,9 @@ jobs:
           set -euo pipefail
           mkdir -p offline-export
           find compute-input -name '*.dxil' -o -name '*.words' | while read -r f; do cp "$f" offline-export/; done
-          test "$(find offline-export -name '*.dxil' | wc -l)" = 15
+          test "$(find offline-export -name '*.dxil' | wc -l)" = 21
           cp "$(find compute-input -name export.txt -print -quit)" offline-export/
-          printf '%s\n' '351 base=8c4e6633098326b94873f86140974306824b0cce candidate=4fcb8769f47d316107f1b0125e0328ec84b284b8' > offline-export/production-revision.txt
+          printf '%s\n' 'mixed base=8c4e6633098326b94873f86140974306824b0cce vector=c3c3f663743d0f71e29bad1c478f78ac86a3cb43 scalar=376aa905bd68c4fee3fc0ace6258f7ebf218512f combined=35bce50cb99965a69cedf9a5b275d948e58675b1' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
