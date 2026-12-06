@@ -1,4 +1,4 @@
-name: 313 covering index WARP lifecycle
+name: 313 compact covering index WARP lifecycle
 on:
   push:
     branches: [dev/313-covering-warp-20261206]
@@ -16,8 +16,8 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 eb42245da524d10c33fcab7ea1523f6654c103c1
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:eb42245da524d10c33fcab7ea1523f6654c103c1; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 c2207d846dbfd38979cc19740fd9c5fde6d188de
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:c2207d846dbfd38979cc19740fd9c5fde6d188de; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
@@ -75,7 +75,6 @@ jobs:
       - shell: bash
         run: |
           cd "$RUNNER_TEMP/candidate"
-          cargo test --locked --release -p victory-gpu --lib stream_covering_index -- --nocapture
           cargo test --locked --release -p victory-gpu --lib stream_covering_index -- --nocapture
           cargo test --locked --release -p victory-gpu --lib the_due_index_matches_a_walk_of_every_slot -- --nocapture
           cargo test --locked --release -p victory-gpu --lib the_texture_queue_serves -- --nocapture
