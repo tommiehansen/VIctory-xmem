@@ -630,12 +630,30 @@ fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
 {
     if !victory_shader::emit::records_carry_ranges() { return None; }
     let words = read_native_record(handle)?;
-    let view = crate::descriptor::view_of(words[1], words[2])?;
-    let (start, len) = native_raw_range(words, &view, kind)?;
+    // Inline constants and append-only placed shapes cannot change identity
+    // under identical record words. A hit can reuse the previously resolved
+    // range without reconstructing the shape or acquiring the views lock.
+    // Recycled table entries retain their original generation/view checks.
+    let (start, len, view) = if let Some((start, len)) =
+        crate::descriptor::native_immutable_raw_candidate(words, kind)
+    {
+        use victory_shader::ResourceType;
+        let (start, len) = match kind {
+            ResourceType::Cbv => native_cbv_record_range(words, start, len)?,
+            ResourceType::Srv => native_record_range(words, start, u64::from(len))?,
+            _ => return None,
+        };
+        (start, len, None)
+    } else {
+        let view = crate::descriptor::view_of(words[1], words[2])?;
+        let (start, len) = native_raw_range(words, &view, kind)?;
+        (start, len, Some(view))
+    };
     let (buffer, offset) = mirror(start, u64::from(len))?;
     if offset % 16 != 0 || offset.checked_add(u64::from(len)).is_none()
         || read_native_record(handle)? != words
-        || crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(&view)
+        || view.as_ref().is_some_and(|v|
+            crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(v))
     { return None; }
     Some(NativeRawKey { handle, words, buffer, offset, len })
 }
@@ -724,6 +742,20 @@ mod native_record_tests {
                         |_, len| (len == u64::from(p.len)).then_some((p.buffer.as_raw() as usize, p.offset)))
                         .expect("exact record proof")
                 };
+                // The exact placed shape is immutable, but the record can
+                // still be rewritten while resolving its current mirror.
+                let p = &prepared[0];
+                assert!(crate::descriptor::native_immutable_raw_candidate(p.words,
+                    victory_shader::ResourceType::Srv).is_some());
+                assert!(native_raw_proof_with(p.handle, victory_shader::ResourceType::Cbv,
+                    |_, _| panic!("wrong kind reached mirror")).is_none());
+                let mut changed = p.words;
+                changed[7] ^= 1;
+                assert!(native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv, |_, _| {
+                    crate::descriptor::put_record_range(p.handle, changed[4..].try_into().unwrap());
+                    Some((p.buffer.as_raw() as usize, p.offset))
+                }).is_none());
+                crate::descriptor::put_record_range(p.handle, p.words[4..].try_into().unwrap());
                 let original = prepared[..3].iter().map(proof).collect::<Vec<_>>();
                 assert_eq!(list.prepare_native_raw_keys(original, true, |_, _| panic!("warm group resolved again")).unwrap(), first);
                 let keys = prepared[1..4].iter().map(proof).collect::<Vec<_>>();
