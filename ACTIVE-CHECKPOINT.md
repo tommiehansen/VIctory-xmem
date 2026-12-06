@@ -32,14 +32,14 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
  
 ## PR 50/40/10 — next
 - Frame 50%: P0 #608 still Ready; return Draft and diagnose/fix now. P1 #356 actual pressure telemetry, no AMD UM reopening. Card Fill 39c3310 CI47714699393 passes tests, disjoint32 +2.44%; fix/park, actual card gate. Card Span CI47715011232 pending. Direct Regions placement, Snapshot connector block remain. Adjacent reuse parked.
-- ABI/shader 40%: Mutation 7adee5f CI47714509743 exact dispatch/readback PASS; unchanged/mutated/mixed/nonadmitted -70.27/+2.84/-25.69/-6.88%; fix mutation regression. #574 CI47714971246 E0596 validator not mutable, ACO skipped; fix export and qualify 3 modes. Census eee1d5d passed, await Dev handoff. Root batching/color parked; Native Projection, Root Table elapsed, #582 mappings, ordinary depth remain.
+- ABI/shader 40%: Mutation 7adee5f CI47714509743 exact dispatch/readback PASS; unchanged/mutated/mixed/nonadmitted -70.27/+2.84/-25.69/-6.88%; fix mutation regression. #574 CI47714971246 E0596 validator not mutable, ACO skipped; fix export and qualify 3 modes. Census eee1d5d and #467 9d76dc7 handed off. Root batching/color parked; Native Projection, Root Table elapsed, #582 mappings, ordinary depth, Shadow Input d93a89b remain.
 - Delivery 10%: #717 verified; no repeated qualification. #586 document external evidence, Draft. #574 update existing PR and notify Milkhaus-tech only after verified benefit. External follow-ups ledger dd949b8. Resume 0d7d819. PR-FORMAT.md; HWRT/DR XV/#313 excluded.
 
 ## Dev 50/35/15 — next
-- 5eff04f: previous handoffs complete. #574 core 3de9384 CI47714292458 PASS/handed off; census eee1d5d CI47714718938 PASS, hand off. PR owns core qualification/update/tester notification. 80/15/5; HWRT/DR XV/#313 excluded.
-- ABI: resume independent high-impact render/dispatch savings; exact identities/mutation/lifetime, no new caches. Minimal dependency maps, no duplicate CI.
-- Ownership: resume whole-transfer/wait elimination with ownership proof and fallback; no unsafe aliases/writer reuse.
-- Shader 15%: finish #574 census (recorded, not executed counts); no new core edits during PR qualification. Then #467 activation census (merged, 109426 unchanged pipelines); coordinate existing PR shader work. Credible new benefit only.
+- e420b46: #574 census eee1d5d, Shadow Input d93a89b CI47715493780, #467 census 9d76dc7 CI47715806545 PASS/handed off. Placed snapshot fd3c251 CI47716132878 pending; verify then hand off. PR owns qualification. 80/15/5; HWRT/DR XV/#313 excluded.
+- ABI: independent high-impact render/dispatch savings beyond IA; exact identities/mutation/lifetime, no new caches or duplicate CI.
+- Ownership: whole transfers/waits with ownership proof. Placed snapshot: verify submission, mutation/alias/resubmit/lifetime and fallback; no reuse across writers. Target automatic safe admission.
+- Shader 15%: #467 corpus census PR-owned; no widened proof without evidence. No overlap #574 or combined shader qualification. Credible independent wins; unused to ABI.
 
 ## Outstanding evidence (not hardware-only promotion blockers)
 Actual title activation, integrated frame acceleration and physical AMD elapsed remain unproven for new candidates. Preserve scoped #692 evidence and prior negatives; no static ISA/WARP to FPS inference. Target 16.67ms frame budget. 
