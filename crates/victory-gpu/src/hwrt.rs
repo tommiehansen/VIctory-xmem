@@ -4337,8 +4337,7 @@ impl<T: Clone> Ledger<T> {
     fn catch_up(&mut self, seq: u64) {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
-        let due: Vec<_> = self.frees.drain(..n).collect();
-        for (_, spans) in due {
+        for (_, spans) in self.frees.drain(..n) {
             let mut blas = false;
             self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
             if blas {
@@ -6391,6 +6390,42 @@ fn root_pipeline(
     }
 }
 
+fn remap_command_signature(device: &ID3D12Device, remap_root: &ID3D12RootSignature) -> windows::core::Result<ID3D12CommandSignature> {
+            let args = [
+                D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 2 },
+                    },
+                },
+                D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                            RootParameterIndex: 0,
+                            DestOffsetIn32BitValues: 1,
+                            Num32BitValuesToSet: 1,
+                        },
+                    },
+                },
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+            ];
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: REMAP_ARGS as u32,
+                NumArgumentDescs: args.len() as u32,
+                pArgumentDescs: args.as_ptr(),
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a description of three arguments of `remap_root`'s.
+            unsafe { device.CreateCommandSignature(&desc, remap_root, &mut sig) }
+                .inspect_err(|e| {
+                    tracing::error!(error = %e, "hwrt: the remap's indirect command is refused by the host card's driver")
+                })?;
+            sig.ok_or_else(windows::core::Error::empty)
+}
+
+
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
@@ -6442,40 +6477,7 @@ impl HwRtManager {
             info.ResultDataMaxSizeInBytes.max(4096).next_power_of_two()
         };
         // The remap's indirect command: the table, its mask, the dispatch.
-        let remap_sig = {
-            let args = [
-                D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
-                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                        ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 2 },
-                    },
-                },
-                D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                        Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
-                            RootParameterIndex: 0,
-                            DestOffsetIn32BitValues: 1,
-                            Num32BitValuesToSet: 1,
-                        },
-                    },
-                },
-                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
-            ];
-            let desc = D3D12_COMMAND_SIGNATURE_DESC {
-                ByteStride: REMAP_ARGS as u32,
-                NumArgumentDescs: args.len() as u32,
-                pArgumentDescs: args.as_ptr(),
-                NodeMask: 0,
-            };
-            let mut sig: Option<ID3D12CommandSignature> = None;
-            // SAFETY: a description of three arguments of `remap_root`'s.
-            unsafe { device.CreateCommandSignature(&desc, &remap_root, &mut sig) }
-                .inspect_err(|e| {
-                    tracing::error!(error = %e, "hwrt: the remap's indirect command is refused by the host card's driver")
-                })?;
-            sig.ok_or_else(windows::core::Error::empty)?
-        };
+        let remap_sig = remap_command_signature(device, &remap_root)?;
         let zero_table = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 4096 * 16, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         // SAFETY: an upload buffer of 64 KiB, zeroed once.
         unsafe {
@@ -7949,7 +7951,7 @@ impl HwRtManager {
             } else {
                 let mut new_refs = None;
                 if cached.needs_cpu_rebuild(ledger.version) {
-                    let mut hosts = Vec::new();
+                    let mut hosts = Vec::with_capacity(cached.live_count_hint());
                     let named = cached.build_entries_from_live(|live| {
                         let mut unmade = 0;
                         ledger.map.visit(|&c_va, entry| {
@@ -10870,6 +10872,151 @@ mod tests {
 
     /// Every live BLAS is in the table at its sizing (load at most a half),
     /// none masked: what is there is found, what is not is not.
+
+    // Actual remap compute/indirect submission with real upload resources;
+    // this fixture intentionally does not claim DXR ray-hit coverage.
+    #[test]
+    #[ignore = "isolated WARP or physical remap submission lifecycle"]
+    fn prc_hwrt_remap_indirect_lifecycle() {
+        let h = host().expect("requested host");
+        let device = &h.device;
+        let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1")).expect("remap compiler");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code).unwrap() };
+        let pso = root_pipeline(device, &code, &root).unwrap();
+        let sig = remap_command_signature(device, &root).unwrap();
+        let n = 256usize;
+        let bytes = (n * 64) as u64;
+        let (source, source_ptr) = h.upload_buffer(bytes).unwrap();
+        let (zeros, zeros_ptr) = h.upload_buffer(256).unwrap();
+        unsafe { std::ptr::write_bytes(zeros_ptr, 0, 256); }
+        let dst = create_default_buffer(device, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
+        let stats = create_default_buffer(device, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        let read = h.read_back_buffer(bytes).unwrap();
+        let counters = h.read_back_buffer(256).unwrap();
+        let physical = std::env::var("VICTORY_D3D12_WARP").as_deref() != Ok("1");
+        println!("HWRT_REMAP_ADAPTER requested_physical={physical} tier={}", raytracing_tier(device).0);
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
+            for (pos,reuse) in order.into_iter().enumerate() {
+                let mut ledger = Ledger::<u64>::new();
+                ledger.map = AddressMap::new(reuse);
+                let mut oracle = std::collections::BTreeMap::new();
+                let mut cache = remap::TableCache::<ID3D12Resource,Vec<u64>>::default();
+                let mut run = remap::RemapRun::default();
+                let (args, args_ptr) = h.upload_buffer(REMAP_ARGS).unwrap();
+                unsafe { args_ptr.add(12).cast::<[u32;3]>().write_unaligned([4,1,1]); }
+                let list = h.new_list().unwrap();
+                let l = list4(&list).expect("command list4");
+                unsafe {
+                    l.CopyBufferRegion(&stats, 0, &zeros, 0, 256);
+                    l.ResourceBarrier(&[crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    l.SetComputeRootSignature(&root);
+                    l.SetPipelineState(&pso);
+                    l.SetComputeRoot32BitConstants(0,4,[n as u32,0,0,4].as_ptr().cast(),0);
+                    l.SetComputeRootShaderResourceView(1,source.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(3,dst.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(4,stats.GetGPUVirtualAddress());
+                    l.ExecuteIndirect(&sig,1,&args,0,None::<&ID3D12Resource>,0);
+                    l.ResourceBarrier(&[
+                        crate::host::transition(&dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        crate::host::transition(&stats,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                    l.CopyBufferRegion(&read,0,&dst,0,bytes);
+                    l.CopyBufferRegion(&counters,0,&stats,0,256);
+                    l.ResourceBarrier(&[
+                        crate::host::transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::host::transition(&stats,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                }
+                list.close();
+                let mut prepare_ns=0u128;
+                let mut submit_ns=0u128;
+                for generation in 1..=16u64 {
+                    let started=std::time::Instant::now();
+                    if generation==1 {
+                        for i in 1..=1024u64 {
+                            let key=i*256;
+                            let value=0x10000000+i*512;
+                            ledger.put(key,Placed::new(i,value,true,0,Vec::new()));
+                            oracle.insert(key,value);
+                        }
+                    } else if generation%4==0 {
+                        let lo=(generation*7)*256;
+                        let hi=lo+4096;
+                        ledger.free(generation,lo,hi);
+                        ledger.catch_up(generation+1);
+                        oracle.retain(|&key,_| key<lo||key>=hi);
+                        let value=0x20000000+generation*512;
+                        ledger.put(lo,Placed::new(2048+generation,value,true,0,Vec::new()));
+                        oracle.insert(lo,value);
+                    }
+                    let mut expected=Vec::with_capacity(n*16);
+                    let mut found=0u32;
+                    let mut missing=0u32;
+                    let mut missing_keys=Vec::new();
+                    for i in 0..n {
+                        let key=if i%17==0 {0} else if i%19==0 {0x40000000+(i as u64)*256} else {((i*3+generation as usize)%1024+1) as u64*256};
+                        let mut words=[0u32;16];
+                        for k in 0..14 {words[k]=(generation as u32).wrapping_mul(37).wrapping_add((i*16+k) as u32);}
+                        words[12]|=0xff000000;
+                        words[14]=key as u32;
+                        words[15]=(key>>32) as u32;
+                        unsafe {std::ptr::copy_nonoverlapping(words.as_ptr(),source_ptr.cast::<u32>().add(i*16),16);}
+                        if key!=0 {
+                            if let Some(&v)=oracle.get(&key) {
+                                found+=1;words[14]=v as u32;words[15]=(v>>32) as u32;
+                            } else {
+                                missing+=1;missing_keys.push(key);words[12]&=0xffffff;words[14]=0;words[15]=0;
+                            }
+                        }
+                        expected.extend(words);
+                    }
+                    let table=cache.prepare_remap(ledger.version,reuse,
+                        |buf| {
+                            let mut refs=Vec::with_capacity(oracle.len());
+                            for (key,p) in ledger.placed_blases() {buf.push((key,p.host));refs.push(p.host);}
+                            (refs,0)
+                        },
+                        |named,refs| named.iter().map(|&i|refs[i]).collect(),
+                        |entries| {
+                            let size=std::mem::size_of_val(entries) as u64;
+                            let (buffer,ptr)=h.upload_buffer(size)?;
+                            unsafe {std::ptr::copy_nonoverlapping(entries.as_ptr().cast::<u8>(),ptr,size as usize);}
+                            let va=unsafe {buffer.GetGPUVirtualAddress()};
+                            Some((buffer,va,size))
+                        },drop,drop).expect("remap upload");
+                    let bound=run.bind_no_wait(table,generation,generation-1,
+                        |va,mask| unsafe {args_ptr.cast::<u64>().write_unaligned(va);args_ptr.add(8).cast::<u32>().write_unaligned(mask);},
+                        drop,drop,drop);
+                    assert!(!bound.prior_in_flight && !bound.same_sub_conflict);
+                    prepare_ns+=started.elapsed().as_nanos();
+                    let started=std::time::Instant::now();
+                    h.execute(&[&list]);
+                    submit_ns+=started.elapsed().as_nanos();
+                    unsafe {
+                        let mut ptr=std::ptr::null_mut();
+                        read.Map(0,None,Some(&mut ptr)).unwrap();
+                        assert_eq!(std::slice::from_raw_parts(ptr.cast::<u32>(),n*16),expected);
+                        read.Unmap(0,None);
+                        counters.Map(0,None,Some(&mut ptr)).unwrap();
+                        let got=std::slice::from_raw_parts(ptr.cast::<u32>(),4);
+                        assert_eq!(&got[..2],&[found,missing]);
+                        if missing!=0 {assert!(missing_keys.contains(&(u64::from(got[2])|(u64::from(got[3])<<32))));}
+                        counters.Unmap(0,None);
+                    }
+                }
+                let stats=cache.stats;
+                let t=std::time::Instant::now();
+                drop(run);drop(cache);drop(list);drop(args);
+                let retire_ns=t.elapsed().as_nanos();
+                assert_eq!(stats.snapshot_hits,if reuse {11}else{0});
+                println!("HWRT_REMAP_LIFECYCLE block={block} pos={pos} reuse={} submissions=16 words={} hits={} allocations={} copied_bytes={} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",u32::from(reuse),16*n*16,stats.snapshot_hits,stats.upload_allocs,stats.copied_bytes);
+            }
+        }
+    }
+
     #[test]
     fn every_live_blas_is_found_in_the_remap_table() {
         let live: Vec<(u64, u64)> = (1..=3000u64).map(|k| (k * 0x1_0000, 0xA000_0000 + k * 0x100)).collect();

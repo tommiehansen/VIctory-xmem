@@ -241,6 +241,10 @@ impl<P, R> TableCache<P, R> {
         None
     }
 
+    pub(super) fn live_count_hint(&self) -> usize {
+        self.scratch_live.len().min(SCRATCH_KEEP_MAX_SLOTS)
+    }
+
     /// Whether the CPU table needs to be rebuilt from the ledger.
     pub(super) fn needs_cpu_rebuild(&self, version: u64) -> bool {
         !self.complete || self.version != version || self.refs.is_none()
@@ -310,7 +314,7 @@ impl<P, R> TableCache<P, R> {
         self.stats.upload_allocs += 1;
 
         let refs = Arc::clone(self.refs.as_ref()?);
-        if reuse_snapshots {
+        if reuse_snapshots && self.complete && bucket <= REMAP_SNAPSHOT_MAX_BYTES {
             let snap = Arc::new(Snapshot {
                 version,
                 cap,
@@ -319,13 +323,7 @@ impl<P, R> TableCache<P, R> {
                 piece,
                 refs,
             });
-            // Incomplete mappings (with unmade BLASes) or oversized snapshots are
-            // returned for the current remap without pinning in `TableCache`.
-            if self.complete && bucket <= REMAP_SNAPSHOT_MAX_BYTES {
-                if let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap)) {
-                    retire_snapshot(old_snap);
-                }
-            } else if let Some(old_snap) = self.snapshot.take() {
+            if let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap)) {
                 retire_snapshot(old_snap);
             }
             Some(RemapUse::Shared(snap))
@@ -906,6 +904,7 @@ mod tests {
             .unwrap();
         assert_eq!(cache.snapshot_bytes(), 0);
         assert_eq!(cache.stats.snapshot_hits, 0);
+        assert!(matches!(&u1, RemapUse::Owned { .. }));
         drop(u1);
 
         // Even with the SAME ledger version (10), next call must rebuild and now sees the made BLAS.
@@ -1346,6 +1345,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cache.snapshot_bytes(), 0);
+        assert!(matches!(&used, RemapUse::Owned { .. }));
         drop(used);
     }
 
