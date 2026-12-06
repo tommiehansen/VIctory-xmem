@@ -1151,3 +1151,7 @@ All earlier tracks (33 original, Phase 13 six, consolidated A/B/C, DR VII/IX and
 
 ### Follow-up: inline span AMD ISA completed
 CI 47599381996 passed; artifact 15965949537. 216 actual ACO compilations, 72 matched comparisons per candidate (three modes, same fixtures). Full-span reproduces prior result. Inline span: GFX1200/1201 201.9167 -> 256.75 instructions (+27.16%); GFX1100 201.875 -> 255.6667 (+26.65%). All 72 static instruction comparisons regress; VMEM unchanged, SMEM 7.33 ->9.33, SALU 139.75 ->177.42, no register allocation changes. Compiler inverse-throughput estimate wins 24/72, mean 9648 ->9752; no physical execution. Avoiding slot saturation does not justify this lowering's static cost. Keep opt-in; no PR promotion. Preserve artifacts and revisit only with materially different lowering or dynamic evidence.
+
+
+### BTD continuation — 2026-12-06 — mesh profiler release configuration repair
+CI 47599452393 failed after the diagnostics build and slot test passed: non-diagnostics build E0433 at host.rs:3727, unconditional `rtstamps::mesh_line()` references a diagnostics-only module. BTD branch btd/dr7-mesh-cost-profile-20261206 commit 21ff79b378836969c5f7b4ebb9b6c3c5cf2f2ed1 gates the call with the same diagnostics feature as the module. Await fresh CI; lifecycle test not yet proven. Do not repeat known Linux baseline audit. Preserve all earlier tracks and handovers; no PRC modifications.
