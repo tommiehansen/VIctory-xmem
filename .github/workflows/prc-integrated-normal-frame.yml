@@ -89,6 +89,15 @@ jobs:
           for depth in 0 1 2 3 4; do
             test "$(grep -c "PRC_HWRT_ADAPTIVE .*depth=$depth slots=4 .*oracle=exact" paired.log)" = 16
           done
+      - name: Direct scratch preparation exactness and paired cost
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euxo pipefail
+          cargo test --locked --release -p victory-gpu --lib placed_upload_only_exact -- --ignored --nocapture --test-threads=1 | tee placed-prep.log
+          test "$(grep -c DR14_PLACED_UPLOAD_EXACT placed-prep.log)" -eq 2
+          test "$(grep -c PRC_PLACED_PREP placed-prep.log)" -eq 16
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -112,3 +121,4 @@ jobs:
             abi-sample.log
             abi-texture-pair.log
             combined-texture.log
+            placed-prep.log
