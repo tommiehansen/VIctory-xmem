@@ -604,6 +604,7 @@ pub(crate) struct EventStaging {
     memory: std::sync::Arc<Memory>,
     used: usize,
     exhausted: bool,
+    direct_read: bool,
 }
 
 #[derive(Clone)]
@@ -630,7 +631,9 @@ impl EventStaging {
     }
 
     fn reserve_size(host:&Host,size:u64)->Option<Self> {
-        Some(Self{memory:std::sync::Arc::new(memory(host,size)?),used:0,exhausted:false})
+        // Install the existing fault handler before entering the registry.
+        let direct_read=crate::safecopy::on();
+        Some(Self{memory:std::sync::Arc::new(memory(host,size)?),used:0,exhausted:false,direct_read})
     }
 
     pub(crate) fn exhausted(&self)->bool { self.exhausted }
@@ -660,16 +663,26 @@ impl EventStaging {
         let Some(offset)=self.cut_offset(len) else {return Ok(None);};
         let end=offset.checked_add(len).ok_or(())?;
         let dst=self.memory.data.checked_add(offset).ok_or(())?;
-        let mut done=0usize;
         // SAFETY: this append-only piece is not exposed yet, disjoint from
-        // earlier captures and live GPU reads. The kernel reports faults.
-        // No Rust reference to possibly uninitialized mapped bytes is formed.
-        if unsafe {ReadProcessMemory(GetCurrentProcess(),src as *const _,dst as *mut _,len,&mut done)}==0
-            || done!=len {return Err(());}
+        // earlier captures and live GPU reads. The dedicated failure exit
+        // does not acquire mapping/guard locks; sfence publishes WC writes.
+        // On fault or unavailable handler retry the *entire* exact kernel
+        // read, never publish a partially copied or zero-filled range.
+        let direct=self.direct_read && unsafe{crate::safecopy::copy_event(dst as *mut u8,src as *const u8,len)};
+        if !direct {
+            let mut done=0usize;
+            if unsafe {ReadProcessMemory(GetCurrentProcess(),src as *const _,dst as *mut _,len,&mut done)}==0
+                || done!=len {return Err(());}
+        }
+        #[cfg(test)]
+        if direct {DIRECT_CAPTURE_BYTES.fetch_add(len as u64,Ordering::Relaxed);}
         self.used=end;
         Ok(Some(StagedCapture{memory:self.memory.clone(),offset,len}))
     }
 }
+
+#[cfg(test)]
+pub(super) static DIRECT_CAPTURE_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 pub(super) static STAGED_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
@@ -1041,6 +1054,22 @@ fn dr15_event_upload_warp_exact() {
     // the last external owner is released, it can reuse the same storage.
     // These are unsubmitted pieces; submitted pieces use the fence path.
     let mut arena=EventStaging::reserve(host).unwrap();
+    assert!(arena.direct_read,"native fault handler installed");
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+    let hole=unsafe{VirtualAlloc(std::ptr::null(),8192,MEM_RESERVE,PAGE_READWRITE)};
+    assert!(!hole.is_null());
+    assert_eq!(unsafe{VirtualAlloc(hole,4096,MEM_COMMIT,PAGE_READWRITE)},hole);
+    unsafe{std::ptr::write_bytes(hole.cast::<u8>(),0x71,4096);}
+    let before=arena.used;
+    // A cross-page partial read must not publish or advance the arena.
+    assert!(arena.capture(hole as usize,8192).is_err());
+    assert_eq!(arena.used,before);
+    let direct_before=DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed);
+    let exact=arena.capture(hole as usize,4096).unwrap().unwrap();
+    assert_eq!(DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed)-direct_before,4096);
+    drop(exact);
+    assert_ne!(unsafe{VirtualFree(hole,0,MEM_RELEASE)},0);
+    arena.used=0;
     let size=arena.memory.size as usize;
     let source=vec![0x6au8;size];
     let held=arena.capture(source.as_ptr() as usize,size).unwrap().unwrap();

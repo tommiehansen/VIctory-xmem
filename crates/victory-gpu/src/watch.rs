@@ -3013,7 +3013,9 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-pub(crate) fn install() {
+pub(crate) fn install() {let _=try_install();}
+
+pub(crate) fn try_install()->bool {
     use windows_sys::Win32::Foundation::{
         EXCEPTION_ACCESS_VIOLATION, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION,
     };
@@ -3027,6 +3029,16 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // An event capture holds the ownership lock. Like Larp copy_known,
+        // fail directly instead of entering lazy materialization/guard lock
+        // paths. Preserve the guard bit as for the ordinary safe copier.
+        if let Some(exit)=crate::safecopy::event_failure(r.ExceptionAddress as usize) {
+            if r.ExceptionCode==STATUS_GUARD_PAGE_VIOLATION {
+                rearm_guard((r.NumberParameters>=2).then(||r.ExceptionInformation[1]));
+            }
+            unsafe {(*(*info).ContextRecord).Rip=exit as u64;}
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && crate::um::lazy::pending(r.ExceptionInformation[1])
@@ -3126,11 +3138,11 @@ pub(crate) fn install() {
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler only touches our guard state and protections.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_write));
-    });
+    *INSTALLED.get_or_init(|| unsafe {
+        !AddVectoredExceptionHandler(1, Some(on_write)).is_null()
+    })
 }
 
 /// Sets the guard flag again on the page holding `at` (the address the fault

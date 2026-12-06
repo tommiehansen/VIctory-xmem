@@ -40,6 +40,33 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    // Larp a02f9164 copy_known: the mapped source either reads exactly or
+    // fails; unlike the ordinary copier it must not materialize lazy
+    // pages or take guard locks while the event registry is held.
+    ".globl victory_event_copy",
+    ".globl victory_event_copy_at",
+    ".globl victory_event_copy_after",
+    ".globl victory_event_copy_failed",
+    "victory_event_copy:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "victory_event_copy_at:",
+    "rep movsb",
+    "victory_event_copy_after:",
+    "sfence",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_event_copy_failed:",
+    "sfence",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
     ".globl victory_wc_lines",
     ".globl victory_wc_at",
     ".globl victory_wc_after",
@@ -107,6 +134,10 @@ std::arch::global_asm!(
 
 unsafe extern "system" {
     fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_event_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_event_copy_at();
+    fn victory_event_copy_after();
+    fn victory_event_copy_failed();
     fn victory_wc_lines(dst: *mut u8, src: *const u8, lines: usize) -> u32;
     fn victory_wc_at();
     fn victory_wc_after();
@@ -122,10 +153,23 @@ unsafe extern "system" {
 /// Whether copies are made here and not by the kernel.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::watch::install();
-        true
-    })
+    *ON.get_or_init(crate::watch::try_install)
+}
+
+/// Exact mapped event capture, adapted from Larp's copy_known. The caller
+/// must have installed the handler outside the event/ownership lock.
+/// Does not materialize lazy pages or read through alternate mappings.
+/// On failure, a partial destination is never a published capture.
+/// # Safety
+/// Destination is valid, exclusively owned mapped memory of len bytes;
+/// no Rust reference covers it. Source is a title-announced range.
+pub(crate) unsafe fn copy_event(dst:*mut u8,src:*const u8,len:usize)->bool {
+    unsafe {victory_event_copy(dst,src,len)!=0}
+}
+
+pub(crate) fn event_failure(at:usize)->Option<usize> {
+    (victory_event_copy_at as *const () as usize..victory_event_copy_after as *const () as usize)
+        .contains(&at).then_some(victory_event_copy_failed as *const () as usize)
 }
 
 /// Copies `len` bytes. False if a page of the source cannot be read or one
