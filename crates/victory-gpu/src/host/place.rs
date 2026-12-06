@@ -216,6 +216,9 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
+    // Mandy #151: GPU-owned heap bytes are not in title memory. The
+    // exact semantic replica is the source, not a CPU scratch snapshot.
+    if let Some(replica)=super::semantic_feed::lookup(src as u64,len as u64) {return Some(replica);}
     if crate::um::placeable(src as u64, len as u64)
         && let Some(placed) = crate::shadow::find(src as u64, len as u64).filter(|s| s.in_place())
     {
@@ -231,14 +234,25 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let placed = crate::um::placeable(dst as u64, len as u64)
-            .then(|| crate::shadow::find(dst as u64, len as u64).filter(|s| s.in_place()))
-            .flatten();
-        let Some(to) = placed.or_else(|| crate::shadow::peek(dst as u64, len as u64)) else {
+        let semantic=super::semantic_feed::lookup(dst as u64,len as u64);
+        let source_gpu_only=super::semantic_feed::gpu_owned_source(src,len);
+        let placed=if semantic.is_some(){semantic}else{
+            crate::um::placeable(dst as u64,len as u64)
+                .then(||crate::shadow::find(dst as u64,len as u64).filter(|s|s.in_place()))
+                .flatten()
+        };
+        let Some(to)=placed.or_else(||crate::shadow::peek(dst as u64,len as u64)) else {
+            if source_gpu_only {fail(format_args!("GPU-owned semantic copy has no destination identity"));}
             return false;
         };
-        let card_only = to.in_place();
-        let own = shaders_own(src, len);
+        if to.fed() {super::semantic_feed::gpu_write(dst,len);}
+        let card_only=to.in_place() || to.fed();
+        let own=shaders_own(src,len);
+        // A two-sided ordinary destination still has CPU consumers. No
+        // silent handoff from the semantic GPU to stale title memory.
+        if !card_only && own.as_ref().is_some_and(|s|s.fed()) {
+            fail(format_args!("semantic copy into CPU-visible shadow requires explicit readback handoff"));
+        }
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {
@@ -263,6 +277,7 @@ impl HostList {
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
+                        if from.fed() || to.fed(){fail(format_args!("semantic GPU copy scratch allocation failed"));}
                         return false;
                     };
                     unsafe {
@@ -317,7 +332,11 @@ impl HostList {
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
         let host = host()?;
         let from = shaders_own(src, len)?;
-        let between = self.between(host, len as u64)?;
+        let between=match self.between(host,len as u64){
+            Some(buffer)=>buffer,
+            None if from.fed()=>fail(format_args!("semantic texture source allocation failed")),
+            None=>return None,
+        };
         if !from.in_place() {
             from.refresh(self, src as u64, len as u64);
         }

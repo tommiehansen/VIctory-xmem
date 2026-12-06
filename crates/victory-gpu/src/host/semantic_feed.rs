@@ -99,6 +99,16 @@ pub(crate) fn read_proof(address:usize,len:usize,check:bool) {
     if !valid { fail(format_args!("semantic graphics read proof failed")); }
 }
 
+/// Any GPU-only byte in a source means title memory cannot supply the
+/// complete range. A mixed source must likewise come from the replica.
+pub(crate) fn gpu_owned_source(address:usize,len:usize)->bool {
+    if len==0 || !overlaps(address as u64,len as u64) {return false;}
+    read_proof(address,len,false);
+    let r=REPLICA.get().unwrap();
+    let at=address-r.proof.span.start();
+    r.proof.excluded.iter().any(|&(a,b)|a<at+len && at<b)
+}
+
 pub(crate) fn gpu_write(address:usize,len:usize) {
     read_proof(address,len,false);
     if len==0 { return; }
@@ -146,7 +156,8 @@ fn dr15_graphics_replica_warp_exact() {
     // Ordered producer establishes GPU-owned sentinel before the initial
     // CPU-owned snapshot. This is not a CPU read of the GPU-owned region.
     let mut producer=send::EventBatch::new(N,&[]);
-    assert!(producer.capture(host,2048,&[0x5d;1024]));
+    let mut gpu_seed=[0x5du8;1024];gpu_seed[..128].fill(0x71);
+    assert!(producer.capture(host,2048,&gpu_seed));
     let init=host.card_before_events(Some(send::EventUpload::new(producer,card.clone(),&[]))).unwrap();
     events::hooked();
     events::graphics_hooked();
@@ -168,12 +179,12 @@ fn dr15_graphics_replica_warp_exact() {
     title[1024..4096].fill(0x79);
     events::graphics_written(base+1024,3072,0);
     let early_boundary=events::submission_boundary();
-    let mut early_expected=title.clone();early_expected[2048..3072].fill(0x5d);
+    let mut early_expected=title.clone();early_expected[2048..3072].copy_from_slice(&gpu_seed);
     title[1536..3584].fill(0xab);
     events::graphics_written(base+1536,2048,5);
     assert!(events::check_graphics(span));
     let mut expected=title.clone();
-    expected[2048..3072].fill(0x5d);
+    expected[2048..3072].copy_from_slice(&gpu_seed);
     // Deferred consumer uses bytes as announced, not later source changes.
     title.fill(0xff);
     let early_back=host.read_back_buffer(N as u64).expect("earlier consumer readback");
@@ -209,6 +220,20 @@ fn dr15_graphics_replica_warp_exact() {
         early_back.Unmap(0,None);
         let completed=fence.GetCompletedValue();
         host.card_done(init,1,completed);host.card_done(first,1,completed);host.card_done(early,1,completed);host.card_done(second,1,completed);
+    }
+    // Actual list-time GPU copy from a GPU-owned source to a GPU-owned
+    // destination. Title memory is deliberately wrong throughout.
+    drop(_submission);
+    let gpu_copy=host.new_list().expect("GPU-owned copy list");
+    assert!(gpu_copy.place_copy(base+2560,base+2048,128));
+    gpu_copy.keep(&back);
+    unsafe {gpu_copy.list.CopyBufferRegion(&back,0,&bound.buffer,0,N as u64);}
+    gpu_copy.close();host.execute(&[&gpu_copy]);
+    expected[2560..2688].fill(0x71);
+    unsafe {
+        let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+        assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
+        back.Unmap(0,None);
     }
     // Independent check must find the late write; it may never repair it.
     assert!(!events::check_graphics(span));

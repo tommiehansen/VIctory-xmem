@@ -6041,6 +6041,9 @@ impl HostList {
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
+        if semantic_feed::gpu_owned_source(src as usize,len) || semantic_feed::overlaps(dst as u64,len as u64) {
+            fail(format_args!("semantic buffer copy cannot fall back to title memory"));
+        }
         let mut deferred = self.deferred();
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
@@ -6063,6 +6066,7 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        if semantic_feed::gpu_owned_source(src as usize,len){fail(format_args!("GPU-owned semantic source cannot be filled from title memory"));}
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len));
