@@ -35,6 +35,7 @@ pub(crate) struct TablePlan {
     native_sources:Vec<NativeTableSource>,
     native_bindings:Vec<NativeBinding>,
     native_user_slots:Vec<Option<usize>>,
+    native_projection:Option<Vec<(usize,usize)>>,
 }
 
 // Compiled once with the translated shader. Dynamic words are still resolved
@@ -113,7 +114,21 @@ impl TablePlan {
                 .map(|&(k, _)| k)
                 .collect();
         }
-        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new(),native_user_slots:Vec::new() }
+        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new(),native_user_slots:Vec::new(),native_projection:None }
+    }
+
+    // A projection may contain guest constants and validated native slots,
+    // but no addresses, tables, host words, or other live dependencies.
+    pub(crate) fn compile_native_projection(mut self,
+        words: impl Iterator<Item=(RootType,usize)>) -> Self {
+        let mut projection=Vec::new();
+        for (i,(root,index)) in words.enumerate() {
+            if root==RootType::Constants { continue; }
+            let Some(ordinal)=self.native_user_slots.get(i).copied().flatten() else { return self; };
+            projection.push((index,ordinal));
+        }
+        if !projection.is_empty(){ self.native_projection=Some(projection); }
+        self
     }
 
     pub(crate) fn with_native_sources(mut self, used: &[UsedResource],
@@ -185,6 +200,11 @@ fn native_compiled_binding_plan_preserves_order_and_admission() {
     assert_eq!(actual,vec![(raw,7,0,0,Some(ResourceType::Srv)),
         (tex,2,0,1,Some(ResourceType::Srv)),(raw,2,8,1,Some(ResourceType::Cbv))]);
     assert_eq!(plan.native_user_slots,vec![Some(0),None,Some(1),Some(0),Some(2)]);
+    let plan=plan.compile_native_projection([(raw,0),(RootType::Constants,1),(tex,2),(raw,3),(raw,4)].into_iter());
+    assert_eq!(plan.native_projection,Some(vec![(0,0),(2,1),(3,0),(4,2)]));
+    let invalid=TablePlan::new(&[],&[]).with_native_sources(&used,entries.into_iter(),&[]).unwrap()
+        .compile_native_projection([(raw,0),(RootType::Table,1),(tex,2),(raw,3),(raw,4)].into_iter());
+    assert!(invalid.native_projection.is_none());
     assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(tex,2,8)].into_iter(),&[]).is_none());
     assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(raw,2,16)].into_iter(),&[]).is_none());
     assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(dynamic,2,0)].into_iter(),&[]).is_none());
@@ -619,6 +639,14 @@ impl HostRootState {
         }
     }
 
+    fn projection_matches(&self, param:u32, dwords:u32, native:&[u32],
+        words:&[(usize,usize)]) -> bool {
+        if !self.constant_published(param) { return false; }
+        let Some((_,previous))=self.payloads.iter().find(|(p,_)|*p==param) else {return false;};
+        previous.len()==dwords as usize && words.iter().all(|&(index,ordinal)|
+            previous.get(index).zip(native.get(ordinal)).is_some_and(|(a,b)|a==b))
+    }
+
     fn payload_changed(&mut self, param: u32, values: &[u32]) -> bool {
         if let Some((_, previous)) = self.payloads.iter_mut().find(|(p, _)| *p == param) {
             if previous.as_slice() == values {
@@ -678,6 +706,28 @@ fn pure_constant_payload_mutation_boundaries() {
     assert!(!state.host_roots[0].constant_published(63));
     state.external_compute();
     assert!(!state.host_roots[1].constant_published(3));
+}
+
+#[cfg(test)]
+#[test]
+fn native_projection_requires_exact_slots_and_root_mutation() {
+    let mut state=State::default();
+    let words=[(0,1),(3,0),(4,1)];
+    let payload=[19,8,7,23,19];
+    let slots=[23,19];
+    state.host_roots[0].set_signature(1);
+    assert!(state.host_roots[0].payload_changed(2,&payload));
+    assert!(!state.host_roots[0].projection_matches(2,5,&slots,&words));
+    state.host_roots[0].publish_constant(2,true);
+    assert!(state.host_roots[0].projection_matches(2,5,&slots,&words));
+    assert!(!state.host_roots[0].projection_matches(2,5,&[24,19],&words));
+    assert!(!state.host_roots[0].projection_matches(2,5,&[23],&words));
+    assert!(!state.host_roots[0].projection_matches(2,4,&slots,&words));
+    state.set_constants(false,0,&[9],0);
+    assert!(!state.host_roots[0].projection_matches(2,5,&slots,&words));
+    state.host_roots[0].publish_constant(2,true);
+    state.host_roots[0].clear_payloads();
+    assert!(!state.host_roots[0].projection_matches(2,5,&slots,&words));
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -2490,9 +2540,15 @@ impl State {
                 // A pure constant payload has no descriptor, memory, or
                 // material side effects. Keep resource preparation outside
                 // this gate; only the entire redundant projection is skipped.
-                let pure = !cfg!(feature = "diagnostics") && t.constant_payload
-                    && stage.shader.material_fields.is_none();
-                if !(pure && self.host_roots[usize::from(compute)].constant_published(param)) {
+                let eligible = !cfg!(feature = "diagnostics") && stage.shader.material_fields.is_none();
+                let pure = eligible && t.constant_payload;
+                let projection = if eligible { t.tables.native_projection.as_deref() } else {None};
+                let retained = &self.host_roots[usize::from(compute)];
+                let unchanged = pure && retained.constant_published(param)
+                    || projection.is_some_and(|words|
+                        native.get(stage_base..stage_base+t.tables.native_bindings.len())
+                            .is_some_and(|slots|retained.projection_matches(param,dwords,slots,words)));
+                if !unchanged {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
                 let mut more = Vec::new();
@@ -2586,7 +2642,7 @@ impl State {
                     crate::records::native_profile_end(crate::records::native_profile_start(),
                         "native_root_payload", 1, !changed);
                 }
-                self.host_roots[usize::from(compute)].publish_constant(param, pure);
+                self.host_roots[usize::from(compute)].publish_constant(param, pure || projection.is_some());
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {

@@ -586,7 +586,8 @@ fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
         let remaining:Vec<_>=baseline.used.iter().copied()
             .filter(|u|u.root!=RootType::Table||!removable(u.slot)).collect();
         let tables = crate::draw::TablePlan::new(&remaining, &native.root_indexed_views)
-            .with_native_sources(&baseline.used, native.user_data.iter().map(|u| (u.root,u.slot,u.dword)), &native.root_indexed_views)?;
+            .with_native_sources(&baseline.used, native.user_data.iter().map(|u| (u.root,u.slot,u.dword)), &native.root_indexed_views)?
+            .compile_native_projection(native.user_data.iter().map(|u|(u.root,u.index as usize)));
         let constant_payload = native.user_data.iter().all(|u| u.root == RootType::Constants);
         let translated = Translated {
             constant_payload,

@@ -1,0 +1,16 @@
+name: DR XIV mutation-owned native root projection
+on:
+  push:
+    branches: ['btd/dr14-native-projection-mutation-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib native_projection_requires_exact_slots_and_root_mutation -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_compiled_binding_plan_preserves_order_and_admission -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib pure_constant_payload_mutation_boundaries -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_root_payload_exact_and_invalidated -- --nocapture
