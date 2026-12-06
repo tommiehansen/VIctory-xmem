@@ -404,22 +404,22 @@ fn small_record_source(records: u32) -> String {
     format!("#define SMALL_RECORDS {records}\n{SOURCE}")
 }
 
+// Only width two demonstrated a credible initial paired benefit.
+#[cfg(test)]
+static SMALL_RECORD_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn small_record_clamp(records: u32) -> Option<&'static Clamp> {
-    static CLAMP_2: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    static CLAMP_4: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    static CLAMP_8: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    let slot = match records {
-        2 => &CLAMP_2,
-        4 => &CLAMP_4,
-        8 => &CLAMP_8,
-        _ => return None,
-    };
-    if std::env::var("VICTORY_INDIRECT_SMALL_RECORDS").as_deref() != Ok("1") {
+    if records != 2 {
         return None;
     }
-    slot.get_or_init(|| {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("VICTORY_INDIRECT_SMALL_RECORDS").as_deref() == Ok("1")) {
+        return None;
+    }
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP.get_or_init(|| {
         let device = &host()?.device;
-        make_from(device, &small_record_source(records)).ok()
+        make_from(device, &small_record_source(2)).ok()
     }).as_ref()
 }
 
@@ -598,8 +598,12 @@ pub(crate) fn bound(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let c = if spec.2 == 1 {
         single_record_clamp().or_else(clamp)?
+    } else if let Some(small) = small_record_clamp(spec.2) {
+        #[cfg(test)]
+        SMALL_RECORD_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        small
     } else {
-        small_record_clamp(spec.2).or_else(clamp)?
+        clamp()?
     };
     let (budget, dst) = (list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
@@ -3251,6 +3255,70 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: the list has run; a mapped buffer.
         let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
         assert_eq!(hits, 1, "the budget starts empty at the next submission");
+    }
+
+    #[test]
+    fn host_two_record_admission_and_fallback() {
+        let _turn = warp_turn();
+        let host = super::host().expect("WARP host");
+        let list = host.new_list().expect("host list");
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader");
+        let enabled = std::env::var("VICTORY_INDIRECT_SMALL_RECORDS").as_deref() == Ok("1");
+        assert_eq!(super::small_record_clamp(2).is_some(), enabled);
+        for records in [1, 3, 4, 8] {
+            assert!(super::small_record_clamp(records).is_none());
+        }
+        const KIND_DISPATCH: u32 = 2;
+        const STRIDE: u32 = 12;
+        let signature = {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(KIND_DISPATCH as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: STRIDE,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a valid single-argument command signature description.
+            unsafe {
+                host.device
+                    .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                    .unwrap();
+            }
+            sig.unwrap()
+        };
+
+        let (src, src_ptr) = host.shared_buffer(96).expect("argument buffer");
+        let (hits_buf, hits_ptr) = host.shared_buffer(256).expect("hits buffer");
+        unsafe {
+            for i in 0..8 {
+                std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), src_ptr.add(i * 12), 12);
+            }
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+        }
+        let order = std::sync::atomic::Ordering::Relaxed;
+        let before = super::SMALL_RECORD_APPLIED.load(order);
+        let mut total = 0;
+        for records in [2, 3, 4, 8, 2] {
+            let scratch = bound(&list, (&src, 0), None, (KIND_DISPATCH, STRIDE, records)).unwrap();
+            unsafe {
+                list.list.SetComputeRootSignature(&worker.root);
+                list.list.SetPipelineState(&worker.pso);
+                list.list.SetComputeRootUnorderedAccessView(0, hits_buf.GetGPUVirtualAddress());
+                list.list.ExecuteIndirect(&signature, records, &scratch, 0, None, 0);
+            }
+            total += records;
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            assert_eq!(unsafe { (hits_ptr as *const u32).read_volatile() }, total);
+        }
+        let applied = super::SMALL_RECORD_APPLIED.load(order) - before;
+        assert_eq!(applied, if enabled { 2 } else { 0 });
+        println!("DR16_TWO_RECORD_ACTIVATION enabled={enabled} hits={total} applied={applied}");
     }
 
     /// Records the dispatch records `groups` (three words each, `step`

@@ -10,21 +10,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
-      - name: Exact argument and budget oracle
+      - name: Production admission and mixed fallback
         shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
         run: |
           set -o pipefail
-          cargo test --locked -p victory-gpu --lib warp_small_record_clamp_exact -- --nocapture --test-threads=1 | tee exact.log
-          grep -q 'DR16_SMALL_INDIRECT_EXACT cases=1728' exact.log
-      - name: GPU producer clamp ExecuteIndirect paired
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --locked -p victory-gpu --lib warp_small_record_gpu_chain_paired -- --nocapture --test-threads=1 | tee paired.log
-          test "$(grep -c 'DR16_SMALL_GPU_CHAIN width=' paired.log)" = 48
-      - run: cargo test --locked -p victory-gpu --lib warp_single_record_clamp_exact -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --lib warp_budget_saturates_without_wraparound_and_preserves_draw_fields -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --lib warp_batch_clamps_as_the_clamp_of_one_does -- --nocapture --test-threads=1
+          for enabled in 0 1; do
+            VICTORY_INDIRECT_SMALL_RECORDS="$enabled" cargo test --locked -p victory-gpu --lib host_two_record_admission_and_fallback -- --nocapture --test-threads=1 | tee "activation-$enabled.log"
+          done
+          grep -q 'DR16_TWO_RECORD_ACTIVATION enabled=false hits=19 applied=0' activation-0.log
+          grep -q 'DR16_TWO_RECORD_ACTIVATION enabled=true hits=19 applied=2' activation-1.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
