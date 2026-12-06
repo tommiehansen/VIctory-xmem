@@ -23,6 +23,11 @@ cleanup() {
 }
 trap cleanup EXIT
 unset VICTORY_D3D12_WARP VICTORY_WARP
+printf 'gates=%s\nblocks=%s\n' "$gates" "$blocks" > "$out/manifest.txt"
+if gate_enabled vk_texture; then
+  : "${VICTORY_VK_DEVICE:?set the AMD Vulkan adapter index explicitly}"
+  printf 'vk_device_index=%s\n653_off_on_source=%s\n' "$VICTORY_VK_DEVICE" ef184eef90667f5d9eb149a4f7bfaa78be490b12 >> "$out/manifest.txt"
+fi
 export VICTORY_LANE_BLOCKS="$blocks"
 # on Linux, configure the Windows Rust target and Cargo runner for the existing patched Wine/vkd3d before calling.
 # record the actual adapter, driver, runtime, and user-supplied configuration.
@@ -32,11 +37,13 @@ if command -v powershell.exe >/dev/null 2>&1; then
   powershell.exe -NoProfile -Command 'Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,PNPDeviceID | Format-List' >> "$out/environment.txt"
 fi
 checkout() {
-  local name="$1" sha="$2" dest="$tmp/$1"
+  local name="$1" sha="$2" dest="$tmp/$1" actual
   git -C "$repo" fetch https://github.com/tommiehansen/VIctory-xmem.git "$sha"
   git -C "$repo" worktree add --detach "$dest" "$sha"
   worktrees+=("$dest")
-  git -C "$dest" rev-parse HEAD >> "$out/revisions.txt"
+  actual="$(git -C "$dest" rev-parse HEAD)"
+  test "$actual" = "$sha"
+  printf '%s\t%s\n' "$name" "$actual" >> "$out/revisions.txt"
 }
 : > "$out/revisions.txt"
 if gate_enabled binder; then
@@ -327,29 +334,46 @@ import pathlib, re, statistics, sys
 root=pathlib.Path(sys.argv[1]); blocks=int(sys.argv[2])
 pattern=re.compile(r'VK_STAGE_EXACT width=(\d+) batch=(\d+) eligible=(true|false) sample=(\d+) enabled=(true|false) prep_ns=(\d+) total_ns=(\d+) hits=(\d+) oracle=exact')
 data={}
+shapes={('128','1','true'),('128','4','true'),('256','4','true'),('128','4','false')}
+seen=set()
 for log in root.glob('653-*-*-*.log'):
-    _,b,arm,mode=log.stem.split('-')
+    _,b,pos,mode=log.stem.split('-')
+    b,pos=int(b),int(pos)
+    order=[0,1,1,0] if b%2==0 else [1,0,0,1]
+    assert 0<=b<blocks and 0<=pos<4 and int(mode)==order[pos]
+    assert (b,pos) not in seen
+    seen.add((b,pos))
     rows=pattern.findall(log.read_text(errors='replace'))
     assert len(rows)==16,log
+    samples=set()
     for w,n,eligible,sample,enabled,prep,total,hits in rows:
+        shape=(w,n,eligible)
+        sample=int(sample)
+        assert shape in shapes and 0<=sample<4
+        assert (shape,sample) not in samples
+        samples.add((shape,sample))
         assert (enabled=='true')==(mode=='1')
         assert int(hits)==(int(n) if mode=='1' and eligible=='true' else 0)
-        if int(sample)==0: continue # first call/shape warm-up retained in raw log
-        data.setdefault((w,n,eligible,int(b),mode),[]).append((int(prep),int(total)))
+        prep,total=int(prep),int(total)
+        assert 0<prep<=total
+        data.setdefault((shape,b,mode,'first' if sample==0 else 'warm'),[]).append((prep,total,total-prep))
+    assert samples=={(shape,i) for shape in shapes for i in range(4)}
+assert seen=={(b,pos) for b in range(blocks) for pos in range(4)}
 with (root/'653-summary.md').open('w') as f:
-    f.write('| Width | Batch | Eligible | Prep before/after us | Paired prep | Total before/after us | Paired total | Wins |\n|---|---|---|---|---|---|---|---|\n')
-    for w,n,eligible in sorted({k[:3] for k in data}):
-        rows=[]
-        for metric in (0,1):
-            pairs=[]
-            for b in range(blocks):
-                a=data[w,n,eligible,b,'0']; z=data[w,n,eligible,b,'1']
-                assert len(a)==len(z)==6
-                pairs.append((statistics.median(v[metric] for v in a),statistics.median(v[metric] for v in z)))
-            changes=[100*(z/a-1) for a,z in pairs]
-            rows.append((statistics.median(a for a,z in pairs)/1000,statistics.median(z for a,z in pairs)/1000,statistics.median(changes),sum(x<0 for x in changes)))
-        a,z=rows
-        f.write(f'| {w} | {n} | {eligible} | {a[0]:.3f}/{a[1]:.3f} | {a[2]:+.2f}% | {z[0]:.3f}/{z[1]:.3f} | {z[2]:+.2f}% | {z[3]}/{blocks} |\n')
+    f.write('| Width | Batch | Eligible | Phase | Metric | Off us | On us | Paired change | Wins |\n|---|---|---|---|---|---:|---:|---:|---:|\n')
+    for w,n,eligible in sorted(shapes):
+        for phase in ('first','warm'):
+            for metric,label in enumerate(('prep incl. conversion','complete upload/readback','post-prep incl. recording/readback')):
+                pairs=[]
+                for b in range(blocks):
+                    a=data[(w,n,eligible),b,'0',phase]; z=data[(w,n,eligible),b,'1',phase]
+                    assert len(a)==len(z)==(2 if phase=='first' else 6)
+                    pairs.append((statistics.median(v[metric] for v in a),statistics.median(v[metric] for v in z)))
+                assert all(a>0 for a,z in pairs)
+                changes=[100*(z/a-1) for a,z in pairs]
+                f.write(f'| {w} | {n} | {eligible} | {phase} | {label} | {statistics.median(a for a,z in pairs)/1000:.3f} | {statistics.median(z for a,z in pairs)/1000:.3f} | {statistics.median(changes):+.2f}% | {sum(x<0 for x in changes)}/{blocks} |\n')
+    f.write('\nFirst sample per shape is not necessarily a cold driver/device: only the first eligible shape initializes the Vulkan context in a fresh process. Post-prep is a host wall-time residual, not isolated GPU transfer. The ineligible linear shape is the CPU fallback control.\n')
+
 PY
 )
 fi
@@ -415,4 +439,13 @@ for pr,pattern,metrics in [
                 f.write(f'| {a}/{b} | {metric} | {statistics.median(x for x,y in pairs)/1000:.3f} | {statistics.median(y for x,y in pairs)/1000:.3f} | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/8 |\n')
 PY
 fi
+python3 - "$out" <<'PY'
+import hashlib, pathlib, sys, zipfile
+root=pathlib.Path(sys.argv[1])
+files=sorted(p for p in root.iterdir() if p.is_file())
+(root/'sha256.txt').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files))
+with zipfile.ZipFile(root/'evidence.zip','w',zipfile.ZIP_DEFLATED) as z:
+    for p in files+[root/'sha256.txt']:
+        z.write(p,p.name)
+PY
 echo "Selected tests passed their configured checks. Review paired cost and the recorded device/driver before interpreting performance."
