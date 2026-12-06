@@ -47,6 +47,19 @@ thread_local! {
     static LATE_FIXED_DESCRIPTOR_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static NATIVE_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_native_fixed<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { NATIVE_FIXED.set(self.0); }
+    }
+    let _restore = Restore(NATIVE_FIXED.replace(true));
+    f()
+}
+
 fn late_fixed_descriptor_on() -> bool {
     #[cfg(test)]
     if let Some(on) = LATE_FIXED_DESCRIPTOR_HERE.get() {
@@ -10564,6 +10577,13 @@ impl<'a> Lower<'a> {
     /// its output image's size from the second), for the second one too where its dwords
     /// are read as numbers: its own dwords from its own view (#30).
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        if self.native_fixed_descriptor(site).is_some() {
+            for &(_, v) in &inst.writes {
+                self.stale.insert(v);
+                self.vals.insert(v, Val::Missing("native resource descriptor used as data"));
+            }
+            return Ok(());
+        }
         // A direct descriptor-only load has no numerical guest consumers.
         // Do not synthesize dimensions/stride/range in its producer block
         // when the same proven late path will construct the view at its use.
@@ -12235,6 +12255,51 @@ impl<'a> Lower<'a> {
         true
     }
 
+    // Only statically addressed single-dword raw SRV reads. No numeric
+    // descriptor consumers, indexed accesses, stores or mixed descriptor sources.
+    fn native_fixed_descriptor(&self, load: Site) -> Option<(u8, u32)> {
+        if !NATIVE_FIXED.get() || super::shader::records() == 0
+            || !super::shader::records_carry_ranges()
+            || self.x.res.waterfall.loads.contains(&load)
+        { return None; }
+        let producer = &self.x.p.blocks[load.0].insts[load.1];
+        if producer.name() != "s_load_dwordx4"
+            || !matches!(&producer.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
+        { return None; }
+        let a = self.scalar.get(&load)?;
+        let root = self.x.native.layout.get(a.param)?;
+        if root.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some()
+            || a.offset % 32 != 0
+        { return None; }
+        let word = a.offset / 4;
+        if !self.x.native.used.iter().any(|u| u.kind == ResourceType::Srv
+            && u.root == RootType::Table && u.slot == root.slot && u.user_data == root.user_data
+            && u.dwords == 4 && u.stride == 1 && u.table_offset_dwords == word)
+        { return None; }
+        let mut sites = HashSet::new();
+        for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, .. } if *l == load)))
+        {
+            let consumer = &self.x.p.blocks[d.site.0].insts[d.site.1];
+            if d.role != Role::Resource
+                || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
+                || consumer.name() != "buffer_load_dword"
+                || !matches!(&consumer.fields, Fields::Buffer {
+                    idxen: false, offen: false, format: None, lds: false, tfe: false,
+                    soffset: Operand::Const(128) | Operand::Scalar { code: NULL, .. },
+                    offset, ..
+                } if *offset % 4 == 0)
+            { return None; }
+            sites.insert(d.site);
+        }
+        if sites.is_empty() || producer.writes.iter().any(|&(_, v)| {
+            self.idx.phi_uses.contains_key(&v)
+                || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|u| !sites.contains(u)))
+                || !self.descriptor_only(v)
+        }) { return None; }
+        Some((root.slot, word))
+    }
+
     fn handle(
         &mut self,
         site: Site,
@@ -12244,6 +12309,16 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
+                if !sampler && *first == 0 && props == (11, 0)
+                    && let Some((slot, word)) = self.native_fixed_descriptor(*load)
+                {
+                    let key = (self.cur, *load, *first, sampler, props);
+                    if let Some(&h) = self.handles.get(&key) { return Ok(h); }
+                    let index = self.host_word(RootType::Other(super::USER_NATIVE_RAW_SRV), slot, word);
+                    let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
+                    self.handles.insert(key, h);
+                    return Ok(h);
+                }
                 let entry = self.s.entry;
                 let late = self.late_fixed_descriptor(site, *load, *first, sampler, props);
                 let placement = if late { self.cur } else { entry };
