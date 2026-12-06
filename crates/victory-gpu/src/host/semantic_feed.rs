@@ -260,8 +260,8 @@ fn dr15_submission_replay_exact() {
     let semantic=mode=="semantic";
     let host=super::host().expect("WARP device");
     const N:usize=1<<20;
-    const WARM:usize=8;
-    const FRAMES:usize=32;
+    const WARM:usize=16;
+    const FRAMES:usize=256;
     const MEM_WRITE_WATCH:u32=0x20_0000;
     let base=unsafe {VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
     assert_ne!(base,0);
@@ -282,7 +282,8 @@ fn dr15_submission_replay_exact() {
     assert!(shadow.device_local_copy(),"both paths require default-heap destinations");
     let back=host.read_back_buffer(N as u64).expect("readback");
     let list=host.new_list().expect("consumer list");
-    let mut metrics=[[0u64;6];4];
+    let mut metrics=[[0u64;11];4];
+    let mut samples:[Vec<u64>;4]=std::array::from_fn(|_|Vec::with_capacity(FRAMES/4));
     for frame in 0..WARM+FRAMES {
         let kind=frame%4;
         let ranges:Vec<(usize,usize)>=match kind {
@@ -292,6 +293,7 @@ fn dr15_submission_replay_exact() {
             _=>(0..16).map(|i|(i*65536+256+(frame%8)*64,64)).collect(),
         };
         let _=crate::shadow::card_stats();
+        for v in &send::STATS {v.store(0,Ordering::Relaxed);}
         super::SUBMISSION_US[0].store(0,Ordering::Relaxed);
         super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
         let begin=std::time::Instant::now();
@@ -311,6 +313,8 @@ fn dr15_submission_replay_exact() {
         host.execute(&[&list]);
         let wall_ns=begin.elapsed().as_nanos() as u64;
         let prep_us=super::SUBMISSION_US[0].swap(0,Ordering::Relaxed);
+        let gpu_interval_us=super::SUBMISSION_US[1].swap(0,Ordering::Relaxed);
+        let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
         unsafe {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
@@ -323,14 +327,20 @@ fn dr15_submission_replay_exact() {
         if frame>=WARM {
             let m=&mut metrics[kind];
             m[0]+=1;m[1]+=announce_ns;m[2]+=prep_us;m[3]+=wall_ns;m[4]+=bytes;m[5]+=runs;
+            m[6]+=gpu_interval_us;m[7]+=raw_bytes;m[8]+=raw_runs;m[9]+=scatter_words;m[10]+=pack_us;
+            samples[kind].push(wall_ns);
+            println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us}");
         }
         list.reset();
     }
-    for (kind,m) in ["clean","sparse","dense","burst"].iter().zip(metrics) {
-        assert_eq!(m[0],8);
+    for (i,(kind,m)) in ["clean","sparse","dense","burst"].iter().zip(metrics).enumerate() {
+        assert_eq!(m[0],(FRAMES/4) as u64);
+        let sample=&mut samples[i];sample.sort_unstable();
+        let median=(sample[sample.len()/2-1]+sample[sample.len()/2])/2;
+        let p95=sample[(sample.len()*95).div_ceil(100)-1];
         if semantic && *kind=="clean" {assert_eq!((m[4],m[5]),(0,0));}
-        println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} exact=1",
-            m[0],m[1],m[2],m[3],m[4],m[5]);
+        println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
+            m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
     }
     println!("DR15_REPLAY_EXACT mode={mode} frames={FRAMES} warmup={WARM} bytes={N}");
 }

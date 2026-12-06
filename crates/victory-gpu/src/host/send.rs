@@ -717,6 +717,7 @@ impl EventUpload {
     /// Stage detached immutable event bytes into XMEM's existing pool;
     /// no registry/event lock is held during host memory allocation.
     pub(super) fn from_capture(host:&Host, captured:crate::semantic_heap::Captured, dest:ID3D12Resource) -> Option<Self> {
+        let began=crate::clock::Instant::now();
         let proof=captured.proof;
         // Overlay before staging: overwritten bytes are never packed or
         // copied to upload memory. Use the existing native Copy/Own layout.
@@ -759,6 +760,10 @@ impl EventUpload {
             }
         }
         let excluded=proof.excluded.clone();
+        STATS[0].fetch_add(runs.iter().map(|r|r.2 as u64).sum(),Ordering::Relaxed);
+        STATS[1].fetch_add(runs.len() as u64,Ordering::Relaxed);
+        STATS[2].fetch_add(u64::from(words),Ordering::Relaxed);
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
         let own=Own{memory,copies:vec![Copy{runs,pairs}]};
         Some(Self{data:EventData::Packed(own,(logical,ranges)),dest,excluded,proof:Some(proof)})
     }
