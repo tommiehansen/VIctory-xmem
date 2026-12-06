@@ -25,7 +25,7 @@ def reflect(path, stage):
         if op=='OpTypeStruct':
             return max((int(members[t][i,'Offset'][0])+size(v) for i,v in enumerate(a)),default=0)
         raise ValueError(('unsupported push constant type',t,op))
-    found, push = {},0
+    found, push, remap = {},0,{}
     for v,d in defs.items():
         if d[0]!='OpVariable': continue
         ptr, storage = d[1:3]
@@ -52,8 +52,19 @@ def reflect(path, stage):
             elif storage=='Uniform' and 'Block' in deco[t]: kind=6
             else: raise ValueError((v,storage,defs[t],deco[t]))
         else: raise ValueError((v,defs[t]))
+        # The standalone DXIL CLI puts the global heap and ordinary CBV
+        # at (0,0). Vulkan requires distinct bindings for unlike types.
+        # Apply the same deterministic mapping to every arm and stage.
+        key=(key[0],key[1]*16+kind)
+        remap[v]=key[1]
         assert key not in found or found[key][:2]==(kind,count), (key,found[key],kind,count)
         found[key]=(kind,count,stage)
+    lines=Path(path).read_text().splitlines()
+    for i,line in enumerate(lines):
+        p=line.split()
+        if len(p)==4 and p[0]=='OpDecorate' and p[2]=='Binding' and p[1] in remap:
+            lines[i]=f'OpDecorate {p[1]} Binding {remap[p[1]]}'
+    Path(str(path)+'.mapped').write_text('\n'.join(lines)+'\n')
     return found,push
 
 def main():
