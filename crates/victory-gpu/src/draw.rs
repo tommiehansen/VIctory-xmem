@@ -758,6 +758,76 @@ fn native_projection_requires_exact_slots_and_root_mutation() {
 
 #[cfg(test)]
 #[test]
+#[ignore = "release paired projection timing"]
+fn prc_native_projection_paired() {
+    for (dwords, slots) in [(4usize,1usize),(16,4),(64,8)] {
+        let words: Vec<_> = (0..slots).map(|i|(i*2,i)).collect();
+        for stride in [1usize,8,4096] {
+            for pair in 0..8 {
+                let mut times=[0u128;2];
+                let mut publications=[0usize;2];
+                let mut final_payloads=[Vec::new(),Vec::new()];
+                for mode in [pair%2,1-pair%2] {
+                    let mut state=HostRootState::default();
+                    state.set_signature(1);
+                    let constants: Vec<u32>=(0..dwords as u32).collect();
+                    let mut native=vec![0u32;slots];
+                    let start=std::time::Instant::now();
+                    for i in 0..4096 {
+                        if i%stride==0 {
+                            native[0]=(i/stride) as u32;
+                        }
+                        let native=std::hint::black_box(&native);
+                        if mode==1 && state.projection_matches(2,dwords as u32,native,&words) {
+                            continue;
+                        }
+                        // Isolated payload reconstruction, not complete stage preparation.
+                        let mut payload=constants.clone();
+                        for &(index,ordinal) in &words {
+                            payload[index]=native[ordinal];
+                        }
+                        if state.payload_changed(2,std::hint::black_box(&payload)) {
+                            publications[mode]+=1;
+                        }
+                        if mode==1 { state.publish_constant(2,true); }
+                    }
+                    times[mode]=start.elapsed().as_nanos();
+                    final_payloads[mode]=state.payloads.iter().find(|(param,_)|*param==2).unwrap().1.clone();
+                }
+                assert_eq!(publications[0],publications[1]);
+                assert_eq!(final_payloads[0],final_payloads[1]);
+                assert_eq!(publications[0],4096usize.div_ceil(stride));
+                println!("PRC_NATIVE_PROJECTION dwords={dwords} slots={slots} stride={stride} pair={pair} baseline_ns={} candidate_ns={} writes={}",times[0],times[1],publications[0]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn prc_root_table_real_epoch() {
+    let host=crate::host::host().expect("host required");
+    let list=host.new_list().expect("recording required");
+    let other=host.new_list().expect("separate recording required");
+    let mut state=State::default();
+    let epoch=list.epoch();
+    assert_ne!(epoch,other.epoch());
+    state.host_roots[0].set_signature(1);
+    state.host_roots[0].publish_root_table(epoch,3,true);
+    assert!(state.host_roots[0].root_table_prepared(epoch,3,true));
+    assert!(!state.host_roots[0].root_table_prepared(other.epoch(),3,false));
+    list.changed_something();
+    assert_ne!(list.epoch(),epoch);
+    assert!(!state.host_roots[0].root_table_prepared(list.epoch(),3,false));
+    state.host_roots[0].publish_root_table(list.epoch(),3,false);
+    state.host_roots[0].clear_payloads();
+    assert!(!state.host_roots[0].root_table_prepared(list.epoch(),3,false));
+    println!("PRC_ROOT_TABLE_REAL_EPOCH_EXACT");
+}
+
+#[cfg(test)]
+#[test]
 fn root_table_publication_requires_recording_epoch_and_mutations() {
     let mut state=State::default();
     state.host_roots[0].set_signature(1);
