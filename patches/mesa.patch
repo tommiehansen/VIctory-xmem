@@ -2033,4 +2033,167 @@ index a1b9614..9269717 100644
 +
  bool vtn_handle_amd_shader_ballot_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                                const uint32_t *w, unsigned count);
+diff --git a/src/amd/compiler/aco_interface.cpp b/src/amd/compiler/aco_interface.cpp
+--- a/src/amd/compiler/aco_interface.cpp
++++ b/src/amd/compiler/aco_interface.cpp
+@@ -12,6 +12,8 @@
+ #include "util/memstream.h"
  
+ #include "ac_gpu_info.h"
++#include <algorithm>
++#include <utility>
+ #include <vector>
+ 
+ using namespace aco;
+@@ -58,6 +60,142 @@
+    return disasm;
+ }
+ 
++/* Late, bounded placement of pure scalar SSA operations before spilling.
++ * No duplication, memory operations, SCC writes, fixed registers, or CFG edits. */
++static void
++sink_pressure_scalar(Program* program, bool report)
++{
++   if (program->gfx_level < GFX10 || program->is_callee)
++      return;
++
++   const int limit = get_addr_regs_from_waves(program, program->min_waves).sgpr;
++   auto pressure = [&]() {
++      unsigned peak = 0;
++      uint64_t excess = 0;
++      for (const Block& block : program->blocks) {
++         peak = std::max(peak, unsigned(std::max<int>(0, block.register_demand.sgpr)));
++         for (const auto& instr : block.instructions)
++            excess += std::max<int>(0, instr->register_demand.sgpr - limit);
++      }
++      return std::pair<unsigned, uint64_t>{peak, excess};
++   };
++   const auto before = pressure();
++   if (!before.second)
++      return;
++
++   struct Move { unsigned block, from, to; };
++   std::vector<Move> moves;
++   auto boundary = [](const Instruction* instr) {
++      return instr->isBranch() || instr->isCall() ||
++             instr->opcode == aco_opcode::p_logical_start ||
++             instr->opcode == aco_opcode::p_logical_end ||
++             instr->opcode == aco_opcode::p_return;
++   };
++   for (Block& block : program->blocks) {
++      if (moves.size() >= 32)
++         break;
++      if (block.loop_nest_depth || block.divergent_if_logical_depth ||
++          block.register_demand.sgpr <= limit)
++         continue;
++      auto& ins = block.instructions;
++      for (unsigned i = 0; i + 2 < ins.size() && moves.size() < 32; ++i) {
++         Instruction* candidate = ins[i].get();
++         switch (candidate->opcode) {
++         case aco_opcode::s_mov_b32:
++         case aco_opcode::s_mov_b64:
++         case aco_opcode::s_brev_b32:
++         case aco_opcode::s_brev_b64:
++         case aco_opcode::s_sext_i32_i8:
++         case aco_opcode::s_sext_i32_i16:
++         case aco_opcode::s_mul_i32:
++         case aco_opcode::s_pack_ll_b32_b16:
++         case aco_opcode::s_pack_lh_b32_b16:
++         case aco_opcode::s_pack_hh_b32_b16:
++            break;
++         default:
++            continue;
++         }
++         if ((!candidate->isSOP1() && !candidate->isSOP2()) ||
++             candidate->definitions.size() != 1)
++            continue;
++         const Definition& def = candidate->definitions[0];
++         if (!def.isTemp() || def.isFixed() || def.getTemp().type() != RegType::sgpr)
++            continue;
++
++         std::vector<unsigned> sources;
++         bool pure = true;
++         for (const Operand& op : candidate->operands) {
++            if (op.isConstant())
++               continue;
++            if (!op.isTemp() || op.isFixed() || op.getTemp().type() != RegType::sgpr) {
++               pure = false;
++               break;
++            }
++            sources.push_back(op.tempId());
++         }
++         if (!pure || sources.empty())
++            continue;
++
++         // First use must be local and in the same logical region. The original
++         // operands must already be live at the destination (a later local use).
++         const unsigned end = std::min<unsigned>(ins.size(), i + 257);
++         unsigned use = end;
++         bool hot = false;
++         for (unsigned j = i + 1; j < end; ++j) {
++            if (boundary(ins[j].get()))
++               break;
++            bool reads = false;
++            for (const Operand& op : ins[j]->operands)
++               reads |= op.isTemp() && op.tempId() == def.tempId();
++            if (reads) {
++               use = j;
++               break;
++            }
++            hot |= ins[j]->register_demand.sgpr > limit;
++         }
++         if (!hot || use == end || use < i + 2)
++            continue;
++         bool live = true;
++         for (unsigned src : sources) {
++            bool found = false;
++            for (unsigned j = use; j < end; ++j) {
++               if (boundary(ins[j].get()))
++                  break;
++               for (const Operand& op : ins[j]->operands)
++                  found |= op.isTemp() && op.tempId() == src;
++               if (found)
++                  break;
++            }
++            live &= found;
++         }
++         if (!live)
++            continue;
++         std::rotate(ins.begin() + i, ins.begin() + i + 1, ins.begin() + use);
++         moves.push_back({block.index, i, use - 1});
++         --i; /* revisit the instruction shifted into this position */
++      }
++   }
++   if (moves.empty())
++      return;
++
++   live_var_analysis(program);
++   const auto after = pressure();
++   const bool accept = after.first <= before.first && after.second < before.second;
++   if (!accept) {
++      for (auto it = moves.rbegin(); it != moves.rend(); ++it) {
++         auto& ins = program->blocks[it->block].instructions;
++         std::rotate(ins.begin() + it->from, ins.begin() + it->to,
++                     ins.begin() + it->to + 1);
++      }
++      live_var_analysis(program);
++   }
++   if (report)
++      fprintf(stderr, "DR11_SCALAR_SINK moves=%zu accepted=%u peak=%u/%u excess=%llu/%llu\n",
++              moves.size(), unsigned(accept), before.first, after.first,
++              (unsigned long long)before.second, (unsigned long long)after.second);
++   validate(program);
++}
++
+ static std::string
+ aco_postprocess_shader(const struct aco_compiler_options* options,
+                        std::unique_ptr<Program>& program)
+@@ -99,6 +237,8 @@
+ 
+    /* spilling and scheduling */
+    live_var_analysis(program.get());
++   if (!options->optimisations_disabled && !(debug_flags & DEBUG_NO_OPT))
++      sink_pressure_scalar(program.get(), options->dump_ir);
+    if (program->collect_statistics)
+       collect_presched_stats(program.get());
+    spill(program.get());
