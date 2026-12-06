@@ -468,6 +468,45 @@ fn exclusive_compute_domain_exact() {
             println!("VK_DOMAIN_EXACT block={block} arm={arm} mode={mode} ns={ns} output_bytes={} submissions={}",expected.len(),if mode==0 {2}else{1});
         }
     }
+    // Record on the already owned Vulkan command buffer. Borrow the
+    // existing device and resident buffers; never submit a second queue.
+    {
+        use ash::vk::Handle;
+        let ctx=&domain.context;
+        let mut borrowed=unsafe {borrowed::BorrowedDomain::from_raw(
+            ctx.instance.handle().as_raw(),ctx.physical.as_raw(),ctx.device.as_ref().unwrap().handle().as_raw()
+        )}.unwrap();
+        let range=|id| {
+            let b=&domain.buffers[&id];
+            borrowed::BufferRange{handle:b.buffer.as_raw(),offset:0,bytes:b.bytes}
+        };
+        let left=[range(a),range(b)];
+        let right=[range(b),range(c)];
+        let prepared0=unsafe{borrowed.prepare(&words,&left,&root,[1024,1,1])}.unwrap();
+        let prepared1=unsafe{borrowed.prepare(&words,&right,&next,[1024,1,1])}.unwrap();
+        let mut bad=left;
+        bad[0].handle=0;
+        assert!(unsafe{borrowed.prepare(&words,&bad,&root,[1024,1,1])}.is_err());
+        for block in 0..8 {
+            let order=if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
+            for (arm,mode) in order.into_iter().enumerate() {
+                let start=Instant::now();
+                if mode==0 {
+                    unsafe{domain.dispatch(&ops)}.unwrap();
+                } else {
+                    domain.submit(0,0,|_,cmd,_|{
+                        unsafe{prepared0.record(cmd.as_raw());prepared1.record(cmd.as_raw());}
+                        Ok(())
+                    }).unwrap();
+                }
+                let ns=start.elapsed().as_nanos();
+                assert_eq!(domain.read(c).unwrap(),expected);
+                println!("VK_BORROWED_EXACT block={block} arm={arm} mode={mode} ns={ns} output_bytes={}",expected.len());
+            }
+        }
+        // Prepared descriptor leases remain valid across repeated
+        // recordings and are dropped only after every submission is fenced.
+    }
     // Same resident buffers and equivalent integer shader, descriptor ABI
     // versus physical device addresses supplied as root data.
     let bda_path=std::env::var_os("VICTORY_VK_DOMAIN_BDA_SPV").expect("validated BDA SPIR-V");
