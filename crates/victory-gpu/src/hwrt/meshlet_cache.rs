@@ -23,40 +23,52 @@ struct Entry<T> {
 // Sequential admissions usually append to the current shared upload block.
 // Keep that group's accounting inline; only a block change needs hashing.
 struct Groups {
-    last: Option<(u64,u64,usize)>,
+    last_id: u64,
+    last_charge: u64,
+    last_count: usize,
     rest: HashMap<u64,(u64,usize),DirectHashBuilder>,
 }
 impl Groups {
-    fn new()->Self { Self {last:None,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
+    fn new()->Self { Self {last_id:0,last_charge:0,last_count:0,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
 
     #[inline]
     fn contains(&self,id:u64)->bool {
-        self.last.is_some_and(|(key,_,_)|key==id)||self.rest.contains_key(&id)
+        self.last_id==id||self.rest.contains_key(&id)
     }
 
-    #[inline]
+    #[inline(always)]
     fn add(&mut self,id:u64,charge:u64)->u64 {
-        if let Some((key,old,count))=&mut self.last {
-            if *key==id {debug_assert_eq!(*old,charge);*count+=1;return 0;}
+        // IDs are nonzero. A sequential upload changes only this counter.
+        if self.last_id==id {
+            debug_assert_eq!(self.last_charge,charge);
+            self.last_count+=1;
+            return 0;
         }
+        self.switch_group(id,charge)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn switch_group(&mut self,id:u64,charge:u64)->u64 {
         let (old,count,added)=match self.rest.remove(&id) {
             Some((old,count))=>{debug_assert_eq!(old,charge);(old,count,0)},
             None=>(charge,0,charge),
         };
-        if let Some((key,old,count))=self.last.replace((id,old,count+1)) {
-            self.rest.insert(key,(old,count));
+        if self.last_id!=0 {
+            self.rest.insert(self.last_id,(self.last_charge,self.last_count));
         }
+        self.last_id=id;
+        self.last_charge=old;
+        self.last_count=count+1;
         added
     }
 
     #[inline]
     fn release(&mut self,id:u64)->u64 {
-        if let Some((key,old,count))=&mut self.last {
-            if *key==id {
-                *count-=1;
-                if *count==0 {let charge=*old;self.last=None;return charge;}
-                return 0;
-            }
+        if self.last_id==id {
+            self.last_count-=1;
+            if self.last_count==0 {self.last_id=0;return self.last_charge;}
+            return 0;
         }
         use std::collections::hash_map::Entry;
         let Entry::Occupied(mut e)=self.rest.entry(id) else {panic!("owned block")};
@@ -66,7 +78,7 @@ impl Groups {
     }
 
     #[cfg(test)]
-    fn is_empty(&self)->bool {self.last.is_none()&&self.rest.is_empty()}
+    fn is_empty(&self)->bool {self.last_id==0&&self.rest.is_empty()}
 }
 
 // Bounded probation for one-pass streaming once the cache is full.
