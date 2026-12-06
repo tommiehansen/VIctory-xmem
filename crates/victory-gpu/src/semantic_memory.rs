@@ -349,6 +349,11 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn piece_overlaps(&self,address:u64,len:usize)->bool {
+        self.pieces.as_ref().is_some_and(|book|book.overlaps(address,len))
+    }
+
+    #[cfg(windows)]
     pub(crate) fn piece_view(&self,address:u64,len:usize)->Option<crate::semantic_pieces::native::View> {
         self.pieces.as_ref()?.view(self,address,len)
     }

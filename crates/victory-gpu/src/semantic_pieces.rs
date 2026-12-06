@@ -201,6 +201,10 @@ impl Book {
         len!=0 && address>=self.base && end<=self.base+u64::from(self.slots)*LARGE
     }
 
+    fn overlaps(&self,address:u64,len:usize)->bool {
+        len!=0 && address<self.base+u64::from(self.slots)*LARGE && address.saturating_add(len as u64)>self.base
+    }
+
     // A fully coalesced slot has neither live nor resting units.
     fn empty_slots(&self)->impl Iterator<Item=u32>+'_ {
         self.free.iter().filter_map(|(&slot,runs)|
@@ -363,6 +367,15 @@ pub(crate) mod native {
         /// fault handler is installed and the Registry version is live.
         pub(crate) unsafe fn make_mapped(&mut self,host:&Host,registry:&Registry,version:Version)->Option<Arc<Piece>> {
             if version.owner!=Ownership::Immutable || !registry.current(version){return None;}
+            if let Some(addresses)=self.book.objects.get(&version.object) {
+                for address in addresses {
+                    let placement=&self.book.live[address];
+                    if placement.published && placement.piece.version==version
+                        && self.slots[&placement.piece.slot].mapped.is_some() {
+                        return Some(placement.piece.clone());
+                    }
+                }
+            }
             units_for(version.span.len())?;
             if !crate::safecopy::on(){return None;}
             self.settle(host);
@@ -421,6 +434,7 @@ pub(crate) mod native {
 
         pub(crate) fn revoke_object(&mut self,object:usize)->usize {self.book.revoke_object(object)}
         pub(crate) fn holds(&self,address:u64,len:usize)->bool {self.book.holds(address,len)}
+        pub(crate) fn overlaps(&self,address:u64,len:usize)->bool {self.book.overlaps(address,len)}
         pub(crate) fn view(&self,registry:&Registry,address:u64,len:usize)->Option<View> {
             let piece=self.book.lookup_ref(registry,address,len)?;
             let offset=piece.offset(address,len)?;

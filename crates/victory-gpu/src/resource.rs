@@ -1121,6 +1121,8 @@ enum Backing {
     Address(*mut u8),
     #[cfg(windows)]
     Viewed(*mut u8),
+    #[cfg(windows)]
+    Piece { address:u64, view:crate::semantic_pieces::native::View },
 }
 
 impl Drop for Backing {
@@ -3393,6 +3395,12 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+#[cfg(windows)]
+pub(crate) fn buffer_gpu_extent(this:This)->Option<(u64,u64)> {
+    let (_,len)=buffer_bytes(this)?;
+    Some((gpu_address(this),len))
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
@@ -3408,6 +3416,8 @@ impl Resource {
             Backing::Address(at) => at,
             #[cfg(windows)]
             Backing::Viewed(at) => at,
+            #[cfg(windows)]
+            Backing::Piece{ref view,..}=>view.system as *mut u8,
         }
     }
 }
@@ -3471,7 +3481,7 @@ fn hand_out_resource(
         }
     }
     #[cfg(windows)]
-    if desc.dimension == BUFFER {
+    if desc.dimension == BUFFER && !matches!(&resource.backing,Backing::Piece{..}) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
@@ -3535,7 +3545,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        if self.desc.dimension == BUFFER {
+        if self.desc.dimension == BUFFER && !matches!(&self.backing,Backing::Piece{..}) {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
@@ -3676,6 +3686,13 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         "resource at an address"
     );
+    #[cfg(windows)]
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(desc.width).unwrap_or(usize::MAX).max(1)) {
+        if desc.dimension!=BUFFER || desc.flags & 4 !=0 {return E_INVALIDARG;}
+        let Ok(len)=usize::try_from(desc.width) else{return E_INVALIDARG;};
+        let Some(view)=crate::semantic_observer::piece_view(address,len) else{return E_INVALIDARG;};
+        return hand_out_at(desc,Backing::Piece{address,view},clear,iid,out);
+    }
     hand_out_at(desc, Backing::Address(address as *mut u8), clear, iid, out)
 }
 
@@ -4147,6 +4164,8 @@ pub(crate) extern "system" fn custom_heap_properties(
 
 extern "system" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
+    #[cfg(windows)]
+    if let Backing::Piece{address,..}=&r.backing{return *address;}
     let at = r.data() as u64;
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
     // refuses others (diagnostics: which memory breaks that).
@@ -4159,6 +4178,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Address(_) => "at a title address".into(),
             #[cfg(windows)]
             Backing::Viewed(_) => "a view of title memory".into(),
+            #[cfg(windows)]
+            Backing::Piece{..}=>"native semantic piece".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")

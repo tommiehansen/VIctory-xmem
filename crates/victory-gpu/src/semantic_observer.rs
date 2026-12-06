@@ -27,6 +27,12 @@ fn with_registry(f: impl FnOnce(&mut Registry)) {
     GRAPHICS_REVISION.store(registry.graphics.revision(),Ordering::Release);
 }
 
+#[cfg(windows)]
+fn read_registry<T>(f:impl FnOnce(&Registry)->T)->Option<T>{
+    let r=REGISTRY.get()?.lock().unwrap_or_else(|e|e.into_inner());
+    Some(f(&r))
+}
+
 /// Called before title execution, only after all lifecycle hooks succeeded.
 pub fn hooked() {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()));
@@ -209,7 +215,7 @@ pub fn invalidated(at: usize, len: usize) {
 /// Open the exact reserved synthetic aperture after the unified title hook
 /// transaction. This does not certify any buffer or rewrite its address.
 #[cfg(windows)]
-pub fn open_pieces(base:u64,slots:u32)->bool {
+pub unsafe fn open_pieces(base:u64,slots:u32)->bool {
     let mut opened=false;
     with_registry(|r|opened=r.open_pieces(base,slots));
     if opened {PIECES_OPEN.store(true,Ordering::Release);}
@@ -219,13 +225,18 @@ pub fn open_pieces(base:u64,slots:u32)->bool {
 #[cfg(windows)]
 pub fn holds_piece(address:u64,len:usize)->bool {
     if !PIECES_OPEN.load(Ordering::Acquire){return false;}
-    let mut holds=false;with_registry(|r|holds=r.holds_piece(address,len));holds
+    read_registry(|r|r.holds_piece(address,len)).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn piece_overlaps(address:u64,len:usize)->bool {
+    PIECES_OPEN.load(Ordering::Acquire) && read_registry(|r|r.piece_overlaps(address,len)).unwrap_or(false)
 }
 
 #[cfg(windows)]
 pub(crate) fn piece_view(address:u64,len:usize)->Option<crate::semantic_pieces::native::View> {
     if !PIECES_OPEN.load(Ordering::Acquire){return None;}
-    let mut view=None;with_registry(|r|view=r.piece_view(address,len));view
+    read_registry(|r|r.piece_view(address,len)).flatten()
 }
 
 #[cfg(windows)]
@@ -243,13 +254,11 @@ pub unsafe fn make_mapped_piece(object:usize)->Option<u64>{
     // revalidate physical alias classification under the mapping gate;
     // lock order matches creation and remap events.
     crate::watch::stable_mapping(||{
+        let v=read_registry(|r|r.version(object)).flatten()?;
+        if crate::inplace::semantic_aliased(v.span.start(),v.span.len()){return None;}
         let mut result=None;
         with_registry(|r|{
-            if let Some(v)=r.version(object) {
-                if !crate::inplace::semantic_aliased(v.span.start(),v.span.len()) {
-                    result=unsafe{r.make_mapped_piece(host,object)};
-                }
-            }
+            if r.current(v) {result=unsafe{r.make_mapped_piece(host,object)};}
         });
         result
     }).flatten()
