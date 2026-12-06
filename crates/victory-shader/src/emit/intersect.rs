@@ -814,6 +814,29 @@ impl<'a> Lower<'a> {
     // No 24-coordinate cross-width phi set: only hit IDs and distances join.
     fn bvh_boxes_streamed(&mut self,at:NodeAt,kind:V,ray:&Ray,sort:bool)->[V;4] {
         let children=self.bvh_node_words(at,None,0,4);
+        // An entirely absent node has no valid intersection. Bypass both
+        // width arms, inverse clamping, coordinate work and the sort.
+        // Keep the first-page validity gate identical to the slab path.
+        static NODE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let node_prune=*NODE.get_or_init(||std::env::var("VICTORY_BVH_EMPTY_NODE_PRUNE").as_deref()==Ok("1"))
+            && !self.ray_probe && !self.loop_probe;
+        let node_skip=if node_prune{
+            let head=self.cur;
+            let none=self.s.m.i32(bvh::NONE);
+            let mut any=self.s.m.bool(false);
+            for &child in &children{
+                let valid=self.s.m.cmp(head,pred::NE,child,none);
+                any=self.s.m.bin(head,Bin::Or,any,valid);
+            }
+            if let NodeAt::Memory{mapped,..}=at{
+                any=self.s.m.bin(head,Bin::And,any,mapped);
+            }
+            let work=self.s.m.new_block();
+            let join=self.s.m.new_block();
+            self.s.m.terminate(head,Term::CondBr(any,work,join));
+            self.cur=work;
+            Some((head,join))
+        }else{None};
         let most=self.s.m.f32(f32::MAX.to_bits());
         let least=self.s.m.f32((-f32::MAX).to_bits());
         let inverse=ray.inverse.map(|x|{
@@ -968,6 +991,16 @@ impl<'a> Lower<'a> {
                 let (ia,ib)=(ids[a],ids[b]);
                 ids[a]=self.s.m.select(join,swap,ib,ia);
                 ids[b]=self.s.m.select(join,swap,ia,ib);
+            }
+        }
+        if let Some((head,join))=node_skip{
+            let tail=self.cur;
+            self.s.m.terminate(tail,Term::Br(join));
+            self.cur=join;
+            for id in &mut ids{
+                let result=self.s.m.phi(join,self.s.t.i32);
+                self.s.m.set_phi(result,vec![(none,head),(*id,tail)]);
+                *id=result;
             }
         }
         ids
