@@ -1,0 +1,13 @@
+name: DR XIV adjacent placed snapshot
+on:
+  push:
+    branches: ['btd/dr14-adjacent-placed-snapshot-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib adjacent_placed_snapshot_requires_exact_disjoint_ranges -- --nocapture

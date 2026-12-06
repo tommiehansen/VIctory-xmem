@@ -39,6 +39,25 @@ use crate::shadow::Shadow;
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
+fn shared_snapshot_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_SHARE_SNAPSHOT").is_some_and(|v| v == "1"))
+}
+
+// Only adjacent CPU-source, card-only copies. The same submission snapshot
+// must cover exactly the same bytes and neither destination may touch it.
+fn shared_snapshot_span(src: usize, len: usize, dst: usize, previous: (usize, usize, usize)) -> bool {
+    let (old_src, old_len, old_dst) = previous;
+    if src != old_src || len != old_len || !(65536..=MOST).contains(&len) {
+        return false;
+    }
+    let (Some(end), Some(dst_end), Some(old_end)) =
+        (src.checked_add(len), dst.checked_add(len), old_dst.checked_add(len))
+    else { return false };
+    (end <= dst || dst_end <= src) && (end <= old_dst || old_end <= src)
+        && (dst_end <= old_dst || old_end <= dst)
+}
+
 /// Since the last frame-rate line: copies at their place, their bytes, those
 /// out of a host copy, and texture copies out of one.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
@@ -54,6 +73,9 @@ pub(super) struct Placed {
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
     card_only: bool,
+    // Existing ordered step owns the source view for an adjacent copy.
+    shared_source: Option<(ID3D12Resource, u64)>,
+    reused_source: bool,
 }
 
 impl Placed {
@@ -81,6 +103,12 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+        if self.reused_source {
+            // The adjacent earlier step fills the same retained upload range.
+            // No CPU landing is allowed on this path.
+            debug_assert!(self.card_only && self.from.is_some() && self.shared_source.is_some());
+            return None;
+        }
         if !free && self.from.is_none() {
             return None;
         }
@@ -239,13 +267,36 @@ impl HostList {
         };
         let card_only = to.in_place();
         let own = shaders_own(src, len);
+        let share = card_only && own.is_none() && (65536..=MOST).contains(&len)
+            && shared_snapshot_on();
+        let reused = if share {
+            let deferred = self.deferred();
+            match deferred.copies.last() {
+                Some(Step::Placed(previous))
+                    if previous.card_only
+                        && shared_snapshot_span(src, len, dst, (previous.src, previous.len, previous.dst)) =>
+                {
+                    previous.shared_source.as_ref().zip(previous.from)
+                        .map(|((buffer, offset), data)| (buffer.clone(), *offset, data as *mut u8))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let reused_source = reused.is_some();
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
+            None if len <= MOST => match reused.or_else(|| self.scratch_at(len as u64)) {
                 Some(scratch) => Some(scratch),
                 None => return false,
             },
             None => return false,
+        };
+        let shared_source = if share {
+            scratch.as_ref().map(|(buffer, offset, _)| (buffer.clone(), *offset))
+        } else {
+            None
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
@@ -303,6 +354,8 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
             card_only,
+            shared_source,
+            reused_source,
         }));
         if !card_only {
             deferred.title_written();
@@ -376,5 +429,25 @@ mod tests {
             after.saturating_sub(before)
         );
         drop((card, pc));
+    }
+}
+
+#[cfg(test)]
+mod shared_snapshot_tests {
+    #[test]
+    fn adjacent_placed_snapshot_requires_exact_disjoint_ranges() {
+        use super::shared_snapshot_span as ok;
+        let n = 1 << 16;
+        let source = 0x10000;
+        let previous = (source, n, 0x30000);
+        assert!(ok(source, n, 0x40000, previous));
+        assert!(ok(source, n, 0x20000, previous));
+        assert!(!ok(source + 4, n, 0x40000, previous));
+        assert!(!ok(source, n - 4, 0x40000, previous));
+        assert!(!ok(source, n, source, previous));
+        assert!(!ok(source, n, 0x30004, previous));
+        assert!(!ok(source, n, 0x40000, (source, n, source + 4)));
+        assert!(!ok(source, n, usize::MAX - 4, previous));
+        assert!(!ok(usize::MAX - 4, n, 0x40000, (usize::MAX - 4, n, 0x30000)));
     }
 }
