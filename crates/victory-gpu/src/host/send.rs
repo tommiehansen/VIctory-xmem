@@ -42,16 +42,47 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+// A workgroup handles one short contiguous run. The snapshot contains one
+// header per run instead of an address for every dword.
+const SCATTER_RUNS:&str=r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint at; uint count; };
+ByteAddressBuffer snapshot : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint3 group:SV_GroupID,uint3 lane:SV_GroupThreadID){
+    if(group.x>=count) return;
+    uint3 h=snapshot.Load3(at+group.x*12u);
+    if(lane.x<h.z) card.Store(h.x+lane.x*4u,snapshot.Load(h.y+lane.x*4u));
+}
+"#;
+
+fn packed_runs_fit(ranges:&[(usize,usize)])->Option<(usize,usize)>{
+    let (mut runs,mut bytes)=(0usize,0usize);
+    for &(a,b) in ranges {
+        if short(a,b-a){runs+=1;bytes+=b-a;}
+    }
+    // Require a genuine payload reduction; don't expand singleton writes.
+    (runs>0 && runs*12+bytes<bytes*2).then_some((runs,bytes))
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
+    scatter_pass(host,false)
+}
+
+fn scatter_pass(host:&Host,packed:bool)->Option<&'static Pass>{
+    static PASS:OnceLock<Option<Pass>>=OnceLock::new();
+    static PACKED:OnceLock<Option<Pass>>=OnceLock::new();
+    let cache=if packed {&PACKED}else{&PASS};
+    cache.get_or_init(|| {
         let code = compile(
-            SCATTER,
+            if packed {SCATTER_RUNS}else{SCATTER},
             windows::core::s!("main"),
             windows::core::s!("cs_5_1"),
         )
@@ -321,6 +352,7 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    packed:bool,
 }
 
 /// Where a submission's bytes are taken to.
@@ -337,14 +369,31 @@ pub(super) fn take(
     host: &Host,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Own> {
-    let began = crate::clock::Instant::now();
+    static PACK:OnceLock<bool>=OnceLock::new();
+    static DIRECT:OnceLock<bool>=OnceLock::new();
+    take_with_policy(host,dirty,*PACK.get_or_init(||std::env::var("VICTORY_SEND_PACKED_RUNS").as_deref()==Ok("1")),
+        *DIRECT.get_or_init(||std::env::var("VICTORY_SEND_DIRECT_SINGLE").as_deref()==Ok("1")))
+}
+
+fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)],pack:bool,direct:bool)->Option<Own>{
+    let began=crate::clock::Instant::now();
     pass(host)?;
+    let pack=pack&&scatter_pass(host,true).is_some();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
+        // A single short contiguous upload needs neither an address stream
+        // nor a scatter dispatch. No other write to this resource exists in
+        // this prelude, so the existing CopyBufferRegion path suffices.
+        if direct && ranges.len()==1 && short(&ranges[0]){
+            let (a,b)=ranges[0];
+            copies.push(Copy{runs:vec![(a,at,b-a)],pairs:(at,0),packed:false});
+            at+=((b-a) as u64).next_multiple_of(16);
+            continue;
+        }
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             runs.push((a, at, b - a));
@@ -355,11 +404,13 @@ pub(super) fn take(
             .filter(|r| short(r))
             .map(|r| (r.1 - r.0) / 4)
             .sum();
-        copies.push(Copy {
-            runs,
-            pairs: (at, words as u32),
-        });
-        at += (words as u64 * 8).next_multiple_of(16);
+        let packed=if pack {packed_runs_fit(ranges)}else{None};
+        let (count,bytes)=packed.map_or((words,words*8),|(n,b)|(n,n*12+b));
+        // Header offsets and payload addresses are 32-bit in the shader.
+        let packed=packed.is_some() && at.saturating_add(bytes as u64)<=u32::MAX as u64;
+        let (count,bytes)=if packed{(count,bytes)}else{(words,words*8)};
+        copies.push(Copy {runs,pairs:(at,count as u32),packed});
+        at+=(bytes as u64).next_multiple_of(16);
     }
     if at == 0 {
         return None;
@@ -374,6 +425,19 @@ pub(super) fn take(
                 .iter()
                 .map(|&(a, to, n)| (from + a, memory.data + to as usize, n)),
         );
+        if copy.pairs.1==0 {continue;}
+        if copy.packed {
+            let mut payload=copy.pairs.0 as usize+copy.pairs.1 as usize*12;
+            for (i,&(a,b)) in ranges.iter().filter(|r|short(r)).enumerate(){
+                let header=(memory.data+copy.pairs.0 as usize+i*12) as *mut [u32;3];
+                // SAFETY: disjoint header and payload allocations in the
+                // retained submission snapshot. Dirty ranges are disjoint.
+                unsafe{header.write_unaligned([a as u32,payload as u32,((b-a)/4) as u32]);}
+                moves.push((from+a,memory.data+payload,b-a));
+                payload+=b-a;
+            }
+            continue;
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -406,10 +470,12 @@ pub(super) fn take(
         }
     };
     crate::jobs::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[0].fetch_add(copies.iter().flat_map(|c|&c.runs).map(|r|r.2 as u64).sum(),Ordering::Relaxed);
+    STATS[1].fetch_add(copies.iter().map(|c|c.runs.len() as u64).sum(),Ordering::Relaxed);
     STATS[2].fetch_add(
-        copies.iter().map(|c| u64::from(c.pairs.1)).sum(),
+        dirty.iter().zip(&copies).map(|((_,ranges),c)|if c.packed{
+            ranges.iter().filter(|r|short(r)).map(|&(a,b)|((b-a)/4) as u64).sum()
+        }else{u64::from(c.pairs.1)}).sum(),
         Ordering::Relaxed,
     );
     crate::shadow::copy_all(moves);
@@ -446,26 +512,26 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
-            {
+            for packed in [false,true] {
+                if !self.copies.iter().any(|c|c.pairs.1>0&&c.packed==packed){continue;}
+                let Some(pass)=scatter_pass(host,packed) else{continue;};
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty
                     .iter()
                     .zip(&self.copies)
-                    .filter(|(_, c)| c.pairs.1 > 0)
+                    .filter(|(_, c)| c.pairs.1 > 0 && c.packed==packed)
                 {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;
                     while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
+                        let n=(words-done).min(if packed{D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION}else{MOST});
+                        let constants=[at as u32+done*if packed{12}else{8},n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
+                        list.Dispatch(if packed{n}else{n.div_ceil(64)},1,1);
                         done += n;
                     }
                 }
@@ -482,6 +548,77 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_scatter_uses_fewer_payload_bytes_only(){
+        assert_eq!(packed_runs_fit(&[(0,4),(16,20)]),None);
+        assert_eq!(packed_runs_fit(&[(0,16),(32,64)]),Some((2,48)));
+        assert_eq!(packed_runs_fit(&[(0,256),(512,1024),(1025,1031)]),Some((1,256)));
+    }
+
+    #[test]
+    #[ignore="requires D3D12 host"]
+    fn packed_scatter_exact_gpu_replay(){
+        let host=crate::host::host().expect("WARP host");
+        let (initial,initial_data)=host.shared_buffer(4096).unwrap();
+        unsafe{std::ptr::write_bytes(initial_data,0x55,4096);}
+        let ranges=vec![(0,16),(32,64),(96,100),(128,384),(512,1024),(1025,1031)];
+        let mut expected=vec![0x55u8;4096];
+        let mut source=vec![0u8;4096];
+        for (i,b) in source.iter_mut().enumerate(){*b=(i*17+3) as u8;}
+        for &(a,b) in &ranges{expected[a..b].copy_from_slice(&source[a..b]);}
+        for packed in [false,true]{
+            let (shadow,staging)=Shadow::test_gpu_shadow(4096).unwrap();
+            let list=host.new_list().unwrap();
+            unsafe{
+                std::ptr::copy_nonoverlapping(source.as_ptr(),shadow.card_data() as *mut u8,4096);
+                list.list.CopyBufferRegion(&shadow.buffer,0,&initial,0,4096);
+            }
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            let dirty=vec![(shadow.clone(),ranges.clone())];
+            let own=take_with_policy(host,&dirty,packed,false).unwrap();
+            assert_eq!(own.copies[0].packed,packed);
+            unsafe{own.record(host,&list.list,&dirty);}
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            let (back,dst)=host.shared_buffer(4096).unwrap();
+            unsafe{list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,4096);}
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(unsafe{std::slice::from_raw_parts(dst,4096)},expected.as_slice());
+            drop((own,staging));
+        }
+        let (shadow,staging)=Shadow::test_gpu_shadow(4096).unwrap();
+        let list=host.new_list().unwrap();
+        unsafe{
+            std::ptr::copy_nonoverlapping(source.as_ptr(),shadow.card_data() as *mut u8,4096);
+            list.list.CopyBufferRegion(&shadow.buffer,0,&initial,0,4096);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        let dirty=vec![(shadow.clone(),vec![(128,384)])];
+        let own=take_with_policy(host,&dirty,false,true).unwrap();
+        assert_eq!(own.copies[0].pairs.1,0);
+        assert_eq!(own.copies[0].runs.len(),1);
+        unsafe{own.record(host,&list.list,&dirty);}
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        let (back,dst)=host.shared_buffer(4096).unwrap();
+        unsafe{list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,4096);}
+        list.close();
+        host.execute(&[&list]);
+        let mut single=vec![0x55u8;4096];
+        single[128..384].copy_from_slice(&source[128..384]);
+        assert_eq!(unsafe{std::slice::from_raw_parts(dst,4096)},single.as_slice());
+        drop((own,staging));
+        println!("DIRECT_SINGLE_EXACT bytes=256 dispatches=0");
+        println!("PACKED_SCATTER_EXACT arms=2 bytes=4096");
+    }
 
     fn sizes<T>(things: &[(T, u64)]) -> Vec<u64> {
         let mut sizes: Vec<u64> = things.iter().map(|(_, s)| *s).collect();
