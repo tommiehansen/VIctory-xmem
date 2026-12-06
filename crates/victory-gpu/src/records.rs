@@ -556,6 +556,73 @@ mod native_record_tests {
         assert_eq!(map.get(&vec![key.clone(), key]), None);
     }
 
+    // Real D3D12 allocation/publication and recording-local reuse.
+    // The fixture starts at the prepared-record boundary: it is not a
+    // guest dispatch, UM admission, or a physical GPU timing.
+    #[test]
+    #[ignore]
+    fn native_recording_table_publication_paired() {
+        let host = crate::host::host().expect("D3D12 host");
+        let (buffer, _) = host.shared_buffer(64 << 10).expect("mapped buffer");
+        let _ = canon();
+        for count in [1usize, 4, 8] {
+            let mut slots = vec![[0u64; 4]; count];
+            let mut prepared = Vec::new();
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let handle = slot.as_mut_ptr() as u64;
+                let resource: [u32; 14] = std::array::from_fn(|k| match k {
+                    0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+                });
+                let start = 0x32_2100_0000u64 + (i as u64)*128;
+                let mut desc = [0u32; 16];
+                (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, 32, 1);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+                let words = read_native_record(handle).expect("record");
+                let view = crate::descriptor::view_of(words[1], words[2]).expect("view");
+                assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 128)));
+                prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
+                    offset: i as u64*128, len: 128});
+            }
+            for block in 0..8 {
+                let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
+                for (pos, reuse) in order.into_iter().enumerate() {
+                    let list = host.new_list().expect("recording");
+                    let mut uncached = Vec::new();
+                    let mut indices = std::collections::HashSet::new();
+                    let mut first = None;
+                    let begin = std::time::Instant::now();
+                    let mut cold_ns = 0;
+                    for op in 0..128 {
+                        let index = if reuse {
+                            list.prepare_native_raw(std::hint::black_box(&prepared)).expect("cached table")
+                        } else {
+                            std::hint::black_box(native_raw_key(&prepared).expect("exact record"));
+                            let lease = native_raw_publish(&prepared).expect("uncached table");
+                            let index = lease.index();
+                            uncached.push(lease);
+                            index
+                        };
+                        if op == 0 {
+                            cold_ns = begin.elapsed().as_nanos();
+                            first = Some(index);
+                        }
+                        indices.insert(index);
+                        if reuse { assert_eq!(Some(index), first); }
+                    }
+                    let prepare_ns = begin.elapsed().as_nanos();
+                    assert_eq!(indices.len(), if reuse {1} else {128});
+                    let retire = std::time::Instant::now();
+                    drop(uncached);
+                    drop(list);
+                    let retire_ns = retire.elapsed().as_nanos();
+                    println!("DR12_ABI_PREPARED count={count} block={block} pos={pos} cache={} operations=128 allocations={} cold_ns={cold_ns} prepare_ns={prepare_ns} retire_ns={retire_ns}",
+                        u32::from(reuse), indices.len());
+                }
+            }
+        }
+    }
+
     #[test]
     fn native_snapshot_requires_exact_full_record() {
         let start = 0x1234_5670;

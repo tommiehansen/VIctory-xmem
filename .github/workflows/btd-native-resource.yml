@@ -21,6 +21,15 @@ jobs:
       - run: cargo check -p victory-gpu --all-targets
       - run: cargo test -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
       - run: cargo test -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+      - name: Paired prepared descriptor publication (WARP CPU component)
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_RECORD_RANGES: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee abi-prepared.log
+          test "$(grep -c DR12_ABI_PREPARED abi-prepared.log)" = 96
       - shell: bash
         run: |
           set -euo pipefail
@@ -36,4 +45,5 @@ jobs:
           path: |
             abi.log
             abi-structured.log
+            abi-prepared.log
             abi-export/
