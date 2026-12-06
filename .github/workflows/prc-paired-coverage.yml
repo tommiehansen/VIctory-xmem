@@ -172,6 +172,31 @@ jobs:
               test "$(grep -c 'MESH_LANE_COUNT_EXTENDED_EXACT case=' "$RUNNER_TEMP/native/paired.log")" -eq 4
               test "$(grep -c 'MESH_LANE_COUNT_REJECT_EXACT wave64=' "$RUNNER_TEMP/native/paired.log")" -eq 2
               ;;
+            657)
+              export VICTORY_D3D12_WARP=1
+              cargo test --locked --release -p victory-gpu --features diagnostics --lib direct_twin_copy_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'DIRECT_TWIN_EXACT format=' "$RUNNER_TEMP/native/paired.log")" -eq 192
+              for enabled in 0 1; do
+                VICTORY_DIRECT_TWIN_COPY=$enabled cargo test --locked --release -p victory-gpu --features diagnostics --lib direct_twin_production_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/production-$enabled.log"
+                test "$(grep -c 'DIRECT_TWIN_PRODUCTION format=' "$RUNNER_TEMP/native/production-$enabled.log")" -eq 6
+                test "$(grep -c 'DIRECT_TWIN_RETIRE format=' "$RUNNER_TEMP/native/production-$enabled.log")" -eq 2
+              done
+              ;;
+            659)
+              export VICTORY_D3D12_WARP=1
+              cargo test --locked --release -p victory-gpu --features diagnostics --lib bc_band_upload_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'BC_UPLOAD_EXACT swizzle=' "$RUNNER_TEMP/native/paired.log")" -eq 128
+              for enabled in 0 1; do
+                VICTORY_BC_BAND_STREAM=$enabled cargo test --locked --release -p victory-gpu --features diagnostics --lib bc_band_production_refresh_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/production-$enabled.log"
+                test "$(grep -c 'BC_PRODUCTION pass=' "$RUNNER_TEMP/native/production-$enabled.log")" -eq 12
+                test "$(grep -c 'BC_PRODUCTION_FAULT enabled=' "$RUNNER_TEMP/native/production-$enabled.log")" -eq 2
+              done
+              ;;
+            660)
+              export VICTORY_NGG_EXPORT="$(cygpath -w "$RUNNER_TEMP/native/export")"
+              cargo test --locked -p victory-shader --lib mesh_lane_count64_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'MESH_W64_RENDER_EXACT case=' "$RUNNER_TEMP/native/paired.log")" -eq 4
+              ;;
             *) exit 2 ;;
           esac
           printf 'Pinned native fixture: PR #%s head %s; raw evidence retained. Targeted correctness and timing are separate; no physical GPU claim.\n' "$PR_NUMBER" "$EXPECTED_HEAD" >> "$GITHUB_STEP_SUMMARY"
@@ -183,6 +208,25 @@ jobs:
         run: |
           gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr-after.json"
           python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr-after.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['base']['sha']==os.environ['EXPECTED_BASE'] and p['state']=='open', 'stale revision: rediscover'"
+      - name: Write qualified route identity
+        if: success()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, hashlib
+          from pathlib import Path
+          n, head, base, mode = (os.environ[k] for k in ("PR_NUMBER", "EXPECTED_HEAD", "EXPECTED_BASE", "BENCH_MODE"))
+          key = hashlib.sha256(f"{n}:{head}:{base}:{mode}".encode()).hexdigest()[:40]
+          assert key == "${{ matrix.key }}"
+          Path(os.environ["RUNNER_TEMP"], "qualified-route.json").write_text(json.dumps({"pr": int(n), "head": head, "base": base, "mode": mode, "key": key, "run": os.environ["GITHUB_RUN_ID"]}))
+          PY
+      - name: Retain qualification marker
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualified-route-${{ matrix.pr }}-${{ matrix.mode }}-${{ matrix.key }}
+          path: ${{ runner.temp }}/qualified-route.json
+          if-no-files-found: error
       - name: Retain raw comparison evidence
         if: always()
         uses: actions/upload-artifact@v4
