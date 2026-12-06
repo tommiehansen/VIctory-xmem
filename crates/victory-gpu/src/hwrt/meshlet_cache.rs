@@ -3,7 +3,7 @@
 //! drops the cache's reference, using the existing fence retirement path.
 use super::freed::{AddressMap, DirectHashBuilder, Spans};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 
 pub(super) const BUDGET: u64 = 512 << 20;
@@ -17,6 +17,7 @@ struct Entry<T> {
     charge: u64,
     group: Option<NonZeroU64>,
     used: AtomicU64,
+    serial: u64,
 }
 
 pub(super) struct Stats {
@@ -38,6 +39,9 @@ pub(super) struct MeshletCache<T> {
     track_at: u64,
     epoch_shift: u32,
     epoch_policy: bool,
+    // Created only after actual pressure. Stale keys are generation checked.
+    eviction: Option<VecDeque<(Key,u64)>>,
+    entries: usize,
     // committed block address -> (charge, number of cache entries)
     groups: HashMap<u64, (u64, usize), DirectHashBuilder>,
     bytes: u64,
@@ -54,7 +58,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, groups: HashMap::with_hasher(DirectHashBuilder::seeded()), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, entries: 0, groups: HashMap::with_hasher(DirectHashBuilder::seeded()), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
@@ -125,6 +129,7 @@ impl<T> MeshletCache<T> {
     fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
         let Some(entry) = self.map.remove(key) else { return false };
         let entry = *entry;
+        self.entries -= 1;
         Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
         dropped.push(entry.value);
         true
@@ -156,6 +161,42 @@ impl<T> MeshletCache<T> {
         } else { charge }
     }
 
+    #[cold]
+    fn rebuild_eviction(&mut self) {
+        let mut keys = Vec::with_capacity(self.entries);
+        self.map.visit(|key, entry| keys.push((entry.serial, *key)));
+        keys.sort_unstable();
+        self.eviction = Some(keys.into_iter().map(|(serial,key)|(key,serial)).collect());
+    }
+
+    #[cold]
+    fn evict_packed(&mut self, target: u64, dropped: &mut Vec<T>) {
+        if self.eviction.is_none() { self.rebuild_eviction(); }
+        let mut queue = self.eviction.take().expect("pressure queue");
+        let epoch = (self.misses >> self.epoch_shift) + 1;
+        let window = ((self.entries.max(64) as u64) >> self.epoch_shift).max(1);
+        // Keep recently reused keys on the first pass, preferring cold
+        // admissions. If all remaining bytes are hot, a second pass is
+        // required to preserve the hard ownership budget.
+        for protect in [true,false] {
+            let count = queue.len();
+            for _ in 0..count {
+                if self.bytes <= target { break; }
+                let Some((key,serial))=queue.pop_front() else { break; };
+                let Some(entry)=self.map.get(&key) else { continue; };
+                if entry.serial != serial { continue; }
+                let used=entry.used.load(Ordering::Relaxed);
+                if protect && used & REUSED != 0 && epoch.saturating_sub(used & !REUSED) <= window {
+                    queue.push_back((key,serial));
+                    continue;
+                }
+                if self.remove(&key,dropped) { self.evicted+=1; }
+            }
+        }
+        debug_assert!(self.bytes<=target);
+        self.eviction=Some(queue);
+    }
+
     fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Vec<T> {
         self.misses += 1;
         let mut dropped = Vec::new();
@@ -178,43 +219,56 @@ impl<T> MeshletCache<T> {
             let room = self.budget - charge;
             if self.bytes > room {
                 let target = room.min(self.budget - self.budget / 4);
-                let epoch = (self.misses >> self.epoch_shift) + 1;
-                let window = ((self.map.len().max(64) as u64) >> self.epoch_shift).max(1);
-                let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
-                    let mut used = entry.used.load(Ordering::Relaxed);
-                    // Reused entries are protected against a one-pass scan.
-                    // Expire the protection, not the entry, after enough
-                    // intervening admissions to preserve changing hot sets.
-                    if self.epoch_policy && epoch.saturating_sub(used & !REUSED) > window {
-                        used &= !REUSED;
+                if self.epoch_policy {
+                    self.evict_packed(target,&mut dropped);
+                } else {
+                    let epoch = (self.misses >> self.epoch_shift) + 1;
+                    let window = ((self.map.len().max(64) as u64) >> self.epoch_shift).max(1);
+                    let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
+                        let mut used = entry.used.load(Ordering::Relaxed);
+                        // Reused entries are protected against a one-pass scan.
+                        // Expire the protection, not the entry, after enough
+                        // intervening admissions to preserve changing hot sets.
+                        if self.epoch_policy && epoch.saturating_sub(used & !REUSED) > window {
+                            used &= !REUSED;
+                        }
+                        (used, *key)
+                    }).collect();
+                    // Partition into oldest quarters rather than sorting the
+                    // entire registry. Sort only the next eviction chunk to
+                    // preserve exact age/tie ordering and avoid over-eviction.
+                    let chunk = (candidates.len() / 4).max(1);
+                    let mut rest = candidates.as_mut_slice();
+                    while self.bytes > target && !rest.is_empty() {
+                        let n = chunk.min(rest.len());
+                        if n < rest.len() { rest.select_nth_unstable(n); }
+                        let (oldest, tail) = rest.split_at_mut(n);
+                        oldest.sort_unstable();
+                        for &mut (_, key) in oldest {
+                            if self.bytes <= target { break; }
+                            if self.remove(&key, &mut dropped) { self.evicted += 1; }
+                        }
+                        rest = tail;
                     }
-                    (used, *key)
-                }).collect();
-                // Partition into oldest quarters rather than sorting the
-                // entire registry. Sort only the next eviction chunk to
-                // preserve exact age/tie ordering and avoid over-eviction.
-                let chunk = (candidates.len() / 4).max(1);
-                let mut rest = candidates.as_mut_slice();
-                while self.bytes > target && !rest.is_empty() {
-                    let n = chunk.min(rest.len());
-                    if n < rest.len() { rest.select_nth_unstable(n); }
-                    let (oldest, tail) = rest.split_at_mut(n);
-                    oldest.sort_unstable();
-                    for &mut (_, key) in oldest {
-                        if self.bytes <= target { break; }
-                        if self.remove(&key, &mut dropped) { self.evicted += 1; }
-                    }
-                    rest = tail;
                 }
             }
             self.add_charge(group, charge)
         };
         debug_assert!(self.bytes <= self.budget - added);
         self.bytes += added;
-        if let Some(old) = self.map.insert(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now) })) {
+        let serial = self.misses;
+        if let Some(old) = self.map.insert(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now), serial })) {
             let old = *old;
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
             dropped.push(old.value);
+        } else { self.entries += 1; }
+        if let Some(queue)=self.eviction.as_mut() {
+            queue.push_back((key,serial));
+            // Do not let title frees or duplicate admissions accumulate an
+            // unbounded queue of stale generations between pressure events.
+            if queue.len()>self.entries.saturating_mul(2).saturating_add(1024) {
+                self.rebuild_eviction();
+            }
         }
         self.peak = self.peak.max(self.bytes);
         dropped
@@ -224,7 +278,9 @@ impl<T> MeshletCache<T> {
         let groups = &mut self.groups;
         let bytes = &mut self.bytes;
         let removed = self.map.invalidate(spans, |_, entry, _| Self::release_charge(groups, bytes, entry));
+        self.entries -= removed;
         self.freed += removed as u64;
+        if self.entries==0 { self.eviction=None; }
     }
 
     pub(super) fn trim_idle(&mut self, now: u64) -> Vec<T> {
@@ -242,7 +298,7 @@ impl<T> MeshletCache<T> {
 
     pub(super) fn stats(&self) -> Stats {
         Stats {
-            entries: self.map.len(), bytes: self.bytes, peak: self.peak,
+            entries: self.entries, bytes: self.bytes, peak: self.peak,
             hits: self.hits.load(Ordering::Relaxed), misses: self.misses,
             evicted: self.evicted, expired: self.expired, freed: self.freed, oversized: self.oversized,
         }
@@ -253,6 +309,24 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_pressure_queue_stale_generations_are_bounded() {
+        let mut c = MeshletCache::new_packed(true, 4*64);
+        for i in 1..=8u64 { c.insert_packed((i*256,3,false),i,None,64); }
+        assert!(c.eviction.is_some());
+        for i in 0..5000u64 {
+            let key=(0x10000,3,false);
+            c.insert_packed(key,i,None,64);
+            c.invalidate(&Spans::One((key.0,key.0+1)));
+            assert!(c.stats().bytes<=256);
+            assert!(c.eviction.as_ref().is_none_or(|q|q.len()<=c.entries*2+1024));
+            assert_eq!(c.entries,c.map.len());
+        }
+        c.invalidate(&Spans::One((0,u64::MAX)));
+        assert_eq!(c.entries,0);
+        assert!(c.eviction.is_none());
+    }
 
     #[test]
     fn hwrt_meshlet_cache_pressure_keeps_repeated_hot_keys() {
