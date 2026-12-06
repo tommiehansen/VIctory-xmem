@@ -507,7 +507,7 @@ pub(crate) fn native_texture_binding(handle: u64, retained: &mut HashMap<u32, Na
     { return None; }
     let c = canon();
     let key = key_of(words[1],words[2]);
-    if reuse {
+    if reuse && !retained.is_empty() {
         let slot = places()?.find(&c.keys, key);
         if let Some(lease) = retained.get(&slot) {
             if lease.key != key || !c.holds(slot, key) { return None; }

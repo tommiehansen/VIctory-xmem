@@ -23,6 +23,14 @@ jobs:
           cargo test --locked --release -p victory-gpu --lib native_texture_recording_retains_one_lease -- --ignored --nocapture --test-threads=1 | tee texture.log
           grep -q DR14_TEXTURE_RETAINED_EXACT texture.log
           test "$(grep -c PRC_TEXTURE_LEASE texture.log)" -eq 24
+      - name: Object generation recycling and retained lifetime
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-gpu --lib native_texture_lease_rejects_recycled_generation -- --ignored --nocapture --test-threads=1 | tee recycle.log
+          grep -q PRC_TEXTURE_RECYCLED_GENERATION_EXACT recycle.log
       - name: Real descriptor publication and changing independent resource sets
         shell: bash
         env:
