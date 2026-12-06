@@ -14,6 +14,7 @@ expected=0
 for family in "${families[@]}"; do
 if [[ "$family" == abi-wide* ]]; then offsets=(0 12 16);
 elif [[ "$family" == abi-cbv || "$family" == abi-dynamic-cbv ]]; then offsets=(0 4 12 16);
+elif [[ "$family" == abi-visibility ]]; then offsets=(8 12 16);
 else offsets=(0 4 8); fi
 expected=$((expected + ${#offsets[@]} * 12))
 for offset in "${offsets[@]}"; do

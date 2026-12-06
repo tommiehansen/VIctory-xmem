@@ -21647,6 +21647,139 @@ mod tests {
         CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
     }
 
+
+    // Synthetic visibility/geometry record processing: eight independent
+    // structured resources, 32 invocations and 64/96/128 live input words.
+    // Read every field before the cross-resource reduction. This is a
+    // register-pressure candidate, not claimed to spill until final AMD ISA.
+    #[test]
+    #[cfg(windows)]
+    #[ignore="translated multi-resource geometry visibility pressure"]
+    fn native_visibility_pressure_exact(){
+        use super::super::{HostShader,host::{Host,Dispatch,Root,View,Stride},
+            shader::{RECORDS_HERE,RECORDS_CHUNKS,RECORDS_SPACE,RECORD_TAG,
+                CARRY_RANGES_HERE,record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&out{std::fs::create_dir_all(dir).unwrap();}
+        const LANES:u32=32;
+        const SOURCES:u32=8;
+        let first_view=2+RECORDS_CHUNKS;
+        RECORDS_HERE.set(Some(1));CARRY_RANGES_HERE.set(Some(true));
+        for fields in [8u32,12,16] {
+            let mut words=vec![0xBE82_0300,0xBE83_0380,0xBE84_0301,0xBE85_0380];
+            for i in 0..SOURCES{
+                words.extend([0xF408_0201+(i<<8),0xFA00_0000+i*32]);
+            }
+            words.extend([0xF408_0A02,0xFA00_0000,0xBF8C_C07F]);
+            for i in 0..SOURCES{
+                for field in 0..fields{
+                    let dst=4+i*fields+field;
+                    words.extend([0xE030_2000+field*4,0x8002_0000+(i<<16)+(dst<<8)]);
+                }
+            }
+            words.push(0xBF8C_0F70);
+            // XOR corresponding fields across all resources. The output
+            // depends on every load, including the last resource.
+            for field in 0..fields{
+                let dst=4+field;
+                for i in 1..SOURCES{
+                    let src=4+i*fields+field;
+                    words.push((0x1D<<25)|(dst<<17)|(src<<9)|(256+dst));
+                }
+            }
+            // Output rows are padded to 64 bytes, using lane * 64.
+            words.push(0x3406_0086);
+            for field in 0..fields{
+                words.extend([0xE070_1000+field*4,0x800A_0003+((4+field)<<8)]);
+            }
+            words.push(S_ENDPGM);
+            let layout=||vec![root(RootType::Table,0,0),root(RootType::Table,1,1)];
+            let used=||{
+                let mut used:Vec<_>=(0..SOURCES).map(|i|UsedResource{
+                    kind:ResourceType::Srv,root:RootType::Table,table_offset_dwords:i*8,
+                    lower_bound:0,stride:fields*4,dwords:4,user_data:0,slot:0,
+                }).collect();
+                used.push(UsedResource{kind:ResourceType::Uav,root:RootType::Table,
+                    table_offset_dwords:0,lower_bound:0,stride:1,dwords:4,user_data:1,slot:1});
+                used
+            };
+            let base=lower_group_with_lds(&words,layout(),used(),false,[LANES,1,1],0).unwrap();
+            let native=super::with_native_fixed(||lower_group_with_lds(
+                &words,layout(),used(),false,[LANES,1,1],0)).unwrap();
+            assert!(native.record_ranges.1<base.record_ranges.1);
+            assert_eq!(native.user_data.iter().filter(|u|
+                u.root==RootType::Other(super::super::USER_NATIVE_RAW_SRV)).count(),SOURCES as usize);
+            for (mode,lowered) in [base,native].into_iter().enumerate(){
+                assert_eq!(lowered.wave_size,None);
+                let mut shader=HostShader{
+                    stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+                    samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
+                    root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![],half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                if let Some(dir)=&out{
+                    let stem=format!("abi-visibility-{fields}-{mode}");
+                    std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+                }
+                let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data{
+                    constants[u.index as usize]=match (u.root,u.slot){
+                        (RootType::Table,0)=>0,
+                        (RootType::Table,1)=>SOURCES*32,
+                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_RAW_SRV=>first_view+u.dword/8,
+                        _=>panic!("unexpected visibility root {u:?}"),
+                    };
+                }
+                for seed in [0x1234_5678u32,0xcafe_babe]{
+                    let data:Vec<Vec<u32>>=(0..SOURCES).map(|i|(0..LANES*fields)
+                        .map(|j|seed.wrapping_add(i.wrapping_mul(0x9e37_79b9))
+                            .rotate_left((j+i)%32)^j.wrapping_mul(65599)).collect()).collect();
+                    let mut records=vec![0u32;((SOURCES+1)*8) as usize];
+                    for i in 0..SOURCES{
+                        let at=records.len();
+                        let bytes=LANES*fields*4;
+                        let (tail,high)=record_range_words(7+i,11,u64::from(RECORDS_SPACE)+at as u64*4,bytes);
+                        let rec=i as usize*8;
+                        records[rec..rec+4].copy_from_slice(&[RECORD_TAG,7+i,11,(1<<31)|high]);
+                        records[rec+4..rec+8].copy_from_slice(&tail);
+                        records.extend_from_slice(&data[i as usize]);
+                    }
+                    let (tail,high)=record_range_words(23,11,u64::from(RECORDS_SPACE),LANES*64);
+                    let rec=SOURCES as usize*8;
+                    records[rec..rec+4].copy_from_slice(&[RECORD_TAG,23,11,(1<<31)|high]);
+                    records[rec+4..rec+8].copy_from_slice(&tail);
+                    let mut views:Vec<_>=(0..first_view+SOURCES).map(|_|View::NullTexture).collect();
+                    views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(LANES*16);
+                    for i in 0..SOURCES{
+                        views[(first_view+i) as usize]=View::Buffer{data:&data[i as usize],stride:Stride::Raw};
+                    }
+                    let got=host.dispatch(&root,&pso,&Dispatch{
+                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let mut expected=vec![0u32;(LANES*16) as usize];
+                    for lane in 0..LANES{
+                        for field in 0..fields{
+                            expected[(lane*16+field) as usize]=data.iter()
+                                .map(|v|v[(lane*fields+field) as usize]).fold(0,|a,b|a^b);
+                        }
+                    }
+                    assert_eq!(got,vec![expected],"fields={fields} mode={mode} seed={seed}");
+                }
+                println!("DR14_VISIBILITY_EXACT fields={fields} mode={mode} lanes={LANES} resources={SOURCES}");
+            }
+        }
+        CARRY_RANGES_HERE.set(None);RECORDS_HERE.set(None);
+    }
+
     #[test]
     #[cfg(windows)]
     #[ignore = "translated texture SRV execution including OOB"]
