@@ -370,7 +370,7 @@ impl HostList {
                 Some(&mut rows), Some(&mut row), Some(&mut total));
         }
         if !guest.exact_host_copy(&footprint.Footprint)
-            || !direct_readback_span(row, rows, footprint.Footprint.RowPitch, len, total)
+            || !direct_pitched_source_span(row, rows, footprint.Footprint.RowPitch, len, total)
         { return None; }
         let from = crate::shadow::find(src, len).filter(|s| s.in_place())?;
         let offset = from.offset(src);
@@ -479,6 +479,16 @@ fn direct_source_span(src: u64, len: u64, offset: u64, width: u64, target: (u64,
     end <= target.0 || target_end <= src
 }
 
+// A texture upload reads only the texels of each row. Padding need not
+// be materialized in a second buffer. The exact native extent still has
+// to fit, including every inter-row gap. Do not apply this to readbacks.
+fn direct_pitched_source_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
+    let pitch=u64::from(pitch);
+    if row==0 || rows==0 || row>pitch || !pitch.is_multiple_of(256) {return false;}
+    pitch.checked_mul(u64::from(rows-1)).and_then(|n|n.checked_add(row))==Some(len)
+        &&total==len
+}
+
 fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
     row!=0&&rows!=0&&row==u64::from(pitch)&&pitch.is_multiple_of(256)
         &&row.checked_mul(u64::from(rows))==Some(len)&&total==len
@@ -486,6 +496,22 @@ fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_pitched_source_preserves_exact_native_extent(){
+        use super::{direct_pitched_source_span as source,direct_readback_span as dest};
+        // 4x4 RGBA, native row pitch 256, no padding after the last row.
+        assert!(source(16,4,256,784,784));
+        assert!(source(16,1,256,16,16));
+        assert!(source(256,4,256,1024,1024));
+        assert!(!dest(16,4,256,784,784));
+        assert!(!source(16,4,256,783,784));
+        assert!(!source(16,4,256,784,1024));
+        assert!(!source(257,4,256,1025,1025));
+        assert!(!source(16,4,255,781,781));
+        assert!(!source(0,4,256,768,768));
+        assert!(!source(16,0,256,0,0));
+    }
+
     #[test]
     fn direct_texture_source_requires_disjoint_exact_span() {
         use super::direct_source_span as ok;

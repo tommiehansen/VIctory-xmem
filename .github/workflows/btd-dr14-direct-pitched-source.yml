@@ -1,0 +1,33 @@
+name: DR XIV exact pitched direct source
+on:
+  push:
+    branches: ['btd/dr14-direct-pitched-source-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib full_overwrite_rejects_partial_and_multiplane -- --nocapture
+      - name: Baseline and production full overwrite exact readback
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -o pipefail
+          VICTORY_TEXTURE_FULL_OVERWRITE=0 cargo test --locked -p victory-gpu --lib buffer_data_reaches_the_host_texture -- --nocapture --test-threads=1
+          VICTORY_TEXTURE_FULL_OVERWRITE=1 cargo test --locked -p victory-gpu --lib buffer_data_reaches_the_host_texture -- --nocapture --test-threads=1 | tee overwrite.log
+          grep -q 'DR14_FULL_OVERWRITE_EXACT rows=4 skipped_zero=1' overwrite.log
+          VICTORY_TEXTURE_FULL_OVERWRITE=0 cargo test --locked -p victory-gpu --lib full_texture_overwrite_chain_exact -- --nocapture --test-threads=1
+          VICTORY_TEXTURE_FULL_OVERWRITE=1 cargo test --locked -p victory-gpu --lib full_texture_overwrite_chain_exact -- --nocapture --test-threads=1 | tee chain.log
+          grep -q 'DR14_FULL_OVERWRITE_CHAIN_EXACT rows=4 skipped_zero=2' chain.log
+      - name: Prior texture ownership and readback regressions
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_TEXTURE_FULL_OVERWRITE: '1'
+        run: cargo test --locked -p victory-gpu --lib what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib direct_readback_ -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib direct_texture_source_requires_disjoint_exact_span -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib direct_pitched_source_preserves_exact_native_extent -- --nocapture
