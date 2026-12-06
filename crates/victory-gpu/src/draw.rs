@@ -2186,15 +2186,16 @@ impl State {
             } else {
                 None
             };
-            let mut direct_va = std::collections::BTreeMap::<u8, (u64, bool)>::new();
+            let mut direct_va = [None::<(u64, bool)>; 32];
             let mut direct_va_dummy = None;
             for u in &t.host.user_data {
                 if u.root == RootType::Other(victory_shader::emit::USER_DIRECT_ROOT_VA) {
-                    if let std::collections::btree_map::Entry::Vacant(entry) = direct_va.entry(u.slot) {
+                    let Some(entry) = direct_va.get_mut(usize::from(u.slot)) else { return false; };
+                    if entry.is_none() {
                         let Some(binding) = self.direct_root_va_binding(list, compute, u.slot, &mut direct_va_dummy) else {
                             return false;
                         };
-                        entry.insert(binding);
+                        *entry = Some(binding);
                     }
                 }
             }
@@ -2215,7 +2216,7 @@ impl State {
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::{USER_ROOT_ADDRESS, USER_ROOT_CHUNK};
                         if kind == victory_shader::emit::USER_DIRECT_ROOT_VA {
-                            values[u.index as usize] = u32::from(direct_va.get(&u.slot).is_some_and(|b| b.1));
+                            values[u.index as usize] = u32::from(direct_va.get(usize::from(u.slot)).and_then(|b| *b).is_some_and(|b| b.1));
                             continue;
                         }
                         if kind == victory_shader::emit::USER_NATIVE_ROOT_SRV {
@@ -2319,7 +2320,7 @@ impl State {
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && (victory_shader::emit::DIRECT_ROOT_VA_FIRST..victory_shader::emit::DIRECT_ROOT_VA_END).contains(&slot)
-                        && let Some(&(gpu, _)) = direct_va.get(&(slot - victory_shader::emit::DIRECT_ROOT_VA_FIRST))
+                        && let Some((gpu, _)) = direct_va.get(usize::from(slot - victory_shader::emit::DIRECT_ROOT_VA_FIRST)).and_then(|b| *b)
                     {
                         // SAFETY: the actual mirror or valid dummy is held by the list.
                         unsafe { l.SetComputeRootShaderResourceView(param, gpu); }
