@@ -9,7 +9,7 @@ use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 31] = [
     "total",
     "arith",
     "math_call",
@@ -36,6 +36,11 @@ pub const KINDS: [&str; 26] = [
     "clamp",
     "loop_counter",
     "blocks",
+    "guest_page_nonzero",
+    "guest_page_proof",
+    "guest_page_applied",
+    "guest_directory_requested",
+    "guest_directory_live",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
@@ -133,6 +138,12 @@ impl Module {
             }
         }
         let mut c = Census::default();
+        for (name, count) in [
+            "guest_page_nonzero", "guest_page_proof", "guest_page_applied",
+            "guest_directory_requested",
+        ].into_iter().zip(self.guest_page_counts) {
+            c.counts[k(name)] = count;
+        }
         for (b, blk) in self.blocks.iter().enumerate() {
             if !seen[b] {
                 continue;
@@ -164,6 +175,7 @@ impl Module {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
+                    Some(Tag::GuestDirectory) => c.counts[k("guest_directory_live")] += 1,
                     None => {}
                 }
                 let _ = V::Inst(i);

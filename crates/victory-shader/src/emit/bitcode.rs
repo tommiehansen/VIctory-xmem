@@ -23,6 +23,8 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// An immutable guest page-directory load (not an ordinary resource read).
+    GuestDirectory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -250,6 +252,8 @@ pub(crate) struct Module {
     /// Loads from immutable runtime tables (e.g. `records` metadata) that are
     /// pure for the whole run of the shader.
     pure_loads: std::collections::HashSet<u32>,
+    // Diagnostic only: nonzero sites, proof passed, applied, directory requests.
+    guest_page_counts: [u32; 4],
 }
 
 impl Module {
@@ -416,6 +420,22 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    pub(crate) fn note_guest_page_proof(&mut self, proven: bool, applied: bool) {
+        if census::enabled() {
+            self.guest_page_counts[0] += 1;
+            self.guest_page_counts[1] += u32::from(proven);
+            self.guest_page_counts[2] += u32::from(applied);
+        }
+    }
+
+    pub(crate) fn mark_guest_directory(&mut self, v: V) {
+        self.mark_pure(v);
+        if census::enabled() {
+            self.guest_page_counts[3] += 1;
+            self.tag(v, Tag::GuestDirectory);
         }
     }
 

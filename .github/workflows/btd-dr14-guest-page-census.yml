@@ -1,0 +1,15 @@
+name: DR XIV guest-page admission census
+on:
+  push:
+    branches: ['btd/dr14-guest-page-census-20261207']
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      VICTORY_SHADER_CENSUS: census.tsv
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib guest_page_lookup_survives_interleaved_loads_and_stores -- --nocapture
+      - run: cargo test --locked -p victory-shader --lib guest_page_offset_proof_preserves_the_full_page_number -- --nocapture
+      - run: cargo check --locked -p victory-shader

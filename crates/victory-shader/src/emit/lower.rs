@@ -4726,9 +4726,12 @@ impl<'a> Lower<'a> {
     }
 
     fn guest_address(&mut self, lo: V, hi: V, offset: i32) -> GuestAddress {
-        if offset != 0 && super::reuse_guest_pages() {
+        if offset != 0 && (super::reuse_guest_pages() || super::bitcode::census::enabled()) {
             let (bits, residue) = self.s.m.low_bits_of(lo, 8);
-            if stays_on_guest_page(bits, residue, offset) {
+            let proven = stays_on_guest_page(bits, residue, offset);
+            let applied = proven && super::reuse_guest_pages();
+            self.s.m.note_guest_page_proof(proven, applied);
+            if applied {
                 // We stay in an aligned band of at most 64 KiB, so the
                 // offset cannot carry or borrow into the high word.
                 let offset = self.s.m.i32(offset as u32);
@@ -4802,7 +4805,7 @@ impl<'a> Lower<'a> {
         // stores (the note below, for one, which else parts every access
         // from the one before it). So the entry of an address looked up
         // before serves again.
-        self.s.m.mark_pure(entry);
+        self.s.m.mark_guest_directory(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         // A page without a copy: its number, at a place by the number. In a
@@ -19520,7 +19523,21 @@ mod tests {
             let loads = TEST_DIRECTORY_LOADS.replace(None).unwrap();
             TEST_CLUSTER_GUEST_LOADS.set(cluster);
             TEST_REUSE_GUEST_PAGES.set(reuse);
-            (loads, shader.unwrap().dxil)
+            let dxil = shader.unwrap().dxil;
+            if super::super::bitcode::census::enabled() {
+                use super::super::bitcode::census::{take, KINDS};
+                let c = take(&dxil).expect("census matches emitted shader");
+                let n = |name| c.counts[KINDS.iter().position(|k| *k == name).unwrap()];
+                let nonzero = offsets.iter().filter(|&&o| o != 0).count() as u32 * 2;
+                let proof = offsets.iter().filter(|&&o| o != 0 && o < 64).count() as u32 * 2;
+                assert_eq!(n("guest_page_nonzero"), nonzero);
+                assert_eq!(n("guest_page_proof"), proof);
+                assert_eq!(n("guest_page_applied"), if enabled { proof } else { 0 });
+                assert_eq!(n("guest_directory_requested"), offsets.len() as u32 * 2);
+                assert_eq!(n("guest_directory_live"), loads as u32);
+                println!("GUEST_PAGE_CENSUS enabled={enabled} counts={:?}", &c.counts[26..]);
+            }
+            (loads, dxil)
         };
         for n in [2, 4, 8] {
             let offsets: Vec<_> = (0..n).map(|i| i * 8).collect();
