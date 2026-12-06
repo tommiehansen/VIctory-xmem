@@ -648,6 +648,13 @@ fn captured_raw_dispatch_exact(){
     let root:Vec<u8>=root.flat_map(|word|u32::from_str_radix(word,16).unwrap().to_le_bytes()).collect();
     assert!(root.len()<=128);
     let mut domain=ComputeDomain::new().unwrap();
+    let props=unsafe{domain.context.instance.get_physical_device_properties(domain.context.physical)};
+    if std::env::var("VICTORY_VK_REQUIRE_AMD").as_deref()==Ok("1") {
+        assert_eq!(props.vendor_id,0x1002,"physical AMD qualification requires AMD");
+        assert_eq!(props.device_type,vk::PhysicalDeviceType::DISCRETE_GPU,"physical discrete AMD required");
+    }
+    let adapter=unsafe{std::ffi::CStr::from_ptr(props.device_name.as_ptr())};
+    println!("VK_CAPTURE_DEVICE adapter={adapter:?} vendor={:#x} device={:#x} driver={:#x} type={:?}",props.vendor_id,props.device_id,props.driver_version,props.device_type);
     let mut ids=Vec::new();
     let mut inputs=Vec::new();
     let mut expected=Vec::new();

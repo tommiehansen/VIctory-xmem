@@ -15,7 +15,7 @@ spirv-val --target-env vulkan1.1 "$spv"
 export VICTORY_VK_COMPUTE=1 VICTORY_VK_CAPTURE_MANIFEST="$manifest" VICTORY_VK_CAPTURE_SPV="$spv"
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
-cargo test --locked -p victory-vk --features backend captured_raw_dispatch_exact -- --ignored --nocapture --test-threads=1 | tee "$log"
+cargo test --locked -p victory-vk --features backend captured_raw_dispatch_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
 [[ "$(grep -c 'VK_CAPTURE_EXACT replay=' "$log")" == 3 ]]
 mkdir "$out"
 {

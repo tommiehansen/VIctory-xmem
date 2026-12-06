@@ -6,20 +6,24 @@ spv="$(realpath "$1")"
 out="$(realpath -m "$2")"
 shift 2
 [[ ! -e "$out" && -d "$(dirname "$out")" ]]
+declare -A seen
+captures=()
+for capture in "$@"; do
+    manifest="$(realpath "$capture")"
+    [[ -z "${seen[$manifest]+x}" ]]
+    seen["$manifest"]=1
+    captures+=("$manifest")
+done
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
 tmp="$(mktemp -d "$(dirname "$out")/.vk-candidate.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/pack" "$tmp/pack/evidence"
-declare -A seen
 key=''
 primary=''
 variants=0
 n=0
-for capture in "$@"; do
-    manifest="$(realpath "$capture")"
-    [[ -z "${seen[$manifest]+x}" ]]
-    seen["$manifest"]=1
+for manifest in "${captures[@]}"; do
     n=$((n+1))
     candidate="$tmp/replay-$n"
     bash tools/qualify-vk-capture.sh "$manifest" "$spv" "$candidate"
