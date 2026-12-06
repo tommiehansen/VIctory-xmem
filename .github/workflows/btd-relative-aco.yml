@@ -1,4 +1,4 @@
-name: BTD Phase 13 NGG and LICM offline ACO
+name: BTD Phase 13 mesh lane-count ACO
 on:
   push:
     branches: ['btd/phase13-ngg-aco-20261206']
@@ -22,9 +22,10 @@ jobs:
         run: |
           set -euo pipefail
           export VICTORY_NGG_EXPORT="$(cygpath -w "$PWD/offline-export")"
-          cargo test --locked -p victory-shader --lib export_ngg_production_mesh -- --ignored --nocapture --test-threads=1 | tee export.log
-          test "$(grep -c 'NGG_EXPORT name=' export.log)" = 3
-          test "$(find offline-export -name '*.dxil' | wc -l)" = 4
+          cargo test --locked -p victory-shader --lib mesh_lane_count_exact -- --ignored --nocapture --test-threads=1 | tee export.log
+          test "$(grep -c 'MESH_LANE_COUNT_DISTINCT case=' export.log)" = 3
+          if grep -q 'MESH_LANE_COUNT_RENDER_CAPABLE true' export.log; then test "$(grep -c 'MESH_LANE_COUNT_RENDER_EXACT case=' export.log)" = 3; else grep -q 'MESH_LANE_COUNT_RENDER_CAPABLE false' export.log; fi
+          test "$(find offline-export -name '*.dxil' | wc -l)" = 7
       - uses: actions/upload-artifact@v4
         with:
           name: ngg-production-dxil
@@ -44,21 +45,13 @@ jobs:
         with:
           name: ngg-production-dxil
           path: offline-export
-      - uses: actions/download-artifact@v4
-        with:
-          name: licm-native
-          repository: tommiehansen/VIctory-xmem
-          run-id: 47581624986
-          github-token: ${{ github.token }}
-          path: licm-input
       - name: Preflight offline compiler dependencies
         run: |
           set -eu
           for tool in bash cmp cc python3 git cmake meson ninja spirv-val spirv-dis timeout tee grep; do
             command -v "$tool"
           done
-          for name in pixel lane-local edge-flags culled; do test -s "offline-export/$name.dxil"; done
-          test "$(find licm-input -name 'nested-licm-*.dxil' | wc -l)" = 2
+          for name in pixel plain-0 plain-1 edge-0 edge-1 cull-0 cull-1; do test -s "offline-export/$name.dxil"; done
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
@@ -116,10 +109,10 @@ jobs:
             test -s "$binary"
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
-      - name: Compile actual mesh and pinned LICM DXIL through SPIR-V and ACO
+      - name: Compile matched production mesh lane-count variants through SPIR-V and ACO
         run: bash tools/offline-aco/run-ngg.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ngg-licm-aco-evidence
+          name: mesh-lane-count-aco-evidence
           path: offline-export/
