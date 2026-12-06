@@ -40,7 +40,7 @@ checkout() {
 }
 : > "$out/revisions.txt"
 if gate_enabled binder; then
-checkout binder 1f3f689a419c89b392b32bb0ae6532c6752d7713
+checkout binder b5db9b272751b26d436352d4b762f3b5f5752863
 (
   cd "$tmp/binder"
   export VICTORY_RECORD_PLACES=1
@@ -128,22 +128,61 @@ checkout sanitize d7bd1ba4f650b0000509c563627d63f551a2603b
 )
 fi
 if gate_enabled detile; then
-checkout detile fb6b477ffb81568491780377309affe3f06ead8b
+checkout detile 47b0fa475f8b7ff26ff202638e6d7306b6a729e9
 (
   cd "$tmp/detile"
   export VICTORY_GPU_DETILE=1 VICTORY_GPU_DETILE_TEST_AMD=1
-  cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/604.log"
-  test "$(grep -c 'GPU_DETILE_ADAPTER id=.*physical=true' "$out/604.log")" -eq 1
-  test "$(grep -c 'GPU_DETILE_PRODUCTION block=.*oracle=exact physical=true' "$out/604.log")" -eq 8
-  for b in 0 1 2 3 4 5 6 7; do
-    test "$(grep -c "GPU_DETILE_PRODUCTION block=$b " "$out/604.log")" -eq 1
+  cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired --no-run
+  # Each process contains eight exact CPU/GPU paired blocks.
+  # Alternate the allocation reuse policy between fresh processes.
+  for ((outer=0;outer<blocks;outer++)); do
+    if ((outer%2==0)); then order=(0 1 1 0); else order=(1 0 0 1); fi
+    for pos in 0 1 2 3; do
+      reuse="${order[$pos]}"
+      log="$out/604-$outer-$pos-$reuse.log"
+      VICTORY_GPU_DETILE_REUSE="$reuse" cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
+      test "$(grep -c 'GPU_DETILE_ADAPTER id=.*physical=true' "$log")" -eq 1
+      test "$(grep -c 'GPU_DETILE_PRODUCTION block=.*oracle=exact physical=true' "$log")" -eq 8
+      for b in 0 1 2 3 4 5 6 7; do
+        test "$(grep -c "GPU_DETILE_PRODUCTION block=$b " "$log")" -eq 1
+      done
+      grep -q 'test result: ok. 1 passed' "$log"
+    done
   done
-  grep -q 'test result: ok. 1 passed' "$out/604.log"
-  grep 'GPU_DETILE_PRODUCTION block=' "$out/604.log" > "$out/604-measurements.txt"
+  # Report CPU fallback, fresh GPU allocation and warm GPU reuse separately.
+  python3 - "$out" "$blocks" <<'PY'
+import pathlib, re, statistics, sys
+root=pathlib.Path(sys.argv[1]); outer=int(sys.argv[2]); data={}
+pattern=r'GPU_DETILE_PRODUCTION block=(\d+) order=\[([^]]+)\] prep_ns=\[([^]]+)\] total_ns=\[([^]]+)\] oracle=exact physical=true'
+for log in root.glob('604-*-*-*.log'):
+    _,b,pos,reuse=log.stem.split('-')
+    rows=re.findall(pattern,log.read_text(errors='replace'))
+    assert len(rows)==8
+    for block,order,prep,total in rows:
+        mode=[int(v) for v in order.split(',')]
+        assert sorted(mode)==[0,0,2,2]
+        for metric,values in [('prep',prep),('total',total)]:
+            times=[int(v) for v in values.split(',')]
+            for m,t in zip(mode,times):
+                data.setdefault((int(b),int(reuse),m,metric),[]).append(t)
+with (root/'604-summary.md').open('w') as f:
+    f.write('| Metric | CPU fresh (us) | GPU fresh (us) | CPU reuse process (us) | GPU reuse (us) | Paired GPU reuse change | Wins |\n|---|---:|---:|---:|---:|---:|---:|\n')
+    for metric in ['prep','total']:
+        vals={}
+        for b in range(outer):
+            for reuse in [0,1]:
+                for mode in [0,2]:
+                    samples=data[b,reuse,mode,metric]
+                    assert len(samples)==32
+                    vals[b,reuse,mode]=statistics.median(samples)
+        med=[statistics.median(vals[b,reuse,mode] for b in range(outer))/1000 for reuse,mode in [(0,0),(0,2),(1,0),(1,2)]]
+        changes=[100*(vals[b,1,2]/vals[b,0,2]-1) for b in range(outer)]
+        f.write(f'| {metric} | '+ ' | '.join(f'{v:.3f}' for v in med)+f' | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/{outer} |\n')
+PY
 )
 fi
 if gate_enabled fp16; then
-checkout fp16 b289e55e61de3f7f22f2e11793b704788b2d7b19
+checkout fp16 e5dc5b1d912427f3e69afce7b97334877a956501
 (
   cd "$tmp/fp16"
   export VICTORY_FP16_TEST_AMD=1
@@ -154,6 +193,11 @@ checkout fp16 b289e55e61de3f7f22f2e11793b704788b2d7b19
   done
   grep -q 'test result: ok. 1 passed' "$out/586.log"
   grep 'PACKED_FP16_EXACT op=' "$out/586.log" > "$out/586-correctness.txt"
+  cargo test --locked --release -p victory-shader --lib native_packed_fp16_scale_roundtrip_exact -- --nocapture --test-threads=1 2>&1 | tee "$out/586-scale.log"
+  for arm in 0 1; do
+    test "$(grep -c "PACKED_SCALE_CHAIN_EXACT arm=$arm cases=24 physical=true" "$out/586-scale.log")" -eq 1
+  done
+  grep -q 'test result: ok. 1 passed' "$out/586-scale.log"
 )
 fi
 if gate_enabled mapping; then
