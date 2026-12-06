@@ -2,6 +2,7 @@
 //! An unsuccessful operation leaves its caller's output unchanged.
 #![cfg(feature = "backend")]
 use ash::{Entry, Instance, Device, vk};
+pub mod compute_domain;
 use std::sync::{Mutex, OnceLock};
 use victory_formats::texture::{Dimension, Layout, Swizzle};
 
@@ -143,7 +144,7 @@ impl<'a> Buffer<'a> {
         unsafe {
             let mut b=Self{d,buffer:vk::Buffer::null(),memory:vk::DeviceMemory::null(),ptr:std::ptr::null_mut(),bytes};
             b.buffer=d.create_buffer(&vk::BufferCreateInfo::default().size(bytes as u64)
-                .usage(vk::BufferUsageFlags::STORAGE_BUFFER).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?;
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?;
             let req=d.get_buffer_memory_requirements(b.buffer);
             let flags=vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT;
             let index=(0..props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0 &&
