@@ -2460,10 +2460,9 @@ impl State {
             if let Some((param, dwords)) = stage.user_data {
                 // Initial admission is deliberately restricted to single-stage
                 // pipelines with a complete constant-only projection.
-                let span = t.constant_span.filter(|&(_,_,n)| n == dwords as usize);
-                let admitted = !cfg!(feature = "diagnostics") && p.stages.len() == 1
-                    && stage.shader.material_fields.is_none() && span.is_some() && param < 64;
-                if !admitted || !self.constant_published(compute, param) {
+                let span = stage.constant_payload;
+                let admitted = span.is_some();
+                if !admitted || self.published_root_constants[usize::from(compute)] & (1u64 << param) == 0 {
                 // Borrow an exact live constant range directly for a mutated payload.
                 // D3D12 consumes the words during the call; no staging copy is needed.
                 let direct = if admitted {
@@ -2565,7 +2564,8 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
-                self.publish_constant(compute,param,admitted);
+                // Nonadmitted stages never publish this bit; PSO/root changes clear it.
+                if admitted { self.published_root_constants[usize::from(compute)] |= 1u64 << param; }
                 }
                 }
             }
@@ -7543,7 +7543,7 @@ void main() { output.Store(0,value.x + value.y*3 + value.z*7 + value.w*11); }
             HostPipeline {
                 compute:true, mesh:false, pso, root,
                 stages:vec![Stage { shader:crate::pipeline::prc_fixture_constant_shader(span),
-                    user_data:Some((0,4)), root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    user_data:Some((0,4)), constant_payload:(!cfg!(feature="diagnostics") && span).then_some((2,0,4)), root_cbvs:Vec::new(),root_srvs:Vec::new(),
                     root_uavs:Vec::new(),page_param:None }],
                 slots:0,inputs:Vec::new(),rects:false,name:"prc-constant-fixture".into(),state:String::new(),
             }
