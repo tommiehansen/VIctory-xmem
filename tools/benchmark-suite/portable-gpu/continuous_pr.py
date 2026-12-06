@@ -10,8 +10,8 @@ from collections import defaultdict
 UPSTREAM = "lobomfz/VIctory-xmem"
 FORK = "tommiehansen/VIctory-xmem"
 BRANCH = "prc/continuous-benchmark-coverage-20261206"
-PARKED = {402, 584, 585, 595, 618, 648, 650, 652}
-NATIVE = {303: "ubuntu-24.04", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
+PARKED = {402, 584, 585, 595, 598, 618, 648, 650, 652}
+NATIVE = {303: "ubuntu-24.04", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
 LEGACY = re.compile(r"compare #(\d+) ([0-9a-f]{40}) ([0-9a-f]{40}) (cpu|software|native)")

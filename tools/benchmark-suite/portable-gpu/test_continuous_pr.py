@@ -9,6 +9,11 @@ def pr(n, head="a", base="b", title="perf(gpu): test"):
 
 
 class Discovery(unittest.TestCase):
+	def test_licm_park_and_binder_native_route(self):
+		rows, pending = plan([pr(598),pr(601)],{},20)
+		self.assertEqual(pending,2)
+		self.assertEqual({(r['pr'],r['mode']) for r in rows},{(601,'cpu'),(601,'native')})
+
 	def test_new_handover_and_parked(self):
 		rows, pending = plan([pr(650),pr(652),pr(655),pr(656),pr(653,title="feat: Vulkan")],{},20)
 		self.assertEqual(pending,5)

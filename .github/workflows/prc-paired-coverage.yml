@@ -143,6 +143,13 @@ jobs:
               test "$(grep -c 'RESIDENCY_303_EXACT .*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 144
               ;;
 
+            601)
+              cargo test --locked --release -p victory-gpu --lib resolved_record_component_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/components.log"
+              test "$(grep -c 'RESOLVED_COMPONENT .*oracle=exact' "$RUNNER_TEMP/native/components.log")" -eq 128
+              test "$(grep -c 'RESOLVED_TABLE_COMPARE .*oracle=exact' "$RUNNER_TEMP/native/components.log")" -eq 64
+              cargo test --locked -p victory-gpu --lib prepared_record_reuse_requires_full_table_and_exact_capture
+              printf 'Isolated CPU storage and comparison, not patched-UM binder activation.\n' >> "$GITHUB_STEP_SUMMARY"
+              ;;
             650)
               export VICTORY_D3D12_WARP=1 VICTORY_BATCH_LIST_RECYCLE=1
               cargo test --locked --release -p victory-gpu --features diagnostics --lib recycle_concurrent_paired_tail_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
