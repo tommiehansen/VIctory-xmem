@@ -286,11 +286,7 @@ fn direct_root_va_exact() {
                     let address=addresses[usize::from(u.slot)-1];
                     ud[u.index as usize]=match u.root {
                         RootType::Other(USER_ROOT_CHUNK)=>root_chunk_words(address)[u.dword as usize],
-                        RootType::Other(USER_NATIVE_ROOT_SRV)=> {
-                            let [chunk, base] = root_chunk_words(address);
-                            let words = if slot != 0 {[slot, 0]} else {[1 + chunk, base]};
-                            words[u.dword as usize]
-                        },
+                        RootType::Other(USER_DIRECT_ROOT_VA)=>slot,
                         _=>panic!("unexpected ABI {u:?}"),
                     };
                 }
@@ -298,19 +294,6 @@ fn direct_root_va_exact() {
                 let mut roots=vec![(0,Root::Constants(ud))];
                 if arm==1 {roots.push((1,Root::View{srv:true,data:if slot==1 {data[base..base+1024].to_vec()} else {vec![0;1024]}}));}
                 let out=host.dispatch(root,pso,&Dispatch {roots,views:&views,samplers:&[],groups:[1,1,1]}).expect("dispatch");
-                let mut expected=vec![data[base];32];
-                expected.extend([data[base+15];32]);
-                assert_eq!(out.as_slice(),&[expected],"arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
-                println!("DIRECT_ROOT_VA_EXACT arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
-            }
-        }
-    }
-}RootType::Other(USER_DIRECT_ROOT_VA)=>slot,
-                        _=>panic!("unexpected ABI {u:?}"),
-                    };
-                }
-                let (root,pso)=&pipelines[arm];
-                let out=host.dispatch(root,pso,&Dispatch {roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1]}).expect("dispatch");
                 let mut expected=vec![data[base];32];
                 expected.extend([data[base+15];32]);
                 assert_eq!(out.as_slice(),&[expected],"arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
