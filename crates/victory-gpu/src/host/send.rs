@@ -1144,8 +1144,8 @@ fn dr15_event_upload_warp_exact() {
         m.Close().unwrap();
         // Both uploads pass through the same CardPlan path as real shadow
         // submissions; neither staging batch is released before the fence.
-        let first=host.card_before_events(Some(EventUpload::new(initial,card.clone(),&[]))).expect("initial plan");
-        let second=host.card_before_events(Some(EventUpload::new(update,card.clone(),&own))).expect("update plan");
+        let first=host.card_before_events(Some(EventUpload::new(initial,card.clone(),&[])), false).expect("initial plan");
+        let second=host.card_before_events(Some(EventUpload::new(update,card.clone(),&own)), false).expect("update plan");
         c.Reset().unwrap(); n.Reset(&c,None).unwrap();
         n.CopyBufferRegion(&back,0,&card,0,N as u64); n.Close().unwrap();
         // Separate execute calls reuse the existing implicit buffer decay

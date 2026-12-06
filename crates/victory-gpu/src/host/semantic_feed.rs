@@ -191,7 +191,7 @@ fn dr15_graphics_replica_warp_exact() {
     let mut producer=send::EventBatch::new(N,&[]);
     let mut gpu_seed=[0x5du8;1024];gpu_seed[..128].fill(0x71);
     assert!(producer.capture(host,2048,&gpu_seed));
-    let init=host.card_before_events(Some(send::EventUpload::new(producer,card.clone(),&[]))).unwrap();
+    let init=host.card_before_events(Some(send::EventUpload::new(producer,card.clone(),&[])), false).unwrap();
     events::hooked();
     events::graphics_hooked();
     events::reserved(base,N,0,0x27,0);
