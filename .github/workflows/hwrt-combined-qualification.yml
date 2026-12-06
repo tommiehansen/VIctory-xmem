@@ -17,7 +17,7 @@ jobs:
         include:
           - name: integrated
             head: 20af69d478ed5af040c0234689342d6ae396a53c
-            tests: hwrt::
+            tests: 'hwrt::'
             benchmark: ''
     steps:
       - uses: actions/checkout@v4
