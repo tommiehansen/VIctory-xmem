@@ -93,6 +93,8 @@ mod pull;
 mod residency;
 pub mod resource;
 pub mod root;
+#[cfg(any(windows, test))]
+pub mod rootsize;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

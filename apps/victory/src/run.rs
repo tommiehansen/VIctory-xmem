@@ -450,6 +450,21 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
+    #[cfg(windows)]
+    if execute && victory_loader::root_sizes::wanted() {
+        // SAFETY: the mapped title has not executed yet.
+        let result = unsafe {
+            victory_loader::root_sizes::install(
+                hash.as_str(), image.base(), image.info().size_of_image as usize,
+                victory_hle::rootsize::learned,
+            )
+        };
+        if result.is_ok() {
+            victory_hle::rootsize::hooked();
+        } else if let Err(why) = result {
+            tracing::warn!(%why, "semantic memory: root-size hooks inactive");
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

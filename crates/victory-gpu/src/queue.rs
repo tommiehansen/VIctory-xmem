@@ -505,6 +505,8 @@ extern "system" fn present(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
     crate::timeline::presented();
+    #[cfg(windows)]
+    crate::rootsize::presented();
     crate::faultbook::frame();
 }
 
