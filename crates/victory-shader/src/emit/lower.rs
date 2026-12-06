@@ -21878,6 +21878,11 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    #[ignore = "translated explicit gradients over distinct mip levels"]
+    fn native_texture_sample_gradient_exact(){native_texture_compute_fixture(true,0x22);}
+
+    #[test]
+    #[cfg(windows)]
     #[ignore = "translated fixed texel-offset SRV execution"]
     fn native_texture_sample_offset_exact(){native_texture_compute_fixture(true,0x37);}
 
@@ -21913,9 +21918,17 @@ mod tests {
                 if sample_opcode==0x37{
                     // Offset +1 texel in X, followed by normalized coordinates.
                     words.extend([0x7E0002FF,1,0x7E0202FF,x,0x7E0402FF,0.5f32.to_bits()]);
+                }else if sample_opcode==0x22{
+                    // dPdx=(1,0), dPdy=(0,1): two texels per pixel on mip 0.
+                    words.extend([0x7E0002FF,1.0f32.to_bits(),0x7E0202FF,0,
+                        0x7E0402FF,0,0x7E0602FF,1.0f32.to_bits(),
+                        0x7E0802FF,x,0x7E0A02FF,0.5f32.to_bits()]);
                 }else{
                     words.extend([0x7E0002FF,x,0x7E0202FF,0.5f32.to_bits()]);
-                    if sample_opcode==0x24{words.extend([0x7E0402FF,0]);}
+                    if sample_opcode==0x24{
+                        let lod=[0.0f32,0.5,1.0][(offset/4) as usize];
+                        words.extend([0x7E0402FF,lod.to_bits()]);
+                    }
                 }
                 words.extend([0xF0000108|(sample_opcode<<18),0x00A20200,
                     0xBF8C3F70,0xE0700000,0x80040200,S_ENDPGM]);
@@ -21972,7 +21985,10 @@ mod tests {
                     let places=[0u32,0,3,0];
                     let mut views:Vec<_>=(0..3+2*RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
-                    views[3]=View::Texture(2,1,&pixels);
+                    let mip1=if pixels[0][0]>0.0{4.0f32}else{-2.0f32};
+                    let levels=[pixels[0],pixels[1],[mip1,0.,0.,1.]];
+                    views[3]=if sampled{View::TextureMips(2,1,2,&levels)}
+                        else{View::Texture(2,1,&pixels)};
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
                     views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
                     use windows::Win32::Graphics::Direct3D12::*;
@@ -21988,8 +22004,13 @@ mod tests {
                     let got=host.dispatch(&root,&pso,&Dispatch {
                         roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers,groups:[1,1,1]}).unwrap();
                     let expected=if sampled{
-                        if sample_opcode==0x37{pixels[1][0].to_bits()}
-                        else{match offset {0=>pixels[0][0],4=>(pixels[0][0]+pixels[1][0])*0.5,_=>pixels[1][0]}.to_bits()}
+                        let level0=match offset {0=>pixels[0][0],4=>(pixels[0][0]+pixels[1][0])*0.5,_=>pixels[1][0]};
+                        match sample_opcode{
+                            0x37=>pixels[1][0],
+                            0x22=>mip1,
+                            0x24=>match offset{0=>level0,4=>(level0+mip1)*0.5,_=>mip1},
+                            _=>level0,
+                        }.to_bits()
                     }else{pixels.get((offset/4) as usize).map_or(0,|p|p[0].to_bits())};
                     assert_eq!(got,vec![vec![expected]],"texture offset={offset} mode={mode}");
                 }
