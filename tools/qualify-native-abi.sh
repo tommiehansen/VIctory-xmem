@@ -55,7 +55,7 @@ for i in "${!order[@]}"; do
   stats="$folder/bench_stats.txt"
   test -s "$stats"
   grep -q '^route=downtown$' "$stats"
-  grep -q '^route_status=running$' "$stats"
+  grep -q '^route_status=ran$' "$stats"
   grep -q "^width=${res%x*}$" "$stats"
   grep -q "^height=${res#*x}$" "$stats"
   grep -q 'unified memory: title graphics memory is the card driver' "$log"

@@ -2,6 +2,11 @@ name: Native resource ABI final AMD ISA (compile only)
 on:
   push:
     branches: ['btd/dr12-native-resource-20261206']
+    paths:
+      - 'crates/victory-shader/**'
+      - 'tools/offline-aco/**'
+      - 'patches/vkd3d*'
+      - '.github/workflows/btd-native-abi-aco.yml'
   workflow_dispatch:
 permissions:
   contents: read
