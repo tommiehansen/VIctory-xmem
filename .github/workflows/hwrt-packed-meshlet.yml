@@ -28,3 +28,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+  warp:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_upload_warp_exact -- --ignored --nocapture
