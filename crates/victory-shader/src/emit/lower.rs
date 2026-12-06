@@ -10291,7 +10291,7 @@ impl<'a> Lower<'a> {
     /// unknown slots. The ordinary address/range path executes only on
     /// rejection, including any load that crosses the record's end.
     fn bounded_constant_smem(
-        &mut self, src: Source, addr: V, offset: u32, count: u32,
+        &mut self, src: &Source, addr: V, offset: u32, count: u32,
     ) -> Option<Vec<V>> {
         use super::{BOUNDED_CONSTANT_COUNT, BOUNDED_CONSTANT_KEYS};
         #[cfg(not(test))]
@@ -10303,7 +10303,7 @@ impl<'a> Lower<'a> {
             || count<2 || offset%4!=0 || offset.checked_add(count*4).is_none()
         {return None;}
         let Source::Loaded{load,first}=src else{return None;};
-        let locator=self.fixed_locator(load,first,false)?;
+        let locator=self.fixed_locator(*load,*first,false)?;
         let c=self.cur;
         let [tag,first,second,word]=self.record_load(locator);
         let k=|s:&mut Self,v:u32|s.s.m.i32(v);
