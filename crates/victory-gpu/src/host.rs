@@ -2355,6 +2355,36 @@ struct TextureUploadCursor {
     capacity: u64,
 }
 
+// Only the immediately preceding fill in the active upload arena can
+// be shared. No lookup table or extension of its mutation lifetime.
+fn adjacent_texture_fill(cursor: &TextureUploadCursor, last: Option<&Step>,
+    src: usize, len: usize) -> Option<u64> {
+    let &Step::Fill(dst, previous, bytes) = last? else { return None; };
+    if len == 0 || src != previous || len != bytes || cursor.used > cursor.capacity {
+        return None;
+    }
+    let at = cursor.used.checked_sub(len as u64)?;
+    if !at.is_multiple_of(512) || cursor.data.checked_add(usize::try_from(at).ok()?) != Some(dst) {
+        return None;
+    }
+    Some(at)
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_texture_fill_requires_exact_active_snapshot() {
+    let cursor = TextureUploadCursor { index: 3, data: 0x10000, used: 0x600, capacity: 0x10000 };
+    let fill = Step::Fill(0x10400, 0x20000, 0x200);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&fill),0x20000,0x200),Some(0x400));
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&fill),0x20001,0x200),None);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&fill),0x20000,0x100),None);
+    assert_eq!(adjacent_texture_fill(&cursor,None,0x20000,0x200),None);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&Step::Copy(0x10400,0x20000,0x200)),0x20000,0x200),None);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&Step::Fill(0x10200,0x20000,0x200)),0x20000,0x200),None);
+    let unaligned = TextureUploadCursor { used: 0x601, ..cursor };
+    assert_eq!(adjacent_texture_fill(&unaligned,Some(&fill),0x20000,0x200),None);
+}
+
 fn texture_upload_offset(used: u64, capacity: u64, size: u64) -> Option<u64> {
     let at = used.checked_add(511)? & !511;
     (size != 0 && at.checked_add(size)? <= capacity).then_some(at)
@@ -2384,6 +2414,28 @@ fn texture_upload_arena_exact_offsets() {
     assert_eq!(texture_upload_offset(65535, 65536, 1), None);
     assert_eq!(list.deferred().uploads.len(), 2);
     println!("DR14_TEXTURE_UPLOAD_ARENA_EXACT allocations=2 requests=3 second_offset=1024");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn adjacent_texture_upload_reuses_recording_owned_bytes() {
+    let host = host().expect("D3D12 host");
+    let list = host.new_list().expect("recording");
+    let title = [0x35u8; 1024];
+    let (a, x) = list.texture_upload_fill(host,title.as_ptr(),1024).unwrap();
+    let (b, y) = list.texture_upload_fill(host,title.as_ptr(),1024).unwrap();
+    assert_eq!(a.as_raw(),b.as_raw());
+    assert_eq!(x,y);
+    assert_eq!(list.deferred().copies.len(),1);
+    // An intervening title-memory writer is a hard boundary even when
+    // the same source address and size are requested afterwards.
+    list.defer(|| {});
+    let (c,z) = list.texture_upload_fill(host,title.as_ptr(),1024).unwrap();
+    assert_eq!(a.as_raw(),c.as_raw());
+    assert_ne!(x,z);
+    assert_eq!(list.deferred().copies.len(),3);
+    println!("DR14_TEXTURE_UPLOAD_ADJACENT_EXACT requests=3 fills=2 saved_bytes=1024");
 }
 
 #[cfg(test)]
@@ -6239,6 +6291,27 @@ impl HostList {
     /// them into the already retained shared upload allocations, with the
     /// D3D12 placed-footprint alignment and no reuse before list retirement.
     /// Keep the original write-back L0 heap, and at most one active cursor.
+    /// A read-only texture-copy source for the exact title span. Adjacent
+    /// fills are prepared in the same submission fill batch, without an
+    /// intervening title-memory writer. Reuse the recording-owned region
+    /// itself rather than allocate and read the same bytes again.
+    pub(crate) fn texture_upload_fill(&self, host: &Host, src: *const u8, size: u64)
+        -> Option<(ID3D12Resource, u64)> {
+        let len = usize::try_from(size).ok()?;
+        {
+            let d = self.deferred();
+            if !d.cpu_landing() && !d.direct_texture_readback
+                && let Some(cursor) = &d.texture_upload_cursor
+                && let Some(at) = adjacent_texture_fill(cursor, d.copies.last(), src as usize, len)
+                && let Some(buffer) = d.uploads.get(cursor.index) {
+                return Some((buffer.clone(), at));
+            }
+        }
+        let (buffer, at, dst) = self.texture_upload(host, size)?;
+        self.defer_fill(dst, src, len);
+        Some((buffer, at))
+    }
+
     pub(crate) fn texture_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         const MAX: u64 = 4 << 20;
         if size == 0 || size > MAX {
