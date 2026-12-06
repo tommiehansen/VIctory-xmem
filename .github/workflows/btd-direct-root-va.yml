@@ -15,3 +15,12 @@ jobs:
       - run: cargo test --locked -p victory-shader --lib direct_root_va_production_admission
       - if: runner.os == 'Windows'
         run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+
+      - if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VICTORY_ROOT_CHUNK_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib direct_root_va_exact -- --ignored --nocapture --test-threads=1 | tee direct.log
+          test "$(grep -c DIRECT_ROOT_VA_EXACT direct.log)" = 36

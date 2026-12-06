@@ -249,3 +249,73 @@ fn direct_root_va_production_admission() {
     assert!(!rejected.root_srvs.contains(&(DIRECT_ROOT_VA_FIRST + 2)));
     super::TEST_DIRECT_ROOT_VA.set(old);
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "strict D3D12 root VA execution"]
+fn direct_root_va_exact() {
+    use super::host::{Host,Root,View,Stride,Dispatch};
+    use super::shader::{RECORDS_SPACE,RECORDS_CHUNKS,USER_ROOT_CHUNK,USER_DIRECT_ROOT_VA,root_chunk_words};
+    let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(std::env::var("VICTORY_ROOT_CHUNK_WARP").as_deref()==Ok("1")).expect("selected D3D12 adapter");
+    let shaders=[false,true].map(|enabled| {
+        let old=super::TEST_DIRECT_ROOT_VA.replace(Some(enabled));
+        let mut s=direct_cbv_shader(false,0);
+        super::TEST_DIRECT_ROOT_VA.set(old);
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).expect("DXIL validator").validate(&mut s.dxil).expect("strict DXIL");
+        s
+    });
+    let pipelines=shaders.each_ref().map(|s|host.compute_pipeline(s).expect("PSO"));
+    let data:Vec<u32>=(0..1088u32).map(|i|i.wrapping_mul(2654435761)^0x12345678).collect();
+    let direct_index=1+2*RECORDS_CHUNKS;
+    for (src_chunk,dst_chunk) in [(0u32,1u32),(1,0),(2,63),(63,2)] {
+        for src_offset in [0u32,16,128] {
+            let addresses=[u64::from(RECORDS_SPACE)+(u64::from(dst_chunk)<<31),
+                u64::from(RECORDS_SPACE)+(u64::from(src_chunk)<<31)+u64::from(src_offset)];
+            let base=src_offset as usize/4;
+            let views:Vec<_>=(0..=direct_index).map(|i| {
+                if i==1+src_chunk {View::Buffer{data:&data,stride:Stride::Raw}}
+                else if i==direct_index {View::Buffer{data:&data[base..base+1024],stride:Stride::Raw}}
+                else if i==1+RECORDS_CHUNKS+dst_chunk {View::RawUav(64)}
+                else {View::NullTexture}
+            }).collect();
+            for (arm,slot) in [(0,0),(1,1),(1,0)] {
+                let shader=&shaders[arm];
+                let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    let address=addresses[usize::from(u.slot)-1];
+                    ud[u.index as usize]=match u.root {
+                        RootType::Other(USER_ROOT_CHUNK)=>root_chunk_words(address)[u.dword as usize],
+                        RootType::Other(USER_NATIVE_ROOT_SRV)=> {
+                            let [chunk, base] = root_chunk_words(address);
+                            let words = if slot != 0 {[slot, 0]} else {[1 + chunk, base]};
+                            words[u.dword as usize]
+                        },
+                        _=>panic!("unexpected ABI {u:?}"),
+                    };
+                }
+                let (root,pso)=&pipelines[arm];
+                let mut roots=vec![(0,Root::Constants(ud))];
+                if arm==1 {roots.push((1,Root::View{srv:true,data:if slot==1 {data[base..base+1024].to_vec()} else {vec![0;1024]}}));}
+                let out=host.dispatch(root,pso,&Dispatch {roots,views:&views,samplers:&[],groups:[1,1,1]}).expect("dispatch");
+                let mut expected=vec![data[base];32];
+                expected.extend([data[base+15];32]);
+                assert_eq!(out.as_slice(),&[expected],"arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
+                println!("DIRECT_ROOT_VA_EXACT arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
+            }
+        }
+    }
+}RootType::Other(USER_DIRECT_ROOT_VA)=>slot,
+                        _=>panic!("unexpected ABI {u:?}"),
+                    };
+                }
+                let (root,pso)=&pipelines[arm];
+                let out=host.dispatch(root,pso,&Dispatch {roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1]}).expect("dispatch");
+                let mut expected=vec![data[base];32];
+                expected.extend([data[base+15];32]);
+                assert_eq!(out.as_slice(),&[expected],"arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
+                println!("DIRECT_ROOT_VA_EXACT arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
+            }
+        }
+    }
+}

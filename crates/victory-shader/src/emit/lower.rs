@@ -10492,7 +10492,7 @@ impl<'a> Lower<'a> {
         // A bounded static root CBV can use the actual hardware descriptor
         // with a constant byte offset. The uniform fallback retains the
         // original chunked address and descriptor semantics.
-        if (super::native_root_srv() || super::direct_root_va())
+        if (super::native_root_srv() || (super::direct_root_va() && self.x.native.layout.iter().all(|p| p.slot < 32)))
             && super::shader::records() != 0
             && self.x.native.stage == HwStage::Cs
             && !crate::spill::is_spilled(self.x.native)
