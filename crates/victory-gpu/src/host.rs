@@ -6494,7 +6494,7 @@ impl HostList {
         let hit = if cache { deferred.native_raw_cache.get(&key).cloned() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
-            if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
+            if cache { "cache_lookup" } else { "cache_bypassed" },key.len(),hit.is_some());
         if let Some(indices) = hit { return Some(indices); }
         // Each key was validated against the current guest words, view and
         // mirror identity above. Only missing entries need publication.
