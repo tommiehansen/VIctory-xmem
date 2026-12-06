@@ -36,10 +36,10 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Delivery 10%: #710/#712/#715 delivered. #710 external RX7800XT report ledger 22d38b4; add to PR body, no rerun. Finish independent candidates; enforce PR-FORMAT.md. Resume fe05f1c. HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
-- d85127e: earlier handoffs complete. Ordinary depth cb03b96 CI47711324803 PASS; hand off. Card fill 64c0121 CI47711546463 pending; BTD owns. 80/15/5 not timed; HWRT/DR XV/#313 excluded.
-- ABI: target larger render/dispatch savings; preserve exact live identities and mutation/lifetime boundaries. No new caches. Prefer independent minimal deltas to growing stacks; help PRC with dependency map, not duplicate CI.
-- Ownership: card runs 4→1 pulls/waits structurally; preserve original destinations and per-fill fallback. Target entire transfers/waits with ownership proof; no reuse across writers or unsafe aliases.
-- Shader: credible new non-HWRT evidence only; unused to ABI.
+- d85127e: earlier handoffs complete. Ordinary depth cb03b96 CI47711324803 PASS; hand off. Card fill 64c0121 CI47711546463 pending; BTD owns. 80/15/5; HWRT/DR XV/#313 excluded.
+- ABI: large independent render/dispatch savings; exact identities/mutation/lifetime, no new caches. Minimal dependency maps, no duplicate CI.
+- Ownership: eliminate transfers/waits with ownership proof, preserve destinations/fallback; no unsafe aliases or reuse across writers.
+- Shader 15%: #574 BTD repair; RX9060XT ABBA -2.38% avg FPS, activation unknown. Census actual coverage/width, final ISA/occupancy and selective profitability; exact semantics, draft/off. PRC qualifies. See ledger.
 
 ## Outstanding follow-up evidence (not hardware-only promotion blockers)
 No physical AMD execution for new candidates, actual title capture/activation, integrated frame acceleration or proven spill elimination. #692 external reported FPS is scoped. Prior parked negatives preserved. Do not equate static ISA/WARP with gameplay. Prioritize absolute nonoverlapping frame critical-path savings (60 FPS = 16.67ms). 
