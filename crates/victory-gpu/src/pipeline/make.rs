@@ -437,7 +437,7 @@ pub(super) fn ready_native_graphics(p:&Arc<Pending>)->Option<&HostPipeline>{
         let mut candidate=Pending::new(p.shaders.clone(),Some(Box::new(graphics.copy_for_native()?)));
         candidate.native_resources=true;
         let mut key=blake3::Hasher::new();
-        key.update(b"native-graphics-abi-v1");
+        key.update(if super::native_multistage(){b"native-graphics-abi-v2"}else{b"native-graphics-abi-v1"});
         key.update(p.key.as_bytes());
         candidate.key=key.finalize().to_hex()[..32].to_owned();
         let candidate=Arc::new(candidate);
