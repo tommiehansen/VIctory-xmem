@@ -94,6 +94,7 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod semantic_memory;
+pub mod semantic_observer;
 #[cfg(any(windows, test))]
 pub mod rootsize;
 #[cfg(windows)]

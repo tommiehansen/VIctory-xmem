@@ -72,6 +72,8 @@ pub struct Registry {
     locks: BTreeMap<usize, WriteWindow>,
     max_len: usize,
     next_generation: u64,
+    // Reservation provenance, not another ownership authority.
+    reservations: BTreeMap<usize, Span>,
 }
 
 impl Registry {
@@ -106,6 +108,52 @@ impl Registry {
             a.eligible = false;
             a.version.owner = Ownership::Legacy;
             a.version.generation = generation;
+        }
+    }
+
+    pub fn invalidate_object(&mut self, object: usize) {
+        if let Some(key) = self.key(object) { self.make_legacy(key); }
+    }
+
+    pub fn invalidate_all(&mut self) {
+        let keys: Vec<_> = self.allocations.keys().copied().collect();
+        for key in keys { self.make_legacy(key); }
+    }
+
+    /// Only the exact write-combined reservation identified by Larp/Mandy
+    /// #150 is admitted initially. Other memory stays unclassified.
+    pub fn reserve(&mut self, span: Span, kind: u32, flags: u64, protect: u32) {
+        self.forget_reservations(span);
+        if (kind, flags, protect) == (0x2000_3000, 0x283, 0x2404) {
+            self.reservations.insert(span.start, span);
+        }
+    }
+
+    pub fn in_write_combined(&self, span: Span) -> bool {
+        self.reservations.range(..=span.start).next_back()
+            .is_some_and(|(_, reservation)| reservation.contains(span))
+    }
+
+    pub fn forget_reservations(&mut self, span: Span) {
+        self.invalidate(span);
+        self.reservations.retain(|_, reservation| !reservation.overlaps(span));
+    }
+
+    /// A size-zero release means the complete underlying allocation. If
+    /// its extent is not known, discard all classification conservatively.
+    pub fn free_memory(&mut self, at: usize, len: usize) {
+        if let Some(span) = Span::new(at, len) {
+            self.forget_reservations(span);
+        } else if len == 0 {
+            if let Some(span) = self.reservations.get(&at).copied() {
+                self.forget_reservations(span);
+            } else {
+                self.invalidate_all();
+                self.reservations.clear();
+            }
+        } else {
+            self.invalidate_all();
+            self.reservations.clear();
         }
     }
 
@@ -346,6 +394,24 @@ mod tests {
         r.lock_close(77, 1, s(900, 10));
         assert!(!r.current(old));
         assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+    }
+
+    #[test]
+    fn reservation_release_and_reuse_invalidates_provenance() {
+        let mut r = Registry::default();
+        r.reserve(s(100, 1000), 0x2000_3000, 0x283, 0x2404);
+        assert!(r.in_write_combined(s(200, 30)));
+        assert!(!r.in_write_combined(s(1090, 30)));
+        let old = r.allocate(1, s(200, 30), true, true).unwrap();
+        r.free_memory(100, 0);
+        assert!(!r.in_write_combined(old.span));
+        assert!(!r.current(old));
+        r.reserve(s(100, 1000), 0x2000_3000, 0x283, 0x2404);
+        let fresh = r.allocate(1, old.span, true, true).unwrap();
+        assert_ne!(fresh.lifetime, old.lifetime);
+        r.free_memory(5000, 0);
+        assert!(!r.current(fresh));
+        assert!(!r.in_write_combined(fresh.span));
     }
 
     #[test]

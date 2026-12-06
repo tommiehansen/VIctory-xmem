@@ -92,6 +92,7 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    let semantic_kind = kind;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -208,6 +209,9 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
             .insert(at as usize, size);
     }
     let size = asked_size;
+    if !at.is_null() && base.is_null() {
+        victory_gpu::semantic_observer::reserved(at as usize, size, semantic_kind, flags, asked);
+    }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)

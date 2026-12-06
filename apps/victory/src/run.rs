@@ -465,6 +465,22 @@ pub fn run(
             tracing::warn!(%why, "semantic memory: root-size hooks inactive");
         }
     }
+    #[cfg(windows)]
+    if execute && victory_loader::root_sizes::wanted() {
+        use victory_hle::semantic_observer as events;
+        let sinks = victory_loader::semantic_events::Sinks {
+            create: events::create, locked: events::locked, unlocking: events::unlocking,
+            parts_released: events::parts_released, buffer_releasing: events::buffer_releasing,
+            ring_filling: events::ring, taken_rings_making: events::ring, object_rings_making: events::ring,
+        };
+        // SAFETY: the title has not executed; exact build and all sites are checked.
+        match unsafe { victory_loader::semantic_events::install(
+            hash.as_str(), image.base(), image.info().size_of_image as usize, sinks,
+        ) } {
+            Ok(()) => events::hooked(),
+            Err(why) => tracing::warn!(%why, "semantic memory: lifecycle events inactive"),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

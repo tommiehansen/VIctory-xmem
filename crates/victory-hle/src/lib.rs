@@ -37,6 +37,8 @@ pub use victory_gpu::port_descriptors;
 #[cfg(windows)]
 pub use victory_gpu::rootsize;
 #[cfg(windows)]
+pub use victory_gpu::semantic_observer;
+#[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};

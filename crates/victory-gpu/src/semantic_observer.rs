@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine fields and reservation classification adapted from Mandy #150
+// (0db9a7e) and Larp AMD a02f9164, GPL-3.0-or-later.
+//! Production lifecycle event adapter. Observe only: no refresh bypass,
+//! GPU-owned admission or replica allocation is authorized by this module.
+
+use crate::semantic_memory::{Registry, Span};
+use std::cell::{Cell, RefCell};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
+
+fn with_registry(f: impl FnOnce(&mut Registry)) {
+    if !active() { return; }
+    let mut registry = REGISTRY.get().expect("activated registry")
+        .lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut registry);
+}
+
+/// Called before title execution, only after all lifecycle hooks succeeded.
+pub fn hooked() {
+    REGISTRY.get_or_init(|| Mutex::new(Registry::default()));
+    ACTIVE.store(true, Ordering::Release);
+}
+
+#[derive(Clone, Copy)]
+struct Creation {
+    object: usize,
+    allocates: bool,
+    initial_data: bool,
+    ring: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Resource {
+    mem_flags: u16,
+    bind: u16,
+    memory: usize,
+    len: usize,
+}
+
+impl Resource {
+    fn candidate(self, creation: Creation) -> bool {
+        creation.allocates && !creation.ring
+            && self.mem_flags & 4 != 0 && self.mem_flags & 3 <= 1
+            && self.mem_flags & 0x1f80 != 0x980
+            && self.mem_flags & 0x10 == 0
+            && self.bind & (0x80 | 0x100) == 0
+    }
+}
+
+thread_local! {
+    static CREATING: RefCell<Vec<Creation>> = const { RefCell::new(Vec::new()) };
+    static RING_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// All ring classes are excluded until GPU ownership and ordering are proved.
+pub fn ring(entering: bool) {
+    if !active() { return; }
+    RING_DEPTH.with(|depth| {
+        if entering {
+            depth.set(depth.get().checked_add(1).expect("ring depth"));
+        } else {
+            depth.set(depth.get().saturating_sub(1));
+        }
+    });
+}
+
+unsafe fn load<T: Copy>(at: usize) -> T {
+    // SAFETY: caller provides a live engine field of the validated build.
+    unsafe { (at as *const T).read_unaligned() }
+}
+
+unsafe fn resource_at(object: usize) -> Resource {
+    // SAFETY: the title's buffer header is live for the callback.
+    unsafe {
+        Resource {
+            mem_flags: load(object + 0x10),
+            bind: load(object + 0xe),
+            memory: load::<u64>(object + 0x18) as usize,
+            len: (load::<u32>(object + 8) as usize)
+                * usize::from(load::<u16>(object + 0xc) & 0xfff),
+        }
+    }
+}
+
+fn created(registry: &mut Registry, object: usize, resource: Resource, before: Creation) {
+    if let Some(span) = Span::new(resource.memory, resource.len) {
+        let eligible = before.object == object && resource.candidate(before)
+            && registry.in_write_combined(span);
+        registry.allocate(object, span, eligible, before.initial_data);
+    } else {
+        registry.invalidate_object(object);
+    }
+}
+
+/// # Safety
+/// object and nonzero init are the live records passed to the verified hook.
+pub unsafe fn create(object: usize, init: usize, done: Option<bool>) {
+    if !active() || object == 0 { return; }
+    match done {
+        None => {
+            with_registry(|r| r.invalidate_object(object));
+            // SAFETY: the engine's initial-data record is live.
+            let (allocates, initial_data) = if init == 0 { (true, false) }
+                else { unsafe { (load::<u64>(init + 0x10) == 0, load::<u64>(init) != 0) } };
+            CREATING.with(|stack| stack.borrow_mut().push(Creation {
+                object, allocates, initial_data,
+                ring: RING_DEPTH.with(|d| d.get() != 0),
+            }));
+        }
+        Some(ok) => {
+            let before = CREATING.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                let before = stack.pop();
+                if before.is_none_or(|b| b.object != object) {
+                    stack.clear();
+                    None
+                } else { before }
+            });
+            let Some(before) = before else {
+                with_registry(Registry::invalidate_all);
+                return;
+            };
+            if ok {
+                // SAFETY: successful creation returned a live resource.
+                let resource = unsafe { resource_at(object) };
+                with_registry(|r| created(r, object, resource, before));
+            }
+        }
+    }
+}
+
+unsafe fn lock_fields(lock: usize) -> (usize, Option<Span>, u8) {
+    // SAFETY: caller provides the live lock record from the verified hook.
+    unsafe {
+        (load::<u64>(lock + 0x30) as usize,
+         Span::new(load::<u64>(lock) as usize, load::<u32>(lock + 0x18) as usize),
+         load::<u8>(lock + 0x3c))
+    }
+}
+
+/// # Safety
+/// lock is the live successful engine lock record.
+pub unsafe fn locked(lock: usize) {
+    if !active() || lock == 0 { return; }
+    let (object, span, mode) = unsafe { lock_fields(lock) };
+    with_registry(|r| match span {
+        Some(span) => r.lock_open(lock, object, span, mode),
+        None => r.invalidate_object(object),
+    });
+}
+
+/// # Safety
+/// lock is the live engine unlock record.
+pub unsafe fn unlocking(lock: usize) {
+    if !active() || lock == 0 { return; }
+    let (object, span, mode) = unsafe { lock_fields(lock) };
+    with_registry(|r| match span {
+        Some(span) if mode == 2 => r.lock_close(lock, object, span),
+        Some(span) => { r.invalidate(span); r.invalidate_object(object); }
+        None => r.invalidate_object(object),
+    });
+}
+
+/// # Safety
+/// parts is the live release record, as in Mandy #150.
+pub unsafe fn parts_released(parts: usize) {
+    if !active() || parts == 0 { return; }
+    let memory = unsafe { load::<u64>(parts + 0x18) as usize };
+    if let Some(span) = Span::new(memory, 1) {
+        with_registry(|r| r.invalidate(span));
+    }
+}
+
+/// # Safety
+/// object is the live buffer object about to be released.
+pub unsafe fn buffer_releasing(object: usize) {
+    with_registry(|r| r.release(object));
+}
+
+pub fn reserved(at: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+    if let Some(span) = Span::new(at, len) {
+        with_registry(|r| r.reserve(span, kind, flags, protect));
+    }
+}
+
+pub fn invalidated(at: usize, len: usize) {
+    if let Some(span) = Span::new(at, len) {
+        with_registry(|r| r.invalidate(span));
+    } else if len != 0 {
+        with_registry(Registry::invalidate_all);
+    }
+}
+
+pub fn freed(at: usize, len: usize) {
+    with_registry(|r| r.free_memory(at, len));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic_memory::Ownership;
+    #[test]
+    fn admission_requires_exact_reservation_and_compatible_creation() {
+        let mut r = Registry::default();
+        let resource = Resource { mem_flags: 4, bind: 4, memory: 200, len: 40 };
+        let before = Creation { object: 1, allocates: true, initial_data: true, ring: false };
+        created(&mut r, 1, resource, before);
+        assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+        r.reserve(Span::new(100, 1000).unwrap(), 0x2000_3000, 0x283, 0x2404);
+        created(&mut r, 1, resource, before);
+        assert_eq!(r.version(1).unwrap().owner, Ownership::Immutable);
+        for bind in [0x80, 0x104, 0x108, 0x180] {
+            created(&mut r, 1, Resource { bind, ..resource }, before);
+            assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+        }
+        for mem_flags in [0, 6, 0x14, 0x984] {
+            created(&mut r, 1, Resource { mem_flags, ..resource }, before);
+            assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+        }
+        for before in [Creation { ring: true, ..before }, Creation { allocates: false, ..before }] {
+            created(&mut r, 1, resource, before);
+            assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+        }
+    }
+
+    #[test]
+    fn synthetic_engine_fields_match_reference_layout() {
+        let mut header = [0u8; 0x40];
+        header[8..12].copy_from_slice(&5u32.to_le_bytes());
+        header[0xc..0xe].copy_from_slice(&0xf020u16.to_le_bytes());
+        header[0xe..0x10].copy_from_slice(&4u16.to_le_bytes());
+        header[0x10..0x12].copy_from_slice(&4u16.to_le_bytes());
+        header[0x18..0x20].copy_from_slice(&0x10000u64.to_le_bytes());
+        let object = header.as_ptr() as usize;
+        let resource = unsafe { resource_at(object) };
+        assert_eq!((resource.len, resource.memory, resource.bind), (160, 0x10000, 4));
+        let mut lock = [0u8; 0x40];
+        lock[0..8].copy_from_slice(&0x10000u64.to_le_bytes());
+        lock[0x18..0x1c].copy_from_slice(&160u32.to_le_bytes());
+        lock[0x30..0x38].copy_from_slice(&(object as u64).to_le_bytes());
+        lock[0x3c] = 2;
+        assert_eq!(unsafe { lock_fields(lock.as_ptr() as usize) },
+            (object, Span::new(0x10000, 160), 2));
+    }
+}
