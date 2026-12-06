@@ -10286,6 +10286,73 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// One exact full-range raw SRV read of a fixed inline CBV record.
+    /// The immutable key table rejects partial/stale record copies and
+    /// unknown slots. The ordinary address/range path executes only on
+    /// rejection, including any load that crosses the record's end.
+    fn bounded_constant_smem(
+        &mut self, src: Source, addr: V, offset: u32, count: u32,
+    ) -> Option<Vec<V>> {
+        use super::{BOUNDED_CONSTANT_COUNT, BOUNDED_CONSTANT_KEYS};
+        use super::shader::{RECORD_SLOTS, RECORD_TAG};
+        if !super::bounded_constant_abi() || super::shader::records()==0
+            || count<2 || offset%4!=0 || offset.checked_add(count*4).is_none()
+        {return None;}
+        let Source::Loaded{load,first}=src else{return None;};
+        let locator=self.fixed_locator(load,first,false)?;
+        let c=self.cur;
+        let [tag,first,second,word]=self.record_load(locator);
+        let k=|s:&mut Self,v:u32|s.s.m.i32(v);
+        let mask=k(self,RECORD_SLOTS);
+        let slot=self.s.m.bin(c,Bin::And,word,mask);
+        let first_slot=k(self,BOUNDED_CONSTANT_KEYS+1);
+        let n=self.s.m.bin(c,Bin::Sub,slot,first_slot);
+        let limit=k(self,BOUNDED_CONSTANT_COUNT);
+        let in_slots=self.s.m.cmp(c,pred::IULT,n,limit);
+        let zero=k(self,0);
+        let safe=self.s.m.select(c,in_slots,n,zero);
+        let shift=k(self,4);
+        let key_at=self.s.m.bin(c,Bin::Shl,safe,shift);
+        let key_slot=k(self,BOUNDED_CONSTANT_KEYS);
+        let key_h=self.s.heap_handle_at(c,key_slot,false,false,(11,0),true);
+        let [key_first,key_second,len,valid]=self.raw_words(key_h,key_at);
+        let record_tag=k(self,RECORD_TAG);
+        let one=k(self,1);
+        let kind_shift=k(self,30);
+        let kind=self.s.m.bin(c,Bin::LShr,second,kind_shift);
+        let end=k(self,offset+count*4-1);
+        let checks=[
+            in_slots,
+            self.s.m.cmp(c,pred::EQ,tag,record_tag),
+            self.s.m.cmp(c,pred::EQ,kind,one),
+            self.s.m.cmp(c,pred::EQ,first,key_first),
+            self.s.m.cmp(c,pred::EQ,second,key_second),
+            self.s.m.cmp(c,pred::EQ,valid,one),
+            self.s.m.cmp(c,pred::IULT,end,len),
+        ];
+        let guard=checks.into_iter().reduce(|a,b|self.s.m.bin(c,Bin::And,a,b))?;
+        let (fast,slow,join)=(self.s.m.new_block(),self.s.m.new_block(),self.s.m.new_block());
+        self.s.m.terminate(c,Term::CondBr(guard,fast,slow));
+        self.cur=fast;
+        let h=self.s.heap_handle_at(fast,slot,false,false,(11,0),true);
+        // No based entry: exact bounded hardware descriptor and relative
+        // address. The full scalar load has already been range-proven.
+        let direct=self.raw_dwords(h,addr,count);
+        let fast_end=self.cur;
+        self.s.m.terminate(fast_end,Term::Br(join));
+        self.cur=slow;
+        let h=self.record_handle(locator,false,(11,0)).ok()?;
+        let fallback=self.raw_dwords(h,addr,count);
+        let slow_end=self.cur;
+        self.s.m.terminate(slow_end,Term::Br(join));
+        self.cur=join;
+        Some(direct.into_iter().zip(fallback).map(|(a,b)|{
+            let phi=self.s.m.phi(join,self.s.t.i32);
+            self.s.m.set_phi(phi,vec![(a,fast_end),(b,slow_end)]);
+            phi
+        }).collect())
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -10473,6 +10540,13 @@ impl<'a> Lower<'a> {
                 }
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
+            return Ok(());
+        }
+        if matches!(kind,Some(u) if u.kind==ResourceType::Cbv)
+            && extra.is_none() && matches!(soffset,Operand::Scalar{code:NULL,..})
+            && let Some(values)=self.bounded_constant_smem(src,addr,*offset as u32,count)
+        {
+            for (k,x) in values.into_iter().enumerate(){self.write(inst,Reg::S(code+k as u8),x,None);}
             return Ok(());
         }
         if let Some(h) = self.constants_raw(site, src)? {
