@@ -26,7 +26,7 @@ jobs:
           for block in {0..7}; do
             for pos in 0 1; do
               mode=$(( (block+pos)%2 ))
-              PRC_ABI_BLOCK="$block" PRC_ABI_MODE="$mode" cargo test --locked -p victory-shader --lib native_dynamic_texture_exact -- --ignored --nocapture --test-threads=1 | tee -a abi.log
+              VICTORY_NATIVE_DYNAMIC_TEXTURE=1 PRC_ABI_BLOCK="$block" PRC_ABI_MODE="$mode" cargo test --locked -p victory-shader --lib native_dynamic_texture_exact -- --ignored --nocapture --test-threads=1 | tee -a abi.log
             done
           done
           test "$(grep -c DR14_DYNAMIC_TEXTURE_EXACT abi.log)" = 64
