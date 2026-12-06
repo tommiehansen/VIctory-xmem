@@ -13,6 +13,7 @@ type Result<T> = std::result::Result<T, vk::Result>;
 struct Context {
     _entry: Entry,
     instance: Instance,
+    physical: vk::PhysicalDevice,
     device: Option<Device>,
     memory: vk::PhysicalDeviceMemoryProperties,
     queue: vk::Queue,
@@ -46,7 +47,7 @@ impl Context {
             let info = vk::ApplicationInfo::default().application_name(c"VIctory private compute")
                 .api_version(if device_address {vk::API_VERSION_1_2} else {vk::API_VERSION_1_1});
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&info), None)?;
-            let mut s = Self { _entry: entry, instance, device: None, memory: Default::default(),
+            let mut s = Self { _entry: entry, instance, physical: vk::PhysicalDevice::null(), device: None, memory: Default::default(),
                 queue: vk::Queue::null(), family: 0, pool: vk::CommandPool::null(),
                 set_layout: vk::DescriptorSetLayout::null(), layout: vk::PipelineLayout::null(), pipeline: vk::Pipeline::null() };
             // Require explicit device selection when several compute adapters exist.
@@ -67,6 +68,7 @@ impl Context {
             let props = s.instance.get_physical_device_properties(physical);
             let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr());
             eprintln!("VICTORY_VK_DEVICE {:?} vendor={:#x} type={:?}", name, props.vendor_id, props.device_type);
+            s.physical = physical;
             s.family = family;
             s.memory = s.instance.get_physical_device_memory_properties(physical);
             let priority = [1.0];
