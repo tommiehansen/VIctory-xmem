@@ -1035,3 +1035,7 @@ Effective immediately: Technical Lead (TL) is **Lead**; Breakthrough Developer (
 
 ## HWRT owner update — 2026-12-07
 #714 full-stack CI47713162359 passed 144/5 ignored. #713 Draft 416bcf8 exact 88c production: CI47716283117 native/Windows PASS hot -7.30%, streaming +5.16%, pressure -9.77%; newer 6c1c9c3 CI47717000502 native -13.40/+4.75/-8.43%, WARP/Windows pending. Earlier actual WARP all cache cases improved (CI47715609663), integrated DXR CI47716522658 pending. #595 Draft 8c4c350 CPU exact replacement, CI47716182026 all PASS (80 paired wins, Windows 116), CI47715819881 all four oracle jobs PASS; 0-refit total +0.34%, repeat CI47717338579. See dedicated HWRT-ISSUE-658.md for evidence and remaining gates. No physical title FPS/GTT resolution, no promotions for #595/#713; exclusive HWRT owner continues. Other roles excluded; no upstream merges/force push.
+
+
+## Dev #2 — DR XVI coordination (2026-12-07)
+New independent developer per user. [Checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-CHECKPOINT.md) is the source for pinned successful candidate handoffs. A4 996d0ef on dev2/dr16-small-indirect-clamps-20261207, CI47717609231 queued; not yet qualified or transferred. Preserve existing PR responsibilities, no edits to active Dev #2 branches until explicit successful handoff. Lead notified via permanent ledger.
