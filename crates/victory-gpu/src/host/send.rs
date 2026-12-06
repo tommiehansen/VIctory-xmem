@@ -458,8 +458,8 @@ unsafe fn record_copies<'a>(host:&Host,list:&ID3D12GraphicsCommandList,source:&I
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && destinations.clone().any(|(_,c)| c.pairs.1 > 0)
+            if destinations.clone().any(|(_,c)| c.pairs.1 > 0)
+                && let Some(pass) = pass(host)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
@@ -721,14 +721,28 @@ impl EventUpload {
         let proof=captured.proof;
         // Overlay before staging: overwritten bytes are never packed or
         // copied to upload memory. Use the existing native Copy/Own layout.
-        let mut ranges=Vec::with_capacity(captured.writes.len());
-        for (i,w) in captured.writes.iter().enumerate() {
+        let range=|i:usize,w:&crate::semantic_heap::Capture| {
             let end=w.offset.checked_add(w.bytes.len())?;
-            if end>proof.span.len() || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b) {return None;}
-            ranges.push(EventRange{at:w.offset,end,source:i,offset:0});
-        }
-        let final_ranges=crate::semantic_ranges::final_ranges(ranges)?;
-        let scatter=final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
+            if w.offset>=end || end>proof.span.len() || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b) {return None;}
+            Some(EventRange{at:w.offset,end,source:i,offset:0})
+        };
+        let single;
+        let multiple;
+        let final_ranges:&[EventRange]=if let [w]=captured.writes.as_slice() {
+            // One immutable interval requires no sorting, overlay or heap
+            // allocation for the interval plan.
+            single=range(0,w)?;
+            std::slice::from_ref(&single)
+        }else{
+            let ranges=captured.writes.iter().enumerate()
+                .map(|(i,w)|range(i,w)).collect::<Option<Vec<_>>>()?;
+            multiple=crate::semantic_ranges::final_ranges(ranges)?;
+            &multiple
+        };
+        // One contiguous run needs just one native copy. Scatter would
+        // double its staging bytes and set a compute root, PSO and dispatch.
+        // Keep the batched dispatch for multiple short runs.
+        let scatter=final_ranges.len()>1 && final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
         let short_run=|r:&EventRange|scatter && short(r.at,r.end-r.at);
         let mut at=0u64;let mut runs=Vec::new();let mut words=0u32;
         let mut logical=0u64;let mut ranges=0u64;
