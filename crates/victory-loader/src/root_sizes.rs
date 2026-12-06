@@ -85,7 +85,7 @@ fn check_build(hash: &str) -> Result<(), crate::detour::Error> {
 }
 
 /// Publish the event sink only after every hook is installed. A partial
-/// install leaves already-detoured functions forwarding to their originals.
+/// install rolls back all earlier entrypoints before title execution.
 fn activate_after(
     install: impl FnOnce() -> Result<(), crate::detour::Error>,
     publish: impl FnOnce(),
@@ -155,6 +155,7 @@ pub unsafe fn install(
     if ATTEMPTED.swap(true, Ordering::AcqRel) {
         return Err(crate::detour::Error::AlreadyAttempted);
     }
+    let mut transaction=crate::detour::Transaction::new(2);
     let done = activate_after(|| {
         for setter in [&GRAPHICS, &COMPUTE] {
             // SAFETY: by the caller.
@@ -164,10 +165,11 @@ pub unsafe fn install(
         for (kind, setter) in [&GRAPHICS, &COMPUTE].into_iter().enumerate() {
             // SAFETY: by the caller; the site's bytes were checked above and
             // the handlers take the setters' arguments.
-            unsafe { crate::detour::detour(base, size, &setter.site, hooks[kind], &ORIGINAL[kind]) }?;
+            unsafe { transaction.place(base, size, &setter.site, hooks[kind], &ORIGINAL[kind]) }?;
         }
         Ok(())
     }, || SINK.store(sink as usize, Ordering::Release));
+    if done.is_ok() {transaction.commit();} else {drop(transaction);}
     match &done {
         Ok(()) => tracing::info!("root sizes: the engine's two root view setters hooked; their sizes go with the binds"),
         Err(why) => tracing::warn!(%why, "root sizes: installation incomplete; semantic events disabled and root views as before"),

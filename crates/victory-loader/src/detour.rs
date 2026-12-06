@@ -117,6 +117,7 @@ pub unsafe fn displaced(base: usize, size: usize, site: &Site) -> Result<&'stati
     if base.checked_add(size).is_none() || site.at.checked_add(site.len).is_none_or(|end| end > size) {
         return Err(Error::Outside);
     }
+    if (base + site.at) % PAGE + site.len > PAGE { return Err(Error::CrossPage); }
     // SAFETY: inside the mapped image (checked above), by the caller.
     let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.len) };
     if blake3::hash(there).to_hex().as_str() != site.hash {
@@ -288,6 +289,64 @@ unsafe fn publish_entry(target: usize, bytes: &[u8], entry: &[u8]) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// A group of detours with all-or-none entrypoint publication. This guard
+/// must live until the group's final operation has succeeded. On error
+/// restore earlier entrypoints in reverse order, before title execution.
+pub(crate) struct Transaction {
+    placed: Vec<(usize, Vec<u8>, Vec<u8>, &'static AtomicUsize)>,
+}
+
+impl Transaction {
+    pub(crate) fn new(count:usize)->Self {
+        Self {placed:Vec::with_capacity(count)}
+    }
+
+    /// # Safety
+    /// As detour; every successful place is exclusively owned by this
+    /// transaction until commit. No title thread runs until then.
+    pub(crate) unsafe fn place(&mut self,base:usize,size:usize,site:&Site,
+        handler:usize,original:&'static AtomicUsize)->Result<(),Error> {
+        use std::sync::atomic::Ordering;
+        // Reserve undo storage before modifying executable code.
+        self.placed.try_reserve(1).map_err(|_|Error::NoRoom)?;
+        let bytes=unsafe {displaced(base,size,site)}?.to_vec();
+        let target=base+site.at;
+        unsafe {detour(base,size,site,handler,original)}?;
+        let relay=original.load(Ordering::Acquire).checked_sub(JUMP_LEN)
+            .unwrap_or_else(||std::process::abort());
+        let entry=entry_code(target,site.len,relay).unwrap_or_else(|_|std::process::abort());
+        self.placed.push((target,bytes,entry,original));
+        Ok(())
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.placed.clear();
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::Ordering;
+            let _one=crate::console_insn::PATCHING.lock().unwrap_or_else(|e|e.into_inner());
+            for (target,bytes,entry,original) in self.placed.drain(..).rev() {
+                // SAFETY: the title is still stopped and the transaction
+                // owns the entrypoint. A mismatch cannot safely be ignored.
+                unsafe {
+                    if std::slice::from_raw_parts(target as *const u8,entry.len())!=entry.as_slice()
+                        || publish_entry(target,&entry,&bytes).is_err() {
+                        std::process::abort();
+                    }
+                }
+                original.store(0,Ordering::Release);
+            }
+        }
+        #[cfg(not(windows))]
+        assert!(self.placed.is_empty());
+    }
 }
 
 /// Complete verified leaf, adapted from Mandy #151's flush_hook.rs.
@@ -545,5 +604,31 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { detour(image, PAGE, &other, handler as *const () as usize, &UNUSED) }, Err(Error::Differs));
         assert_eq!(UNUSED.load(Ordering::Relaxed), 0);
+
+        // A second independent synthetic function has the same code, but
+        // a different RIP displacement. Force failure after placing it,
+        // then execute the real restored entrypoint, not a mock rollback.
+        let second=image+0x200;
+        let mut second_code=code.clone();
+        let disp=i32::try_from(data as i64-(second+7) as i64).unwrap();
+        second_code[3..7].copy_from_slice(&disp.to_le_bytes());
+        unsafe {
+            let mut old=0;
+            assert_ne!(VirtualProtect(image as *const _,PAGE,PAGE_READWRITE,&mut old),0);
+            std::ptr::copy_nonoverlapping(second_code.as_ptr(),second as *mut u8,second_code.len());
+            assert_ne!(VirtualProtect(image as *const _,PAGE,PAGE_EXECUTE_READ,&mut old),0);
+        }
+        static SECOND:AtomicUsize=AtomicUsize::new(0);
+        let second_site=Site{at:0x200,len:7,hash:leak_hash(&second_code[..7]),rip_relative:&[3]};
+        {
+            let mut transaction=Transaction::new(2);
+            unsafe {transaction.place(image,PAGE,&second_site,handler as *const () as usize,&SECOND)}.unwrap();
+            assert_ne!(SECOND.load(Ordering::Acquire),0);
+            assert!(unsafe {transaction.place(image,PAGE,&other,handler as *const () as usize,&UNUSED)}.is_err());
+        }
+        assert_eq!(SECOND.load(Ordering::Acquire),0);
+        assert_eq!(unsafe {displaced(image,PAGE,&second_site)},Ok(&second_code[..7]));
+        let call_second:extern "system" fn(u64)->u64=unsafe {std::mem::transmute(second)};
+        assert_eq!(call_second(2),42);
     }
 }

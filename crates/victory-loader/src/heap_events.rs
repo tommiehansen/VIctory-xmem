@@ -1709,10 +1709,11 @@ pub unsafe fn install(
     }
     unsafe { crate::detour::leaf_bytes(base, size, &WRITE_BACK_LEAF) }?;
     let hooks = handlers();
-    install_all(
+    let mut transaction=crate::detour::Transaction::new(HOOKS);
+    let result=install_all(
         |site| unsafe { crate::detour::displaced(base, size, site) }.map(|_| ()),
         |row, site| unsafe {
-            crate::detour::detour(base, size, site, hooks[row], &ORIGINALS[row])
+            transaction.place(base, size, site, hooks[row], &ORIGINALS[row])
         },
         || unsafe { crate::detour::replace_leaf(base, size, &WRITE_BACK_LEAF, write_back_leaf as *const () as usize) },
         || {
@@ -1720,7 +1721,9 @@ pub unsafe fn install(
             assert!(SINKS.set(sinks).is_ok(), "heap event sink published twice");
             HOOKED.store(true, Ordering::Release);
         },
-    )
+    );
+    if result.is_ok() {transaction.commit();} else {drop(transaction);}
+    result
 }
 
 fn install_all(

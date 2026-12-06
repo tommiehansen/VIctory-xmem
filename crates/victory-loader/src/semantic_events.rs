@@ -256,7 +256,7 @@ extern "system" fn object_rings<const N: usize>(a: u64, b: u64, c: u64, d: u64) 
 }
 
 /// Validate every site before patching any, and publish callbacks only when
-/// every hook has succeeded. Partially placed hooks forward to originals.
+/// every hook has succeeded. Failed groups restore earlier entrypoints.
 fn install_all(
     mut validate: impl FnMut(&Site) -> Result<(), crate::detour::Error>,
     mut place: impl FnMut(Hook, &Site, usize) -> Result<(), crate::detour::Error>,
@@ -287,13 +287,16 @@ pub unsafe fn install(
     if ATTEMPTED.swap(true, Ordering::AcqRel) {
         return Err(crate::detour::Error::AlreadyAttempted);
     }
-    install_all(
+    let mut transaction=crate::detour::Transaction::new(HOOKS);
+    let result=install_all(
         |site| unsafe { crate::detour::displaced(base, size, site) }.map(|_| ()),
         |hook, site, handler| unsafe {
-            crate::detour::detour(base, size, site, handler, &ORIGINAL[hook as usize])
+            transaction.place(base, size, site, handler, &ORIGINAL[hook as usize])
         },
         || { assert!(SINKS.set(sinks).is_ok(), "lifecycle sink published twice"); },
-    )
+    );
+    if result.is_ok() {transaction.commit();} else {drop(transaction);}
+    result
 }
 
 #[cfg(test)]
