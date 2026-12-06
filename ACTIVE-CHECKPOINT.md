@@ -31,9 +31,9 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Permanent ledger PHASES-8-10.md (this branch); PR-COMPLETION.md and PERFORMANCE-QUALIFICATION.md (tracking/pr-completion).
  
 ## PRC 50/40/10 — next
-- Frame 50%: Upload 3c6fd35 CI47710044046 passed tests; 1/2/32 +4.68/+0.43/-93.19%; fix singleton. Snapshot 8094629 8MiB sparse +1.75%; correction blocked/no commit; respect tool restrictions. Qualify shadow 7cff984/card span 9c217cc; direct texture f7390cd/readback e04a849 need minimal placement dependencies. Adjacent upload 68824cb handed off. AMD UM parked.
-- ABI/shader 40%: root batching 0fa1eff CI47710048708 tests passed, widths1/4/16 +8.75/-37.96/-61.18%; fix or narrow. Mutation 3f959d0 isolate HostRootState; projection continuous +3.27..7.15%; root tables elapsed needed. Qualify state runs bf17589, precise roots 2681f18, single pipeline 6906a6e, streamed roots 0734079, color targets 8c9e7e5.
-- Delivery 10%: #710/#712 delivered. Finish independent candidates before expanding queue. No redundant CI; preserve negatives, actual tests and PR-FORMAT.md. Resume f9f365e. HWRT/DR XV/#313 excluded.
+- Frame 50%: #715 delivered. Upload 908f286 CI47711713031 tests passed, paired 1/2/32 -4.65/-2.84/-93.12%, wins20/21/32 of32; isolate/deliver exact pin if gates met. Card span 3c63c59 CI47712266727 pending. Snapshot sparse +1.75% blocked; respect connector restrictions. Direct texture/readback need minimal placement dependencies; adjacent upload 68824cb needs timing. AMD UM parked.
+- ABI/shader 40%: color 66d5975 CI47712190110 tests passed but repeated +35.30%, mixed +20.51%; fix or park. Mutation 6bbd1d8 CI47712018361 and root batching 990dca7 CI47712130176 pending. Projection continuous regressions, root tables actual elapsed remain. Qualify state runs bf17589, precise roots 2681f18, single pipeline 6906a6e, streamed roots 0734079, ordinary depth cb03b96 after handoff.
+- Delivery 10%: #710/#712/#715 delivered. #710 external RX7800XT report ledger 22d38b4; add to PR body, no rerun. Finish independent candidates; enforce PR-FORMAT.md. Resume fe05f1c. HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
 - d85127e: earlier handoffs complete. Ordinary depth cb03b96 CI47711324803 PASS; hand off. Card fill 64c0121 CI47711546463 pending; BTD owns. 80/15/5 not timed; HWRT/DR XV/#313 excluded.
