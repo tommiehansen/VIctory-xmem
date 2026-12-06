@@ -1379,6 +1379,10 @@ impl TextureQueue {
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        self.scan_impl(frame, collect, true)
+    }
+
+    fn scan_impl(&self, frame: u64, collect: bool, slot_order: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
         for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
@@ -1395,9 +1399,12 @@ impl TextureQueue {
                 due[fresh].push((w.written, index, w.write));
             }
         }
-        // In slot order, as a walk of `slots` gives them.
-        for d in &mut due {
-            d.sort_unstable_by_key(|v| v.1);
+        // The legacy census oracle expects slot order. Consumers that sort
+        // by the unique write generation can skip this intermediate sort.
+        if slot_order {
+            for d in &mut due {
+                d.sort_unstable_by_key(|v| v.1);
+            }
         }
         let [_, partly, rechecks, away] = self.kinds;
         let slots = self.slots.len() as u64;
@@ -1441,6 +1448,142 @@ fn background_cursor_counts_rejected_recent_probes_against_budget() {
     assert_eq!(q.stream_next(10, 1), (Some((1, 1, 0)), 1));
     q.wake(10, false, &[]);
     assert!(q.stream_ready.is_none());
+}
+
+
+fn exact_stream_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_STREAM_EXACT"))
+}
+
+fn note_stream_promotion(frame: u64, item: (u32, u64)) {
+    static PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = PROMOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(frame, slot = item.0, promoted = n, "material textures prioritized in the upload queue");
+    }
+}
+
+/// Build the same promoted prefix as the rotation loop without moving the
+/// unserved tail on every priority request. Queue generations are unique.
+fn promote_stream_materials(
+    order: Vec<(u32, u64)>,
+    priority: &[(u32, u64)],
+    frame: u64,
+    mut promoted: impl FnMut((u32, u64)),
+) -> Vec<(u32, u64)> {
+    use std::collections::HashMap;
+    const EMITTED: usize = usize::MAX;
+    let len = order.len();
+    let mut positions: HashMap<_, _> = order.iter().copied().enumerate()
+        .map(|(i, item)| (item, i)).collect();
+    debug_assert_eq!(positions.len(), len);
+    let mut out = Vec::with_capacity(len);
+    let mut front = 0;
+    let mut back = len;
+    let emit_next = |out: &mut Vec<_>, positions: &mut HashMap<_, _>, front: &mut usize| {
+        while positions.get(&order[*front]) != Some(&*front) {
+            *front += 1;
+        }
+        let item = order[*front];
+        positions.insert(item, EMITTED);
+        out.push(item);
+        *front += 1;
+    };
+    for _ in 0..((frame % 4) as usize).min(len) {
+        emit_next(&mut out, &mut positions, &mut front);
+    }
+    for &item in priority {
+        if out.len() == len {
+            break;
+        }
+        while positions.get(&order[front]) != Some(&front) {
+            front += 1;
+        }
+        match positions.get(&item).copied() {
+            Some(EMITTED) => continue,
+            Some(i) if i == front => continue,
+            Some(_) => {},
+            None => {
+                loop {
+                    back -= 1;
+                    if positions.get(&order[back]) == Some(&back) {
+                        positions.remove(&order[back]);
+                        break;
+                    }
+                }
+            }
+        }
+        positions.insert(item, EMITTED);
+        out.push(item);
+        promoted(item);
+        for _ in 0..3.min(len - out.len()) {
+            emit_next(&mut out, &mut positions, &mut front);
+        }
+    }
+    while out.len() < len {
+        emit_next(&mut out, &mut positions, &mut front);
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn stream_exact_material_order_matches_rotations() {
+    let mut rng = 0x12345678u64;
+    let mut next = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rng >> 32
+    };
+    for len in [0, 1, 2, 3, 4, 17, 128, 512, 4096] {
+        for frame in 0..16 {
+            let order: Vec<_> = (0..len as u32).map(|i| (i, u64::from(i)+1)).collect();
+            let priority: Vec<_> = (0..len*2+32).map(|_| {
+                let i = (next() % (len as u64+17)) as u32;
+                (i, u64::from(i)+1)
+            }).collect();
+            let mut expected = order.clone();
+            let mut expected_promoted = Vec::new();
+            let mut at = (frame % 4) as usize;
+            for &item in &priority {
+                if at >= expected.len() { break; }
+                match expected.iter().position(|v| *v == item) {
+                    Some(pos) if pos <= at => continue,
+                    Some(pos) => expected[at..=pos].rotate_right(1),
+                    None => {
+                        expected[at..].rotate_right(1);
+                        expected[at] = item;
+                    }
+                }
+                expected_promoted.push(item);
+                at += 4;
+            }
+            let mut actual_promoted = Vec::new();
+            let actual = promote_stream_materials(order, &priority, frame, |i| actual_promoted.push(i));
+            assert_eq!(actual, expected, "len={len} frame={frame}");
+            assert_eq!(actual_promoted, expected_promoted);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_exact_scan_preserves_order_and_census() {
+    let mut q = TextureQueue::default();
+    for i in 0..4096u32 {
+        let slot = (i * 197) % 4096;
+        q.written(slot, u64::from(i % 11), u64::from(i % 17), false);
+        if i % 7 == 0 { q.later(slot, u64::from(i)+1, 18, 8); }
+        if i % 13 == 0 { q.hold(slot, u64::from(i)+1); }
+    }
+    for frame in 0..32 {
+        for max in [0, 1, 64, 4096] {
+            let (a, census_a) = q.scan(frame, max != 0);
+            let (b, census_b) = q.scan_impl(frame, max != 0, false);
+            assert_eq!(census_a, census_b);
+            assert_eq!(TextureQueue::in_order(a, max, frame), TextureQueue::in_order(b, max, frame));
+        }
+    }
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2256,10 +2399,15 @@ impl HostHeap {
                         .then_some((slot, w.write))
                 })
                 .collect();
-            let (due, census) = textures.scan(frame, max != 0);
+            let (due, census) = textures.scan_impl(frame, max != 0, !exact_stream_order());
             (due, census, priority)
         };
         let mut order = TextureQueue::in_order(due, max, frame);
+        if exact_stream_order() && order.len() >= 512 && priority.len() >= 128 {
+            return (promote_stream_materials(order, &priority, frame, |item| {
+                note_stream_promotion(frame, item);
+            }), census);
+        }
         if !priority.is_empty() {
             let mut at = (frame % 4) as usize;
             for item in priority.drain(..) {
@@ -2274,17 +2422,7 @@ impl HostHeap {
                         order[at] = item;
                     }
                 }
-                static PROMOTED: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let n = PROMOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::info!(
-                        frame,
-                        slot = item.0,
-                        promoted = n,
-                        "material textures prioritized in the upload queue"
-                    );
-                }
+                note_stream_promotion(frame, item);
                 at += 4;
             }
         }
