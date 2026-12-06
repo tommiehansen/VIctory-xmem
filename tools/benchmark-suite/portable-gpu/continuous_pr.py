@@ -11,6 +11,14 @@ UPSTREAM = "lobomfz/VIctory-xmem"
 FORK = "tommiehansen/VIctory-xmem"
 BRANCH = "prc/continuous-benchmark-coverage-20261206"
 PARKED = {402, 584, 585, 595, 598, 618, 648, 650, 652}
+# These are explicit non-generic gates, not silently parked PRs.
+# Reopen a generic route only with a workload that reaches the mechanism.
+EXCLUDED_GENERIC = {
+	408: "Generic CPU coverage 0/6; physical barrier timing and parity required (prior targeted CPU overhead +406.28%).",
+	606: "Pinned actual translated/ACO route completed; no final ISA difference. Require new spill-positive workload.",
+	617: "Original private shader captures and whole-dispatch parity required; generated shaders cannot qualify.",
+	663: "Diagnostics handover, not performance optimization; actual title top-50 coverage and overhead required.",
+}
 NATIVE = {303: "ubuntu-24.04", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
@@ -46,7 +54,7 @@ def eligible(p):
 		and (p["head"].get("repo") or {}).get("full_name", "").lower() == FORK.lower()
 		and p["base"]["repo"]["full_name"].lower() == UPSTREAM.lower()
 		and p["number"] not in PARKED
-		and (p["number"] in NATIVE or title.startswith("perf") or title.startswith(("feat(gpu)", "feat(shader)"))))
+		and (p["number"] in NATIVE or p["number"] in EXCLUDED_GENERIC or title.startswith("perf") or title.startswith(("feat(gpu)", "feat(shader)"))))
 
 
 def routes(p):
@@ -54,7 +62,7 @@ def routes(p):
 	title = p["title"].lower()
 	# the private Vulkan path already failed software timing; native here
 	# means the targeted capability/exactness fixture, not physical AMD.
-	if n not in (303, 653):
+	if n not in (303, 653) and n not in EXCLUDED_GENERIC:
 		mode = "software" if "shader" in title or n in (656, 660) else "cpu"
 		os_name = "ubuntu-24.04" if mode == "software" else "windows-latest"
 		yield mode, os_name
@@ -145,6 +153,11 @@ def main():
 		out.write("| PR | Head | Target tip | Route |\n|---|---|---|---|\n")
 		for r in rows:
 			out.write(f"| #{r['pr']} | `{r['head']}` | `{r['base']}` | {r['mode']} |\n")
+		out.write("\n### Explicit non-generic gates (not performance qualified)\n\n")
+		for p in sorted(prs, key=lambda x: x["number"]):
+			if eligible(p) and p["number"] in EXCLUDED_GENERIC:
+				out.write(f"- #{p['number']} `{p['head']['sha']}`: {EXCLUDED_GENERIC[p['number']]}\n")
+		out.write("\nParked unchanged mechanisms: " + ", ".join(f"#{n}" for n in sorted(PARKED)) + "\n")
 
 
 if __name__ == "__main__":
