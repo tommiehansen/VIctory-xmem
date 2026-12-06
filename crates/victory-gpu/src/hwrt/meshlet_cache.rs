@@ -141,7 +141,7 @@ pub(super) struct MeshletCache<T> {
     eviction: Option<VecDeque<(Key,u64)>>,
     probation: Option<Probation>,
     entries: usize,
-    // committed block address -> (charge, number of cache entries)
+    // committed block identity -> (charge, number of cache entries)
     groups: Groups,
     bytes: u64,
     peak: u64,
@@ -211,9 +211,40 @@ impl<T> MeshletCache<T> {
         }
     }
 
-    pub(super) fn insert_packed(&mut self, key: Key, value: T, group: Option<u64>, charge: u64) -> Removed<T> {
-        let group = group.map(|g| NonZeroU64::new(g).expect("nonzero committed GPU address"));
-        self.insert_inner(key, value, group, charge, (self.misses >> self.epoch_shift) + 1)
+    #[inline]
+    pub(super) fn insert_packed(&mut self,key:Key,value:T,group:Option<u64>,charge:u64)->Removed<T> {
+        let group=group.map(|g|NonZeroU64::new(g).expect("nonzero committed block identity"));
+        // Normal admission never needs the pressure queue or probation.
+        // Cold entries use admission serials; only reused entries need a
+        // recency epoch. Avoid clock/epoch work and repeated peak updates.
+        if charge!=0 && charge<=self.budget && self.bytes<=self.budget-charge && self.eviction.is_none() {
+            self.misses+=1;
+            let added=self.add_charge(group,charge);
+            self.bytes+=added;
+            let allocation=Self::allocation(group,charge);
+            let entry=Box::new(Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses});
+            let mut dropped=Removed::new();
+            if let Some(old)=self.map.insert_inline(key,entry) {
+                let old=*old;
+                Self::release_charge(&mut self.groups,&mut self.bytes,&old);
+                dropped.push(old.value);
+                self.tracking=self.bytes>=self.track_at;
+            } else {
+                self.entries+=1;
+            }
+            if added!=0 {
+                self.tracking=self.bytes>=self.track_at;
+                self.peak=self.peak.max(self.bytes);
+            }
+            return dropped;
+        }
+        self.insert_inner(key,value,group,charge,0)
+    }
+
+    #[inline]
+    fn allocation(group:Option<NonZeroU64>,charge:u64)->u64 {
+        if let Some(group)=group {group.get().checked_mul(2).expect("block identity")|1}
+        else {charge.checked_mul(2).expect("budget charge")}
     }
 
     fn release_charge(groups: &mut Groups, bytes: &mut u64, entry: &Entry<T>) {
@@ -282,6 +313,8 @@ impl<T> MeshletCache<T> {
         self.eviction=Some(queue);
     }
 
+    #[cold]
+    #[inline(never)]
     fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Removed<T> {
         self.misses += 1;
         let mut dropped = Removed::new();
@@ -357,7 +390,7 @@ impl<T> MeshletCache<T> {
         debug_assert!(self.bytes <= self.budget - added);
         self.bytes += added;
         let serial = self.misses;
-        let allocation=if let Some(group)=group {group.get().checked_mul(2).expect("block identity")|1} else {charge.checked_mul(2).expect("budget charge")};
+        let allocation=Self::allocation(group,charge);
         if let Some(old) = self.map.insert_inline(key, Box::new(Entry { value, allocation, used: AtomicU64::new(now), serial })) {
             let old = *old;
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
