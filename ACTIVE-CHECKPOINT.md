@@ -14,6 +14,9 @@ Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay
 ## Mandatory benchmark presentation
 Comparative PR/report/handoff results: Markdown tables (metric, baseline, candidate, absolute/% change, units); single metric may use structured list. Separate counts/bytes, timings, compiler stats, FPS; label paired vs pooled, show regressions/scope. Link CI/commits/limits, fence commands. BTD authors readable handoffs; PRC reformats open PRs, #633 first; preserve evidence, no formatting-only reruns. Full standard: ledger c701dda6.
 
+## Mandatory PR title format
+Use established English `Perf: GPU - <description>` or `Perf: Shader - <description>` (appropriate subsystem/type for other changes). PRC/BTD must verify title format before publication; TL checks compliance. #703/#704 corrected by TL, metadata only.
+
 ## Context discipline (all roles)
 - Filter ledgers/logs inside Code Mode; emit parsed summaries (routine output <= 2 KiB), exact relevant excerpts/errors only; never dump raw logs, full ledgers or diffs. Fetch full content internally for SHA-guarded appends; read historical evidence on demand.
 - Keep active checkpoint <= 8 KiB; retain all branch SHAs, run IDs and negative evidence in permanent history. Checkpoint each material result and before switching workstreams; new chats resume from this file + latest own checkpoint/role. Report <= 250 words per cycle unless user requests detail. Continue work during CI, no repetitive unchanged reruns.
