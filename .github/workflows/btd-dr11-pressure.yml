@@ -32,8 +32,19 @@ jobs:
           fi
           python3 tools/offline-aco/derive-gfx1200.py mesa-src/src/amd/common/amdgpu_devices.c
           git -C mesa-src diff > pressure-export/source.diff
-          meson setup mesa-build mesa-src --buildtype debugoptimized -Db_ndebug=false -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=enabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers= -Dtools=drm-shim
+          meson setup mesa-build mesa-src -Dbuild-aco-tests=true --buildtype debugoptimized -Db_ndebug=false -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=enabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers= -Dtools=drm-shim
           ninja -C mesa-build -j 2 src/amd/vulkan/libvulkan_radeon.so src/amd/drm-shim/libamdgpu_noop_drm_shim.so
+      - name: Focused ACO spiller test
+        if: matrix.arm != 'stock'
+        shell: bash
+        env:
+          VICTORY_ACO_REMAT: ${{ matrix.arm == 'candidate' && '1' || '0' }}
+          VICTORY_ACO_PRESSURE_REPORT: '1'
+        run: |
+          set -euxo pipefail
+          ninja -C mesa-build -j 2 src/amd/compiler/tests/aco_tests
+          LD_PRELOAD="$PWD/mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so" mesa-build/src/amd/compiler/tests/aco_tests --no-check regalloc.dr11_temp_remat 2>&1 | tee pressure-export/focused.txt
+          grep -q '^DR11_FOCUSED_RELOADS ' pressure-export/focused.txt
       - name: Compile pressure workloads
         shell: bash
         env:
@@ -62,6 +73,12 @@ jobs:
           sink=json.loads(pathlib.Path('dr11-pressure-sink/stats.json').read_text())
           b=json.loads(pathlib.Path('dr11-pressure-candidate/stats.json').read_text())
           assert a.keys()==b.keys()==stock.keys()==sink.keys()
+          import re
+          def focused(arm):
+              return int(re.search(r'^DR11_FOCUSED_RELOADS (\d+)',pathlib.Path(f'dr11-pressure-{arm}/focused.txt').read_text(),re.M)[1])
+          assert focused('production') > 0
+          print('FOCUSED',focused('production'),focused('candidate'))
+          assert focused('candidate') < focused('production'), 'no focused reload reduction'
           assert any(int(x['stats']['Spilled SGPRs'])>0 for x in a.values()), 'no spill-positive stock case'
           assert any(int(x['stats']['Spilled SGPRs'])==0 for x in a.values()), 'no zero-spill stock control'
           for k in a:

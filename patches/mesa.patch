@@ -2408,7 +2408,7 @@ diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physica
 diff --git a/src/amd/compiler/tests/test_regalloc.cpp b/src/amd/compiler/tests/test_regalloc.cpp
 --- a/src/amd/compiler/tests/test_regalloc.cpp
 +++ b/src/amd/compiler/tests/test_regalloc.cpp
-@@ -1788,3 +1788,36 @@
+@@ -1788,3 +1788,38 @@
        finish_ra_test(ra_test_policy());
     }
  END_TEST
@@ -2420,11 +2420,13 @@ diff --git a/src/amd/compiler/tests/test_regalloc.cpp b/src/amd/compiler/tests/t
 +      return;
 +   program->workgroup_size = program->wave_size;
 +   calc_min_waves(program.get());
++   bld.pseudo(aco_opcode::p_logical_start);
 +   std::vector<Temp> results;
 +   for (unsigned i = 0; i < 160; ++i)
 +      results.push_back(bld.sop2(aco_opcode::s_mul_i32, bld.def(s1), inputs[0], Operand::c32(i + 3)));
 +   for (Temp t : results)
 +      bld.pseudo(aco_opcode::p_unit_test, t, inputs[0]);
++   bld.pseudo(aco_opcode::p_logical_end);
 +   finish_program(program.get(), true, true);
 +   live_var_analysis(program.get());
 +   if (program->num_waves != 0) {

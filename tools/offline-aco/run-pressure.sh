@@ -57,11 +57,7 @@ for f in sorted(out.glob('*.log')):
     stats=dict(re.findall(r'^ACO_STAT (.+?) = (.+)$',txt,re.M))
     assert stats, f
     source=f.stem.rsplit('-',2)[0]
-    rows[f.stem]={'stats':stats,'sha256':hashlib.sha256((out/(source+'.spv')).read_bytes()).hexdigest(),'placement':' '.join(re.findall(r'^DR11_(?:SCALAR_SINK|SINK_CENSUS|TEMP_REMAT) .+,txt,re.M))}
+    rows[f.stem]={'stats':stats,'sha256':hashlib.sha256((out/(source+'.spv')).read_bytes()).hexdigest(),'placement':' '.join(re.findall(r'^DR11_(?:SCALAR_SINK|SINK_CENSUS|TEMP_REMAT) .+$',txt,re.M))}
 assert len(rows)==36,len(rows)
-(out/'stats.json').write_text(json.dumps(rows,indent=2))
-PY
-,txt,re.M))}
-assert len(rows)==24,len(rows)
 (out/'stats.json').write_text(json.dumps(rows,indent=2))
 PY
