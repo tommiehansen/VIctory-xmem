@@ -328,6 +328,8 @@ struct Region {
     /// No free run is longer than this (an upper bound: exact after a
     /// search that failed, raised by every give).
     largest: u32,
+    // (minimum request, first address not previously ruled out)
+    fit_hint: Option<(u32,u32)>,
 }
 
 impl Region {
@@ -336,14 +338,28 @@ impl Region {
         if n > self.largest {
             return None;
         }
-        let got = take(&mut self.free, n);
-        if got.is_none() {
-            self.largest = self.free.values().copied().max().unwrap_or(0);
+        static HINT:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let hint=*HINT.get_or_init(||std::env::var("VICTORY_GEOMETRY_ALLOC_HINT").as_deref()==Ok("1"));
+        self.take_with_hint(n,hint)
+    }
+
+    fn take_with_hint(&mut self,n:u32,hint:bool)->Option<u32>{
+        if n>self.largest {return None;}
+        let start=if hint {self.fit_hint.filter(|&(minimum,_)|n>=minimum).map_or(0,|(_,start)|start)} else {0};
+        let got=take_from(&mut self.free,n,start);
+        if let Some(first)=got {
+            // Allocations only shrink free runs; earlier failed runs cannot
+            // become eligible for this or a larger request until a give.
+            self.fit_hint=hint.then_some((n,first));
+        } else {
+            self.fit_hint=None;
+            self.largest=self.free.values().copied().max().unwrap_or(0);
         }
         got
     }
 
     fn give(&mut self, first: u32, n: u32) {
+        self.fit_hint=None;
         let run = give(&mut self.free, first, n);
         self.largest = self.largest.max(run);
     }
@@ -453,7 +469,11 @@ fn give(free: &mut BTreeMap<u32, u32>, first: u32, n: u32) -> u32 {
 }
 
 fn take(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|(_, len)| **len >= n)?;
+    take_from(free,n,0)
+}
+
+fn take_from(free:&mut BTreeMap<u32,u32>,n:u32,start:u32)->Option<u32>{
+    let (&first,&len)=free.range(start..).find(|(_,len)|**len>=n)?;
     free.remove(&first);
     if len > n {
         free.insert(first + n, len - n);
@@ -554,6 +574,7 @@ impl State {
             at,
             free,
             largest: whole,
+            fit_hint:None,
         });
         tracing::info!(
             at = format_args!("{at:#x}"),
@@ -1129,7 +1150,7 @@ mod tests {
         let now=Instant::now();
         let through=recordings().next;
         let mut state=State::default();
-        state.regions.push(Region{at:src as usize,free:BTreeMap::new(),largest:0});
+        state.regions.push(Region{at:src as usize,free:BTreeMap::new(),largest:0,fit_hint:None});
         state.full=true;
         // Two real reader-backed generations, and one quarantined alias.
         for (object,first,units,aliased) in [(1usize,0u32,8u32,false),(2,8,8,false),(3,16,1,true)] {
@@ -1204,7 +1225,7 @@ mod tests {
                     let mut state=State::default();
                     let whole=(REGION/UNIT) as u32;
                     for i in 0..cap_mb/128{
-                        state.regions.push(Region{at:i as usize*REGION,free:BTreeMap::from([(0,whole)]),largest:whole});
+                        state.regions.push(Region{at:i as usize*REGION,free:BTreeMap::from([(0,whole)]),largest:whole,fit_hint:None});
                     }
                     state.full=true;
                     let units=((8<<20)/UNIT) as u32;
@@ -1263,7 +1284,7 @@ mod tests {
                     let mut state=State::default();
                     let whole=(REGION/UNIT) as u32;
                     for i in 0..cap_mb/128{
-                        state.regions.push(Region{at:i as usize*REGION,free:BTreeMap::from([(0,whole)]),largest:whole});
+                        state.regions.push(Region{at:i as usize*REGION,free:BTreeMap::from([(0,whole)]),largest:whole,fit_hint:None});
                     }
                     state.full=true;
                     let units=((8<<20)/UNIT) as u32;
@@ -1295,7 +1316,7 @@ mod tests {
     fn retired_adjacent_ranges_coalesce_without_consuming_live_reader() {
         let now=Instant::now();
         let mut s=State::default();
-        s.regions.push(Region{at:0,free:BTreeMap::new(),largest:0});
+        s.regions.push(Region{at:0,free:BTreeMap::new(),largest:0,fit_hint:None});
         s.full=true;
         for (first,through) in [(0,1),(4,1),(8,2),(12,2)] {
             s.resting.push_back(Resting{frame:0,when:now,region:0,first,units:4,through:Some(through)});
@@ -1336,6 +1357,7 @@ mod tests {
             at: 0,
             free,
             largest: whole,
+            fit_hint:None,
         };
         assert_eq!(r.take(4), Some(0));
         assert_eq!(r.take(4), Some(4));
@@ -1346,6 +1368,24 @@ mod tests {
         assert_eq!(r.take(5), None);
         assert_eq!(r.largest, 4);
         assert_eq!(r.take(4), Some(0));
+    }
+
+    #[test]
+    fn allocation_hint_preserves_first_fit_after_smaller_requests_and_gives(){
+        let free=BTreeMap::from([(0,2),(4,3),(10,32),(48,16)]);
+        let mut baseline=Region{at:0,free:free.clone(),largest:32,fit_hint:None};
+        let mut candidate=Region{at:0,free,largest:32,fit_hint:None};
+        for n in [8,8,4,12,2,1,16,6] {
+            assert_eq!(baseline.take_with_hint(n,false),candidate.take_with_hint(n,true));
+            assert_eq!(baseline.free,candidate.free);
+        }
+        // Freeing an earlier run must invalidate the cursor.
+        baseline.give(10,8);
+        candidate.give(10,8);
+        for n in [4,4,2,8] {
+            assert_eq!(baseline.take_with_hint(n,false),candidate.take_with_hint(n,true));
+            assert_eq!(baseline.free,candidate.free);
+        }
     }
 
     #[test]
