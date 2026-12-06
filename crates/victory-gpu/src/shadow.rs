@@ -144,7 +144,14 @@ impl<T> DirtyQueue<T> {
     /// dense=true has already set touched before the drain changes mode,
     /// so the ensuing full scan must see it under that same dirty lock.
     fn publish(&self, touched: &std::sync::atomic::AtomicBool, owner: &std::sync::Weak<T>) {
-        if touched.swap(true, Ordering::SeqCst) || self.dense.load(Ordering::SeqCst) {
+        // The dirty lock serializes publishers and drain_dirty. Repeated
+        // writes to this generation need no locked atomic exchange.
+        if touched.load(Ordering::Relaxed) {
+            return;
+        }
+        // Keep the first-publication/scan transition sequentially consistent.
+        touched.store(true, Ordering::SeqCst);
+        if self.dense.load(Ordering::SeqCst) {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
