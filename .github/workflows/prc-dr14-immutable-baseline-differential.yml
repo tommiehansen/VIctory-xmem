@@ -1,0 +1,19 @@
+name: PRC immutable ABI shader baseline differential
+on:
+  push:
+    branches: ['prc/dr14-immutable-baseline-differential-20261206']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: ['fe2d41ab89d52cd09f1fc3073b53e54583d0b67a', '5ecde57dde24c9971208ded5daffed76f6506316']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.pin }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib a_reused_descriptor_register_read_only_behind_its_flag -- --nocapture --test-threads=1
