@@ -42,6 +42,8 @@ jobs:
           test "$(grep -c DR14_DYNAMIC_CBV_EXACT abi-dynamic-cbv.log)" = 16
           cargo test --locked -p victory-shader --lib native_texture_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-texture.log
           test "$(grep -c DR12_ABI_TEXTURE_EXACT abi-texture.log)" = 6
+          VICTORY_NATIVE_TEXTURE_SAMPLES=1 cargo test --locked -p victory-shader --lib native_texture_sample_exact -- --ignored --nocapture --test-threads=1 | tee abi-sample.log
+          test "$(grep -c DR14_ABI_SAMPLE_EXACT abi-sample.log)" = 6
           cargo test --locked -p victory-shader --lib native_inline_bvh_empty_and_mixed_width_matches_reference -- --nocapture --test-threads=1 | tee abi-bvh.log
           grep -q DR14_INLINE_BVH_EXACT abi-bvh.log
           VICTORY_BVH_STREAM_BOXES=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee abi-bvh-stream.log
@@ -63,6 +65,7 @@ jobs:
             abi-cbv.log
             abi-dynamic-cbv.log
             abi-texture.log
+            abi-sample.log
             abi-bvh.log
             abi-bvh-stream.log
             abi-bvh-vector.log
