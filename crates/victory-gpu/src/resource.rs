@@ -3181,6 +3181,18 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// Exact allocation span for a texture with a known guest layout.
+#[cfg(windows)]
+pub(crate) fn texture_copy_span(this: This) -> Option<(u64, u64)> {
+    if this.is_null() { return None; }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    texture_layout(&r.desc)?;
+    let len = footprint(&r.desc)?.size;
+    let start = r.data() as u64;
+    (len != 0 && start != 0 && start.checked_add(len).is_some()).then_some((start, len))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

@@ -342,6 +342,52 @@ impl HostList {
         Some(between)
     }
 
+    /// Use a retained placed buffer directly as a texture-copy source.
+    /// The caller admits only a full copy into an already GPU-writable
+    /// texture without a twin, so no intervening uploads or writes occur.
+    pub(crate) fn direct_texture_source(
+        &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
+        guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
+    ) -> Option<(ID3D12Resource, u64)> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1")) {
+            return None;
+        }
+        let host = host()?;
+        let desc = unsafe { target.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
+            || desc.DepthOrArraySize != 1 || sub >= u32::from(desc.MipLevels)
+            || !crate::um::placeable(src, len) || self.deferred().cpu_landing()
+        { return None; }
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0;
+        let mut row = 0;
+        let mut total = 0;
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut footprint),
+                Some(&mut rows), Some(&mut row), Some(&mut total));
+        }
+        if !guest.exact_host_copy(&footprint.Footprint)
+            || !direct_readback_span(row, rows, footprint.Footprint.RowPitch, len, total)
+        { return None; }
+        let from = crate::shadow::find(src, len).filter(|s| s.in_place())?;
+        let offset = from.offset(src);
+        if !direct_source_span(src, len, offset, from.width(), target_span) { return None; }
+        // Keep the exact resource and opened heap until the list retires.
+        from.refresh(self, src, len);
+        unsafe { wait_for_all(host, &self.list) };
+        Some((from.buffer.clone(), offset))
+    }
+
+    /// The direct source stays live until the actual texture copy, not an
+    /// earlier staging snapshot; order later writers after its final read.
+    pub(crate) fn finish_direct_texture_source(&self, len: u64) {
+        let host = host().expect("direct texture source requires the host");
+        unsafe { wait_for_all(host, &self.list) };
+        DIRECT_SOURCE[0].fetch_add(1, Ordering::Relaxed);
+        DIRECT_SOURCE[1].fetch_add(len, Ordering::Relaxed);
+    }
+
     /// A texture copy into a genuine unified-memory destination needs
     /// neither a readback allocation nor a CPU landing copy. Keep the
     /// exact mapped generation and publish its writes using the normal
@@ -418,6 +464,19 @@ pub(super) fn direct_readback_enabled()->bool{
 
 pub(crate) static DIRECT_READBACK:[std::sync::atomic::AtomicU64;2]=[const{std::sync::atomic::AtomicU64::new(0)};2];
 
+pub(crate) static DIRECT_SOURCE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn direct_source_span(src: u64, len: u64, offset: u64, width: u64, target: (u64, u64)) -> bool {
+    if len == 0 || target.1 == 0 || !offset.is_multiple_of(512)
+        || offset.checked_add(len).is_none_or(|end| end > width)
+    { return false; }
+    let (Some(end), Some(target_end)) = (src.checked_add(len), target.0.checked_add(target.1)) else {
+        return false;
+    };
+    end <= target.0 || target_end <= src
+}
+
 fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
     row!=0&&rows!=0&&row==u64::from(pitch)&&pitch.is_multiple_of(256)
         &&row.checked_mul(u64::from(rows))==Some(len)&&total==len
@@ -425,6 +484,19 @@ fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_texture_source_requires_disjoint_exact_span() {
+        use super::direct_source_span as ok;
+        assert!(ok(0x10000, 4096, 512, 8192, (0x11000, 4096)));
+        assert!(ok(0x11000, 4096, 0, 4096, (0x10000, 4096)));
+        assert!(!ok(0x10000, 4096, 256, 8192, (0x20000, 4096)));
+        assert!(!ok(0x10000, 4096, 512, 4096, (0x20000, 4096)));
+        assert!(!ok(0x10000, 4096, 0, 4096, (0x10fff, 4096)));
+        assert!(!ok(u64::MAX - 4, 4096, 0, 4096, (0x20000, 4096)));
+        assert!(!ok(0x10000, 4096, 0, 4096, (u64::MAX - 4, 4096)));
+        assert!(!ok(0x10000, 0, 0, 4096, (0x20000, 4096)));
+    }
+
     #[test]
     fn direct_readback_requires_exact_unpadded_span(){
         use super::direct_readback_span as ok;

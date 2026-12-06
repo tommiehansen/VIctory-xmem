@@ -1,0 +1,65 @@
+name: DR XIV direct placed texture source
+on:
+  push:
+    branches: ['btd/dr14-direct-texture-source-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib geometry_card::tests -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib shadow::card_tests -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib packed_scatter_uses_fewer_payload_bytes_only -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib front_spans_tests -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib gpu_written_tests -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib direct_readback_ -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib direct_texture_source_requires_disjoint_exact_span -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib prelude_upload_tests -- --nocapture --test-threads=1
+      - name: Exact fragmented ownership and write-watch replay
+        shell: bash
+        env:
+          VICTORY_SHADOW_SPARSE_EPOCHS: '1'
+          VICTORY_SHADOW_SPARSE_FLUSH: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib sparse_copy_epochs_preserve_disjoint_versions -- --nocapture
+          cargo test --locked -p victory-gpu --lib refreshed_ranges_hold_title_memory -- --nocapture --test-threads=1
+          cargo test --locked -p victory-gpu --lib fragmented_refresh_versions_exact -- --ignored --nocapture --test-threads=1 | tee sparse-epochs.log
+          grep -q 'SPARSE_EPOCH_EXACT ranges=4 initial=256 repeated=0 dirty=64' sparse-epochs.log
+      - name: Exact packed upload scatter replay
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib packed_scatter_exact_gpu_replay -- --ignored --nocapture --test-threads=1 | tee packed-scatter.log
+          grep -q 'PACKED_SCATTER_EXACT arms=2 bytes=4096' packed-scatter.log
+          grep -q 'DIRECT_MULTI_EXACT ranges=4 dispatches=0' packed-scatter.log
+      - name: Actual replayable recording retains geometry arena generation
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_GEOMETRY_ON_CARD: '1'
+          VICTORY_GEOMETRY_FENCE_RETIRE: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib geometry_recording_replay_retains_released_generation -- --ignored --nocapture --test-threads=1 | tee geometry-replay.log
+          grep -q 'GEOMETRY_OWNER_REPLAY_EXACT replays=2 bytes=4096' geometry-replay.log
+      - name: Incremental allocator admission against original #611 rest policy
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-gpu --lib geometry_owner_incremental_arena_pressure -- --nocapture --test-threads=1 | tee geometry-arena.log
+          test "$(grep -c GEOMETRY_OWNER_ARENA geometry-arena.log)" = 96
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geometry-owner-evidence
+          path: |
+            packed-scatter.log
+            geometry-replay.log
+            geometry-arena.log
+            sparse-epochs.log
