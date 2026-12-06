@@ -702,6 +702,13 @@ mod native_record_tests {
                 (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
                 crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
                 let words = read_native_record(handle).expect("record");
+                // WARP cannot open the title's unified mirror here. Model
+                // its covered record explicitly, while keeping the real
+                // descriptor shape, range encoding and descriptor lease.
+                let (tail, high) = victory_shader::emit::record_range_words(words[1], words[2], start, 128);
+                crate::descriptor::put_record_range(handle, tail);
+                crate::descriptor::put_record(handle, [VIEW_TAG, words[1], words[2], BUFFER | high]);
+                let words = read_native_record(handle).expect("covered test record");
                 let view = crate::descriptor::view_of(words[1], words[2]).expect("view");
                 assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 128)));
                 prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
