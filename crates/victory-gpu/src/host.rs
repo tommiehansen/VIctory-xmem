@@ -2509,6 +2509,11 @@ impl Deferred {
     }
 
     fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if shadow.fed() && !semantic_feed::diagnostic() {
+            semantic_feed::read_proof(address,len,false);
+            self.hold_placed(shadow.clone());
+            return;
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if !self.refreshed.insert(key) {
             return;

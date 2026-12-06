@@ -7,8 +7,9 @@
 use crate::semantic_memory::{Registry, Span};
 use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+static GRAPHICS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
@@ -19,6 +20,7 @@ fn with_registry(f: impl FnOnce(&mut Registry)) {
     let mut registry = REGISTRY.get().expect("activated registry")
         .lock().unwrap_or_else(|e| e.into_inner());
     f(&mut registry);
+    GRAPHICS_EPOCH.store(registry.graphics.published_epoch(), Ordering::Release);
 }
 
 /// Called before title execution, only after all lifecycle hooks succeeded.
@@ -268,9 +270,7 @@ pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<cr
 
 #[cfg(windows)]
 pub(crate) fn graphics_current(proof:&crate::semantic_heap::HeapProof) -> bool {
-    let mut result=false;
-    with_registry(|r| { result=r.graphics.current(proof); });
-    result
+    proof.epoch != 0 && GRAPHICS_EPOCH.load(Ordering::Acquire) == proof.epoch
 }
 
 #[cfg(windows)]

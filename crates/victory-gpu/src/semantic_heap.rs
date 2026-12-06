@@ -180,6 +180,10 @@ impl Graphics {
         true
     }
 
+    pub(crate) fn published_epoch(&self) -> u64 {
+        if self.poisoned { 0 } else { self.proof.as_ref().map_or(0, |p| p.epoch) }
+    }
+
     pub(crate) fn current(&self, proof: &HeapProof) -> bool {
         !self.poisoned && self.proof.as_ref()==Some(proof)
     }
