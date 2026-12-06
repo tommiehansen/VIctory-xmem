@@ -1129,17 +1129,53 @@ impl TextureQueue {
     }
 
     #[inline]
-    fn ordered_due(due: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
-        if max == 0 || (due[0].is_empty() && due[1].is_empty()) {
-            return Vec::new();
+    fn ordered_due([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+        let total = again.len() + fresh.len();
+        if max == 0 || total == 0 { return Vec::new(); }
+        if total <= max.saturating_mul(2) || again.len().max(fresh.len()) < 4096 {
+            return Self::in_order([again, fresh], max, frame);
         }
-        if due[0].len().max(due[1].len()) >= 4096
-            && due[0].len() + due[1].len() > max.saturating_mul(2)
-        {
-            Self::in_order_exact(due, max, frame)
-        } else {
-            Self::in_order(due, max, frame)
+        let count = max.min(total);
+        let newest = again.is_empty() || frame & 2 == 0;
+        let retry = frame & 1 == 0;
+        let nominal_again = count / 2 + usize::from(retry && count % 2 != 0);
+        let take_again = nominal_again.clamp(
+            count.saturating_sub(fresh.len()),
+            again.len().min(count),
+        );
+        let take_fresh = count - take_again;
+        let trim_again = Self::worth_partition(&again, take_again);
+        let trim_fresh = Self::worth_partition(&fresh, take_fresh);
+        if !trim_again && !trim_fresh {
+            return Self::in_order([again, fresh], max, frame);
         }
+        if trim_again {
+            if take_again == 0 {
+                again.clear();
+            } else {
+                let start = again.len() - take_again;
+                again.select_nth_unstable_by_key(start, |v| v.2);
+                again.drain(..start);
+            }
+        }
+        if trim_fresh {
+            if take_fresh == 0 {
+                fresh.clear();
+            } else {
+                let take_new = take_fresh / 2 + usize::from(newest && take_fresh % 2 != 0);
+                let take_old = take_fresh - take_new;
+                if take_old != 0 {
+                    fresh.select_nth_unstable_by_key(take_old, |v| v.2);
+                }
+                if take_new != 0 {
+                    let start = fresh.len() - take_new;
+                    fresh[take_old..].select_nth_unstable_by_key(start - take_old, |v| v.2);
+                    fresh.copy_within(start.., take_old);
+                }
+                fresh.truncate(take_fresh);
+            }
+        }
+        Self::order_sorted(again, fresh, count, newest, retry)
     }
 
     // A small fixed sample avoids partitioning nearly sorted runs, where
@@ -1157,45 +1193,6 @@ impl TextureQueue {
             }
         }
         asc >= 32 && desc >= 32
-    }
-
-    fn in_order_exact([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
-        let count = max.min(again.len() + fresh.len());
-        let newest = again.is_empty() || frame & 2 == 0;
-        let retry = frame & 1 == 0;
-        if again.len() + fresh.len() > count.saturating_mul(2) {
-            // The original interleave consumes only these extremes. Do not
-            // sort thousands of entries that cannot appear in the pass.
-            let nominal_again = count / 2 + usize::from(retry && count % 2 != 0);
-            let take_again = nominal_again.clamp(
-                count.saturating_sub(fresh.len()),
-                again.len().min(count),
-            );
-            let take_fresh = count - take_again;
-            let take_new = take_fresh / 2 + usize::from(newest && take_fresh % 2 != 0);
-            let take_old = take_fresh - take_new;
-            if take_again == 0 {
-                again.clear();
-            } else if take_again < again.len() && Self::worth_partition(&again, take_again) {
-                let start = again.len() - take_again;
-                again.select_nth_unstable_by_key(start, |v| v.2);
-                again.drain(..start);
-            }
-            if take_fresh == 0 {
-                fresh.clear();
-            } else if take_fresh < fresh.len() && Self::worth_partition(&fresh, take_fresh) {
-                if take_old != 0 {
-                    fresh.select_nth_unstable_by_key(take_old, |v| v.2);
-                }
-                if take_new != 0 {
-                    let start = fresh.len() - take_new;
-                    fresh[take_old..].select_nth_unstable_by_key(start - take_old, |v| v.2);
-                    fresh.copy_within(start.., take_old);
-                }
-                fresh.truncate(take_fresh);
-            }
-        }
-        Self::order_sorted(again, fresh, count, newest, retry)
     }
 
     fn order_sorted(
@@ -1393,68 +1390,7 @@ impl TextureQueue {
     /// statistics under the queue lock. A scheduled recheck sets looks to one too, but
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
-    #[cfg(test)]
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        self.scan_impl::<true>(frame, collect)
-    }
-
-    #[inline]
-    fn scan_for_order(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        self.scan_impl::<false>(frame, collect)
-    }
-
-    #[inline]
-    fn scan_impl<const SLOT_ORDER: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        let slots = self.slots.len();
-        if slots == 0 {
-            return (Due::default(), [0; 7]);
-        }
-        if slots >= 1024 {
-            if self.by_due.last().is_some_and(|&(due, _)| due <= frame) {
-                return self.scan_dense::<true>(frame, collect);
-            }
-            // Held slots have due == MAX. If no finite future entry exists,
-            // walking the slot map avoids thousands of indexed lookups even
-            // under pressure. Require enough non-held slots to justify it.
-            let unheld = slots.saturating_sub(self.held.len());
-            if !self.held.is_empty() && frame < u64::MAX
-                && unheld >= 1024 && unheld >= slots.div_ceil(4)
-                && self.by_due.range((
-                    std::ops::Bound::Excluded((frame, u32::MAX)),
-                    std::ops::Bound::Excluded((u64::MAX, 0)),
-                )).next().is_none()
-            {
-                return self.scan_dense::<false>(frame, collect);
-            }
-        }
-        self.scan_indexed_impl::<SLOT_ORDER>(frame, collect)
-    }
-
-    fn scan_dense<const ALL_DUE: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        let mut due = Due::default();
-        let (mut count, mut oldest, mut overdue) = (0, 0, 0);
-        // Slots already iterate in ascending slot order. No indexed lookup.
-        for (&index, w) in &self.slots {
-            if !ALL_DUE && w.due > frame { continue; }
-            count += 1;
-            oldest = oldest.max(frame.saturating_sub(w.written));
-            overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
-            if collect {
-                let fresh = usize::from(w.looks == 0 && w.mapped == 0);
-                due[fresh].push((w.written, index, w.write));
-            }
-        }
-        let [_, partly, rechecks, away] = self.kinds;
-        let slots = self.slots.len() as u64;
-        (due, [slots, count, away, partly, oldest, rechecks, overdue])
-    }
-
-    #[cfg(test)]
-    fn scan_indexed(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        self.scan_indexed_impl::<true>(frame, collect)
-    }
-
-    fn scan_indexed_impl<const SLOT_ORDER: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
         for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
@@ -1471,12 +1407,51 @@ impl TextureQueue {
                 due[fresh].push((w.written, index, w.write));
             }
         }
-        // Small queues retain the original sorting behavior: ordered slot
-        // runs can make the subsequent generation sort cheaper.
-        // Large production consumers need only the unique generation order.
-        if SLOT_ORDER || due[0].len() + due[1].len() < 2048 {
-            for d in &mut due {
-                d.sort_unstable_by_key(|v| v.1);
+        // In slot order, as a walk of `slots` gives them.
+        for d in &mut due {
+            d.sort_unstable_by_key(|v| v.1);
+        }
+        let [_, partly, rechecks, away] = self.kinds;
+        let slots = self.slots.len() as u64;
+        (due, [slots, count, away, partly, oldest, rechecks, overdue])
+    }
+
+    #[inline]
+    fn scan_for_order(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        let slots = self.slots.len();
+        if slots == 0 {
+            return (Due::default(), [0; 7]);
+        }
+        if slots >= 1024 {
+            if self.by_due.last().is_some_and(|&(due, _)| due <= frame) {
+                return self.scan_dense::<true>(frame, collect);
+            }
+            let unheld = slots.saturating_sub(self.held.len());
+            if !self.held.is_empty() && frame < u64::MAX
+                && unheld >= 1024 && unheld >= slots.div_ceil(4)
+                && self.by_due.range((
+                    std::ops::Bound::Excluded((frame, u32::MAX)),
+                    std::ops::Bound::Excluded((u64::MAX, 0)),
+                )).next().is_none()
+            {
+                return self.scan_dense::<false>(frame, collect);
+            }
+        }
+        self.scan(frame, collect)
+    }
+
+    fn scan_dense<const ALL_DUE: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        let mut due = Due::default();
+        let (mut count, mut oldest, mut overdue) = (0, 0, 0);
+        // Slots already iterate in ascending slot order. No indexed lookup.
+        for (&index, w) in &self.slots {
+            if !ALL_DUE && w.due > frame { continue; }
+            count += 1;
+            oldest = oldest.max(frame.saturating_sub(w.written));
+            overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
+            if collect {
+                let fresh = usize::from(w.looks == 0 && w.mapped == 0);
+                due[fresh].push((w.written, index, w.write));
             }
         }
         let [_, partly, rechecks, away] = self.kinds;
@@ -1503,13 +1478,13 @@ fn stream_hardened_all_due_matches_indexed_after_mutations() {
     }
     for frame in [0, 1, 16, 18, 32, 99] {
         for collect in [false, true] {
-            assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
+            assert_eq!(q.scan_for_order(frame, collect), q.scan(frame, collect));
         }
     }
     q.room(100);
     for frame in [100, 101, 200, u64::MAX] {
         for collect in [false, true] {
-            assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
+            assert_eq!(q.scan_for_order(frame, collect), q.scan(frame, collect));
         }
     }
     for i in 0..1000u32 {
@@ -1519,7 +1494,7 @@ fn stream_hardened_all_due_matches_indexed_after_mutations() {
     }
     for frame in [200, 201, 202, 203, u64::MAX] {
         for collect in [false, true] {
-            assert_eq!(q.scan(frame, collect), q.scan_indexed(frame, collect));
+            assert_eq!(q.scan_for_order(frame, collect), q.scan(frame, collect));
         }
     }
 }
@@ -1535,12 +1510,12 @@ fn stream_hardened_dense_held_and_future_match_legacy() {
     }
     for frame in [0, 1, 7, 8, 9, 100, u64::MAX-1, u64::MAX] {
         for collect in [false, true] {
-            assert_eq!(q.scan(frame,collect), q.scan_indexed(frame,collect));
+            assert_eq!(q.scan_for_order(frame,collect), q.scan(frame,collect));
         }
     }
     q.changed(19, 100, 1000);
     for frame in [100, 999, 1000, u64::MAX] {
-        let (old,census)=q.scan_indexed(frame,true);
+        let (old,census)=q.scan(frame,true);
         let (new,actual)=q.scan_for_order(frame,true);
         assert_eq!(actual,census);
         assert_eq!(TextureQueue::ordered_due(new,4096,frame),TextureQueue::in_order(old,4096,frame));
@@ -1581,7 +1556,7 @@ fn stream_hardened_rolling_generations_match_legacy() {
         assert_eq!(q.by_due.len(), q.slots.len());
         assert_eq!(q.kinds.iter().sum::<u64>(), q.slots.len() as u64);
         for max in [0, 1, 64, 4096, 65536] {
-            let (old, old_counts) = q.scan_indexed(frame, max != 0);
+            let (old, old_counts) = q.scan(frame, max != 0);
             let (new, new_counts) = q.scan_for_order(frame, max != 0);
             assert_eq!(new_counts, old_counts);
             assert_eq!(TextureQueue::ordered_due(new,max,frame), TextureQueue::in_order(old,max,frame), "frame={frame} max={max}");
