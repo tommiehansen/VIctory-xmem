@@ -21864,20 +21864,31 @@ mod tests {
     #[test]
     #[cfg(windows)]
     #[ignore = "translated texture SRV execution including OOB"]
-    fn native_texture_compute_exact() { native_texture_compute_fixture(true,false); }
+    fn native_texture_compute_exact() { native_texture_compute_fixture(true,0); }
 
     #[test]
     #[cfg(windows)]
     #[ignore = "translated fixed sampled SRV execution"]
-    fn native_texture_sample_exact(){native_texture_compute_fixture(true,true);}
+    fn native_texture_sample_exact(){native_texture_compute_fixture(true,0x27);}
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "translated explicit zero LOD SRV execution"]
+    fn native_texture_sample_level_exact(){native_texture_compute_fixture(true,0x24);}
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "translated fixed texel-offset SRV execution"]
+    fn native_texture_sample_offset_exact(){native_texture_compute_fixture(true,0x37);}
 
     #[test]
     #[cfg(windows)]
     #[ignore = "fixed texture compile-only export"]
-    fn native_texture_compute_export() { native_texture_compute_fixture(false,false); }
+    fn native_texture_compute_export() { native_texture_compute_fixture(false,0); }
 
     #[cfg(windows)]
-    fn native_texture_compute_fixture(execute: bool,sampled:bool) {
+    fn native_texture_compute_fixture(execute: bool,sample_opcode:u32) {
+        let sampled=sample_opcode!=0;
         use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
             shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
                 CARRY_RANGES_HERE, CARRY_PLACES_HERE, record_range_words}};
@@ -21891,18 +21902,24 @@ mod tests {
         RECORDS_HERE.set(Some(1)); CARRY_RANGES_HERE.set(Some(true)); CARRY_PLACES_HERE.set(Some(1));
         for offset in [0u32,4,8] {
             let words=if sampled{
-                vec![
+                let mut words=vec![
                     0xBE820300,0xBE830380,0xBE840301,0xBE850380,
                     0xF40C0201,0xFA000000, // fixed texture
                     0xF4080401,0xFA000040, // UAV
                     0xF4080502,0xFA000000, // sampler s[20:23]
                     0xBF8CC07F,
-                    0x7E0002FF,[0.25f32,0.5,0.75][(offset/4) as usize].to_bits(),
-                    0x7E0202FF,0.5f32.to_bits(),
-                    0xF09C0108,0x00A20200, // image_sample_lz, one channel
-                    0xBF8C3F70,
-                    0xE0700000,0x80040200,S_ENDPGM,
-                ]
+                ];
+                let x=[0.25f32,0.5,0.75][(offset/4) as usize].to_bits();
+                if sample_opcode==0x37{
+                    // Offset +1 texel in X, followed by normalized coordinates.
+                    words.extend([0x7E0002FF,1,0x7E0202FF,x,0x7E0402FF,0.5f32.to_bits()]);
+                }else{
+                    words.extend([0x7E0002FF,x,0x7E0202FF,0.5f32.to_bits()]);
+                    if sample_opcode==0x24{words.extend([0x7E0402FF,0]);}
+                }
+                words.extend([0xF0000108|(sample_opcode<<18),0x00A20200,
+                    0xBF8C3F70,0xE0700000,0x80040200,S_ENDPGM]);
+                words
             }else{vec![
                 0xBE820300, 0xBE830380,
                 0xF40C0201, 0xFA000000,
@@ -21971,11 +21988,12 @@ mod tests {
                     let got=host.dispatch(&root,&pso,&Dispatch {
                         roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers,groups:[1,1,1]}).unwrap();
                     let expected=if sampled{
-                        match offset {0=>pixels[0][0],4=>(pixels[0][0]+pixels[1][0])*0.5,_=>pixels[1][0]}.to_bits()
+                        if sample_opcode==0x37{pixels[1][0].to_bits()}
+                        else{match offset {0=>pixels[0][0],4=>(pixels[0][0]+pixels[1][0])*0.5,_=>pixels[1][0]}.to_bits()}
                     }else{pixels.get((offset/4) as usize).map_or(0,|p|p[0].to_bits())};
                     assert_eq!(got,vec![vec![expected]],"texture offset={offset} mode={mode}");
                 }
-                if sampled{println!("DR14_ABI_SAMPLE_EXACT offset={offset} mode={mode}");}
+                if sampled{println!("DR14_ABI_SAMPLE_EXACT opcode={sample_opcode:#x} offset={offset} mode={mode}");}
                 else{println!("DR12_ABI_TEXTURE_EXACT offset={offset} mode={mode}");}
             }
         }
