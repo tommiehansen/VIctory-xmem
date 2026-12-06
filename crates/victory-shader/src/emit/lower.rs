@@ -21305,6 +21305,92 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    #[ignore = "strict translated compute resource ABI GPU output"]
+    fn native_fixed_compute_exact() {
+        use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
+            shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
+                CARRY_RANGES_HERE, record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&out { std::fs::create_dir_all(dir).unwrap(); }
+        RECORDS_HERE.set(Some(1));
+        CARRY_RANGES_HERE.set(Some(true));
+        for offset in [0u32,4,8] {
+        let words = [
+            0xBE820300, 0xBE830380, // s[2:3] input table
+            0xBE840301, 0xBE850380, // s[4:5] output table
+            0xF4080201, 0xFA000000, // s[8:11] input descriptor
+            0xF4080402, 0xFA000000, // s[16:19] output descriptor
+            0xBF8CC07F,
+            0xE0300000 | offset, 0x80020200, // raw dword load
+            0xBF8C0F70,
+            0xE0700000, 0x80040200, // raw dword store
+            S_ENDPGM,
+        ];
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
+        let used = || [ResourceType::Srv, ResourceType::Uav].into_iter().enumerate()
+            .map(|(slot, kind)| UsedResource {
+                kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
+                stride: 1, dwords: 4, user_data: slot as u8, slot: slot as u8,
+            }).collect();
+
+            let base=lower_wave(&words, layout(), used(), false).unwrap();
+            let native=super::with_native_fixed(|| lower_wave(&words, layout(), used(), false)).unwrap();
+            assert!(native.record_ranges.1 < base.record_ranges.1);
+            assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
+            for (mode, lowered) in [base,native].into_iter().enumerate() {
+                let mut shader=HostShader {
+                    stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
+                    samplers: lowered.samplers, static_samplers: vec![],
+                    root_cbvs:lowered.root_cbvs,root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![], half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                if let Some(dir)=&out {
+                    std::fs::write(dir.join(format!("abi-{offset}-{mode}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("abi-{offset}-{mode}.words")),shader.user_data_dwords().to_string()).unwrap();
+                }
+                let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    constants[u.index as usize]=match (u.root,u.slot) {
+                        (RootType::Table,0)=>0,
+                        (RootType::Table,1)=>32,
+                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_RAW_SRV=>0,
+                        _=>panic!("unexpected ABI root {u:?}"),
+                    };
+                }
+                for data in [[0x12345678,0xdeadbeef],[0x89abcdef,0x01020304]] {
+                    let mut records=vec![0u32;18];
+                    for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,8),(u64::from(RECORDS_SPACE),4)].into_iter().enumerate() {
+                        let key=(n as u32+7,11);
+                        let (tail,high)=record_range_words(key.0,key.1,address,len);
+                        records[n*8..n*8+4].copy_from_slice(&[RECORD_TAG,key.0,key.1,(1<<31)|high]);
+                        records[n*8+4..n*8+8].copy_from_slice(&tail);
+                    }
+                    records[16..18].copy_from_slice(&data);
+                    let mut views=vec![View::NullTexture; (2+RECORDS_CHUNKS) as usize];
+                    views[0]=View::Buffer{data:&data,stride:Stride::Raw};
+                    views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
+                    let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
+                        views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    assert_eq!(got,vec![vec![data.get((offset/4) as usize).copied().unwrap_or(0)]],
+                        "offset={offset} mode={mode}");
+                }
+                println!("DR12_ABI_GPU_EXACT offset={offset} mode={mode}");
+            }
+        }
+        CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
+    }
+
+    #[test]
     fn native_fixed_compute_srv_separate_uav() {
         use super::super::shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE};
         let words = [
