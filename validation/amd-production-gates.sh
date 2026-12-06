@@ -7,7 +7,7 @@ blocks="${3:-8}"
 gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,fp16,mapping}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
-  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
 done
 gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
@@ -175,6 +175,61 @@ checkout mapping 62e9f08e59edda437335b8bb58d818ad7bae8218
       grep -q 'test result: ok. 1 passed' "$log"
     done
   done
+)
+fi
+if gate_enabled vk_texture; then
+checkout vk_texture ef184eef90667f5d9eb149a4f7bfaa78be490b12
+(
+  cd "$tmp/vk_texture"
+  # Vulkan adapter must match the D3D12 AMD PCI device identity.
+  unset VICTORY_VK_TEST_SOFTWARE
+  cargo test --locked --release -p victory-gpu --features direct-vulkan,diagnostics --lib vk_staging_production_physical_exact --no-run
+  for ((b=0;b<blocks;b++)); do
+    if ((b%2==0)); then order=(0 1 1 0); else order=(1 0 0 1); fi
+    for i in 0 1 2 3; do
+      arm="${order[$i]}"
+      log="$out/653-$b-$i-$arm.log"
+      VICTORY_VK_COMPUTE="$arm" cargo test --locked --release -p victory-gpu --features direct-vulkan,diagnostics --lib vk_staging_production_physical_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
+      test "$(grep -c 'VK_STAGE_EXACT .*oracle=exact' "$log")" -eq 16
+      test "$(grep -c 'VK_STAGE_ADAPTER vendor=0x1002' "$log")" -eq 1
+      grep -q 'test result: ok. 1 passed' "$log"
+      if [[ "$arm" == 1 ]]; then
+        test "$(grep -c 'VICTORY_VK_DEVICE .*vendor=0x1002 .*type=\(DISCRETE_GPU\|INTEGRATED_GPU\)' "$log")" -eq 1
+        dxgi="$(grep 'VK_STAGE_ADAPTER ' "$log" | sed -E 's/.*device=(0x[0-9a-f]+).*/\1/')"
+        vk="$(grep 'VICTORY_VK_DEVICE ' "$log" | sed -E 's/.*device=(0x[0-9a-f]+).*/\1/')"
+        test "$dxgi" = "$vk"
+      fi
+    done
+  done
+  python3 - "$out" "$blocks" <<'PY'
+import pathlib, re, statistics, sys
+root=pathlib.Path(sys.argv[1]); blocks=int(sys.argv[2])
+pattern=re.compile(r'VK_STAGE_EXACT width=(\d+) batch=(\d+) eligible=(true|false) sample=(\d+) enabled=(true|false) prep_ns=(\d+) total_ns=(\d+) hits=(\d+) oracle=exact')
+data={}
+for log in root.glob('653-*-*-*.log'):
+    _,b,arm,mode=log.stem.split('-')
+    rows=pattern.findall(log.read_text(errors='replace'))
+    assert len(rows)==16,log
+    for w,n,eligible,sample,enabled,prep,total,hits in rows:
+        assert (enabled=='true')==(mode=='1')
+        assert int(hits)==(int(n) if mode=='1' and eligible=='true' else 0)
+        if int(sample)==0: continue # first call/shape warm-up retained in raw log
+        data.setdefault((w,n,eligible,int(b),mode),[]).append((int(prep),int(total)))
+with (root/'653-summary.md').open('w') as f:
+    f.write('| Width | Batch | Eligible | Prep before/after us | Paired prep | Total before/after us | Paired total | Wins |\n|---|---|---|---|---|---|---|---|\n')
+    for w,n,eligible in sorted({k[:3] for k in data}):
+        rows=[]
+        for metric in (0,1):
+            pairs=[]
+            for b in range(blocks):
+                a=data[w,n,eligible,b,'0']; z=data[w,n,eligible,b,'1']
+                assert len(a)==len(z)==6
+                pairs.append((statistics.median(v[metric] for v in a),statistics.median(v[metric] for v in z)))
+            changes=[100*(z/a-1) for a,z in pairs]
+            rows.append((statistics.median(a for a,z in pairs)/1000,statistics.median(z for a,z in pairs)/1000,statistics.median(changes),sum(x<0 for x in changes)))
+        a,z=rows
+        f.write(f'| {w} | {n} | {eligible} | {a[0]:.3f}/{a[1]:.3f} | {a[2]:+.2f}% | {z[0]:.3f}/{z[1]:.3f} | {z[2]:+.2f}% | {z[3]}/{blocks} |\n')
+PY
 )
 fi
 echo "Selected tests passed their configured checks. Review paired cost and the recorded device/driver before interpreting performance."
