@@ -200,7 +200,6 @@ fn global_subdword_loads_read_all_bytes_and_extend_the_sign() {
 /// mappings and an independent CPU byte oracle. Every loaded word is observable.
 #[test]
 fn wide_smem_guest_directory_semantic_exact() {
-    use super::host::Stride;
     use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, USER_MEMORY_BASE};
     use super::{TEST_CLUSTER_GUEST_LOADS, TEST_UNIFORM_GUEST_LOADS};
     let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,12 +322,15 @@ fn wide_smem_guest_directory_semantic_exact() {
                 validator.validate(&mut dxil).expect("DXIL validation");
             }
             let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
-            let out=host.dispatch(&root,&pso,&Dispatch{roots,views:&[View::RawUav((count+1)*32),View::Buffer{data:&zero,stride:Stride::Raw},View::Buffer{data:&a,stride:Stride::Raw},View::Buffer{data:&b,stride:Stride::Raw}],samplers:&[],groups:[1,1,1]}).expect("dispatch");
-            assert_eq!(out.len(),2);
-            println!("SMEM_ORACLE case={name} enabled={enabled} sentinel={:?} actual_words={:?} fault_pages={:?}",&out[0][(count*32) as usize..],out[0].chunks(32).map(|w|w[0]).collect::<Vec<_>>(),out[1].iter().copied().filter(|&x|x!=0).collect::<Vec<_>>());
+            let out=host.dispatch(&root,&pso,&Dispatch{roots,views:&[View::RawUav((count+1)*32),View::RawUavData(&zero),View::RawUavData(&a),View::RawUavData(&b)],samplers:&[],groups:[1,1,1]}).expect("dispatch");
+            assert_eq!(out.len(),5);
+            assert_eq!(out[1],zero,"null view modified");
+            assert_eq!(out[2],a,"mapped page A modified");
+            assert_eq!(out[3],b,"mapped page B modified");
+            println!("SMEM_ORACLE case={name} enabled={enabled} sentinel={:?} actual_words={:?} fault_pages={:?}",&out[0][(count*32) as usize..],out[0].chunks(32).map(|w|w[0]).collect::<Vec<_>>(),out[4].iter().copied().filter(|&x|x!=0).collect::<Vec<_>>());
             assert!(out[0][(count*32) as usize..].iter().all(|&x|x==0x1234_5678),"output binding or store failed");
             assert_eq!(out[0],expected,"{name} output enabled={enabled}");
-            assert_eq!(out[1],faults,"{name} fault output enabled={enabled}");
+            assert_eq!(out[4],faults,"{name} fault output enabled={enabled}");
             println!("SMEM_SEMANTIC_EXACT case={name} enabled={enabled} words={} faults={} oracle=exact",expected.len(),faults.iter().filter(|&&x|x!=0).count());
             completed+=1;
         }

@@ -1140,6 +1140,8 @@ pub enum View<'a> {
     Cube(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A raw UAV initialized from exact test data.
+    RawUavData(&'a [u32]),
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1400,6 +1402,22 @@ impl Host {
                             at,
                         );
                         keep.push(tex);
+                    }
+                    View::RawUavData(data) => {
+                        let bytes = data.len() as u64 * 4;
+                        let initial = upload(data)?;
+                        let b = make(D3D12_HEAP_TYPE_DEFAULT, &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                        list.CopyBufferRegion(&b, 0, &initial, 0, bytes);
+                        list.ResourceBarrier(&[transition(&b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: data.len() as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        let rb = make(D3D12_HEAP_TYPE_READBACK, &buffer(bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                        keep.push(initial);
+                        uavs.push((b, None, data.len() as u32, rb));
                     }
                     View::RawUav(_) | View::HalfUav(_) => {
                         // (dwords, format, elements, flags)
