@@ -129,6 +129,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_SLAB_PRUNE",
             "VICTORY_BVH_EMPTY_CHILD_PRUNE",
             "VICTORY_NATIVE_TEXTURE_SAMPLES",
+            "VICTORY_NATIVE_TEXTURE_PAIR",
             "VICTORY_PROVEN_UNIFORM_VIEWS",
             "VICTORY_GUEST_WAVE32_FIRSTLANE",
         ] {

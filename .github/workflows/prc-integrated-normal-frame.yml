@@ -37,6 +37,8 @@ jobs:
           VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 VICTORY_BVH_EMPTY_CHILD_PRUNE=1 VICTORY_BVH_SLAB_PRUNE=1 VICTORY_BVH_TRIANGLE_EARLY=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-full.log
           grep -q '4 passed; 0 failed' bvh-full.log
           VICTORY_NATIVE_TEXTURE_SAMPLES=1 VICTORY_D3D12_WARP=1 cargo test --locked -p victory-shader --lib native_texture_sample_ -- --ignored --nocapture --test-threads=1 | tee abi-sample.log
+          VICTORY_NATIVE_TEXTURE_PAIR=1 cargo test --locked -p victory-shader --lib native_texture_pair_exact -- --ignored --nocapture --test-threads=1 | tee abi-texture-pair.log
+          test "$(grep -c DR14_TEXTURE_PAIR_EXACT abi-texture-pair.log)" = 2
           test "$(grep -c DR14_ABI_SAMPLE_EXACT abi-sample.log)" = 24
           for opcode in 0x22 0x24 0x27 0x37; do
             test "$(grep -c "DR14_ABI_SAMPLE_EXACT opcode=$opcode " abi-sample.log)" = 6
@@ -92,3 +94,4 @@ jobs:
             bvh-full.log
             epoch.log
             abi-sample.log
+            abi-texture-pair.log
