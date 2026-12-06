@@ -5552,7 +5552,7 @@ pub(crate) fn report_line(frames: f64) {
     let upload_stats = meshlet_upload::stats();
     tracing::info!(
         entries = cache_stats.entries, charged_bytes = cache_stats.bytes, peak_charged_bytes = cache_stats.peak,
-        budget_bytes = meshlet_cache::BUDGET, hits = cache_stats.hits, misses = cache_stats.misses,
+        budget_bytes = meshlet_cache::BUDGET, pressure_hits = cache_stats.hits, decoded_admissions = cache_stats.misses,
         evicted = cache_stats.evicted, expired = cache_stats.expired, freed = cache_stats.freed,
         oversized = cache_stats.oversized, blocks_made = upload_stats.made,
         blocks_owned = upload_stats.live, packed_block_bytes_owned = upload_stats.bytes,
@@ -6538,7 +6538,7 @@ impl HwRtManager {
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
             named_blas_table: Mutex::new(NamedBlasTable::default()),
-            decoded_ibs: RwLock::new(MeshletCache::new(freed_index_on(), meshlet_cache::BUDGET)),
+            decoded_ibs: RwLock::new(MeshletCache::new_packed(freed_index_on(), meshlet_cache::BUDGET)),
             meshlet_uploads: Mutex::new(MeshletUploads::default()),
             validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
@@ -8190,7 +8190,7 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
-        if let Some(entry) = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&key, now_ms()) {
+        if let Some(entry) = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get_lazy(&key, now_ms) {
             list.keep(entry.upload.buffer());
             return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.upload.buffer().clone()));
         }

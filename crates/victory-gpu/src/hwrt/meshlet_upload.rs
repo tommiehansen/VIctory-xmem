@@ -19,7 +19,7 @@ pub(super) fn stats() -> Stats {
     Stats { made: MADE.load(Ordering::Relaxed), live: LIVE.load(Ordering::Relaxed), bytes: BYTES.load(Ordering::Relaxed) }
 }
 
-struct MeshletBlock {
+pub(super) struct MeshletBlock {
     pub buffer: ID3D12Resource,
     pub gpu_va: u64,
     pub charge: u64,

@@ -4,6 +4,7 @@
 use super::freed::{AddressMap, Spans};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 pub(super) const BUDGET: u64 = 512 << 20;
 const IDLE_MS: u64 = 30_000;
@@ -13,7 +14,7 @@ type Key = (u64, u32, bool);
 struct Entry<T> {
     value: T,
     charge: u64,
-    group: Option<u64>,
+    group: Option<NonZeroU64>,
     used: AtomicU64,
 }
 
@@ -32,12 +33,13 @@ pub(super) struct Stats {
 pub(super) struct MeshletCache<T> {
     map: AddressMap<Key, Entry<T>>,
     budget: u64,
+    track_at: u64,
     // committed block address -> (charge, number of cache entries)
     groups: HashMap<u64, (u64, usize)>,
     bytes: u64,
     peak: u64,
     hits: AtomicU64,
-    misses: AtomicU64,
+    misses: u64,
     evicted: u64,
     expired: u64,
     freed: u64,
@@ -48,30 +50,41 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, groups: HashMap::new(), bytes: 0, peak: 0,
-            hits: AtomicU64::new(0), misses: AtomicU64::new(0),
+            map: AddressMap::new(indexed), budget, track_at: 0, groups: HashMap::new(), bytes: 0, peak: 0,
+            hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
     }
 
+    pub(super) fn new_packed(indexed: bool, budget: u64) -> Self {
+        let mut cache = Self::new(indexed, budget);
+        cache.track_at = budget / 2;
+        cache
+    }
+
+    #[cfg(test)]
     pub(super) fn get(&self, key: &Key, now: u64) -> Option<&T> {
-        match self.map.get(key) {
-            Some(entry) => {
-                if now > entry.used.load(Ordering::Relaxed) {
-                    entry.used.fetch_max(now, Ordering::Relaxed);
-                }
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(&entry.value)
+        self.get_lazy(key, || now)
+    }
+
+    // Most cache hits do not need a clock or atomics. Start recording
+    // recency only as ownership approaches the budget, before eviction.
+    #[inline]
+    pub(super) fn get_lazy(&self, key: &Key, clock: impl FnOnce() -> u64) -> Option<&T> {
+        let entry = self.map.get(key)?;
+        if self.bytes >= self.track_at {
+            let now = clock();
+            if now > entry.used.load(Ordering::Relaxed) {
+                entry.used.fetch_max(now, Ordering::Relaxed);
             }
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
         }
+        Some(&entry.value)
     }
 
     fn release_charge(groups: &mut HashMap<u64, (u64, usize)>, bytes: &mut u64, entry: &Entry<T>) {
         if let Some(group) = entry.group {
+            let group = group.get();
             let (charge, count) = groups.get_mut(&group).expect("owned block");
             debug_assert_eq!(*charge, entry.charge);
             *count -= 1;
@@ -99,38 +112,48 @@ impl<T> MeshletCache<T> {
     }
 
     pub(super) fn insert_shared(&mut self, key: Key, value: T, group: u64, charge: u64, now: u64) -> Vec<T> {
-        self.insert_inner(key, value, Some(group), charge, now)
+        self.insert_inner(key, value, Some(NonZeroU64::new(group).expect("nonzero committed GPU address")), charge, now)
     }
 
-    fn insert_inner(&mut self, key: Key, value: T, group: Option<u64>, charge: u64, now: u64) -> Vec<T> {
+    fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Vec<T> {
+        self.misses += 1;
         let mut dropped = Vec::new();
-        self.remove(&key, &mut dropped);
         if charge == 0 || charge > self.budget {
+            self.remove(&key, &mut dropped);
             self.oversized += 1;
             dropped.push(value);
             return dropped;
         }
-        let added = if group.is_some_and(|g| self.groups.contains_key(&g)) { 0 } else { charge };
-        let room = self.budget - added;
-        if self.bytes > room {
-            let target = room.min(self.budget - self.budget / 4);
-            let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
-                (entry.used.load(Ordering::Relaxed), *key)
-            }).collect();
-            candidates.sort_unstable();
-            for (_, key) in candidates {
-                if self.bytes <= target { break; }
-                if self.remove(&key, &mut dropped) { self.evicted += 1; }
+        // Common admission: one map insertion, not a remove+insert.
+        // The returned old entry handles a concurrent miss/replacement.
+        let mut added = if group.is_some_and(|g| self.groups.contains_key(&g.get())) { 0 } else { charge };
+        if self.bytes > self.budget - added {
+            self.remove(&key, &mut dropped);
+            added = if group.is_some_and(|g| self.groups.contains_key(&g.get())) { 0 } else { charge };
+            let room = self.budget - added;
+            if self.bytes > room {
+                let target = room.min(self.budget - self.budget / 4);
+                let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
+                    (entry.used.load(Ordering::Relaxed), *key)
+                }).collect();
+                candidates.sort_unstable();
+                for (_, key) in candidates {
+                    if self.bytes <= target { break; }
+                    if self.remove(&key, &mut dropped) { self.evicted += 1; }
+                }
             }
         }
-        debug_assert!(self.bytes <= room);
+        debug_assert!(self.bytes <= self.budget - added);
         if let Some(group) = group {
-            let (old_charge, count) = self.groups.entry(group).or_insert((charge, 0));
+            let (old_charge, count) = self.groups.entry(group.get()).or_insert((charge, 0));
             debug_assert_eq!(*old_charge, charge);
             *count += 1;
         }
-        self.map.insert(key, Entry { value, charge, group, used: AtomicU64::new(now) });
         self.bytes += added;
+        if let Some(old) = self.map.insert(key, Entry { value, charge, group, used: AtomicU64::new(now) }) {
+            Self::release_charge(&mut self.groups, &mut self.bytes, &old);
+            dropped.push(old.value);
+        }
         self.peak = self.peak.max(self.bytes);
         dropped
     }
@@ -158,7 +181,7 @@ impl<T> MeshletCache<T> {
     pub(super) fn stats(&self) -> Stats {
         Stats {
             entries: self.map.len(), bytes: self.bytes, peak: self.peak,
-            hits: self.hits.load(Ordering::Relaxed), misses: self.misses.load(Ordering::Relaxed),
+            hits: self.hits.load(Ordering::Relaxed), misses: self.misses,
             evicted: self.evicted, expired: self.expired, freed: self.freed, oversized: self.oversized,
         }
     }
@@ -168,6 +191,22 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_packed_hot_hits_do_not_read_clock() {
+        let mut cache = MeshletCache::new_packed(true, 1024);
+        let key = (256, 3, false);
+        cache.insert_shared(key, 1, 1, 64, 1);
+        assert_eq!(cache.get_lazy(&key, || panic!("clock below pressure threshold")), Some(&1));
+        for page in 2..=8u64 {
+            cache.insert_shared((page*256, 3, false), page, page, 64, page);
+        }
+        assert_eq!(cache.get_lazy(&key, || 100), Some(&1));
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 8);
+        assert_eq!(cache.insert_shared(key, 99, 1, 64, 101), vec![1]);
+        assert_eq!(cache.stats().bytes, 512);
+    }
 
     #[test]
     fn hwrt_meshlet_cache_shared_blocks_charge_once_until_last_owner() {
@@ -183,7 +222,7 @@ mod tests {
             assert_eq!(cache.stats().bytes, 0);
             for page in 0..16u64 {
                 for j in 0..16u64 {
-                    cache.insert_shared((0x2000+(page*16+j)*256, 3, false), j, page, 64, page);
+                    cache.insert_shared((0x2000+(page*16+j)*256, 3, false), j, page+1, 64, page);
                     assert!(cache.stats().bytes <= 256);
                 }
             }

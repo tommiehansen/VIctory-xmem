@@ -51,7 +51,7 @@ fn workload(stream:bool,large:bool)->Vec<Step> {
 struct Row { ns:u128,digest:u64,peak:u64,final_bytes:u64,misses:u64,allocations:u64 }
 fn run(ops:&[Step],arm:u8)->Row {
     let mut original:AddressMap<Key,(u64,u64)>=AddressMap::new(true);
-    let mut cache=MeshletCache::new(true,BUDGET);
+    let mut cache=if arm==2 {MeshletCache::new_packed(true,BUDGET)} else {MeshletCache::new(true,BUDGET)};
     let mut uploads=ModelUploads::default();
     let (mut digest,mut peak,mut live,mut misses,mut allocations)=(0u64,0u64,0u64,0u64,0u64);
     let start=Instant::now();
