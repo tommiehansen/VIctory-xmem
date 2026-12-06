@@ -480,6 +480,20 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+// Compare the values actually sent to D3D12, not float PartialEq:
+// distinct signed zeros and NaN payloads must not be collapsed.
+fn same_viewports(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a,b)| {
+        let words = |v: &D3D12_VIEWPORT| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits);
+        words(a) == words(b)
+    })
+}
+fn same_scissors(a: &[RECT], b: &[RECT]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a,b)| {
+        (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+    })
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -502,6 +516,8 @@ pub(crate) struct State {
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
+    #[cfg(test)]
+    raster_publications: [u32; 3],
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -1294,6 +1310,9 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.topology_set && self.topology == topology {
+            return;
+        }
         self.topology = topology;
         self.native_targets.topology = topology;
         self.topology_set = true;
@@ -1310,6 +1329,8 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        #[cfg(test)]
+        { self.raster_publications[0] += 1; }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -1512,15 +1533,25 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        if same_viewports(&self.viewports, viewports) {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
+        #[cfg(test)]
+        { self.raster_publications[1] += 1; }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if same_scissors(&self.scissors, rects) {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
+        #[cfg(test)]
+        { self.raster_publications[2] += 1; }
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
@@ -1559,6 +1590,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         if self.topology_set {
+            // The plane pass or list cut can replace host raster state.
+            self.topology_set = false;
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
@@ -1568,6 +1601,8 @@ impl State {
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            #[cfg(test)]
+            { self.raster_publications[1] += 1; }
         }
         if !self.scissors.is_empty() {
             let rects = std::mem::take(&mut self.scissors);
@@ -6514,6 +6549,48 @@ fn plan_bindless_slot(
 #[cfg(test)]
 mod tests {
     use super::{BindlessSlotAction, plan_bindless_slot, staging_budget_per_frame};
+
+    #[test]
+    fn exact_raster_state_publication() {
+        use super::{State, D3D12_VIEWPORT, RECT, same_viewports, same_scissors};
+        let host = crate::host::host().expect("D3D12 host");
+        let list = host.new_list().expect("recording");
+        let mut state = State::default();
+        let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 128.0, Height: 64.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let sc = RECT { left: 0, top: 0, right: 128, bottom: 64 };
+        assert!(!same_viewports(&[], &[]));
+        assert!(!same_scissors(&[], &[]));
+        assert!(!same_viewports(&[vp], &[D3D12_VIEWPORT { TopLeftX: -0.0, ..vp }]));
+        for _ in 0..128 {
+            state.set_topology(&list, 4);
+            state.set_viewports(&list, &[vp]);
+            state.set_scissors(&list, &[sc]);
+        }
+        assert_eq!(state.raster_publications, [1,1,1]);
+        state.set_topology(&list, 5);
+        state.set_viewports(&list, &[D3D12_VIEWPORT { Width: 64.0, ..vp }]);
+        state.set_scissors(&list, &[RECT { right: 64, ..sc }]);
+        assert_eq!(state.raster_publications, [2,2,2]);
+        // A new host recording must restore all values, even identical title state.
+        let next = host.new_list().expect("continued recording");
+        state.replay(&next);
+        assert_eq!(state.raster_publications, [3,3,3]);
+        state.set_topology(&next, 5);
+        state.set_viewports(&next, &[D3D12_VIEWPORT { Width: 64.0, ..vp }]);
+        state.set_scissors(&next, &[RECT { right: 64, ..sc }]);
+        assert_eq!(state.raster_publications, [3,3,3]);
+        state.set_viewports(&next, &[]);
+        state.set_scissors(&next, &[]);
+        state.set_viewports(&next, &[]);
+        state.set_scissors(&next, &[]);
+        assert_eq!(state.raster_publications, [3,5,5]);
+        state.reset(std::ptr::null_mut());
+        state.set_topology(&next, 5);
+        state.set_viewports(&next, &[vp]);
+        state.set_scissors(&next, &[sc]);
+        assert_eq!(state.raster_publications, [1,1,1]);
+        println!("DR14_RASTER 128 repeated triples: 384 requested, 3 recorded; mutation/replay/reset exact");
+    }
 
     #[test]
     fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {

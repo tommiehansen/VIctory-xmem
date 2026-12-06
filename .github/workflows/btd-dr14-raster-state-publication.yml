@@ -1,0 +1,14 @@
+name: DR XIV raster state publication
+on:
+  push:
+    branches: ['btd/dr14-raster-state-publication-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --features diagnostics --lib exact_raster_state_publication -- --nocapture
+        env:
+          VICTORY_D3D12_WARP: '1'
