@@ -2175,15 +2175,14 @@ impl State {
                     bindings.push((stage_index,u.root,u.slot,u.dword,lease.index()));
                     textures.push(lease);
                 } else {
-                    let index=raw.intern(address,kind,||
-                        crate::records::native_raw_snapshot(address,kind))?;
+                    let index=raw.intern(address,kind,|| Some((address,kind)))?;
                     positions.push((position,index));
                 }
             }
         }
         // Publish once per unique record, across the complete selected PSO.
         // Each chunk retains the original exact snapshot/generation check.
-        let indices=raw.publish(|chunk|list.prepare_native_raw(chunk))?;
+        let indices=raw.publish(|chunk|list.prepare_native_raw_requests(chunk))?;
         bindings.extend(positions.into_iter().map(|((stage,root,slot,word),i)|
             (stage,root,slot,word,indices[i])));
         list.keep_native_textures(textures);

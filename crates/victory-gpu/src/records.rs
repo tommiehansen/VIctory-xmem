@@ -606,19 +606,45 @@ fn native_cbv_record_range(words: [u32; 8], start: u64, len: u32) -> Option<(u64
     Some((start, len))
 }
 
-pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
+fn native_raw_range(words: [u32; 8], view: &View, kind: victory_shader::ResourceType) -> Option<(u64, u32)> {
     use victory_shader::ResourceType;
+    match (view, kind) {
+        (View::Constant(start, len), ResourceType::Cbv) => native_cbv_record_range(words, *start, *len),
+        (View::Placed(false, resource, _), ResourceType::Srv) if resource[0] == 1 => {
+            let (start, len) = crate::descriptor::host::buffer_range(view)?;
+            native_record_range(words, start, len)
+        }
+        _ => None,
+    }
+}
+
+/// A hit on the existing recording-local cache proves the exact previously
+/// published extent and owns its buffer. Do not construct COM objects or
+/// query GetDesc on that path. Never publish from this non-owning key alone.
+pub(crate) fn native_raw_proof(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawKey> {
+    native_raw_proof_with(handle, kind, crate::um::mirror_identity_at)
+}
+
+fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
+    mirror: impl FnOnce(u64, u64) -> Option<(usize, u64)>) -> Option<NativeRawKey>
+{
     if !victory_shader::emit::records_carry_ranges() { return None; }
     let words = read_native_record(handle)?;
     let view = crate::descriptor::view_of(words[1], words[2])?;
-    let (start, len) = match (&view, kind) {
-        (View::Constant(start, len), ResourceType::Cbv) => native_cbv_record_range(words, *start, *len)?,
-        (View::Placed(false, resource, _), ResourceType::Srv) if resource[0] == 1 => {
-            let (start, len) = crate::descriptor::host::buffer_range(&view)?;
-            native_record_range(words, start, len)?
-        }
-        _ => return None,
-    };
+    let (start, len) = native_raw_range(words, &view, kind)?;
+    let (buffer, offset) = mirror(start, u64::from(len))?;
+    if offset % 16 != 0 || offset.checked_add(u64::from(len)).is_none()
+        || read_native_record(handle)? != words
+        || crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(&view)
+    { return None; }
+    Some(NativeRawKey { handle, words, buffer, offset, len })
+}
+
+pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
+    if !victory_shader::emit::records_carry_ranges() { return None; }
+    let words = read_native_record(handle)?;
+    let view = crate::descriptor::view_of(words[1], words[2])?;
+    let (start, len) = native_raw_range(words, &view, kind)?;
     let Some((buffer, offset)) = crate::um::mirror_at(start, u64::from(len)) else {
         #[cfg(feature = "diagnostics")]
         native_profile_end(native_profile_start(), "reject_uncovered_or_unmirrored_resource",1,false);
@@ -684,7 +710,20 @@ mod native_record_tests {
             if count>=4 {
                 let list=host.new_list().expect("incremental recording");
                 let first=list.prepare_native_raw(&prepared[..3]).expect("first group");
-                let second=list.prepare_native_raw(&prepared[1..4]).expect("shifted group");
+                // Use the production proof/cache boundary with a real WARP
+                // descriptor lease; the synthetic record has no title mirror.
+                let proof = |p: &NativeRawPrepared| {
+                    native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv,
+                        |_, len| (len == u64::from(p.len)).then_some((p.buffer.as_raw() as usize, p.offset)))
+                        .expect("exact record proof")
+                };
+                let original = prepared[..3].iter().map(proof).collect::<Vec<_>>();
+                assert_eq!(list.prepare_native_raw_keys(original, true, |_, _| panic!("warm group resolved again")).unwrap(), first);
+                let keys = prepared[1..4].iter().map(proof).collect::<Vec<_>>();
+                let second=list.prepare_native_raw_keys(keys, true, |missing, _| {
+                    assert_eq!(missing, &[2]);
+                    native_raw_publish(&prepared[3..4])
+                }).expect("shifted group");
                 assert_eq!(&second[..2],&first[1..3]);
                 assert!(!first.contains(&second[2]));
                 let third=list.prepare_native_raw(&prepared[..3]).expect("original group");
