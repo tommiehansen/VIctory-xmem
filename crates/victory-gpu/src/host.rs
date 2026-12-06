@@ -2422,6 +2422,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    // Native descriptor slots survive all executions until recording reset.
+    native_raw: Vec<crate::records::NativeRawLease>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6428,6 +6430,12 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn hold_native_raw(&self, lease: crate::records::NativeRawLease) -> u32 {
+        let index = lease.index();
+        self.deferred().native_raw.push(lease);
+        index
     }
 
     /// Whether this is the first time since the reset that the list asks
