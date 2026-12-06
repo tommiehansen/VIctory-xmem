@@ -341,11 +341,14 @@ fn prc_guest_geometry_stream_replay() {
                     for (n,b) in data.iter_mut().enumerate(){*b=(n*17+block+3) as u8;}
                     let mut expected=vec![0x55u8;4096];
                     for &(a,b) in &ranges{expected[a..b].copy_from_slice(&data[a..b]);}
-                    shadow.prc_test_card_write(&ranges,&data);
-                    shadows.push((shadow,expected));
+                    shadows.push((shadow,expected,ranges,data));
                 }
+                // Initialize before publishing dirty bytes: Host::execute itself drains card_dirty.
                 list.close();host.execute(&[&list]);
-                Some(shadows)
+                Some(shadows.into_iter().map(|(shadow,expected,ranges,data)|{
+                    shadow.prc_test_card_write(&ranges,&data);
+                    (shadow,expected)
+                }).collect::<Vec<_>>())
             }else{None};
             let readback=host.read_back_buffer(IMAGE+32+if card.is_some(){8192}else{0}).unwrap();
             let mut queries:Option<ID3D12QueryHeap>=None;
