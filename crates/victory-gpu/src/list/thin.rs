@@ -860,16 +860,29 @@ fn root_mutation(op:u64)->bool {
     op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64
 }
 
-fn root_run_end(stream:&[u64], mut end:usize, max_more:u64)->(usize,u64) {
+// These methods only mutate the translated list's State or execute a draw
+// on its current host list. Copies, waits, cuts, upload ownership and
+// targets (which resolve captured descriptor records) remain boundaries.
+#[inline]
+fn state_command(op:u64)->bool {
+    root_mutation(op) || matches!(op, VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | INDEX_BUFFER | VERTEX_BUFFERS)
+        || op==Plain::TOPOLOGY as u64 || op==Plain::STENCIL_REF as u64
+        || op==Plain::DEPTH_BOUNDS as u64 || op==Plain::SET_PIPELINE as u64
+        || op==Plain::DRAW as u64 || op==Plain::DRAW_INDEXED as u64
+        || op==Plain::DISPATCH as u64 || op==Plain::DISPATCH_X as u64
+        || op==Plain::DISPATCH_MESH as u64
+}
+
+fn state_run_end(stream:&[u64], mut end:usize, max_more:u64, accepts:impl Fn(u64)->bool)->(usize,u64) {
     let mut more=0;
-    while more<max_more && end<stream.len() && root_mutation(stream[end]&0xffff) {
+    while more<max_more && end<stream.len() && accepts(stream[end]&0xffff) {
         end+=1+(stream[end]>>16) as usize;
         more+=1;
     }
     (end,more)
 }
 
-fn apply_root_run(state:&mut crate::draw::State, mut words:&[u64]) {
+fn apply_state_run(state:&mut crate::draw::State, mut words:&[u64], mut other:impl FnMut(&mut crate::draw::State,u64,&[u64])) {
     while !words.is_empty() {
         let op=words[0]&0xffff;
         let len=(words[0]>>16) as usize;
@@ -900,9 +913,58 @@ fn apply_root_run(state:&mut crate::draw::State, mut words:&[u64]) {
             state.set_constants(compute,slot,&values[..n],offset);
         } else if op==Plain::COMPUTE_TABLE as u64 || op==Plain::GRAPHICS_TABLE as u64 {
             state.set_table(op==Plain::COMPUTE_TABLE as u64,w[0] as u32,w[1]);
-        } else {
-            debug_assert!(op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64);
+        } else if op==Plain::COMPUTE_VIEW as u64 || op==Plain::GRAPHICS_VIEW as u64 {
             state.set_view(op==Plain::COMPUTE_VIEW as u64,w[0] as u32,w[1]);
+        } else {
+            other(state,op,w);
+        }
+    }
+}
+
+// Decode directly to the existing state operations, rather than invoke
+// each ABI wrapper and reacquire its host list and mutex.
+fn apply_state_command(list:&crate::host::HostList,s:&mut crate::draw::State,op:u64,w:&[u64]) {
+    let n=w[0] as usize;
+    // SAFETY: the recorder copied these typed arrays into aligned u64
+    // words. The same counts and null handling as the original wrappers.
+    unsafe {
+        match op {
+            VIEWPORTS => s.set_viewports(list, std::slice::from_raw_parts(w[1..].as_ptr().cast(),n)),
+            SCISSORS => s.set_scissors(list, std::slice::from_raw_parts(w[1..].as_ptr().cast(),n)),
+            BLEND_FACTOR => s.set_blend_factor(list, at::<[f32;4]>(w,1,n).as_ref()),
+            HEAPS => s.set_heaps(std::slice::from_raw_parts(w[1..].as_ptr().cast(),n)),
+            INDEX_BUFFER => s.set_index_buffer(at::<IndexView>(w,1,n).as_ref()),
+            VERTEX_BUFFERS => {
+                let (start,count)=(w[0] as u32,(w[0]>>32) as u32);
+                if w[1]==0 {s.clear_vertex_buffers(start,count);}
+                else {s.set_vertex_buffers(start,std::slice::from_raw_parts(w[2..].as_ptr().cast(),count as usize));}
+            }
+            x if x==Plain::TOPOLOGY as u64 => s.set_topology(list,w[0] as u32),
+            x if x==Plain::STENCIL_REF as u64 => s.set_stencil_ref(list,w[0] as u32),
+            x if x==Plain::DEPTH_BOUNDS as u64 => s.set_depth_bounds(list,f32::from_bits(w[0] as u32),f32::from_bits(w[1] as u32)),
+            x if x==Plain::SET_PIPELINE as u64 => {
+                let pipeline=w[0] as This;
+                crate::pipeline::bound(pipeline);
+                s.set_pipeline(pipeline);
+            }
+            x if x==Plain::DRAW as u64 => {
+                super::count_draw();
+                s.draw(list,w[0] as u32,w[1] as u32,w[2] as u32,w[3] as u32);
+            }
+            x if x==Plain::DRAW_INDEXED as u64 => {
+                super::count_draw();
+                s.draw_indexed(list,w[0] as u32,w[1] as u32,w[2] as u32,w[3] as i32,w[4] as u32);
+            }
+            x if x==Plain::DISPATCH as u64 || x==Plain::DISPATCH_X as u64 => {
+                super::count_dispatch();
+                s.dispatch(list,w[0] as u32,w[1] as u32,w[2] as u32,w.get(3).copied().unwrap_or(0) as u32);
+            }
+            x if x==Plain::DISPATCH_MESH as u64 => {
+                super::count_draw();
+                state::mesh_groups(w[0] as u32,w[1] as u32,w[2] as u32);
+                s.dispatch_mesh(list,w[0] as u32);
+            }
+            _=>unreachable!("non-state command in state run"),
         }
     }
 }
@@ -931,15 +993,23 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         // A singleton keeps the old path. Diagnostics retain per-call
         // attribution. The next cancellation observation remains exact.
-        if !cfg!(feature="diagnostics") && root_mutation(op)
-            && i<stream.len() && calls%64!=63 && root_mutation(stream[i]&0xffff) {
+        if !cfg!(feature="diagnostics") && state_command(op)
+            && i<stream.len() && calls%64!=63 && state_command(stream[i]&0xffff) {
             let max_more=63-calls%64;
-            let (end,more)=root_run_end(stream,i,max_more);
+            let (end,more)=state_run_end(stream,i,max_more,state_command);
             if more!=0 {
-                super::with_state(list,|_,state|apply_root_run(state,&stream[i-1-len..end]));
-                i=end;
-                calls+=more;
-                continue;
+                let mut applied=false;
+                super::with_state(list,|host,state|{
+                    apply_state_run(state,&stream[i-1-len..end],|s,op,w|apply_state_command(host,s,op,w));
+                    applied=true;
+                });
+                // A missing host must still take the ABI path (counts,
+                // pipeline first-bind logging and mesh warnings).
+                if applied {
+                    i=end;
+                    calls+=more;
+                    continue;
+                }
             }
         }
         if run_plain(op, list, w) {
@@ -1147,11 +1217,11 @@ mod tests {
         let words=[g,2,7,0,g,2,8,1,g,2,9,2,c,2,11,5,
             g,2,12,1,GRAPHICS_CONSTANTS|4<<16,2|4<<32,3,14|15<<32,16,
             Plain::DRAW as u64|4<<16,1,1,0,0,g,2,99,0];
-        let (end,count)=root_run_end(&words,0,63);
+        let (end,count)=state_run_end(&words,0,63,root_mutation);
         assert_eq!((end,count),(25,6));
-        assert_eq!(root_run_end(&words,0,2),(8,2));
+        assert_eq!(state_run_end(&words,0,2,root_mutation),(8,2));
         let mut batch=crate::draw::State::default();
-        apply_root_run(&mut batch,&words[..end]);
+        apply_state_run(&mut batch,&words[..end],|_,_,_|unreachable!());
         let mut reference=crate::draw::State::default();
         reference.set_constants(false,2,&[7],0);
         reference.set_constants(false,2,&[8],1);
@@ -1165,12 +1235,41 @@ mod tests {
         for i in 0..130u64 { repeated.extend([g,3,i,i]); }
         repeated.extend([g,3,999,1]);
         let mut state=crate::draw::State::default();
-        apply_root_run(&mut state,&repeated);
+        apply_state_run(&mut state,&repeated,|_,_,_|unreachable!());
         let mut expected=crate::draw::State::default();
         expected.set_constants(false,3,&(0..130u32).collect::<Vec<_>>(),0);
         expected.set_constants(false,3,&[999],1);
         assert_eq!(state.test_root_snapshot(),expected.test_root_snapshot());
         println!("DR14_ROOT_COMMAND_BATCH_EXACT calls=6 lock_runs=1");
+    }
+
+    #[test]
+    fn state_command_runs_preserve_observers_and_cut_boundaries() {
+        let g=Plain::GRAPHICS_CONSTANT as u64|3<<16;
+        let draw=Plain::DRAW as u64|4<<16;
+        let dispatch=Plain::DISPATCH_X as u64|4<<16;
+        let pipe=Plain::SET_PIPELINE as u64|1<<16;
+        let stream=[pipe,0,g,0,17,0,draw,3,1,0,0,g,0,91,0,
+            dispatch,2,3,4,0,Plain::SYNC as u64|4<<16,0,0,0,0,g,0,88,0];
+        let (end,calls)=state_run_end(&stream,0,63,state_command);
+        assert_eq!((end,calls),(20,5));
+        assert_eq!(state_run_end(&stream,0,3,state_command),(11,3));
+        let mut state=crate::draw::State::default();
+        let mut expected=crate::draw::State::default();
+        let mut observed=Vec::new();
+        apply_state_run(&mut state,&stream[..end],|s,op,w|{
+            if op==Plain::SET_PIPELINE as u64 {assert_eq!(w,&[0]);}
+            else {observed.push((op,s.test_root_snapshot(),w.to_vec()));}
+        });
+        expected.set_constants(false,0,&[17],0);
+        assert_eq!(observed[0],(Plain::DRAW as u64,expected.test_root_snapshot(),vec![3,1,0,0]));
+        expected.set_constants(false,0,&[91],0);
+        assert_eq!(observed[1],(Plain::DISPATCH_X as u64,expected.test_root_snapshot(),vec![2,3,4,0]));
+        for op in [RESET,CLOSE,UPLOAD,BARRIER,BARRIER_GROUPS,TARGETS,COPY_TEXTURE,
+            Plain::COPY_BUFFER as u64,Plain::WAIT_VALUE as u64,Plain::EXECUTE_INDIRECT as u64] {
+            assert!(!state_command(op));
+        }
+        println!("DR14_STATE_COMMAND_RUN_EXACT calls=5 lock_runs=1 observers=2");
     }
 
     /// Arguments come out of a stream as they went in.
