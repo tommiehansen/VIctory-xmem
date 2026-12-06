@@ -53,13 +53,15 @@ jobs:
       matrix:
         include:
           - name: invalidation
-            base: effb57bb006fb5c3e19326d4f5372423ee5c774c
-            head: eff5cde74a09392d9e2a782f90d664400578d250
+            base: 0008362fd63bb477df277f361879f7bea2df47fc
+            head: 0008362fd63bb477df277f361879f7bea2df47fc
+            required_case: rt_freed_invalidation
             base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
           - name: snapshots
-            base: eff5cde74a09392d9e2a782f90d664400578d250
+            base: 0008362fd63bb477df277f361879f7bea2df47fc
             head: 0008362fd63bb477df277f361879f7bea2df47fc
+            required_case: rt_remap_sustained_streaming
             base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
     env:
@@ -67,6 +69,7 @@ jobs:
       HEAD_SHA: ${{ matrix.head }}
       BASE_FLAGS: ${{ matrix.base_flags }}
       CAND_FLAGS: ${{ matrix.cand_flags }}
+      REQUIRED_CASE: ${{ matrix.required_case }}
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +84,7 @@ jobs:
           git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$BASE_SHA" "$HEAD_SHA"
           git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
           cargo fetch --locked
-          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+          for sha in $(printf '%s\n' "$BASE_SHA" "$HEAD_SHA" | sort -u); do
             p="$RUNNER_TEMP/deps-$sha"
             git worktree add --detach "$p" "$sha"
             (cd "$p" && cargo fetch --locked)
@@ -90,7 +93,9 @@ jobs:
           args=()
           for f in $BASE_FLAGS; do args+=(--base-env "$f"); done
           for f in $CAND_FLAGS; do args+=(--cand-env "$f"); done
-          tools/benchmark-suite/run compare "$BASE_SHA" "$HEAD_SHA" --cpu-only --offline --suite raytracing --profile standard --blocks 8 --out "$RUNNER_TEMP/evidence" "${args[@]}"
+          tools/benchmark-suite/run compare "$BASE_SHA" "$HEAD_SHA" --cpu-only --offline --suite raytracing --profile standard --blocks 8 --out "$RUNNER_TEMP/evidence" "${args[@]}" | tee "$RUNNER_TEMP/compare.log"
+          # Same production revision, nested feature arms; reject absent or unsupported evidence.
+          grep -E "raytracing/$REQUIRED_CASE[[:space:]]+[0-9.]+[[:space:]]+[0-9.]+.*identical" "$RUNNER_TEMP/compare.log" | grep -v Unsupported
       - uses: actions/upload-artifact@v4
         if: always()
         with:
