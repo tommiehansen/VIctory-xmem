@@ -22521,11 +22521,24 @@ mod tests {
             let native=super::with_native_fixed(||lower_group_with_lds(&words,layout(),used(),false,[1,1,1],0)).unwrap();
             assert!(native.user_data.iter().any(|u|u.root==RootType::Other(super::super::USER_NATIVE_DYNAMIC_RAW_SRV)&&u.slot==0));
             assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
-            for (mode,lowered) in [baseline,native].into_iter().enumerate(){
+            let selected_mode=std::env::var("PRC_ABI_MODE").ok().map(|x|x.parse::<usize>().unwrap());
+            let block=std::env::var("PRC_ABI_BLOCK").unwrap_or_default();
+            let first=selected_mode.unwrap_or(0);
+            let mut arms=[Some(baseline),Some(native)];
+            for mode in [first,1-first]{
+                let lowered=arms[mode].take().unwrap();
+                let measure=selected_mode==Some(mode);
+                let mut elapsed=0u64;
                 let mut shader=HostShader{stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
                     samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
                     root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,root_indexed_views:vec![],half_views:lowered.half_views};
                 validator.validate(&mut shader.dxil).unwrap();
+                if measure { if let Some(dir)=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT") {
+                    let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+                    let stem=format!("abi-dynamic-raw{width}-{offset}-{mode}");
+                    std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+                } }
                 let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
                 let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
                 let data=[[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],[0x89abcdef,0x01020304,0xc0ffee00,0x10203040]];
@@ -22553,12 +22566,17 @@ mod tests {
                     views[0]=View::Buffer{data:chosen,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(width);
-                    let got=host.dispatch(&root,&pso,&Dispatch{roots:vec![(0,Root::Constants(constants))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let dispatch=Dispatch{roots:vec![(0,Root::Constants(constants))],views:&views,samplers:&[],groups:[1,1,1]};
+                    let warm=if measure{Some(host.dispatch(&root,&pso,&dispatch).unwrap())}else{None};
+                    let (got,ns)=host.dispatch_measured(&root,&pso,&dispatch,measure).unwrap();
+                    if let Some(warm)=warm{assert_eq!(warm,got);}
+                    if measure{assert!(ns>0);elapsed+=ns;}
                     let expected=chosen.get((offset/4) as usize..(offset/4+width) as usize)
                         .map_or_else(||vec![0;width as usize],|v|v.to_vec());
                     assert_eq!(got,vec![expected],"width={width} offset={offset} mode={mode} selected={selected}");
                     println!("DR14_DYNAMIC_RAW_WIDE_EXACT width={width} offset={offset} mode={mode} selected={selected}");
                 }
+                if measure{println!("PRC_RAW_TIMED width={width} offset={offset} mode={mode} block={block} gpu_ns={elapsed} oracle=exact");}
             }
         }
         }
