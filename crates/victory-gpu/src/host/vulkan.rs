@@ -2,10 +2,11 @@
 //! ABI verified against pinned 71cae091b06571e51446cf2a937f0b04c237c04d,
 //! include/vkd3d_device_vkd3d_ext.idl and libs/vkd3d/device_vkd3d_ext.c.
 //! No second device, submission, CPU snapshot or independent queue.
-//! Not enabled for title shaders until a validated DXIL->SPIR-V/root ABI
-//! and resource ownership proof exist.
+//! Title compute admission is deliberately narrow: a locally qualified
+//! exact DXIL/dispatch ABI pack, in-place UM storage buffers, no heap/RT/
+//! texture resources, and no overlapping resource ranges.
 
-use std::{ffi::c_void,sync::{Mutex,OnceLock}};
+use std::{ffi::c_void,sync::{Mutex,OnceLock},path::Path};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID,HRESULT,IUnknown,Interface};
 use victory_vk::compute_domain::borrowed::{BorrowedDomain,BufferRange,PreparedDispatch};
@@ -63,6 +64,80 @@ impl Interop {
     }
 }
 
+/// The pack must be produced from this exact translated shader and
+/// independently qualified for these exact groups, root bytes and ranges.
+/// A local opt-in proof artifact, not an automatic equivalence checker.
+pub(crate) struct TitlePlan {
+    pub words: Vec<u32>,
+    pub groups: [u32;3],
+    pub root: Vec<u32>,
+    pub bindings: Vec<(bool,u8,u64)>, // writable, title root slot, exact bytes
+}
+pub(crate) fn title_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_VK_HOST_COMPUTE").is_some_and(|v|v=="1")
+        && std::env::var_os("VICTORY_VK_TITLE_PACK").is_some())
+}
+
+fn bounded_file(path:&Path, max:u64)->Option<Vec<u8>> {
+    use std::io::Read;
+    let f=std::fs::File::open(path).ok()?;
+    if f.metadata().ok()?.len()>max {return None;}
+    let mut bytes=Vec::new();
+    f.take(max+1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64<=max).then_some(bytes)
+}
+
+impl TitlePlan {
+    pub(crate) fn load(dxil:&[u8])->Option<Self>{
+        if !title_enabled(){return None;}
+        let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_VK_TITLE_PACK")?);
+        let key=blake3::hash(dxil).to_hex().to_string();
+        let meta=bounded_file(&dir.join(format!("{key}.plan")),4096)?;
+        let spv=bounded_file(&dir.join(format!("{key}.spv")),4<<20)?;
+        let plan=Self::parse(std::str::from_utf8(&meta).ok()?,&key,&spv)?;
+        tracing::info!(shader=%key,bindings=plan.bindings.len(),"direct Vulkan qualified title plan loaded");
+        Some(plan)
+    }
+
+    fn parse(meta:&str,key:&str,spv:&[u8])->Option<Self>{
+        let mut lines=meta.lines();
+        if lines.next()? != "victory-vk-title-v1" || lines.next()? != key
+            || lines.next()? != blake3::hash(spv).to_hex().as_str() {return None;}
+        if spv.len()<20 || spv.len()%4!=0 || spv.len()>4<<20 {return None;}
+        let words:Vec<_>=spv.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect();
+        if words[0]!=0x07230203{return None;}
+        let mut groups=lines.next()?.split_whitespace();
+        if groups.next()? != "groups"{return None;}
+        let mut shape=[0u32;3];
+        for n in &mut shape { *n=groups.next()?.parse().ok()?; if *n==0||*n>65535{return None;} }
+        if groups.next().is_some(){return None;}
+        let mut root=lines.next()?.split_whitespace();
+        if root.next()? != "root"{return None;}
+        let root=root.map(|s|u32::from_str_radix(s,16).ok()).collect::<Option<Vec<_>>>()?;
+        if root.len()>32{return None;}
+        let mut bindings=Vec::new();
+        for line in lines {
+            let mut fields=line.split_whitespace();
+            let write=match fields.next()?{"srv"=>false,"uav"=>true,_=>return None};
+            let slot=fields.next()?.parse::<u8>().ok()?;
+            let bytes=fields.next()?.parse::<u64>().ok()?;
+            if fields.next().is_some()||bytes==0||bytes%4!=0||bindings.len()>=8
+                || bindings.iter().any(|&(w,s,_)|w==write&&s==slot){return None;}
+            bindings.push((write,slot,bytes));
+        }
+        if !bindings.iter().any(|&(w,_,_)|w){return None;}
+        Some(Self{words,groups:shape,root,bindings})
+    }
+
+    pub(crate) fn accepts(&self,groups:[u32;3],root:&[u32],srvs:&[u8],uavs:&[u8])->bool {
+        self.groups==groups && self.root==root
+            && self.bindings.len()==srvs.len()+uavs.len()
+            && self.bindings.iter().all(|&(write,slot,_)|
+                (if write {uavs} else {srvs}).contains(&slot))
+    }
+}
+
 /// A resource and its subrange on the actual D3D12 host.
 pub(crate) struct Binding<'a>{
     pub resource:&'a ID3D12Resource,
@@ -102,6 +177,12 @@ impl HostList {
         let Some(interop)=state.as_mut() else{return Ok(false);};
         let Some(ranges)=bindings.iter().map(|b|interop.range(b.resource,b.offset,b.bytes)).collect::<Option<Vec<_>>>()
             else{return Ok(false);};
+        // A different COM resource may still share the same VkBuffer.
+        // Never admit overlapping bindings in this first qualified family.
+        for (i,a) in ranges.iter().enumerate() {
+            if ranges[..i].iter().any(|b|a.handle==b.handle
+                && a.offset<b.offset+b.bytes && b.offset<a.offset+a.bytes){return Ok(false);}
+        }
         let Ok(dispatch)= (unsafe{interop.domain.prepare(words,&ranges,root,groups)}) else{return Ok(false);};
         let resources=bindings.iter().map(|b|b.resource.clone()).collect();
         let owner=interop.owner.clone();
@@ -114,7 +195,9 @@ impl HostList {
         self.changed_something();
         if command==0 {
             let end=unsafe{(interop.end)(owner.as_raw(),list)};
-            return if end.is_ok(){Ok(false)}else{Err(end)};
+            // Begin invalidated vkd3d's tracked state. A successful begin
+            // with no buffer is not an ordinary pre-recording refusal.
+            return Err(if end.is_ok(){HRESULT(0x80004005u32 as i32)}else{end});
         }
         // Retain every lease before recording. Deferred is cleared only
         // after every execution of this list has completed.
@@ -123,5 +206,25 @@ impl HostList {
         unsafe{deferred.vk_compute.last().unwrap()._dispatch.record(command);}
         let end=unsafe{(interop.end)(interop.owner.as_raw(),list)};
         if end.is_err(){Err(end)}else{Ok(true)}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_title_plan_rejects_mismatched_dispatch_and_abi() {
+        let spv:Vec<u8>=[0x07230203u32,0x10000,0,1,0].into_iter().flat_map(u32::to_le_bytes).collect();
+        let key=blake3::hash(b"translated DXIL").to_hex().to_string();
+        let meta=format!("victory-vk-title-v1\n{key}\n{}\ngroups 2 1 1\nroot 00000007 00000000\nsrv 1 4096\nuav 2 4096\n",blake3::hash(&spv).to_hex());
+        let plan=TitlePlan::parse(&meta,&key,&spv).unwrap();
+        assert!(plan.accepts([2,1,1],&[7,0],&[1],&[2]));
+        assert!(!plan.accepts([3,1,1],&[7,0],&[1],&[2]));
+        assert!(!plan.accepts([2,1,1],&[8,0],&[1],&[2]));
+        assert!(!plan.accepts([2,1,1],&[7,0],&[2],&[1]));
+        assert!(TitlePlan::parse(&meta,"another shader",&spv).is_none());
+        let mut changed=spv.clone();changed[4]^=1;
+        assert!(TitlePlan::parse(&meta,&key,&changed).is_none());
+        assert!(TitlePlan::parse(&(meta+"uav 2 4096\n"),&key,&spv).is_none());
     }
 }
