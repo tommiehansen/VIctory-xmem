@@ -1,6 +1,6 @@
 # DR XV active checkpoint — 2026-12-06
 Owner: Semantic GPU Memory. One fork-only draft #14; no upstream publication, merge or ready status before authorization.
-Branch dev/dr15-semantic-memory-20261206. HEAD f595132e634c02a634135b46bd0fc615ab5fd442 (93 commits, 45 files). Reconcile live HEAD/CI before edits.
+Branch dev/dr15-semantic-memory-20261206. HEAD 109c662f796755bae0725193e7d2d4d3dcf27b32 (97 commits, 46 files). Reconcile live HEAD/CI before edits.
 
 ## Mandatory strategy — fifth independent review
 Primary reference iceboerg00/larp-amd 52b27468d8b3126c0d89d449e978b2af69a61d94 (4.5.1). GitHub compare confirms 138 ahead, zero behind a02f9164. Older reference and Mandy #149–152 are historical/compatibility sources, not architectural targets.
@@ -27,3 +27,10 @@ Port complete functional chains, using actual current reference code with GPL at
 ## Next implementation
 Complete Pieces/RT address directory and shader ABI with GPU-fence-safe mapping and read-only GPU_UPLOAD vs DEFAULT UAV handling, all title create/lock/root/BVH/UAV/fill consumers, then Pager/DirectStorage destination lifecycle and unified 52-site activation. No synthetic address publication until all consumers and lifetime rules are wired. Validate HeapFeed in actual title, audit admission and invalidation; strict gate remains mandatory. No physical GPU FPS claim. Do not add more isolated WARP-only experiments. Check CI compilation errors first; preserve existing safety coverage and reference-driven correctness tests. Use latest reference files, not old copies.
 Historical checkpoint content is retained by Git history (before this commit); historical technical docs remain docs/dr15-semantic-memory.md. Read TL tracking/phases-8-10 only; never edit TL branch. 
+
+## RT directory continuation
+- 91270168: shared indirect reader epochs; actual consumer fence and recorded-list lease protect reuse without per-dispatch scanning. CI47715044158 portable/native PASS; strict replay inconclusive (-5.87/-5.06/-12.14/+14.51% clean/sparse/dense/burst).
+- a0ad91dc: native DEFAULT piece slot sections mapped read-only into existing RT directory; aperture restricted to shader ABI, disjoint descriptor indices, topology snapshots and two-phase page/descriptor retirement. No synthetic CPU memory discovery. GPU_UPLOAD slots remain excluded from UAV directory; writable synthetic destinations refused. CI47715335296 portable PASS; native/replay pending.
+- 7f945d53: dedicated WARP readback/retirement test and CI requirement. CI47715565894 portable PASS; native/replay pending. This tests exact directory data and piece bytes, not a complete RT shader dispatch.
+- 109c662f: preserve persistent graphics heap proof on ordinary buffer release; real mapping/free still invalidates. Merge legacy exposure intervals without full re-sort; skip disjoint tracking after admission. CI47715741881 queued.
+- Actual production Pieces creation/upload, mutable/alias/fill handling, Pager/DirectStorage and unified 52-site launcher activation are still incomplete. Next: port larp-amd go_up/staging and native PieceUpload ownership into the existing COPY prelude (not a separate queue), then reference title create/lock/root/BVH/UAV/fill replacements and pager storage lifetime. Verify real title eligibility before publishing synthetic addresses. Strict performance gate unchanged. No physical GPU FPS evidence.
