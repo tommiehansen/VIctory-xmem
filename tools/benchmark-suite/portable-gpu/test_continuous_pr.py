@@ -16,8 +16,13 @@ class Discovery(unittest.TestCase):
 
 	def test_bespoke_bc7_thin_and_mesh_handover(self):
 		rows,pending=plan([pr(565),pr(599),pr(586),pr(606),pr(664)],{},20)
-		self.assertEqual(pending,3)
-		self.assertEqual({(r['pr'],r['mode']) for r in rows},{(565,'native'),(599,'native'),(664,'native')})
+		self.assertEqual(pending,2)
+		self.assertEqual({(r['pr'],r['mode']) for r in rows},{(565,'native'),(599,'native')})
+
+	def test_completed_compiler_physical_only_gates(self):
+		for head in ("a", "c"):
+			rows, pending = plan([pr(664, head=head), pr(670, head=head)], {}, 20)
+			self.assertEqual((rows, pending), ([], 0))
 
 	def test_explicit_non_generic_gates(self):
 		rows,pending=plan([pr(408),pr(606),pr(617),pr(663,title="Diagnostics: mesh costs"),pr(601)],{},20)
