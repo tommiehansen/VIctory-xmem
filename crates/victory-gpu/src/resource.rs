@@ -685,6 +685,24 @@ impl PlacedFootprint {
             &&self.row_pitch==native.RowPitch
     }
 
+    /// A full, single-plane color subresource replacement. Restrict the
+    /// proof to uncompressed formats with known element size and PC layout.
+    #[cfg(windows)]
+    pub(crate) fn full_color_overwrite(&self, native: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let element = match self.format {
+            2 => 16u64, 10 | 11 => 8, 28 | 29 => 4,
+            _ => return false,
+        };
+        native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && native.DepthOrArraySize == 1 && native.MipLevels == 1
+            && native.SampleDesc.Count == 1 && native.Format.0 as u32 == self.format
+            && native.Width == u64::from(self.width) && native.Height == self.height
+            && self.depth == 1 && self.width != 0 && self.height != 0
+            && self.row_pitch.is_multiple_of(256)
+            && u64::from(self.row_pitch) >= u64::from(self.width) * element
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -4380,11 +4398,36 @@ mod tests {
     /// then read back from the host GPU.
     #[cfg(windows)]
     #[test]
+    fn full_overwrite_rejects_partial_and_multiplane() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let footprint = PlacedFootprint { offset: 0, format: 28, width: 64, height: 8, depth: 1, row_pitch: 256 };
+        let native = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 8,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(footprint.full_color_overwrite(&native));
+        assert!(!PlacedFootprint { width: 63, ..footprint }.full_color_overwrite(&native));
+        assert!(!PlacedFootprint { row_pitch: 128, ..footprint }.full_color_overwrite(&native));
+        assert!(!PlacedFootprint { depth: 2, ..footprint }.full_color_overwrite(&native));
+        assert!(!footprint.full_color_overwrite(&D3D12_RESOURCE_DESC { MipLevels: 2, ..native }));
+        assert!(!footprint.full_color_overwrite(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..native }));
+        assert!(!footprint.full_color_overwrite(&D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..native }));
+        assert!(!PlacedFootprint { format: 45, ..footprint }.full_color_overwrite(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_D24_UNORM_S8_UINT, ..native }));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
+        let enabled = std::env::var("VICTORY_TEXTURE_FULL_OVERWRITE").as_deref() == Ok("1");
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            assert!(!enabled, "host required for full-overwrite gate");
+            return;
         };
+        let before = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const COPY_DEST: u32 = 0x400;
@@ -4571,6 +4614,11 @@ mod tests {
         for row in 0..4 {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+        }
+        if enabled {
+            let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(after - before, 1, "production full-overwrite activation");
+            println!("DR14_FULL_OVERWRITE_EXACT rows=4 skipped_zero=1");
         }
     }
 

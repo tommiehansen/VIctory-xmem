@@ -1099,6 +1099,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        let full_base = to.base == 0;
         let to = &to.texture;
         if unlike(dst.resource, src.resource) {
             return;
@@ -1108,6 +1109,18 @@ extern "system" fn copy_texture_region(
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
         let mut direct_source_bytes = None;
+        // Only the branch which would otherwise zero a fresh texture is
+        // admitted. Existing contents, staged reads and other subresources
+        // must continue to use their existing initialization contract.
+        let skip_zero = full_base && src.kind == FOOTPRINT && dst_sub == 0
+            && source_box.is_null() && x == 0 && y == 0 && z == 0
+            && full_overwrite_enabled()
+            && crate::texture::title_written(to)
+            && !crate::texture::host_wrote(dst.resource as usize)
+            && !list.used(dst.resource as usize)
+            && !crate::texture::is_staged(dst.resource)
+            && crate::resource::twin(dst.resource).is_none()
+            && src.footprint.full_color_overwrite(&unsafe { to.GetDesc() });
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
@@ -1121,7 +1134,7 @@ extern "system" fn copy_texture_region(
             // no preparation writes between source admission and the copy.
             // Retain the old staging snapshot for every uncertain case.
             let direct = if list.direct_texture_source_enabled() && source_box.is_null() && x == 0 && y == 0 && z == 0
-                && !crate::texture::title_written(to)
+                && (!crate::texture::title_written(to) || skip_zero)
                 && crate::resource::twin(dst.resource).is_none()
             {
                 crate::resource::texture_copy_span(dst.resource).and_then(|span|
@@ -1201,7 +1214,9 @@ extern "system" fn copy_texture_region(
                 && !list.used(dst.resource as usize)
                 && !crate::texture::is_staged(dst.resource)
             {
-                if let Some(host) = crate::host::host() {
+                if skip_zero {
+                    let _ = list.first_use(dst.resource as usize);
+                } else if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
@@ -1209,8 +1224,8 @@ extern "system" fn copy_texture_region(
             } else {
                 crate::texture::upload(list, dst.resource, to);
             }
-            // (Done before the title's copy writes over it.)
-            if list.used(dst.resource as usize) {
+            // No initialization copy needs ordering on the full overwrite.
+            if !skip_zero && list.used(dst.resource as usize) {
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
         }
@@ -1257,6 +1272,9 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if skip_zero {
+            FULL_OVERWRITE_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(bytes) = direct_source_bytes {
             list.finish_direct_texture_source(bytes);
         }
@@ -1268,6 +1286,16 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+#[cfg(windows)]
+pub(crate) static FULL_OVERWRITE_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn full_overwrite_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_FULL_OVERWRITE").as_deref() == Ok("1"))
 }
 
 #[cfg(windows)]
