@@ -10988,7 +10988,7 @@ mod tests {
             if block%2!=0{let half=order.len()/2;order.rotate_left(half);}
             let order:Vec<(usize,usize)>=if adaptive {
                 // balanced fixed-depth and latency-controlled arms, same indexed/batch workload
-                let mut depths=vec![1,2,4,0,0,4,2,1];
+                let mut depths=vec![1,2,4,0,3,3,0,4,2,1];
                 if block%2!=0{depths.reverse();depths.rotate_left(4);}
                 depths.into_iter().map(|d|(2,d)).collect()
             }else if paired {
@@ -11002,7 +11002,9 @@ mod tests {
             for (pos,(arm,flight_depth)) in order.into_iter().enumerate() {
                 let overlap=paired || overlap_requested;
                 let slot_count=if paired{4}else{flight_depth};
-                let mut active_depth=if flight_depth==0{2}else{flight_depth};
+                let rolling=flight_depth==3;
+                let mut active_depth=if rolling{4}else if flight_depth==0{2}else{flight_depth};
+                let mut rolling_retired=0usize;
                 let mut low_batches=0usize;
                 let mut depth_counts=[0usize;5];
                 let reuse=arm!=0;let batch=arm==2;
@@ -11076,6 +11078,7 @@ mod tests {
                 for generation in 1..=generations {
                     if paired && generation==5 {assert!(pending.is_empty());arm_started=std::time::Instant::now();}
                     if pending.is_empty(){batch_started=std::time::Instant::now();}
+                    if rolling && generation>4 {assert!(completed_generation>=generation-4,"flight slot still in use");}
                     let (source,source_ptr,dst,stats,read,counters,args,args_ptr,run,alloc)=if overlap {
                         let (s,sp,d,t,r,c,a,ap,run,alloc)=&mut flights[(generation as usize-1)%slot_count];
                         (&*s,*sp,&*d,&*t,&*r,&*c,&*a,*ap,run,*alloc)
@@ -11209,7 +11212,7 @@ mod tests {
                         assert_eq!(signal(queue,fence,fence_value),crate::object::S_OK);
                         if overlap {
                             let elapsed=started.elapsed().as_nanos();submit_ns+=elapsed;frame_ns.push(elapsed);
-                            pending_enqueued.push((generation,started));
+                            pending_enqueued.push((generation,started,fence_value));
                             let read=(*read).clone();let counters=(*counters).clone();
                             pending.push(Box::new(move || {
                                 unsafe {
@@ -11224,17 +11227,29 @@ mod tests {
                                 for object in [guest,src_buf,dst_buf]{let release:extern "system" fn(This)->u32=unsafe{std::mem::transmute(slot(object,0x10))};release(object);}
                             }));
                             max_pending=max_pending.max(pending.len());
+                            // Retire only the completed FIFO prefix; never reset an in-flight slot.
+                            if rolling && generation>4 && generation!=generations {
+                                let completed=crate::fence::completed(fence);
+                                let ready=pending_enqueued.iter().take_while(|(_,_,value)|*value<=completed).count();
+                                if ready!=0 {
+                                    let observed=std::time::Instant::now();
+                                    let retire=std::time::Instant::now();
+                                    for (g,t,_) in pending_enqueued.drain(..ready){completion_ns.push(observed.duration_since(t).as_nanos());completed_generation=g;}
+                                    for check in pending.drain(..ready){check();}
+                                    retire_ns+=retire.elapsed().as_nanos();rolling_retired+=ready;depth_counts[4]+=ready;
+                                }
+                            }
                             let age_limit=flight_depth==0 && generation>4 && pending_enqueued.first()
-                                .is_some_and(|(_,t)|t.elapsed().as_nanos()>=400_000);
+                                .is_some_and(|(_,t,_)|t.elapsed().as_nanos()>=400_000);
                             if pending.len()>=active_depth || generation==generations || (paired && generation==4) || age_limit {
                                 let wait=std::time::Instant::now();
                                 crate::queue::before_sync();crate::host::settle_for_fence();
                                 assert_eq!(crate::fence::completed(fence),fence_value);
                                 submit_ns+=wait.elapsed().as_nanos();completed_generation=generation;
                                 let observed=std::time::Instant::now();
-                                let oldest=pending_enqueued.first().map(|(_,t)|observed.duration_since(*t).as_nanos()).unwrap_or(0);
+                                let oldest=pending_enqueued.first().map(|(_,t,_)|observed.duration_since(*t).as_nanos()).unwrap_or(0);
                                 if generation>4 {depth_counts[active_depth]+=pending.len();}
-                                for (g,t) in pending_enqueued.drain(..){if !paired || g>4{completion_ns.push(observed.duration_since(t).as_nanos());}}
+                                for (g,t,_) in pending_enqueued.drain(..){if !paired || g>4{completion_ns.push(observed.duration_since(t).as_nanos());}}
                                 // change depth only after a fully fenced batch; hysteresis avoids oscillation
                                 if flight_depth==0 && generation>4 {
                                     if oldest>500_000 {active_depth=(active_depth/2).max(1);low_batches=0;}
@@ -11279,14 +11294,14 @@ mod tests {
                 let arm_wall_ns=arm_started.elapsed().as_nanos();
                 assert!(pending.is_empty());
                 if overlap {
-                    if flight_depth==0{assert!((1..=4).contains(&max_pending));assert_eq!(depth_counts.iter().sum::<usize>() as u64,generations-4);}
+                    if flight_depth==0 || rolling{assert!((1..=4).contains(&max_pending));assert_eq!(depth_counts.iter().sum::<usize>() as u64,generations-4);}
                     else{assert_eq!(max_pending,flight_depth);}
                     assert_eq!(completed_generation,generations);
                     batch_ns.sort_unstable();completion_ns.sort_unstable();
                     let timed=if paired{generations-4}else{generations};
                     assert_eq!(completion_ns.len() as u64,timed);
                     if adaptive {
-                        println!("PRC_HWRT_ADAPTIVE mode={mode} block={block} pos={pos} arm={arm} submissions={generations} timed={timed} depth={flight_depth} slots={slot_count} max_pending={max_pending} arm_wall_ns={arm_wall_ns} complete_p50_ns={} complete_p95_ns={} at_depth1={} at_depth2={} at_depth4={} oracle=exact",completion_ns[completion_ns.len()/2],completion_ns[(completion_ns.len()*95).div_ceil(100)-1],depth_counts[1],depth_counts[2],depth_counts[4]);
+                        println!("PRC_HWRT_ADAPTIVE mode={mode} block={block} pos={pos} arm={arm} submissions={generations} timed={timed} depth={flight_depth} slots={slot_count} max_pending={max_pending} arm_wall_ns={arm_wall_ns} complete_p50_ns={} complete_p95_ns={} at_depth1={} at_depth2={} at_depth4={} rolling_retired={rolling_retired} oracle=exact",completion_ns[completion_ns.len()/2],completion_ns[(completion_ns.len()*95).div_ceil(100)-1],depth_counts[1],depth_counts[2],depth_counts[4]);
                     }else if paired {
                         println!("PRC_HWRT_PAIRED mode={mode} block={block} pos={pos} arm={arm} submissions={generations} timed={timed} depth={flight_depth} slots={slot_count} max_pending={max_pending} arm_wall_ns={arm_wall_ns} complete_p50_ns={} complete_p95_ns={} batch_p50_ns={} batch_p95_ns={} oracle=exact",completion_ns[completion_ns.len()/2],completion_ns[(completion_ns.len()*95).div_ceil(100)-1],batch_ns[batch_ns.len()/2],batch_ns[(batch_ns.len()*95).div_ceil(100)-1]);
                     }else{println!("PRC_HWRT_OVERLAP mode={mode} block={block} pos={pos} arm={arm} submissions={generations} depth={flight_depth} max_pending={max_pending} arm_wall_ns={arm_wall_ns} batch_p50_ns={} batch_p95_ns={} oracle=exact",batch_ns[batch_ns.len()/2],batch_ns[(batch_ns.len()*95).div_ceil(100)-1]);}
