@@ -10,7 +10,7 @@ from collections import defaultdict
 UPSTREAM = "lobomfz/VIctory-xmem"
 FORK = "tommiehansen/VIctory-xmem"
 BRANCH = "prc/continuous-benchmark-coverage-20261206"
-PARKED = {402, 584, 585, 595, 618, 650}
+PARKED = {402, 584, 585, 595, 618, 650, 652}
 NATIVE = {651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 652: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
