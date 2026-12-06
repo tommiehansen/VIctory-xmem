@@ -2286,7 +2286,7 @@ fn prc_wave32_final_isa_export() {
     let output=std::env::var("VICTORY_WAVE32_EXPORT").expect("export directory");
     let output=std::path::Path::new(&output);
     std::fs::create_dir_all(output).unwrap();
-    let validator=validator::Validator::load(validator::Validator::default_path().as_deref())
+    let mut validator=validator::Validator::load(validator::Validator::default_path().as_deref())
         .expect("strict DXIL validator");
     let base=[
         0x4A04_00FF,0x0000_4000,0x3602_009F,0x3402_0282,
