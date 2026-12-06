@@ -21659,18 +21659,25 @@ mod tests {
     #[cfg(windows)]
     #[ignore="translated multi-resource geometry visibility pressure"]
     fn native_visibility_pressure_exact(){
-        native_visibility_pressure_fixture(&[8,12,16]);
+        native_visibility_pressure_fixture(&[8,12,16],false);
     }
 
     #[test]
     #[cfg(windows)]
     #[ignore="high-pressure visibility records with up to 224 guest data words"]
     fn native_visibility_spill_pressure_exact(){
-        native_visibility_pressure_fixture(&[20,24,28]);
+        native_visibility_pressure_fixture(&[20,24,28],false);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore="data-dependent iterative geometry processing, live resource values across backedge"]
+    fn native_visibility_control_flow_exact(){
+        native_visibility_pressure_fixture(&[16,20,24],true);
     }
 
     #[cfg(windows)]
-    fn native_visibility_pressure_fixture(field_counts:&[u32]){
+    fn native_visibility_pressure_fixture(field_counts:&[u32],control:bool){
         use super::super::{HostShader,host::{Host,Dispatch,Root,View,Stride},
             shader::{RECORDS_HERE,RECORDS_CHUNKS,RECORDS_SPACE,RECORD_TAG,
                 CARRY_RANGES_HERE,record_range_words}};
@@ -21688,7 +21695,7 @@ mod tests {
         for &fields in field_counts {
             let out_words=if fields<=16{16}else{32};
             let output_shift=if fields<=16{6}else{7};
-            let family=if fields<=16{"abi-visibility"}else{"abi-visibility-pressure"};
+            let family=if control{"abi-visibility-control"}else if fields<=16{"abi-visibility"}else{"abi-visibility-pressure"};
             let mut words=vec![0xBE82_0300,0xBE83_0380,0xBE84_0301,0xBE85_0380];
             for i in 0..SOURCES{
                 words.extend([0xF408_0201+(i<<8),0xFA00_0000+i*32]);
@@ -21701,14 +21708,26 @@ mod tests {
                 }
             }
             words.push(0xBF8C_0F70);
-            // XOR corresponding fields across all resources. The output
-            // depends on every load, including the last resource.
+            // In the control-flow arm all resource values remain available
+            // across a runtime-counted backedge. Each step uses a data-dependent
+            // shift, then XOR: the cross-resource reduction cannot be reassociated.
+            if control{words.push(0xBE87_0306);} // s_mov_b32 s7,s6
+            let loop_start=words.len();
             for field in 0..fields{
                 let dst=4+field;
                 for i in 1..SOURCES{
                     let src=4+i*fields+field;
+                    if control {
+                        // v_lshlrev_b32 dst,src,dst (the low five bits of src)
+                        words.push((0x1A<<25)|(dst<<17)|(dst<<9)|(256+src));
+                    }
                     words.push((0x1D<<25)|(dst<<17)|(src<<9)|(256+dst));
                 }
+            }
+            if control{
+                words.extend([0x8087_8107,0xBF07_8007]); // s7 -= 1; s_cmp_lg_u32 s7,0
+                let rel=loop_start as i32-words.len() as i32-1;
+                words.push(0xBF85_0000|u32::from(i16::try_from(rel).unwrap() as u16));
             }
             // Output rows are padded to 64 or 128 bytes.
             words.push(0x3406_0080|output_shift);
@@ -21716,7 +21735,11 @@ mod tests {
                 words.extend([0xE070_1000+field*4,0x800A_0003+((4+field)<<8)]);
             }
             words.push(S_ENDPGM);
-            let layout=||vec![root(RootType::Table,0,0),root(RootType::Table,1,1)];
+            let layout=||{
+                let mut roots=vec![root(RootType::Table,0,0),root(RootType::Table,1,1)];
+                if control{roots.push(root(RootType::Constants,6,2));}
+                roots
+            };
             let used=||{
                 let mut used:Vec<_>=(0..SOURCES).map(|i|UsedResource{
                     kind:ResourceType::Srv,root:RootType::Table,table_offset_dwords:i*8,
@@ -21742,7 +21765,8 @@ mod tests {
                 };
                 validator.validate(&mut shader.dxil).unwrap();
                 if let Some(dir)=&out{
-                    let stem=format!("{family}-{fields}-{mode}");
+                    let offset=if control{fields-16}else{fields};
+                    let stem=format!("{family}-{offset}-{mode}");
                     std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
                     std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
                 }
@@ -21754,10 +21778,18 @@ mod tests {
                         (RootType::Table,0)=>0,
                         (RootType::Table,1)=>SOURCES*32,
                         (RootType::Other(k),0) if k==super::super::USER_NATIVE_RAW_SRV=>first_view+u.dword/8,
+                        (RootType::Constants,2) if control=>3,
                         _=>panic!("unexpected visibility root {u:?}"),
                     };
                 }
-                for seed in [0x1234_5678u32,0xcafe_babe]{
+                for (seed,iterations) in [(0x1234_5678u32,3u32),(0xcafe_babe,5)]{
+                    if control{
+                        for u in &shader.user_data{
+                            if u.root==RootType::Constants&&u.slot==2{
+                                constants[u.index as usize]=iterations;
+                            }
+                        }
+                    }
                     let data:Vec<Vec<u32>>=(0..SOURCES).map(|i|(0..LANES*fields)
                         .map(|j|seed.wrapping_add(i.wrapping_mul(0x9e37_79b9))
                             .rotate_left((j+i)%32)^j.wrapping_mul(65599)).collect()).collect();
@@ -21786,13 +21818,24 @@ mod tests {
                     let mut expected=vec![0u32;(LANES*out_words) as usize];
                     for lane in 0..LANES{
                         for field in 0..fields{
-                            expected[(lane*out_words+field) as usize]=data.iter()
-                                .map(|v|v[(lane*fields+field) as usize]).fold(0,|a,b|a^b);
+                            let at=(lane*fields+field) as usize;
+                            let mut value=data[0][at];
+                            for _ in 0..if control{iterations}else{1}{
+                                for v in &data[1..]{
+                                    if control{value=value.wrapping_shl(v[at]&31);}
+                                    value^=v[at];
+                                }
+                            }
+                            expected[(lane*out_words+field) as usize]=value;
                         }
                     }
                     assert_eq!(got,vec![expected],"fields={fields} mode={mode} seed={seed}");
                 }
-                println!("DR14_VISIBILITY_EXACT fields={fields} mode={mode} lanes={LANES} resources={SOURCES}");
+                if control {
+                    println!("DR14_CONTROL_FLOW_EXACT fields={fields} mode={mode} lanes={LANES} iterations=3,5 resources={SOURCES}");
+                }else{
+                    println!("DR14_VISIBILITY_EXACT fields={fields} mode={mode} lanes={LANES} resources={SOURCES}");
+                }
             }
         }
         CARRY_RANGES_HERE.set(None);RECORDS_HERE.set(None);
