@@ -231,3 +231,32 @@ Current counts unchanged: 20 positive elapsed, 3 positive static, 7 partial, 9 h
 - #634 prioritized actual code integration on isolated prc/dr14-integrated-634-20261206: 32e16a0c48e0e17065aaa5300ec6d90e1d0d1c41 reconciles all #634 source hunks 621120b..4b35018 plus existing d7bd1ba4 physical planner fixture, preserves existing RT activity report line. CI47672438290 compiles production fixture, runs 288 WARP adaptive shape/block rows (proxy) and checks AMD refusal; pending. Physical production=true planner and actual title still blocked; #468 foundation / #429/#452 dependencies and conflict/publication gates unchanged. No public PR edits.
 - #351/#352/#601/single-clamp: retain existing qualified static/WARP evidence and physical gates; no new hardware execution or owner-branch edits. Integrated BVH exact oracle passed on f502d15, later bounds integration pending native; dynamic incidence/savings unmeasured. #313 CI47671210472 still running; keep draft, no claim of latency/pressure fix. No new PRs/public promotion. Missing hardware is BLOCKED/PENDING, never Benchmark:N/A.
 - AMD-QUALIFICATION.md updated with latest revisions, strict paired queue protocol, #634 integrated planner and new BTD switch isolation. Actual same-frame HWRT/ABI/Vulkan/ownership activation, physical ray traversal/indirect execution, nonoverlapping title critical-path measurements and +30–40 FPS remain unverified. Next: analyze strict paired/313 CI, actual title capture and physical qualification, keep unresolved negatives.
+
+
+### PRC checkpoint — DR XIV mandatory promotion reassessment
+- Resumed TL 4eeb4431dec591cfbb126e3964ba59fdc6a3fdf0; PRC 98b4e73. Authenticated tommiehansen; assessed all 29 open author drafts. Six actual Draft→Ready transitions, verified by fresh upstream listing, with PR descriptions appended to supersede historical hardware-only restrictions. #351 c3c3f663 CI47650197335 (90 ACO/15 exact WARP); #352 8dfee432 CI47654049554 (96 ACO/16 exact WARP; baseline and candidate firstlane failure under Wave4); #601 6011185e CI47632472152 (component exactness/compile and CPU accumulator gains, actual binder net unmeasured); #634 4b35018 CI47575305134/47586258133 (3456 exact arms, -7.45 to -17.92% admitted WARP wall; conflict, explicit #468 and 621120b foundation dependency, no standalone merge); #670 276f340 CI47634722685/47636089736 (18 exact render cases, WARP 45056→4608 invocations at 90% occlusion; AMD baseline early/late depth means incremental benefit unknown); #672 bc5aed05 CI47640231678 (192 exact arms, dense recording -34.44%, complete path inconclusive). All remain opt-in, no upstream merges. No hardware-only hold.
+- Remaining 23 drafts, concrete grounds (public heads):
+  - #664 ef1fd4f0: static ISA +25.21/+50.01%, VGPR 18→50.4; no dynamic net win.
+  - #653 ef184eef: physical RDNA4 staging +276% to >+2000%, software regressions.
+  - #652 8c0b33db: no saved GPU upload bytes, page total +3.24%, no reproducible net win.
+  - #650 169bd74f: persistent-worker wide +1.08% (4/8), small +9.87%; previous gains not reproduced.
+  - #648 25d0a843: WARP dispatch +4.80/+8.28%.
+  - #633 9e475bf8: no measured scratch/query benefit; only compile/admission; conflict/dependency.
+  - #630 9f1d386c: barrier-count theory only, no exact executed lane oracle or timing.
+  - #618 2bbf09d0: existing Shadow cache 64 KiB +64.83/+20.78/+3.03%, identical uploads.
+  - #617 0af94d7a: original known-container whole dispatch resource/atomic equivalence not proven; generated scan alone insufficient.
+  - #606 716f22ef: final ACO ISA identical despite corrected production activation.
+  - #604 a539786e: complete transfer +1729.4% forced WARP; no demonstrated eligible net win.
+  - #598 d92b12a8: identical final AMD ISA/hash; small WARP change not robust.
+  - #595 c726fd67: complete BLAS +0.83/+1.95%, previous mixed oracle failure unresolved and conflict.
+  - #586 f3e3a3d4: AMD ISA 97→282/147→360; possible independent visual anomalies.
+  - #585 cc602bfb: dominant +6.87%, clean +4.34%, no robust total win.
+  - #584 8103eb81: inconsistent changes -2.72/-0.69/+0.30%.
+  - #574 e622fd4b: no exact executed altered wave semantics or credible performance benchmark.
+  - #469 755d41d8: static output/write counts only; mode 1/3 CPU translation regress and no exact rendered equivalence.
+  - #408 fd5767fb: eligible parser/preflight +575–766%, no demonstrated compensating gain.
+  - #402 e4391d3a: residual +1.44/+0.85%, overlap with merged #545 and conflict.
+  - #356 283362df: pressure CPU +1697%, no established residency benefit.
+  - #313 8627a990: burst completion delay and pressure/sparse total regressions; candidate CI pending.
+  - #312 d34f1cb4: actual native path small +9.21%, sparse +2.49%, no reproducible complete benefit.
+- Integrated native CI47671794783 now passed; stricter overlap 47671960337, #634 planner 47672438290 and #313 47671210472 still running at inspection. BTD graphics 47672032648, indirect 47672270187 and copy interval 47671546199 passed. Physical title/FPS follow-up, not ready blocker. Graphics integration dry-run found conflicting pipeline and indirect hunks against combined branch; do not overwrite existing Vulkan/ABI routing. 35/30/25/10 retained.
