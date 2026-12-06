@@ -279,6 +279,16 @@ fn prc_guest_geometry_stream_replay() {
         S_OK
     );
 
+    let thin=std::env::var("PRC_REPLAY_THIN").as_deref()==Ok("1");
+    let mode=if thin{"thin"}else{"eager"};
+    let mut allocator=null;let mut queue=null;let mut fence=null;
+    if thin {
+        assert_eq!(crate::list::create_allocator(null,0,&crate::object::IUNKNOWN,&mut allocator),S_OK);
+        let desc=[0u32;4];
+        assert_eq!(crate::queue::create(null,desc.as_ptr().cast(),&crate::object::IUNKNOWN,&mut queue),S_OK);
+        assert_eq!(crate::fence::create(null,0,0,&crate::object::IUNKNOWN,&mut fence),S_OK);
+    }
+    let mut fence_value=0u64;
     let physical=std::env::var("PRC_REPLAY_AMD").as_deref()==Ok("1");
     let adapter=host.adapter_id();
     if physical { assert_eq!(u32::from_le_bytes(adapter[..4].try_into().unwrap()),0x1002); }
@@ -295,7 +305,7 @@ fn prc_guest_geometry_stream_replay() {
     let backend=if physical{"amd"}else{"warp"};
     println!("PRC_GUEST_ADAPTER backend={backend} adapter={adapter:?} driver={} timestamp_hz={frequency}",host.driver());
     for (case,tiles,pages) in [("dense_geometry",32u32,0usize),("world_streaming",8,16)] {
-        for block in 0..4 {
+        for block in 0..10 {
             let begin=std::time::Instant::now();
             let make_texture=|| {
                 let mut desc=texture(u64::from(WIDTH),WIDTH,28,1);
@@ -321,15 +331,26 @@ fn prc_guest_geometry_stream_replay() {
             let mut queries:Option<ID3D12QueryHeap>=None;
             unsafe {host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:4,NodeMask:0},&mut queries).unwrap();}
             let queries=queries.unwrap();
-            let guest=crate::list::prc_replay_eager_list(pipeline);
-            let list=crate::list::host_list(guest).expect("eager list");
+            let guest=if thin{
+                let mut guest=null;
+                assert_eq!(crate::list::create_list(null,0,0,allocator,pipeline,&crate::object::IUNKNOWN,&mut guest),S_OK);
+                assert!(crate::list::host_list(guest).is_none(),"must use normal thin front");
+                guest
+            }else{crate::list::prc_replay_eager_list(pipeline)};
+            let stamp=|index|{
+                let query=queries.clone();
+                assert!(crate::list::external(guest,Box::new(move |list,_|{
+                    unsafe{list.list.EndQuery(&query,D3D12_QUERY_TYPE_TIMESTAMP,index);}
+                    false
+                })));
+            };
             let prepare_ns=begin.elapsed().as_nanos();
             let begin=std::time::Instant::now();
             slot::<extern "system" fn(This,u32,*const This)>(guest,0x100)(guest,1,&heap);
             slot::<extern "system" fn(This,u32)>(guest,0xa0)(guest,4);
             slot::<extern "system" fn(This,u32,*const u64,i32,*const u64)>(guest,0x190)(guest,1,&handle,0,null.cast());
             slot::<extern "system" fn(This,u64,*const [f32;4],u32,*const RECT)>(guest,0x1a0)(guest,handle,&[0.;4],0,null.cast());
-            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,0);}
+            stamp(0);
             let drawn=crate::draw::drawn();
             for y in 0..tiles {
                 for x in 0..tiles {
@@ -340,15 +361,20 @@ fn prc_guest_geometry_stream_replay() {
                     slot::<extern "system" fn(This,u32,u32,u32,u32)>(guest,0x60)(guest,3,1,0,0);
                 }
             }
-            assert_eq!(crate::draw::drawn()-drawn,u64::from(tiles*tiles),"actual host draw activation");
-            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,1);}
+
+            stamp(1);
             for i in 0..pages {
                 let offset=(i*PAGE) as u64;
                 slot::<extern "system" fn(This,This,u64,This,u64,u64)>(guest,0x78)(guest,dst_buf,offset,src_buf,offset,PAGE as u64);
             }
-            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,2);}
+            stamp(2);
             slot::<extern "system" fn(This,This,This)>(guest,0x88)(guest,dest,source);
-            unsafe {list.list.EndQuery(&queries,D3D12_QUERY_TYPE_TIMESTAMP,3);}
+            stamp(3);
+            let dest_id=dest as usize;
+            let readback_copy=readback.clone();let queries_copy=queries.clone();
+            assert!(crate::list::external(guest,Box::new(move |list,_|{
+            let dest=dest_id as This;
+            let readback=readback_copy;let queries=queries_copy;
             crate::list::ensure_state(list,dest,D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
             let target=host_resource(dest).expect("copied render target");
             let mut from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::ManuallyDrop::new(Some(target.clone())),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,..Default::default()};
@@ -358,11 +384,25 @@ fn prc_guest_geometry_stream_replay() {
                 list.list.ResolveQueryData(&queries,D3D12_QUERY_TYPE_TIMESTAMP,0,4,&readback,IMAGE);
                 std::mem::ManuallyDrop::drop(&mut from.pResource);std::mem::ManuallyDrop::drop(&mut to.pResource);
             }
+            false
+            })));
             assert_eq!(slot::<extern "system" fn(This)->HRESULT>(guest,0x48)(guest),S_OK);
             let record_ns=begin.elapsed().as_nanos();
             let begin=std::time::Instant::now();
-            host.execute(&[list]);
+            if thin{
+                slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&guest);
+                fence_value+=1;
+                let signal_slot=if crate::device::newer(){0x80}else{0x70};
+                assert_eq!(slot::<extern "system" fn(This,This,u64)->HRESULT>(queue,signal_slot)(queue,fence,fence_value),S_OK);
+            }
+            let enqueue_ns=begin.elapsed().as_nanos();
+            if thin{
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
+                assert_eq!(crate::fence::completed(fence),fence_value);
+            }else{host.execute(&[crate::list::host_list(guest).unwrap()]);}
             let submit_wait_ns=begin.elapsed().as_nanos();
+            assert_eq!(crate::draw::drawn()-drawn,u64::from(tiles*tiles),"actual host draw activation");
             let mut mapped=std::ptr::null_mut();
             let (draw_ticks,copy_ticks,span_ticks)=unsafe {
                 readback.Map(0,None,Some(&mut mapped)).unwrap();
@@ -382,8 +422,9 @@ fn prc_guest_geometry_stream_replay() {
             drop(readback);drop(queries);
             let retire_ns=begin.elapsed().as_nanos();
             let ns=|ticks|u128::from(ticks)*1_000_000_000/u128::from(frequency);
-            println!("PRC_GUEST_REPLAY backend={backend} case={case} block={block} draws={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_wait_ns={submit_wait_ns} retire_ns={retire_ns} gpu_draw_ns={} gpu_copy_ns={} gpu_span_ns={} oracle=exact",tiles*tiles,pages*PAGE,ns(draw_ticks),ns(copy_ticks),ns(span_ticks));
+            println!("PRC_GUEST_REPLAY backend={backend} mode={mode} case={case} block={block} draws={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} enqueue_ns={enqueue_ns} submit_wait_ns={submit_wait_ns} retire_ns={retire_ns} gpu_draw_ns={} gpu_copy_ns={} gpu_span_ns={} oracle=exact",tiles*tiles,pages*PAGE,ns(draw_ticks),ns(copy_ticks),ns(span_ticks));
         }
     }
+    if thin{for object in [fence,queue,allocator]{slot::<Release>(object,0x10)(object);}}
     slot::<Release>(heap,0x10)(heap);slot::<Release>(pipeline,0x10)(pipeline);
 }
