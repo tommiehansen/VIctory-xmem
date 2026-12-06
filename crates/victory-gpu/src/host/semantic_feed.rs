@@ -337,10 +337,21 @@ fn dr15_submission_replay_exact() {
             if semantic {events::graphics_written(base+at,len,0);}
         }
         let announce_ns=begin.elapsed().as_nanos() as u64;
-        shadow.refresh(&list,base as u64,N as u64);
-        list.keep(&shadow.buffer);list.keep(&back);
+        if frame==0 {
+            // Warm-up only: the aside-discovered view is the sole semantic
+            // marker; do not mask it with keep() on the persistent resource.
+            let view=shadow.clone();
+            list.refreshes_coming(move || vec![(view,base as u64,(base+N) as u64)]);
+        }else{
+            shadow.refresh(&list,base as u64,N as u64);
+            list.keep(&shadow.buffer);
+        }
+        list.keep(&back);
         unsafe {list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,N as u64);}
         list.close();
+        if semantic && frame==0 {
+            assert!(list.deferred().semantic_uses);
+        }
         // Full host submission path, including real legacy refresh planning,
         // CardPlan/event preparation, queue execution and consumer fence.
         host.execute(&[&list]);
@@ -375,6 +386,10 @@ fn dr15_submission_replay_exact() {
         let median=(sample[sample.len()/2-1]+sample[sample.len()/2])/2;
         let p95=sample[(sample.len()*95).div_ceil(100)-1];
         if semantic && *kind=="clean" {assert_eq!((m[4],m[5]),(0,0));}
+        if semantic && *kind=="sparse" {
+            // One direct copy per 64-byte event, no scatter dispatch.
+            assert_eq!((m[4],m[5],m[7],m[8],m[9]),(64*m[0],m[0],64*m[0],m[0],0));
+        }
         println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
     }
