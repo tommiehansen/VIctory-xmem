@@ -116,6 +116,59 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
+
+// One interval per resident generation, grouped by its rounded-up span.
+// For a copy into [from,to), only starts in [from-span,to) can intersect.
+// Unlike a single global maximum, large arenas never widen small-buffer scans.
+#[derive(Default)]
+struct CardIntervals {
+    levels:BTreeMap<u64,BTreeMap<(u64,u64),Weak<Shadow>>>,
+}
+static CARD_INTERVALS:OnceLock<Mutex<CardIntervals>>=OnceLock::new();
+
+fn card_intervals_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_SHADOW_COPY_INDEX").as_deref()==Ok("1"))
+}
+
+impl CardIntervals {
+    fn level(len:u64)->u64 {len.max(1).checked_next_power_of_two().unwrap_or(u64::MAX)}
+
+    fn insert(&mut self,shadow:&Arc<Shadow>){
+        self.levels.entry(Self::level(shadow.len)).or_default()
+            .insert((shadow.start,shadow.id),Arc::downgrade(shadow));
+    }
+
+    fn remove(&mut self,shadow:&Shadow){
+        let level=Self::level(shadow.len);
+        if let Some(entries)=self.levels.get_mut(&level){
+            entries.remove(&(shadow.start,shadow.id));
+            if entries.is_empty(){self.levels.remove(&level);}
+        }
+    }
+
+    // Upgrade only plausible overlapping generations under the registry lock.
+    // The returned strong references are consumed after releasing that lock.
+    fn overlapping(&self,from:u64,to:u64)->Vec<Arc<Shadow>>{
+        let mut out=Vec::new();
+        if from>=to{return out;}
+        for (&span,entries) in &self.levels{
+            for (_,weak) in entries.range((from.saturating_sub(span),0)..(to,0)){
+                if let Some(shadow)=weak.upgrade(){out.push(shadow);}
+            }
+        }
+        out
+    }
+}
+
+fn carded_overlapping(from:u64,to:u64)->Vec<Arc<Shadow>>{
+    let mut out= CARD_INTERVALS.get_or_init(||Mutex::new(CardIntervals::default()))
+        .lock().unwrap_or_else(|e|e.into_inner()).overlapping(from,to);
+    // Drop non-overlapping strong references outside the index lock.
+    out.retain(|s|s.start<to && from<s.start.saturating_add(s.len));
+    out.sort_unstable_by_key(|s|s.id);
+    out
+}
 type DirtyQueue=Mutex<Vec<Weak<Shadow>>>;
 static DIRTY:DirtyQueue=Mutex::new(Vec::new());
 static DIRTY_DRAIN:Mutex<()>=Mutex::new(());
@@ -213,7 +266,10 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not.
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let copies=if card_intervals_enabled(){
+        carded_overlapping(dst as u64,(dst.saturating_add(len)) as u64)
+    }else{carded_copies()};
+    for shadow in copies {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -251,6 +307,29 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod card_tests {
     use super::joined;
+
+    #[test]
+    fn card_interval_index_keeps_overlapping_aliases_and_generations(){
+        use super::{CardIntervals,Shadow};
+        let mut index=CardIntervals::default();
+        let a=Shadow::unbacked(0,std::ptr::null_mut(),8192);
+        let b=Shadow::unbacked(4096,std::ptr::null_mut(),4096);
+        let c=Shadow::unbacked(4096,std::ptr::null_mut(),64);
+        let d=Shadow::unbacked(65536,std::ptr::null_mut(),64);
+        for s in [&a,&b,&c,&d]{index.insert(s);}
+        let matches=|index:&CardIntervals,from,to|{
+            let mut ids:Vec<_>=index.overlapping(from,to).into_iter()
+                .filter(|s|s.start<to&&from<s.start+s.len).map(|s|s.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(matches(&index,4100,4104),[a.id,b.id,c.id]);
+        assert_eq!(matches(&index,4160,4161),[a.id,b.id]);
+        assert_eq!(matches(&index,8192,8193),Vec::<u64>::new());
+        index.remove(&b);
+        assert_eq!(matches(&index,4100,4104),[a.id,c.id]);
+        assert_eq!(matches(&index,65536,65537),[d.id]);
+    }
 
     #[test]
     fn sparse_dirty_queue_drains_and_rearms_exact_ranges(){
@@ -714,6 +793,9 @@ impl Drop for Shadow {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
             return;
+        }
+        if self.card.is_some() && let Some(index)=CARD_INTERVALS.get(){
+            index.lock().unwrap_or_else(|e|e.into_inner()).remove(self);
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
@@ -1909,6 +1991,10 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     });
     let shadow = Arc::new(shadow);
     shadow.card.as_ref().unwrap().owner.set(Arc::downgrade(&shadow)).ok().expect("new card owner");
+    if card_intervals_enabled(){
+        CARD_INTERVALS.get_or_init(||Mutex::new(CardIntervals::default()))
+            .lock().unwrap_or_else(|e|e.into_inner()).insert(&shadow);
+    }
     CARDED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
