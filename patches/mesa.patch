@@ -2033,6 +2033,7 @@ index a1b9614..9269717 100644
 +
  bool vtn_handle_amd_shader_ballot_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                                const uint32_t *w, unsigned count);
+ 
 diff --git a/src/amd/compiler/aco_interface.cpp b/src/amd/compiler/aco_interface.cpp
 --- a/src/amd/compiler/aco_interface.cpp
 +++ b/src/amd/compiler/aco_interface.cpp
