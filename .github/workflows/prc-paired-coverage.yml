@@ -30,7 +30,7 @@ jobs:
   compare:
     needs: discover
     if: needs.discover.outputs.count != '0'
-    name: compare #${{ matrix.pr }} ${{ matrix.head }} ${{ matrix.base }} ${{ matrix.mode }}
+    name: compare #${{ matrix.pr }} ${{ matrix.mode }} ${{ matrix.key }}
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -57,6 +57,14 @@ jobs:
         run: |
           gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
           python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['base']['sha']==os.environ['EXPECTED_BASE'] and p['state']=='open'"
+      - name: Fetch and verify exact comparison ancestor
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git "$EXPECTED_BASE" "$EXPECTED_HEAD"
+          merge_base="$(git merge-base "$EXPECTED_BASE" "$EXPECTED_HEAD")"
+          test -n "$merge_base"
+          echo "EXPECTED_MERGE_BASE=$merge_base" >> "$GITHUB_ENV"
       - name: Provision pinned Nextgen tools for software route
         if: matrix.mode == 'software'
         shell: bash
@@ -98,6 +106,7 @@ jobs:
                   item = data.get(phase)
                   if item:
                       assert item["head_sha"] == os.environ["EXPECTED_HEAD"], "stale or changed PR head"
+                      assert item["base_sha"] == os.environ["EXPECTED_MERGE_BASE"], "unexpected comparison ancestor"
                       summary.write(f"{phase}: base {item['base_sha']}, candidate {item['head_sha']}\n\n")
               table = out / "pr-comment.md"
               if table.exists():
@@ -111,6 +120,8 @@ jobs:
               assert data["quick"]["base_sha"] == data["standard"]["base_sha"]
               assert data["standard"]["rounds"] >= 8 and data["standard"]["interleaved"] is True
               summary.write("\nGeneric workload coverage is not native activation evidence.\n")
+              coverage = data["standard"].get("coverage", {})
+              summary.write(f"Coverage classification: {coverage.get('status', 'unknown')}. A completed generic route does not satisfy a native activation or optimization-specific gate.\n")
           PY
       - name: Run existing targeted production fixture on pinned candidate
         if: matrix.mode == 'native'
@@ -143,21 +154,46 @@ jobs:
               export VICTORY_VK_COMPUTE=1 VICTORY_VK_DEVICE=0 VICTORY_VK_TEST_SOFTWARE=1
               export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
               test -f "$VK_ICD_FILENAMES"
-              cargo test --locked --release -p victory-vk --features backend paired_conversion_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
-              test "$(grep -c '^DIRECT_VK_PAIRED ' "$RUNNER_TEMP/native/paired.log")" -eq 96
+              VICTORY_VK_TEST_SOFTWARE=0 cargo test --locked -p victory-vk --features backend software_adapter_falls_back_unchanged -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/native/paired.log"
+              ;; 
+            655)
+              export VICTORY_D3D12_WARP=1
+              for enabled in 0 1; do
+                VICTORY_LINEAR_TEXTURE_STREAM=$enabled cargo test --locked -p victory-gpu --features diagnostics --lib linear_stream_production_refresh_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/production-$enabled.log"
+                test "$(grep -c 'LINEAR_PRODUCTION pass=' "$RUNNER_TEMP/native/production-$enabled.log")" -eq 6
+                grep -q 'LINEAR_PRODUCTION_FAULT enabled=' "$RUNNER_TEMP/native/production-$enabled.log"
+              done
+              ;;
+            656)
+              export VICTORY_NGG_EXPORT="$(cygpath -w "$RUNNER_TEMP/native/export")"
+              cargo test --locked -p victory-shader --lib mesh_lane_count_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'MESH_LANE_COUNT_RENDER_EXACT case=' "$RUNNER_TEMP/native/paired.log")" -eq 3
+              test "$(grep -c 'MESH_LANE_COUNT_EXTENDED_EXACT case=' "$RUNNER_TEMP/native/paired.log")" -eq 4
+              test "$(grep -c 'MESH_LANE_COUNT_REJECT_EXACT wave64=' "$RUNNER_TEMP/native/paired.log")" -eq 2
               ;;
             *) exit 2 ;;
           esac
-          printf 'Pinned native fixture: PR #%s head %s; raw paired samples retained. No physical GPU claim.\n' "$PR_NUMBER" "$EXPECTED_HEAD" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Pinned native fixture: PR #%s head %s; raw evidence retained. Targeted correctness and timing are separate; no physical GPU claim.\n' "$PR_NUMBER" "$EXPECTED_HEAD" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify author, head and base are still current
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr-after.json"
+          python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr-after.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['base']['sha']==os.environ['EXPECTED_BASE'] and p['state']=='open', 'stale revision: rediscover'"
       - name: Retain raw comparison evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-${{ matrix.pr }}-${{ matrix.head }}-${{ matrix.mode }}
+          name: pr-${{ matrix.pr }}-${{ matrix.head }}-${{ matrix.base }}-${{ matrix.mode }}
           path: |
             ${{ runner.temp }}/pr-comparison/
             ${{ runner.temp }}/pr-nextgen/
             ${{ runner.temp }}/native/
+            ${{ runner.temp }}/pr.json
+            ${{ runner.temp }}/pr-after.json
           if-no-files-found: warn
   routing-regressions:
     runs-on: ubuntu-latest
@@ -167,3 +203,4 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-benchmark-suite --lib native_xmem_mapping_paths_select_mapping_without_claiming_activation
+      - run: python tools/benchmark-suite/portable-gpu/test_continuous_pr.py
