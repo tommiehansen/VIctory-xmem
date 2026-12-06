@@ -67,6 +67,27 @@ jobs:
           test "$(grep -h 'VK_CAPTURE_EXACT replay=' pack-fixture/evidence/*.log | wc -l)" = 6
           if bash tools/qualify-vk-capture-set.sh domain.spv duplicate-fixture replay-fixture/00000.vk-capture replay-fixture/00000.vk-capture; then exit 1; fi
           test ! -e duplicate-fixture
+          # Exercise the widened production ABI with eight genuinely used buffers.
+          glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/domain-eight.comp -o domain-eight.spv
+          spirv-val --target-env vulkan1.1 domain-eight.spv
+          python3 - <<'PY'
+          import struct,pathlib,functools,operator
+          p=pathlib.Path('replay-fixture')
+          rows=[[(i*65599+j*8191)^((j+1)*0x1020304) for i in range(64)] for j in range(7)]
+          manifest=['victory-vk-capture-v1','0'*64,'groups 1 1 1','root 00000040 00000007']
+          for j,row in enumerate(rows):
+              address=f'{(j+1)*4096:x}'
+              blob=struct.pack('<64I',*row)
+              manifest.append(f'srv {j+1} 256 {address}')
+              for tag in ['pre','post']:
+                  (p/f'00002-{tag}-{address}-100.bin').write_bytes(blob)
+          manifest.append('uav 8 256 8000')
+          (p/'00002.vk-capture').write_text('\n'.join(manifest)+'\n')
+          (p/'00002-pre-8000-100.bin').write_bytes(bytes(256))
+          (p/'00002-post-8000-100.bin').write_bytes(struct.pack('<64I',*(functools.reduce(operator.xor,col,7) for col in zip(*rows))))
+          PY
+          VICTORY_VK_CAPTURE_MANIFEST="$PWD/replay-fixture/00002.vk-capture" VICTORY_VK_CAPTURE_SPV="$PWD/domain-eight.spv" cargo test --locked -p victory-vk --features backend captured_raw_dispatch_exact -- --ignored --nocapture --test-threads=1 | tee replay-eight.log
+          test "$(grep -c 'VK_CAPTURE_EXACT replay=.* buffers=8' replay-eight.log)" = 3
           echo 'block,arm,mode,ns,output_bytes' > borrowed.csv
           grep 'VK_BORROWED_EXACT block=' domain.log | sed -E 's/.*VK_BORROWED_EXACT block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) output_bytes=([0-9]+).*/\1,\2,\3,\4,\5/' >> borrowed.csv
           echo 'block,arm,mode,ns,output_bytes' > domain-bda.csv

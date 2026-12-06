@@ -384,6 +384,8 @@ struct State {
     budget_retry_frame:u64,
     budget_deferrals:u64,
     live_bytes: u64,
+    release_epoch_locks: u64,
+    release_epoch_retired: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -578,6 +580,7 @@ impl State {
             // recycle this generation on a guessed date; the cap still holds.
             self.alias_quarantine_bytes += u64::from(copy.units)*UNIT as u64;
         } else {
+            if batch_epoch.is_some() { self.release_epoch_retired+=1; }
             self.resting.push_back(Resting {
                 frame:crate::frame::current(),when:Instant::now(),
                 region:copy.region,first:copy.first,units:copy.units,
@@ -603,8 +606,16 @@ impl State {
             .filter(|(_, end)| **end > a)
             .map(|(&(_, object), _)| object)
             .collect();
-        for object in hit {
-            self.end_at(object,epoch);
+        // A single chunk may invalidate several copies. Share the same
+        // recording epoch just as for a multi-chunk map release.
+        if epoch.is_none() && hit.len()>1 && fence_retire() {
+            let active=recordings();
+            self.release_epoch_locks+=1;
+            let epoch=active.next;
+            for object in hit { self.end_at(object,Some(epoch)); }
+            drop(active);
+        } else {
+            for object in hit { self.end_at(object,epoch); }
         }
     }
 
@@ -615,6 +626,7 @@ impl State {
         debug_assert!(fence_retire());
         let active=recordings();
         let epoch=active.next;
+        self.release_epoch_locks+=1;
         for &(a,b) in ranges {
             self.end_meeting_at(a,b,Some(epoch));
         }
@@ -796,17 +808,19 @@ extern "system" fn map_released(manager: usize, map: usize) -> u64 {
         unsafe {
             let (virtual_, physical) = (get::<u8>(map) as usize, get::<u8>(map + 1) as usize);
             if fence_retire() && (2..=32).contains(&physical) {
-                let mut ranges=Vec::with_capacity(physical);
+                let mut ranges=[(0usize,0usize);32];
+                let mut count=0;
                 for i in virtual_..virtual_+physical {
                     let chunk=map+16+24*i;
                     let len=get::<usize>(chunk+16);
                     if len!=0 && let Some(a)=window_offset(get::<usize>(chunk+8))
                         && let Some(b)=a.checked_add(len) {
-                        ranges.push((a,b));
+                        ranges[count]=(a,b);
+                        count+=1;
                     }
                 }
-                if !ranges.is_empty() && let Some(s)=state().as_mut(){
-                    s.end_meeting_batch(&ranges);
+                if count!=0 && let Some(s)=state().as_mut(){
+                    s.end_meeting_batch(&ranges[..count]);
                 }
             } else {
                 for i in virtual_..virtual_ + physical {
@@ -1024,11 +1038,11 @@ pub(crate) fn line() {
             )
         });
     let active_recordings=recordings().active.len();
-    let (alias_quarantine_mb,retired_bytes,budget_deferrals,budget_retry_frame)=state().as_ref()
-        .map_or((0,0,0,0),|s|(
+    let (alias_quarantine_mb,retired_bytes,budget_deferrals,budget_retry_frame,release_epoch_locks,release_epoch_retired)=state().as_ref()
+        .map_or((0,0,0,0,0,0),|s|(
             s.alias_quarantine_bytes>>20,
             s.resting.iter().map(|r|u64::from(r.units)*UNIT as u64).sum::<u64>(),
-            s.budget_deferrals,s.budget_retry_frame
+            s.budget_deferrals,s.budget_retry_frame,s.release_epoch_locks,s.release_epoch_retired
         ));
     let s = |i: usize| STATS[i].load(Relaxed);
     tracing::info!(
@@ -1046,6 +1060,8 @@ pub(crate) fn line() {
         retired_bytes,
         budget_deferrals,
         budget_retry_frame,
+        release_epoch_locks,
+        release_epoch_retired,
         free_mb = free_units * UNIT as u64 >> 20,
         largest_free_kb = u64::from(largest_units) * UNIT as u64 >> 10,
         refused_room = s(NO_ROOM),
@@ -1126,6 +1142,8 @@ mod tests {
             ALIVE.fetch_add(1,Relaxed);
         }
         state.end_meeting_batch(&[(0,2048),(1024,4096),(4096,4352)]);
+        assert_eq!(state.release_epoch_locks,1);
+        assert_eq!(state.release_epoch_retired,2);
         assert!(state.by_object.is_empty() && state.by_offset.is_empty());
         assert_eq!(state.live_bytes,0);
         assert_eq!(state.alias_quarantine_bytes,UNIT as u64);
@@ -1147,6 +1165,31 @@ mod tests {
         settle(&mut state);
         assert_eq!(state.room(16),Some((0,0)),"actual reset after fence permits reuse");
         println!("GEOMETRY_OWNER_REPLAY_EXACT replays=2 bytes=4096");
+        // Re-record a real reader over the same reclaimed allocations.
+        unsafe{list.list.CopyBufferRegion(&back,0,&source,0,4096);}
+        list.close();
+        for (object,first) in [(4usize,0u32),(5,8)] {
+            let offset=first as usize*UNIT;
+            let len=8*UNIT;
+            state.by_offset.insert((offset,object),offset+len);
+            state.by_object.insert(object,Held{region:0,first,units:8,offset,len,aliased:false});
+            state.live_bytes+=len as u64;
+            ALIVE.fetch_add(1,Relaxed);
+        }
+        state.end_meeting(0,3072);
+        assert_eq!(state.release_epoch_locks,2);
+        assert_eq!(state.release_epoch_retired,4);
+        assert_eq!(state.resting.len(),2);
+        settle(&mut state);
+        assert!(state.room(16).is_none());
+        host.execute(&[&list]);
+        assert!(unsafe{std::slice::from_raw_parts(dst,4096)}.iter().all(|&b|b==0x39));
+        settle(&mut state);
+        assert!(state.room(16).is_none());
+        list.reset();
+        settle(&mut state);
+        assert_eq!(state.room(16),Some((0,0)));
+        println!("GEOMETRY_OWNER_CHUNK_EPOCH_EXACT locks=1 retired=2 replays=1 bytes=4096");
     }
 
     #[test]
