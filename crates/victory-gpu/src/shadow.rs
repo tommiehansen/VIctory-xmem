@@ -118,6 +118,7 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 static CARDED: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
 type DirtyQueue=Mutex<Vec<Weak<Shadow>>>;
 static DIRTY:DirtyQueue=Mutex::new(Vec::new());
+static DIRTY_DRAIN:Mutex<()>=Mutex::new(());
 
 fn dirty_queue_enabled()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
@@ -167,7 +168,10 @@ pub(crate) fn card_stats() -> [u64; 4] {
 /// they touch. The ranges are taken: the caller copies them to the card's
 /// side (`Host::card_before`).
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    if dirty_queue_enabled(){return card_dirty_queued(&DIRTY);}
+    if dirty_queue_enabled(){
+        let _drain=DIRTY_DRAIN.lock().unwrap_or_else(|e|e.into_inner());
+        return card_dirty_queued(&DIRTY);
+    }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {

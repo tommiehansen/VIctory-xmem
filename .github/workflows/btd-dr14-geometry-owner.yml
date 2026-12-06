@@ -11,6 +11,7 @@ jobs:
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --lib geometry_card::tests -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib shadow::card_tests -- --nocapture --test-threads=1
       - name: Actual replayable recording retains geometry arena generation
         shell: bash
         env:
