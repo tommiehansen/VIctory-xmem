@@ -31,9 +31,9 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Permanent ledger PHASES-8-10.md (this branch); PR-COMPLETION.md and PERFORMANCE-QUALIFICATION.md (tracking/pr-completion).
  
 ## PRC 50/40/10 — next
-- Frame 50%: #710/#712 delivered. Upload lifetime fixed, singleton +3.55% remains. Snapshot 8094629 CI47707479241 passed, 8MiB sparse +1.75%, others -15..-62%; fix. Qualify direct texture f7390cd, shadow 7cff984, card span 9c217cc, readback e04a849. AMD UM parked.
-- ABI/shader 40%: root batching 3adb4fd CI47707749136 passed, singleton +2.97%, widths4/16 -35.86/-60.64%; fix. Mutation 3f959d0 improved continuous -27..-80%, isolate HostRootState prerequisite. Projection +3.27..7.15% continuous; fix. Root tables actual elapsed; qualify state runs bf17589, precise roots 2681f18, single pipeline 6906a6e, streamed roots 0734079. No HWRT.
-- Delivery 10%: #710/#712 Ready/mergeable; 110 author PRs checked opening headings/separator, zero deviations. Follow PR-FORMAT.md; no repeat audit. Publish independent qualified mechanisms. PRC resume 8ad216d. DR XV/#313/HWRT exclusive.
+- Frame 50%: Upload 3c6fd35 CI47710044046 passed tests; 1/2/32 +4.68/+0.43/-93.19%; fix singleton. Snapshot 8094629 8MiB sparse +1.75%; correction blocked/no commit; respect tool restrictions. Qualify shadow 7cff984/card span 9c217cc; direct texture f7390cd/readback e04a849 need minimal placement dependencies. Adjacent upload 68824cb handed off. AMD UM parked.
+- ABI/shader 40%: root batching 0fa1eff CI47710048708 tests passed, widths1/4/16 +8.75/-37.96/-61.18%; fix or narrow. Mutation 3f959d0 isolate HostRootState; projection continuous +3.27..7.15%; root tables elapsed needed. Qualify state runs bf17589, precise roots 2681f18, single pipeline 6906a6e, streamed roots 0734079, color targets 8c9e7e5.
+- Delivery 10%: #710/#712 delivered. Finish independent candidates before expanding queue. No redundant CI; preserve negatives, actual tests and PR-FORMAT.md. Resume f9f365e. HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
 - 63af226: prior handoffs complete. Color targets 8c9e7e5 CI47709769142 and adjacent upload 68824cb CI47710115793 PASS, actual targeted tests verified; hand off. 80/15/5 not timed; unused shader to ABI. HWRT/DR XV/#313 excluded.
