@@ -231,7 +231,8 @@ fn wide_smem_guest_directory_semantic_exact() {
     for (name,addr,count,shift) in cases {
         let mut words=vec![
             0xBE85_0380u32,0xF408_0202,0xFA00_0000, // UAV at s[8:11]
-            0xBE86_03FF,addr,0xBE87_0384, // guest address in s[6:7]
+            0x8F06_9003, // s6=s3<<16, dynamic page-aligned base
+            0x8006_FF06,addr,0xBE87_0384, // add low offset, high=4
         ];
         if shift==1 { words.push(0x8F02_8400); } // s2=s0<<4
         if shift==2 { words.extend([0x7E04_0500,0x8F02_8402]); } // first lane
@@ -275,8 +276,8 @@ fn wide_smem_guest_directory_semantic_exact() {
             expected.extend(std::iter::repeat_n(value,32));
         }
         for enabled in [false,true] {
-            TEST_UNIFORM_GUEST_LOADS.set(Some(enabled));
-            TEST_CLUSTER_GUEST_LOADS.set(Some(enabled));
+            TEST_UNIFORM_GUEST_LOADS.set(Some(enabled && shift!=0));
+            TEST_CLUSTER_GUEST_LOADS.set(Some(enabled && shift==0));
             let l=lower::lower(&lower::Parts{native:&native,p:&p,st:&st,res:&res,io:&io,inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0});
             TEST_UNIFORM_GUEST_LOADS.set(None);
             TEST_CLUSTER_GUEST_LOADS.set(None);
@@ -325,7 +326,10 @@ fn wide_smem_guest_directory_semantic_exact() {
         if shift==1 || (count>4 && effective%65536+count*4<=65536) {
             assert!(handles[1]<handles[0],"{name}: expected activation {handles:?}");
         }
-        if shift==2 { assert_eq!(handles[0],handles[1],"{name}: fallback"); assert_eq!(binaries[0],binaries[1]); }
+        if shift==2 || (count>4 && effective%65536+count*4>65536) {
+            assert_eq!(handles[0],handles[1],"{name}: fallback");
+            assert_eq!(binaries[0],binaries[1]);
+        }
     }
     assert_eq!(completed,18);
 }
