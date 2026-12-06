@@ -1,18 +1,21 @@
 # Active checkpoint — DR XIV (2026-12-06)
-This is the bounded live resume entrypoint for TL, BTD, PRC and #313 Dev. Permanent ledgers remain authoritative history; do not delete, truncate or replace them. Use this file first, then inspect only relevant ranges/new deltas of the registers. TL maintains this file; other roles keep their own checkpoints. Preserve the #313 ownership directive below. If newer commits exist, reconcile their deltas first.
+Live resume entrypoint for TL, BTD, PRC and #313 Dev. Permanent ledgers are authoritative; never delete/truncate/replace. Read this first, then relevant deltas. TL maintains this file; other roles keep own checkpoints. Preserve exclusive ownership directives; reconcile newer commits.
  
 ## Mandatory promotion policy — effective 2026-12-06
 Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay is follow-up validation, not a Draft-to-Ready blocker. Promote when relevant correctness/regression CI passes, scoped benchmarks credibly improve target work, activation/fallback verified where possible, no actionable correctness issue/significant known regression, mergeable OR explicit dependency order, and limitations documented. CPU/WARP/software Vulkan/final ACO accepted within scope; no unmeasured FPS claims. Draft only for actionable issues, insufficient available evidence, regressions or incomplete implementation. No repeated equivalent CI solely for missing hardware. Ready != merge/default-on; opt-in may remain. Every PR needs benchmark or justified N/A; missing hardware/evidence is not N/A.
 **PRC reassessed all 29 drafts and promoted #351/#352/#601/#634/#670/#672/#469 (TL verified). Continue resolving actionable issues in the remaining 22 drafts and promptly promote qualifying PRs, including new ones. TL authorizes actual promotion of qualifying author-owned PRs. Verify head/ownership, coordinate other owners, document evidence/limitations, status and concrete reasons for remaining drafts.** No upstream merge/force push. BTD hands off without waiting for physical AMD; preserve 80/15/5 and 50/35/15; PRC 35/30/25/10 retained; ongoing promotion whenever eligible. Full policy: TL ledger ca604c98, PR-COMPLETION.md abe10267, PERFORMANCE-QUALIFICATION.md 71d7c9f8.
 
+## Exclusive DR XV ownership — user directive
+[DR XV Dev](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-XV-SEMANTIC-MEMORY.md) exclusively owns semantic event-driven memory replacement, CI and one upstream PR on `dev/dr15-semantic-*`. TL/BTD/PRC: read-only coordination/pinned handoffs; no edits, CI, promotion or competing HeapFeed/registry. Existing DR XIV allocations/scoped candidates continue; no premature supersession. #313 remains separate.
+
 ## Exclusive #313 ownership — user directive
 #313 Dev owns #313 exclusively (100% allocation, no other PRs): production, CI, qualification and delivery. TL/BTD/PRC must not edit #313 or its branches, launch its CI, or promote it; read-only coordination/handoff only. Dev uses isolated dev/313-* branches, reuses pinned PRC evidence, and keeps independent checkpoints. No shared branch/ledger edits or upstream merge/force push.
 
 ## Mandatory benchmark presentation
-All comparative results in PRs/reports/handoffs: Markdown tables (metric, baseline, candidate, absolute and % change, units); single metric may use a short structured list. Separate counts/bytes, timings, compiler stats and FPS; label paired vs pooled statistics, show regressions and scope. CI/commits/limits below; commands in fenced code blocks. BTD authors readable handoffs/PRs; PRC reformats existing open PRs, #633 first, preserves evidence, no reruns solely for formatting. #313 Dev exclusive. Full standard: ledger c701dda6.
+Comparative PR/report/handoff results: Markdown tables (metric, baseline, candidate, absolute/% change, units); single metric may use structured list. Separate counts/bytes, timings, compiler stats, FPS; label paired vs pooled, show regressions/scope. Link CI/commits/limits, fence commands. BTD authors readable handoffs; PRC reformats open PRs, #633 first; preserve evidence, no formatting-only reruns. Full standard: ledger c701dda6.
 
 ## Context discipline (all roles)
-- Fetch ledger/log content inside Code Mode, filter/aggregate there, emit only compact summaries, relevant source ranges and exact errors. Never emit entire register or raw CI logs into chat. Fetch full content internally for SHA-guarded append if needed, without printing it. Read relevant historical evidence on demand; no need to re-ingest unchanged history.
+- Filter ledgers/logs inside Code Mode; emit compact summaries, relevant ranges and exact errors only. Fetch full content internally for SHA-guarded appends; read historical evidence on demand.
 - Keep active checkpoint <= 8 KiB; retain all branch SHAs, run IDs and negative evidence in permanent history. Checkpoint before context exhaustion; new chats resume from this file + latest own checkpoint/role. Report <= 250 words per cycle unless user requests detail. Continue work during CI, no repetitive unchanged reruns.
 - All existing DR XIV scope, ownership, semantic gates and revised review policy and 33 tracks remain in force. TL verifies/coordinates; BTD 100% breakthrough; PRC 100% qualification/delivery. No unauthorized source edits, force pushes, upstream merges or duplicate unqualified PRs. Exact outputs, paired warmed measurements, explicit activation/fallback, same baseline, no additive component FPS. Target RX9070XT 1440p RT / RX9060XT 1080p RT native 60+; no FG/upscaling/quality reduction; no physical title FPS verified.
  
@@ -20,7 +23,6 @@ All comparative results in PRs/reports/handoffs: Markdown tables (metric, baseli
 - [Permanent ledger](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md)
 - [PR-COMPLETION](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md)
 - [PERFORMANCE-QUALIFICATION](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PERFORMANCE-QUALIFICATION.md)
-- Latest TL promotion policy ca604c98a81bab268133ac52f2a60d6325c11969; prior execution checkpoints retained in ledgers.
  
 ## PRC 35/30/25/10 — next
 - Frame replay 35%: eager/thin CI47662997157/47663980778 passed WARP; not paired proof. Build ONE normal-path HWRT+ABI+ownership workload, baseline/combined/isolation, GPU timestamps and complete critical path; reuse existing capture interface. AMD package is follow-up.
