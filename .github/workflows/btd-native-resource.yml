@@ -47,6 +47,9 @@ jobs:
           for opcode in 0x22 0x24 0x27 0x37 0x44 0xe; do
             test "$(grep -c "DR14_ABI_SAMPLE_EXACT opcode=$opcode " abi-sample.log)" = 6
           done
+          VICTORY_NATIVE_TEXTURE_SAMPLES=1 VICTORY_NATIVE_TEXTURE_QUERIES=1 VICTORY_NATIVE_ENTRY_HANDLES=1 cargo test --locked -p victory-shader --lib native_texture_sample_ -- --ignored --nocapture --test-threads=1 | tee abi-entry-sample.log
+          test "$(grep -c DR14_ABI_SAMPLE_EXACT abi-entry-sample.log)" = 36
+          VICTORY_NATIVE_ENTRY_HANDLES=1 cargo test --locked -p victory-shader --lib native_visibility_control_flow_exact -- --ignored --nocapture --test-threads=1 | tee abi-entry-control.log
           cargo test --locked -p victory-shader --lib native_inline_bvh_empty_and_mixed_width_matches_reference -- --nocapture --test-threads=1 | tee abi-bvh.log
           grep -q DR14_INLINE_BVH_EXACT abi-bvh.log
           VICTORY_BVH_STREAM_BOXES=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee abi-bvh-stream.log
@@ -79,6 +82,8 @@ jobs:
             abi-dynamic-cbv.log
             abi-texture.log
             abi-sample.log
+            abi-entry-sample.log
+            abi-entry-control.log
             abi-bvh.log
             abi-bvh-stream.log
             abi-bvh-vector.log

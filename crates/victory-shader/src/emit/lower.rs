@@ -12445,6 +12445,17 @@ impl<'a> Lower<'a> {
         Some((root.slot, word))
     }
 
+    // A native binding is a pinned, uniform host slot for the whole
+    // draw/dispatch. Unlike a guest heap load it cannot change in a
+    // shader loop. Optionally materialize it once in the entry block,
+    // instead of repeating handle construction on divergent/backedge paths.
+    fn native_handle_block(&self)->usize{
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        if *ON.get_or_init(||std::env::var("VICTORY_NATIVE_ENTRY_HANDLES").as_deref()==Ok("1")){
+            self.s.entry
+        }else{self.cur}
+    }
+
     fn handle(
         &mut self,
         site: Site,
@@ -12457,20 +12468,22 @@ impl<'a> Lower<'a> {
                 if !sampler && *first == 0 && props == (11, 0)
                     && let Some((slot, word)) = self.native_fixed_descriptor(*load)
                 {
-                    let key = (self.cur, *load, *first, sampler, props);
+                    let block=self.native_handle_block();
+                    let key = (block, *load, *first, sampler, props);
                     if let Some(&h) = self.handles.get(&key) { return Ok(h); }
                     let index = self.host_word(RootType::Other(super::USER_NATIVE_RAW_SRV), slot, word);
-                    let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
+                    let h = self.s.heap_handle_at(block, index, false, false, props, true);
                     self.handles.insert(key, h);
                     return Ok(h);
                 }
                 if !sampler && *first==0 && props==(11,0)
                     && let Some((slot,proof))=self.native_dynamic_cbv_descriptor(*load)
                 {
-                    let key=(self.cur,*load,*first,sampler,props);
+                    let block=self.native_handle_block();
+                    let key=(block,*load,*first,sampler,props);
                     if let Some(&h)=self.handles.get(&key){return Ok(h);}
                     let index=self.host_word(RootType::Other(super::USER_NATIVE_DYNAMIC_CBV),slot,proof);
-                    let h=self.s.heap_handle_at(self.cur,index,false,false,props,true);
+                    let h=self.s.heap_handle_at(block,index,false,false,props,true);
                     self.handles.insert(key,h);
                     return Ok(h);
                 }
@@ -12478,10 +12491,11 @@ impl<'a> Lower<'a> {
                     && props.0 & 0xF000 == 0
                     && let Some((slot, word)) = self.native_texture_descriptor(*load)
                 {
-                    let key = (self.cur, *load, *first, sampler, props);
+                    let block=self.native_handle_block();
+                    let key = (block, *load, *first, sampler, props);
                     if let Some(&h) = self.handles.get(&key) { return Ok(h); }
                     let index = self.host_word(RootType::Other(super::USER_NATIVE_TEXTURE_SRV), slot, word);
-                    let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
+                    let h = self.s.heap_handle_at(block, index, false, false, props, true);
                     self.handles.insert(key, h);
                     return Ok(h);
                 }
