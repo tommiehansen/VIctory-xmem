@@ -4700,7 +4700,7 @@ mod tests {
                 null,
                 &PROPERTIES,
                 0,
-                &buffer(1024),
+                &buffer(2048),
                 0,
                 null.cast(),
                 iid,
@@ -4709,8 +4709,8 @@ mod tests {
             S_OK
         );
         let (data, _) = buffer_bytes(source).unwrap();
-        // SAFETY: the buffer holds 1024 bytes.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
+        // SAFETY: the buffer holds 2048 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, 2048) };
         for (i, b) in bytes.iter_mut().enumerate() {
             *b = (i % 251) as u8;
         }
@@ -4775,6 +4775,12 @@ mod tests {
         type Copy =
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+        let from_second = Location {
+            resource: source,
+            kind: 1,
+            footprint: PlacedFootprint { offset: 1024, ..rows },
+        };
+        slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_second, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
 
@@ -4862,7 +4868,7 @@ mod tests {
         };
         for row in 0..4 {
             let at = row * 256;
-            assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+            assert_eq!(read[at..at + 16], bytes[1024 + at..1024 + at + 16], "row {row}");
         }
     }
 
