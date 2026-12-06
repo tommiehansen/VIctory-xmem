@@ -31,9 +31,9 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Permanent ledger PHASES-8-10.md (this branch); PR-COMPLETION.md and PERFORMANCE-QUALIFICATION.md (tracking/pr-completion).
  
 ## PR 50/40/10 — next
-- Frame 50%: P0 #608 still Ready; return Draft and diagnose/fix now. P1 #356 actual pressure telemetry, no AMD UM reopening. Card Fill 39c3310 CI47714699393 passes tests, disjoint32 +2.44%; fix/park, actual card gate. Card Span CI47715011232 pending. Direct Regions placement, Snapshot connector block remain. Adjacent reuse parked.
-- ABI/shader 40%: Mutation 7adee5f CI47714509743 exact dispatch/readback PASS; unchanged/mutated/mixed/nonadmitted -70.27/+2.84/-25.69/-6.88%; fix mutation regression. #574 CI47714971246 E0596 validator not mutable, ACO skipped; fix export and qualify 3 modes. Census eee1d5d and #467 9d76dc7 handed off. Root batching/color parked; Native Projection, Root Table elapsed, #582 mappings, ordinary depth, Shadow Input d93a89b remain.
-- Delivery 10%: #717 verified; no repeated qualification. #586 document external evidence, Draft. #574 update existing PR and notify Milkhaus-tech only after verified benefit. External follow-ups ledger dd949b8. Resume 0d7d819. PR-FORMAT.md; HWRT/DR XV/#313 excluded.
+- Frame 50%: #608 Draft/body verified, census ced8194 PASS; diagnose/fix. #356 protocol 2c3fcae ready; send tester instructions, Draft. Card Fill 03ff2ab disjoint32 +0.48%,6/12; Card Span actual card SKIP. Obtain meaningful activation, no equivalent reruns. Direct Readback 17a22ac helper PASS; actual path/fallback gate. Direct Texture closure; Snapshot block respected, AMD UM parked.
+- ABI/shader 40%: Mutation 9cb04d3 CI47717100133 pending; fix mutation/nonadmitted overhead. #574 CI47716041976 12 exports PASS, ACO pending; census integrated. #582 real pool SKIP; mixed mapped-view oracle, exact-head evidence. #467 corpus, Native Projection, Root Table, Shadow Input/remaining handoffs. Root/Color/Adjacent parked.
+- Delivery 10%: #608/#586 Draft, #717 delivered. #574 update/notify Milkhaus-tech only after benefit. Deliver qualified independent work; hardware absence alone not blocker, SKIP not evidence. Resume 7e8b222. PR-FORMAT.md; HWRT/DR XV/#313 excluded.
 
 ## Dev 50/35/15 — next
 - e420b46: #574 census, Shadow Input d93a89b and #467 census 9d76dc7 handed off. Placed snapshot fd3c251 CI47716132878 PASS exact-range helper only; real submission oracle before handoff. 80/15/5; HWRT/DR XV/#313 excluded.
