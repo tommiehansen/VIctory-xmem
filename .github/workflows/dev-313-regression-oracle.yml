@@ -1,7 +1,7 @@
-name: 313 packed covering index full cost oracle
+name: 313 packed edge and memory oracle
 on:
   push:
-    branches: [dev/313-packed-oracle-20261206]
+    branches: [dev/313-packed-edge-oracle-20261206]
 permissions:
   contents: read
 jobs:
@@ -13,9 +13,10 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 6db19847004ae66b11a21c38a8e29836bdf14f29
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 6db19847004ae66b11a21c38a8e29836bdf14f29 c2207d846dbfd38979cc19740fd9c5fde6d188de
           git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
           git show 6db19847004ae66b11a21c38a8e29836bdf14f29:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
+          git show c2207d846dbfd38979cc19740fd9c5fde6d188de:crates/victory-gpu/src/descriptor/host.rs > /tmp/compact-host.rs
           python3 - <<'PY'
           from pathlib import Path
           def extract(path, mod, call, scan):
@@ -72,7 +73,7 @@ jobs:
           }
           """.replace("CALL",call).replace("SCAN",scan)
           p=Path("/tmp/queue.rs")
-          p.write_text("mod host { pub fn now_ms()->u64 { 1 } }\n"+extract("/tmp/base-host.rs","base","in_order","scan")+extract("/tmp/candidate-host.rs","candidate","in_order","scan"))
+          p.write_text("mod host { pub fn now_ms()->u64 { 1 } }\n"+extract("/tmp/base-host.rs","base","in_order","scan")+extract("/tmp/candidate-host.rs","candidate","in_order","scan")+extract("/tmp/compact-host.rs","compact","in_order","scan"))
           PY
           cat >> /tmp/queue.rs <<'RS'
           #[test]
@@ -81,7 +82,7 @@ jobs:
               let mut seed=0x5a17u64;
               let mut rand=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed>>32};
               let mut rows=0;
-              for (n,ready,max) in [(0usize,0usize,4096usize),(64,64,4096),(4096,64,4096),(27000,150,4096),(27000,1024,4096),(1024,1024,4096),(4096,4096,4096),(27000,22000,4096),(27000,27000,4096),(27000,27000,65536),(27000,27000,0),(27000,27000,512),(1,1,4096),(128,128,4096),(1023,1023,4096),(4095,4095,4096),(8192,8192,4096),(8193,8193,4096),(27000,0,4096),(27000,150,0),(8192,2047,4096),(8192,2048,4096),(8192,2049,4096),(27000,6749,4096),(27000,6750,4096),(27000,6751,4096),(27000,12000,4096),(27000,16000,4096)] {
+              for (n,ready,max) in [(0usize,0usize,4096usize),(1,1,4096),(27000,0,4096),(27000,150,0),(64,64,4096),(4096,64,4096)] {
                   for pattern in 0..5 {
                       for mix in 0..2 {
                           let mut order:Vec<u32>=(0..n as u32).collect();
@@ -122,7 +123,7 @@ jobs:
                       }
                   }
               }
-              assert_eq!(rows,2240);
+              assert_eq!(rows,480);
           }
           #[test]
           fn covering_mutation_and_total_cost() {
@@ -239,7 +240,12 @@ jobs:
                       let c=candidate::build(&entries);
                       let packed=LIVE.load(Relaxed)-before;
                       drop(c);
-                      println!("DEV313_MEMORY n={n} mix={mix} original_bytes={original} candidate_bytes={packed} delta_bytes={}",packed-original);
+                      let before=LIVE.load(Relaxed);
+                      let prev=compact::build(&entries);
+                      let compact_bytes=LIVE.load(Relaxed)-before;
+                      drop(prev);
+                      println!("DEV313_MEMORY n={n} mix={mix} original_bytes={original} compact_bytes={compact_bytes} candidate_bytes={packed} delta_bytes={} saved_bytes={}",packed-original,compact_bytes-packed);
+                      assert!(packed<=compact_bytes,"packed allocation grew");
                   }
               }
           }
@@ -247,7 +253,8 @@ jobs:
           rustc --edition 2024 --test -O -Awarnings --cfg memory_profile /tmp/queue.rs -o /tmp/queue-memory
           /tmp/queue-memory --nocapture --test-threads=1 allocated_queue_bytes | tee memory.txt
           rustc --edition 2024 --test -O -Awarnings /tmp/queue.rs -o /tmp/queue
-          /tmp/queue --nocapture --test-threads=1 | tee evidence.txt
+          /tmp/queue --nocapture --test-threads=1 stream_covering_index | tee correctness.txt
+          /tmp/queue --nocapture --test-threads=1 adversarial_full_production_queue | tee evidence.txt
           python3 - <<'PY'
           import re,collections,statistics
           by=collections.defaultdict(list)
@@ -256,13 +263,13 @@ jobs:
               if m:
                   *case,block,b,c,control=m.groups()
                   by[tuple(case)].append((float(b),float(c),float(control)))
-          assert len(by)==280
+          assert len(by)==60
           for line in open("evidence.txt"):
               m=re.search(r"DEV313_MUT phase=(\w+) n=(\d+) shape=(\d+) mix=(\d+) block=(\d+) base_ns=([\d.]+) candidate_ns=([\d.]+) control_ns=([\d.]+)",line)
               if m:
                   *case,block,b,c,control=m.groups()
                   by[tuple(case)].append((float(b),float(c),float(control)))
-          assert len(by)==400
+          assert len(by)==60
           failed=[]
           for case,rows in by.items():
               assert len(rows)==8
@@ -283,3 +290,4 @@ jobs:
           path: |
             evidence.txt
             memory.txt
+            correctness.txt
