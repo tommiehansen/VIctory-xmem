@@ -370,10 +370,12 @@ pub(super) fn take(
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Own> {
     static PACK:OnceLock<bool>=OnceLock::new();
-    take_with_policy(host,dirty,*PACK.get_or_init(||std::env::var("VICTORY_SEND_PACKED_RUNS").as_deref()==Ok("1")))
+    static DIRECT:OnceLock<bool>=OnceLock::new();
+    take_with_policy(host,dirty,*PACK.get_or_init(||std::env::var("VICTORY_SEND_PACKED_RUNS").as_deref()==Ok("1")),
+        *DIRECT.get_or_init(||std::env::var("VICTORY_SEND_DIRECT_SINGLE").as_deref()==Ok("1")))
 }
 
-fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)],pack:bool)->Option<Own>{
+fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)],pack:bool,direct:bool)->Option<Own>{
     let began=crate::clock::Instant::now();
     pass(host)?;
     let pack=pack&&scatter_pass(host,true).is_some();
@@ -383,6 +385,15 @@ fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
+        // A single short contiguous upload needs neither an address stream
+        // nor a scatter dispatch. No other write to this resource exists in
+        // this prelude, so the existing CopyBufferRegion path suffices.
+        if direct && ranges.len()==1 && short(&ranges[0]){
+            let (a,b)=ranges[0];
+            copies.push(Copy{runs:vec![(a,at,b-a)],pairs:(at,0),packed:false});
+            at+=((b-a) as u64).next_multiple_of(16);
+            continue;
+        }
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             runs.push((a, at, b - a));
@@ -414,6 +425,7 @@ fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)
                 .iter()
                 .map(|&(a, to, n)| (from + a, memory.data + to as usize, n)),
         );
+        if copy.pairs.1==0 {continue;}
         if copy.packed {
             let mut payload=copy.pairs.0 as usize+copy.pairs.1 as usize*12;
             for (i,&(a,b)) in ranges.iter().filter(|r|short(r)).enumerate(){
@@ -566,7 +578,7 @@ mod tests {
             host.execute(&[&list]);
             list.reset();
             let dirty=vec![(shadow.clone(),ranges.clone())];
-            let own=take_with_policy(host,&dirty,packed).unwrap();
+            let own=take_with_policy(host,&dirty,packed,false).unwrap();
             assert_eq!(own.copies[0].packed,packed);
             unsafe{own.record(host,&list.list,&dirty);}
             list.close();
@@ -579,6 +591,32 @@ mod tests {
             assert_eq!(unsafe{std::slice::from_raw_parts(dst,4096)},expected.as_slice());
             drop((own,staging));
         }
+        let (shadow,staging)=Shadow::test_gpu_shadow(4096).unwrap();
+        let list=host.new_list().unwrap();
+        unsafe{
+            std::ptr::copy_nonoverlapping(source.as_ptr(),shadow.card_data() as *mut u8,4096);
+            list.list.CopyBufferRegion(&shadow.buffer,0,&initial,0,4096);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        let dirty=vec![(shadow.clone(),vec![(128,384)])];
+        let own=take_with_policy(host,&dirty,false,true).unwrap();
+        assert_eq!(own.copies[0].pairs.1,0);
+        assert_eq!(own.copies[0].runs.len(),1);
+        unsafe{own.record(host,&list.list,&dirty);}
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        let (back,dst)=host.shared_buffer(4096).unwrap();
+        unsafe{list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,4096);}
+        list.close();
+        host.execute(&[&list]);
+        let mut single=vec![0x55u8;4096];
+        single[128..384].copy_from_slice(&source[128..384]);
+        assert_eq!(unsafe{std::slice::from_raw_parts(dst,4096)},single.as_slice());
+        drop((own,staging));
+        println!("DIRECT_SINGLE_EXACT bytes=256 dispatches=0");
         println!("PACKED_SCATTER_EXACT arms=2 bytes=4096");
     }
 
