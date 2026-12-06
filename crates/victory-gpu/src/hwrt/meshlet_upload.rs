@@ -19,7 +19,7 @@ pub(super) fn stats() -> Stats {
     Stats { made: MADE.load(Ordering::Relaxed), live: LIVE.load(Ordering::Relaxed), bytes: BYTES.load(Ordering::Relaxed) }
 }
 
-pub(super) struct MeshletBlock {
+struct MeshletBlock {
     pub buffer: ID3D12Resource,
     pub gpu_va: u64,
     pub charge: u64,
@@ -88,31 +88,69 @@ pub(super) struct MeshletUploads {
     current: Option<Writer>,
 }
 
-impl MeshletUploads {
-    pub(super) fn upload(&mut self, device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<(Arc<MeshletBlock>, u64)> {
-        let width = (bytes.len() as u64).max(256).next_multiple_of(256);
-        if width >= BLOCK {
-            return Self::dedicated(device, bytes, width);
-        }
-        if let Some(slot) = self.current.as_mut().and_then(|w| w.append(bytes, width)) {
-            return Ok(slot);
-        }
-        // At most one extra partial block is owned by the allocation
-        // cursor beyond the cache's unique-block budget.
-        self.current = None;
-        match Writer::new(device, BLOCK) {
-            Ok(mut writer) => {
-                let slot = writer.append(bytes, width).expect("fresh block fits");
-                self.current = Some(writer);
-                Ok(slot)
-            }
-            // Preserve the exact-size path if a shared block cannot be made.
-            Err(_) => Self::dedicated(device, bytes, width),
-        }
+pub(super) enum MeshletUpload {
+    Dedicated { buffer: ID3D12Resource, gpu_va: u64, charge: u64 },
+    Packed { block: Arc<MeshletBlock>, gpu_va: u64 },
+}
+
+impl MeshletUpload {
+    pub(super) fn buffer(&self) -> &ID3D12Resource {
+        match self { Self::Dedicated { buffer, .. } => buffer, Self::Packed { block, .. } => &block.buffer }
     }
 
-    fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::Result<(Arc<MeshletBlock>, u64)> {
-        Ok(Writer::new(device, width)?.append(bytes, width).expect("dedicated block fits"))
+    pub(super) fn gpu_va(&self) -> u64 {
+        match self { Self::Dedicated { gpu_va, .. } | Self::Packed { gpu_va, .. } => *gpu_va }
+    }
+
+    pub(super) fn allocation(&self) -> (u64, u64) {
+        match self {
+            Self::Dedicated { gpu_va, charge, .. } => (*gpu_va, *charge),
+            Self::Packed { block, .. } => (block.gpu_va, block.charge),
+        }
+    }
+}
+
+impl Drop for MeshletUpload {
+    fn drop(&mut self) {
+        if let Self::Dedicated { buffer, .. } = self {
+            retire_resource(buffer.clone());
+        }
+    }
+}
+
+// Keep the original large allocation path and bypass the cursor lock.
+fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::Result<MeshletUpload> {
+    let buffer = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let gpu_va = unsafe {
+        let mut ptr = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut ptr))?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+        buffer.Unmap(0, None);
+        buffer.GetGPUVirtualAddress()
+    };
+    Ok(MeshletUpload::Dedicated { buffer, gpu_va, charge: width.next_multiple_of(BLOCK) })
+}
+
+pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<MeshletUploads>) -> windows::core::Result<MeshletUpload> {
+    let width = (bytes.len() as u64).max(256).next_multiple_of(256);
+    if width >= BLOCK { return dedicated(device, bytes, width); }
+    let mut uploads = uploads.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((block, gpu_va)) = uploads.current.as_mut().and_then(|w| w.append(bytes, width)) {
+        return Ok(MeshletUpload::Packed { block, gpu_va });
+    }
+    // At most one extra partial block is owned by the cursor beyond
+    // the unique cache block budget. No published bytes are overwritten.
+    uploads.current = None;
+    match Writer::new(device, BLOCK) {
+        Ok(mut writer) => {
+            let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
+            uploads.current = Some(writer);
+            Ok(MeshletUpload::Packed { block, gpu_va })
+        }
+        Err(_) => {
+            drop(uploads);
+            dedicated(device, bytes, width)
+        }
     }
 }
 
@@ -136,14 +174,14 @@ mod tests {
     }
 
     fn arm(h: &crate::host::Host, payloads: &[Vec<u8>], packed: bool) -> (u128, usize, u64) {
-        let mut uploads = MeshletUploads::default();
+        let uploads = Mutex::new(MeshletUploads::default());
         let mut blocks = HashMap::new();
         let mut entries = Vec::with_capacity(payloads.len());
         let started = Instant::now();
         for bytes in payloads {
             if packed {
-                let (block, va) = uploads.upload(&h.device, bytes).unwrap();
-                entries.push((block.buffer.clone(), va, block.charge, Some(block)));
+                let entry = upload(&h.device, bytes, &uploads).unwrap();
+                entries.push((entry.buffer().clone(), entry.gpu_va(), entry.allocation().1, Some(entry)));
             } else {
                 let (buffer, va, charge) = original(&h.device, bytes);
                 entries.push((buffer, va, charge, None));
