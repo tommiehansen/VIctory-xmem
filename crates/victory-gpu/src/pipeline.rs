@@ -74,7 +74,7 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     #[cfg(all(windows,feature="direct-vulkan",target_pointer_width="64"))]
-    vk_title: OnceLock<Option<crate::host::vulkan::TitlePlan>>,
+    vk_title: OnceLock<Option<crate::host::vulkan::TitlePack>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -166,8 +166,8 @@ pub(crate) struct Translated {
 #[cfg(windows)]
 impl Shader {
     #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
-    pub(crate) fn vk_title(&self,dxil:&[u8])->Option<&crate::host::vulkan::TitlePlan>{
-        self.vk_title.get_or_init(||crate::host::vulkan::TitlePlan::load(dxil)).as_ref()
+    pub(crate) fn vk_title(&self,dxil:&[u8])->Option<&crate::host::vulkan::TitlePack>{
+        self.vk_title.get_or_init(||crate::host::vulkan::TitlePack::load(dxil)).as_ref()
     }
 
     /// The translation, made on first use; a shader that does not

@@ -4517,9 +4517,10 @@ impl State {
         if !title_enabled(){return None;}
         let stage=p.stages.first()?;
         let t=stage.translated();
-        let plan=stage.shader.vk_title(&t.host.dxil)?;
+        let pack=stage.shader.vk_title(&t.host.dxil)?;
         let (root,inputs)=self.direct_vk_inputs(p,flags)?;
-        if !plan.accepts(groups,&root,&t.host.root_srvs,&t.host.root_uavs){return None;}
+        let spans:Vec<_>=inputs.iter().map(|&(w,s,_,bytes,_)|(w,s,bytes)).collect();
+        let plan=pack.select(groups,&root,&t.host.root_srvs,&t.host.root_uavs,&spans)?;
         let mut bindings=Vec::with_capacity(inputs.len());
         for &(write,slot,bytes) in &plan.bindings {
             let &(_,_,address,_,s)=inputs.iter().find(|&&(w,sl,_,n,_)|w==write&&sl==slot&&n==bytes)?;

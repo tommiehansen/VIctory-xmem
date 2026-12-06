@@ -6,7 +6,7 @@
 //! exact DXIL/dispatch ABI pack, in-place UM storage buffers, no heap/RT/
 //! texture resources, and no overlapping resource ranges.
 
-use std::{ffi::c_void,sync::{Mutex,OnceLock},path::Path};
+use std::{ffi::c_void,sync::{Arc,Mutex,OnceLock},path::Path};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID,HRESULT,IUnknown,Interface};
 use victory_vk::compute_domain::borrowed::{BorrowedDomain,BufferRange,PreparedDispatch};
@@ -68,7 +68,7 @@ impl Interop {
 /// independently qualified for these exact groups, root bytes and ranges.
 /// A local opt-in proof artifact, not an automatic equivalence checker.
 pub(crate) struct TitlePlan {
-    pub words: Vec<u32>,
+    pub words: Arc<[u32]>,
     pub groups: [u32;3],
     pub root: Vec<u32>,
     pub bindings: Vec<(bool,u8,u64)>, // writable, title root slot, exact bytes
@@ -88,25 +88,68 @@ fn bounded_file(path:&Path, max:u64)->Option<Vec<u8>> {
     (bytes.len() as u64<=max).then_some(bytes)
 }
 
-impl TitlePlan {
+/// Bounded exact dispatch variants for one translated DXIL and one SPIR-V.
+pub(crate) struct TitlePack {
+    plans:Vec<TitlePlan>,
+}
+
+impl TitlePack {
     pub(crate) fn load(dxil:&[u8])->Option<Self>{
         if !title_enabled(){return None;}
         let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_VK_TITLE_PACK")?);
         let key=blake3::hash(dxil).to_hex().to_string();
         let meta=bounded_file(&dir.join(format!("{key}.plan")),4096)?;
         let spv=bounded_file(&dir.join(format!("{key}.spv")),4<<20)?;
-        let plan=Self::parse(std::str::from_utf8(&meta).ok()?,&key,&spv)?;
-        tracing::info!(shader=%key,bindings=plan.bindings.len(),"direct Vulkan qualified title plan loaded");
-        Some(plan)
+        let first=TitlePlan::parse(std::str::from_utf8(&meta).ok()?,&key,&spv)?;
+        let hash=blake3::hash(&spv).to_hex().to_string();
+        let index=dir.join(format!("{key}.index"));
+        let mut plans=vec![first];
+        match std::fs::metadata(&index){
+            Ok(_)=>{
+                let ids=bounded_file(&index,1024)?;
+                let mut seen=Vec::new();
+                for id in std::str::from_utf8(&ids).ok()?.lines(){
+                    if id.is_empty()||id.len()>32||!id.bytes().all(|b|b.is_ascii_hexdigit())
+                        ||seen.contains(&id)||plans.len()>=16{return None;}
+                    seen.push(id);
+                    let meta=bounded_file(&dir.join(format!("{key}.{id}.plan")),4096)?;
+                    let plan=TitlePlan::parse_shared(std::str::from_utf8(&meta).ok()?,&key,&hash,plans[0].words.clone())?;
+                    // All variants use the exact same binding order and
+                    // shader module; never reinterpret an SRV as a UAV.
+                    if plan.bindings.len()!=plans[0].bindings.len() ||
+                        plan.bindings.iter().zip(&plans[0].bindings).any(|(a,b)|(a.0,a.1)!=(b.0,b.1))
+                        ||plans.iter().any(|p|p.groups==plan.groups&&p.root==plan.root&&p.bindings==plan.bindings)
+                    {return None;}
+                    plans.push(plan);
+                }
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(_)=>return None,
+        }
+        tracing::info!(shader=%key,variants=plans.len(),"direct Vulkan qualified title pack loaded");
+        Some(Self{plans})
     }
 
+    pub(crate) fn select(&self,groups:[u32;3],root:&[u32],srvs:&[u8],uavs:&[u8],
+        spans:&[(bool,u8,u64)])->Option<&TitlePlan>{
+        self.plans.iter().find(|p|p.accepts(groups,root,srvs,uavs)
+            && p.bindings.len()==spans.len()
+            && p.bindings.iter().all(|binding|spans.contains(binding)))
+    }
+}
+
+impl TitlePlan {
     fn parse(meta:&str,key:&str,spv:&[u8])->Option<Self>{
+        if spv.len()<20 || spv.len()%4!=0 || spv.len()>4<<20 {return None;}
+        let words:Arc<[u32]>=spv.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>().into();
+        if words[0]!=0x07230203{return None;}
+        Self::parse_shared(meta,key,blake3::hash(spv).to_hex().as_str(),words)
+    }
+
+    fn parse_shared(meta:&str,key:&str,spv_hash:&str,words:Arc<[u32]>)->Option<Self>{
         let mut lines=meta.lines();
         if lines.next()? != "victory-vk-title-v1" || lines.next()? != key
-            || lines.next()? != blake3::hash(spv).to_hex().as_str() {return None;}
-        if spv.len()<20 || spv.len()%4!=0 || spv.len()>4<<20 {return None;}
-        let words:Vec<_>=spv.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect();
-        if words[0]!=0x07230203{return None;}
+            || lines.next()? != spv_hash{return None;}
         let mut groups=lines.next()?.split_whitespace();
         if groups.next()? != "groups"{return None;}
         let mut shape=[0u32;3];
@@ -225,6 +268,13 @@ mod tests {
         assert!(TitlePlan::parse(&meta,"another shader",&spv).is_none());
         let mut changed=spv.clone();changed[4]^=1;
         assert!(TitlePlan::parse(&meta,&key,&changed).is_none());
-        assert!(TitlePlan::parse(&(meta+"uav 2 4096\n"),&key,&spv).is_none());
+        assert!(TitlePlan::parse(&(meta.clone()+"uav 2 4096\n"),&key,&spv).is_none());
+        let next=meta.replace("groups 2 1 1","groups 3 1 1").replace("uav 2 4096","uav 2 8192");
+        let next=TitlePlan::parse_shared(&next,&key,blake3::hash(&spv).to_hex().as_str(),plan.words.clone()).unwrap();
+        assert!(Arc::ptr_eq(&plan.words,&next.words));
+        let pack=TitlePack{plans:vec![plan,next]};
+        assert!(pack.select([2,1,1],&[7,0],&[1],&[2],&[(false,1,4096),(true,2,4096)]).is_some());
+        assert!(pack.select([3,1,1],&[7,0],&[1],&[2],&[(false,1,4096),(true,2,8192)]).is_some());
+        assert!(pack.select([3,1,1],&[7,0],&[1],&[2],&[(false,1,4096),(true,2,4096)]).is_none());
     }
 }
