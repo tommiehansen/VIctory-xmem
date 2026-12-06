@@ -31,7 +31,8 @@ pub(super) struct Stats {
 }
 
 pub(super) struct MeshletCache<T> {
-    map: AddressMap<Key, Entry<T>>,
+    // One pointer per map slot, as in the original Arc<DecodedIb> table.
+    map: AddressMap<Key, Box<Entry<T>>>,
     budget: u64,
     track_at: u64,
     // committed block address -> (charge, number of cache entries)
@@ -99,6 +100,7 @@ impl<T> MeshletCache<T> {
 
     fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
         let Some(entry) = self.map.remove(key) else { return false };
+        let entry = *entry;
         Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
         dropped.push(entry.value);
         true
@@ -115,6 +117,21 @@ impl<T> MeshletCache<T> {
         self.insert_inner(key, value, Some(NonZeroU64::new(group).expect("nonzero committed GPU address")), charge, now)
     }
 
+    fn add_charge(&mut self, group: Option<NonZeroU64>, charge: u64) -> u64 {
+        use std::collections::hash_map::Entry as GroupEntry;
+        if let Some(group) = group {
+            match self.groups.entry(group.get()) {
+                GroupEntry::Occupied(mut e) => {
+                    let (old_charge, count) = e.get_mut();
+                    debug_assert_eq!(*old_charge, charge);
+                    *count += 1;
+                    0
+                }
+                GroupEntry::Vacant(e) => { e.insert((charge,1)); charge }
+            }
+        } else { charge }
+    }
+
     fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Vec<T> {
         self.misses += 1;
         let mut dropped = Vec::new();
@@ -126,11 +143,15 @@ impl<T> MeshletCache<T> {
         }
         // Common admission: one map insertion, not a remove+insert.
         // The returned old entry handles a concurrent miss/replacement.
-        let mut added = if group.is_some_and(|g| self.groups.contains_key(&g.get())) { 0 } else { charge };
-        if self.bytes > self.budget - added {
+        // Plenty of room: the group entry operation both discovers whether
+        // the block is shared and admits it; no duplicate hash lookup.
+        let added = if self.bytes <= self.budget - charge {
+            self.add_charge(group, charge)
+        } else if let Some(g) = group.filter(|g| self.groups.contains_key(&g.get())) {
+            self.add_charge(Some(g), charge)
+        } else {
             self.remove(&key, &mut dropped);
-            added = if group.is_some_and(|g| self.groups.contains_key(&g.get())) { 0 } else { charge };
-            let room = self.budget - added;
+            let room = self.budget - charge;
             if self.bytes > room {
                 let target = room.min(self.budget - self.budget / 4);
                 let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
@@ -142,15 +163,12 @@ impl<T> MeshletCache<T> {
                     if self.remove(&key, &mut dropped) { self.evicted += 1; }
                 }
             }
-        }
+            self.add_charge(group, charge)
+        };
         debug_assert!(self.bytes <= self.budget - added);
-        if let Some(group) = group {
-            let (old_charge, count) = self.groups.entry(group.get()).or_insert((charge, 0));
-            debug_assert_eq!(*old_charge, charge);
-            *count += 1;
-        }
         self.bytes += added;
-        if let Some(old) = self.map.insert(key, Entry { value, charge, group, used: AtomicU64::new(now) }) {
+        if let Some(old) = self.map.insert(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now) })) {
+            let old = *old;
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
             dropped.push(old.value);
         }

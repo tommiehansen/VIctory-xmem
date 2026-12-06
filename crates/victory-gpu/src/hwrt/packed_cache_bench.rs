@@ -3,6 +3,7 @@
 use freed::{AddressMap, Spans};
 use meshlet_cache::{MeshletCache, BUDGET};
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Instant;
 
 type Key = (u64,u32,bool);
@@ -50,7 +51,7 @@ fn workload(stream:bool,large:bool)->Vec<Step> {
 #[derive(Debug)]
 struct Row { ns:u128,digest:u64,peak:u64,final_bytes:u64,misses:u64,allocations:u64 }
 fn run(ops:&[Step],arm:u8)->Row {
-    let mut original:AddressMap<Key,(u64,u64)>=AddressMap::new(true);
+    let mut original:AddressMap<Key,Arc<(u64,u64)>>=AddressMap::new(true);
     let mut cache=if arm==2 {MeshletCache::new_packed(true,BUDGET)} else {MeshletCache::new(true,BUDGET)};
     let mut uploads=ModelUploads::default();
     let (mut digest,mut peak,mut live,mut misses,mut allocations)=(0u64,0u64,0u64,0u64,0u64);
@@ -61,10 +62,10 @@ fn run(ops:&[Step],arm:u8)->Row {
                 let k=key(i);
                 let v=if arm==0 {
                     match original.get(&k) {
-                        Some((v,_))=>*v,
+                        Some(v)=>v.0,
                         None=>{
                             let v=value(i);let charge=width.next_multiple_of(BLOCK);
-                            original.insert(k,(v,charge));live+=charge;peak=peak.max(live);
+                            original.insert(k,Arc::new((v,charge)));live+=charge;peak=peak.max(live);
                             misses+=1;allocations+=1;v
                         }
                     }

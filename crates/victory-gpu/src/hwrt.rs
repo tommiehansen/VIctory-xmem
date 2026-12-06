@@ -5350,7 +5350,7 @@ struct HwRtManager {
     /// Decoded title meshlet indices (`(ib, icount, flip)`): a skinned BLAS
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
-    decoded_ibs: RwLock<MeshletCache<Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<MeshletCache<DecodedIb>>,
     meshlet_uploads: Mutex<MeshletUploads>,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
@@ -8201,7 +8201,7 @@ impl HwRtManager {
         let upload = meshlet_upload::upload(&self.device, &bytes, &self.meshlet_uploads).map_err(|_| NO_MEMORY)?;
         let gpu_va = upload.gpu_va();
         let (group, charge) = upload.allocation();
-        let entry = Arc::new(DecodedIb { upload, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
+        let entry = DecodedIb { upload, gpu_va, icount: decoded.icount, max_index: decoded.max_index };
         list.keep(entry.upload.buffer());
         let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.upload.buffer().clone());
         let evicted = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner())
