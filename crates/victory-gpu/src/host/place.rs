@@ -310,6 +310,14 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        // Both views name the persistent semantic replica. The recorded GPU
+        // copy and its resource lifetime are complete; no title-memory fill,
+        // host placed-write step or CPU-side shadow preparation is needed.
+        // Keep the existing same-resource scratch and GPU ordering.
+        if to.fed() && own.as_ref().is_some_and(|source|source.fed()) {
+            self.changed_something();
+            return true;
+        }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,

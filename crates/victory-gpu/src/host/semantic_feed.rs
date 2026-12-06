@@ -268,10 +268,15 @@ fn dr15_graphics_replica_warp_exact() {
     // destination. Title memory is deliberately wrong throughout.
     drop(_submission);
     let gpu_copy=host.new_list().expect("GPU-owned copy list");
+    let _=crate::shadow::card_stats();
     assert!(gpu_copy.place_copy(base+2560,base+2048,128));
+    assert!(!gpu_copy.deferred().copies.iter().any(|step|matches!(step,super::Step::Placed(_))),
+        "GPU-to-GPU semantic copies must not schedule CPU placed preparation");
     gpu_copy.keep(&back);
     unsafe {gpu_copy.list.CopyBufferRegion(&back,0,&bound.buffer,0,N as u64);}
     gpu_copy.close();host.execute(&[&gpu_copy]);
+    let [uploaded,runs,_,_]=crate::shadow::card_stats();
+    assert_eq!((uploaded,runs),(0,0),"GPU-only copy must not upload CPU bytes");
     expected[2560..2688].fill(0x71);
     unsafe {
         let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
