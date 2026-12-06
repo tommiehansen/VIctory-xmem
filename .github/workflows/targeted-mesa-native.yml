@@ -1,0 +1,60 @@
+name: Targeted Mesa mapping and dirty range
+on:
+  push:
+    branches: [prc/mesa-native-217-222-20261206]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 217
+            head: 52b3ad4f443dd3030b7a9a2cc7346ad7ec3b85d4
+          - pr: 222
+            head: 268c1737520d004154d46241c22218f7ebd6c79e
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    steps:
+      - run: dnf install -y git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel diffutils
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply exact production patches to pinned Mesa
+        shell: bash
+        env:
+          PR: ${{ matrix.pr }}
+          HEAD_SHA: ${{ matrix.head }}
+        run: |
+          set -euxo pipefail
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 "$HEAD_SHA"
+          git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          test "$(git -C mesa rev-parse HEAD)" = fec8830e9c94b1d67f3d8469467d5529fb2978cd
+          meson setup mesa-build mesa --buildtype release -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=enabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers=
+          mkdir -p evidence
+          printf '%s\n' "PR=$PR base=b581f7e0a8086158953a64068ba29305d5450d68 head=$HEAD_SHA Mesa=fec8830e9c94b1d67f3d8469467d5529fb2978cd" > evidence/revisions.txt
+          for arm in base candidate; do
+            sha=b581f7e0a8086158953a64068ba29305d5450d68; if [[ "$arm" == candidate ]]; then sha="$HEAD_SHA"; fi
+            git -C mesa reset --hard fec8830e9c94b1d67f3d8469467d5529fb2978cd
+            git show "$sha:patches/mesa.patch" > "$PWD/$arm.patch"
+            git -C mesa apply --include=src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c --include=src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h "$PWD/$arm.patch"
+            mkdir -p "$arm"
+            cp tools/benchmark-suite/targeted-mesa/harness.c "$arm/harness.c"
+            python3 tools/benchmark-suite/targeted-mesa/extract.py mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h "$PR" "$arm" > "$arm/extracted.inc"
+            cp "$arm/extracted.inc" "evidence/$arm.inc"
+            python3 tools/benchmark-suite/targeted-mesa/build.py "$PWD/mesa-build" "$PWD/mesa" "$PWD/$arm/harness.c" "$PWD/$arm/bench"
+            "$arm/bench.census" "$PR" "$arm" 0 | tee -a evidence/census.txt
+          done
+          for b in 0 1 2 3 4 5 6 7; do
+            if ((b%2==0)); then order=(base candidate candidate base); else order=(candidate base base candidate); fi
+            for arm in "${order[@]}"; do "$arm/bench.timing" "$PR" "$arm" "$b" | tee -a evidence/timing.txt; done
+          done
+          test "$(grep -c '^MESA_TIMING ' evidence/timing.txt)" = 480
+          test "$(grep -c '^MESA_CENSUS ' evidence/census.txt)" = 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesa-native-${{ matrix.pr }}
+          path: evidence/
