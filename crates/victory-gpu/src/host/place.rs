@@ -342,6 +342,11 @@ impl HostList {
         Some(between)
     }
 
+    pub(crate) fn direct_texture_source_enabled(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1"))
+    }
+
     /// Use a retained placed buffer directly as a texture-copy source.
     /// The caller admits only a full copy into an already GPU-writable
     /// texture without a twin, so no intervening uploads or writes occur.
@@ -349,10 +354,7 @@ impl HostList {
         &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
         guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
     ) -> Option<(ID3D12Resource, u64)> {
-        static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1")) {
-            return None;
-        }
+        if !self.direct_texture_source_enabled() { return None; }
         let host = host()?;
         let desc = unsafe { target.GetDesc() };
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1

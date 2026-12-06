@@ -1120,7 +1120,7 @@ extern "system" fn copy_texture_region(
             // A full overwrite of a GPU-writable target without a twin has
             // no preparation writes between source admission and the copy.
             // Retain the old staging snapshot for every uncertain case.
-            let direct = if source_box.is_null() && x == 0 && y == 0 && z == 0
+            let direct = if list.direct_texture_source_enabled() && source_box.is_null() && x == 0 && y == 0 && z == 0
                 && !crate::texture::title_written(to)
                 && crate::resource::twin(dst.resource).is_none()
             {
