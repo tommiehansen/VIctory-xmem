@@ -4966,6 +4966,55 @@ mod tests {
         println!("DR15_MIXED_NATIVE_LEGACY_EXACT frames=4 bytes=8192");
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires WARP"]
+    fn dr15_native_item_readback_warp_exact(){
+        use crate::semantic_copyback as items;
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        let null=std::ptr::null();
+        let mut image=null;
+        assert_eq!(create_committed(null,&PROPERTIES,0,&texture(8,8,28,2),
+            0x400,null.cast(),&RESOURCE_IIDS[0],&mut image),S_OK);
+        let (memory,desc)=texture_memory(image).unwrap();
+        let size=footprint(&desc).unwrap().size as usize;
+        unsafe{memory.cast_mut().write_bytes(0x73,size);}
+        crate::watch::wrote(memory as usize,size);
+        let upload=host.new_list().unwrap();
+        let copy=host_copy(image).unwrap();
+        crate::texture::upload(&upload,image,&copy.texture);
+        upload.close();
+        host.execute(&[&upload]);
+        assert!(items::item_block(image as usize,0,0,32,2048).is_none());
+        assert!(items::item_block(image as usize,2,0,256,2048).is_none());
+        let a=items::item_block(image as usize,0,0,256,2048).expect("mip 0");
+        let b=items::item_block(image as usize,1,0,512,2048).expect("mip 1");
+        assert_ne!(a,b);
+        let list=host.new_list().unwrap();
+        let first=items::record_for_test(&list,a).unwrap();
+        let second=items::record_for_test(&list,b).unwrap();
+        assert!(items::item_free(a));
+        assert!(items::item_free(b));
+        assert!(!items::item_free(a));
+        assert!(!items::owns(b));
+        assert_eq!(resource_release(image),0);
+        list.close();host.execute(&[&list]);
+        for (buffer,rows,pitch,row) in [(first,8usize,256usize,32usize),(second,4,512,16)]{
+            unsafe{
+                let mut mapped=std::ptr::null_mut();
+                buffer.Map(0,None,Some(&mut mapped)).unwrap();
+                for y in 0..rows{
+                    let bytes=std::slice::from_raw_parts(mapped.cast::<u8>().add(y*pitch),row);
+                    assert!(bytes.iter().all(|&x|x==0x73),"mip row {y}");
+                }
+                buffer.Unmap(0,None);
+            }
+        }
+        println!("DR15_NATIVE_ITEM_READBACK_EXACT mips=2 bytes=320");
+    }
+
     /// What the host GPU copied into a texture stays, level by level, when
     /// a list that asked for the texture's upload earlier is submitted
     /// after the copy's (`crate::texture::GpuWritten`). Two 8x8 textures of
