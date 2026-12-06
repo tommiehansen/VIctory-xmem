@@ -23,6 +23,8 @@ pub mod modules;
 mod stream_dest;
 #[cfg(windows)]
 pub mod pager_front;
+#[cfg(windows)]
+pub mod pieces_front;
 mod registry;
 pub mod runtime;
 

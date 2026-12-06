@@ -364,6 +364,12 @@ pub unsafe fn prepare_streamed_piece(object:usize,at:usize,len:usize,bind:u16)->
     result
 }
 
+#[cfg(windows)]
+pub fn has_piece_fill_targets(at:usize,len:usize)->bool{
+    pieces_open() && Span::new(at,len).is_some_and(|span|
+        read_registry(|r|!r.piece_fill_targets(span).is_empty()).unwrap_or(false))
+}
+
 /// Port of larp-amd pieces::filled. The caller has completed the known
 /// title write; only exact intersections of existing DEFAULT pieces go up.
 /// A false result must not be treated as a successful title fill.
