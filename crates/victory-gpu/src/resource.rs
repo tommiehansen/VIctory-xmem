@@ -4789,6 +4789,31 @@ mod tests {
         };
         let measure = std::env::var("PRC_TEXTURE_CHAIN_BLOCK").ok();
         let wide = measure.is_some();
+        let try_placed = wide && std::env::var("PRC_TRY_TEXTURE_UM").as_deref() == Ok("1");
+        // The title allocator is process-global. This arena is only used by
+        // the isolated chain test process; retain its unified mapping until exit.
+        if try_placed {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            static END: AtomicUsize = AtomicUsize::new(0);
+            extern "system" fn alloc(size: usize, _: u64) -> *mut c_void {
+                let size = size.next_multiple_of(65536);
+                NEXT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |at| {
+                    at.checked_add(size).filter(|end| *end <= END.load(Ordering::Acquire))
+                }).map_or(std::ptr::null_mut(), |at| at as *mut c_void)
+            }
+            extern "system" fn free(_: *mut c_void, _: u64) {}
+            const ARENA: usize = 4 << 20;
+            if let Some(at) = crate::um::own(ARENA, false) {
+                assert_eq!(at % 65536, 0);
+                if crate::um::covers(at as u64, ARENA as u64) {
+                    assert!(ALLOCATOR.get().is_none(), "isolated process required");
+                    NEXT.store(at, Ordering::Release);
+                    END.store(at + ARENA, Ordering::Release);
+                    use_allocator(alloc, free);
+                }
+            }
+        }
         let width = if wide { 64 } else { 4 };
         let row_bytes = if wide { 256 } else { 16 };
         let before_direct = crate::host::prc_direct_copy_counters();
@@ -4796,7 +4821,7 @@ mod tests {
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const COPY_DEST: u32 = 0x400;
-        let (mut image, mut source, mut final_image) = (null, null, null);
+        let (mut image, mut source, mut final_image, mut destination) = (null, null, null, null);
         let rgba = texture(u64::from(width), 4, 28, 1);
         assert_eq!(
             create_committed(
@@ -4828,7 +4853,18 @@ mod tests {
             assert_eq!(create_committed(null, &PROPERTIES, 0, &rgba,
                 COPY_DEST, null.cast(), iid, &mut final_image), S_OK);
         }
+        if wide {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &buffer(1024),
+                COPY_DEST, null.cast(), iid, &mut destination), S_OK);
+        }
         let (data, _) = buffer_bytes(source).unwrap();
+        let destination_data = if wide { buffer_bytes(destination).unwrap().0 } else { std::ptr::null_mut() };
+        let placed = |ptr: *mut u8| {
+            !ptr.is_null() && crate::um::covers(ptr as u64, 1024)
+                && crate::shadow::find(ptr as u64, 1024).is_some_and(|s| s.in_place())
+        };
+        let source_placed = wide && placed(data);
+        let destination_placed = wide && placed(destination_data);
         // SAFETY: the buffer holds 1024 bytes.
         let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
         for (i, b) in bytes.iter_mut().enumerate() {
@@ -4899,6 +4935,13 @@ mod tests {
         if chain {
             let target = Location { resource: final_image, kind: 0, footprint: to.footprint };
             slot::<Copy>(list, 0x80)(list, &target, 0, 0, 0, &to, null.cast());
+        }
+        if wide {
+            // Exercise the real guest texture-to-buffer destination path on
+            // the same submitted list, not the independent host readback oracle.
+            let target = Location { resource: destination, kind: 1, footprint: rows };
+            let last = Location { resource: if chain { final_image } else { image }, kind: 0, footprint: to.footprint };
+            slot::<Copy>(list, 0x80)(list, &target, 0, 0, 0, &last, null.cast());
         }
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         // Thin lists translate asynchronously, even after Close. Inspect
@@ -5006,6 +5049,18 @@ mod tests {
         for row in 0..4 {
             let at = row * 256;
             assert_eq!(read[at..at + row_bytes], bytes[at..at + row_bytes], "row {row}");
+        }
+        if wide {
+            // execute above waits for prior flights and their CPU landings.
+            let guest = unsafe { std::slice::from_raw_parts(destination_data, 1024) };
+            assert_eq!(guest, bytes, "guest production destination exact");
+            let direct = crate::host::prc_direct_copy_counters();
+            let source_hits = direct[0] - before_direct[0];
+            let destination_hits = direct[2] - before_direct[2];
+            println!("PRC_TEXTURE_ACTIVATION source_covered={} destination_covered={} source_placed={source_placed} destination_placed={destination_placed} source_hits={source_hits} destination_hits={destination_hits} guest_exact=1024", crate::um::covers(data as u64, 1024), crate::um::covers(destination_data as u64, 1024));
+            if enabled && ((source_placed && destination_placed) || std::env::var("PRC_REQUIRE_DIRECT_TEXTURE_CHAIN").as_deref() == Ok("1")) {
+                assert!(source_hits > 0 && destination_hits > 0, "simultaneous production direct source/destination activation required");
+            }
         }
         let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(after - before_skips, if enabled { if chain { 2 } else { 1 } } else { 0 });

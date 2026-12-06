@@ -59,10 +59,11 @@ jobs:
           grep -q 'DR14_FULL_OVERWRITE_CHAIN_EXACT rows=4 skipped_zero=2' overwrite-1.log
           for block in {0..8}; do
             for mode in $((block % 2)) $((1 - block % 2)); do
-              PRC_TEXTURE_CHAIN_BLOCK=$block VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_FULL_OVERWRITE=$mode VICTORY_TEXTURE_DIRECT_SOURCE=$mode VICTORY_TEXTURE_DIRECT_READBACK=$mode VICTORY_TEXTURE_GPU_OWNER_SKIP=$mode VICTORY_TEXTURE_PARTIAL_GPU_OWNER=$mode cargo test --locked -p victory-gpu --lib full_texture_overwrite_chain_exact -- --nocapture --test-threads=1 | tee -a combined-texture.log
+              PRC_TEXTURE_CHAIN_BLOCK=$block PRC_TRY_TEXTURE_UM=1 VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_FULL_OVERWRITE=$mode VICTORY_TEXTURE_DIRECT_SOURCE=$mode VICTORY_TEXTURE_DIRECT_READBACK=$mode VICTORY_TEXTURE_GPU_OWNER_SKIP=$mode VICTORY_TEXTURE_PARTIAL_GPU_OWNER=$mode cargo test --locked -p victory-gpu --lib full_texture_overwrite_chain_exact -- --nocapture --test-threads=1 | tee -a combined-texture.log
             done
           done
           test "$(grep -c 'PRC_TEXTURE_CHAIN block=' combined-texture.log)" = 18
+          test "$(grep -c 'PRC_TEXTURE_ACTIVATION source_covered=' combined-texture.log)" = 18
           cargo test --locked -p victory-gpu --lib warp_single_record_clamp_exact -- --nocapture --test-threads=1
           cargo test --locked -p victory-gpu --lib warp_single_record_gpu_producer_consumer_exact -- --nocapture --test-threads=1
           VICTORY_TEXTURE_PARTIAL_GPU_OWNER=1 cargo test --locked -p victory-gpu --lib gpu_written_tests -- --nocapture --test-threads=1
