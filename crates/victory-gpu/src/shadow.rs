@@ -37,14 +37,8 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
-    /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Page and partial-range freshness share one ownership lock.
+    copied: Mutex<CopyEpochs>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// When the copy was last asked for (`crate::host::moment`): a window
@@ -75,6 +69,19 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+}
+
+// Both freshness tables were always accessed under the page lock.
+// Keep them in the same epoch so a read needs no nested synchronization.
+struct CopyEpochs {
+    pages: Vec<u64>,
+    ranged: [(usize,usize,u64);2],
+}
+
+impl CopyEpochs {
+    fn ranged(&self,from:usize,to:usize)->u64 {
+        self.ranged.iter().filter(|r|r.0<=from&&to<=r.1).map(|r|r.2).max().unwrap_or(0)
+    }
 }
 
 /// What a copy in the card's memory ([`by_address`]) has beside the buffer
@@ -771,7 +778,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+        let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
@@ -1063,8 +1070,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            copied: Mutex::new(CopyEpochs{pages:vec![0; pages as usize],ranged:[(0,0,0);2]}),
             watched: AtomicU8::new(0),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -1147,7 +1153,7 @@ impl Shadow {
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same =
-            crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+            crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from,to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -1155,18 +1161,6 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
-    }
-
-    /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copied`'s lock.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged
-            .iter()
-            .filter(|r| r.0 <= from && to <= r.1)
-            .map(|r| r.2)
-            .max()
-            .unwrap_or(0)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -1226,7 +1220,7 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = self.ranged(from, to);
+        let ranged = copied.ranged(from,to);
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -1239,7 +1233,7 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied[page - base];
+            let at = &mut copied.pages[page - base];
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
@@ -1268,15 +1262,15 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
-        {
-            // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+        let bytes=if runs.is_empty() {0} else {
+            let runs=by_parts(runs,&again_at,&crate::watch::parts_written(&again_at));
+            self.take_all(runs)
+        };
+        // All of the range is in the copy as of this asking. Publish both
+        // epoch tables under the same lock only after all copies finish.
+        copied.ranged[0]=(from,to,now);
+        if to-from>=copied.ranged[1].1-copied.ranged[1].0 {
+            copied.ranged[1]=(from,to,now);
         }
         bytes
     }
