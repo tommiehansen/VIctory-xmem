@@ -472,12 +472,14 @@ fn adjacent_placed_snapshot_submission() {
     }
 
     let target = |at: usize| {
-        let heap: ID3D12Heap = unsafe { host.device.CreateHeap(&D3D12_HEAP_DESC {
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { host.device.CreateHeap(&D3D12_HEAP_DESC {
             SizeInBytes: N as u64,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-        }) }.expect("placed heap");
+        }, &mut heap) }.expect("placed heap");
+        let heap = heap.expect("heap");
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: N as u64,
             Height: 1, DepthOrArraySize: 1, MipLevels: 1,
@@ -532,10 +534,14 @@ fn adjacent_placed_snapshot_submission() {
                 assert_eq!(copies[0].from == copies[1].from, allow && scenario == 0);
             }
             let rb = host.read_back_buffer((2*N) as u64).expect("readback");
+            // Separate submission for readback: buffer state decay at the
+            // ExecuteCommandLists boundary, not a test-only barrier in the
+            // production recording.
+            let readback = host.new_list().expect("readback recording");
             unsafe {
-                wait_for_all(host, &list.list);
-                list.list.CopyBufferRegion(&rb, 0, &x.buffer, 0, N as u64);
-                list.list.CopyBufferRegion(&rb, N as u64, &y.buffer, 0, N as u64);
+                readback.list.CopyBufferRegion(&rb, 0, &x.buffer, 0, N as u64);
+                readback.list.CopyBufferRegion(&rb, N as u64, &y.buffer, 0, N as u64);
+                readback.list.Close().unwrap();
                 list.list.Close().unwrap();
             }
             drop(x); drop(y);
@@ -550,6 +556,8 @@ fn adjacent_placed_snapshot_submission() {
                 tick += 1;
                 unsafe {
                     let cmd: ID3D12CommandList = list.list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cmd)]);
+                    let cmd: ID3D12CommandList = readback.list.cast().unwrap();
                     queue.ExecuteCommandLists(&[Some(cmd)]);
                     queue.Signal(&fence, tick).unwrap();
                     fence.SetEventOnCompletion(tick, event).unwrap();
