@@ -7558,7 +7558,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 }
 
 #[cfg(test)]
-pub(crate) static PRC_CARD_SPAN_SUCCESS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PRC_CARD_SPAN_SUCCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Try one contiguous card read for a caller that can retry all bytes.
 /// Unlike read(), a failed pull does not demote the whole span or read it
