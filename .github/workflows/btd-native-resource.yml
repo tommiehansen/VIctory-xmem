@@ -10,6 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate native qualification launchers
+        shell: bash
+        run: bash -n run.sh && bash -n tools/qualify-native-abi.sh
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p victory-shader --lib native_fixed_raw_srvs_use_bounded_handles -- --nocapture
       - run: cargo test -p victory-shader --lib
@@ -34,6 +37,10 @@ jobs:
           test "$(grep -c DR12_ABI_GPU_EXACT abi-wide.log)" = 18
           cargo test --locked -p victory-shader --lib native_cbv_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-cbv.log
           test "$(grep -c DR12_ABI_CBV_EXACT abi-cbv.log)" = 8
+          cargo test --locked -p victory-shader --lib native_dynamic_cbv_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-dynamic-cbv.log
+          test "$(grep -c DR14_DYNAMIC_CBV_EXACT abi-dynamic-cbv.log)" = 16
+          cargo test --locked -p victory-shader --lib native_texture_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-texture.log
+          test "$(grep -c DR12_ABI_TEXTURE_EXACT abi-texture.log)" = 6
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -43,4 +50,6 @@ jobs:
             abi-structured.log
             abi-wide.log
             abi-cbv.log
+            abi-dynamic-cbv.log
+            abi-texture.log
             abi-export/

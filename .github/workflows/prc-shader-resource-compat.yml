@@ -42,6 +42,8 @@ jobs:
           test "$(grep -c DR12_ABI_GPU_EXACT abi-wide.log)" = 18
           cargo test --locked -p victory-shader --lib native_cbv_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-cbv.log
           test "$(grep -c DR12_ABI_CBV_EXACT abi-cbv.log)" = 8
+          cargo test --locked -p victory-shader --lib native_dynamic_cbv_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-dynamic-cbv.log
+          test "$(grep -c DR14_DYNAMIC_CBV_EXACT abi-dynamic-cbv.log)" = 16
       - name: Independent mixed guest vector/scalar oracle with native ABI code present
         shell: bash
         run: |
@@ -59,5 +61,6 @@ jobs:
             abi-structured.log
             abi-wide.log
             abi-cbv.log
+            abi-dynamic-cbv.log
             abi-export/
             mixed.log
