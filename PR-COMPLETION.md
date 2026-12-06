@@ -960,3 +960,7 @@ Dedicated HWRT developer owns issue lobomfz/VIctory-xmem#658 memory retention/le
 
 ## Exclusive full HWRT ownership — superseding user directive (2026-12-06)
 Dedicated HWRT developer now owns the entire HWRT stack, not just #658: all related PRs (including #691/#429/#452/#602/#633/#634 and other HWRT dependencies), research, source fixes, benchmarks/CI, upstream publication and PR descriptions/review follow-up. TL coordinates/read-only; BTD and PRC must not perform HWRT development, qualification, publication or overlapping edits; transfer their HWRT work to this owner and reallocate those budgets to non-HWRT tracks under TL. Preserve attribution, pinned evidence and merge restrictions; no force pushes or upstream merges. Follow PR-FORMAT.md. Dedicated checkpoint HWRT-ISSUE-658.md remains authoritative for HWRT. User authorizes publishing fixes upstream via PRs and updating existing author-owned PRs. Physical gameplay claims require physical evidence.
+
+
+## Dedicated HWRT owner — upstream #713/#714
+See [HWRT-ISSUE-658.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md) for all detailed evidence. Seven original author HWRT PRs plus #713/#714 now solely owned by dedicated HWRT developer. #713 draft, cache replay CI47709696769 showed modeled peak 1536→347.5MiB but streaming bookkeeping +76.29%, extra misses +15.38%; Windows integrated and telemetry control passed. #714 lean explicit free metadata correction draft CI47709635857 pending. Reporter notified in #658. TL read-only coordination; PRC/BTD no HWRT work.
