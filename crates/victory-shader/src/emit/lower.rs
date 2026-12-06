@@ -12387,8 +12387,19 @@ impl<'a> Lower<'a> {
         Some((root.slot,u32::try_from(index).ok()?))
     }
 
-    // First texture family: a fixed eight-dword SRV, read only by image
-    // loads, with no numerical descriptor uses or waterfall selection.
+    // Fixed eight-dword SRVs: no numerical descriptor uses, writes or
+    // waterfall selection. Sampler lowering is independent and unchanged.
+    // The opt-in sample family preserves the original resource properties.
+    fn native_texture_read(name:&str)->bool{
+        if name=="image_load"{return true;}
+        static SAMPLES:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *SAMPLES.get_or_init(||std::env::var("VICTORY_NATIVE_TEXTURE_SAMPLES").as_deref()==Ok("1"))
+            && matches!(name,"image_load_mip"|"image_sample"|"image_sample_l"|
+                "image_sample_lz"|"image_sample_d"|"image_sample_b"|
+                "image_sample_o"|"image_sample_lz_o"|"image_sample_cl"|
+                "image_sample_d_cl"|"image_sample_b_cl")
+    }
+
     fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
         if !NATIVE_FIXED.get() || super::shader::records() == 0
             || self.x.res.waterfall.loads.contains(&load)
@@ -12413,7 +12424,7 @@ impl<'a> Lower<'a> {
         {
             if d.role != Role::Resource
                 || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
-                || self.x.p.blocks[d.site.0].insts[d.site.1].name() != "image_load"
+                || !Self::native_texture_read(self.x.p.blocks[d.site.0].insts[d.site.1].name())
             { return None; }
             sites.insert(d.site);
         }

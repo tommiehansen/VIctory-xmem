@@ -110,6 +110,7 @@ fn build() -> [u8; 32] {
             "VICTORY_PROVEN_UNIFORM_VIEWS",
             "VICTORY_BVH_STREAM_BOXES",
             "VICTORY_BVH_STREAM_VECTOR_LOADS",
+            "VICTORY_NATIVE_TEXTURE_SAMPLES",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
