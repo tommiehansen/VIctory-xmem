@@ -1,7 +1,7 @@
-name: Pressure-aware material streaming lifecycle
+name: 313 exact-order production lifecycle
 on:
   push:
-    branches: [prc/313-pressure-validation-20261206]
+    branches: [dev/313-exact-validation-20261206]
 permissions:
   contents: read
 jobs:
@@ -16,15 +16,17 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 c47e3ec1a8dd0795497639cb6faddf11290a9635 d203c0ddce117f3a319c5c25fb0933b00113c9e2
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 previous:c47e3ec1a8dd0795497639cb6faddf11290a9635 candidate:d203c0ddce117f3a319c5c25fb0933b00113c9e2; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 d203c0ddce117f3a319c5c25fb0933b00113c9e2 73798b61b4e8edcc93afcd4bcde861b316701ad7
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 previous:d203c0ddce117f3a319c5c25fb0933b00113c9e2 candidate:73798b61b4e8edcc93afcd4bcde861b316701ad7; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
             cat tools/benchmark-suite/targeted-313/stage.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/texture.rs"
             cat tools/benchmark-suite/targeted-313/queue.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/descriptor/host.rs"
-            fixture="$name"; if [[ "$name" = previous ]]; then fixture=candidate; fi
+            fixture=base; if [[ "$name" = previous ]]; then fixture=candidate; fi
             cat "tools/benchmark-suite/targeted-313/$fixture.rs" >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
+            # Keep all existing cases and add a material-dense burst.
+            python -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); s=p.read_text(encoding="utf-8"); s=s.replace("(\"pressure\",128,4096,true)]", "(\"pressure\",128,4096,true),(\"dense\",1024,4096,false)]"); s=s.replace(".step_by(2).take(64)", ".step_by(2).take(if case==\"dense\"{384}else{64})"); s=s.replace("let mut finished=vec![false;n as usize];", "let mut delivery=0xcbf29ce484222325u64;let mut finished=vec![false;n as usize];"); s=s.replace("selected+=1;", "selected+=1; delivery=(delivery ^ u64::from(slot)).wrapping_mul(0x100000001b3); delivery=(delivery ^ stamp).wrapping_mul(0x100000001b3);"); s=s.replace("oracle=exact\"", "delivery={delivery} oracle=exact\""); p.write_text(s,encoding="utf-8")' "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
             (cd "$RUNNER_TEMP/$name" && cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle --no-run)
           done
           for b in 0 1 2 3 4 5 6 7; do
@@ -32,14 +34,42 @@ jobs:
             for p in 0 1 2 3 4 5 6 7; do
               arm="${order[$p]}"
               if [[ "$arm" = base ]]; then tree=base; elif [[ "$arm" = previous ]]; then tree=previous; else tree=candidate; fi
-              if [[ "$arm" = enabled || "$arm" = previous ]]; then on=1; else on=0; fi
-              (cd "$RUNNER_TEMP/$tree" && VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_STREAM_FRAME="$on" PRC_ARM="$arm" PRC_BLOCK="$b" PRC_POS="$p" cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/evidence.txt"
+              on=0; exact=0; if [[ "$arm" = previous ]]; then on=1; fi; if [[ "$arm" = enabled ]]; then exact=1; fi
+              (cd "$RUNNER_TEMP/$tree" && VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_STREAM_FRAME="$on" VICTORY_TEXTURE_STREAM_EXACT="$exact" PRC_ARM="$arm" PRC_BLOCK="$b" PRC_POS="$p" cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/evidence.txt"
             done
           done
-          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 192
+          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 256
+          python - <<'PY'
+          import collections, re, statistics
+          rows=[]
+          for line in open("evidence.txt",encoding="utf-8",errors="replace"):
+              if "STREAM313 arm=" not in line: continue
+              row=dict(re.findall(r'(\w+)=(\w+)',line.split("STREAM313 ",1)[1]))
+              assert row["oracle"]=="exact", row
+              rows.append(row)
+          assert len(rows)==256
+          for case in ("sparse","burst","pressure","dense"):
+              by=collections.defaultdict(list)
+              for row in rows:
+                  if row["case"]==case: by[row["block"],row["arm"]].append(row)
+              for block in map(str,range(8)):
+                  arms=[by[block,arm] for arm in ("base","disabled","enabled","previous")]
+                  assert all(len(a)==2 for a in arms)
+                  signatures={(r["delivery"],r["frames"],r["bytes"],r["selected"]) for a in arms[:3] for r in a}
+                  assert len(signatures)==1,(case,block,signatures)
+              for key in ("scan_ns","prepare_ns","max_frame_ns","submit_ns","total_ns","seed_ns"):
+                  def value(r): return int(r["prepare_ns"])+int(r["submit_ns"]) if key=="total_ns" else int(r[key])
+                  ratios=[]
+                  for block in map(str,range(8)):
+                      base=statistics.median(value(r) for r in by[block,"base"])
+                      new=statistics.median(value(r) for r in by[block,"enabled"])
+                      ratios.append((new/base-1)*100)
+                  print(f"DEV313_RESULT case={case} metric={key} paired_pct={statistics.median(ratios):.3f} wins={sum(x<0 for x in ratios)}/8")
+          PY
       - shell: bash
         run: |
           cd "$RUNNER_TEMP/candidate"
+          cargo test --locked -p victory-gpu --lib stream_exact -- --nocapture
           cargo test --locked -p victory-gpu --lib stream_policy -- --nocapture
           cargo test --locked -p victory-gpu --lib background_cursor -- --nocapture
           cargo test --locked -p victory-gpu --lib stream_wanted_index_matches_linear_stamps -- --nocapture
