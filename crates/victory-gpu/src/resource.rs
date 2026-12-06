@@ -684,6 +684,13 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    #[cfg(windows)]
+    pub(crate) fn exact_host_copy(&self, native:&windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT)->bool{
+        self.format==native.Format.0 as u32&&self.width==native.Width
+            &&self.height==native.Height&&self.depth==native.Depth
+            &&self.row_pitch==native.RowPitch
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;

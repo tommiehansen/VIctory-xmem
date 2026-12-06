@@ -1430,7 +1430,6 @@ fn read_back(
     let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
         .ok_or("no host texture subresource")?;
     let texture = &texture.texture;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1438,6 +1437,10 @@ fn read_back(
         crate::texture::upload(list, src.resource, texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
+    if source_box.is_null()&&list.texture_to_placed(data as usize,bytes,texture,src_sub,&dst.footprint){
+        return Ok(());
+    }
+    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     from.footprint.offset = u64::from(src_sub);
