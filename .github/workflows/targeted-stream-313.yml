@@ -1,7 +1,7 @@
-name: 313 compact covering index WARP lifecycle
+name: 313 packed covering index WARP lifecycle
 on:
   push:
-    branches: [dev/313-covering-warp-20261206]
+    branches: [dev/313-packed-warp-20261206]
 permissions:
   contents: read
 jobs:
@@ -16,8 +16,8 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 c2207d846dbfd38979cc19740fd9c5fde6d188de
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:c2207d846dbfd38979cc19740fd9c5fde6d188de; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 6db19847004ae66b11a21c38a8e29836bdf14f29
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:6db19847004ae66b11a21c38a8e29836bdf14f29; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
