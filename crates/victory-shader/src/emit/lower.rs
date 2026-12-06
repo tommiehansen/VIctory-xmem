@@ -21659,6 +21659,18 @@ mod tests {
     #[cfg(windows)]
     #[ignore="translated multi-resource geometry visibility pressure"]
     fn native_visibility_pressure_exact(){
+        native_visibility_pressure_fixture(&[8,12,16]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore="high-pressure visibility records with up to 224 guest data words"]
+    fn native_visibility_spill_pressure_exact(){
+        native_visibility_pressure_fixture(&[20,24,28]);
+    }
+
+    #[cfg(windows)]
+    fn native_visibility_pressure_fixture(field_counts:&[u32]){
         use super::super::{HostShader,host::{Host,Dispatch,Root,View,Stride},
             shader::{RECORDS_HERE,RECORDS_CHUNKS,RECORDS_SPACE,RECORD_TAG,
                 CARRY_RANGES_HERE,record_range_words}};
@@ -21673,7 +21685,10 @@ mod tests {
         const SOURCES:u32=8;
         let first_view=2+RECORDS_CHUNKS;
         RECORDS_HERE.set(Some(1));CARRY_RANGES_HERE.set(Some(true));
-        for fields in [8u32,12,16] {
+        for &fields in field_counts {
+            let out_words=if fields<=16{16}else{32};
+            let output_shift=if fields<=16{6}else{7};
+            let family=if fields<=16{"abi-visibility"}else{"abi-visibility-pressure"};
             let mut words=vec![0xBE82_0300,0xBE83_0380,0xBE84_0301,0xBE85_0380];
             for i in 0..SOURCES{
                 words.extend([0xF408_0201+(i<<8),0xFA00_0000+i*32]);
@@ -21695,8 +21710,8 @@ mod tests {
                     words.push((0x1D<<25)|(dst<<17)|(src<<9)|(256+dst));
                 }
             }
-            // Output rows are padded to 64 bytes, using lane * 64.
-            words.push(0x3406_0086);
+            // Output rows are padded to 64 or 128 bytes.
+            words.push(0x3406_0080|output_shift);
             for field in 0..fields{
                 words.extend([0xE070_1000+field*4,0x800A_0003+((4+field)<<8)]);
             }
@@ -21727,7 +21742,7 @@ mod tests {
                 };
                 validator.validate(&mut shader.dxil).unwrap();
                 if let Some(dir)=&out{
-                    let stem=format!("abi-visibility-{fields}-{mode}");
+                    let stem=format!("{family}-{fields}-{mode}");
                     std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
                     std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
                 }
@@ -21756,22 +21771,22 @@ mod tests {
                         records[rec+4..rec+8].copy_from_slice(&tail);
                         records.extend_from_slice(&data[i as usize]);
                     }
-                    let (tail,high)=record_range_words(23,11,u64::from(RECORDS_SPACE),LANES*64);
+                    let (tail,high)=record_range_words(23,11,u64::from(RECORDS_SPACE),LANES*out_words*4);
                     let rec=SOURCES as usize*8;
                     records[rec..rec+4].copy_from_slice(&[RECORD_TAG,23,11,(1<<31)|high]);
                     records[rec+4..rec+8].copy_from_slice(&tail);
                     let mut views:Vec<_>=(0..first_view+SOURCES).map(|_|View::NullTexture).collect();
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
-                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(LANES*16);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(LANES*out_words);
                     for i in 0..SOURCES{
                         views[(first_view+i) as usize]=View::Buffer{data:&data[i as usize],stride:Stride::Raw};
                     }
                     let got=host.dispatch(&root,&pso,&Dispatch{
                         roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
-                    let mut expected=vec![0u32;(LANES*16) as usize];
+                    let mut expected=vec![0u32;(LANES*out_words) as usize];
                     for lane in 0..LANES{
                         for field in 0..fields{
-                            expected[(lane*16+field) as usize]=data.iter()
+                            expected[(lane*out_words+field) as usize]=data.iter()
                                 .map(|v|v[(lane*fields+field) as usize]).fold(0,|a,b|a^b);
                         }
                     }
