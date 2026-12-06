@@ -1046,14 +1046,15 @@ impl TextureQueue {
             (slot, w.write, age)
         };
         let mut recent_visits = 0;
-        if let Some(ready) = &self.stream_ready
+        if remaining > 1
+            && let Some(ready) = &self.stream_ready
             && let Some(floor) = self.stream_cursor.want_recent(frame)
         {
             let (item, visits) = ready.next_recent(
                 frame,
                 floor,
                 &mut self.stream_cursor,
-                STREAM_STEP_MAX - 1,
+                (STREAM_STEP_MAX - 1).min(remaining - 1),
                 |_, slot| {
                     eligible(slot)
                         .filter(|w| w.looks == 0 && w.mapped == 0)
@@ -1068,11 +1069,11 @@ impl TextureQueue {
         let (item, visits) = self.stream_cursor.next_due(
             &self.by_due,
             frame,
-            remaining,
+            remaining - recent_visits,
             STREAM_STEP_MAX - recent_visits,
             |_, slot| eligible(slot).map(|w| selected(slot, w)),
         );
-        (item, visits)
+        (item, recent_visits + visits)
     }
 
     fn forget_hold(&mut self, index: u32) {
@@ -1266,6 +1267,10 @@ impl TextureQueue {
     }
 
     fn wake(&mut self, frame: u64, room: bool, wanted: &[(u32, u64)]) {
+        // Pressure uses the original scheduler; do not maintain its unused index.
+        if !room && self.stream_ready.take().is_some() {
+            self.stream_cursor = Default::default();
+        }
         for &(index, observed) in wanted {
             if let Some(&write) = self.held.get(&index)
                 && write <= observed
@@ -1413,6 +1418,24 @@ fn background_cursor_skips_future_slots_via_due_index_and_wraps_to_overdue_slots
     assert_eq!(q.stream_next(50, 96), (Some((4, 4, 49)), 1));
     assert_eq!(q.stream_next(40, 96), (Some((4, 4, 39)), 1));
     assert_eq!(q.stream_next(50, 0), (None, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn background_cursor_counts_rejected_recent_probes_against_budget() {
+    let mut q = TextureQueue::default();
+    q.written(1, 10, 10, false);
+    q.written(2, 10, 10, false);
+    let mut ready = crate::descriptor::stream_policy::ReadyIndex::default();
+    ready.update(1, 10, 10, true);
+    ready.update(2, 10, 10, true);
+    q.stream_ready = Some(ready);
+    q.active.insert(2);
+    assert_eq!(q.stream_next(10, 2), (Some((1, 1, 0)), 2));
+    q.stream_cursor = Default::default();
+    assert_eq!(q.stream_next(10, 1), (Some((1, 1, 0)), 1));
+    q.wake(10, false, &[]);
+    assert!(q.stream_ready.is_none());
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2270,14 +2293,6 @@ impl HostHeap {
         wanted: &[(u32, u64)],
     ) -> (Vec<(u32, u64)>, crate::descriptor::stream_policy::StreamQueueStats) {
         let mut q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        let ready = wanted
-            .iter()
-            .filter_map(|&(slot, stamp)| {
-                let w = q.slots.get(&slot)?;
-                (w.due <= frame && w.write <= stamp && !q.held.contains_key(&slot))
-                    .then_some((slot, w.write))
-            })
-            .collect();
         let total_slots = q.slots.len();
         let (due_sample, backlog, scan_cap) =
             crate::descriptor::stream_policy::sample_due(&q.by_due, total_slots, frame);
@@ -2302,18 +2317,26 @@ impl HostHeap {
             q.stream_ready = None;
             q.stream_cursor = Default::default();
         }
-        (
-            ready,
-            crate::descriptor::stream_policy::StreamQueueStats {
-                total_slots,
-                due_sample,
-                backlog,
-                scan_cap,
-                kinds: q.kinds,
-                sampled_oldest_write,
-                oldest_overdue,
-            },
-        )
+        let stats = crate::descriptor::stream_policy::StreamQueueStats {
+            total_slots,
+            due_sample,
+            backlog,
+            scan_cap,
+            kinds: q.kinds,
+            sampled_oldest_write,
+            oldest_overdue,
+        };
+        // The fallback performs its own material lookups under the queue lock.
+        let ready = if crate::descriptor::stream_policy::admit_stream_pass(&stats, true) {
+            wanted.iter().filter_map(|&(slot, stamp)| {
+                let w = q.slots.get(&slot)?;
+                (w.due <= frame && w.write <= stamp && !q.held.contains_key(&slot))
+                    .then_some((slot, w.write))
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        (ready, stats)
     }
 
     pub(crate) fn texture_stream_next(
