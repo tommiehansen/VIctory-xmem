@@ -1918,7 +1918,7 @@ fn native_local_sweep() {
     let Some([budget, used, shared_budget, shared_used]) =
         crate::host::made_host().and_then(|host| host.video_memory()) else { return; };
     let mut pool = NATIVE_LOCAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let pressure = used >= budget / 100 * 95 || shared_used >= shared_budget / 100 * 95;
+    let pressure = used >= budget / 100 * 95 || (shared_budget != 0 && shared_used >= shared_budget / 100 * 95);
     native_local_trim(&mut pool, if pressure { 0 } else { NATIVE_LOCAL_IDLE_CAP });
     #[cfg(feature = "diagnostics")]
     if crate::switch::on("VICTORY_NATIVE_LOCAL_SRV") {
@@ -1976,12 +1976,19 @@ impl NativeLocal {
             crate::host::read_there(start as *const u8, current);
             // The staging bytes are private to this recording/version.
             // card_before captures them into submission-owned send storage.
-            let staging = unsafe { std::slice::from_raw_parts_mut(own.shadow.data, current.len()) };
-            let runs = native_local_dirty(current,
-                previous.as_deref().unwrap_or(staging), *initialized);
+            let runs = match previous.as_deref() {
+                Some(old) => native_local_dirty(current, old, *initialized),
+                // The original control initialized all mapped bytes.
+                None => native_local_dirty(current, unsafe {
+                    std::slice::from_raw_parts(own.shadow.data, current.len())
+                }, *initialized),
+            };
             let mut sent = 0u64;
             for &(a,b) in &runs {
-                staging[a..b].copy_from_slice(&current[a..b]);
+                // In the optimized cold path staging need not be initialized
+                // until this write. Do not construct a reference to it first.
+                unsafe { std::ptr::copy_nonoverlapping(current.as_ptr().add(a),
+                    own.shadow.data.add(a), b-a); }
                 if previous.is_none() { own.shadow.card_changed(a,b); }
                 sent += (b-a) as u64;
             }
