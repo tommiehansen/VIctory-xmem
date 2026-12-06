@@ -10519,7 +10519,8 @@ impl<'a> Lower<'a> {
             // assuming that a backend splits an out-of-range vector load.
             let native_cbv = kind.is_some_and(|u| u.kind == ResourceType::Cbv)
                 && matches!(src, Source::Loaded { load, first: 0 }
-                    if self.native_fixed_descriptor(*load).is_some());
+                    if self.native_fixed_descriptor(*load).is_some()
+                        || self.native_dynamic_cbv_descriptor(*load).is_some());
             if native_cbv {
                 for k in 0..count {
                     let off = self.s.m.i32(4 * k);
@@ -10595,7 +10596,8 @@ impl<'a> Lower<'a> {
     /// its output image's size from the second), for the second one too where its dwords
     /// are read as numbers: its own dwords from its own view (#30).
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        if self.native_fixed_descriptor(site).is_some() || self.native_texture_descriptor(site).is_some() {
+        if self.native_fixed_descriptor(site).is_some() || self.native_texture_descriptor(site).is_some()
+            || self.native_dynamic_cbv_descriptor(site).is_some() {
             for &(_, v) in &inst.writes {
                 self.stale.insert(v);
                 self.vals.insert(v, Val::Missing("native resource descriptor used as data"));
@@ -12336,6 +12338,51 @@ impl<'a> Lower<'a> {
         Some((root.slot, word))
     }
 
+    // Resolve only the dynamic CBV expression traced from the exact
+    // producer: root constant << 5, plus aligned static table offset.
+    // The host checks selected declared CBV, bounds, snapshot and generation.
+    fn native_dynamic_cbv_descriptor(&self,load:Site)->Option<(u8,u32)>{
+        if !NATIVE_FIXED.get() || super::shader::records()==0
+            || !super::shader::records_carry_ranges()
+            || self.x.res.waterfall.loads.contains(&load){return None;}
+        let producer=&self.x.p.blocks[load.0].insts[load.1];
+        if producer.name()!="s_load_dwordx4"{return None;}
+        let a=self.scalar.get(&load)?;
+        let root=self.x.native.layout.get(a.param)?;
+        if root.root!=RootType::Table || a.dynamic.is_none() || a.dynamic2.is_some()
+            || a.offset%32!=0{return None;}
+        let mut proofs=self.x.res.root_indexed_sites.iter().enumerate()
+            .filter(|&(_,site)|*site==load);
+        let (index,_)=proofs.next()?;
+        let proof=self.x.res.root_indexed_views.get(index)?;
+        if proof.table_slot!=root.slot || proof.byte_offset!=a.offset || proof.shift!=5
+            || proofs.any(|(i,_)|self.x.res.root_indexed_views.get(i)!=Some(proof)){return None;}
+        // Require only CBV declarations for this table. No reinterpretation
+        // of a dynamically chosen SRV/UAV as a constant buffer.
+        let mut entries=self.x.native.used.iter().filter(|u|u.root==RootType::Table&&u.slot==root.slot);
+        if !entries.clone().any(|u|u.table_offset_dwords==a.offset/4)
+            || entries.any(|u|u.kind!=ResourceType::Cbv||u.dwords!=4||u.table_offset_dwords%8!=0)
+        {return None;}
+        let mut sites=HashSet::new();
+        for d in self.x.res.descriptors.iter().filter(|d|d.source.leaves().iter().any(|leaf|
+            matches!(leaf,Source::Loaded{load:l,..} if *l==load)))
+        {
+            let consumer=&self.x.p.blocks[d.site.0].insts[d.site.1];
+            if d.role!=Role::Resource || !matches!(&d.source,Source::Loaded{load:l,first:0} if *l==load)
+                || !matches!(consumer.name(),"s_buffer_load_dword"|"s_buffer_load_dwordx2"
+                    |"s_buffer_load_dwordx4"|"s_buffer_load_dwordx8"|"s_buffer_load_dwordx16")
+                || !matches!(&consumer.fields,Fields::Smem{soffset:Operand::Scalar{code:NULL,..},offset,..}
+                    if *offset%4==0&&(*offset as u32)<=0x00ff_ffff)
+            {return None;}
+            sites.insert(d.site);
+        }
+        if sites.is_empty() || producer.writes.iter().any(|&(_,v)|
+            self.idx.phi_uses.contains_key(&v)
+                || self.idx.inst_uses.get(&v).is_some_and(|uses|uses.iter().any(|u|!sites.contains(u)))
+                || !self.descriptor_only(v)){return None;}
+        Some((root.slot,u32::try_from(index).ok()?))
+    }
+
     // First texture family: a fixed eight-dword SRV, read only by image
     // loads, with no numerical descriptor uses or waterfall selection.
     fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
@@ -12391,6 +12438,16 @@ impl<'a> Lower<'a> {
                     let index = self.host_word(RootType::Other(super::USER_NATIVE_RAW_SRV), slot, word);
                     let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
                     self.handles.insert(key, h);
+                    return Ok(h);
+                }
+                if !sampler && *first==0 && props==(11,0)
+                    && let Some((slot,proof))=self.native_dynamic_cbv_descriptor(*load)
+                {
+                    let key=(self.cur,*load,*first,sampler,props);
+                    if let Some(&h)=self.handles.get(&key){return Ok(h);}
+                    let index=self.host_word(RootType::Other(super::USER_NATIVE_DYNAMIC_CBV),slot,proof);
+                    let h=self.s.heap_handle_at(self.cur,index,false,false,props,true);
+                    self.handles.insert(key,h);
                     return Ok(h);
                 }
                 if !sampler && *first == 0 && (1..=9).contains(&(props.0 & 0xFF))
@@ -21683,18 +21740,23 @@ mod tests {
     #[cfg(windows)]
     #[ignore = "translated fixed CBV execution and partial OOB oracle"]
     fn native_cbv_compute_exact() {
-        native_cbv_compute_fixture(true);
+        native_cbv_compute_fixture(true,false);
     }
 
     #[test]
     #[cfg(windows)]
     #[ignore = "compile-only fixed CBV export"]
     fn native_cbv_compute_export() {
-        native_cbv_compute_fixture(false);
+        native_cbv_compute_fixture(false,false);
     }
 
+    #[test]
     #[cfg(windows)]
-    fn native_cbv_compute_fixture(execute: bool) {
+    #[ignore="root-indexed dynamic CBV exact translated output"]
+    fn native_dynamic_cbv_compute_exact(){native_cbv_compute_fixture(true,true);}
+
+    #[cfg(windows)]
+    fn native_cbv_compute_fixture(execute: bool,dynamic:bool) {
         use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
             shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
                 CARRY_RANGES_HERE, record_range_words}};
@@ -21708,7 +21770,7 @@ mod tests {
         RECORDS_HERE.set(Some(1));
         CARRY_RANGES_HERE.set(Some(true));
         for offset in [0u32,4,12,16] {
-            let words = [
+            let mut words = vec![
                 0xBE820300, 0xBE830380, // s[2:3] input table
                 0xBE840301, 0xBE850380, // s[4:5] output table
                 0xF4080201, 0xFA000000, // CBV record
@@ -21720,20 +21782,31 @@ mod tests {
                 0xE0780000, 0x80040200, // buffer_store_dwordx4
                 S_ENDPGM,
             ];
-            let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
-            let used = || [ResourceType::Cbv, ResourceType::Uav].into_iter().enumerate()
-                .map(|(slot,kind)| UsedResource {
-                    kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
-                    stride: if slot == 0 { 0 } else { 1 }, dwords: 4,
-                    user_data: slot as u8, slot: slot as u8,
-                }).collect();
+            if dynamic{
+                words[5]=0x0C00_0000; // descriptor byte offset s6
+                words.insert(4,0x8F06_8506); // s_lshl_b32 s6,s6,5
+            }
+            let layout=||{
+                let mut roots=vec![root(RootType::Table,0,0),root(RootType::Table,1,1)];
+                if dynamic{roots.push(root(RootType::Constants,6,2));}
+                roots
+            };
+            let used=||{
+                let mut used:Vec<_>=[ResourceType::Cbv,ResourceType::Uav].into_iter().enumerate()
+                    .map(|(slot,kind)|UsedResource{
+                        kind,root:RootType::Table,table_offset_dwords:0,lower_bound:0,
+                        stride:if slot==0{0}else{1},dwords:4,user_data:slot as u8,slot:slot as u8,
+                    }).collect();
+                if dynamic{used.push(UsedResource{table_offset_dwords:8,..used[0]});}
+                used
+            };
             let base = lower_group_with_lds(&words, layout(), used(), false, [1,1,1], 0).unwrap();
             let native = super::with_native_fixed(|| lower_group_with_lds(
                 &words, layout(), used(), false, [1,1,1], 0)).unwrap();
             assert!(native.record_ranges.1 < base.record_ranges.1);
-            assert!(native.user_data.iter().any(|u|
-                u.root == RootType::Other(super::super::USER_NATIVE_RAW_SRV) && u.slot == 0));
-            assert!(native.user_data.iter().all(|u| u.root != RootType::Table || u.slot != 0));
+            let kind=if dynamic{super::super::USER_NATIVE_DYNAMIC_CBV}else{super::super::USER_NATIVE_RAW_SRV};
+            assert!(native.user_data.iter().any(|u|u.root==RootType::Other(kind)&&u.slot==0));
+            assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
             for (mode, lowered) in [base,native].into_iter().enumerate() {
                 assert_eq!(lowered.wave_size,None);
                 let mut shader = HostShader {
@@ -21744,32 +21817,42 @@ mod tests {
                 };
                 validator.validate(&mut shader.dxil).unwrap();
                 if let Some(dir) = &out {
-                    let stem = format!("abi-cbv-{offset}-{mode}");
+                    let stem=if dynamic{format!("abi-dynamic-cbv-{offset}-{mode}")}else{format!("abi-cbv-{offset}-{mode}")};
                     std::fs::write(dir.join(format!("{stem}.dxil")), &shader.dxil).unwrap();
                     std::fs::write(dir.join(format!("{stem}.words")), shader.user_data_dwords().to_string()).unwrap();
                 }
                 let Some(host) = host.as_ref() else { continue; };
                 let root = host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
                 let pso = host.compute_pipeline_with(&root,&shader.dxil).unwrap();
-                let mut constants = vec![0;shader.user_data_dwords().max(1) as usize];
-                for u in &shader.user_data {
-                    constants[u.index as usize] = match (u.root,u.slot) {
+                for selected in 0..if dynamic{2}else{1}{
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data{
+                    constants[u.index as usize]=match (u.root,u.slot){
                         (RootType::Table,0)=>0,
-                        (RootType::Table,1)=>32,
-                        (RootType::Other(k),0) if k == super::super::USER_NATIVE_RAW_SRV => 0,
-                        _ => panic!("unexpected CBV root {u:?}"),
+                        (RootType::Table,1)=>if dynamic{64}else{32},
+                        (RootType::Constants,2)=>selected,
+                        (RootType::Other(k),0) if k==kind=>0,
+                        _=>panic!("unexpected CBV root {u:?}"),
                     };
                 }
                 for data in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
-                    [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
-                    let mut records = vec![0u32;20];
-                    let address = u64::from(RECORDS_SPACE) + 64;
-                    records[..4].copy_from_slice(&[RECORD_TAG,address as u32,
-                        (1<<30) | (16<<15) | (address>>32) as u32,1<<31]);
-                    let (tail,high) = record_range_words(7,11,u64::from(RECORDS_SPACE),16);
-                    records[8..12].copy_from_slice(&[RECORD_TAG,7,11,(1<<31)|high]);
-                    records[12..16].copy_from_slice(&tail);
-                    records[16..].copy_from_slice(&data);
+                    [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]]{
+                    let out_record=if dynamic{16}else{8};
+                    let data_at=out_record+8;
+                    let mut records=vec![0u32;data_at+8];
+                    let other=data.map(|x|!x);
+                    for i in 0..if dynamic{2}else{1}{
+                        let at=i*8;
+                        let address=u64::from(RECORDS_SPACE)+(data_at+i*4) as u64*4;
+                        records[at..at+4].copy_from_slice(&[RECORD_TAG,address as u32,
+                            (1<<30)|(16<<15)|(address>>32) as u32,1<<31]);
+                    }
+                    let (tail,high)=record_range_words(7,11,u64::from(RECORDS_SPACE),16);
+                    records[out_record..out_record+4].copy_from_slice(&[RECORD_TAG,7,11,(1<<31)|high]);
+                    records[out_record+4..out_record+8].copy_from_slice(&tail);
+                    records[data_at..data_at+4].copy_from_slice(&data);
+                    records[data_at+4..data_at+8].copy_from_slice(&other);
+                    let data=if selected==0{data}else{other};
                     let mut views: Vec<_> = (0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
                     views[0] = View::Buffer{data:&data,stride:Stride::Raw};
                     views[1] = View::Buffer{data:&records,stride:Stride::Raw};
@@ -21780,7 +21863,9 @@ mod tests {
                         data.get((offset/4+i) as usize).copied().unwrap_or(0)).collect();
                     assert_eq!(got,vec![expected],"CBV offset={offset} mode={mode}");
                 }
-                println!("DR12_ABI_CBV_EXACT offset={offset} mode={mode}");
+                if dynamic{println!("DR14_DYNAMIC_CBV_EXACT offset={offset} mode={mode} selected={selected}");}
+                else{println!("DR12_ABI_CBV_EXACT offset={offset} mode={mode}");}
+                }
             }
         }
         CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
