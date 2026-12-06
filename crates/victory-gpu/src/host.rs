@@ -7229,14 +7229,29 @@ impl Batch {
             return;
         }
         let started = crate::clock::Instant::now();
+        // Keep the original iteration and ownership path outside admitted card runs.
+        let card = crate::um::card_range_active() && crate::safecopy::on();
         if self.fills.len() < FEW {
-            copy_batch_fills(&self.fills);
-            self.fills.clear();
+            if card && adjacent_card_pair(&self.fills) {
+                copy_card_fills(&self.fills);
+                self.fills.clear();
+            } else {
+                for (dst, src, len) in self.fills.drain(..) {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            }
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 let from = i * PART;
-                copy_batch_fills(&fills[from..(from+PART).min(fills.len())]);
+                let group = &fills[from..(from+PART).min(fills.len())];
+                if card && adjacent_card_pair(group) {
+                    copy_card_fills(group);
+                } else {
+                    for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                }
             });
         }
         let took = started.elapsed();
@@ -7555,14 +7570,21 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     got
 }
 
-// Keep the original loop when no card-backed memory can be involved.
-fn copy_batch_fills(fills: &[(usize,usize,usize)]) {
-    let single = |dst,src,len| copy_mapped(dst as *mut u8,src as *const u8,len,false);
-    if fills.len() < 2 || !crate::um::card_range_active() || !crate::safecopy::on() {
-        for &(d,s,n) in fills { single(d,s,n); }
-    } else {
-        copy_fill_runs(fills, |src,len| crate::um::resident(src,len), try_card_fill_run, single);
-    }
+// Check adjacent shape before any per-range residency lookup.
+fn adjacent_card_pair(fills: &[(usize,usize,usize)]) -> bool {
+    fills.windows(2).any(|p| {
+        let (_,src,len) = p[0];
+        let (_,next,n) = p[1];
+        len >= crate::pull::LEAST && n >= crate::pull::LEAST
+            && len.checked_add(n).is_some_and(|sum|sum <= 16 << 20)
+            && src.checked_add(len) == Some(next)
+            && crate::um::resident(src,len)
+    })
+}
+
+fn copy_card_fills(fills: &[(usize,usize,usize)]) {
+    copy_fill_runs(fills, |src,len| crate::um::resident(src,len), try_card_fill_run,
+        |dst,src,len| copy_mapped(dst as *mut u8,src as *const u8,len,false));
 }
 
 // Only consecutive fills in an existing batch can share a pull. Do not
@@ -7577,7 +7599,9 @@ fn copy_fill_runs(fills: &[(usize, usize, usize)],
         let (dst, src, len) = fills[first];
         let mut stop = first + 1;
         let mut total = len;
-        if len >= crate::pull::LEAST && len <= MAX && eligible(src,len) {
+        if len >= crate::pull::LEAST && len <= MAX
+            && fills.get(stop).is_some_and(|&(_,next,n)| n >= crate::pull::LEAST && src.checked_add(len)==Some(next))
+            && eligible(src,len) {
             while let Some(&(_, next, n)) = fills.get(stop) {
                 if n < crate::pull::LEAST || src.checked_add(total) != Some(next)
                     || total.checked_add(n).is_none_or(|sum| sum > MAX) { break; }
@@ -10578,7 +10602,11 @@ fn prc_card_fill_runs_real_fallback_paired() {
                 let began = std::time::Instant::now();
                 for _ in 0..64 {
                     if candidate {
-                        copy_batch_fills(&fills);
+                        if crate::um::card_range_active() && crate::safecopy::on() && adjacent_card_pair(&fills) {
+                            copy_card_fills(&fills);
+                        } else {
+                            for &(d,s,len) in &fills { one(d,s,len); }
+                        }
                     } else {
                         for &(d,s,len) in &fills { one(d,s,len); }
                     }
