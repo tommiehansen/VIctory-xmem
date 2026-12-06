@@ -955,6 +955,9 @@ impl<'a> Lower<'a> {
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
     /// four result dwords, made in the current block.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
+        static EARLY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let early=*EARLY.get_or_init(||std::env::var("VICTORY_BVH_TRIANGLE_EARLY").as_deref()==Ok("1"))
+            && !self.ray_probe && !self.loop_probe;
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The triangle's byte of the dword at byte 60: which of its
@@ -1032,8 +1035,8 @@ impl<'a> Lower<'a> {
             let x = self.s.m.bin(c, Bin::Sub, r[0], x);
             let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
             let y = self.s.m.bin(c, Bin::Sub, r[1], y);
-            let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
-            sheared.push((x, y, z));
+            let z=if early{r[2]}else{self.s.m.bin(c,Bin::Mul,sz,r[2])};
+            sheared.push((x,y,z));
         }
         let [(ax, ay, az), (bx, by, bz), (cx, cy, cz)] = sheared[..] else {
             unreachable!()
@@ -1060,29 +1063,45 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.bin(c, Bin::Xor, outside, on);
         let det = self.s.m.bin(c, Bin::Add, v, w);
         let det = self.s.m.bin(c, Bin::Add, u, det);
-        let t = self.s.m.bin(c, Bin::Mul, u, az);
-        let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
-        let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
-        // The distance is not negative: the numerator has the
-        // denominator's sign (or is 0). Ordered compares: a denominator
-        // of 0 or a NaN is a miss.
-        let front = self.s.m.cmp(c, pred::OGT, det, fzero);
-        let front_ahead = self.s.m.cmp(c, pred::OGE, t, fzero);
-        let front = self.s.m.bin(c, Bin::And, front, front_ahead);
-        let back = self.s.m.cmp(c, pred::OLT, det, fzero);
-        let back_ahead = self.s.m.cmp(c, pred::OLE, t, fzero);
-        let back = self.s.m.bin(c, Bin::And, back, back_ahead);
-        let ahead = self.s.m.bin(c, Bin::Or, front, back);
-        let hit = self.s.m.bin(c, Bin::And, inside, ahead);
-        let (far, near) = (
-            self.s.m.f32(f32::INFINITY.to_bits()),
-            self.s.m.f32(f32::NEG_INFINITY.to_bits()),
-        );
-        let facing_away = self.s.m.cmp(c, pred::OLT, det, fzero);
-        let missed = self.s.m.select(c, facing_away, near, far);
-        let t = self.s.m.select(c, hit, t, missed);
+        let (far,near)=(self.s.m.f32(f32::INFINITY.to_bits()),self.s.m.f32(f32::NEG_INFINITY.to_bits()));
+        let positive=self.s.m.cmp(c,pred::OGT,det,fzero);
+        let negative=self.s.m.cmp(c,pred::OLT,det,fzero);
+        let missed=self.s.m.select(c,negative,near,far);
+        let distance=|l:&mut Self,block,az,bz,cz|{
+            let t=l.s.m.bin(block,Bin::Mul,u,az);
+            let t2=l.s.m.bin(block,Bin::Mul,v,bz);
+            let t=l.s.m.bin(block,Bin::Add,t,t2);
+            let t2=l.s.m.bin(block,Bin::Mul,w,cz);
+            let t=l.s.m.bin(block,Bin::Add,t,t2);
+            let front_ahead=l.s.m.cmp(block,pred::OGE,t,fzero);
+            let front=l.s.m.bin(block,Bin::And,positive,front_ahead);
+            let back_ahead=l.s.m.cmp(block,pred::OLE,t,fzero);
+            let back=l.s.m.bin(block,Bin::And,negative,back_ahead);
+            let ahead=l.s.m.bin(block,Bin::Or,front,back);
+            let hit=l.s.m.bin(block,Bin::And,inside,ahead);
+            l.s.m.select(block,hit,t,missed)
+        };
+        // A rejected edge test or unordered/zero determinant cannot hit.
+        // Its determinant and barycentric numerators must still be returned.
+        // Only defer the Z shear and distance numerator, preserving FP order.
+        let t=if early{
+            let nonzero=self.s.m.bin(c,Bin::Or,positive,negative);
+            let possible=self.s.m.bin(c,Bin::And,inside,nonzero);
+            let calculate=self.s.m.new_block();
+            let join=self.s.m.new_block();
+            self.s.m.terminate(c,Term::CondBr(possible,calculate,join));
+            self.cur=calculate;
+            let az=self.s.m.bin(calculate,Bin::Mul,sz,az);
+            let bz=self.s.m.bin(calculate,Bin::Mul,sz,bz);
+            let cz=self.s.m.bin(calculate,Bin::Mul,sz,cz);
+            let value=distance(self,calculate,az,bz,cz);
+            self.s.m.terminate(calculate,Term::Br(join));
+            self.cur=join;
+            let result=self.s.m.phi(join,self.s.t.f32);
+            self.s.m.set_phi(result,vec![(missed,c),(value,calculate)]);
+            result
+        }else{distance(self,c,az,bz,cz)};
+        let c=self.cur;
         let weight = |l: &mut Self, n: V| {
             let (first, second) = (l.s.m.cmp(c, pred::EQ, n, k0), l.s.m.cmp(c, pred::EQ, n, k1));
             let rest = l.s.m.select(c, second, v, w);

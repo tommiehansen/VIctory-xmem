@@ -24,6 +24,10 @@ jobs:
           grep -q '4 passed; 0 failed' bvh-stream.log
           VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-vector.log
           grep -q '4 passed; 0 failed' bvh-vector.log
+          VICTORY_BVH_TRIANGLE_EARLY=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-triangle.log
+          grep -q '4 passed; 0 failed' bvh-triangle.log
+          VICTORY_BVH_TRIANGLE_EARLY=1 VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-combined.log
+          grep -q '4 passed; 0 failed' bvh-combined.log
           cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay --no-run
           cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle --no-run
           cargo test --locked -p victory-gpu --lib geometry_card:: -- --test-threads=1
@@ -34,7 +38,7 @@ jobs:
           grep -q 'DIRECT_SINGLE_EXACT bytes=256 dispatches=0' upload.log
           PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee guest.log
           test "$(grep -c 'PRC_GUEST_REPLAY backend=warp mode=thin.*oracle=exact' guest.log)" = 20
-          PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1 VICTORY_SEND_PACKED_RUNS=1 VICTORY_SEND_DIRECT_SINGLE=1 VICTORY_NATIVE_RAW_SRV=1 VICTORY_NATIVE_GRAPHICS_ABI=1 VICTORY_NATIVE_INDIRECT_ABI=1 VICTORY_SHADOW_DIRTY_QUEUE=1 VICTORY_GEOMETRY_ALLOC_HINT=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee guest-enabled.log
+          PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1 VICTORY_SEND_PACKED_RUNS=1 VICTORY_SEND_DIRECT_SINGLE=1 VICTORY_SEND_DIRECT_MULTI=1 VICTORY_NATIVE_RAW_SRV=1 VICTORY_NATIVE_GRAPHICS_ABI=1 VICTORY_NATIVE_INDIRECT_ABI=1 VICTORY_SHADOW_DIRTY_QUEUE=1 VICTORY_GEOMETRY_ALLOC_HINT=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee guest-enabled.log
           test "$(grep -c 'PRC_GUEST_REPLAY backend=warp mode=thin.*oracle=exact' guest-enabled.log)" = 20
           PRC_HWRT_ADAPTIVE=1 PRC_HWRT_SUSTAINED=1 VICTORY_D3D12_WARP=1 VICTORY_GEOMETRY_ON_CARD=1 VICTORY_GEOMETRY_FENCE_RETIRE=1 cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle -- --ignored --nocapture --test-threads=1 | tee paired.log
           for depth in 0 1 2 3 4; do
@@ -52,3 +56,5 @@ jobs:
             bvh.log
             bvh-stream.log
             bvh-vector.log
+            bvh-triangle.log
+            bvh-combined.log
