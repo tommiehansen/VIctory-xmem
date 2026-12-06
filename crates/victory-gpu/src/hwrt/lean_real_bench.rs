@@ -40,12 +40,12 @@ impl Real for LeanReal {
 }
 #[derive(Clone,Copy)]
 enum Op { Copy(u64,u64), Contains(u64), Insert(u64), Remove(u64), Free(u64,u64) }
-fn addr(i:u64, dispersed:bool, mixed:bool)->u64 {
+fn addr(i:u64, dispersed:bool, mixed:u8)->u64 {
     let base=if dispersed { 0x100000000 + (i*0x9e3779b9 % 100003)*0x1000000 + i*256 % 0x1000000 }
     else { 0x100000000 + i*256 };
-    base+if mixed && i%7==0 {i%255+1} else {0}
+    base+if mixed==2 || (mixed==1 && i%7==0) {i%255+1} else {0}
 }
-fn run<R:Real>(seed:&[u64],ops:&[Op])->(u128,u64,usize) {
+fn run<R:Real>(seed:&[u64],ops:&[Op],ignore_free:bool)->(u128,u64,usize) {
     let mut r=R::default(); for &key in seed {r.insert(key);}
     let mut digest=0u64;
     let start=Instant::now();
@@ -55,7 +55,7 @@ fn run<R:Real>(seed:&[u64],ops:&[Op])->(u128,u64,usize) {
             Op::Contains(k)=>u64::from(r.contains(&k)),
             Op::Insert(k)=>{r.insert(k);0}
             Op::Remove(k)=>{r.remove(&k);0}
-            Op::Free(lo,hi)=>r.forget(lo,hi) as u64,
+            Op::Free(lo,hi)=>{if !ignore_free {r.forget(lo,hi);} 0},
         };
         digest=digest.rotate_left(5)^black_box(v);
     }
@@ -64,14 +64,16 @@ fn run<R:Real>(seed:&[u64],ops:&[Op])->(u128,u64,usize) {
 fn main(){
     println!("lean_real,scenario,block,variant,ns,digest,entries");
     for (name,n,dispersed,stream,mixed) in [
-        ("hot_1k",1024,false,false,false),
-        ("hot_32k",32768,false,false,false),
-        ("hot_110k",110000,false,false,false),
-        ("dispersed_110k",110000,true,false,false),
-        ("streaming_110k",110000,false,true,false),
-        ("streaming_dispersed",110000,true,true,false),
-        ("mixed_110k",110000,false,false,true),
-        ("streaming_mixed",110000,true,true,true),
+        ("hot_1k",1024,false,false,0),
+        ("hot_32k",32768,false,false,0),
+        ("hot_110k",110000,false,false,0),
+        ("dispersed_110k",110000,true,false,0),
+        ("streaming_110k",110000,false,true,0),
+        ("streaming_dispersed",110000,true,true,0),
+        ("mixed_110k",110000,false,false,1),
+        ("streaming_mixed",110000,true,true,1),
+        ("unaligned_hot",110000,true,false,2),
+        ("unaligned_stream",110000,true,true,2),
     ] {
         let seed:Vec<_>=(0..n).map(|i|addr(i,dispersed,mixed)).collect();
         let mut ops=Vec::new();
@@ -87,20 +89,22 @@ fn main(){
                 _=>ops.push(Op::Contains(src))
             }
             if stream && i%128==0 {
-                let base=addr(n+i/128*16,false,false);
+                let base=0x8000000000+i/128*16*256;
                 for k in 0..16 {ops.push(Op::Insert(base+k*256));}
                 ops.push(Op::Free(base,base+16*256));
             }
         }
-        run::<HashSet<u64>>(&seed,&ops);run::<BTreeSet<u64>>(&seed,&ops);run::<LeanReal>(&seed,&ops);
+        run::<HashSet<u64>>(&seed,&ops,false);run::<BTreeSet<u64>>(&seed,&ops,false);run::<LeanReal>(&seed,&ops,false);
         for b in 0..8 {
             let mut rows=Vec::new();
-            for arm in if b%2==0 {[0,1,2]} else {[2,1,0]} {
-                let result=match arm {0=>run::<HashSet<u64>>(&seed,&ops),1=>run::<BTreeSet<u64>>(&seed,&ops),_=>run::<LeanReal>(&seed,&ops)};
-                println!("lean_real,{name},{b},{},{},{},{}",["hash","tree","range_hash"][arm],result.0,result.1,result.2);
-                rows.push(result);
+            for arm in if b%2==0 {[0,1,2,3]} else {[3,2,1,0]} {
+                let result=match arm {0=>run::<HashSet<u64>>(&seed,&ops,false),1=>run::<BTreeSet<u64>>(&seed,&ops,false),2=>run::<LeanReal>(&seed,&ops,false),_=>run::<HashSet<u64>>(&seed,&ops,true)};
+                println!("lean_real,{name},{b},{},{},{},{}",["hash","tree","paged_hash","hash_no_free"][arm],result.0,result.1,result.2);
+                rows.push((arm,result));
             }
-            assert!(rows.iter().all(|r|r.1==rows[0].1&&r.2==rows[0].2));
+            let oracle=rows.iter().find(|r|r.0==0).unwrap().1;
+            assert!(rows.iter().all(|r|r.1.1==oracle.1));
+            assert!(rows.iter().filter(|r|r.0!=3).all(|r|r.1.2==oracle.2));
         }
     }
 }
