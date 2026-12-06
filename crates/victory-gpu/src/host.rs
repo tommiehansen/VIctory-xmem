@@ -1002,6 +1002,44 @@ mod tests {
         assert_eq!(super::list_number(""), None);
     }
 
+    #[test]
+    fn read_there_only_initializes_unread_bytes() {
+        let base=0x10000usize;
+        let mut dense=vec![0xcdu8;128<<10];
+        let len=dense.len();
+        let mut reads=0;
+        assert_eq!(super::read_there_runs(base,&mut dense,&[(base,len)],|_,dst|{
+            reads+=1;
+            // Direct proof that a successful full read wasn't precleared.
+            assert!(dst.iter().all(|&b|b==0xcd));
+            dst.fill(0x5a);
+            true
+        }),len);
+        assert_eq!(reads,1);
+        assert!(dense.iter().all(|&b|b==0x5a));
+        // Known holes at both ends and between runs; a failed bulk read
+        // corrupts its prefix, then individual pages settle the bytes.
+        let mut sparse=vec![0xcdu8;0x8000];
+        let runs=[(base+0x1000,0x3000),(base+0x6000,0x1000)];
+        let got=super::read_there_runs(base,&mut sparse,&runs,|at,dst|{
+            if at==base+0x1000 && dst.len()==0x1000 {
+                dst.fill(0x11);true
+            }else if at==base+0x3000 && dst.len()==0x1000 {
+                dst.fill(0x33);true
+            }else if at==base+0x6000 && dst.len()==0x1000 {
+                assert!(dst.iter().all(|&b|b==0xcd));
+                dst.fill(0x66);true
+            }else{
+                dst.fill(0xee);false
+            }
+        });
+        assert_eq!(got,0x3000);
+        for (page,expected) in [0,0x11,0,0x33,0,0,0x66,0].into_iter().enumerate(){
+            assert!(sparse[page*0x1000..(page+1)*0x1000].iter().all(|&b|b==expected),"page {page}");
+        }
+        println!("DR14_SNAPSHOT_EXACT dense_bytes={} preclear_bytes=0 sparse_pages=8",len);
+    }
+
     /// What is there of a range some of whose pages are not: those bytes,
     /// counted, and zeros for the rest, whatever the buffer held.
     #[test]
@@ -7745,38 +7783,49 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// and by pieces where that fails; memory it has no record of by pieces.
 #[track_caller]
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
-    dst.fill(0);
-    let (start, len) = (src as usize, dst.len());
-    let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
-    }
-    for (at, n) in runs {
-        let piece = &mut dst[at - start..at - start + n];
-        if read_into(at as *const u8, piece) {
-            got += n;
+    let (start,len)=(src as usize,dst.len());
+    if len==0 {return 0;}
+    let runs=crate::inplace::shown_runs(start,len);
+    // With no mapping record, the original attempts the entire span.
+    // Avoid allocating a single-element Vec solely for that attempt.
+    let whole=[(start,len)];
+    let runs=if runs.is_empty(){&whole[..]}else{&runs[..]};
+    read_there_runs(start,dst,runs,|at,piece|read_into(at as *const u8,piece))
+}
+
+/// Read the same runs, in the same order, but initialize only bytes a
+/// successful read did not overwrite. The destination is an independent
+/// host snapshot, not an alias of the title source.
+#[inline]
+fn read_there_runs(start:usize,dst:&mut [u8],runs:&[(usize,usize)],
+    mut read:impl FnMut(usize,&mut [u8])->bool)->usize {
+    let mut got=0;
+    let mut covered=0;
+    for &(at,n) in runs {
+        let offset=at-start;
+        if offset>covered {dst[covered..offset].fill(0);}
+        covered=covered.max(offset+n);
+        let piece=&mut dst[offset..offset+n];
+        if read(at,piece){
+            got+=n;
             continue;
         }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
-        for_pieces(at, n, 64 << 10, |from, n| {
-            let piece = &mut dst[from - start..from - start + n];
-            if read_into(from as *const u8, piece) {
-                got += n;
+        // A failed read may have written a prefix. Every byte is retried
+        // below; zero only a leaf that ultimately fails.
+        for_pieces(at,n,64<<10,|from,n|{
+            let piece=&mut dst[from-start..from-start+n];
+            if read(from,piece){
+                got+=n;
                 return;
             }
-            piece.fill(0);
-            for_pieces(from, n, 4 << 10, |from, n| {
-                let piece = &mut dst[from - start..from - start + n];
-                if read_into(from as *const u8, piece) {
-                    got += n;
-                } else {
-                    piece.fill(0);
-                }
+            for_pieces(from,n,4<<10,|from,n|{
+                let piece=&mut dst[from-start..from-start+n];
+                if read(from,piece){got+=n;}
+                else{piece.fill(0);}
             });
         });
     }
+    dst[covered..].fill(0);
     got
 }
 

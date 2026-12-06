@@ -1,0 +1,18 @@
+name: DR XIV snapshot no preclear
+on:
+  push:
+    branches: ['btd/dr14-snapshot-no-preclear-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib read_there_only_initializes_unread_bytes -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib what_is_there_is_read_and_the_rest_is_zeros -- --nocapture --test-threads=1
+      - name: Exact sparse fallback with safe copy
+        env:
+          VICTORY_SAFECOPY: '1'
+        run: cargo test --locked -p victory-gpu --lib what_is_there_is_read_and_the_rest_is_zeros -- --nocapture --test-threads=1
