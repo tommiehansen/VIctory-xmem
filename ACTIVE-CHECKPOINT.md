@@ -32,9 +32,9 @@ Use established English `Perf: GPU - <description>` or `Perf: Shader - <descript
 - Delivery 10%: #703/#704/#705 verified Ready/mergeable; no repeat. Publish qualified independent mechanisms, resolve draft blockers. Mandatory title prefix checked before creation and after publication. #692 external FPS evidence ledger 5731561. #313 closed, DR XV exclusive. PRC resume 00bfd85.
 
 ## BTD 50/35/15 — next
-- BTD: ordinal and readback 2b7ff4e handed off, pure mutation payload cf505c6 passed. Mixed projection 13d23cd CI47701275643 pending; BTD owns correction. Allocation unverified; retain 80/15/5 and 50/35/15, unused shader to ABI. DR XV exclusive; #313 closed.
-- ABI: compiled plan/ordinal remove repeated analysis/search. Next target whole redundant command preparation, payload publication and dispatch translation across actual mesh/pixel/RT/indirect paths. Use existing mutation/lifetime boundaries; avoid new caches/registries. Preserve cold/mixed costs. Clamp bypass/Vulkan graphics/RT parked.
-- Ownership: readback bd1ed87 CI47699941260 failed exact landed row 0 (205 sentinel unchanged vs 0..15), resource.rs:4638. Diagnose actual landing/offset/fence/retirement vs oracle, fix exact semantics and rerun targeted initial gate. Then broader staging/CPU/GPU work elimination with proven physical alias/lifetime. No DR XV overlap.
+- BTD f382f72: ordinal, readback 2b7ff4e, pure payload cf505c6 handed off. Mixed projection 13d23cd CI47701275643 PASS; hand off. Allocation unverified; retain 80/15/5 and 50/35/15, unused shader to ABI. DR XV exclusive; #313 closed.
+- ABI: mutation-owned pure/mixed payloads skip reconstruction/publication. Target substantial remaining dispatch/draw preparation, command translation and proof/retention with existing exact mutation boundaries. Rank by frequency and absolute cost; no duplicate layers. Global memory::ready bypass rejected absent pending release/maintenance proof. Clamp bypass/Vulkan graphics/RT parked.
+- Ownership: readback 2b7ff4e CI47701103302 passed exact offsets, eight rows/padding and GPU oracle; both failures test-only. PRC qualifies. Target whole intermediate staging/copies/allocations, preserve physical aliasing, queue/lifetime and retirement. Avoid small arena variants or DR XV duplication.
 - Shader: no credible independent candidate last cycle. Investigate only concrete high-cost dataflow/RT/indirect mechanisms with new evidence, hard cap 15%, unused to ABI. No rejected variants or repeat fork analysis.
 
 ## Outstanding follow-up evidence (not hardware-only promotion blockers)
