@@ -3,6 +3,7 @@
 //! drops the cache's reference, using the existing fence retirement path.
 use super::freed::{AddressMap, Spans};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
 
 pub(super) const BUDGET: u64 = 512 << 20;
 const IDLE_MS: u64 = 30_000;
@@ -12,6 +13,7 @@ type Key = (u64, u32, bool);
 struct Entry<T> {
     value: T,
     charge: u64,
+    group: Option<u64>,
     used: AtomicU64,
 }
 
@@ -30,6 +32,8 @@ pub(super) struct Stats {
 pub(super) struct MeshletCache<T> {
     map: AddressMap<Key, Entry<T>>,
     budget: u64,
+    // committed block address -> (charge, number of cache entries)
+    groups: HashMap<u64, (u64, usize)>,
     bytes: u64,
     peak: u64,
     hits: AtomicU64,
@@ -44,7 +48,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, groups: HashMap::new(), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: AtomicU64::new(0),
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
@@ -53,7 +57,9 @@ impl<T> MeshletCache<T> {
     pub(super) fn get(&self, key: &Key, now: u64) -> Option<&T> {
         match self.map.get(key) {
             Some(entry) => {
-                entry.used.fetch_max(now, Ordering::Relaxed);
+                if now > entry.used.load(Ordering::Relaxed) {
+                    entry.used.fetch_max(now, Ordering::Relaxed);
+                }
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(&entry.value)
             }
@@ -64,16 +70,39 @@ impl<T> MeshletCache<T> {
         }
     }
 
+    fn release_charge(groups: &mut HashMap<u64, (u64, usize)>, bytes: &mut u64, entry: &Entry<T>) {
+        if let Some(group) = entry.group {
+            let (charge, count) = groups.get_mut(&group).expect("owned block");
+            debug_assert_eq!(*charge, entry.charge);
+            *count -= 1;
+            if *count == 0 {
+                *bytes -= *charge;
+                groups.remove(&group);
+            }
+        } else {
+            *bytes -= entry.charge;
+        }
+    }
+
     fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
         let Some(entry) = self.map.remove(key) else { return false };
-        self.bytes -= entry.charge;
+        Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
         dropped.push(entry.value);
         true
     }
 
     // Evict the least recently used entries in a batch rather than sorting
     // on every miss once the budget fills. Never invalidate a list's lease.
+    #[cfg(test)]
     pub(super) fn insert(&mut self, key: Key, value: T, charge: u64, now: u64) -> Vec<T> {
+        self.insert_inner(key, value, None, charge, now)
+    }
+
+    pub(super) fn insert_shared(&mut self, key: Key, value: T, group: u64, charge: u64, now: u64) -> Vec<T> {
+        self.insert_inner(key, value, Some(group), charge, now)
+    }
+
+    fn insert_inner(&mut self, key: Key, value: T, group: Option<u64>, charge: u64, now: u64) -> Vec<T> {
         let mut dropped = Vec::new();
         self.remove(&key, &mut dropped);
         if charge == 0 || charge > self.budget {
@@ -81,7 +110,8 @@ impl<T> MeshletCache<T> {
             dropped.push(value);
             return dropped;
         }
-        let room = self.budget - charge;
+        let added = if group.is_some_and(|g| self.groups.contains_key(&g)) { 0 } else { charge };
+        let room = self.budget - added;
         if self.bytes > room {
             let target = room.min(self.budget - self.budget / 4);
             let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
@@ -94,16 +124,21 @@ impl<T> MeshletCache<T> {
             }
         }
         debug_assert!(self.bytes <= room);
-        self.map.insert(key, Entry { value, charge, used: AtomicU64::new(now) });
-        self.bytes += charge;
+        if let Some(group) = group {
+            let (old_charge, count) = self.groups.entry(group).or_insert((charge, 0));
+            debug_assert_eq!(*old_charge, charge);
+            *count += 1;
+        }
+        self.map.insert(key, Entry { value, charge, group, used: AtomicU64::new(now) });
+        self.bytes += added;
         self.peak = self.peak.max(self.bytes);
         dropped
     }
 
     pub(super) fn invalidate(&mut self, spans: &Spans) {
-        let mut bytes = 0;
-        let removed = self.map.invalidate(spans, |_, entry, _| bytes += entry.charge);
-        self.bytes -= bytes;
+        let groups = &mut self.groups;
+        let bytes = &mut self.bytes;
+        let removed = self.map.invalidate(spans, |_, entry, _| Self::release_charge(groups, bytes, entry));
         self.freed += removed as u64;
     }
 
@@ -133,6 +168,31 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_shared_blocks_charge_once_until_last_owner() {
+        for indexed in [false, true] {
+            let mut cache = MeshletCache::new(indexed, 256);
+            for i in 0..8 {
+                cache.insert_shared((0x1000+i*256, 3, false), i, 100, 64, i);
+            }
+            assert_eq!(cache.stats().bytes, 64);
+            cache.invalidate(&Spans::One((0x1000, 0x1700)));
+            assert_eq!(cache.stats().bytes, 64);
+            cache.invalidate(&Spans::One((0x1700, 0x1800)));
+            assert_eq!(cache.stats().bytes, 0);
+            for page in 0..16u64 {
+                for j in 0..16u64 {
+                    cache.insert_shared((0x2000+(page*16+j)*256, 3, false), j, page, 64, page);
+                    assert!(cache.stats().bytes <= 256);
+                }
+            }
+            assert!(cache.stats().evicted > 0);
+            cache.invalidate(&Spans::One((0, u64::MAX)));
+            assert_eq!(cache.stats().bytes, 0);
+            assert!(cache.groups.is_empty());
+        }
+    }
 
     #[test]
     fn hwrt_meshlet_cache_repeated_laps_remain_bounded() {
