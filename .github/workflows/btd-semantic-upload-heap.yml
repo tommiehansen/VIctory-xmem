@@ -2,6 +2,7 @@ name: BTD semantic upload heap generation
 on:
   push:
     branches: ['btd/phase13-upload-generations-20261206']
+  workflow_dispatch:
 jobs:
   exact:
     runs-on: windows-latest
@@ -13,7 +14,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           cargo test --locked -p victory-gpu --features diagnostics --lib semantic_upload_generation_readback -- --ignored --nocapture --test-threads=1 | tee exact.log
           grep -q 'SEMANTIC_UPLOAD_EXACT' exact.log
+          cargo test --locked -p victory-gpu --features diagnostics --lib semantic_upload_generation_order -- --ignored --nocapture --test-threads=1 | tee order.log
+          grep -q 'SEMANTIC_UPLOAD_ORDER_EXACT' order.log
       - run: cargo check --locked -p victory-gpu --all-targets
+  paired:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib --no-run
+          echo "block,arm,mode,workload,iter,record_ns,submit_ns,total_ns,bytes,ranges,carded_bytes,exact" > samples.csv
+          for block in {1..8}; do
+            if (( block % 2 )); then order="0 1 1 0"; else order="1 0 0 1"; fi
+            arm=0
+            for mode in $order; do
+              arm=$((arm+1))
+              VICTORY_SEMANTIC_UPLOAD_HEAP=$mode cargo test --locked -p victory-gpu --features diagnostics --lib semantic_upload_paired_benchmark -- --ignored --nocapture --test-threads=1 > arm.log 2>&1 || { cat arm.log; exit 1; }
+              cat arm.log
+              test "$(grep -c "SEMANTIC_UPLOAD_BENCH mode=$mode" arm.log)" = 16
+              grep 'SEMANTIC_UPLOAD_BENCH mode=' arm.log | sed -E 's/.*SEMANTIC_UPLOAD_BENCH mode=([01]) workload=([^ ]+) iter=([0-9]+) record_ns=([0-9]+) submit_ns=([0-9]+) total_ns=([0-9]+) bytes=([0-9]+) ranges=([0-9]+) carded_bytes=([0-9]+) exact=true.*/'"$block,$arm"',\1,\2,\3,\4,\5,\6,\7,\8,\9,true/' >> samples.csv
+            done
+          done
+          test "$(wc -l < samples.csv)" = 513
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semantic-upload-paired-samples
+          path: samples.csv
