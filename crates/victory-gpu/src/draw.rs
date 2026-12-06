@@ -1016,9 +1016,12 @@ type TargetKey = (usize, (usize, [u32; 7]));
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if crate::semantic_observer::piece_overlaps(address,1){
         let view=crate::semantic_observer::piece_tail(address)?;
-        let len=if srv{view.len}else{view.len.min(1<<16)} as u64;
-        if srv || view.gpu.is_multiple_of(256){view.binding.retain(list);return Some(view.gpu);}
-        return list.fill_scratch(view.system as *const u8,len);
+        // native pieces must never defer a CPU read of a revocable generation
+        if !srv && !view.gpu.is_multiple_of(256) {
+            return None;
+        }
+        view.binding.retain(list);
+        return Some(view.gpu);
     }
     let shadow = crate::shadow::find(address, 1)?;
     let len = if srv {
