@@ -556,6 +556,10 @@ pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<Nativ
 
 /// Publish a complete table after native_raw_key verified its snapshots.
 pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
+    native_raw_publish_selected(&prepared.iter().collect::<Vec<_>>())
+}
+
+pub(crate) fn native_raw_publish_selected(prepared: &[&NativeRawPrepared]) -> Option<NativeRawLease> {
     let count = u32::try_from(prepared.len()).ok()?;
     if count == 0 || count > 8 { return None; }
     let heap = canon().host;
@@ -677,12 +681,30 @@ mod native_record_tests {
                 prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
                     offset: i as u64*128, len: 128});
             }
+            if count>=4 {
+                let list=host.new_list().expect("incremental recording");
+                let first=list.prepare_native_raw(&prepared[..3]).expect("first group");
+                let second=list.prepare_native_raw(&prepared[1..4]).expect("shifted group");
+                assert_eq!(&second[..2],&first[1..3]);
+                assert!(!first.contains(&second[2]));
+                let third=list.prepare_native_raw(&prepared[..3]).expect("original group");
+                assert_eq!(first,third);
+                let mut changed=prepared[0].words;
+                changed[7]^=1;
+                // Corrupt the captured snapshot, not guest memory; stale
+                // records cannot use the retained slot even on a group hit.
+                let saved=prepared[0].words;
+                prepared[0].words=changed;
+                assert!(list.prepare_native_raw(&prepared[..3]).is_none());
+                prepared[0].words=saved;
+                println!("DR14_RAW_INCREMENTAL_EXACT count={count} reused=2 new=1");
+            }
             for block in 0..8 {
                 let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
                 for (pos, reuse) in order.into_iter().enumerate() {
                     let list = host.new_list().expect("recording");
                     let mut uncached = Vec::with_capacity(128);
-                    let mut indices = [0; 128];
+                    let mut indices = Vec::with_capacity(128);
                     let begin = std::time::Instant::now();
                     let mut cold_ns = 0;
                     for op in 0..128 {
@@ -693,12 +715,12 @@ mod native_record_tests {
                             let lease = native_raw_publish(&prepared).expect("uncached table");
                             let index = lease.index();
                             uncached.push(lease);
-                            index
+                            (0..count as u32).map(|i|index+i).collect()
                         };
                         if op == 0 {
                             cold_ns = begin.elapsed().as_nanos();
                         }
-                        indices[op] = index;
+                        indices.push(index);
                     }
                     let prepare_ns = begin.elapsed().as_nanos();
                     let unique = indices.into_iter().collect::<std::collections::HashSet<_>>().len();

@@ -6229,12 +6229,13 @@ impl<T> NativeRawBatch<T> {
         Some(i)
     }
 
-    fn publish(&self,mut publish:impl FnMut(&[T])->Option<u32>)->Option<Vec<u32>>{
+    fn publish(&self,mut publish:impl FnMut(&[T])->Option<Vec<u32>>)->Option<Vec<u32>>{
         let mut indices=Vec::with_capacity(self.prepared.len());
-        // The existing descriptor lease has a hard eight-entry limit.
+        // Independent entries may reuse noncontiguous retained slots.
         for chunk in self.prepared.chunks(8){
-            let first=publish(chunk)?;
-            for i in 0..chunk.len(){indices.push(first.checked_add(i as u32)?);}
+            let slots=publish(chunk)?;
+            if slots.len()!=chunk.len(){return None;}
+            indices.extend(slots);
         }
         Some(indices)
     }
@@ -6255,12 +6256,12 @@ fn native_raw_batch_independent_indices_and_chunk_bounds(){
     let mut chunks=Vec::new();
     let slots=batch.publish(|values|{
         chunks.push(values.to_vec());
-        Some(if chunks.len()==1{100}else{200})
+        Some(if chunks.len()==1{vec![100,101,102,103,104,105,106,107]}else{vec![200,201,202]})
     }).unwrap();
     assert_eq!(chunks,vec![(0..8).collect::<Vec<_>>(),vec![8,9,100]]);
     assert_eq!(slots,vec![100,101,102,103,104,105,106,107,200,201,202]);
     assert!(batch.publish(|_|None).is_none());
-    assert!(batch.publish(|_|Some(u32::MAX)).is_none());
+    assert!(batch.publish(|_|Some(vec![u32::MAX])).is_none());
     assert_eq!(NativeRawBatch::<u32>::new().publish(|_|panic!("empty batch")),Some(vec![]));
 }
 
