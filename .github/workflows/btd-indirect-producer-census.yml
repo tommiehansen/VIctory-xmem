@@ -20,3 +20,27 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --features diagnostics --lib host_list_budget_starts_empty_at_each_submission -- --nocapture | tee indirect-budget.log
           grep -q 'INDIRECT_BUDGET_ORACLE same_arguments=1 exhausted_hits=0 fresh_hits=1' indirect-budget.log
+      - name: Single-record clamp versus ordered baseline (WARP)
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib warp_single_clamp_exact_and_paired -- --nocapture --test-threads=1 | tee single-clamp.log
+          test "$(grep -c DR12_SINGLE_CLAMP single-clamp.log)" = 96
+      - name: Production single-record budget oracle (WARP)
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: "1"
+          VICTORY_INDIRECT_SINGLE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib host_list_budget_starts_empty_at_each_submission -- --nocapture | tee single-budget.log
+          grep -q 'INDIRECT_BUDGET_ORACLE same_arguments=1 exhausted_hits=0 fresh_hits=1' single-budget.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: single-clamp-qualification
+          path: |
+            single-clamp.log
+            single-budget.log

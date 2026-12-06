@@ -88,12 +88,18 @@ static const uint GROUPS = 1u << 20;
 // record, 64 threads racing for one word, cost a round for each record of a
 // window, and in memory the CPU maps every atomic crosses the bus on a card of
 // its own.
+#if !SINGLE
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 [RootSignature(RS)]
+#if SINGLE
+[numthreads(1, 1, 1)]
+#else
 [numthreads(64, 1, 1)]
+#endif
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
@@ -109,10 +115,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#if !SINGLE
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
@@ -157,6 +165,33 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#if SINGLE
+    // Exactly one record. Charge at consumption, in the same list order
+    // as the original clamp. No workgroup scratch, idle lanes or LDS barriers.
+    if (!active) return;
+    uint before;
+    budget.InterlockedOr(0, 0, before);
+    [allow_uav_condition]
+    while (before < BUDGET) {
+        uint next = before;
+        if (cost > 0) {
+            next = (BUDGET - before < cost) ? (REST ? BUDGET : before) : (before + cost);
+        }
+        if (next == before) break;
+        uint prev;
+        budget.InterlockedCompareExchange(0, before, next, prev);
+        if (prev == before) break;
+        before = prev;
+    }
+    bool over = cost > 0 && (before >= BUDGET || BUDGET - before < cost);
+    uint told;
+    if (over) budget.InterlockedAdd(12, 1, told);
+    if (cost >= (1u << 22)) budget.InterlockedMax(16, cost, told);
+    if (kind > 2) {
+        budget.InterlockedMax(4, asked, told);
+        budget.InterlockedAdd(8, min(asked, 1u << 24), told);
+    }
+#else
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -228,6 +263,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
+#endif
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -269,6 +305,29 @@ fn clamp() -> Option<&'static Clamp> {
             }
         })
         .as_ref()
+}
+
+fn make_single(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    make_from(device, &format!("#define SINGLE 1\n{SOURCE}"))
+}
+
+fn single_clamp() -> Option<&'static Clamp> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_INDIRECT_SINGLE").as_deref() == Ok("1")) {
+        return None;
+    }
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP.get_or_init(|| {
+        let made = host().ok_or_else(windows::core::Error::empty)
+            .and_then(|host| make_single(&host.device));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error=%e, "single-record clamp unavailable; original retained");
+                None
+            }
+        }
+    }).as_ref()
 }
 
 fn make() -> windows::core::Result<Clamp> {
@@ -444,7 +503,8 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let c = (spec.2 == 1).then(single_clamp).flatten().or_else(clamp)?;
+    let (budget, dst) = (list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
@@ -2394,6 +2454,90 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(validate_layout((0, 16, 1), 0, Some(6)), None);
         // Total byte size exceeding 32-bit ByteAddressBuffer indexing.
         assert_eq!(validate_layout((1, 20, u32::MAX), 0, None), None);
+    }
+
+    // Compare every destination and budget word, including untouched
+    // payload, across ordered clamps, inactive counts and exhaustion.
+    #[test]
+    fn warp_single_clamp_exact_and_paired() {
+        let mut gpu = WarpHarness::new().expect("WARP required");
+        let single = make_single(&gpu.device).expect("single clamp");
+        const STRIDE: u32 = 24;
+        const N: usize = 64;
+        const BUDGET: u32 = 1 << 27;
+        let (source, source_ptr, _) = gpu.shared_buffer((N as u64)*32);
+        let (counts, count_ptr, _) = gpu.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+        let (back, back_ptr, _) = gpu.shared_buffer(N as u64 * u64::from(STRIDE));
+        // Use the same initial arguments across arms, including extreme
+        // counts, zero cost, payload and dispatch group overflow.
+        let cases = [
+            (0,[17,5,7,9,11,13]), (1,[1<<22,u32::MAX,17,19,23,29]),
+            (2,[3,2,1,31,37,41]), (10,[64,0,0,43,47,53]),
+            (2,[u32::MAX,u32::MAX,u32::MAX,59,61,67]),
+            (0,[1<<23,1,71,73,79,83]), (10,[u32::MAX,1,1,89,97,101]),
+            (2,[0,1,1,103,107,109]),
+        ];
+        unsafe {
+            for i in 0..N {
+                let (_,words) = cases[i%cases.len()];
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), source_ptr.add(i*32), STRIDE as usize);
+                count_ptr.cast::<u32>().add(i).write_volatile(u32::from(i%7!=0));
+            }
+        }
+        for initial in [0,BUDGET-128,BUDGET] {
+            for block in 0..8 {
+                let order = if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                let mut expected = None;
+                for (pos,optimized) in order.into_iter().enumerate() {
+                    let dst = gpu.default_uav(u64::from(STRIDE));
+                    unsafe {
+                        std::ptr::write_bytes(budget_ptr,0,256);
+                        budget_ptr.cast::<u32>().write_volatile(initial);
+                        std::ptr::write_bytes(back_ptr,0,N*STRIDE as usize);
+                    }
+                    let mut before = D3D12_RESOURCE_STATE_COMMON;
+                    let begin = std::time::Instant::now();
+                    for i in 0..N {
+                        let (kind,_) = cases[i%cases.len()];
+                        assert!(record_clamp_as(
+                            if optimized { &single } else { &gpu.clamp }, &gpu.list,
+                            (&dst,before), budget_gpu, (&source,(i*32) as u64),
+                            Some((&counts,(i*4) as u64)), (kind,STRIDE,1), false));
+                        unsafe {
+                            gpu.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            if i%7!=0 {
+                                gpu.list.CopyBufferRegion(&back,i as u64*u64::from(STRIDE),&dst,0,u64::from(STRIDE));
+                            }
+                            gpu.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                        }
+                        before = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                    }
+                    gpu.submit_and_wait();
+                    let elapsed_ns = begin.elapsed().as_nanos();
+                    let got = unsafe {
+                        (std::slice::from_raw_parts(back_ptr,N*STRIDE as usize).to_vec(),
+                         std::slice::from_raw_parts(budget_ptr.cast::<u32>(),5).to_vec())
+                    };
+                    assert_eq!(got.1[0],BUDGET);
+                    for i in 0..N {
+                        let (_,words)=cases[i%cases.len()];
+                        if i%7==0 { continue; }
+                        let begin = i*STRIDE as usize;
+                        // All words after the clamp's variable argument prefix remain exact.
+                        let prefix = if cases[i%cases.len()].0<=1 {2} else {3};
+                        for j in prefix..6 {
+                            assert_eq!(&got.0[begin+j*4..begin+j*4+4],&words[j].to_le_bytes());
+                        }
+                    }
+                    if let Some(expected) = &expected { assert_eq!(&got,expected); }
+                    else { expected = Some(got); }
+                    println!("DR12_SINGLE_CLAMP initial={initial} block={block} pos={pos} optimized={} records={N} elapsed_ns={elapsed_ns}",u32::from(optimized));
+                }
+            }
+        }
     }
 
     /// WARP D3D12 execution test proving:
