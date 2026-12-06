@@ -28,7 +28,7 @@ Comparative PR/report/handoff results: Markdown tables (metric, baseline, candid
 - TL e0e51a49. Frame 35%: f296b7c CI47680295972/47680295929 and 980477a CI47681096312/47681096299 passed. ONE normal-path combined/isolation producer/consumer replay, actual activation, proof cost and nonoverlapping CPU/GPU critical path. Prior upload -0.047/-0.110 ms paired; no component-only churn.
 - HWRT 30%: #468 external Draft/conflicting; isolated de8bac6 CI47681955131 failed upstream private builder; d3ded62 CI47682363609 running. Separate workaround from minimal conflict patch, handoff owner after qualification. Prepare #429/#452/#602/#633/#634 in order; actual ray/indirect execution, no policy tuning/unsupported DXR retries.
 - Shader 25%: reject sparse and stream+sparse (CI47681323102, WARP/ACO); no equivalent reruns. Entry/pair cbb1756 CI47682262027 running; qualify f302ccf dynamic texture and f8c9c86 wide-page real directory/faults. Readback bceedc1 pending BTD handoff. Integrate only qualified mechanisms.
-- Delivery 10%: 13 bodies corrected, no new promotions; fix actionable blockers and promote immediately, finish tables incrementally. #313 exclusive: compact c904920 CPU47682096432 passed 400 shapes; c2207d8 CPU47682651499/WARP47682672862 pending; Draft.
+- Delivery 10%: 13 bodies corrected, no new promotions; fix actionable blockers and promote immediately, finish tables incrementally. #313 exclusive: 05eb3c8 edge CI47684193536 passed, memory neutral; full CPU47684147128/WARP47684232628 pending; Draft.
 
 ## BTD 50/35/15 — next
 - 80/15/5 production/initial correctness/handoff. TL 69528eac; BTD fc14c93. 28bfef5 CI47682804075, 65b63e3 CI47683001440 and bceedc1 CI47682002706 passed/handed off. PRC qualifies/promotes; #313/DR XV exclusive.
