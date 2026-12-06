@@ -1,5 +1,20 @@
 # DR XIV — consolidated AMD qualification (PRC)
 
+## Mandatory benchmark presentation — user directive (2026-12-06)
+
+Applies to TL, BTD and PRC, all new and existing author PR descriptions, benchmark summaries/reports, handoffs and current register entries. Benchmark results must be human-readable, not dense paragraphs or raw log dumps. Use rendered GitHub Markdown tables for comparative results (or a short structured list for a genuinely single metric); put the primary results first.
+
+| Metric / workload | Baseline | Candidate | Absolute change | Change (%) |
+|---|---:|---:|---:|---:|
+| Example elapsed time | 10.00 ms | 7.00 ms | -3.00 ms | -30.0% |
+
+Use one metric per row, units, consistent sensible rounding and clearly labeled baseline/candidate. Show relevant regressions, neutral outcomes and correctness/sample counts. Separate operation counts, allocation/encoded bytes, compiler statistics, measured CPU/GPU timings and gameplay FPS. For paired statistics distinguish paired median changes from differences/ratios of pooled medians; label the estimator and do not imply they are identical. Use separate tables if workloads or statistical bases differ. Never sum overlapping timings or extrapolate proxy FPS. Do not invent missing measurements: mark Pending/Not measured or justified Benchmark: N/A.
+
+Below the results, use short labeled paragraphs for workload/environment, correctness, limitations and linked CI/artifacts/pinned revisions. Put exact reproduction commands in fenced code blocks, not long inline code or numeric prose walls. Keep essential context visible; move detailed logs to linked evidence. Use English for public PRs. Verify rendered table syntax before delivery.
+
+**Enforcement:** BTD provides readable tables in handoffs and initial PR bodies. PRC must actually reformat inadequate existing benchmark sections on author-owned open PRs, including Ready PRs, starting with #633 and other reviewer-visible/high-impact PRs. Preserve all supported figures, evidence links and limitations; no equivalent benchmark rerun solely to improve formatting. Record which PRs were corrected; continue the normal work allocations. TL verifies compliance. #313 is exclusively #313 Dev; other roles may only communicate this standard/read-only coordinate on #313. Existing historical ledger entries are preserved; new summaries follow this policy. This is mandatory immediately, not a future suggestion.
+
+
 Status: physical execution pending — FOLLOW-UP VALIDATION ONLY. Physical AMD/gameplay is not a Draft-to-Ready-for-review prerequisite. Apply the mandatory TL policy in PR-COMPLETION.md; promote qualifying PRs on scoped available evidence, retaining opt-in where appropriate. This package governs physical execution and evidence, not review eligibility. Do not treat WARP or llvmpipe as AMD. Keep captures and logs private, outside clean worktrees.
 
 ## Pinned revisions
