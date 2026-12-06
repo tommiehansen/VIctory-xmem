@@ -4,10 +4,10 @@ set -euo pipefail
 repo="${1:-.}"
 out="${2:-amd-production-evidence}"
 blocks="${3:-8}"
-gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize}"
+gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,fp16}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
-  case "$gate" in binder|relax|lane_batch|wave|sanitize) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
 done
 gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
@@ -22,7 +22,7 @@ cleanup() {
   rmdir "$tmp" || true
 }
 trap cleanup EXIT
-unset VICTORY_D3D12_WARP
+unset VICTORY_D3D12_WARP VICTORY_WARP
 export VICTORY_LANE_BLOCKS="$blocks"
 # on Linux, configure the Windows Rust target and Cargo runner for the existing patched Wine/vkd3d before calling.
 # record the actual adapter, driver, runtime, and user-supplied configuration.
@@ -125,6 +125,35 @@ checkout sanitize d7bd1ba4f650b0000509c563627d63f551a2603b
   test "$(grep -c 'SANITIZE_GRAPH_ADAPTIVE .*oracle=exact .*production=true' "$out/634.log")" -eq "$((72*blocks))"
   test "$(grep 'SANITIZE_GRAPH_ADAPTIVE ' "$out/634.log" | sed -E 's/.*tasks=([^ ]+) case=([^ ]+) block=([^ ]+).*/\1 \2 \3/' | sort -u | wc -l)" -eq "$((72*blocks))"
   if grep 'SANITIZE_GRAPH_ADAPTIVE ' "$out/634.log" | grep -q 'frequency=0 '; then exit 1; fi
+)
+fi
+if gate_enabled detile; then
+checkout detile fb6b477ffb81568491780377309affe3f06ead8b
+(
+  cd "$tmp/detile"
+  export VICTORY_GPU_DETILE=1 VICTORY_GPU_DETILE_TEST_AMD=1
+  cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/604.log"
+  test "$(grep -c 'GPU_DETILE_ADAPTER id=.*physical=true' "$out/604.log")" -eq 1
+  test "$(grep -c 'GPU_DETILE_PRODUCTION block=.*oracle=exact physical=true' "$out/604.log")" -eq 8
+  for b in 0 1 2 3 4 5 6 7; do
+    test "$(grep -c "GPU_DETILE_PRODUCTION block=$b " "$out/604.log")" -eq 1
+  done
+  grep -q 'test result: ok. 1 passed' "$out/604.log"
+  grep 'GPU_DETILE_PRODUCTION block=' "$out/604.log" > "$out/604-measurements.txt"
+)
+fi
+if gate_enabled fp16; then
+checkout fp16 b289e55e61de3f7f22f2e11793b704788b2d7b19
+(
+  cd "$tmp/fp16"
+  export VICTORY_FP16_TEST_AMD=1
+  cargo test --locked --release -p victory-shader --lib native_packed_fp16_multiply_exceptional_and_join -- --nocapture --test-threads=1 2>&1 | tee "$out/586.log"
+  test "$(grep -c 'FP16_ADAPTER physical=true name=' "$out/586.log")" -eq 1
+  for op in mul add mixed join scale; do
+    test "$(grep -c "PACKED_FP16_EXACT op=$op cases=9 physical=true nan_payload_differences=" "$out/586.log")" -eq 1
+  done
+  grep -q 'test result: ok. 1 passed' "$out/586.log"
+  grep 'PACKED_FP16_EXACT op=' "$out/586.log" > "$out/586-correctness.txt"
 )
 fi
 echo "Selected tests passed their configured checks. Review paired cost and the recorded device/driver before interpreting performance."
