@@ -13,6 +13,7 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib geometry_card::tests -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib shadow::card_tests -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib packed_scatter_uses_fewer_payload_bytes_only -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib front_spans_tests -- --nocapture
       - name: Exact packed upload scatter replay
         shell: bash
         env:
@@ -21,6 +22,7 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --lib packed_scatter_exact_gpu_replay -- --ignored --nocapture --test-threads=1 | tee packed-scatter.log
           grep -q 'PACKED_SCATTER_EXACT arms=2 bytes=4096' packed-scatter.log
+          grep -q 'DIRECT_MULTI_EXACT ranges=4 dispatches=0' packed-scatter.log
       - name: Actual replayable recording retains geometry arena generation
         shell: bash
         env:
