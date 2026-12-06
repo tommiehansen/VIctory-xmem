@@ -7,7 +7,7 @@ blocks="${3:-8}"
 gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,fp16,mapping}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
-  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture|direct_twin|bc_band) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
 done
 gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
@@ -231,5 +231,67 @@ with (root/'653-summary.md').open('w') as f:
         f.write(f'| {w} | {n} | {eligible} | {a[0]:.3f}/{a[1]:.3f} | {a[2]:+.2f}% | {z[0]:.3f}/{z[1]:.3f} | {z[2]:+.2f}% | {z[3]}/{blocks} |\n')
 PY
 )
+fi
+# Texture fixtures perform their own eight ABBA/BAAB blocks.
+# Each process checks adapter identity and exact readback.
+if gate_enabled direct_twin; then
+checkout direct_twin c32f9c82935e91e9b3fb5608018044f6aac34b99
+(
+  cd "$tmp/direct_twin"
+  export PRC_AMD_TEXTURE_PHYSICAL=1
+  cargo test --locked --release -p victory-gpu --features diagnostics --lib direct_twin_copy_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/657-paired.log"
+  test "$(grep -c 'DIRECT_TWIN_EXACT format=' "$out/657-paired.log")" -eq 192
+  grep -q 'PRC_TEXTURE_ADAPTER vendor=0x1002' "$out/657-paired.log"
+  grep -q 'test result: ok. 1 passed' "$out/657-paired.log"
+  for mode in 0 1; do
+    VICTORY_DIRECT_TWIN_COPY="$mode" cargo test --locked --release -p victory-gpu --features diagnostics --lib direct_twin_production_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/657-production-$mode.log"
+    grep -q 'PRC_TEXTURE_ADAPTER vendor=0x1002' "$out/657-production-$mode.log"
+    grep -q 'test result: ok. 1 passed' "$out/657-production-$mode.log"
+  done
+)
+fi
+if gate_enabled bc_band; then
+checkout bc_band c1ec4ace244832bb8df6b49e97309ca564ab231b
+(
+  cd "$tmp/bc_band"
+  export PRC_AMD_TEXTURE_PHYSICAL=1
+  cargo test --locked --release -p victory-gpu --features diagnostics --lib bc_band_upload_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/659-paired.log"
+  test "$(grep -c 'BC_UPLOAD_EXACT swizzle=' "$out/659-paired.log")" -eq 128
+  grep -q 'PRC_TEXTURE_ADAPTER vendor=0x1002' "$out/659-paired.log"
+  grep -q 'test result: ok. 1 passed' "$out/659-paired.log"
+  for mode in 0 1; do
+    VICTORY_BC_BAND_STREAM="$mode" cargo test --locked --release -p victory-gpu --features diagnostics --lib bc_band_production_refresh_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/659-production-$mode.log"
+    grep -q 'PRC_TEXTURE_ADAPTER vendor=0x1002' "$out/659-production-$mode.log"
+    grep -q 'test result: ok. 1 passed' "$out/659-production-$mode.log"
+  done
+)
+fi
+if gate_enabled direct_twin || gate_enabled bc_band; then
+python3 - "$out" <<'PY'
+import pathlib, re, statistics, sys
+root=pathlib.Path(sys.argv[1])
+for pr,pattern,metrics in [
+    ('657', r'DIRECT_TWIN_EXACT format=(\d+) width=(\d+) block=(\d+) arm=(\d+) mode=(\d+) copy_ns=(\d+)', ['copy']),
+    ('659', r'BC_UPLOAD_EXACT swizzle=(\d+) bpe=(\d+) block=(\d+) arm=(\d+) mode=(\d+) prep_ns=(\d+) total_ns=(\d+)', ['prep','total'])
+]:
+    log=root/f'{pr}-paired.log'
+    if not log.exists(): continue
+    data={}
+    for row in re.findall(pattern,log.read_text(errors='replace')):
+        a,b,block,arm,mode,*times=map(int,row)
+        key=(a,b,block,mode)
+        data.setdefault(key,[]).append(times)
+    with (root/f'{pr}-summary.md').open('w') as f:
+        f.write('| Shape | Metric | Before us | After us | Paired time change | Wins |\n|---|---|---:|---:|---:|---:|\n')
+        for a,b in sorted({k[:2] for k in data}):
+            for i,metric in enumerate(metrics):
+                pairs=[]
+                for block in range(8):
+                    before=data[a,b,block,0]; after=data[a,b,block,1]
+                    assert len(before)==len(after)==2
+                    pairs.append((statistics.median(v[i] for v in before),statistics.median(v[i] for v in after)))
+                changes=[100*(y/x-1) for x,y in pairs]
+                f.write(f'| {a}/{b} | {metric} | {statistics.median(x for x,y in pairs)/1000:.3f} | {statistics.median(y for x,y in pairs)/1000:.3f} | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/8 |\n')
+PY
 fi
 echo "Selected tests passed their configured checks. Review paired cost and the recorded device/driver before interpreting performance."
