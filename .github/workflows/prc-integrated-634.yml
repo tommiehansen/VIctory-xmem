@@ -1,0 +1,29 @@
+name: PRC integrated sanitation planner qualification
+on:
+  push:
+    branches: [prc/dr14-integrated-634-20261206]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired --no-run
+          VICTORY_D3D12_WARP=1 VICTORY_GRAPH_BLOCKS=4 cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --nocapture --test-threads=1 | tee graph.log
+          test "$(grep -c 'SANITIZE_GRAPH_ADAPTIVE .*oracle=exact .*production=false' graph.log)" = 288
+          if VICTORY_D3D12_WARP=1 VICTORY_GRAPH_PRODUCTION=1 VICTORY_HW_RT_SANITIZE_GRAPH=1 cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --nocapture --test-threads=1 > refusal.log 2>&1; then exit 1; fi
+          grep -q 'physical AMD adapter required' refusal.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integrated-634
+          path: |
+            graph.log
+            refusal.log
