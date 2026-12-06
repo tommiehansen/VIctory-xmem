@@ -1,6 +1,6 @@
 # DR XV active checkpoint — 2026-12-06
 Owner: Semantic GPU Memory. One fork-only draft #14; no upstream publication, merge or ready status before authorization.
-Branch dev/dr15-semantic-memory-20261206. HEAD 04bb58a2cd0d54bc0ae655077b6449ceaa5b10bd (103 commits, 47 files). Reconcile live HEAD/CI before edits.
+Branch dev/dr15-semantic-memory-20261206. HEAD d9d88e1bfa22493d7a662e4dcb954ce928d7abcf (107 commits, 47 files). Reconcile live HEAD/CI before edits.
 
 ## Mandatory strategy — fifth independent review
 Primary reference iceboerg00/larp-amd 52b27468d8b3126c0d89d449e978b2af69a61d94 (4.5.1). GitHub compare confirms 138 ahead, zero behind a02f9164. Older reference and Mandy #149–152 are historical/compatibility sources, not architectural targets.
@@ -44,3 +44,13 @@ Historical checkpoint content is retained by Git history (before this commit); h
 - 04bb58a2: known partial exclusive CPU locks suspend the prior DEFAULT generation, retain address, queue exact bytes on unlock; test now expects six actual queued copies and 4,206,848 exact output bytes. Latest head CI not yet listed at first check.
 - Prior RT-directory CI47715565894 native PASS including actual DR15_PIECE_DIRECTORY_WARP_EXACT bytes=4096. Wall strict FAIL +1.88/-2.24/+16.31/-5.79%. Heap release CI47715741881 portable/native PASS; strict FAIL +5.24/+26.21/-6.80/+0.63%.
 - Next mandatory production chain: writable DEFAULT pieces and explicit GPU ownership, UAV alias identity/lifetime, supported GPU_UPLOAD read-only shader addressing or justified fallback, remaining create classes and CPU access coverage. Port larp-amd 4.5.1 pager_init (shared window, no obsolete pool) together with its readback_dest hook at 0x97_99E0 and actual texture readback integration; the old 52-site table lacks this newer site. Verify complete DirectStorage and title lifecycle before activating unified group. Do not enable partially installed frontend. No real GPU FPS measurement. Strict gate unchanged. User requests CI checks last after coding.
+
+
+
+### Current-reference pager/readback continuation (2026-12-07)
+- 07294189: fixed three E0609 failures in CI47717039299/47717233141 (Pieces window globals belong to Pager ABI table).
+- 0549c3f4: reference 52b27468 adds the fifth pager hook, readback destination (0x9799e0); 53 unique transaction sites, exact entry hash and disjointness oracle. Prior 52-site count is obsolete.
+- 0226f6c6: port current reference single-window pager initialization without title physical page pool or copy queue; reserve both apertures before publishing A/B, use pre-reserved window size, span encoding returns zero. This frontend remains uninstalled.
+- d9d88e1b: port current reference readback destination ABI, including getter construction and row sizing. Native card-written item allocation/copy/free owner is required, not yet wired. No production activation; writable Pieces, alias/CBV classes, renderer copyback and actual title/storage consumer coverage remain actionable blockers. Latest CI [47718274319](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47718274319) pending. No new performance claim; prior strict gate failures remain.
+
+Next: integrate the current reference copyback owner (card-written item block, copy and free, actual fence lifetime; current source apps/larp/src/copyback.rs and crates/larp-gpu/src/copyback/buffers.rs/readbacks.rs), then writable/alias Pieces and full title consumer coverage. The 53-site transaction must include actual readback callbacks; any additional copyback hook sites are a further atomic dependency. Continue strict replay with all samples. Do not mark ready or publish upstream.
