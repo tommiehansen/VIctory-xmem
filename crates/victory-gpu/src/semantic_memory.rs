@@ -379,6 +379,26 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn piece_upload_needs_staging(&self,version:Version)->Option<bool>{
+        if !self.current(version) || version.owner!=Ownership::Immutable{return None;}
+        let book=self.pieces.as_ref()?;
+        Some(book.existing_default(version).is_none() && book.needs_staging(version.span.len()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn queue_piece_upload(&mut self,host:&crate::host::Host,version:Version,arena:Option<crate::host::send::EventStaging>)->Option<u64>{
+        let mut book=self.pieces.take()?;
+        let result=book.queue_piece(host,self,version,arena);
+        self.pieces=Some(book);
+        result
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn take_piece_uploads(&mut self)->Vec<crate::semantic_pieces::native::PieceUpload>{
+        self.pieces.as_mut().map_or_else(Vec::new,|book|book.take_uploads())
+    }
+
+    #[cfg(windows)]
     pub(crate) unsafe fn make_mapped_piece(&mut self,host:&crate::host::Host,object:usize)->Option<u64> {
         let version=self.version(object)?;
         // the single registry lock protects the proof and publication;

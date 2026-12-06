@@ -323,6 +323,21 @@ pub(crate) mod native {
         }
     }
 
+    // larp-amd pieces::go_up / take (52b27468). A queued copy owns
+    // both the immutable staging bytes and the exact native placement.
+    pub(crate) struct PieceUpload {
+        binding:Binding,
+        source:crate::host::send::StagedCapture,
+    }
+    impl PieceUpload {
+        pub(crate) fn submitted(&self,fence:u64)->bool{self.binding.submitted(fence)}
+        pub(crate) unsafe fn record(&self,list:&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList){
+            let piece=&self.binding.piece;
+            unsafe{self.source.copy_to(list,self.binding.buffer(),u64::from(piece.first)*UNIT+PAD);}
+        }
+        pub(crate) unsafe fn finished(self){unsafe{self.source.finished();}}
+    }
+
     pub(crate) struct Pending(Binding);
 
     impl Pending {
@@ -359,11 +374,14 @@ pub(crate) mod native {
         book:Book,
         slots:BTreeMap<u32,NativeSlot>,
         directory_revision:u64,
+        staging:Option<crate::host::send::EventStaging>,
+        uploads:Vec<PieceUpload>,
+        upload_bytes:usize,
     }
 
     impl NativeBook {
         pub(crate) fn new(base:u64,slots:u32)->Option<Self> {
-            Some(Self{book:Book::new(base,slots)?,slots:BTreeMap::new(),directory_revision:1})
+            Some(Self{book:Book::new(base,slots)?,slots:BTreeMap::new(),directory_revision:1,staging:None,uploads:Vec::new(),upload_bytes:0})
         }
 
         // Larp/Mandy's large persistent buffers, allocated lazily in the
@@ -418,6 +436,53 @@ pub(crate) mod native {
             };
             let slot=self.slots.get(&piece.slot).expect("native slot reserved");
             Some(Pending(Binding{piece,buffer:slot.buffer.clone()}))
+        }
+
+        pub(crate) fn existing_default(&self,version:Version)->Option<u64>{
+            self.book.objects.get(&version.object)?.iter().find_map(|address|{
+                let p=self.book.live.get(address)?;
+                (p.published && p.piece.version==version && self.slots[&p.piece.slot].mapped.is_none()).then_some(*address)
+            })
+        }
+
+        pub(crate) fn needs_staging(&self,len:usize)->bool{
+            len>4<<20 || self.staging.as_ref().is_none_or(|s|!s.fits(len))
+        }
+
+        /// Publish only once the immutable initial bytes are captured and
+        /// queued. Neither recording a consumer nor releasing the title
+        /// object may lose that queued producer. The host drains the copy
+        /// list before any consumer, retaining both sides through its fence.
+        pub(crate) fn queue_piece(&mut self,host:&Host,registry:&Registry,version:Version,
+            fresh:Option<crate::host::send::EventStaging>)->Option<u64>{
+            if version.owner!=Ownership::Immutable || !registry.current(version){return None;}
+            if let Some(address)=self.existing_default(version){return Some(address);}
+            let len=version.span.len();
+            let bytes=self.upload_bytes.checked_add(len)?;
+            if bytes>crate::semantic_heap::MAX_PENDING{return None;}
+            // The caller allocates the upload arena outside the registry.
+            // Recheck its need under the same lock as publication.
+            let source=if len>4<<20{
+                fresh?.capture(version.span.start(),len).ok().flatten()?
+            }else{
+                if self.needs_staging(len){self.staging=Some(fresh?);}
+                self.staging.as_mut()?.capture(version.span.start(),len).ok().flatten()?
+            };
+            let pending=self.reserve(host,registry,version)?;
+            let address=pending.0.piece.address;
+            let binding=pending.0;
+            if !self.book.publish(registry,&binding.piece){
+                self.book.release(binding.piece);
+                return None;
+            }
+            self.uploads.push(PieceUpload{binding,source});
+            self.upload_bytes=bytes;
+            Some(address)
+        }
+
+        pub(crate) fn take_uploads(&mut self)->Vec<PieceUpload>{
+            self.upload_bytes=0;
+            std::mem::take(&mut self.uploads)
         }
 
         /// Capture CPU-produced immutable bytes directly in their final

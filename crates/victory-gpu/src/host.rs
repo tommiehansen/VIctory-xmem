@@ -2420,6 +2420,7 @@ struct CardPlan {
     /// Immutable event uploads and their persistent destination; owned until
     /// the same consumer fence as the normal shadow sends completes.
     events: Option<send::EventUpload>,
+    piece_uploads:Vec<crate::semantic_pieces::native::PieceUpload>,
     // Native copy-only prelude recorded for the consumer's own queue call.
     inline: bool,
     copy_queue: bool,
@@ -4208,7 +4209,8 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
-        if dirty.is_empty() && events.is_none() {
+        let piece_uploads=if prior.is_some(){crate::semantic_observer::take_piece_uploads()}else{Vec::new()};
+        if dirty.is_empty() && events.is_none() && piece_uploads.is_empty() {
             return None;
         }
         // A semantic replica must never also be a discovery-backed shadow.
@@ -4221,16 +4223,20 @@ impl Host {
         #[cfg(test)]
         let prior=prior.filter(|_|DR15_COPY_QUEUE.get());
         let mut extra_copy=None;
-        if events.as_ref().is_some_and(send::EventUpload::copy_only) {
+        if (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
             if let Some(prior)=prior {
                 if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
-                    let upload=events.as_ref().expect("copy-only event");
+                    let upload=events.as_ref();
                     if let Some(sync)=lane.list(&self.device) {
                         let required=prior.checked_add(1).unwrap_or_else(||fail(format_args!("semantic copy fence exhausted")));
                         let sent=unsafe{(||->windows::core::Result<()> {
                             sync.0.Reset()?;
                             sync.1.Reset(&sync.0,None)?;
-                            if !upload.record(self,&sync.1){fail(format_args!("semantic copy proof invalid"));}
+                            if upload.is_some_and(|u|!u.record(self,&sync.1)){fail(format_args!("semantic copy proof invalid"));}
+                            for piece in &piece_uploads{
+                                if !piece.submitted(required){fail(format_args!("piece producer fence invalid"));}
+                                piece.record(&sync.1);
+                            }
                             sync.1.Close()?;
                             let completed=self.fence.GetCompletedValue();
                             if completed==u64::MAX{fail(format_args!("device removed before semantic copy"));}
@@ -4242,13 +4248,17 @@ impl Host {
                             Ok(())
                         })()};
                         if let Err(e)=sent{fail(format_args!("semantic copy queue submission failed: {e}"));}
-                        let (bytes,ranges)=upload.counts();
-                        crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
+                        if let Some(upload)=upload{
+                            let (bytes,ranges)=upload.counts();
+                            crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
+                            crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
+                            #[cfg(test)]
+                            DR15_COPY_UPLOADS.fetch_add(1,Ordering::Relaxed);
+                        }
                         #[cfg(test)]
-                        DR15_COPY_UPLOADS.fetch_add(1,Ordering::Relaxed);
+                        DR15_PIECE_COPY_UPLOADS.fetch_add(piece_uploads.len() as u64,Ordering::Relaxed);
                         if dirty.is_empty(){
-                            return Some(CardPlan{_synced:Vec::new(),list:sync,sends:None,events,inline:false,copy_queue:true,extra_copy:None});
+                            return Some(CardPlan{_synced:Vec::new(),list:sync,sends:None,events,piece_uploads,inline:false,copy_queue:true,extra_copy:None});
                         }
                         // The direct queue already waits for the semantic
                         // copy. Record unrelated legacy copies on it, without
@@ -4260,7 +4270,7 @@ impl Host {
         }
         // Only a copy-only semantic destination may share the consumer call.
         // Legacy scatter and mixed shadow sends retain their decay boundary.
-        let inline = allow_inline && dirty.is_empty()
+        let inline = allow_inline && dirty.is_empty() && piece_uploads.is_empty()
             && events.as_ref().is_some_and(send::EventUpload::copy_only);
         #[cfg(test)]
         let inline = inline && !DR15_SEPARATE_UPLOAD.get();
@@ -4296,6 +4306,9 @@ impl Host {
                     let (bytes,ranges)=events.counts();
                     crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
                     crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
+                }
+                if extra_copy.is_none(){
+                    for piece in &piece_uploads{piece.record(list);}
                 }
                 if let Some(own) = &own {
                     own.record(self, list, &dirty);
@@ -4346,6 +4359,7 @@ impl Host {
             list: sync,
             sends: own.map(send::Own::memory),
             events,
+            piece_uploads,
             inline,
             copy_queue:false,
             extra_copy,
@@ -4354,6 +4368,10 @@ impl Host {
 
     /// The plan's submission has run: its list is free for the next plan.
     fn card_done(&self, plan: CardPlan,required:u64,completed:u64) {
+        if !plan.piece_uploads.is_empty(){
+            if !crate::semantic_heap::fence_complete(required,completed){fail(format_args!("piece upload retired before consumer fence"));}
+            for piece in plan.piece_uploads{unsafe{piece.finished();}}
+        }
         if let Some(events) = plan.events {
             if !crate::semantic_heap::fence_complete(required,completed) {
                 fail(format_args!("semantic staging retirement without a completed consumer fence"));
@@ -5059,7 +5077,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
-                semantic:semantic || piece_uses,
+                semantic:semantic || piece_uses || card.as_ref().is_some_and(|p|!p.piece_uploads.is_empty()),
                 number: this_submission,
                 card,
                 texture_back_ranges,
@@ -5109,7 +5127,7 @@ impl Host {
         }
         let _ = &firsts;
         let completed=unsafe {self.fence.GetCompletedValue()};
-        if (semantic || piece_uses || card.as_ref().is_some_and(|p|p.events.is_some()))
+        if (semantic || piece_uses || card.as_ref().is_some_and(|p|p.events.is_some() || !p.piece_uploads.is_empty()))
             && !crate::semantic_heap::fence_complete(*submitted,completed) {
             fail(format_args!("semantic synchronous submission fence did not complete"));
         }
@@ -7029,6 +7047,8 @@ thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<bool>=const{std::cel
 thread_local! { static DR15_COPY_QUEUE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)}; }
 #[cfg(test)]
 static DR15_COPY_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static DR15_PIECE_COPY_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_EMPTY_DEFERRED_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 

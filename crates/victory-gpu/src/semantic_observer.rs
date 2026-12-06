@@ -293,6 +293,51 @@ pub(crate) fn maintain_pieces(host:&crate::host::Host){
 pub fn release_piece_memory(at:usize,len:usize){invalidated(at,len);}
 
 #[cfg(windows)]
+static PIECE_UPLOADS_PENDING:AtomicBool=AtomicBool::new(false);
+
+/// Reference streamed-piece producer. Only exact immutable generations
+/// already certified by the lifecycle registry may use it.
+/// # Safety
+/// Caller owns the source at the title's creation/fill boundary and no
+/// unsignalled external writer can modify that generation.
+#[cfg(windows)]
+pub unsafe fn make_uploaded_piece(object:usize)->Option<u64>{
+    if !pieces_open(){return None;}
+    let host=crate::host::host()?;
+    let version=read_registry(|r|r.version(object)).flatten()?;
+    let needs=read_registry(|r|r.piece_upload_needs_staging(version)).flatten()?;
+    let mut arena=if needs{Some(crate::host::send::EventStaging::reserve_piece(host,version.span.len())?)}else{None};
+    // Arena contention can consume the predicted room. Retry at most once
+    // with an allocation made outside the registry and mapping locks.
+    for _ in 0..2{
+        let result=crate::watch::stable_mapping(||{
+            if crate::inplace::semantic_aliased(version.span.start(),version.span.len()){return None;}
+            let mut result=None;
+            with_registry(|r|{
+                result=r.queue_piece_upload(host,version,arena.take());
+                if result.is_some(){PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+            });
+            result
+        }).flatten();
+        if result.is_some(){return result;}
+        if !read_registry(|r|r.piece_upload_needs_staging(version)).flatten()?{return None;}
+        arena=Some(crate::host::send::EventStaging::reserve_piece(host,version.span.len())?);
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn take_piece_uploads()->Vec<crate::semantic_pieces::native::PieceUpload>{
+    if !PIECE_UPLOADS_PENDING.load(Ordering::Acquire){return Vec::new();}
+    let mut copies=Vec::new();
+    with_registry(|r|{
+        copies=r.take_piece_uploads();
+        PIECE_UPLOADS_PENDING.store(false,Ordering::Release);
+    });
+    copies
+}
+
+#[cfg(windows)]
 pub unsafe fn make_mapped_piece(object:usize)->Option<u64>{
     if !PIECES_OPEN.load(Ordering::Acquire){return None;}
     let host=crate::host::host()?;

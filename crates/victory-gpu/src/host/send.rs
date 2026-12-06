@@ -616,6 +616,16 @@ pub(crate) struct StagedCapture {
 
 impl StagedCapture {
     pub(crate) fn len(&self)->usize { self.len }
+
+    /// The caller orders this native copy before its first consumer.
+    pub(crate) unsafe fn copy_to(&self,list:&ID3D12GraphicsCommandList,buffer:&ID3D12Resource,offset:u64){
+        unsafe{list.CopyBufferRegion(buffer,offset,&self.memory.buffer,self.offset as u64,self.len as u64);}
+    }
+
+    /// Return the allocation only when its final GPU reader has completed.
+    pub(crate) unsafe fn finished(self){
+        if let Ok(memory)=std::sync::Arc::try_unwrap(self.memory){give_back(memory);}
+    }
 }
 
 impl EventStaging {
@@ -640,6 +650,17 @@ impl EventStaging {
     pub(crate) fn reserve_dedicated(host:&Host,len:usize)->Option<Self>{
         if len<=4<<20 || len>crate::semantic_heap::MAX_PENDING{return None;}
         Self::reserve_size(host,len as u64)
+    }
+
+    pub(crate) fn reserve_piece(host:&Host,len:usize)->Option<Self>{
+        if len==0 || len>crate::semantic_heap::MAX_PENDING{return None;}
+        Self::reserve_size(host,if len>4<<20{len as u64}else{16<<20})
+    }
+
+    pub(crate) fn fits(&self,len:usize)->bool{
+        let room=self.used.checked_add(15).map(|n|n&!15).and_then(|n|n.checked_add(len));
+        room.is_some_and(|n|n as u64<=self.memory.size)
+            || (len as u64<=self.memory.size && std::sync::Arc::strong_count(&self.memory)==1)
     }
 
     fn reserve_size(host:&Host,size:u64)->Option<Self> {
