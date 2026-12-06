@@ -1370,6 +1370,24 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+// Caller must first compare the exact live color/depth keys. A changed
+// recording epoch or shader depth-read combination is still checked by draw.
+fn retain_target_settlement(depth: usize, depth_and_unordered: bool,
+    previous_state: u32, state: u32) -> bool {
+    depth == 0 || (!depth_and_unordered && previous_state == state)
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_depth_settlement_preserves_twin_and_state_boundaries() {
+    assert!(retain_target_settlement(0,false,DEPTH_WRITE,DEPTH_WRITE));
+    assert!(retain_target_settlement(1,false,DEPTH_WRITE,DEPTH_WRITE));
+    assert!(retain_target_settlement(1,false,DEPTH_READ,DEPTH_READ));
+    assert!(!retain_target_settlement(1,false,DEPTH_READ,DEPTH_WRITE));
+    assert!(!retain_target_settlement(1,true,DEPTH_WRITE,DEPTH_WRITE));
+    assert!(!retain_target_settlement(1,true,DEPTH_READ,DEPTH_READ));
+}
+
 fn same_target_keys(previous: Option<&(Vec<TargetKey>, Option<TargetKey>)>,
     colors: &[TargetKey], depth: Option<TargetKey>) -> bool {
     previous.is_some_and(|(old_colors, old_depth)| old_colors.as_slice() == colors && *old_depth == depth)
@@ -1873,13 +1891,16 @@ impl State {
             records.push((Some(texture), Some(record), None));
             keys.push((texture.as_raw() as usize, record.key()));
         }
+        let previous_depth_state = self.depth_state;
+        let mut depth_and_unordered = false;
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            if crate::resource::depth_and_unordered(record.resource) {
+            depth_and_unordered = crate::resource::depth_and_unordered(record.resource);
+            if depth_and_unordered {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
@@ -1889,11 +1910,13 @@ impl State {
         let depth_key = dsv.as_ref()
             .map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         if same_target_keys(self.host_targets.as_ref(), &keys, depth_key) {
-            // The color targets were resolved live above, including the
-            // write declarations. A repeated color-only binding cannot
-            // invalidate their already settled state. Keep the existing
-            // epoch test at draw time; depth/twin paths stay conservative.
-            if self.depth != 0 {
+            // All identities and depth state were resolved live above.
+            // An ordinary depth target cannot have a color twin: creation
+            // requires both DEPTH and UNORDERED flags. Keep the exact epoch
+            // and tested-depth state check at draw time; twin paths retain
+            // the original invalidation even if their binding is identical.
+            if !retain_target_settlement(self.depth, depth_and_unordered,
+                previous_depth_state, self.depth_state) {
                 self.settled = (u64::MAX, 0, 0);
             }
             return;
@@ -2432,7 +2455,9 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            if crate::resource::depth_and_unordered(self.depth as This) {
+                list.twin_use(self.depth as This, false, true);
+            }
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
@@ -6952,7 +6977,9 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            if crate::resource::depth_and_unordered(*resource as This) {
+                list.twin_use(*resource as This, false, false);
+            }
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -6984,7 +7011,8 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
+            if !crate::resource::depth_and_unordered(*resource as This)
+                || !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
         }
