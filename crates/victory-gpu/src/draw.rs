@@ -1619,7 +1619,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(crate) fn prc_color_target_snapshot(&self) -> impl std::fmt::Debug + PartialEq {
+    pub(crate) fn prc_color_target_snapshot(&self) -> impl std::fmt::Debug + PartialEq + use<> {
         (self.host_targets.clone(), self.targets.clone(), self.depth,
          self.native_targets.targets.clone(), self.native_targets.depth,
          self.native_targets.samples, self.target_handles.clone(), self.depth_handle)
