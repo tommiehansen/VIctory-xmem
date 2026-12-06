@@ -1,0 +1,14 @@
+name: DR XIV full depth clear
+on:
+  push:
+    branches: ['btd/dr14-full-depth-clear-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --features diagnostics --lib full_depth_clear_eliminates_dead_twin_copy -- --nocapture
+        env:
+          VICTORY_D3D12_WARP: '1'
