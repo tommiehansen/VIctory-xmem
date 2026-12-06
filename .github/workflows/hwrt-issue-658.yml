@@ -2,7 +2,7 @@ name: HWRT issue 658 regression
 on:
   push:
     branches:
-      - hwrt/issue-658-bounded-meshlet-cache
+      - hwrt/issue-658-cache-telemetry-control
   workflow_dispatch:
 jobs:
   native-cache:
