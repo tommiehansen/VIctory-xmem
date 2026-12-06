@@ -2460,7 +2460,21 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     // payload, across ordered clamps, inactive counts and exhaustion.
     #[test]
     fn warp_single_clamp_exact_and_paired() {
-        let mut gpu = WarpHarness::new().expect("WARP required");
+        single_clamp_exact_and_paired(true);
+    }
+
+    #[test]
+    #[ignore = "requires physical AMD adapter as the first DXGI adapter"]
+    fn amd_single_clamp_exact_and_paired() {
+        single_clamp_exact_and_paired(false);
+    }
+
+    fn single_clamp_exact_and_paired(software: bool) {
+        let mut gpu = WarpHarness::on(software).expect("requested adapter required");
+        let backend = if software { "warp" } else {
+            assert!(amd(&gpu.device), "physical AMD adapter required");
+            "amd"
+        };
         let single = make_single(&gpu.device).expect("single clamp");
         const STRIDE: u32 = 24;
         const N: usize = 64;
@@ -2534,7 +2548,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     }
                     if let Some(expected) = &expected { assert_eq!(&got,expected); }
                     else { expected = Some(got); }
-                    println!("DR12_SINGLE_CLAMP initial={initial} block={block} pos={pos} optimized={} records={N} elapsed_ns={elapsed_ns}",u32::from(optimized));
+                    println!("DR12_SINGLE_CLAMP initial={initial} block={block} pos={pos} optimized={} records={N} elapsed_ns={elapsed_ns} backend={backend} oracle=exact",u32::from(optimized));
                 }
             }
         }
