@@ -561,7 +561,9 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
+    let timed=std::env::var("PRC_BVH_TIMED").as_deref()==Ok("1");
     for (label, warp) in [("hardware", false), ("warp", true)] {
+        if timed&&!warp {continue;}
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");
             continue;
@@ -569,13 +571,11 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
         let (root, pso) = host
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let mut elapsed=0u64;
+        let mut checked=0usize;
         for (b, batch) in batches.iter().enumerate() {
             let data = buffer(&scene, batch, pointers);
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
+            let dispatch=Dispatch {
                         roots: vec![(0, Root::Constants(vec![0; 5]))],
                         views: &[
                             View::Buffer {
@@ -586,10 +586,14 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                         ],
                         samplers: &[],
                         groups: [1, 1, 1],
-                    },
-                )
+                    };
+            let warm=if timed&&b==0{Some(host.dispatch(&root,&pso,&dispatch).expect("warmup dispatch"))}else{None};
+            let (out,ns)=host.dispatch_measured(&root,&pso,&dispatch,timed)
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            if let Some(warm)=warm{assert_eq!(warm,out);}
+            if timed{assert!(ns>0,"zero dispatch timestamp");elapsed=elapsed.checked_add(ns).unwrap();}
             for t in 0..THREADS as usize {
+                checked+=4;
                 let case = batch.get(t).copied().flatten();
                 let want = match batch.get(t) {
                     Some(c) => expected(&scene, c, sort),
@@ -609,6 +613,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                 );
             }
         }
+        if timed{println!("PRC_BVH_TIMED mode={} block={} wide={} batches={} words={} gpu_ns={} oracle=exact",std::env::var("PRC_BVH_MODE").unwrap(),std::env::var("PRC_BVH_BLOCK").unwrap(),u8::from(wide),batches.len(),checked,elapsed);}
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device available");
@@ -950,7 +955,7 @@ fn mask_operations_on_a_joined_number_give_the_number() {
 fn prc_export_bvh_aco() {
     let dir=std::path::PathBuf::from(std::env::var_os("PRC_BVH_EXPORT").expect("export directory"));
     let mode=std::env::var("PRC_BVH_MODE").unwrap();
-    assert!(mode=="0" || mode=="1");
+    assert!(matches!(mode.as_str(),"0"|"1"|"2"|"3"));
     std::fs::create_dir_all(&dir).unwrap();
     for (offset,wide,descriptor) in [(0,false,Descriptor::Table),(4,true,Descriptor::Table),(8,true,WHOLE)] {
         let (shader,res)=build(wide,descriptor).unwrap();
@@ -960,4 +965,12 @@ fn prc_export_bvh_aco() {
         std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
         println!("PRC_BVH_EXPORT case={offset} mode={mode} words={} bytes={}",shader.user_data_dwords(),shader.dxil.len());
     }
+}
+
+#[test]
+#[ignore = "paired WARP timestamp qualification of translated BVH nodes"]
+fn prc_bvh_timed_exact(){
+    assert_eq!(std::env::var("PRC_BVH_TIMED").as_deref(),Ok("1"));
+    run(false,Descriptor::Table,u64::from(NODES),true);
+    run(true,Descriptor::Table,u64::from(NODES),true);
 }

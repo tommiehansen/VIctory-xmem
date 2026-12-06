@@ -24,9 +24,11 @@ jobs:
           set -euo pipefail
           export PRC_BVH_EXPORT="$(cygpath -w "$PWD/abi-export")"
           PRC_BVH_MODE=0 cargo test --locked -p victory-shader --lib prc_export_bvh_aco -- --ignored --nocapture --test-threads=1 | tee abi.log
-          PRC_BVH_MODE=1 VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 VICTORY_BVH_TRIANGLE_EARLY=1 VICTORY_BVH_SLAB_PRUNE=1 cargo test --locked -p victory-shader --lib prc_export_bvh_aco -- --ignored --nocapture --test-threads=1 | tee -a abi.log
-          test "$(grep -c PRC_BVH_EXPORT abi.log)" = 6
-          test "$(find abi-export -name '*.dxil' | wc -l)" = 6
+          PRC_BVH_MODE=1 VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 cargo test --locked -p victory-shader --lib prc_export_bvh_aco -- --ignored --nocapture --test-threads=1 | tee -a abi.log
+          PRC_BVH_MODE=2 VICTORY_BVH_TRIANGLE_EARLY=1 cargo test --locked -p victory-shader --lib prc_export_bvh_aco -- --ignored --nocapture --test-threads=1 | tee -a abi.log
+          PRC_BVH_MODE=3 VICTORY_BVH_SLAB_PRUNE=1 cargo test --locked -p victory-shader --lib prc_export_bvh_aco -- --ignored --nocapture --test-threads=1 | tee -a abi.log
+          test "$(grep -c PRC_BVH_EXPORT abi.log)" = 12
+          test "$(find abi-export -name '*.dxil' | wc -l)" = 12
       - uses: actions/upload-artifact@v4
         with:
           name: abi-compile-export
@@ -57,7 +59,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find position-input/new -name 'abi-bvh-*.dxil' | wc -l)" = 6
+          test "$(find position-input/new -name 'abi-bvh-*.dxil' | wc -l)" = 12
           git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
@@ -126,9 +128,43 @@ jobs:
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
       - name: Compile matched native resource ABI variants through SPIR-V and ACO
-        run: bash tools/offline-aco/run-native-abi.sh abi-bvh
+        run: PRC_BVH_ISOLATE=1 bash tools/offline-aco/run-native-abi.sh abi-bvh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-resource-abi-aco-evidence
           path: offline-export/
+
+  timed:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export PRC_BVH_TIMED=1 VICTORY_D3D12_WARP=1
+          cargo test --locked -p victory-shader --lib prc_bvh_timed_exact --no-run
+          for block in {0..7}; do
+            for pos in {0..4}; do
+              if (( block % 2 == 0 )); then mode=$(( (block+pos)%5 )); else mode=$(( (block+4-pos)%5 )); fi
+              flags=(VICTORY_BVH_STREAM_BOXES=0 VICTORY_BVH_STREAM_VECTOR_LOADS=0 VICTORY_BVH_TRIANGLE_EARLY=0 VICTORY_BVH_SLAB_PRUNE=0)
+              case "$mode" in
+                1) flags[0]=VICTORY_BVH_STREAM_BOXES=1; flags[1]=VICTORY_BVH_STREAM_VECTOR_LOADS=1 ;;
+                2) flags[2]=VICTORY_BVH_TRIANGLE_EARLY=1 ;;
+                3) flags[3]=VICTORY_BVH_SLAB_PRUNE=1 ;;
+                4) flags=(VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 VICTORY_BVH_TRIANGLE_EARLY=1 VICTORY_BVH_SLAB_PRUNE=1) ;;
+              esac
+              env PRC_BVH_MODE="$mode" PRC_BVH_BLOCK="$block" "${flags[@]}" cargo test --locked -p victory-shader --lib prc_bvh_timed_exact -- --ignored --nocapture --test-threads=1 | tee -a timing.log
+              test "$(grep -c "PRC_BVH_TIMED mode=$mode block=$block " timing.log)" = 2
+            done
+          done
+          test "$(grep -c PRC_BVH_TIMED timing.log)" = 80
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bvh-timestamp-isolation
+          path: timing.log

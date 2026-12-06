@@ -11,15 +11,17 @@ new="$(dirname "$(find position-input/new -name 'abi-*.dxil' -print -quit)")"
 families=("$@")
 if (( ${#families[@]} == 0 )); then families=(abi abi-structured abi-wide2 abi-wide3 abi-wide4); fi
 expected=0
+modes=(0 1)
+if [[ "${PRC_BVH_ISOLATE:-0}" == 1 ]]; then modes=(0 1 2 3); fi
 for family in "${families[@]}"; do
 if [[ "$family" == abi-wide* ]]; then offsets=(0 12 16);
 elif [[ "$family" == abi-cbv || "$family" == abi-dynamic-cbv ]]; then offsets=(0 4 12 16);
 elif [[ "$family" == abi-visibility ]]; then offsets=(8 12 16);
 elif [[ "$family" == abi-visibility-pressure ]]; then offsets=(20 24 28);
 else offsets=(0 4 8); fi
-expected=$((expected + ${#offsets[@]} * 12))
+expected=$((expected + ${#offsets[@]} * ${#modes[@]} * 6))
 for offset in "${offsets[@]}"; do
-  for mode in 0 1; do
+  for mode in "${modes[@]}"; do
     stem="$out/$family-$offset-$mode"
     cp "$new/$family-$offset-$mode.dxil" "$stem.dxil"
     words="$(cat "$new/$family-$offset-$mode.words")"
@@ -45,7 +47,12 @@ PY
       done
     done
   done
-  ! cmp -s "$out/$family-$offset-0.dxil" "$out/$family-$offset-1.dxil"
+  for mode in "${modes[@]:1}"; do
+    if cmp -s "$out/$family-$offset-0.dxil" "$out/$family-$offset-$mode.dxil"; then
+      echo "PRC_BVH_IDENTICAL family=$family offset=$offset mode=$mode"
+      test "${PRC_BVH_ISOLATE:-0}" = 1
+    fi
+  done
 done
 done
 sha256sum "$out"/*.dxil "$out"/*.spv > "$out/abi-input-sha256.txt"
