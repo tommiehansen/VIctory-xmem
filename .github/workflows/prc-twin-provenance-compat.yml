@@ -1,0 +1,33 @@
+name: PRC committed and twin provenance compatibility
+on:
+  push:
+    branches: ['prc/twin-provenance-compat-20261206']
+jobs:
+  exact:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        enabled: [0,1]
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_D3D12_DEBUG: '1'
+      VICTORY_DIRECT_TWIN_COPY: ${{ matrix.enabled }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib production_texture_allocation_provenance_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee allocation.log
+          grep -q 'ALLOCATION_PROVENANCE_EXACT committed=true unknown=false reserved=false' allocation.log
+          cargo test --locked -p victory-gpu --features diagnostics --lib stream_prelude_flight_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee prelude.log
+          test "$(grep -c 'STREAM_FLIGHT_EXACT width=' prelude.log)" = 4
+          cargo test --locked -p victory-gpu --features diagnostics --lib direct_twin_production_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee twin.log
+          test "$(grep -c 'DIRECT_TWIN_PRODUCTION format=' twin.log)" = 6
+          test "$(grep -c 'DIRECT_TWIN_RETIRE format=' twin.log)" = 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: provenance-${{ matrix.enabled }}
+          path: '*.log'

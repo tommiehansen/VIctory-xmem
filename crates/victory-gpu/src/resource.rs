@@ -3014,6 +3014,13 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    #[cfg(test)]
+    pub(crate) fn test_host_copy(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, independently_committed: bool) -> std::sync::Arc<Self> {
+        let mut copy = Self::new(texture, state);
+        copy.independently_committed = independently_committed;
+        std::sync::Arc::new(copy)
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -4419,6 +4426,26 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "actual committed and reserved allocation provenance"]
+    fn production_texture_allocation_provenance_exact() {
+        let d = texture(256,256,28,1);
+        let (committed, independent) = host_texture_in(&d,0x400,std::ptr::null(),false,true,false).expect("committed texture");
+        assert!(independent);
+        let unknown = HostTexture::new(committed.clone(),0x400);
+        assert!(!unknown.independently_committed);
+        let known = HostTexture::test_host_copy(committed,0x400,independent);
+        assert!(known.independently_committed);
+        // Reserved resource has no backing until tiles are mapped; never
+        // submit an upload into this unbacked allocation.
+        let (reserved, independent) = host_texture_in(&d,0x400,std::ptr::null(),true,true,false).expect("reserved texture");
+        assert!(!independent);
+        let reserved = HostTexture::test_host_copy(reserved,0x400,independent);
+        assert!(!reserved.independently_committed);
+        println!("ALLOCATION_PROVENANCE_EXACT committed=true unknown=false reserved=false");
     }
 
     #[test]
