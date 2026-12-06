@@ -228,11 +228,14 @@ fn wide_smem_guest_directory_semantic_exact() {
         ("shift_uniform",0x1000,1,1),
         ("shift_firstlane",0x1000,1,2),
     ];
+    let export=std::env::var_os("VICTORY_SMEM_EXPORT_ONLY").map(std::path::PathBuf::from);
+    if let Some(dir)=&export {std::fs::create_dir_all(dir).unwrap();}
     let first_only=std::env::var("VICTORY_FIRSTLANE_ONLY").as_deref()==Ok("1");
     let mut completed=0;
     let mut guest_failures=0;
     for (name,addr,count,shift) in cases {
         if first_only && shift!=2 {continue;}
+        if export.is_some() && shift==2 {continue;}
         let mut firstlane_outputs=Vec::new();
         let mut words=vec![
             0xBE85_0380u32,0xF408_0202,0xFA00_0000, // UAV at s[8:11]
@@ -298,6 +301,14 @@ fn wide_smem_guest_directory_semantic_exact() {
                 static_samplers:vec![],root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
                 root_uavs:l.root_uavs,root_indexed_views:res.root_indexed_views.clone(),half_views:l.half_views,
             };
+            if let Some(dir)=&export {
+                let arm=u32::from(enabled);
+                std::fs::write(dir.join(format!("{name}-{arm}.dxil")),&shader.dxil).unwrap();
+                std::fs::write(dir.join(format!("{name}-{arm}.words")),shader.user_data_dwords().max(1).to_string()).unwrap();
+                println!("SMEM_EXPORT case={name} arm={arm} nonuniform={} words={}",handles.last().unwrap(),shader.user_data_dwords());
+                completed+=1;
+                continue;
+            }
             assert!(shader.root_srvs.contains(&SLOT_MEMORY));
             assert!(shader.root_uavs.contains(&SLOT_FAULTS));
             let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
@@ -356,6 +367,6 @@ fn wide_smem_guest_directory_semantic_exact() {
             assert_eq!(binaries[0],binaries[1]);
         }
     }
-    assert_eq!(completed,if first_only {2}else{18});
+    assert_eq!(completed,if export.is_some(){16}else if first_only {2}else{18});
     assert_eq!(guest_failures,0,"strict guest wave32 first-lane oracle");
 }
