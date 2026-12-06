@@ -1027,7 +1027,12 @@ impl Drop for TextureLease<'_> {
 }
 
 impl TextureQueue {
-    fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {
+    #[cfg(test)]
+    fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32,u64,u64)>,usize) {
+        self.stream_next_where(frame,remaining,|_,_|true)
+    }
+
+    fn stream_next_where(&mut self, frame: u64, remaining: usize, accept: impl Fn(u32,u64)->bool) -> (Option<(u32, u64, u64)>, usize) {
         use crate::descriptor::stream_policy::STREAM_STEP_MAX;
         if remaining == 0 {
             return (None, 0);
@@ -1039,7 +1044,7 @@ impl TextureQueue {
             if active.contains(&slot) || held.contains_key(&slot) {
                 return None;
             }
-            slots.get(&slot).filter(|w| w.due <= frame)
+            slots.get(&slot).filter(|w| w.due <= frame && accept(slot,w.write))
         };
         let selected = |slot, w: &Waiting| {
             let age = frame.saturating_sub(w.due.max(w.written));
@@ -2343,8 +2348,9 @@ impl HostHeap {
         &self,
         frame: u64,
         remaining: usize,
+        accept: impl Fn(u32,u64)->bool,
     ) -> Option<(Option<(u32, u64, u64)>, usize)> {
-        Some(self.textures.try_lock().ok()?.stream_next(frame, remaining))
+        Some(self.textures.try_lock().ok()?.stream_next_where(frame, remaining, accept))
     }
 
     /// A number that changes when a slot is written or made due anew, and

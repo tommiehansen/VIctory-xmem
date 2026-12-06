@@ -260,18 +260,19 @@ impl TextureStreamPass {
             self.wanted_index=stream_wanted_index(wanted);
         }
         while self.remaining != 0 && !self.expired() {
-            let (candidate, visited) = host.texture_stream_next(frame, self.remaining)?;
+            // Reject already served material generations inside the bounded
+            // queue visit, rather than relocking and seeking for each skip.
+            let (candidate, visited) = host.texture_stream_next(frame, self.remaining, |slot,write|
+                !self.wanted_index.as_ref().map_or_else(
+                    || wanted.iter().any(|&(i, stamp)| i == slot && write <= stamp),
+                    |index| index.get(&slot).is_some_and(|&stamp| write <= stamp)))?;
             if visited == 0 {
                 self.remaining = 0;
                 break;
             }
             self.scanned = self.scanned.saturating_add(visited);
             self.remaining = self.remaining.saturating_sub(visited);
-            if let Some((slot, write, age)) = candidate
-                && !self.wanted_index.as_ref().map_or_else(
-                    || wanted.iter().any(|&(i, stamp)| i == slot && write <= stamp),
-                    |index| index.get(&slot).is_some_and(|&stamp| write <= stamp))
-            {
+            if let Some((slot, write, age)) = candidate {
                 // This work is indivisible: check before scanning the next
                 // candidate instead of repeatedly deferring a ready slot.
                 self.selected += 1;
