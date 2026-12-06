@@ -886,3 +886,7 @@ Wall time includes WARP execution/fence/reset, not physical GPU timestamps. Do n
 - Cold materialization CI47699533046 still running at observation. 10681a759658864f51059656ba3e69746a8e5d7e adds automatic all-cold/cache-disabled branch to skip per-entry hash lookup and Option-index staging, retains exact publish callback and recording-owned lease/caps; mixed/warm path unchanged. CI47700311427 running; measured earlier savings retained as prior evidence, no claim of new regression-free result.
 - BTD compiled resource plan 4c84811 initial CI passed per TL. PRC branch prc/dr14-compiled-resource-plan-20261206 at 2954a106d946ad269898eb451091e6aa9e0e2afc adds exact static metadata selection comparison, duplicate positions, 1/4/8 tables × 4 words, 24 warmed paired release measurements. CI47700422312 running. Test measures static selection only, not title bind or frame; preserve existing dynamic/admission oracles and dependency closure before promotion.
 - HWRT no new qualification or repeated coordination. AMD UM parked, #703 not repeated, rejected shader candidates unchanged. DR XV/#313 untouched; no upstream merge/force push.
+
+
+## Mandatory PR title format
+Use established English `Perf: GPU - <description>` or `Perf: Shader - <description>` (appropriate subsystem/type for other changes). PRC/BTD must verify title format before publication; TL checks compliance. #703/#704 corrected by TL, metadata only.
