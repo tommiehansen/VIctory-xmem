@@ -11,3 +11,26 @@ jobs:
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --lib geometry_card::tests -- --nocapture
+      - name: Actual replayable recording retains geometry arena generation
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_GEOMETRY_ON_CARD: '1'
+          VICTORY_GEOMETRY_FENCE_RETIRE: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib geometry_recording_replay_retains_released_generation -- --ignored --nocapture --test-threads=1 | tee geometry-replay.log
+          grep -q 'GEOMETRY_OWNER_REPLAY_EXACT replays=2 bytes=4096' geometry-replay.log
+      - name: Incremental allocator admission against original #611 rest policy
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-gpu --lib geometry_owner_incremental_arena_pressure -- --nocapture --test-threads=1 | tee geometry-arena.log
+          test "$(grep -c GEOMETRY_OWNER_ARENA geometry-arena.log)" = 96
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geometry-owner-evidence
+          path: |
+            geometry-replay.log
+            geometry-arena.log

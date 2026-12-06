@@ -448,9 +448,11 @@ fn take(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
 impl State {
     /// What rested long enough is free again.
     fn settle(&mut self) {
-        let frame = crate::frame::current();
-        let now=Instant::now();
         let oldest=if fence_retire() { recordings().active.first().copied() } else {None};
+        self.settle_at(crate::frame::current(),Instant::now(),oldest);
+    }
+
+    fn settle_at(&mut self,frame:u64,now:Instant,oldest:Option<u64>){
         while let Some(entry)=self.resting.front() {
             if !entry.ready(frame,now,oldest) { break; }
             let entry=self.resting.pop_front().unwrap();
@@ -976,6 +978,82 @@ mod tests {
         let old=Resting {through:None,..retired};
         assert!(!old.ready(5,now,Some(c)));
         assert!(old.ready(5,now+REST,Some(c)));
+    }
+
+    // The test uses a real recorded GPU reader and the production arena
+    // free-list. The modelled address belongs to the test's shared backing,
+    // not the game's placement hooks or a physical BAR allocation.
+    #[test]
+    #[ignore="requires WARP and recording retirement enabled"]
+    fn geometry_recording_replay_retains_released_generation(){
+        assert!(fence_retire());
+        let host=crate::host::host().expect("WARP host");
+        let (source,src)=host.shared_buffer(4096).unwrap();
+        let (back,dst)=host.shared_buffer(4096).unwrap();
+        unsafe{std::ptr::write_bytes(src,0x39,4096);}
+        let list=host.new_list().unwrap();
+        unsafe{list.list.CopyBufferRegion(&back,0,&source,0,4096);}
+        list.close();
+        let now=Instant::now();
+        let through=recordings().next;
+        let mut state=State::default();
+        state.regions.push(Region{at:src as usize,free:BTreeMap::new(),largest:0});
+        state.full=true;
+        state.resting.push_back(Resting{frame:0,when:now,region:0,first:0,units:16,through:Some(through)});
+        let settle=|s:&mut State|{
+            s.settle_at(100,now+Duration::from_secs(60),recordings().active.first().copied());
+        };
+        settle(&mut state);
+        assert!(state.room(16).is_none(),"unsubmitted recording retains its generation");
+        for _ in 0..2{
+            host.execute(&[&list]);
+            assert!(unsafe{std::slice::from_raw_parts(dst,4096)}.iter().all(|&b|b==0x39));
+            settle(&mut state);
+            assert!(state.room(16).is_none(),"completed but replayable recording retains generation");
+        }
+        list.reset();
+        settle(&mut state);
+        assert_eq!(state.room(16),Some((0,0)),"actual reset after fence permits reuse");
+        println!("GEOMETRY_OWNER_REPLAY_EXACT replays=2 bytes=4096");
+    }
+
+    #[test]
+    fn geometry_owner_incremental_arena_pressure(){
+        // Same free-list and release queue, controlled frame/fence ages.
+        // Throughput here is allocator model CPU cost, not PCIe/GPU time.
+        for cap_mb in [128u64,512,1024] {
+            for block in 0..8 {
+                let order=if block%2==0{[false,true,true,false]}else{[true,false,false,true]};
+                for (pos,fence) in order.into_iter().enumerate(){
+                    let now=Instant::now();
+                    let mut state=State::default();
+                    let whole=(REGION/UNIT) as u32;
+                    for i in 0..cap_mb/128{
+                        state.regions.push(Region{at:i as usize*REGION,free:BTreeMap::from([(0,whole)]),largest:whole});
+                    }
+                    state.full=true;
+                    let units=((8<<20)/UNIT) as u32;
+                    let mut refused=0;
+                    let mut admitted=0;
+                    let started=Instant::now();
+                    // 8MiB placements released after recording, two frames
+                    // of outstanding readers. Legacy rest is 500ms/4 frames.
+                    for frame in 0..60u64{
+                        let oldest=Some(frame.saturating_sub(2)+1);
+                        state.settle_at(frame,now+Duration::from_millis(frame*16),oldest);
+                        for _ in 0..8{
+                            if let Some((region,first))=state.room(units){
+                                admitted+=1;
+                                state.resting.push_back(Resting{frame,when:now+Duration::from_millis(frame*16),
+                                    region,first,units,through:fence.then_some(frame+1)});
+                            }else{refused+=1;}
+                        }
+                    }
+                    assert_eq!(admitted+refused,480);
+                    println!("GEOMETRY_OWNER_ARENA cap_mb={cap_mb} block={block} pos={pos} fence={} admitted={admitted} refused={refused} ns={}",u32::from(fence),started.elapsed().as_nanos());
+                }
+            }
+        }
     }
 
     #[test]
