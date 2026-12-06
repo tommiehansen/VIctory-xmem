@@ -87,7 +87,8 @@ impl Drop for Writer {
 
 #[derive(Default)]
 pub(super) struct MeshletUploads {
-    current: Option<Writer>,
+    current: Mutex<Option<Writer>>,
+    seen_small: std::sync::atomic::AtomicBool,
 }
 
 // The hot lookup reads a direct COM handle, just like the original
@@ -140,24 +141,31 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
     Ok(MeshletUpload { buffer, gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
-pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<MeshletUploads>) -> windows::core::Result<MeshletUpload> {
+pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK { return dedicated(device, bytes, width); }
-    let mut uploads = uploads.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((block, gpu_va)) = uploads.current.as_mut().and_then(|w| w.append(bytes, width)) {
+    // The first small allocation stays on the dedicated path, without
+    // acquiring the shared cursor lock. The bit only chooses admission;
+    // no resource contents or lifetime are published through it.
+    if !uploads.seen_small.load(Ordering::Relaxed)
+        && !uploads.seen_small.swap(true, Ordering::Relaxed) {
+        return dedicated(device, bytes, width);
+    }
+    let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
         return Ok(MeshletUpload::packed(block,gpu_va));
     }
     // At most one extra partial block is owned by the cursor beyond
     // the unique cache block budget. No published bytes are overwritten.
-    uploads.current = None;
+    *current = None;
     match Writer::new(device, BLOCK) {
         Ok(mut writer) => {
             let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
-            uploads.current = Some(writer);
+            *current = Some(writer);
             Ok(MeshletUpload::packed(block,gpu_va))
         }
         Err(_) => {
-            drop(uploads);
+            drop(current);
             dedicated(device, bytes, width)
         }
     }
@@ -183,7 +191,7 @@ mod tests {
     }
 
     fn arm(h: &crate::host::Host, payloads: &[Vec<u8>], packed: bool) -> (u128, usize, u64) {
-        let uploads = Mutex::new(MeshletUploads::default());
+        let uploads = MeshletUploads::default();
         let mut blocks = HashMap::new();
         let mut entries = Vec::with_capacity(payloads.len());
         let started = Instant::now();
@@ -230,6 +238,21 @@ mod tests {
         unsafe { back.Unmap(0, None); }
         list.reset();
         (elapsed, blocks.len(), blocks.values().sum())
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_startup_warp_exact() {
+        let h = host().expect("software D3D12 host");
+        let uploads = MeshletUploads::default();
+        let large = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads).unwrap();
+        assert!(large.block.is_none());
+        let first = upload(&h.device, &[1; 768], &uploads).unwrap();
+        assert!(first.block.is_none());
+        let second = upload(&h.device, &[2; 768], &uploads).unwrap();
+        let third = upload(&h.device, &[3; 768], &uploads).unwrap();
+        assert!(Arc::ptr_eq(second.block.as_ref().unwrap(), third.block.as_ref().unwrap()));
+        assert_eq!(third.gpu_va() - second.gpu_va(), 768);
     }
 
     #[test]
@@ -281,7 +304,7 @@ mod tests {
     struct ActualCache {
         old: RwLock<AddressMap<Key,Arc<OldEntry>>>,
         packed: RwLock<MeshletCache<MeshletUpload>>,
-        uploads: Mutex<MeshletUploads>,
+        uploads: MeshletUploads,
         made: u64,
         misses: u64,
         charged: u64,
@@ -292,7 +315,7 @@ mod tests {
         fn new(budget:u64)->Self {
             Self { old:RwLock::new(AddressMap::new(true)),
                 packed:RwLock::new(MeshletCache::new_packed(true,budget)),
-                uploads:Mutex::new(MeshletUploads::default()),made:0,misses:0,charged:0,peak:0 }
+                uploads:MeshletUploads::default(),made:0,misses:0,charged:0,peak:0 }
         }
 
         // Same lock, resource retention, Map/write and admission paths as

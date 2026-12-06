@@ -2,7 +2,7 @@ name: HWRT packed meshlet qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-packed-uploads
+      - hwrt/issue-658-atomic-startup
   workflow_dispatch:
 jobs:
   native-cache:
