@@ -1,7 +1,7 @@
-name: BTD direct Vulkan texture compute
+name: BTD exclusive direct Vulkan compute domain
 on:
   push:
-    branches: ['btd/phase13-vulkan-texture-compute-20261206']
+    branches: ['btd/phase13-vulkan-compute-domain-20261206']
 jobs:
   vulkan:
     runs-on: ubuntu-latest
@@ -14,6 +14,26 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
       - run: glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/detile.comp -o detile.spv && spirv-val --target-env vulkan1.1 detile.spv
       - run: VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)" cargo test --locked -p victory-vk --features backend -- --nocapture
+      - name: Validate persistent compute dispatch domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          glslangValidator -V --target-env vulkan1.1 crates/victory-vk/shaders/domain-test.comp -o domain.spv
+          spirv-val --target-env vulkan1.1 domain.spv
+          export VICTORY_VK_DOMAIN_SPV="$PWD/domain.spv"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+          cargo test --locked -p victory-vk --features backend exclusive_compute_domain_exact -- --ignored --nocapture --test-threads=1 | tee domain.log
+          test "$(grep -c 'VK_DOMAIN_EXACT block=' domain.log)" = 32
+          echo "block,arm,mode,ns,output_bytes,submissions" > domain.csv
+          grep 'VK_DOMAIN_EXACT block=' domain.log | sed -E 's/.*VK_DOMAIN_EXACT block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) output_bytes=([0-9]+) submissions=([0-9]+).*/\1,\2,\3,\4,\5,\6/' >> domain.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compute-domain-evidence
+          path: |
+            domain.log
+            domain.csv
+            domain.spv
       - uses: actions/upload-artifact@v4
         with:
           name: detile-spv
