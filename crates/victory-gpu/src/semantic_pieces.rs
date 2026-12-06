@@ -134,11 +134,15 @@ impl Book {
         true
     }
 
-    pub(crate) fn lookup(&self,registry:&Registry,address:u64,len:usize)->Option<Arc<Piece>> {
+    fn lookup_ref(&self,registry:&Registry,address:u64,len:usize)->Option<&Arc<Piece>> {
         let (_,entry)=self.live.range(..=address).next_back()?;
         if !entry.published || !registry.current(entry.piece.version) {return None;}
         entry.piece.offset(address,len)?;
-        Some(entry.piece.clone())
+        Some(&entry.piece)
+    }
+
+    pub(crate) fn lookup(&self,registry:&Registry,address:u64,len:usize)->Option<Arc<Piece>> {
+        self.lookup_ref(registry,address,len).cloned()
     }
 
     /// Remove the address from lookup immediately. An older queued list
@@ -179,11 +183,12 @@ pub(crate) mod native {
         // The list holds the actual resource as well as the suballocation,
         // so destruction of the placement book cannot invalidate commands.
         buffer:ID3D12Resource,
-        gpu_base:u64,
     }
 
     impl Binding {
-        pub(crate) fn identity(&self)->usize {Arc::as_ptr(&self.piece) as usize}
+        pub(crate) fn new(piece:&Arc<Piece>,buffer:&ID3D12Resource)->Self {
+            Self{piece:piece.clone(),buffer:buffer.clone()}
+        }
         pub(crate) fn submitted(&self,fence:u64)->bool {self.piece.submitted(fence)}
     }
 
@@ -193,7 +198,7 @@ pub(crate) mod native {
         /// An ordered native producer writes into the final piece, not an
         /// intermediate replica. Retain the reservation until completion.
         pub(crate) fn destination(&self,list:&HostList)->(&ID3D12Resource,u64) {
-            list.keep_piece(&self.0);
+            list.keep_piece(&self.0.piece,&self.0.buffer);
             let p=&self.0.piece;
             (&self.0.buffer,u64::from(p.first)*UNIT+PAD)
         }
@@ -229,8 +234,8 @@ pub(crate) mod native {
                 Some(p)=>p,
                 None=>{self.add_slot(host)?;self.book.reserve(registry,version)?}
             };
-            let (buffer,gpu_base)=self.slots.get(&piece.slot).expect("native slot reserved");
-            Some(Pending(Binding{piece,buffer:buffer.clone(),gpu_base:*gpu_base}))
+            let (buffer,_)=self.slots.get(&piece.slot).expect("native slot reserved");
+            Some(Pending(Binding{piece,buffer:buffer.clone()}))
         }
 
         /// # Safety
@@ -238,9 +243,9 @@ pub(crate) mod native {
         /// producer queued before all consumers on the host's ordered queue.
         /// The title generation must still be current. Failed publication
         /// must cancel the pending reservation, not expose partial bytes.
-        pub(crate) unsafe fn publish(&mut self,registry:&Registry,pending:Pending)->Result<u64,Pending> {
+        pub(crate) unsafe fn publish(&mut self,registry:&Registry,pending:Pending)->Result<Arc<Piece>,Pending> {
             if !self.book.publish(registry,&pending.0.piece) {return Err(pending);}
-            Ok(pending.0.piece.address)
+            Ok(pending.0.piece)
         }
 
         pub(crate) fn cancel(&mut self,pending:Pending)->bool {self.book.release(pending.0.piece)}
@@ -248,17 +253,18 @@ pub(crate) mod native {
         /// Direct native GPU address for an exact currently published view.
         /// No upload, refresh, memory scan or GPU readback in this path.
         pub(crate) fn bind(&self,registry:&Registry,list:&HostList,address:u64,len:usize)->Option<u64> {
-            let piece=self.book.lookup(registry,address,len)?;
+            let piece=self.book.lookup_ref(registry,address,len)?;
             let offset=piece.offset(address,len)?;
             let (buffer,gpu_base)=self.slots.get(&piece.slot)?;
             let gpu=gpu_base.checked_add(offset)?;
-            list.keep_piece(&Binding{piece,buffer:buffer.clone(),gpu_base:*gpu_base});
+            // No temporary COM AddRef/Release or Arc clone on a repeated
+            // bind; the recording list already owns the exact lease.
+            list.keep_piece(piece,buffer);
             Some(gpu)
         }
 
-        pub(crate) fn release(&mut self,address:u64)->bool {
-            let Some(entry)=self.book.live.get(&address) else{return false;};
-            self.book.release(entry.piece.clone())
+        pub(crate) fn release(&mut self,piece:Arc<Piece>)->bool {
+            self.book.release(piece)
         }
 
         pub(crate) fn settle(&mut self,host:&Host)->usize {
@@ -287,7 +293,8 @@ pub(crate) mod native {
         producer.keep(&upload);
         unsafe{producer.list.CopyBufferRegion(buffer,offset,&upload,0,N as u64);}
         producer.close();host.execute(&[&producer]);
-        let address=unsafe{book.publish(&registry,pending)}.ok().expect("initialized piece");
+        let published=unsafe{book.publish(&registry,pending)}.ok().expect("initialized piece");
+        assert_eq!(published.address,address);
         let consumer=host.new_list().unwrap();
         let gpu=book.bind(&registry,&consumer,address,N).unwrap();
         assert_eq!(gpu%UNIT,0);
@@ -300,7 +307,8 @@ pub(crate) mod native {
         unsafe{consumer.list.CopyBufferRegion(&back,0,buffer,offset,N as u64);}
         // Release before the deferred consumer is submitted: its old
         // placement must not be re-used even after the producer completed.
-        assert!(book.release(address));
+        assert!(book.release(published.clone()));
+        assert!(!book.release(published));
         assert_eq!(book.settle(host),0);
         assert!(book.bind(&registry,&consumer,address,N).is_none());
         consumer.close();host.execute(&[&consumer]);

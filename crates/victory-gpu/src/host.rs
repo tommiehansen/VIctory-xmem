@@ -6536,10 +6536,11 @@ impl HostList {
         }
     }
 
-    pub(crate) fn keep_piece(&self,binding:&crate::semantic_pieces::native::Binding) {
+    pub(crate) fn keep_piece(&self,piece:&std::sync::Arc<crate::semantic_pieces::Piece>,buffer:&ID3D12Resource) {
         let mut d=self.deferred();
         d.piece_leases.get_or_insert_with(Default::default)
-            .entry(binding.identity()).or_insert_with(||binding.clone());
+            .entry(std::sync::Arc::as_ptr(piece) as usize)
+            .or_insert_with(||crate::semantic_pieces::native::Binding::new(piece,buffer));
     }
 
     pub(crate) fn mark_semantic_use(&self) {
