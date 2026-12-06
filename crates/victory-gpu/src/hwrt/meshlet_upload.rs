@@ -440,4 +440,153 @@ mod tests {
         }
     }
 
+    const RAY_ORACLE:&str=r#"
+#define RS "SRV(t0), UAV(u0)"
+RaytracingAccelerationStructure scene:register(t0);
+RWByteAddressBuffer output:register(u0);
+[RootSignature(RS)]
+[numthreads(3,1,1)]
+void main(uint id:SV_DispatchThreadID){
+    RayDesc r;
+    r.Origin=float3(id==0?0.25:id==1?8.25:4.25,0.25,0);
+    r.Direction=float3(0,0,1);r.TMin=0;r.TMax=64;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(scene,RAY_FLAG_NONE,255,r);
+    while(q.Proceed()){}
+    bool hit=q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
+    output.Store4(id*16,hit?uint4(1,q.CommittedInstanceID(),q.CommittedPrimitiveIndex(),asuint(q.CommittedRayT())):uint4(0,0,0,0));
+}
+"#;
+    fn oracle_code()->Vec<u8>{
+        let dxc=std::env::var_os("VICTORY_DXC").map(std::path::PathBuf::from).or_else(||{
+            let mut paths:Vec<_>=std::fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin").ok()?
+                .filter_map(Result::ok).map(|p|p.path().join(r"x64\dxc.exe")).filter(|p|p.exists()).collect();
+            paths.sort();paths.pop()
+        }).expect("DXC required");
+        let dir=std::env::temp_dir().join(format!("victory-meshlet-oracle-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src=dir.join("oracle.hlsl");let dst=dir.join("oracle.dxil");
+        std::fs::write(&src,RAY_ORACLE).unwrap();
+        let out=std::process::Command::new(dxc).args(["-T","cs_6_6","-E","main","-O3","-Fo"])
+            .arg(&dst).arg(&src).output().unwrap();
+        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let code=std::fs::read(&dst).unwrap();let _=std::fs::remove_dir_all(dir);code
+    }
+
+    fn ray_build(h:&crate::host::Host,device5:&ID3D12Device5,list:&HostList,
+        inputs:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS)->ID3D12Resource {
+        let mut sizes=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe{device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut sizes);}
+        assert!(sizes.ResultDataMaxSizeInBytes>0);
+        let result=create_default_buffer(&h.device,as_bytes(sizes.ResultDataMaxSizeInBytes),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE).unwrap();
+        let scratch=create_default_buffer(&h.device,as_bytes(sizes.ScratchDataSizeInBytes),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
+        list.keep(&result);list.keep(&scratch);
+        let l=list4(list).unwrap();
+        unsafe{
+            l.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData:result.GetGPUVirtualAddress(),
+                Inputs:inputs,SourceAccelerationStructureData:0,
+                ScratchAccelerationStructureData:scratch.GetGPUVirtualAddress(),
+            },None);
+            l.ResourceBarrier(&[uav_barrier()]);
+        }
+        result
+    }
+
+    #[test]
+    #[ignore="explicit DXR oracle; requires WARP DXR 1.1 or physical AMD"]
+    fn hwrt_meshlet_ray_oracle_exact(){
+        let h=host().expect("D3D12 device");
+        assert!(supported(&h.device),"DXR 1.1 required");
+        let vendor=u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap());
+        assert!(matches!(vendor,0x1414|0x1002),"WARP or AMD required");
+        let dev5:ID3D12Device5=h.device.cast().unwrap();
+        let code=oracle_code();
+        let root:ID3D12RootSignature=unsafe{h.device.CreateRootSignature(0,&code).unwrap()};
+        let pso=root_pipeline(&h.device,&code,&root).unwrap();
+        let vertices:[f32;18]=[0.,0.,5.,1.,0.,5.,0.,1.,5.,8.,0.,9.,9.,0.,9.,8.,1.,9.];
+        for packed in [false,true]{
+            let list=h.new_list().unwrap();
+            let l=list4(&list).unwrap();
+            let (vb,ptr)=h.upload_buffer((vertices.len()*4) as u64).unwrap();
+            unsafe{std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(),ptr,vertices.len()*4);}
+            list.keep(&vb);
+            let va=unsafe{vb.GetGPUVirtualAddress()};
+            let uploads=Mutex::new(MeshletUploads::default());
+            let mut owners=Vec::new();let mut buffers=Vec::new();let mut ibs=Vec::new();
+            for indices in [[0u16,1,2],[3u16,4,5]]{
+                let bytes:Vec<_>=indices.into_iter().flat_map(u16::to_le_bytes).collect();
+                if packed{
+                    let entry=upload(&h.device,&bytes,&uploads).unwrap();
+                    ibs.push(entry.gpu_va());buffers.push(entry.buffer().clone());owners.push(entry);
+                }else{
+                    let(buffer,va,_)=original(&h.device,&bytes);
+                    ibs.push(va);buffers.push(buffer);
+                }
+            }
+            if packed{
+                assert_eq!(unsafe{buffers[0].GetGPUVirtualAddress()},unsafe{buffers[1].GetGPUVirtualAddress()});
+                assert_eq!(ibs[1]-ibs[0],256);
+            }
+            for b in &buffers{list.keep(b);}
+            let mut blases=Vec::new();
+            for ib in ibs{
+                let geom=D3D12_RAYTRACING_GEOMETRY_DESC{
+                    Type:D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                    Flags:D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                    Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{
+                        Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{
+                            Transform3x4:0,IndexFormat:DXGI_FORMAT_R16_UINT,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,
+                            IndexCount:3,VertexCount:6,IndexBuffer:ib,
+                            VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:va,StrideInBytes:12},
+                        }
+                    }
+                };
+                let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{
+                    Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,NumDescs:1,
+                    DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,
+                    Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:&geom},
+                    ..Default::default()
+                };
+                blases.push(ray_build(h,&dev5,&list,inputs));
+            }
+            // Only list-held resource references may remain when the card runs.
+            drop(owners);drop(uploads);drop(buffers);
+            let (instances,ptr)=h.upload_buffer(128).unwrap();
+            for (i,b) in blases.iter().enumerate(){
+                let mut words=[0u32;16];
+                words[0]=1f32.to_bits();words[5]=1f32.to_bits();words[10]=1f32.to_bits();
+                words[12]=(i as u32+10)|0xff000000;
+                let va=unsafe{b.GetGPUVirtualAddress()};words[14]=va as u32;words[15]=(va>>32) as u32;
+                unsafe{std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(),ptr.add(i*64),64);}
+            }
+            list.keep(&instances);
+            let tlas=ray_build(h,&dev5,&list,D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{
+                Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,NumDescs:2,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{InstanceDescs:unsafe{instances.GetGPUVirtualAddress()}},
+                ..Default::default()
+            });
+            let output=create_default_buffer(&h.device,48,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
+            let back=h.read_back_buffer(48).unwrap();list.keep(&output);list.keep(&back);
+            unsafe{
+                l.SetComputeRootSignature(&root);l.SetPipelineState(&pso);
+                l.SetComputeRootShaderResourceView(0,tlas.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+                l.Dispatch(1,1,1);
+                l.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                l.CopyBufferRegion(&back,0,&output,0,48);
+            }
+            list.close();h.execute(&[&list]);
+            assert!(unsafe{h.device.GetDeviceRemovedReason()}.is_ok());
+            let mut ptr=std::ptr::null_mut();unsafe{back.Map(0,None,Some(&mut ptr)).unwrap();}
+            let got=unsafe{std::slice::from_raw_parts(ptr.cast::<u32>(),12)};
+            assert_eq!(got,&[1,10,0,5f32.to_bits(),1,11,0,9f32.to_bits(),0,0,0,0],"packed={packed}");
+            unsafe{back.Unmap(0,None);}
+            assert_eq!(h.log_messages(),None);list.reset();
+            println!("MESHLET_DXR_EXACT packed={packed} vendor={vendor:#x}");
+        }
+    }
+
 }
