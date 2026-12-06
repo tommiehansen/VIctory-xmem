@@ -12,7 +12,7 @@ pub(super) fn available(count: usize, stride: usize) -> bool {
         // flush/denormals-to-zero modes.
         #[allow(deprecated)]
         let csr=unsafe {std::arch::x86_64::_mm_getcsr()};
-        csr & 0xe040 == 0
+        csr & 0xe040 == 0 && csr & 0x1f80 == 0x1f80
     }
     #[cfg(not(target_arch="x86_64"))]
     {let _=(count,stride);false}
@@ -25,6 +25,7 @@ fn classify(p:[f32;3],classes:&mut [u64;5])->[f32;3] {
     if matches!(c,PositionClass::XNan|PositionClass::YzNan) {[f32::from_bits(NAN_BITS);3]} else {p}
 }
 
+#[inline]
 pub(super) fn decode(vb:&[u8],count:usize,stride:usize,bias:[f32;3],scale:[f32;3],swizzle:u32,stage:&mut Vec<u8>)->Option<([f32;3],[u64;5])> {
     if !available(count,stride)||count.checked_mul(8)?>vb.len(){return None;}
     #[cfg(target_arch="x86_64")]

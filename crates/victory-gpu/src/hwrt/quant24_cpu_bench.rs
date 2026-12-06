@@ -133,4 +133,24 @@ fn quant24_cpu_exact_and_paired() {
             println!("quant24_cpu,{count},{block},{},{}",if simd{"simd"}else{"original"},start.elapsed().as_nanos());
         }}
     }
+    println!("quant24_fallback,count,stride,block,variant,ns");
+    for (count,stride) in [(3usize,8usize),(32,8),(127,8),(128,12),(1024,16)] {
+        let repeats=(262144/count).max(4);
+        for block in 0..8 {for candidate in if block%2==0 {[false,true]}else{[true,false]}{
+            let mut out=Vec::with_capacity(count*12);
+            let(bias,scale)=headers[0];
+            let start=Instant::now();
+            for i in 0..repeats{
+                out.clear();
+                let swizzle=(i%3) as u32;
+                let result=if candidate {
+                    quant24_cpu::decode(black_box(&input),count,stride,bias,scale,swizzle,&mut out)
+                        .unwrap_or_else(||baseline(black_box(&input),count,stride,bias,scale,swizzle,&mut out))
+                }else{baseline(black_box(&input),count,stride,bias,scale,swizzle,&mut out)};
+                black_box((&out,result));
+            }
+            println!("quant24_fallback,{count},{stride},{block},{},{}",if candidate{"candidate"}else{"original"},start.elapsed().as_nanos());
+        }}
+    }
+
 }
