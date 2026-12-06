@@ -1,7 +1,7 @@
 name: PRC clean native ABI foundation
 on:
   push:
-    branches: ['prc/dr14-native-abi-foundation-clean-20261206']
+    branches: ['prc/dr14-native-texture-pair-clean-20261206']
 jobs:
   host:
     runs-on: windows-latest
@@ -23,7 +23,9 @@ jobs:
           test "$(grep -c DR12_ABI_GPU_EXACT native_structured_compute_exact.log)" = 6
           test "$(grep -c DR12_ABI_GPU_EXACT native_wide_compute_exact.log)" = 18
           test "$(grep -c DR12_ABI_CBV_EXACT native_cbv_compute_exact.log)" = 8
-          grep -q DR12_ABI_TEXTURE_EXACT native_texture_compute_exact.log
+          test "$(grep -c DR12_ABI_TEXTURE_EXACT native_texture_compute_exact.log)" = 6
+          VICTORY_NATIVE_TEXTURE_PAIR=1 cargo test --locked -p victory-shader --lib native_texture_pair_exact -- --ignored --nocapture --test-threads=1 | tee native_pair.log
+          test "$(grep -c DR14_TEXTURE_PAIR_EXACT native_pair.log)" = 2
       - uses: actions/upload-artifact@v4
         if: always()
         with:
