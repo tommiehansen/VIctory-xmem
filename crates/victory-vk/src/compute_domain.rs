@@ -229,6 +229,11 @@ pub mod borrowed {
     }
 
     impl PreparedDispatch {
+        #[cfg(test)]
+        pub(super) fn descriptor_identity(&self)->(vk::DescriptorPool,vk::DescriptorSet){
+            (self.pool,self.set)
+        }
+
         /// Record without a separate queue submission or any CPU copy.
         ///
         /// # Safety
@@ -537,11 +542,24 @@ fn exclusive_compute_domain_exact() {
                 println!("VK_BORROWED_EXACT block={block} arm={arm} mode={mode} ns={ns} output_bytes={}",expected.len());
             }
         }
+        // Independently prove reuse activation and that a live lease is not recycled.
+        let first=unsafe{borrowed.prepare_with_reuse(&words,&left,&root,[1024,1,1],true)}.unwrap();
+        let identity=first.descriptor_identity();
+        let simultaneous=unsafe{borrowed.prepare_with_reuse(&words,&right,&next,[1024,1,1],true)}.unwrap();
+        assert_ne!(identity,simultaneous.descriptor_identity());
+        drop(first);
+        let recycled=unsafe{borrowed.prepare_with_reuse(&words,&right,&next,[1024,1,1],true)}.unwrap();
+        assert_eq!(identity,recycled.descriptor_identity());
+        assert_ne!(recycled.descriptor_identity(),prepared0.descriptor_identity());
+        assert_ne!(recycled.descriptor_identity(),prepared1.descriptor_identity());
+        drop((recycled,simultaneous));
         // Compare complete prepare/record/submit/retire, including descriptor updates.
         // Retained original sets must remain unchanged while other sets are recycled.
+        let poison=vec![0u8;N*4];
         for block in 0..8 {
             let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
             for (arm,reuse) in order.into_iter().enumerate(){
+                domain.upload(c,&poison).unwrap();
                 let start=Instant::now();
                 for _ in 0..8 {
                     let p0=unsafe{borrowed.prepare_with_reuse(&words,&left,&root,[1024,1,1],reuse)}.unwrap();
@@ -557,6 +575,7 @@ fn exclusive_compute_domain_exact() {
                 println!("VK_BORROWED_REUSE_EXACT block={block} arm={arm} reuse={} ns={ns}",u32::from(reuse));
             }
         }
+        domain.upload(c,&poison).unwrap();
         domain.submit(0,0,|_,cmd,_|{
             unsafe{prepared0.record(cmd.as_raw());prepared1.record(cmd.as_raw());}
             Ok(())
