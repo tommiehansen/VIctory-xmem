@@ -1,7 +1,7 @@
-name: BTD position-first mesh final ISA
+name: Mixed position-first mesh final ISA
 on:
   push:
-    branches: ['btd/dr9-position-first-aco-20261206']
+    branches: ['prc/position-mixed-aco-20261206']
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,27 +17,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify exact successful export provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request
+          def get(path):
+              req=urllib.request.Request("https://api.github.com/repos/tommiehansen/VIctory-xmem/"+path,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"]})
+              return json.load(urllib.request.urlopen(req))
+          run=get("actions/runs/47632694709")
+          assert run["head_sha"]=="ef1fd4f05123c1767f7136a55e5c778a48060ab9" and run["conclusion"]=="success"
+          a=get("actions/artifacts/15980314233")
+          assert not a["expired"] and a["workflow_run"]["id"]==47632694709
+          PY
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 47598588984
-          name: position-first-evidence
-          path: position-input/old
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 47600002670
+          run-id: 47632694709
           name: position-first-evidence
           path: position-input/new
       - run: mkdir -p offline-export
-      - name: Preflight offline compiler dependencies
+      - name: Verify exported mixed matrix
+        shell: bash
         run: |
-          set -eu
-          for tool in bash cmp cc python3 git cmake meson ninja spirv-val spirv-dis timeout tee grep; do
-            command -v "$tool"
-          done
-          test "$(find position-input/old -name '*.dxil' | wc -l)" = 17
-          test "$(find position-input/new -name '*.dxil' | wc -l)" = 17
+          set -euo pipefail
+          test "$(find position-input/new -name 'mixed-*.dxil' | wc -l)" = 61
+          test "$(grep -c 'POSITION_FIRST_MIXED_EXACT .*oracle=exact' "$(find position-input/new -name mixed.log -print -quit)")" = 20
+          printf '%s\n' '664 ef1fd4f05123c1767f7136a55e5c778a48060ab9 47632694709 15980314233' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
