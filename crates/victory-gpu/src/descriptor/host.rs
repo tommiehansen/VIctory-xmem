@@ -1436,6 +1436,14 @@ impl TextureQueue {
             {
                 return self.scan_dense::<false>(frame, collect);
             }
+            // A bounded range probe is cheaper than thousands of individual
+            // slot lookups. Sparse queues retain the original indexed walk.
+            if slots >= 8192
+                && self.by_due.range(..=(frame, u32::MAX))
+                    .nth(slots.div_ceil(4) - 1).is_some()
+            {
+                return self.scan_dense::<false>(frame, collect);
+            }
         }
         self.scan(frame, collect)
     }
