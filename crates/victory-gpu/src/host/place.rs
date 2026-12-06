@@ -451,7 +451,7 @@ impl HostList {
     pub(crate) fn texture_to_placed(
         &self, dst:usize, len:u64, texture:&ID3D12Resource, sub:u32,
         guest:&crate::resource::PlacedFootprint,
-        source_box:Option<[u32;6]>, private_source_span:Option<(u64,u64)>,
+        source_box:Option<[u32;6]>, private_source_span:impl FnOnce()->Option<(u64,u64)>,
     )->bool{
         if !direct_readback_enabled(){return false;}
         // Older CPU landings in this list could otherwise overwrite
@@ -464,7 +464,10 @@ impl HostList {
         // Preserve the original single-layer whole-copy route. Expanded
         // admission requires a private source and disjoint guest span.
         let expanded = source_box.is_some() || desc.DepthOrArraySize != 1;
-        if expanded && private_source_span.is_none() { return false; }
+        let private_source_span = if expanded {
+            let Some(span) = private_source_span() else { return false; };
+            Some(span)
+        } else { None };
         let (footprint_desc, footprint_sub) = if let Some(region) = source_box {
             let Some(region_desc) = guest.direct_readback_region_desc(&desc,sub,region) else {return false;};
             (region_desc,0)
