@@ -60,6 +60,10 @@ pub(super) fn with_native_fixed<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub(super) fn native_fixed_active() -> bool {
+    NATIVE_FIXED.get()
+}
+
 fn late_fixed_descriptor_on() -> bool {
     #[cfg(test)]
     if let Some(on) = LATE_FIXED_DESCRIPTOR_HERE.get() {

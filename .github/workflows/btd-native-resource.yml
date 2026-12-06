@@ -41,6 +41,8 @@ jobs:
           test "$(grep -c DR14_DYNAMIC_CBV_EXACT abi-dynamic-cbv.log)" = 16
           cargo test --locked -p victory-shader --lib native_texture_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-texture.log
           test "$(grep -c DR12_ABI_TEXTURE_EXACT abi-texture.log)" = 6
+          cargo test --locked -p victory-shader --lib native_inline_bvh_empty_and_mixed_width_matches_reference -- --nocapture --test-threads=1 | tee abi-bvh.log
+          grep -q DR14_INLINE_BVH_EXACT abi-bvh.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -52,4 +54,5 @@ jobs:
             abi-cbv.log
             abi-dynamic-cbv.log
             abi-texture.log
+            abi-bvh.log
             abi-export/

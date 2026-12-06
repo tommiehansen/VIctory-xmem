@@ -315,6 +315,11 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     ];
     let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
     box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
+    // Entirely absent children, including finite and invalid payloads.
+    for bounds in [lined, [off; 4]] {
+        box_nodes.push((s.add(nodes::box32([bvh::NONE; 4], bounds), 32), 5));
+        box_nodes.push((s.add(nodes::box16([bvh::NONE; 4], bounds), 16), 4));
+    }
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -618,6 +623,23 @@ fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
 #[test]
 fn the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     run(false, Descriptor::Table, u64::from(NODES), true);
+}
+
+#[test]
+fn native_inline_bvh_empty_and_mixed_width_matches_reference() {
+    let baseline = build(true, Descriptor::Table).unwrap().0.dxil;
+    super::lower::with_native_fixed(|| {
+        let candidate = build(true, Descriptor::Table).unwrap().0.dxil;
+        assert_ne!(baseline, candidate, "native lowering must be active");
+        run(true, Descriptor::Table, u64::from(NODES), true);
+        run(false, Descriptor::Table, u64::from(NODES), true);
+        let _memory = Memory::at(BASE);
+        run(true, WHOLE, BASE + u64::from(NODES), true);
+        let structure = BASE + u64::from(NODES);
+        let descriptor = Descriptor::Numbers((structure >> 8) as u32, (structure >> 40) as u32);
+        run(false, descriptor, 0, false);
+    });
+    println!("DR14_INLINE_BVH_EXACT");
 }
 
 /// Where the tests' title memory puts the buffer: past 4 GiB, on 256 bytes.
