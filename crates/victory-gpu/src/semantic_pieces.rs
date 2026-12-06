@@ -5,7 +5,8 @@
 //! placements only; no system-address or object ownership map is added.
 //! The native backend must establish exact initial content and hold the
 //! lease through recording, queued execution and the consumer fence.
-//! Title admission and native buffer creation are not wired yet.
+//! Native slots and list lifetimes share the real host submission fence.
+//! Title admission and engine address rewriting are not wired yet.
 
 use crate::semantic_memory::{Ownership,Registry,Version};
 use std::collections::BTreeMap;
@@ -163,6 +164,160 @@ impl Book {
             false
         });
         before-self.resting.len()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod native {
+    use super::*;
+    use crate::host::{Host,HostList};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    #[derive(Clone)]
+    pub(crate) struct Binding {
+        piece:Arc<Piece>,
+        // The list holds the actual resource as well as the suballocation,
+        // so destruction of the placement book cannot invalidate commands.
+        buffer:ID3D12Resource,
+        gpu_base:u64,
+    }
+
+    impl Binding {
+        pub(crate) fn identity(&self)->usize {Arc::as_ptr(&self.piece) as usize}
+        pub(crate) fn submitted(&self,fence:u64)->bool {self.piece.submitted(fence)}
+    }
+
+    pub(crate) struct Pending(Binding);
+
+    impl Pending {
+        /// An ordered native producer writes into the final piece, not an
+        /// intermediate replica. Retain the reservation until completion.
+        pub(crate) fn destination(&self,list:&HostList)->(&ID3D12Resource,u64) {
+            list.keep_piece(&self.0);
+            let p=&self.0.piece;
+            (&self.0.buffer,u64::from(p.first)*UNIT+PAD)
+        }
+    }
+
+    pub(crate) struct NativeBook {
+        book:Book,
+        slots:BTreeMap<u32,(ID3D12Resource,u64)>,
+    }
+
+    impl NativeBook {
+        pub(crate) fn new(base:u64,slots:u32)->Option<Self> {
+            Some(Self{book:Book::new(base,slots)?,slots:BTreeMap::new()})
+        }
+
+        // Larp/Mandy's large persistent buffers, allocated lazily in the
+        // existing device-local allocator. No silent system-memory fallback.
+        fn add_slot(&mut self,host:&Host)->Option<()> {
+            let slot=self.book.next_slot()?;
+            let buffer=host.uav_buffer(LARGE)?;
+            let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+            if gpu==0 || !gpu.is_multiple_of(UNIT) || gpu.checked_add(LARGE).is_none() {return None;}
+            if !self.book.add_buffer(slot) {return None;}
+            self.slots.insert(slot,(buffer,gpu));
+            Some(())
+        }
+
+        pub(crate) fn reserve(&mut self,host:&Host,registry:&Registry,version:Version)->Option<Pending> {
+            if version.owner!=Ownership::Immutable || !registry.current(version) {return None;}
+            units_for(version.span.len())?;
+            self.book.settle(host.completed_piece_fence());
+            let piece=match self.book.reserve(registry,version) {
+                Some(p)=>p,
+                None=>{self.add_slot(host)?;self.book.reserve(registry,version)?}
+            };
+            let (buffer,gpu_base)=self.slots.get(&piece.slot).expect("native slot reserved");
+            Some(Pending(Binding{piece,buffer:buffer.clone(),gpu_base:*gpu_base}))
+        }
+
+        /// # Safety
+        /// The exact immutable range has been initialized by a native
+        /// producer queued before all consumers on the host's ordered queue.
+        /// The title generation must still be current. Failed publication
+        /// must cancel the pending reservation, not expose partial bytes.
+        pub(crate) unsafe fn publish(&mut self,registry:&Registry,pending:Pending)->Result<u64,Pending> {
+            if !self.book.publish(registry,&pending.0.piece) {return Err(pending);}
+            Ok(pending.0.piece.address)
+        }
+
+        pub(crate) fn cancel(&mut self,pending:Pending)->bool {self.book.release(pending.0.piece)}
+
+        /// Direct native GPU address for an exact currently published view.
+        /// No upload, refresh, memory scan or GPU readback in this path.
+        pub(crate) fn bind(&self,registry:&Registry,list:&HostList,address:u64,len:usize)->Option<u64> {
+            let piece=self.book.lookup(registry,address,len)?;
+            let offset=piece.offset(address,len)?;
+            let (buffer,gpu_base)=self.slots.get(&piece.slot)?;
+            let gpu=gpu_base.checked_add(offset)?;
+            list.keep_piece(&Binding{piece,buffer:buffer.clone(),gpu_base:*gpu_base});
+            Some(gpu)
+        }
+
+        pub(crate) fn release(&mut self,address:u64)->bool {
+            let Some(entry)=self.book.live.get(&address) else{return false;};
+            self.book.release(entry.piece.clone())
+        }
+
+        pub(crate) fn settle(&mut self,host:&Host)->usize {
+            self.book.settle(host.completed_piece_fence())
+        }
+    }
+
+    #[cfg(all(test,feature="diagnostics"))]
+    #[test]
+    #[ignore="requires explicit WARP adapter; separate process"]
+    fn dr15_native_piece_binding_warp_exact() {
+        use crate::semantic_memory::Span;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP device");
+        const N:usize=4096;
+        let mut registry=Registry::default();
+        let version=registry.allocate(1,Span::new(0x10000,N).unwrap(),true,true).unwrap();
+        let mut book=NativeBook::new(1<<36,1).unwrap();
+        let pending=book.reserve(host,&registry,version).unwrap();
+        let address=pending.0.piece.address;
+        let (upload,data)=host.shared_buffer(N as u64).unwrap();
+        let expected=(0..N).map(|i|(i%251) as u8).collect::<Vec<_>>();
+        unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),data,N);}
+        let producer=host.new_list().unwrap();
+        let (buffer,offset)=pending.destination(&producer);
+        producer.keep(&upload);
+        unsafe{producer.list.CopyBufferRegion(buffer,offset,&upload,0,N as u64);}
+        producer.close();host.execute(&[&producer]);
+        let address=unsafe{book.publish(&registry,pending)}.ok().expect("initialized piece");
+        let consumer=host.new_list().unwrap();
+        let gpu=book.bind(&registry,&consumer,address,N).unwrap();
+        assert_eq!(gpu%UNIT,0);
+        let entry=book.book.live.get(&address).unwrap();
+        let (buffer,base)=book.slots.get(&entry.piece.slot).unwrap();
+        let offset=entry.piece.offset(address,N).unwrap();
+        assert_eq!(gpu,*base+offset);
+        let back=host.read_back_buffer(N as u64).unwrap();
+        consumer.keep(&back);
+        unsafe{consumer.list.CopyBufferRegion(&back,0,buffer,offset,N as u64);}
+        // Release before the deferred consumer is submitted: its old
+        // placement must not be re-used even after the producer completed.
+        assert!(book.release(address));
+        assert_eq!(book.settle(host),0);
+        assert!(book.bind(&registry,&consumer,address,N).is_none());
+        consumer.close();host.execute(&[&consumer]);
+        unsafe{
+            let mut read=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut read)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(read.cast::<u8>(),N),expected.as_slice());
+            back.Unmap(0,None);
+        }
+        assert_eq!(book.settle(host),0);
+        drop(producer);drop(consumer);
+        assert_eq!(book.settle(host),1);
+        let next=book.reserve(host,&registry,version).unwrap();
+        assert_eq!(next.0.piece.address,address);
+        assert!(book.cancel(next));
+        assert_eq!(book.settle(host),1);
+        println!("DR15_NATIVE_PIECE_WARP_EXACT bytes={N}");
     }
 }
 

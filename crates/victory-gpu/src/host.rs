@@ -2419,6 +2419,8 @@ struct Deferred {
     /// This list can consume the persistent semantic replica. Independent
     /// internal host work must not advance its title event version.
     semantic_uses:bool,
+    // Lazily allocated only for direct native piece bindings.
+    piece_leases:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::native::Binding>>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4725,6 +4727,7 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
+        let mut piece_uses=false;
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
@@ -4735,6 +4738,14 @@ impl Host {
             // placed-view copies. The next list's prelude can see them.
             {
                 let deferred = list.deferred();
+                if let Some(leases)=&deferred.piece_leases {
+                    piece_uses=true;
+                    let required=(*submitted).checked_add(1)
+                        .unwrap_or_else(||fail(format_args!("piece submission fence exhausted")));
+                    for binding in leases.values() {
+                        if !binding.submitted(required) {fail(format_args!("invalid piece submission fence"));}
+                    }
+                }
                 for (copy, written) in &deferred.copied_into {
                     copy.gpu_written.submit(*written);
                 }
@@ -4871,7 +4882,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
-                semantic,
+                semantic:semantic || piece_uses,
                 number: this_submission,
                 card,
                 texture_back_ranges,
@@ -4909,7 +4920,7 @@ impl Host {
         }
         let _ = &firsts;
         let completed=unsafe {self.fence.GetCompletedValue()};
-        if (semantic || card.as_ref().is_some_and(|p|p.events.is_some()))
+        if (semantic || piece_uses || card.as_ref().is_some_and(|p|p.events.is_some()))
             && !crate::semantic_heap::fence_complete(*submitted,completed) {
             fail(format_args!("semantic synchronous submission fence did not complete"));
         }
@@ -6002,6 +6013,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.piece_leases.is_none()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -6522,6 +6534,12 @@ impl HostList {
             if semantic_feed::is_resource(&object) {d.semantic_uses=true;}
             d.kept.push(object);
         }
+    }
+
+    pub(crate) fn keep_piece(&self,binding:&crate::semantic_pieces::native::Binding) {
+        let mut d=self.deferred();
+        d.piece_leases.get_or_insert_with(Default::default)
+            .entry(binding.identity()).or_insert_with(||binding.clone());
     }
 
     pub(crate) fn mark_semantic_use(&self) {
@@ -9790,6 +9808,10 @@ impl Host {
                 None
             }
         }
+    }
+
+    pub(crate) fn completed_piece_fence(&self)->u64 {
+        unsafe{self.fence.GetCompletedValue()}
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
