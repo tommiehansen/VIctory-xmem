@@ -14,14 +14,14 @@
 //! **Carried, not looked up.** What a setter stored is kept for the thread
 //! that ran it and for its kind (compute or graphics). The next root shader
 //! resource view bind of that kind on that thread takes it if it binds that
-//! very address, in the same frame or the next ([`bound`]); it is then used
+//! very address, in the same frame ([`bound`]); it is then used
 //! up. An address-to-size map gave sizes to binds the setters never saw, in
 //! larp's measurements (a builder's binds matched an address some other
 //! view of another size once had).
 //!
-//! **What it is used for.** A view with a size is brought up to date for
-//! exactly that many bytes ([`refresh_len`]); the view itself still runs to
-//! its copy's end. Without one (no setter ran for it, another address,
+//! **What it is used for.** A view with a size records the potential narrowed extent, but until
+//! identity and coverage are qualified [`refresh_len`] returns the full legacy
+//! extent. The view itself still runs to its copy's end. Without one (no setter ran for it, another address,
 //! another thread, a constant buffer, an unordered access view, the hooks
 //! not placed) all that is left is brought up to date, as before.
 //!
@@ -79,11 +79,10 @@ pub fn learned(compute: bool, address: u64, size: u64) {
 }
 
 /// What `entry` (a kind's carried setter store) gives a bind of `address`
-/// in frame `now`: its size if it is that address, stored this frame or the
-/// last, with a size; the entry is then used up. 0 for none.
+/// in frame `now`: its size if it is that address, stored this frame, with a size; the entry is then used up. 0 for none.
 fn take(entry: &Cell<(u64, u64, u64)>, address: u64, now: u64) -> u64 {
     let (at, size, frame) = entry.replace((0, 0, 0));
-    if address == 0 || at != address || now < frame || now - frame > 1 {
+    if address == 0 || at != address || now != frame {
         return 0;
     }
     size
@@ -109,12 +108,21 @@ pub(crate) fn bound(compute: bool, address: u64) -> u64 {
 /// The bytes to bring up to date for a root view with the engine's `size`
 /// (0: none) where `left` bytes of its copy lie from its address on.
 pub(crate) fn refresh_len(size: u64, left: u64) -> u64 {
-    let len = if size == 0 { left } else { size.min(left) };
+    // An address match is not a resource-generation or slot identity proof.
+    // Until the ownership/event consumer can prove it, measure the potential
+    // extent but keep legacy freshness. Never read a stale tail on a guess.
     if size != 0 {
-        BYTES.fetch_add(len, Relaxed);
+        BYTES.fetch_add(size.min(left), Relaxed);
         LEFT.fetch_add(left, Relaxed);
     }
-    len
+    left
+}
+
+/// A non-SRV root bind invalidates a pending hint of the same kind.
+pub(crate) fn invalidate(compute: bool) {
+    if on() {
+        SET.with(|set| set[usize::from(compute)].set((0, 0, 0)));
+    }
 }
 
 /// The line, from the counts over `frames` frames.
@@ -122,7 +130,7 @@ fn line(frames: u64, learned: u64, sized: u64, unsized_: u64, bytes: u64, left: 
     let f = frames.max(1) as f64;
     format!(
         "root sizes (the engine's setters, VICTORY_SEMANTIC_MEMORY), per frame: {:.0} setter \
-         calls, {:.0} root view binds with a size, {:.0} without; {:.1} MB brought up to date by size where all \
+         calls, {:.0} root view binds with a size, {:.0} without; {:.1} MB proposed by size where all \
          to the copy's end would be {:.1} MB",
         learned as f64 / f,
         sized as f64 / f,
@@ -147,7 +155,7 @@ pub(crate) fn presented() {
         LEFT.swap(0, Relaxed),
     );
     if on() {
-        tracing::info!("{text}");
+        tracing::info!("{text} (observation only; legacy refresh retained)");
     } else {
         tracing::info!("{text} (sizes off now: the old way)");
     }
@@ -169,8 +177,8 @@ mod tests {
     }
 
     #[test]
-    fn a_size_lasts_into_the_next_frame_and_no_further() {
-        assert_eq!(take(&Cell::new((0x1000, 0x300, 10)), 0x1000, 11), 0x300);
+    fn a_size_never_survives_a_frame_boundary() {
+        assert_eq!(take(&Cell::new((0x1000, 0x300, 10)), 0x1000, 11), 0);
         assert_eq!(take(&Cell::new((0x1000, 0x300, 10)), 0x1000, 12), 0);
         assert_eq!(take(&Cell::new((0x1000, 0x300, 10)), 0x1000, 9), 0);
     }
@@ -198,15 +206,18 @@ mod tests {
         assert_eq!(bound(false, 0x7000), 0);
         learned(false, 0x7000, 0x20);
         assert_eq!(bound(false, 0x7000), 0x20);
+        learned(false, 0x7000, 0x20);
+        invalidate(false);
+        assert_eq!(bound(false, 0x7000), 0);
         // Null addresses are never stored.
         learned(true, 0, 0x99);
         assert_eq!(SET.with(|s| s[1].get()).0, 0);
     }
 
     #[test]
-    fn a_sized_view_is_brought_up_to_date_for_its_size_within_its_copy() {
+    fn unproven_size_never_shrinks_legacy_refresh() {
         assert_eq!(refresh_len(0, 6 << 20), 6 << 20, "no size: all that is left, as before");
-        assert_eq!(refresh_len(0x300, 6 << 20), 0x300);
+        assert_eq!(refresh_len(0x300, 6 << 20), 6 << 20);
         assert_eq!(refresh_len(8 << 20, 6 << 20), 6 << 20, "never past the copy's end");
     }
 

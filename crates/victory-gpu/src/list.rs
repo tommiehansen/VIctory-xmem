@@ -1924,9 +1924,11 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        crate::rootsize::invalidate(true);
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        crate::rootsize::invalidate(false);
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {

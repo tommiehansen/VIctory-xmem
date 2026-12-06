@@ -39,3 +39,7 @@ cargo test --locked -p victory-loader --lib root_sizes::tests
 cargo test --locked -p victory-gpu --lib rootsize::tests
 cargo check --locked -p victory
 ```
+
+## Review correction
+CI 47680269836: Windows loader detour and root-hook tests passed; Linux failed before DR XV tests due to existing unconditional Windows imports in crash.rs and keyboard_events.rs. Use an isolated portable harness compiling the same production sources on Linux, without editing unrelated platform code. Native Windows compilation remains required. Portable harness is not a full native application test.
+Root sizes are now observation-only until actual context/slot and allocation generation association is proved. Address equality alone can match an unrelated bind at a reused address. Hints expire at frame boundaries or a different root bind, but no legacy refresh can be shortened on those hints alone. This is intentionally a correctness gate, not a performance result. Detours refuse cross-page writes and check/restore protection and instruction-cache publication before activating; unrecoverable rollback aborts before title execution rather than running damaged instructions.

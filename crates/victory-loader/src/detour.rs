@@ -69,6 +69,8 @@ pub enum Error {
     Displacement(usize),
     #[error("the site lies outside the image")]
     Outside,
+    #[error("a detour must not cross a protection page")]
+    CrossPage,
     #[error("the site's hash is not 64 lower-case hex characters")]
     NoHash,
     #[error("the executable is not the supported engine build")]
@@ -112,7 +114,7 @@ pub fn well_formed(site: &Site) -> Result<(), Error> {
 /// `size` bytes at `base` are mapped and readable.
 pub unsafe fn displaced(base: usize, size: usize, site: &Site) -> Result<&'static [u8], Error> {
     well_formed(site)?;
-    if site.at.checked_add(site.len).is_none_or(|end| end > size) {
+    if base.checked_add(size).is_none() || site.at.checked_add(site.len).is_none_or(|end| end > size) {
         return Err(Error::Outside);
     }
     // SAFETY: inside the mapped image (checked above), by the caller.
@@ -212,8 +214,12 @@ pub unsafe fn detour(
     static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
     // SAFETY: by the caller.
-    let bytes = unsafe { displaced(base, size, site) }?;
+    let _one = crate::console_insn::PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = unsafe { displaced(base, size, site) }?.to_vec();
     let target = base + site.at;
+    if (target % PAGE) + site.len > PAGE {
+        return Err(Error::CrossPage);
+    }
     let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
     let index = match page_for(&pages, target) {
         Some(index) => index,
@@ -225,9 +231,8 @@ pub unsafe fn detour(
     };
     let (page, used) = pages[index];
     let relay = page + used;
-    let code = slot_code(target, bytes, site.rip_relative, handler, relay)?;
+    let code = slot_code(target, &bytes, site.rip_relative, handler, relay)?;
     let entry = entry_code(target, site.len, relay)?;
-    let _one = crate::console_insn::PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: our page, executable whenever a slot in it can run; then the
     // function's first bytes (by the caller, no thread runs them), made
     // writable for the jump and given their protection back.
@@ -244,14 +249,27 @@ pub unsafe fn detour(
             return Err(Error::Protect);
         }
         pages[index].1 = used + SLOT;
-        original.store(relay + JUMP_LEN, Ordering::Release);
-
         if VirtualProtect(target as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Err(Error::Protect);
         }
+        let protection = old;
         std::ptr::copy_nonoverlapping(entry.as_ptr(), target as *mut u8, entry.len());
-        VirtualProtect(target as *const _, site.len, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, site.len);
+        let restored = VirtualProtect(target as *const _, site.len, protection, &mut old) != 0;
+        let flushed = FlushInstructionCache(GetCurrentProcess(), target as *const _, site.len) != 0;
+        if !restored || !flushed {
+            // No title thread runs yet. Restore the original bytes before refusing.
+            if VirtualProtect(target as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                std::process::abort();
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), target as *mut u8, bytes.len());
+            if VirtualProtect(target as *const _, site.len, protection, &mut old) == 0
+                || FlushInstructionCache(GetCurrentProcess(), target as *const _, site.len) == 0 {
+                std::process::abort();
+            }
+            return Err(Error::Protect);
+        }
+        // Publish only after the entry and relay are executable and coherent.
+        original.store(relay + JUMP_LEN, Ordering::Release);
     }
     Ok(())
 }

@@ -1,0 +1,13 @@
+//! Compile and test the actual platform-independent DR XV sources on Linux.
+//! The native Windows job compiles their real crate and host integrations.
+#![allow(dead_code)]
+#[path = "../../../crates/victory-loader/src/detour.rs"]
+mod detour;
+#[path = "../../../crates/victory-loader/src/root_sizes.rs"]
+mod root_sizes;
+#[path = "../../../crates/victory-gpu/src/rootsize.rs"]
+mod rootsize;
+mod frame {
+    // The portable tests exercise explicit frame transitions directly.
+    pub(crate) fn current() -> u64 { 0 }
+}
