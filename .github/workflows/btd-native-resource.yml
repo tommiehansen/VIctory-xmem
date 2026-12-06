@@ -20,16 +20,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check -p victory-gpu --all-targets
       - run: cargo test -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
+      - run: cargo test -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
       - shell: bash
         run: |
           set -euo pipefail
           export VICTORY_NATIVE_ABI_EXPORT="$(cygpath -w "$PWD/abi-export")"
           cargo test --locked -p victory-shader --lib native_fixed_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
           test "$(grep -c DR12_ABI_GPU_EXACT abi.log)" = 6
+          cargo test --locked -p victory-shader --lib native_structured_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-structured.log
+          test "$(grep -c 'DR12_ABI_GPU_EXACT structured=true' abi-structured.log)" = 6
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-abi-exact-export
           path: |
             abi.log
+            abi-structured.log
             abi-export/

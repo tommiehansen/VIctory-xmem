@@ -19,7 +19,8 @@ jobs:
           set -euo pipefail
           export VICTORY_NATIVE_ABI_EXPORT="$(cygpath -w "$PWD/abi-export")"
           cargo test --locked -p victory-shader --lib native_fixed_compute_export -- --ignored --nocapture --test-threads=1 | tee abi.log
-          test "$(find abi-export -name '*.dxil' | wc -l)" = 6
+          cargo test --locked -p victory-shader --lib native_structured_compute_export -- --ignored --nocapture --test-threads=1
+          test "$(find abi-export -name '*.dxil' | wc -l)" = 12
       - uses: actions/upload-artifact@v4
         with:
           name: abi-compile-export
@@ -50,7 +51,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find position-input/new -name 'abi-*.dxil' | wc -l)" = 6
+          test "$(find position-input/new -name 'abi-*.dxil' | wc -l)" = 12
           git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash

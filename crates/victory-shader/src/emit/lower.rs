@@ -12259,8 +12259,9 @@ impl<'a> Lower<'a> {
         true
     }
 
-    // Only statically addressed single-dword raw SRV reads. No numeric
-    // descriptor consumers, indexed accesses, stores or mixed descriptor sources.
+    // Only fixed table descriptors and aligned single-dword SRV reads.
+    // Structured indices lower to aligned byte offsets; no numeric descriptor
+    // consumers, arbitrary byte offsets, stores or mixed descriptor sources.
     fn native_fixed_descriptor(&self, load: Site) -> Option<(u8, u32)> {
         if !NATIVE_FIXED.get() || super::shader::records() == 0
             || !super::shader::records_carry_ranges()
@@ -12276,9 +12277,13 @@ impl<'a> Lower<'a> {
             || a.offset % 32 != 0
         { return None; }
         let word = a.offset / 4;
-        if !self.x.native.used.iter().any(|u| u.kind == ResourceType::Srv
-            && u.root == RootType::Table && u.slot == root.slot && u.user_data == root.user_data
-            && u.dwords == 4 && u.stride == 1 && u.table_offset_dwords == word)
+        let mut entries = self.x.native.used.iter().filter(|u|
+            u.root == RootType::Table && u.user_data == root.user_data
+                && u.table_offset_dwords == word);
+        let used = entries.next()?;
+        if entries.next().is_some() || used.kind != ResourceType::Srv
+            || used.slot != root.slot || used.dwords != 4
+            || !(used.stride == 1 || used.stride >= 4 && used.stride.is_multiple_of(4))
         { return None; }
         let mut sites = HashSet::new();
         for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
@@ -12289,10 +12294,10 @@ impl<'a> Lower<'a> {
                 || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
                 || consumer.name() != "buffer_load_dword"
                 || !matches!(&consumer.fields, Fields::Buffer {
-                    idxen: false, offen: false, format: None, lds: false, tfe: false,
+                    idxen, offen: false, format: None, lds: false, tfe: false,
                     soffset: Operand::Const(128) | Operand::Scalar { code: NULL, .. },
                     offset, ..
-                } if *offset % 4 == 0)
+                } if *offset % 4 == 0 && (!*idxen || used.stride >= 4))
             { return None; }
             sites.insert(d.site);
         }
@@ -21319,18 +21324,32 @@ mod tests {
     #[cfg(windows)]
     #[ignore = "strict translated compute resource ABI GPU output"]
     fn native_fixed_compute_exact() {
-        native_fixed_compute_fixture(true);
+        native_fixed_compute_fixture(true, false);
     }
 
     #[test]
     #[cfg(windows)]
     #[ignore = "compile-only DXIL export, not execution evidence"]
     fn native_fixed_compute_export() {
-        native_fixed_compute_fixture(false);
+        native_fixed_compute_fixture(false, false);
     }
 
     #[cfg(windows)]
-    fn native_fixed_compute_fixture(execute: bool) {
+    #[test]
+    #[ignore]
+    fn native_structured_compute_exact() {
+        native_fixed_compute_fixture(true, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn native_structured_compute_export() {
+        native_fixed_compute_fixture(false, true);
+    }
+
+    #[cfg(windows)]
+    fn native_fixed_compute_fixture(execute: bool, structured: bool) {
         use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
             shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
                 CARRY_RANGES_HERE, record_range_words}};
@@ -21344,26 +21363,32 @@ mod tests {
         RECORDS_HERE.set(Some(1));
         CARRY_RANGES_HERE.set(Some(true));
         for offset in [0u32,4,8] {
-        let words = [
+        let mut words = vec![
             0xBE820300, 0xBE830380, // s[2:3] input table
             0xBE840301, 0xBE850380, // s[4:5] output table
             0xF4080201, 0xFA000000, // s[8:11] input descriptor
             0xF4080402, 0xFA000000, // s[16:19] output descriptor
             0xBF8CC07F,
-            0xE0300000 | offset, 0x80020200, // raw dword load
+            0xE0300000 | offset | (u32::from(structured) << 13), 0x80020200,
             0xBF8C0F70,
-            0xE0700000, 0x80040200, // raw dword store
-            S_ENDPGM,
         ];
+        if structured {
+            words.extend([0x34060082, 0xE0701000, 0x80040203]); // lane * 4; indexed output
+        } else {
+            words.extend([0xE0700000, 0x80040200]);
+        }
+        words.push(S_ENDPGM);
         let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
         let used = || [ResourceType::Srv, ResourceType::Uav].into_iter().enumerate()
             .map(|(slot, kind)| UsedResource {
                 kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
-                stride: 1, dwords: 4, user_data: slot as u8, slot: slot as u8,
+                stride: if structured && slot == 0 { 4 } else { 1 },
+                dwords: 4, user_data: slot as u8, slot: slot as u8,
             }).collect();
 
-            let base=lower_group_with_lds(&words, layout(), used(), false, [1,1,1], 0).unwrap();
-            let native=super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [1,1,1], 0)).unwrap();
+            let lanes = if structured { 2 } else { 1 };
+            let base=lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0).unwrap();
+            let native=super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
             assert!(native.record_ranges.1 < base.record_ranges.1);
             assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
             for (mode, lowered) in [base,native].into_iter().enumerate() {
@@ -21376,8 +21401,9 @@ mod tests {
                 };
                 validator.validate(&mut shader.dxil).unwrap();
                 if let Some(dir)=&out {
-                    std::fs::write(dir.join(format!("abi-{offset}-{mode}.dxil")),&shader.dxil).unwrap();
-                    std::fs::write(dir.join(format!("abi-{offset}-{mode}.words")),shader.user_data_dwords().to_string()).unwrap();
+                    let stem = if structured { "abi-structured" } else { "abi" };
+                    std::fs::write(dir.join(format!("{stem}-{offset}-{mode}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}-{offset}-{mode}.words")),shader.user_data_dwords().to_string()).unwrap();
                 }
                 let Some(host)=host.as_ref() else { continue; };
                 let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
@@ -21393,7 +21419,7 @@ mod tests {
                 }
                 for data in [[0x12345678,0xdeadbeef],[0x89abcdef,0x01020304]] {
                     let mut records=vec![0u32;18];
-                    for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,8),(u64::from(RECORDS_SPACE),4)].into_iter().enumerate() {
+                    for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,8),(u64::from(RECORDS_SPACE),lanes*4)].into_iter().enumerate() {
                         let key=(n as u32+7,11);
                         let (tail,high)=record_range_words(key.0,key.1,address,len);
                         records[n*8..n*8+4].copy_from_slice(&[RECORD_TAG,key.0,key.1,(1<<31)|high]);
@@ -21403,13 +21429,14 @@ mod tests {
                     let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
                     views[0]=View::Buffer{data:&data,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
-                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes as usize);
                     let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
                         views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
-                    assert_eq!(got,vec![vec![data.get((offset/4) as usize).copied().unwrap_or(0)]],
-                        "offset={offset} mode={mode}");
+                    let expected: Vec<u32> = (0..lanes).map(|lane|
+                        data.get((offset/4+lane) as usize).copied().unwrap_or(0)).collect();
+                    assert_eq!(got,vec![expected], "structured={structured} offset={offset} mode={mode}");
                 }
-                println!("DR12_ABI_GPU_EXACT offset={offset} mode={mode}");
+                println!("DR12_ABI_GPU_EXACT structured={structured} offset={offset} mode={mode}");
             }
         }
         CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
