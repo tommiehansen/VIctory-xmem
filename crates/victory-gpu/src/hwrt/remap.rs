@@ -241,6 +241,10 @@ impl<P, R> TableCache<P, R> {
         None
     }
 
+    pub(super) fn live_count_hint(&self) -> usize {
+        self.scratch_live.len().min(SCRATCH_KEEP_MAX_SLOTS)
+    }
+
     /// Whether the CPU table needs to be rebuilt from the ledger.
     pub(super) fn needs_cpu_rebuild(&self, version: u64) -> bool {
         !self.complete || self.version != version || self.refs.is_none()
@@ -310,7 +314,7 @@ impl<P, R> TableCache<P, R> {
         self.stats.upload_allocs += 1;
 
         let refs = Arc::clone(self.refs.as_ref()?);
-        if reuse_snapshots {
+        if reuse_snapshots && self.complete && bucket <= REMAP_SNAPSHOT_MAX_BYTES {
             let snap = Arc::new(Snapshot {
                 version,
                 cap,
@@ -319,13 +323,7 @@ impl<P, R> TableCache<P, R> {
                 piece,
                 refs,
             });
-            // Incomplete mappings (with unmade BLASes) or oversized snapshots are
-            // returned for the current remap without pinning in `TableCache`.
-            if self.complete && bucket <= REMAP_SNAPSHOT_MAX_BYTES {
-                if let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap)) {
-                    retire_snapshot(old_snap);
-                }
-            } else if let Some(old_snap) = self.snapshot.take() {
+            if let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap)) {
                 retire_snapshot(old_snap);
             }
             Some(RemapUse::Shared(snap))
@@ -906,6 +904,7 @@ mod tests {
             .unwrap();
         assert_eq!(cache.snapshot_bytes(), 0);
         assert_eq!(cache.stats.snapshot_hits, 0);
+        assert!(matches!(&u1, RemapUse::Owned { .. }));
         drop(u1);
 
         // Even with the SAME ledger version (10), next call must rebuild and now sees the made BLAS.
@@ -1199,6 +1198,128 @@ mod tests {
         assert!(inner.upload_allocs < 320, "pool should reuse freed buffers");
     }
 
+
+    #[test]
+    fn combined_index_invalidation_and_snapshot_streaming_reclaim_cleanly() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut ledger: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut index = super::super::freed::AddressMap::new(true);
+        let mut version = 1u64;
+        let mut cache_on = TableCache::default();
+        let mut cache_off = TableCache::default();
+        let pool_on = MockPool::new();
+        let pool_off = MockPool::new();
+        let mut runs_on = [RemapRun::default(), RemapRun::default()];
+        let mut runs_off = [RemapRun::default(), RemapRun::default()];
+
+        // Exceeds BURY_LAG = 128 to exercise steady-state streaming reclamation.
+        for step in 1u64..=640 {
+            let phase_change = step % 3 == 1;
+            if phase_change {
+                version += 1;
+                if step % 160 < 80 {
+                    for _ in 0..80 {
+                        let c_va = ((next_u64() % 20_000) + 1) * 256;
+                        let h_va = 0x1_0000_0000 + c_va;
+                        ledger.insert(c_va, h_va);
+                        index.insert(c_va, h_va);
+                    }
+                } else {
+                    let spans = [(256, 4096), (8192, 16384), (32768, 65536), (1_000_000, 1_100_000)];
+                    let before = ledger.len();
+                    ledger.retain(|&k, _| !spans.iter().any(|&(lo, hi)| lo <= k && k < hi));
+                    let joined = super::super::freed::Spans::joined(spans.to_vec());
+                    assert_eq!(index.invalidate(&joined, |_, _, _| {}), before - ledger.len());
+                }
+            }
+            let live: Vec<(u64, u64)> = ledger.iter().map(|(&k, &v)| (k, v)).collect();
+            let mut indexed_live: Vec<(u64, u64)> = index.iter().map(|(k, v)| (*k, *v)).collect();
+            indexed_live.sort_unstable();
+            assert_eq!(indexed_live, live, "step {step} index oracle");
+            let list_idx = (step as usize) & 1;
+
+            let use_on = cache_on
+                .prepare_remap(
+                    version,
+                    true,
+                    |buf| {
+                        buf.extend_from_slice(&indexed_live);
+                        (indexed_live.clone(), 0)
+                    },
+                    |named, src| MockRefs {
+                        held_blases: named.iter().map(|&i| src[i].1).collect(),
+                    },
+                    |e| Some(pool_on.alloc_and_write(e)),
+                    |r| pool_on.retire_refs(step, r),
+                    |s| pool_on.retire_snap(step, s),
+                )
+                .unwrap();
+            let use_off = cache_off
+                .prepare_remap(
+                    version,
+                    false,
+                    |buf| {
+                        buf.extend_from_slice(&live);
+                        (live.clone(), 0)
+                    },
+                    |named, src| MockRefs {
+                        held_blases: named.iter().map(|&i| src[i].1).collect(),
+                    },
+                    |e| Some(pool_off.alloc_and_write(e)),
+                    |r| pool_off.retire_refs(step, r),
+                    |s| pool_off.retire_snap(step, s),
+                )
+                .unwrap();
+
+            let cap = table_cap(live.len());
+            let entries_on = read_piece(&use_on, cap);
+            let entries_off = read_piece(&use_off, cap);
+            assert_eq!(entries_on, entries_off, "step {step} bit-exact parity");
+            for &(k, v) in live.iter().take(64) {
+                assert_eq!(remap_lookup(&entries_on, k), Some(v));
+            }
+
+            let finished = step.saturating_sub(2);
+            let _ = runs_on[list_idx].bind(
+                use_on,
+                step,
+                finished,
+                |_| {},
+                |_, _| {},
+                |p| pool_on.retire_piece(step, p),
+                |s| pool_on.retire_snap(step, s),
+                |r| pool_on.retire_refs(step, r),
+            );
+            let _ = runs_off[list_idx].bind(
+                use_off,
+                step,
+                finished,
+                |_| {},
+                |_, _| {},
+                |p| pool_off.retire_piece(step, p),
+                |s| pool_off.retire_snap(step, s),
+                |r| pool_off.retire_refs(step, r),
+            );
+            pool_on.bury(finished);
+            pool_off.bury(finished);
+        }
+
+        drop(cache_on);
+        drop(runs_on);
+        pool_on.bury(10_000);
+        let inner = pool_on.inner.lock().unwrap();
+        assert!(inner.retired.is_empty());
+        assert!(inner.spare_bytes <= POOL_SPARE_LIMIT);
+        assert!(inner.upload_allocs < 640, "pool should reuse freed buffers");
+    }
+
     #[test]
     fn oversized_snapshot_is_not_pinned_in_cache() {
         let pool = MockPool::new();
@@ -1224,6 +1345,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cache.snapshot_bytes(), 0);
+        assert!(matches!(&used, RemapUse::Owned { .. }));
         drop(used);
     }
 
