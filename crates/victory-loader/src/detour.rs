@@ -299,11 +299,44 @@ unsafe fn publish_entry(target: usize, bytes: &[u8], entry: &[u8]) -> Result<(),
     Ok(())
 }
 
+/// A verified in-place instruction rewrite (Mandy #152's root loads).
+/// New bytes are generated instructions, not a copy of the title.
+#[derive(Clone,Copy,Debug)]
+pub struct Patch {
+    pub at:usize,
+    pub len:usize,
+    pub hash:&'static str,
+    pub new:&'static [u8],
+}
+
+impl Patch {
+    pub fn well_formed(&self)->Result<(),Error> {
+        if self.len==0 || self.len>MAX_DISPLACED || self.new.len()!=self.len {
+            return Err(Error::Length(self.len));
+        }
+        if !hash_ok(self.hash) {return Err(Error::NoHash);}
+        Ok(())
+    }
+
+    /// # Safety
+    /// The entire mapped image is readable and no title thread runs.
+    pub unsafe fn original(&self,base:usize,size:usize)->Result<Vec<u8>,Error> {
+        self.well_formed()?;
+        if base.checked_add(size).is_none() || self.at.checked_add(self.len).is_none_or(|end|end>size) {
+            return Err(Error::Outside);
+        }
+        if (base+self.at)%PAGE+self.len>PAGE {return Err(Error::CrossPage);}
+        let bytes=unsafe{std::slice::from_raw_parts((base+self.at) as *const u8,self.len)};
+        if blake3::hash(bytes).to_hex().as_str()!=self.hash {return Err(Error::Differs);}
+        Ok(bytes.to_vec())
+    }
+}
+
 /// A group of detours with all-or-none entrypoint publication. This guard
 /// must live until the group's final operation has succeeded. On error
 /// restore earlier entrypoints in reverse order, before title execution.
 pub(crate) struct Transaction {
-    placed: Vec<(usize, Vec<u8>, Vec<u8>, &'static AtomicUsize)>,
+    placed: Vec<(usize, Vec<u8>, Vec<u8>, Option<&'static AtomicUsize>)>,
 }
 
 impl Transaction {
@@ -325,7 +358,22 @@ impl Transaction {
         let relay=original.load(Ordering::Acquire).checked_sub(JUMP_LEN)
             .unwrap_or_else(||std::process::abort());
         let entry=entry_code(target,site.len,relay).unwrap_or_else(|_|std::process::abort());
-        self.placed.push((target,bytes,entry,original));
+        self.placed.push((target,bytes,entry,Some(original)));
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same stopped-image contract as place(). The patch must not overlap
+    /// any existing detour or another rewrite in the transaction.
+    #[cfg(windows)]
+    pub(crate) unsafe fn patch(&mut self,base:usize,size:usize,patch:&Patch)->Result<(),Error> {
+        self.placed.try_reserve(1).map_err(|_|Error::NoRoom)?;
+        let _one=crate::console_insn::PATCHING.lock().unwrap_or_else(|e|e.into_inner());
+        let bytes=unsafe{patch.original(base,size)}?;
+        let target=base+patch.at;
+        let entry=patch.new.to_vec();
+        unsafe{publish_entry(target,&bytes,&entry)}?;
+        self.placed.push((target,bytes,entry,None));
         Ok(())
     }
 
@@ -349,7 +397,7 @@ impl Drop for Transaction {
                         std::process::abort();
                     }
                 }
-                original.store(0,Ordering::Release);
+                if let Some(original)=original {original.store(0,Ordering::Release);}
             }
         }
         #[cfg(not(windows))]
@@ -555,6 +603,47 @@ mod tests {
         assert_eq!(page_for(&pages, target), Some(2), "the first is out of reach, the second full");
         assert_eq!(page_for(&pages[..2], target), None);
         assert_eq!(page_for(&[(target - PAGE, PAGE - SLOT)], target), Some(0), "room for exactly one more");
+    }
+
+    #[test]
+    fn short_instruction_patch_requires_exact_extent_and_hash() {
+        let image=vec![0u8;8192];
+        let base=image.as_ptr() as usize;
+        let at=(PAGE-base%PAGE)%PAGE;
+        let patch=Patch{at,len:4,hash:leak_hash(&[0;4]),new:&[1,2,3,4]};
+        assert_eq!(unsafe{patch.original(base,image.len())},Ok(vec![0;4]));
+        assert_eq!(unsafe{Patch{hash:leak_hash(&[1;4]),..patch}.original(base,image.len())},Err(Error::Differs));
+        assert_eq!(unsafe{patch.original(base,at+3)},Err(Error::Outside));
+        assert_eq!(unsafe{Patch{len:5,..patch}.original(base,image.len())},Err(Error::Length(5)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_instruction_rewrite_rolls_back_with_detours() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,VirtualProtect,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE,PAGE_EXECUTE_READ};
+        let base=unsafe{VirtualAlloc(std::ptr::null(),PAGE,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)} as usize;
+        assert_ne!(base,0);
+        // Synthetic function: mov eax,7; ret. Rewrite the 4-byte immediate.
+        let code=[0xb8,7,0,0,0,0xc3];
+        unsafe{
+            std::ptr::copy_nonoverlapping(code.as_ptr(),base as *mut u8,code.len());
+            let mut old=0;
+            assert_ne!(VirtualProtect(base as *const _,PAGE,PAGE_EXECUTE_READ,&mut old),0);
+        }
+        let call:extern "system" fn()->u32=unsafe{std::mem::transmute(base)};
+        let patch=Patch{at:1,len:4,hash:leak_hash(&code[1..5]),new:&[9,0,0,0]};
+        {
+            let mut txn=Transaction::new(1);
+            unsafe{txn.patch(base,PAGE,&patch)}.unwrap();
+            assert_eq!(call(),9);
+            assert_eq!(unsafe{txn.patch(base,PAGE,&patch)},Err(Error::Differs));
+        }
+        assert_eq!(call(),7);
+        let mut txn=Transaction::new(1);
+        unsafe{txn.patch(base,PAGE,&patch)}.unwrap();
+        txn.commit();
+        assert_eq!(call(),9);
+        assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub mod resolution;
 pub mod root_sizes;
 pub mod semantic_events;
 pub mod heap_events;
+pub mod semantic_pager;
 pub mod resolve;
 #[cfg(windows)]
 mod stacks;

@@ -131,6 +131,8 @@ enum Hook {
 
 const HOOKS: usize = 11;
 
+pub(crate) fn sites()->[&'static Site;HOOKS] {plan().map(|(_,site,_)|site)}
+
 /// The original source's order, sites and handlers; all are mandatory for DR XV.
 fn plan() -> [(Hook, &'static Site, usize); HOOKS] {
     [

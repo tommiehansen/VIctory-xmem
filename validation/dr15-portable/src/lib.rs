@@ -35,3 +35,6 @@ mod semantic_pager;
 
 #[path = "../../../crates/victory-gpu/src/semantic_pieces.rs"]
 mod semantic_pieces;
+
+#[path = "../../../crates/victory-loader/src/semantic_pager.rs"]
+mod semantic_pager;
