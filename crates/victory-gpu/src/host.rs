@@ -2424,6 +2424,7 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
+    native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6432,10 +6433,18 @@ impl HostList {
         }
     }
 
-    pub(crate) fn hold_native_raw(&self, lease: crate::records::NativeRawLease) -> u32 {
+    pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        let key = crate::records::native_raw_key(prepared)?;
+        let mut deferred = self.deferred();
+        if let Some(&index) = deferred.native_raw_cache.get(&key) { return Some(index); }
+        let lease = crate::records::native_raw_publish(prepared)?;
         let index = lease.index();
-        self.deferred().native_raw.push(lease);
-        index
+        deferred.native_raw.push(lease);
+        // Keep the cache bounded even for long recordings with unique tables.
+        if deferred.native_raw_cache.len() < 1024 {
+            deferred.native_raw_cache.insert(key, index);
+        }
+        Some(index)
     }
 
     /// Whether this is the first time since the reset that the list asks
