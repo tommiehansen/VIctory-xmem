@@ -504,6 +504,59 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Bound copy-command amplification for CPU-owned replicas. A dirty page
+/// containing many isolated writes or a large changed span is cheaper to
+/// copy whole than to issue thousands of tiny copies. The GPU-owned
+/// dword merge path deliberately does not use this policy.
+fn semantic_delta_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len();
+    debug_assert_eq!(n, was.len());
+    const MAX_RUNS: usize = 4;
+    let max_changed = (n / 4).clamp(1, 4096);
+    let mut changed = 0;
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        while i + 512 <= n && now[i..i + 512] == was[i..i + 512] { i += 512; }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] { i += 8; }
+        while i < n && now[i] == was[i] { i += 1; }
+        if i == n { break; }
+        if runs.len() == MAX_RUNS { return vec![(0, n)]; }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+            changed += 1;
+            if changed > max_changed { return vec![(0, n)]; }
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+#[cfg(test)]
+#[test]
+fn semantic_delta_is_exact_and_bounded() {
+    let old = vec![0u8; PAGE];
+    let mut now = old.clone();
+    assert!(semantic_delta_runs(&now, &old).is_empty());
+    now[17] = 1;
+    now[4097] = 2;
+    assert_eq!(semantic_delta_runs(&now, &old), vec![(17, 1), (4097, 1)]);
+    for i in (0..PAGE).step_by(4096) { now[i] = 3; }
+    assert_eq!(semantic_delta_runs(&now, &old), vec![(0, PAGE)]);
+    now.fill(7);
+    assert_eq!(semantic_delta_runs(&now, &old), vec![(0, PAGE)]);
+    for stride in [1, 4, 17, 64, 4096, PAGE] {
+        let mut next = old.clone();
+        for i in (0..PAGE).step_by(stride) { next[i] = 9; }
+        let ranges = semantic_delta_runs(&next, &old);
+        assert!(ranges.len() <= 4);
+        let mut applied = old.clone();
+        for (start, len) in ranges { applied[start..start+len].copy_from_slice(&next[start..start+len]); }
+        assert_eq!(applied, next);
+    }
+}
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`Shadow::take`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
@@ -1332,7 +1385,7 @@ impl Shadow {
         }
         let gpu_owned = self.changes_only.load(Ordering::Relaxed);
         let semantic = self.semantic_read_only.load(Ordering::Acquire) && !gpu_owned;
-        if !gpu_owned && !semantic {
+        if !gpu_owned && (!semantic || !known) {
             return self.copy(from, to);
         }
         let whole = !known;
@@ -1353,7 +1406,7 @@ impl Shadow {
                 let runs = if whole {
                     vec![(0, n)]
                 } else {
-                    if semantic { changed_runs(title, held) } else { dword_runs(at, held, title, 0) }
+                    if semantic { semantic_delta_runs(title, held) } else { dword_runs(at, held, title, 0) }
                 };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
