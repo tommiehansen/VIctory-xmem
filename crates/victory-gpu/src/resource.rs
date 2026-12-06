@@ -4797,7 +4797,7 @@ mod tests {
         let iid = &RESOURCE_IIDS[0];
         const COPY_DEST: u32 = 0x400;
         let (mut image, mut source, mut final_image) = (null, null, null);
-        let rgba = texture(width, 4, 28, 1);
+        let rgba = texture(u64::from(width), 4, 28, 1);
         assert_eq!(
             create_committed(
                 null,
