@@ -12511,6 +12511,11 @@ impl<'a> Lower<'a> {
         nonuniform: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // Only clear NonUniform when the actual SSA expression proves
+        // dispatch-uniformity. An unproven EXEC/phi/wave source retains
+        // the original lane-local descriptor selection.
+        let nonuniform = nonuniform && !(NATIVE_FIXED.get()
+            && self.s.m.uniform_descriptor_index(index, self.s.user_handle()));
         if super::shader::records() != 0 && !sampler {
             return self.record_handle(index, nonuniform, props);
         }
@@ -21179,6 +21184,16 @@ mod tests {
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
         }
+    }
+
+    #[test]
+    fn descriptor_uniformity_keeps_lane_varying_waterfall_handles() {
+        use crate::resource::tests::WATERFALL_FETCHED_WAVE32;
+        let (layout, used) = texture_tables();
+        let base = lower_wave(WATERFALL_FETCHED_WAVE32, layout.clone(), used.clone(), false).unwrap();
+        let native = super::with_native_fixed(|| lower_wave(WATERFALL_FETCHED_WAVE32, layout, used, false)).unwrap();
+        assert_eq!(base.nonuniform_handles, 1);
+        assert_eq!(native.nonuniform_handles, base.nonuniform_handles);
     }
 
     /// [`texture_tables`] with a raw buffer UAV at dword 16 of the first.
