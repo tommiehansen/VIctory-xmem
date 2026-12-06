@@ -1719,6 +1719,24 @@ pub unsafe fn install(
     Ok(())
 }
 
+/// Complete HeapFeed/lifecycle hook group, independent of Pager/Pieces
+/// address rewrites. All sites validated before publishing either sink.
+/// # Safety
+/// Exact title image, no running title code.
+#[cfg(windows)]
+pub unsafe fn install_with_lifecycle(hash:&str,base:usize,size:usize,lifecycle:crate::semantic_events::Sinks,sinks:Sinks)->Result<(),crate::detour::Error>{
+    use crate::detour::Error;
+    if hash!=crate::root_sizes::BUILD_HASH{return Err(Error::UnsupportedBuild);}
+    let sites=crate::semantic_events::sites();
+    for site in sites {unsafe{crate::detour::displaced(base,size,site)?;}}
+    unsafe{preflight(base,size)?;}
+    crate::semantic_events::claim_install()?;claim_install()?;
+    let mut transaction=crate::detour::Transaction::new(sites.len()+HOOKS+1);
+    unsafe{crate::semantic_events::place_in(base,size,&mut transaction)?;place_in(base,size,&mut transaction)?;}
+    crate::semantic_events::publish(lifecycle);publish(base,sinks);
+    transaction.commit();Ok(())
+}
+
 static ATTEMPTED:AtomicBool=AtomicBool::new(false);
 pub(crate) fn claim_install()->Result<(),crate::detour::Error>{
     if ATTEMPTED.swap(true,Ordering::AcqRel){Err(crate::detour::Error::AlreadyAttempted)}else{Ok(())}

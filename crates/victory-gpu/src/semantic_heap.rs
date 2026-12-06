@@ -161,6 +161,8 @@ enum Payload {
 
 pub(crate) struct Capture {
     revision:u64,
+    // only the first fill of a never-exposed reference heap may seed GPU-owned bytes
+    pub(crate) initial_full:bool,
     pub(crate) offset: usize,
     payload:Payload,
 }
@@ -210,6 +212,9 @@ pub(crate) struct Captured {
 pub(crate) struct Graphics {
     // Successful XMem reservations/commits with the reference's flags.
     parts: Vec<(usize, usize)>,
+    // Legacy exposure is sticky until shutdown; never replace a previously
+    // handed-out GPU resource with another replica behind its consumers.
+    legacy:Vec<(usize,usize)>,
     // Exact GPU-only ranges announced by the engine's frame-heap flip.
     owned: Option<Vec<(usize, usize)>>,
     epoch: u64,
@@ -310,6 +315,23 @@ impl Graphics {
         self.parts = joined(&self.parts);
     }
 
+    pub(crate) fn note_legacy(&mut self,span:Span)->bool {
+        if self.proof.as_ref().is_some_and(|p|p.span.overlaps(span)){return false;}
+        self.legacy.push((span.start(),span.end()));
+        self.legacy=joined(&self.legacy);
+        true
+    }
+
+    // Reference heap_buffer selection, conservatively restricted to the
+    // exact contiguous reservation and known, page-aligned GPU ownership.
+    pub(crate) fn initial_candidate(&self,span:Span)->bool {
+        self.proof.is_none() && !self.poisoned && span.len()<=MAX_PENDING
+            && self.parts.iter().any(|&(a,b)|a==span.start() && b==span.end())
+            && span.start().is_multiple_of(65536) && span.end().is_multiple_of(65536)
+            && self.owned.as_ref().is_some_and(|own|Self::relative(span,own).iter().all(|&(a,b)|a.is_multiple_of(65536)&&b.is_multiple_of(65536)))
+            && intersection(&self.legacy,span.start(),span.end()).is_none()
+    }
+
     pub(crate) fn covered(&self, span: Span) -> bool {
         intersection(&self.parts,span.start(),span.end()).is_some_and(|(a,b)|a<=span.start() && span.end()<=b)
     }
@@ -390,12 +412,17 @@ impl Graphics {
     /// and initial GPU-owned bytes produced on the same ordered queue.
     /// No destination is exposed until the initial capture succeeds.
     pub(crate) fn begin(
-        &mut self, span: Span, gpu_initialized: bool, diagnostic: bool,
+        &mut self,span:Span,gpu_initialized:bool,diagnostic:bool,read:impl FnMut(usize,&mut[u8])->bool,
+    )->Option<HeapProof>{self.begin_impl(span,gpu_initialized,diagnostic,false,read)}
+
+    fn begin_impl(
+        &mut self, span: Span, gpu_initialized: bool, diagnostic: bool, initial_full:bool,
         mut read: impl FnMut(usize,&mut [u8])->bool,
     ) -> Option<HeapProof> {
+        if initial_full && !self.initial_candidate(span){return None;}
         if self.proof.is_some() || self.poisoned || !self.covered(span) { return None; }
         let excluded = Self::relative(span,self.owned.as_ref()?);
-        if !gpu_initialized && !excluded.is_empty() { return None; }
+        if !gpu_initialized && !initial_full && !excluded.is_empty() { return None; }
         if span.len() > MAX_PENDING { return None; }
         let epoch=self.epoch.checked_add(1)?;
         let proof=HeapProof {span,epoch,excluded};
@@ -406,7 +433,7 @@ impl Graphics {
             self.model=Some(model);
         }
         self.proof=Some(proof.clone());
-        if !self.capture(span,&mut read) {
+        if !self.capture_impl(span,initial_full,&mut read) {
             // No binding has escaped; initial failure may retain the legacy path.
             self.proof=None;
             self.pending.clear();
@@ -432,6 +459,15 @@ impl Graphics {
         if !diagnostic {self.staging=arena;}
         let result=self.begin(span,gpu_initialized,diagnostic,read);
         if result.is_none() {self.staging=None;}
+        result
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn begin_staged_full(&mut self,span:Span,arena:Option<crate::host::send::EventStaging>,read:impl FnMut(usize,&mut[u8])->bool)->Option<HeapProof>{
+        if !self.initial_candidate(span) || self.staging.is_some(){return None;}
+        self.staging=arena;
+        let result=self.begin_impl(span,false,false,true,read);
+        if result.is_none(){self.staging=None;}
         result
     }
 
@@ -465,7 +501,9 @@ impl Graphics {
         result
     }
 
-    fn capture(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
+    fn capture(&mut self,span:Span,read:impl FnMut(usize,&mut[u8])->bool)->bool{self.capture_impl(span,false,read)}
+
+    fn capture_impl(&mut self, span: Span, initial_full:bool, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
         if self.poisoned { return false; }
         let Some(proof)=&self.proof else { return true; };
         let base=proof.span.start();
@@ -479,7 +517,8 @@ impl Graphics {
         if self.pending.is_empty() {
             if let Some(arena)=&mut self.staging {arena.rewind_if_idle();}
         }
-        for (a,b) in outside_iter(from-base,to-base,&proof.excluded) {
+        let excluded=if initial_full {&[][..]}else{proof.excluded.as_slice()};
+        for (a,b) in outside_iter(from-base,to-base,excluded) {
             let n=b-a;
             if self.pending_bytes.checked_add(n).is_none_or(|v| v>MAX_PENDING)
                 || self.pending.len()>=MAX_EVENTS {
@@ -494,7 +533,7 @@ impl Graphics {
             if let Some(arena)=&mut self.staging {
                 match arena.capture(base+a,n) {
                     Ok(Some(staged))=>{
-                        self.pending.push_back(Capture{revision:self.revision,offset:a,
+                        self.pending.push_back(Capture{revision:self.revision,initial_full,offset:a,
                             payload:Payload::Staged(staged)});
                         self.pending_bytes+=n;
                         continue;
@@ -516,7 +555,7 @@ impl Graphics {
             if let Some(model)=&mut self.model {
                 model[a..b].copy_from_slice(&bytes);
             }
-            self.pending.push_back(Capture {revision:self.revision,offset:a,payload:Payload::Cpu(bytes)});
+            self.pending.push_back(Capture {revision:self.revision,initial_full,offset:a,payload:Payload::Cpu(bytes)});
             self.pending_bytes+=n;
         }
         true
@@ -781,4 +820,24 @@ mod tests {
         assert!(g.take(&p).is_err());
         assert!(!g.announced(s(110,10),|_,_|true));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn initial_full_seed_is_exact_and_legacy_exposure_refuses_admission(){
+    let span=Span::new(0x10000,0x20000).unwrap();
+    let mut g=Graphics::default();g.reserve(span);
+    assert!(!g.initial_candidate(span));
+    g.cards_own(&[(0x20000,0x30000)]);
+    assert!(g.initial_candidate(span));
+    let proof=g.begin_impl(span,false,false,true,|_,b|{b.fill(0x51);true}).unwrap();
+    assert!(g.announced(Span::new(0x18000,0x10000).unwrap(),|_,b|{b.fill(0x77);true}));
+    let captured=g.take(&proof).unwrap();
+    assert_eq!(captured.writes.len(),2);
+    assert!(captured.writes[0].initial_full);assert_eq!(captured.writes[0].len(),0x20000);
+    assert!(!captured.writes[1].initial_full);assert_eq!(captured.writes[1].len(),0x8000);
+    assert!(!g.note_legacy(span));
+    let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+    assert!(g.note_legacy(Span::new(0x20000,16).unwrap()));
+    assert!(!g.initial_candidate(span));
 }

@@ -1058,7 +1058,7 @@ impl Shadow {
 
     pub(crate) fn semantic_replica(buffer:ID3D12Resource,span:crate::semantic_memory::Span)->Self {
         let gpu=unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow=Self::new(buffer,std::ptr::null_mut(),gpu,span.start() as u64,span.len() as u64);
+        let mut shadow=Self::new_inner(buffer,std::ptr::null_mut(),gpu,span.start() as u64,span.len() as u64);
         shadow.fed=true;
         *shadow.copied.get_mut().unwrap_or_else(|e|e.into_inner())=Vec::new();
         *shadow.watched.get_mut()=NOT_WATCHED;
@@ -1066,6 +1066,13 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        if let Some(span)=crate::semantic_memory::Span::new(start as usize,len as usize){
+            if !crate::semantic_observer::graphics_legacy(span){crate::host::fail(format_args!("legacy shadow aliases admitted graphics heap"));}
+        }
+        Self::new_inner(buffer,data,gpu,start,len)
+    }
+
+    fn new_inner(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -1643,6 +1650,11 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     card_reads(found, address, len)
 }
 
+// Serialize first-use selection and legacy creation until the heap either
+// publishes its single replica or remains legacy. Normal disabled sessions
+// and admitted reads do not take this lock.
+static FEED_CREATION:Mutex<()>=Mutex::new(());
+
 fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if crate::semantic_observer::piece_overlaps(address,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
     if let Some(replica)=crate::host::semantic_feed::lookup(address,len) { return Some(replica); }
@@ -1650,6 +1662,21 @@ fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    let _feed=(crate::semantic_observer::graphics_production() && !crate::host::semantic_feed::admitted())
+        .then(||FEED_CREATION.lock().unwrap_or_else(|e|e.into_inner()));
+    if _feed.is_some(){
+        if let Some(replica)=crate::host::semantic_feed::lookup(address,len){return Some(replica);}
+        let candidate={
+            let map=buffers_read();
+            // reference heap_buffer: largest enclosing registered buffer
+            map.range(..=(address,usize::MAX)).filter(|(_,e)|e.end>=end)
+                .filter_map(|(k,e)|crate::semantic_memory::Span::new(k.0 as usize,(e.end-k.0) as usize))
+                .find(|&span|crate::semantic_observer::graphics_candidate(span))
+        };
+        if let Some(span)=candidate {
+            if let Some(replica)=crate::host::semantic_feed::try_admit(span){return Some(replica);}
+        }
+    }
     {
         let map = buffers_read();
         match map
@@ -1827,6 +1854,9 @@ mod card_reserve_tests {
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if crate::semantic_observer::piece_overlaps(start,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
     if let Some(replica)=crate::host::semantic_feed::lookup(start,len) { return Some(replica); }
+    let _feed=(crate::semantic_observer::graphics_production() && !crate::host::semantic_feed::admitted())
+        .then(||FEED_CREATION.lock().unwrap_or_else(|e|e.into_inner()));
+    if _feed.is_some(){if let Some(replica)=crate::host::semantic_feed::lookup(start,len){return Some(replica);}}
     two_sided(start, len, true)
 }
 

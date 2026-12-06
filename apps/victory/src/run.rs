@@ -450,7 +450,7 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
-    #[cfg(all(windows,feature="diagnostics"))]
+    #[cfg(windows)]
     if execute && victory_loader::root_sizes::wanted() {
         // SAFETY: the mapped title has not executed yet.
         let result = unsafe {
@@ -465,34 +465,23 @@ pub fn run(
             tracing::warn!(%why, "semantic memory: root-size hooks inactive");
         }
     }
-    #[cfg(all(windows,feature="diagnostics"))]
+    #[cfg(windows)]
     if execute && victory_loader::root_sizes::wanted() {
         use victory_hle::semantic_observer as events;
-        let sinks = victory_loader::semantic_events::Sinks {
-            create: events::create, locked: events::locked, unlocking: events::unlocking,
-            parts_released: events::parts_released, buffer_releasing: events::buffer_releasing,
-            ring_filling: events::ring, taken_rings_making: events::ring, object_rings_making: events::ring,
+        let lifecycle=victory_loader::semantic_events::Sinks {
+            create:events::create,locked:events::locked,unlocking:events::unlocking,
+            parts_released:events::parts_released,buffer_releasing:events::buffer_releasing,
+            ring_filling:events::ring,taken_rings_making:events::ring,object_rings_making:events::ring,
         };
-        // SAFETY: the title has not executed; exact build and all sites are checked.
-        match unsafe { victory_loader::semantic_events::install(
-            hash.as_str(), image.base(), image.info().size_of_image as usize, sinks,
-        ) } {
-            Ok(()) => events::hooked(),
-            Err(why) => tracing::warn!(%why, "semantic memory: lifecycle events inactive"),
-        }
-    }
-    #[cfg(all(windows,feature="diagnostics"))]
-    if execute && victory_loader::root_sizes::wanted() && victory_hle::semantic_observer::graphics_requested() {
-        use victory_hle::semantic_observer as events;
         let sinks=victory_loader::heap_events::Sinks {
-            on:events::graphics_on, written:events::graphics_written,
-            cards_own:events::graphics_cards_own, regions:events::graphics_regions,
-            transient_pool:events::graphics_transient_pool, flipped:events::graphics_flipped,
+            on:events::graphics_on,written:events::graphics_written,cards_own:events::graphics_cards_own,
+            regions:events::graphics_regions,transient_pool:events::graphics_transient_pool,flipped:events::graphics_flipped,
         };
-        // SAFETY: exact executable and all 17 sites are verified before title execution.
-        match unsafe { victory_loader::heap_events::install(hash.as_str(),image.base(),image.info().size_of_image as usize,sinks) } {
-            Ok(())=>events::graphics_hooked(),
-            Err(why)=>tracing::warn!(%why,"semantic graphics observation inactive"),
+        // Full event chain in one rollback transaction. No Pieces/Pager
+        // synthetic-address rewrites until all their consumers are wired.
+        match unsafe{victory_loader::heap_events::install_with_lifecycle(hash.as_str(),image.base(),image.info().size_of_image as usize,lifecycle,sinks)}{
+            Ok(())=>{events::hooked();events::graphics_production_hooked();}
+            Err(why)=>tracing::warn!(%why,"semantic memory: heap/lifecycle group inactive"),
         }
     }
     if !execute {

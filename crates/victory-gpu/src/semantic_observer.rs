@@ -309,6 +309,8 @@ pub fn freed(at: usize, len: usize) {
 // The graphics detours use the same registry. Diagnostic installation is
 // independent of enabling a replica; no legacy synchronization is bypassed.
 static GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static GRAPHICS_PRODUCTION:AtomicBool=AtomicBool::new(false);
 
 pub fn graphics_requested() -> bool {
     cfg!(feature="diagnostics") && active()
@@ -319,6 +321,25 @@ pub fn graphics_hooked() {
     GRAPHICS_ACTIVE.store(true,Ordering::Release);
 }
 pub fn graphics_on() -> bool { GRAPHICS_ACTIVE.load(Ordering::Acquire) }
+
+/// The launcher installed the complete lifecycle+heap group before title execution.
+#[cfg(windows)]
+pub fn graphics_production_hooked(){
+    graphics_hooked();
+    // diagnostics-only mode retains the existing independent audit oracle
+    if !graphics_requested(){GRAPHICS_PRODUCTION.store(true,Ordering::Release);}
+}
+#[cfg(windows)]
+pub(crate) fn graphics_production()->bool{GRAPHICS_PRODUCTION.load(Ordering::Acquire)}
+#[cfg(windows)]
+pub(crate) fn graphics_candidate(span:Span)->bool{
+    graphics_production() && read_registry(|r|r.graphics.initial_candidate(span)).unwrap_or(false)
+}
+#[cfg(windows)]
+pub(crate) fn graphics_legacy(span:Span)->bool{
+    if !graphics_production(){return true;}
+    let mut allowed=false;with_registry(|r|allowed=r.graphics.note_legacy(span));allowed
+}
 
 #[cfg(windows)]
 use crate::semantic_heap::Boundary;
@@ -397,6 +418,17 @@ pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool,
         if crate::inplace::shown_bytes(span.start(),span.len()).is_some(){return None;}
         let mut result=None;
         with_registry(|r| {result=r.graphics.begin_staged(span,gpu_initialized,diagnostic,arena,read_exact);});
+        result
+    }).flatten()
+}
+
+#[cfg(windows)]
+pub(crate) fn begin_graphics_full(span:Span,arena:Option<crate::host::send::EventStaging>)->Option<crate::semantic_heap::HeapProof>{
+    if !graphics_production(){return None;}
+    crate::watch::stable_mapping(||{
+        if crate::inplace::shown_bytes(span.start(),span.len()).is_some() || crate::inplace::semantic_aliased(span.start(),span.len()){return None;}
+        let mut result=None;
+        with_registry(|r|result=r.graphics.begin_staged_full(span,arena,read_exact));
         result
     }).flatten()
 }

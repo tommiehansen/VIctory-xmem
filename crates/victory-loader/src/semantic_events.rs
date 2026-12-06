@@ -326,6 +326,9 @@ pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::deto
 }
 
 #[cfg(windows)]
+pub(crate) fn publish(sinks:Sinks){assert!(SINKS.set(sinks).is_ok(),"lifecycle sinks already published");}
+
+#[cfg(windows)]
 pub(crate) fn publish_pager(sinks:Sinks,replacements:Replacements){
     assert!(SINKS.set(sinks).is_ok(),"lifecycle sinks already published");
     assert!(REPLACEMENTS.set(replacements).is_ok(),"pager replacements already published");

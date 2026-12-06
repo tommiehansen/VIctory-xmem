@@ -33,6 +33,10 @@ static MAKING:Mutex<()>=Mutex::new(());
 pub(crate) unsafe fn admit(
     span:Span, buffer:ID3D12Resource, gpu_initialized:bool, diagnostic:bool,
 ) -> Option<&'static Replica> {
+    unsafe{admit_impl(span,buffer,gpu_initialized,diagnostic,false)}
+}
+
+unsafe fn admit_impl(span:Span,buffer:ID3D12Resource,gpu_initialized:bool,diagnostic:bool,initial_full:bool)->Option<&'static Replica>{
     let _making=MAKING.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(replica)=REPLICA.get() {
         return (replica.proof.span==span
@@ -54,9 +58,23 @@ pub(crate) unsafe fn admit(
     let arena=if diagnostic {None}else{
         super::host().and_then(|host|send::EventStaging::reserve_initial(host,span.len()))
     };
-    let proof=crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic,arena)?;
+    let proof=if initial_full {crate::semantic_observer::begin_graphics_full(span,arena)?}
+        else{crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic,arena)?};
     assert!(REPLICA.set(Replica{shadow:Arc::new(Shadow::semantic_replica(buffer,span)),identity,proof,diagnostic}).is_ok(),"semantic replica published twice");
     REPLICA.get()
+}
+
+/// Reference first-use path: exact registered outer reservation, one
+/// initial full fill, then only immutable engine announcements. Existing
+/// legacy exposure, unknown ownership, aliasing and unknown budget refuse.
+pub(crate) fn try_admit(span:Span)->Option<Arc<Shadow>>{
+    if !crate::semantic_observer::graphics_candidate(span){return None;}
+    let host=super::host()?;
+    if !host.piece_budget_allows(span.len() as u64){return None;}
+    let buffer=host.uav_buffer(span.len() as u64)?;
+    let replica=unsafe{admit_impl(span,buffer,false,false,true)}?;
+    tracing::info!(start=span.start(),bytes=span.len(),"semantic graphics heap admitted; event copy lane active");
+    Some(replica.shadow.clone())
 }
 
 /// Route every admitted view to the same native resource; never mix replicas.
