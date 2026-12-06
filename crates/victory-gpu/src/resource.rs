@@ -4427,7 +4427,7 @@ mod tests {
             assert!(!enabled, "host required for full-overwrite gate");
             return;
         };
-        let before = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+        let before_skips = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const COPY_DEST: u32 = 0x400;
@@ -4617,7 +4617,7 @@ mod tests {
         }
         if enabled {
             let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(after - before, 1, "production full-overwrite activation");
+            assert_eq!(after - before_skips, 1, "production full-overwrite activation");
             println!("DR14_FULL_OVERWRITE_EXACT rows=4 skipped_zero=1");
         }
     }
