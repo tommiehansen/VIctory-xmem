@@ -323,6 +323,8 @@ fn dr15_submission_replay_exact() {
             0=>Vec::new(),
             1=>vec![((frame%16)*65536+128,64)],
             2=>vec![((frame%7)*65536,131072)],
+            // Exercise the fragmented scatter fallback in warm-up only.
+            _ if frame==3=>(0..32).map(|i|(i*32768+256,64)).collect(),
             _=>(0..16).map(|i|(i*65536+256+(frame%8)*64,64)).collect(),
         };
         let _=crate::shadow::card_stats();
@@ -360,6 +362,9 @@ fn dr15_submission_replay_exact() {
         let gpu_interval_us=super::SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
+        if semantic && frame==3 {
+            assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,0,0,512));
+        }
         unsafe {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
             let mut data=std::ptr::null_mut();
@@ -386,9 +391,10 @@ fn dr15_submission_replay_exact() {
         let median=(sample[sample.len()/2-1]+sample[sample.len()/2])/2;
         let p95=sample[(sample.len()*95).div_ceil(100)-1];
         if semantic && *kind=="clean" {assert_eq!((m[4],m[5]),(0,0));}
-        if semantic && *kind=="sparse" {
-            // One direct copy per 64-byte event, no scatter dispatch.
-            assert_eq!((m[4],m[5],m[7],m[8],m[9]),(64*m[0],m[0],64*m[0],m[0],0));
+        if semantic && (*kind=="sparse" || *kind=="burst") {
+            // Native direct copies for small batches, no scatter dispatch.
+            let runs=if *kind=="sparse" {m[0]}else{16*m[0]};
+            assert_eq!((m[4],m[5],m[7],m[8],m[9]),(64*runs,runs,64*runs,runs,0));
         }
         println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
