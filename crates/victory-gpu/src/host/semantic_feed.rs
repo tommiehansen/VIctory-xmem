@@ -314,6 +314,9 @@ fn dr15_submission_replay_exact() {
     let list=host.new_list().expect("consumer list");
     let mut metrics=[[0u64;11];4];
     let mut samples:[Vec<u64>;4]=std::array::from_fn(|_|Vec::with_capacity(FRAMES/4));
+    // Keep runner stdout out of the replay loop; CI log backpressure can
+    // perturb the following submission even outside its timed interval.
+    let mut trace=Vec::with_capacity(FRAMES);
     for frame in 0..WARM+FRAMES {
         let kind=frame%4;
         let ranges:Vec<(usize,usize)>=match kind {
@@ -359,9 +362,12 @@ fn dr15_submission_replay_exact() {
             m[0]+=1;m[1]+=announce_ns;m[2]+=prep_us;m[3]+=wall_ns;m[4]+=bytes;m[5]+=runs;
             m[6]+=gpu_interval_us;m[7]+=raw_bytes;m[8]+=raw_runs;m[9]+=scatter_words;m[10]+=pack_us;
             samples[kind].push(wall_ns);
-            println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us}");
+            trace.push((kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us));
         }
         list.reset();
+    }
+    for (kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us) in trace {
+        println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us}");
     }
     for (i,(kind,m)) in ["clean","sparse","dense","burst"].iter().zip(metrics).enumerate() {
         assert_eq!(m[0],(FRAMES/4) as u64);
