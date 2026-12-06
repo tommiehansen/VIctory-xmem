@@ -75,6 +75,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     #[cfg(windows)]
     native_raw: OnceLock<Option<host::HostPipeline>>,
+    #[cfg(windows)]
+    native_stage: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -143,6 +145,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 native_raw: OnceLock::new(),
+                #[cfg(windows)]
+                native_stage: OnceLock::new(),
             })
         })
         .clone()
@@ -525,8 +529,6 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
 /// every draw and every resource set not admitted by the native binder.
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    use victory_shader::{RootType, ResourceType};
-    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV};
     static ON: OnceLock<bool> = OnceLock::new();
     if this.is_null() || !*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_RAW_SRV").as_deref() == Ok("1")) {
         return None;
@@ -538,6 +540,16 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
         return None;
     }
     shader.native_raw.get_or_init(|| {
+        let alternate=native_resource_shader(shader)?;
+        host::HostPipeline::new(&[alternate],None)
+    }).as_ref()
+}
+
+#[cfg(windows)]
+fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
+    use victory_shader::{RootType, ResourceType};
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV};
+    shader.native_stage.get_or_init(|| {
         let baseline = shader.translated()?;
         let native = victory_shader::emit::translate_native_resource(&shader.container).ok()??;
         let words: Vec<_> = native.user_data.iter()
@@ -547,7 +559,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV)).count();
         let dynamic:Vec<_>=native.user_data.iter().filter(|u|u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)).collect();
         let count=words.len()+textures+dynamic.len();
-        if count==0||count>8||native.user_data_dwords()>64{return None;}
+        if count==0||count>8||native.user_data_dwords()>64||native.stage!=baseline.host.stage{return None;}
         if dynamic.iter().any(|u|native.root_indexed_views.get(u.dword as usize)
             .is_none_or(|v|v.table_slot!=u.slot||v.shift!=5)){return None;}
         let specialized = |slot| words.iter().any(|&(s, _)| s == slot);
@@ -574,9 +586,44 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             material_fields: None, container: shader.container.clone(), ambient: None,
             probe: None, bake: false, translated: OnceLock::from(Some(translated)),
             native_raw: OnceLock::new(),
+            native_stage: OnceLock::new(),
         });
-        host::HostPipeline::new(&[alternate], None)
-    }).as_ref()
+        Some(alternate)
+    }).clone()
+}
+
+// Specialize a single stage at a time: its native-word keys cannot collide
+// with another stage's dynamic CBV proof or texture interpretation.
+#[cfg(windows)]
+fn native_graphics_shaders(shaders:&[Arc<Shader>])->Option<Vec<Arc<Shader>>> {
+    if shaders.iter().any(|s|s.ambient.is_some()||s.probe.is_some()
+        ||s.bake||s.material_fields.is_some()){return None;}
+    for stage in ["mesh","pixel"] {
+        if let Some((index,shader))=shaders.iter().enumerate().find(|(_,s)|s.stage==stage)
+            && let Some(candidate)=native_resource_shader(shader) {
+            let mut selected=shaders.to_vec();
+            selected[index]=candidate;
+            return Some(selected);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for_native_graphics<'a>(this:This,bound:&host::Bound)
+    ->Option<&'a host::HostPipeline>
+{
+    static ON:OnceLock<bool>=OnceLock::new();
+    if this.is_null() || !*ON.get_or_init(||std::env::var("VICTORY_NATIVE_GRAPHICS_ABI").as_deref()==Ok("1")){
+        return None;
+    }
+    let p=pipeline(this);
+    if p.builder||p.shaders.iter().any(|s|s.ambient.is_some()||s.probe.is_some()
+        ||s.bake||s.material_fields.is_some()){return None;}
+    let pending=if let Some(n)=&p.native{
+        n.variant(&p.shaders,bound).made.as_ref().ok()?
+    }else{&p.host};
+    make::ready_native_graphics(pending)
 }
 
 #[cfg(windows)]
