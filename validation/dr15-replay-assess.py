@@ -106,7 +106,10 @@ def report(blocks):
 		rows = [b[kind] for b in blocks]
 		for name in ("wall_ns", "p50", "p95", "prep_us", "announce_ns", "pack_us", "gpu_interval_us"):
 			b, c, status = assess(rows, name)
-			if name in ("wall_ns", "p50", "p95", "prep_us"):
+			# No confirmed regression is acceptable, including component
+			# costs that used to be diagnostic-only. End-to-end and prep
+			# still require affirmative paired non-regression evidence.
+			if status == "regression" or name in ("wall_ns", "p50", "p95", "prep_us"):
 				statuses.append(status)
 			scale = 1000 if name in ("wall_ns", "p50", "p95", "announce_ns") else 1
 			pct = f"{(c / b - 1) * 100:+.2f}%" if b else ("0.00%" if c == 0 else "N/A")
@@ -118,6 +121,16 @@ def report(blocks):
 	return "\n".join(lines) + "\n", decision
 
 class TestAssessment(unittest.TestCase):
+	def test_component_regression_blocks_promotion(self):
+		from unittest.mock import patch
+		blocks = [{kind: {} for kind in SCENARIOS} for _ in range(8)]
+		def component(rows, name):
+			if name == "announce_ns":
+				return 10, 11, "regression"
+			return 10, 9, "non-regressed"
+		with patch(__name__ + ".assess", side_effect=component):
+			self.assertEqual(report(blocks)[1], "regression")
+
 	def test_consistent_regression_and_variance(self):
 		def blocks(base, candidate):
 			return [[{"wall_ns": v}] for v in
