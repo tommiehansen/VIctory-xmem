@@ -76,7 +76,7 @@ pub struct ComputeDomain {
 
 impl ComputeDomain {
     pub fn new() -> Result<Self> {
-        Ok(Self {buffers:BTreeMap::new(),pipelines:BTreeMap::new(),allocated:0,context:Context::new()?})
+        Ok(Self {buffers:BTreeMap::new(),pipelines:BTreeMap::new(),allocated:0,context:Context::new_mode(true)?})
     }
 
     fn next_id(&mut self) -> Result<u64> {
@@ -92,7 +92,7 @@ impl ComputeDomain {
         let mut b=LocalBuffer{device:d.clone(),buffer:vk::Buffer::null(),memory:vk::DeviceMemory::null(),bytes,allocation:0};
         unsafe {
             b.buffer=d.create_buffer(&vk::BufferCreateInfo::default().size(bytes)
-                .usage(vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE),None)?;
             let req=d.get_buffer_memory_requirements(b.buffer);
             if self.allocated.checked_add(req.size).is_none_or(|n|n>MAX_DOMAIN_BYTES) {
@@ -102,13 +102,22 @@ impl ComputeDomain {
             let index=(0..props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0 &&
                 props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
                 .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
-            b.memory=d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index),None)?;
+            let mut flags=vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            b.memory=d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index).push_next(&mut flags),None)?;
             d.bind_buffer_memory(b.buffer,b.memory,0)?;
             b.allocation=req.size;
         }
         self.allocated+=b.allocation;
         self.buffers.insert(id,b);
         Ok(id)
+    }
+
+    /// Valid only while this exact domain allocation is retained.
+    pub fn device_address(&self,id:BufferId) -> Option<u64> {
+        let b=self.buffers.get(&id)?;
+        let d=self.context.device.as_ref()?;
+        let address=unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b.buffer)) };
+        (address!=0).then_some(address)
     }
 
     pub fn release(&mut self, id:BufferId) -> bool {
@@ -124,7 +133,7 @@ impl ComputeDomain {
     /// fixed storage-buffer/push-constant ABI, with no other resource access.
     pub unsafe fn pipeline(&mut self, words:&[u32], bindings:usize, push_bytes:usize) -> Result<PipelineId> {
         if words.first()!=Some(&0x07230203) || words.len()>1<<20
-            || !(1..=MAX_BINDINGS).contains(&bindings) || push_bytes>MAX_PUSH_BYTES || push_bytes%4!=0
+            || bindings>MAX_BINDINGS || push_bytes>MAX_PUSH_BYTES || push_bytes%4!=0
         {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
         if let Some((&id,_))=self.pipelines.iter().find(|(_,p)|p.words==words&&p.bindings==bindings&&p.push_bytes==push_bytes) {
             return Ok(id);
@@ -139,9 +148,10 @@ impl ComputeDomain {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
             p.set=d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b),None)?;
             let sets=[p.set];
+            let sets=if bindings==0 {&sets[..0]} else {&sets[..]};
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(push_bytes as u32)];
             let push=if push_bytes==0 {&push[..0]} else {&push[..]};
-            p.layout=d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(push),None)?;
+            p.layout=d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(sets).push_constant_ranges(push),None)?;
             let shader=d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words),None)?;
             let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(c"main");
             let made=d.create_compute_pipelines(vk::PipelineCache::null(),&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(p.layout)],None);
@@ -203,18 +213,22 @@ impl ComputeDomain {
     pub unsafe fn dispatch(&mut self, batch:&[Dispatch<'_>]) -> Result<()> {
         if batch.is_empty() || batch.len()>MAX_DISPATCHES {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
         let mut descriptors=0;
+        let mut set_count=0;
         for op in batch {
             let p=self.pipelines.get(&op.pipeline).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
-            if p.bindings!=op.buffers.len() || p.push_bytes!=op.root.len()
+            if (p.bindings!=0 && p.bindings!=op.buffers.len()) || (p.bindings==0 && op.buffers.is_empty()) || p.push_bytes!=op.root.len()
                 || op.groups.iter().any(|&v|v==0||v>65535)
                 || op.buffers.iter().any(|id|!self.buffers.contains_key(id))
             {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
             descriptors+=p.bindings as u32;
+            set_count+=u32::from(p.bindings!=0);
         }
-        self.submit(descriptors,batch.len() as u32,|d,cmd,pool| {
+        self.submit(descriptors,set_count,|d,cmd,pool| {
             unsafe {
                 for op in batch {
                     let p=&self.pipelines[&op.pipeline];
+                    d.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,p.pipeline);
+                    if p.bindings!=0 {
                     let sets=[p.set];
                     let set=d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sets))?[0];
                     let infos:Vec<_>=op.buffers.iter().map(|id| {
@@ -224,8 +238,8 @@ impl ComputeDomain {
                     let writes:Vec<_>=infos.iter().enumerate().map(|(i,info)|vk::WriteDescriptorSet::default().dst_set(set)
                         .dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info)).collect();
                     d.update_descriptor_sets(&writes,&[]);
-                    d.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,p.pipeline);
                     d.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,p.layout,0,&[set],&[]);
+                    }
                     if !op.root.is_empty(){d.cmd_push_constants(cmd,p.layout,vk::ShaderStageFlags::COMPUTE,0,op.root);}
                     d.cmd_dispatch(cmd,op.groups[0],op.groups[1],op.groups[2]);
                     let b=[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE)
