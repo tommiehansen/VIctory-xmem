@@ -119,7 +119,7 @@ impl TablePlan {
     pub(crate) fn with_native_sources(mut self, used: &[UsedResource],
         user_data: impl Iterator<Item=(RootType,u8,u32)>, indexed: &[RootIndexedView]) -> Option<Self> {
         use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,
-            USER_NATIVE_DYNAMIC_CBV, USER_NATIVE_DYNAMIC_TEXTURE, USER_NATIVE_DYNAMIC_CBV};
+            USER_NATIVE_DYNAMIC_CBV, USER_NATIVE_DYNAMIC_TEXTURE};
         let mut sources=std::collections::BTreeMap::<u8,std::collections::BTreeMap<u32,ResourceType>>::new();
         for u in used.iter().filter(|u|u.root==RootType::Table){
             // Preserve the original first declaration for duplicate words.
