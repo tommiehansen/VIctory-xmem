@@ -3199,6 +3199,18 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A host's reduced or stand-in texture is not proof of a whole guest
+/// resource overwrite. Require the exact guest shape as well.
+#[cfg(windows)]
+pub(crate) fn full_overwrite_target(this: This, source: &PlacedFootprint, native: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+    if this.is_null() { return false; }
+    let d = &resource(this).desc;
+    d.dimension == 3 && d.depth_or_array_size == 1 && d.mip_levels == 1
+        && d.sample_count == 1 && d.format == source.format
+        && d.width == u64::from(source.width) && d.height == source.height
+        && source.full_color_overwrite(native)
+}
+
 /// Exact allocation span for a texture with a known guest layout.
 #[cfg(windows)]
 pub(crate) fn texture_copy_span(this: This) -> Option<(u64, u64)> {

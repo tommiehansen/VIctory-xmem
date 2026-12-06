@@ -1120,7 +1120,7 @@ extern "system" fn copy_texture_region(
             && !list.used(dst.resource as usize)
             && !crate::texture::is_staged(dst.resource)
             && crate::resource::twin(dst.resource).is_none()
-            && src.footprint.full_color_overwrite(&unsafe { to.GetDesc() });
+            && crate::resource::full_overwrite_target(dst.resource, &src.footprint, &unsafe { to.GetDesc() });
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
@@ -1205,7 +1205,11 @@ extern "system" fn copy_texture_region(
         // writes 256x256 at most, was drawn over a character's face with other
         // textures' bytes wherever nothing was baked, runs n01 and textures-1.)
         let over = 2;
-        if over != 0
+        if skip_zero {
+            // Commit the same admission used by direct-source selection;
+            // never enqueue a later initialization after taking that source.
+            let _ = list.first_use(dst.resource as usize);
+        } else if over != 0
             && crate::texture::title_written(to)
             && !crate::texture::host_wrote(dst.resource as usize)
         {
@@ -1214,9 +1218,7 @@ extern "system" fn copy_texture_region(
                 && !list.used(dst.resource as usize)
                 && !crate::texture::is_staged(dst.resource)
             {
-                if skip_zero {
-                    let _ = list.first_use(dst.resource as usize);
-                } else if let Some(host) = crate::host::host() {
+                if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
@@ -1224,8 +1226,7 @@ extern "system" fn copy_texture_region(
             } else {
                 crate::texture::upload(list, dst.resource, to);
             }
-            // No initialization copy needs ordering on the full overwrite.
-            if !skip_zero && list.used(dst.resource as usize) {
+            if list.used(dst.resource as usize) {
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
         }
