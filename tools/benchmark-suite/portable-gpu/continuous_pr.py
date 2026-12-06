@@ -19,8 +19,9 @@ EXCLUDED_GENERIC = {
 	617: "Original private shader captures and whole-dispatch parity required; generated shaders cannot qualify.",
 	663: "Diagnostic timestamp lifecycle and overhead, not gameplay FPS.",
 	664: "Position-first mesh: targeted render/clip correctness, physical wave and profitability gate.",
+	670: "Early depth rejection: actual WARP occlusion invocation and render parity, physical AMD/title activation pending.",
 }
-NATIVE = {303: "ubuntu-24.04", 565: "windows-latest", 599: "windows-latest", 663: "windows-latest", 664: "windows-latest", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
+NATIVE = {303: "ubuntu-24.04", 565: "windows-latest", 599: "windows-latest", 663: "windows-latest", 664: "windows-latest", 670: "windows-latest", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
 LEGACY = re.compile(r"compare #(\d+) ([0-9a-f]{40}) ([0-9a-f]{40}) (cpu|software|native)")

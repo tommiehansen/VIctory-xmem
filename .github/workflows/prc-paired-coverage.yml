@@ -194,12 +194,21 @@ jobs:
               test "$(grep -c 'MESH_PROFILE_COST .*oracle=exact' "$RUNNER_TEMP/native/enabled.log")" -eq 32
               ;;
             664)
-              for family in render texture clip; do
+              for family in render texture clip mixed_clip; do
                 cargo test --locked -p victory-shader --lib "position_first_${family}_exact" -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/mesh-$family.log"
               done
               test "$(grep -c 'POSITION_FIRST_RENDER_EXACT wave64=' "$RUNNER_TEMP/native/mesh-render.log")" -eq 8
               test "$(grep -c 'POSITION_FIRST_TEXTURE_EXACT wave64=' "$RUNNER_TEMP/native/mesh-texture.log")" -eq 8
               test "$(grep -c 'POSITION_FIRST_CLIP_EXACT wave64=' "$RUNNER_TEMP/native/mesh-clip.log")" -eq 18
+              test "$(grep -c 'POSITION_FIRST_MIXED_EXACT .*oracle=exact' "$RUNNER_TEMP/native/mesh-mixed_clip.log")" -eq 20
+              cargo test --locked -p victory-gpu --lib mesh_clip
+              ;;
+            670)
+              cargo test --locked -p victory-shader --lib early_reject_colour_family_rejects_unsafe_guest_state
+              cargo test --locked -p victory-shader --lib early_reject_texture_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/early-texture.log"
+              test "$(grep -c 'EARLY_REJECT_TEXTURE_EXACT z=' "$RUNNER_TEMP/native/early-texture.log")" -eq 6
+              cargo test --locked -p victory-shader --lib early_reject_buffer_profile_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/early-buffer.log"
+              test "$(grep -c 'EARLY_REJECT_BUFFER_EXACT split=' "$RUNNER_TEMP/native/early-buffer.log")" -eq 12
               ;;
             601)
               cargo test --locked --release -p victory-gpu --lib resolved_record_component_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/components.log"
