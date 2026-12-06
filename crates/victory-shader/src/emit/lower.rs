@@ -3549,6 +3549,10 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if NATIVE_FIXED.get() {
+            let live = self.s.prune_user_words();
+            self.user_reads.retain(|index, _| live.contains(index));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
