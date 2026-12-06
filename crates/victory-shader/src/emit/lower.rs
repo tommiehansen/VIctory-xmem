@@ -19831,6 +19831,17 @@ mod tests {
         wave64: bool,
         threads: [u32; 3],
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_group_with_lds(words, layout, used, wave64, threads, 1 << 15)
+    }
+
+    fn lower_group_with_lds(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        threads: [u32; 3],
+        lds_bits: u32,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19840,8 +19851,7 @@ mod tests {
             layout,
             used,
             io: StageIo::Cs(ComputeIo {
-                // The layout's user SGPRs (at least two), 512 bytes of LDS.
-                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                rsrc2: lds_bits | sgprs.max(2) << 1,
                 threads,
             }),
             code,
@@ -21239,7 +21249,19 @@ mod tests {
                     CARRY_RANGES_HERE.set(Some(true));
                     TEST_BOUNDED_CONSTANT_ABI.set(Some(on));
                     TEST_BOUNDED_SLOTS.set(Some((KEYS,2)));
-                    let l=lower_wave(&words,layout,used,wave64).unwrap();
+                    let production=lower_wave(&words,layout.clone(),used.clone(),wave64).unwrap();
+                    let max_wave=host.translation_caps().expect("wave capabilities").0;
+                    let portable=production.wave_size.is_some_and(|wave| wave>max_wave);
+                    let mut production_dxil=production.dxil.clone();
+                    validator.validate(&mut production_dxil).unwrap();
+                    let l=if portable {
+                        // This single-invocation scalar fixture has no LDS instructions.
+                        // Leave the production wave declaration and exported DXIL intact.
+                        let lowered=lower_group_with_lds(&words,layout,used,wave64,[1,1,1],0).unwrap();
+                        assert!(lowered.wave_size.is_none(),"scalar fixture unexpectedly needs a fixed wave");
+                        lowered
+                    } else {production};
+                    println!("SCALAR_FIXTURE_CAPS max_wave={max_wave} portable={portable} guest_wave64={wave64}");
                     RECORDS_HERE.set(None);CARRY_RANGES_HERE.set(None);
                     TEST_BOUNDED_CONSTANT_ABI.set(None);TEST_BOUNDED_SLOTS.set(None);
                     let mut shader=HostShader{
@@ -21248,7 +21270,7 @@ mod tests {
                         root_uavs:l.root_uavs,root_indexed_views:Vec::new(),half_views:l.half_views,
                     };
                     validator.validate(&mut shader.dxil).unwrap();
-                    if let Some(dir)=&export {std::fs::write(dir.join(format!("w{}-off{offset}-{}.dxil",if wave64{64}else{32},u8::from(on))),&shader.dxil).unwrap();}
+                    if let Some(dir)=&export {std::fs::write(dir.join(format!("w{}-off{offset}-{}.dxil",if wave64{64}else{32},u8::from(on))),&production_dxil).unwrap();}
                     shaders.push(shader);
                 }
                 assert_ne!(shaders[0].dxil,shaders[1].dxil);
