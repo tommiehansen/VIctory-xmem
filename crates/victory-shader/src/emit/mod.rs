@@ -3023,7 +3023,12 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
-        let host=Host::new(true).expect("WARP");
+        let physical=std::env::var("VICTORY_EARLY_PHYSICAL").as_deref()==Ok("1");
+        let host=Host::new(!physical).expect("requested adapter");
+        if physical {
+            assert!(host.translation_caps().is_some_and(|(_,amd)|amd),"physical RDNA required");
+            println!("EARLY_PHYSICAL_ADAPTER {:?}",host.adapter_name());
+        }
         let mut validator=super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).unwrap();
         let mut ms=triangle_mesh(TRIANGLE).unwrap();
         validator.validate(&mut ms.dxil).unwrap();
@@ -3081,13 +3086,19 @@ mod tests {
             let pso=host.mesh_pipeline_depth(&root,&ms.dxil,&ps.dxil,Some((depth,DXGI_FORMAT_D32_FLOAT_S8X24_UINT))).unwrap();
             (root,pso)
         }).collect::<Vec<_>>();
+        let blocks=if physical {std::env::var("VICTORY_EARLY_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap()}else{1};
+        assert!(!physical || matches!(blocks,4|8));
         let mut visible_counts=[0;2];
         for color in [[0.125f32,0.5,0.875,1.0],[0.75,0.25,0.5,0.625]] {
             let raw=color.map(f32::to_bits);
             let mut expected=color;expected[0]+=32.0;
             for split in [0u32,10,20,30,36,40] {
                 let mut invocations=[0;2];
-                for (i,(root,pso)) in pipes.iter().enumerate() {
+                for block in 0..blocks {
+                let order:Vec<usize>=if !physical {vec![0,1]}else if block%2==0{vec![0,1,1,0]}else{vec![1,0,0,1]};
+                for (pos,i) in order.into_iter().enumerate() {
+                    let (root,pso)=&pipes[i];
+                    if physical {println!("EARLY_PHYSICAL_ARM split={split} color={color:?} block={block} pos={pos} arm={i}");}
                     let ps=&shaders[i];
                     let result=host.draw_depth_profile(root,pso,&Draw {
                         roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(vec![0;ps.user_data_dwords().max(1) as usize]))],
@@ -3104,6 +3115,7 @@ mod tests {
                     if split==0 {visible_counts[i]=result.3;}
                 }
                 println!("EARLY_REJECT_BUFFER_EXACT split={split} baseline_ps={} candidate_ps={} color={color:?}",invocations[0],invocations[1]);
+                }
             }
         }
         assert!(visible_counts.iter().all(|&n|n>0),"pipeline statistics unavailable");

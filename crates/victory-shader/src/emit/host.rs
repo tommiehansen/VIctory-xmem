@@ -1130,12 +1130,37 @@ impl Host {
                 list.BeginQuery(&query,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
                 Some((query,buffer))
             } else {None};
+            // Only the explicit physical test requests additional GPU queries.
+            let physical_queries=if profile && std::env::var("VICTORY_EARLY_PHYSICAL").as_deref()==Ok("1") {
+                let mut occlusion=None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type:D3D12_QUERY_HEAP_TYPE_OCCLUSION,Count:1,NodeMask:0,
+                },&mut occlusion).map_err(err)?;
+                let occlusion:ID3D12QueryHeap=occlusion.ok_or("missing occlusion query")?;
+                let mut timestamps=None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+                },&mut timestamps).map_err(err)?;
+                let timestamps:ID3D12QueryHeap=timestamps.ok_or("missing timestamp query")?;
+                let buffer=make(D3D12_HEAP_TYPE_READBACK,&buf_desc(24),D3D12_RESOURCE_STATE_COPY_DEST,None)?;
+                let frequency=queue.GetTimestampFrequency().map_err(err)?;
+                if frequency==0 {return Err("zero timestamp frequency".into());}
+                list.BeginQuery(&occlusion,D3D12_QUERY_TYPE_OCCLUSION,0);
+                list.EndQuery(&timestamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
+                Some((occlusion,timestamps,buffer,frequency))
+            } else {None};
             if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
                 if clear.is_some() { list6.DispatchMesh(d.mesh_groups,1,1); }
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
+            }
+            if let Some((occ,ts,buffer,_))=&physical_queries {
+                list.EndQuery(ts,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                list.EndQuery(occ,D3D12_QUERY_TYPE_OCCLUSION,0);
+                list.ResolveQueryData(occ,D3D12_QUERY_TYPE_OCCLUSION,0,1,buffer,0);
+                list.ResolveQueryData(ts,D3D12_QUERY_TYPE_TIMESTAMP,0,2,buffer,8);
             }
             if let Some((query,buffer))=&statistics {
                 list.EndQuery(query,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
@@ -1258,6 +1283,16 @@ impl Host {
                 buffer.Unmap(0,None);
                 stats.PSInvocations
             } else {0};
+            if let Some((_,_,buffer,frequency))=physical_queries {
+                let mut p=std::ptr::null_mut();
+                buffer.Map(0,None,Some(&mut p)).map_err(err)?;
+                let vals=std::slice::from_raw_parts(p.cast::<u64>(),3);
+                let (samples,start,end)=(vals[0],vals[1],vals[2]);
+                buffer.Unmap(0,None);
+                let elapsed=end.checked_sub(start).ok_or("reversed timestamps")?;
+                if elapsed==0 {return Err("zero elapsed timestamp".into());}
+                println!("EARLY_PHYSICAL_QUERY occlusion={samples} ps={invocations} ticks={elapsed} frequency={frequency}");
+            }
             drop(keep);
             Ok((out,depths,stencils,invocations))
         }

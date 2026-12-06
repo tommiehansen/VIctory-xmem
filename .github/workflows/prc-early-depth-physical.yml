@@ -1,0 +1,16 @@
+name: Physical early depth harness compile
+on:
+  push:
+    branches: [prc/early-depth-physical-20261206]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile physical-only test harness, no WARP rerun
+        run: cargo test --locked -p victory-shader --lib early_reject_buffer_profile_exact --no-run
