@@ -335,6 +335,53 @@ impl Registry {
     }
 }
 
+#[cfg(test)]
+mod concurrent_ownership_tests {
+    use super::*;
+    use std::sync::{Mutex,Barrier};
+
+    #[test]
+    fn concurrent_locks_on_same_resource_cannot_recertify_old_generation(){
+        let span=Span::new(0x10000,4096).unwrap();
+        let mut r=Registry::default();
+        let old=r.allocate(1,span,true,true).unwrap();
+        let r=Mutex::new(r);
+        let gate=Barrier::new(2);
+        std::thread::scope(|scope|{
+            for lock in [1,2]{
+                let r=&r;let gate=&gate;
+                scope.spawn(move||{
+                    r.lock().unwrap().lock_open(lock,1,span,2);
+                    gate.wait();
+                    assert!(!r.lock().unwrap().current(old));
+                    r.lock().unwrap().lock_close(lock,1,span);
+                });
+            }
+        });
+        assert_eq!(r.lock().unwrap().version(1).unwrap().owner,Ownership::Legacy);
+    }
+
+    #[test]
+    fn remap_between_same_resource_open_and_close_never_publishes_stale_bytes(){
+        let span=Span::new(0x10000,4096).unwrap();
+        let mut r=Registry::default();
+        let old=r.allocate(1,span,true,true).unwrap();
+        let r=Mutex::new(r);let gate=Barrier::new(2);
+        std::thread::scope(|scope|{
+            let r=&r;let gate=&gate;
+            scope.spawn(move||{
+                r.lock().unwrap().lock_open(1,1,span,2);
+                gate.wait();gate.wait();
+                r.lock().unwrap().lock_close(1,1,span);
+            });
+            gate.wait();
+            {let mut r=r.lock().unwrap();r.forget_reservations(span);assert!(!r.current(old));}
+            gate.wait();
+        });
+        assert_eq!(r.lock().unwrap().version(1).unwrap().owner,Ownership::Legacy);
+    }
+}
+
 /// Per-replica copied intervals, not a source of ownership. Adapted from
 /// Mandy Held/missing and BTD's adjacent sparse epoch coverage. Commit a
 /// range only after the backend has successfully established its contents.

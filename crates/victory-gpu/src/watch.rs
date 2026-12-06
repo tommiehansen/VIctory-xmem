@@ -2852,6 +2852,15 @@ pub fn title_memory_remapping() -> Remapping {
     Remapping(changing)
 }
 
+/// Classify only while the existing remap gate is stable. A competing
+/// remap or a callback inside that remap conservatively declines admission,
+/// rather than blocking a fault or acquiring locks in the reverse order.
+pub(crate) fn stable_mapping<T>(f:impl FnOnce()->T)->Option<T>{
+    if CHANGING.get().0{return None;}
+    let _stable=MAPPING.try_lock().ok()?;
+    Some(f())
+}
+
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
 /// so it is no longer guarded (nor known unmapped), and read-write.
 ///

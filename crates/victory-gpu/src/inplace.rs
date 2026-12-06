@@ -267,6 +267,22 @@ pub fn title_memory_section_gone(section: usize) {
     views_mut().generation.remove(&section);
 }
 
+/// Revoke semantic ownership of the destination and all existing physical
+/// aliases BEFORE the OS mapping can expose another writer. Called with
+/// the runtime's existing remap gate held across bind and publication.
+pub fn title_memory_mapping_aliases(at:usize,len:usize,section:usize,offset:u64){
+    if !crate::semantic_observer::active(){return;}
+    let aliases={
+        let v=views();
+        v.views.iter().filter_map(|(&base,&(bytes,sec,off))|{
+            if sec!=section{return None;}
+            let span=crate::semantic_memory::Span::new(base,bytes)?;
+            crate::semantic_memory::physical_overlap(span,off,offset,len)
+        }).collect::<Vec<_>>()
+    };
+    crate::semantic_observer::physical_alias_created(at,len,&aliases);
+}
+
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {

@@ -46,6 +46,7 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         }
         return gone;
     };
+    victory_gpu::title_memory_mapping_aliases(base,len,first.section.handle as usize,(first.index*PAGE) as u64);
     first.section.settle(base);
     match victory_gpu::um::lazy::bind(first.section.um, (first.index * PAGE) as u64, len, base) {
         Some(true) => {}

@@ -133,12 +133,17 @@ pub unsafe fn create(object: usize, init: usize, done: Option<bool>) {
             if ok {
                 // SAFETY: successful creation returned a live resource.
                 let resource = unsafe { resource_at(object) };
-                // Query the existing physical view directory before the registry lock.
+                // The alias lookup and generation publication must be one
+                // classification against the existing remap transaction.
                 #[cfg(windows)]
-                let aliased=crate::inplace::semantic_aliased(resource.memory,resource.len);
+                if crate::watch::stable_mapping(||{
+                    let aliased=crate::inplace::semantic_aliased(resource.memory,resource.len);
+                    with_registry(|r|created(r,object,resource,before,aliased));
+                }).is_none(){
+                    with_registry(|r|created(r,object,resource,before,true));
+                }
                 #[cfg(not(windows))]
-                let aliased=false;
-                with_registry(|r| created(r, object, resource, before,aliased));
+                with_registry(|r|created(r,object,resource,before,false));
             }
         }
     }
@@ -303,9 +308,13 @@ pub fn graphics_transient_pool(from:usize,to:usize) {
 pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool,
     arena:Option<crate::host::send::EventStaging>) -> Option<crate::semantic_heap::HeapProof> {
     if !graphics_on() { return None; }
-    let mut result=None;
-    with_registry(|r| { result=r.graphics.begin_staged(span,gpu_initialized,diagnostic,arena,read_exact); });
-    result
+    crate::watch::stable_mapping(||{
+        // Recheck after taking the same gate used by XMem physical binds.
+        if crate::inplace::shown_bytes(span.start(),span.len()).is_some(){return None;}
+        let mut result=None;
+        with_registry(|r| {result=r.graphics.begin_staged(span,gpu_initialized,diagnostic,arena,read_exact);});
+        result
+    }).flatten()
 }
 
 #[cfg(windows)]
