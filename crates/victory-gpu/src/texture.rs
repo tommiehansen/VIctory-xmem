@@ -62,6 +62,8 @@ pub(crate) struct Staging {
     read: usize,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
+    // Weak: the staging cache must not prolong the lifetime of a host copy.
+    owner: std::sync::Weak<crate::resource::HostTexture>,
     holds: Arc<crate::resource::Holds>,
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
@@ -1405,6 +1407,16 @@ impl GpuWritten {
         self.fully_owned(first,count,self.recorded.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    // The per-level refresh layout is only qualified for a single layer
+    // and up to 32 footprints. Match exactly the upload's spared mask.
+    fn submitted_mips(&self,first:u32,count:usize)->u32{
+        if self.layers!=1||count==0||count>32
+            || (first as usize).checked_add(count).is_none_or(|end|end>self.levels as usize){
+            return 0;
+        }
+        self.submitted_of(first,count) as u32
+    }
+
     /// Of the `count` subresources from `first` on, those that copies and
     /// resolves of submitted lists wrote: a bit each, the first one's bit 0.
     fn submitted_of(&self, first: u32, count: usize) -> u64 {
@@ -1717,6 +1729,15 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 }
 
 impl Staging {
+    fn owned_mips(&self)->u32{
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        if !*ON.get_or_init(||std::env::var("VICTORY_TEXTURE_PARTIAL_GPU_OWNER").as_deref()==Ok("1")) {
+            return 0;
+        }
+        self.owner.upgrade().filter(|copy|copy.serial==self.serial)
+            .map_or(0,|copy|copy.gpu_written.submitted_mips(self.first-self.level0,self.footprints.len()))
+    }
+
     fn refresh_levels(&self, last: &mut Last, written: &[(usize, u64)], previous: u64) -> Levels {
         use std::sync::atomic::Ordering::Relaxed;
         if self.layout.slices != 1
@@ -1729,8 +1750,10 @@ impl Staging {
         }
         let start = self.memory as usize;
         let frame = crate::frame::current();
+        let owned=self.owned_mips();
         let mut parts = [(0, 0, 0, false); 32];
         for (i, dst) in parts.iter_mut().enumerate().take(self.footprints.len()) {
+            if owned&(1<<i)!=0{continue;}
             let mip = &self.layout.mips[self.first as usize + i];
             let lo = mip.offset as usize;
             let bytes = if mip.tail.is_some() {
@@ -1761,6 +1784,12 @@ impl Staging {
             for (i, (&(lo, hi, version, sealed), level)) in
                 parts.iter().zip(&mut last.levels).enumerate()
             {
+                if owned&(1<<i)!=0{
+                    // The submitted GPU producer owns this level. Do not
+                    // publish a title-memory hash/version for unread bytes.
+                    *level=Level::default();
+                    continue;
+                }
                 let first = (start + lo) >> 16;
                 let end = (start + hi).div_ceil(1 << 16);
                 let w = written.partition_point(|&(page, _)| page < first);
@@ -1903,6 +1932,15 @@ impl Staging {
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, false))
         {
+            // For a partially GPU-owned texture, use the existing exact
+            // mip/stamp path on watched memory too. If any remaining
+            // level lacks a proof, retain the original full refresh.
+            if self.owned_mips()!=0{
+                match self.refresh_levels(last,&written,last.asked){
+                    Levels::Done(bytes)=>{last.asked=now;return bytes;}
+                    Levels::Whole=>{}
+                }
+            }
             if !last.levels.is_empty() {
                 *last = Last::default();
             }
@@ -2493,7 +2531,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(
     resource: This,
-    copy: &crate::resource::HostTexture,
+    copy: &Arc<crate::resource::HostTexture>,
     first: u32,
 ) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
@@ -2584,6 +2622,7 @@ fn staging(
         level0,
         read,
         serial: copy.serial,
+        owner: Arc::downgrade(copy),
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(PICKING.get().is_some()),
         bytes: total,
@@ -2826,6 +2865,24 @@ mod gpu_written_tests {
             MipLevels: levels,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn partial_gpu_ownership_matches_upload_mip_mask(){
+        let a=texture(12,1);
+        let recorded=a.record(Some(4))|a.record(Some(7));
+        assert_eq!(a.submitted_mips(2,8),0);
+        a.submit(recorded);
+        assert_eq!(a.submitted_mips(2,8),0b0010_0100);
+        for i in 0..8{
+            assert_eq!(a.submitted_mips(2,8)&(1<<i)==0,part_sent(i,u32::MAX,a.submitted_of(2,8)));
+        }
+        assert_eq!(a.submitted_mips(8,5),0);
+        assert_eq!(a.submitted_mips(0,0),0);
+        let array=texture(12,2);
+        array.submit(array.record(None));
+        assert_eq!(array.submitted_mips(0,12),0);
+        assert_eq!(texture(12,1).submitted_mips(2,8),0);
     }
 
     #[test]
