@@ -13,7 +13,7 @@ int main(int argc, char **argv)
     REQUIRE(argc == 5 || argc == 6);
     int mesh = argc == 6;
     unsigned words = strtoul(argv[2], NULL, 10), wave = strtoul(argv[3], NULL, 10);
-    REQUIRE((mesh ? words == 0 : (words && words <= 64)) && (wave == 32 || wave == 64));
+    REQUIRE((mesh ? words <= 64 : (words && words <= 64)) && (wave == 32 || wave == 64));
     FILE *f = fopen(argv[1], "rb");
     REQUIRE(f);
     REQUIRE(!fseek(f, 0, SEEK_END));
@@ -104,8 +104,8 @@ int main(int argc, char **argv)
         VkDescriptorSetLayoutCreateInfo dlci={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=counts[s],.pBindings=bindings[s]};
         CHECK(vkCreateDescriptorSetLayout(device,&dlci,NULL,&sets[s]));
     }
-    VkPushConstantRange pc={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.size=words*4};
-    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=set_count,.pSetLayouts=sets,.pushConstantRangeCount=mesh ? 0 : 1,.pPushConstantRanges=mesh ? NULL : &pc};
+    VkPushConstantRange pc={.stageFlags=mesh ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_COMPUTE_BIT,.size=words*4};
+    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=set_count,.pSetLayouts=sets,.pushConstantRangeCount=words ? 1 : 0,.pPushConstantRanges=words ? &pc : NULL};
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(device,&plci,NULL,&layout));
     VkShaderModuleCreateInfo smci={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=(size_t)len,.pCode=code};

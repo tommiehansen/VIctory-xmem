@@ -49,7 +49,7 @@ def reflect(source):
     # identical Vulkan type and count. Disallow ambiguous layouts.
     unique = {}
     for s, b, kind, count in bindings:
-        assert (s,b) not in unique or unique[s,b] == (kind,count)
+        assert (s,b) not in unique or unique[s,b] == (kind,count), ((s,b),unique.get((s,b)),(kind,count))
         unique[s,b] = (kind,count)
     assert unique, "no reflected descriptor ABI"
     return ",".join(f"{s}:{b}:{kind}:{count}" for (s,b),(kind,count) in sorted(unique.items()))
