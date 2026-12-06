@@ -189,4 +189,70 @@ mod tests {
         }
         eprintln!("BIND_GROUP_BENCH group_allocations=4096 -> 0 base_ns={:?} candidate_ns={:?}", samples[0], samples[1]);
     }
+    #[test]
+    #[ignore = "requires actual physical page pools and patched RADV"]
+    fn prc_actual_remap_open_replace_close() {
+        let strict=std::env::var_os("VICTORY_PRC_REQUIRE_MAPPING").is_some();
+        let mut count=8usize;
+        let mut pages=[0usize;8];
+        if XMemAllocatePhysicalPages(0,&mut count,pages.as_mut_ptr())==0 {
+            assert!(!strict,"real physical pool unavailable");
+            println!("PRC_MAPPING_ACTUAL SKIP unavailable physical pool");
+            return;
+        }
+        assert_eq!(count,pages.len());
+        let pattern:Vec<u8>=(0..pages.len()*PAGE)
+            .map(|i| ((i/PAGE)*19+(i%251)) as u8).collect();
+        assert!(write_physical(&pages,0,&pattern));
+        let reserve_len=(8*PAGE).next_multiple_of(victory_gpu::um::CELL);
+        let address=XMemVirtualAlloc(std::ptr::null_mut(),reserve_len,
+            MEM_RESERVE | PAGES_64K, GRAPHICS | 7 << 12,PAGE_READWRITE);
+        assert!(!address.is_null(),"actual placeholder");
+        let base=address as usize;
+        let make=|mapping:&[(usize,Option<usize>)]| {
+            let table=page_table();
+            mapping.iter().map(|&(i,p)| Op::new(base+i*PAGE,
+                p.map(|p|table.pages.get(&pages[p]).unwrap().clone()))).collect::<Vec<_>>()
+        };
+        let open=[(0,Some(0)),(1,Some(1)),(2,Some(2)),(4,Some(4)),(5,Some(5)),(7,Some(7))];
+        let replace=[(0,Some(2)),(1,Some(3)),(2,None),(3,Some(0)),(4,Some(4)),(5,Some(4)),(7,None)];
+        let close=(0..8).map(|i|(i,None)).collect::<Vec<_>>();
+        let mut elapsed=[0u128;2];
+        for pair in 0..8 {
+            for arm in [pair%2,1-pair%2] {
+                elapsed[arm]=0;
+                for (ops,expected) in [
+                    (&open[..], &[(0,0),(1,1),(2,2),(4,4),(5,5),(7,7)][..]),
+                    (&replace[..],&[(0,2),(1,3),(3,0),(4,4),(5,4)][..]),
+                    (&close[..],&[][..]),
+                ] {
+                    let ops=make(ops);
+                    {
+                        let mut physical=physical();
+                        let _changing=victory_gpu::title_memory_remapping();
+                        let started=std::time::Instant::now();
+                        let ok=if arm==0 {apply_original(&mut physical,ops)}
+                            else {apply(&mut physical,ops)};
+                        elapsed[arm]+=started.elapsed().as_nanos();
+                        assert!(ok,"actual mapping operation");
+                        for i in 0..8 {
+                            let got=physical.views.get(&(base+i*PAGE)).map(|s|s.index);
+                            assert_eq!(got,expected.iter().find(|&&(j,_)|i==j).map(|&(_,p)|p));
+                        }
+                    }
+                    // Touch only mapped pages, outside the remapping locks.
+                    for &(i,p) in expected {
+                        let data=unsafe {std::slice::from_raw_parts((base+i*PAGE) as *const u8,PAGE)};
+                        assert_eq!(data,&pattern[p*PAGE..(p+1)*PAGE]);
+                    }
+                }
+            }
+            println!("PRC_MAPPING_ACTUAL PASS pair={pair} baseline_ns={} candidate_ns={}",elapsed[0],elapsed[1]);
+        }
+        assert_ne!(XMemFreePhysicalPages(pages.len(),pages.as_ptr()),0);
+        // Unbind returns placeholders; coalesce before releasing the full reservation.
+        unsafe {VirtualFree(address,reserve_len,MEM_RELEASE | 1);}
+        assert_ne!(title_virtual_free(address,0,MEM_RELEASE),0);
+    }
+
 }

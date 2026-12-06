@@ -1,0 +1,19 @@
+name: PR actual remap mapping coverage
+on:
+  push:
+    branches: ['prc/dr14-remap-actual-20261207']
+permissions:
+  contents: read
+jobs:
+  mapping:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-hle --all-targets
+      - run: cargo test --locked -p victory-hle --lib bind_slice_groups_preserve_order_and_boundaries -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-hle --lib prc_actual_remap_open_replace_close -- --ignored --nocapture --test-threads=1 | tee mapping.log
+          grep -E 'PRC_MAPPING_ACTUAL (PASS|SKIP)' mapping.log
