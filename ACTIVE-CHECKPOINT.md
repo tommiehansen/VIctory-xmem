@@ -36,10 +36,10 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Delivery 10%: #608/#586 Draft, #717 delivered. #574 update/notify Milkhaus-tech only after benefit. Deliver qualified independent work; hardware absence alone not blocker, SKIP not evidence. Resume 7e8b222. PR-FORMAT.md; HWRT/DR XV/#313 excluded.
 
 ## Dev 50/35/15 — next
-- e420b46: #574 census, Shadow Input d93a89b and #467 census 9d76dc7 handed off. Placed snapshot fd3c251 CI47716132878 PASS exact-range helper only; real submission oracle before handoff. 80/15/5; HWRT/DR XV/#313 excluded.
-- ABI: independent high-impact render/dispatch savings beyond IA; exact identities/mutation/lifetime, no new caches or duplicate CI.
-- Ownership: whole transfers/waits with ownership proof. Placed snapshot: exact two destinations, sparse source, mutation/alias/resubmit/lifetime and fallback. No reuse across writers. Target automatic safe admission.
-- Shader 15%: #467 corpus census PR-owned; no widened proof without evidence. No overlap #574 or combined shader qualification. Credible independent wins; unused to ABI.
+- 8de6567: Placed snapshot 62babb7 automatic admission CI47717589544 and Raster State 8762cb3 CI47717472101 pending. Verify underlying oracles before handoff. 80/15/5; HWRT/DR XV/#313 excluded.
+- ABI: pursue substantial independent draw/dispatch savings beyond IA/raster; exact mutation/lifetime, no new caches. Avoid overlapping PR and Dev #2 DR XVI.
+- Ownership: whole transfers/waits with ownership proof. Snapshot removes CPU staging only; verify exact copies, mutation/alias/resubmit/lifetime and fallback. No reuse across writers.
+- Shader 15%: #574/#467 PR-owned; credible independent wins only, unused to ABI. Dev #2 owns DR XVI; coordinate via tracking/dev2-dr16/DEV2-CHECKPOINT.md.
 
 ## Outstanding evidence (not hardware-only promotion blockers)
 Actual title activation, integrated frame acceleration and physical AMD elapsed remain unproven for new candidates. Preserve scoped #692 evidence and prior negatives; no static ISA/WARP to FPS inference. Target 16.67ms frame budget. 
