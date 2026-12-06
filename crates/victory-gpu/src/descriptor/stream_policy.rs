@@ -222,7 +222,9 @@ pub(crate) fn admit_stream_pass(stats: &StreamQueueStats, room: bool) -> bool {
 pub(crate) fn texture_stream_micros(interval_us: u64, due_pending: usize, room: bool) -> u64 {
     if !room {
         1_000
-    } else if (1..=18_000).contains(&interval_us) && due_pending >= BACKLOG_THRESHOLD {
+    } else if due_pending >= BACKLOG_THRESHOLD && interval_us != 0 {
+        5_000
+    } else if due_pending >= BACKLOG_THRESHOLD / 2 && interval_us != 0 {
         4_000
     } else if due_pending >= BACKLOG_THRESHOLD || interval_us < 25_000 {
         3_000
@@ -946,9 +948,9 @@ mod tests {
     #[test]
     fn background_texture_budget_stays_bounded_as_demand_and_pressure_change() {
         assert_eq!(texture_stream_micros(0, 4096, true), 3_000);
-        assert_eq!(texture_stream_micros(16_667, 2048, true), 4_000);
+        assert_eq!(texture_stream_micros(16_667, 2048, true), 5_000);
         assert_eq!(texture_stream_micros(16_667, 12, true), 3_000);
-        assert_eq!(texture_stream_micros(36_000, 2048, true), 3_000);
+        assert_eq!(texture_stream_micros(36_000, 2048, true), 5_000);
         assert_eq!(texture_stream_micros(36_000, 12, true), 2_000);
         assert_eq!(texture_stream_micros(16_667, 2048, false), 1_000);
         assert_eq!(texture_stream_spent(50, (50, 3999), 4000), Some(3999));
