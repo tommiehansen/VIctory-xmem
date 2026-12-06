@@ -3748,6 +3748,7 @@ mod rtbench;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rtstamps;
 mod send;
+pub(crate) mod semantic_feed;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
@@ -4129,7 +4130,7 @@ impl Host {
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
     fn card_before(&self) -> Option<CardPlan> {
-        self.card_before_events(None)
+        self.card_before_events(semantic_feed::prepare(self))
     }
 
     /// One prelude for normal card sends and semantic event copies. The

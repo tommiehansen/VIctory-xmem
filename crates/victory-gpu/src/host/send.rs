@@ -701,11 +701,12 @@ pub(super) struct EventUpload {
     batch: EventBatch,
     dest: ID3D12Resource,
     excluded: Vec<(usize,usize)>,
+    proof: Option<crate::semantic_heap::HeapProof>,
 }
 
 impl EventUpload {
     pub(super) fn new(batch: EventBatch, dest: ID3D12Resource, excluded: &[(usize,usize)]) -> Self {
-        Self { batch, dest, excluded: excluded.to_vec() }
+        Self { batch, dest, excluded: excluded.to_vec(), proof: None }
     }
 
     /// Stage detached immutable event bytes into XMEM's existing pool;
@@ -716,7 +717,9 @@ impl EventUpload {
         for write in captured.writes {
             if !batch.capture(host,write.offset,&write.bytes) { return None; }
         }
-        Some(Self::new(batch,dest,&proof.excluded))
+        let mut upload=Self::new(batch,dest,&proof.excluded);
+        upload.proof=Some(proof);
+        Some(upload)
     }
 
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
@@ -725,6 +728,7 @@ impl EventUpload {
     /// The caller orders this prelude before consumers and keeps this upload
     /// alive until their fence completes.
     pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) -> bool {
+        if self.proof.as_ref().is_some_and(|p| !crate::semantic_observer::graphics_current(p)) { return false; }
         unsafe { self.batch.record(list, &self.dest, &self.excluded) }
     }
 

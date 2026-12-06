@@ -249,6 +249,37 @@ pub fn graphics_cards_own(ranges:&[(usize,usize)]) {
 }
 pub fn graphics_regions(_: &[(&'static str,usize,usize)]) {}
 pub fn graphics_transient_pool(_:usize,_:usize) {}
+/// Single-registry admission; called only after the backend has established
+/// the resource's identity and initial GPU-owned content.
+#[cfg(windows)]
+pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool) -> Option<crate::semantic_heap::HeapProof> {
+    if !graphics_on() { return None; }
+    let mut result=None;
+    with_registry(|r| { result=r.graphics.begin(span,gpu_initialized,diagnostic,read_exact); });
+    result
+}
+
+#[cfg(windows)]
+pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<crate::semantic_heap::Captured,()> {
+    let mut result=Err(());
+    with_registry(|r| { result=r.graphics.take(proof); });
+    result
+}
+
+#[cfg(windows)]
+pub(crate) fn graphics_current(proof:&crate::semantic_heap::HeapProof) -> bool {
+    let mut result=false;
+    with_registry(|r| { result=r.graphics.current(proof); });
+    result
+}
+
+#[cfg(windows)]
+pub(crate) fn check_graphics(span:Span) -> bool {
+    let mut result=false;
+    with_registry(|r| { result=r.graphics.check(span,read_exact); });
+    result
+}
+
 pub fn graphics_flipped() {
     if !graphics_on() { return; }
     with_registry(|r| {
