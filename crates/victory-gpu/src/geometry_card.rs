@@ -448,6 +448,7 @@ fn take(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
 impl State {
     /// What rested long enough is free again.
     fn settle(&mut self) {
+        if self.resting.is_empty() { return; }
         let oldest=if fence_retire() { recordings().active.first().copied() } else {None};
         self.settle_at(crate::frame::current(),Instant::now(),oldest);
     }
@@ -455,7 +456,23 @@ impl State {
     fn settle_at(&mut self,frame:u64,now:Instant,oldest:Option<u64>){
         while let Some(entry)=self.resting.front() {
             if !entry.ready(frame,now,oldest) { break; }
-            let entry=self.resting.pop_front().unwrap();
+            let mut entry=self.resting.pop_front().unwrap();
+            // Coalesce adjacent retired allocations before touching the free tree.
+            // Never consume an unready entry, even when its address is adjacent.
+            while let Some(next)=self.resting.front() {
+                if next.region!=entry.region || !next.ready(frame,now,oldest) {
+                    break;
+                }
+                if entry.first.checked_add(entry.units)==Some(next.first) {
+                    entry.units+=next.units;
+                } else if next.first.checked_add(next.units)==Some(entry.first) {
+                    entry.first=next.first;
+                    entry.units+=next.units;
+                } else {
+                    break;
+                }
+                self.resting.pop_front();
+            }
             if let Some(r)=self.regions.get_mut(entry.region as usize) {
                 r.give(entry.first,entry.units);
             }
@@ -1054,6 +1071,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn retired_adjacent_ranges_coalesce_without_consuming_live_reader() {
+        let now=Instant::now();
+        let mut s=State::default();
+        s.regions.push(Region{at:0,free:BTreeMap::new(),largest:0});
+        s.full=true;
+        for (first,through) in [(0,1),(4,1),(8,2),(12,2)] {
+            s.resting.push_back(Resting{frame:0,when:now,region:0,first,units:4,through:Some(through)});
+        }
+        s.settle_at(0,now,Some(2));
+        assert_eq!(s.resting.len(),2);
+        assert_eq!(s.room(8),Some((0,0)));
+        assert_eq!(s.room(1),None);
+        s.settle_at(0,now,Some(3));
+        assert_eq!(s.room(8),Some((0,8)));
+        assert_eq!(s.room(1),None);
     }
 
     #[test]
