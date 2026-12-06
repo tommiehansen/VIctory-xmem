@@ -329,8 +329,8 @@ VICTORY_UNIFORM_GUEST_LOADS=
 # label: Grouped memory loads
 VICTORY_CLUSTER_GUEST_LOADS=
 
-# Experimental: prefer Wave32 on AMD RDNA for proven half-local compute shaders.
-# Off by default; full-wave operations and shared memory retain Wave64.
+# Experimental: 1 selects repeated half-local permutes without LDS numbering.
+# 2 retains the previous relaxation for A/B; 0 retains the original lowering.
 # label: Half-local Wave32
 VICTORY_WAVE32_RELAX=0
 

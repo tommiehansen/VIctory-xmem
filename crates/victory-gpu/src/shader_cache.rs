@@ -139,8 +139,10 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::reuse_guest_pages() {
             bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
         }
-        if victory_shader::emit::wave32_relax() {
-            bytes.extend_from_slice(b"wave32_relax");
+        match victory_shader::emit::wave32_relax_mode() {
+            1 => bytes.extend_from_slice(b"wave32_vote_v1"),
+            2 => bytes.extend_from_slice(b"wave32_relax"),
+            _ => {}
         }
         bytes
     });

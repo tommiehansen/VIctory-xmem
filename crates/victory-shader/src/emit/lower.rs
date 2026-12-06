@@ -94,6 +94,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    #[cfg(test)]
+    pub lds_dwords: u32,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -585,6 +587,12 @@ fn export_format_fits(
     }
 }
 
+#[derive(Clone, Copy)]
+enum HalfWaveBase {
+    Lds(u32),
+    Vote,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -711,9 +719,9 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
-    /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
-    /// handed to host waves (`wave_base`), and the base made in the entry block.
-    halves: Option<u32>,
+    /// A console wave64 program in host waves of 32: numbering through LDS or a
+    /// two-wave vote, and the base made in the entry block.
+    halves: Option<HalfWaveBase>,
     wave_base: Option<V>,
     /// A partial final group (`USER_DISPATCH_THREADS_X`) whose console waves are two host
     /// waves: the threads past the count stay for the exchange's group barriers, so they
@@ -2066,19 +2074,27 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Optional exact half-local wave64 lowering on RDNA hosts.
-pub fn wave32_relax() -> bool {
+/// 0: baseline; 1: selective two-wave vote; 2: original LDS relaxation for A/B.
+pub fn wave32_relax_mode() -> u8 {
     #[cfg(test)]
-    if let Some(on) = TEST_WAVE32_RELAX.get() {
-        return on;
+    if let Some(mode) = TEST_WAVE32_RELAX.get() {
+        return mode;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envs::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match crate::envs::var_os("VICTORY_WAVE32_RELAX") {
+        Some(v) if v == "1" => 1,
+        Some(v) if v == "2" => 2,
+        _ => 0,
+    })
+}
+
+pub fn wave32_relax() -> bool {
+    wave32_relax_mode() != 0
 }
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static TEST_WAVE32_RELAX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_WAVE32_RELAX: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -2444,7 +2460,8 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
+        let mut halves = None;
+        let mut half_vote = false;
         let all_lanes_map = all_lane_blocks(x.st);
         let mut maybe_partial_wave = false;
         if let StageIo::Cs(cs) = x.native.io {
@@ -2492,10 +2509,11 @@ impl<'a> Lower<'a> {
             // On RDNA with both wave sizes, use only the already supported
             // exact half-local backward permute case. Never enter exchange
             // or split-LDS emulation merely to prefer a smaller wave.
+            let mode = wave32_relax_mode();
             let relax = wave == 64
                 && host_max_wave() == 64
                 && host_rdna() != 0
-                && wave32_relax()
+                && mode != 0
                 && group == 64
                 && s.lds_dwords == 0
                 && console_lanes
@@ -2518,8 +2536,16 @@ impl<'a> Lower<'a> {
                                 || n == "s_barrier"
                                 || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())))
                 });
-            if relax {
+            // A single permute is not enough evidence to prefer two host waves.
+            // Repeated half-local permutes can amortize the one wave vote; the
+            // actual RDNA compiler allocation and timing still need qualification.
+            let profitable_candidate = relax
+                && mode == 1
+                && insts().filter(|i| i.name() == "ds_bpermute_b32").take(2).count() == 2
+                && !insts().any(|i| i.name().starts_with("v_permlane"));
+            if relax && (mode == 2 || profitable_candidate) {
                 wave = 32;
+                half_vote = profitable_candidate;
             } else if wave == 64
                 && host_max_wave() == 32
                 && (console_lanes || one_wave && s.lds_dwords > 0)
@@ -2625,8 +2651,13 @@ impl<'a> Lower<'a> {
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                halves = Some(if half_vote {
+                    HalfWaveBase::Vote
+                } else {
+                    let slot = s.lds_dwords;
+                    s.lds_dwords += 1;
+                    HalfWaveBase::Lds(slot)
+                });
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -3577,6 +3608,8 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views,
+            #[cfg(test)]
+            lds_dwords: self.s.lds_dwords,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -6619,11 +6652,34 @@ impl<'a> Lower<'a> {
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let numbering = self.halves?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let slot = match numbering {
+            HalfWaveBase::Lds(slot) => slot,
+            HalfWaveBase::Vote => {
+                // Exactly 64 launched threads in two full Wave32 waves.
+                // Exactly one wave contains flattened thread 0, irrespective
+                // of host lane ordering. Label it 0 and the other wave 32.
+                // As with the LDS counter, labels give a bijection onto the
+                // original console lanes, not a physical thread assignment.
+                let flat = self.s.op(
+                    e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[],
+                );
+                let zero = self.s.m.i32(0);
+                let is_zero = self.s.m.cmp(e, pred::EQ, flat, zero);
+                let has_zero = self.s.op(
+                    e, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[is_zero],
+                );
+                let k32 = self.s.m.i32(32);
+                let base = self.s.m.select(e, has_zero, zero, k32);
+                self.s.flags |= flags::WAVE_OPS;
+                self.wave_base = Some(base);
+                return Some(base);
+            }
+        };
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
@@ -7779,7 +7835,9 @@ impl<'a> Lower<'a> {
             let src = self.s.m.bin(c, Bin::LShr, at, two);
             let lanes = self.s.m.i32(31);
             let src = self.s.m.bin(c, Bin::And, src, lanes);
-            let src = if self.x.native.wave64 {
+            let src = if self.x.native.wave64
+                && !matches!(self.halves, Some(HalfWaveBase::Vote))
+            {
                 // (0 in a host wave of 32, which holds one half.)
                 let me = self.lane_index();
                 let half = self.s.m.i32(!31);

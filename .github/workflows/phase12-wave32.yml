@@ -1,7 +1,7 @@
 name: Phase 12 Wave32 verification
 on:
   push:
-    branches: [perf/rdna-half-local-wave32]
+    branches: [perf/rdna-half-local-wave32, dev/dr14-wave32-vote]
   workflow_dispatch:
 jobs:
   verify:
