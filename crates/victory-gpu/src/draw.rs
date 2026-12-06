@@ -34,6 +34,7 @@ pub(crate) struct TablePlan {
     // Present only for a native variant, compiled once with the shader.
     native_sources:Vec<NativeTableSource>,
     native_bindings:Vec<NativeBinding>,
+    native_user_slots:Vec<Option<usize>>,
 }
 
 // Compiled once with the translated shader. Dynamic words are still resolved
@@ -112,7 +113,7 @@ impl TablePlan {
                 .map(|&(k, _)| k)
                 .collect();
         }
-        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new() }
+        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new(),native_user_slots:Vec::new() }
     }
 
     pub(crate) fn with_native_sources(mut self, used: &[UsedResource],
@@ -128,12 +129,17 @@ impl TablePlan {
             slot,max_dword:*kinds.last_key_value().unwrap().0,kinds:kinds.into_iter().collect(),
         }).collect();
         let mut selected = Vec::new();
-        for (root,slot,word) in user_data.filter(|&(root,_,_)| matches!(root,
-            RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV |
-                USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV))) {
-            if self.native_bindings.iter().any(|b| (b.root,b.slot,b.word)==(root,slot,word)) {
+        for (root,slot,word) in user_data {
+            if !matches!(root,RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV |
+                USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV)) {
+                self.native_user_slots.push(None);
                 continue;
             }
+            if let Some(i)=self.native_bindings.iter().position(|b| (b.root,b.slot,b.word)==(root,slot,word)) {
+                self.native_user_slots.push(Some(i));
+                continue;
+            }
+            self.native_user_slots.push(Some(self.native_bindings.len()));
             let source = self.native_sources.binary_search_by_key(&slot, |s| s.slot).ok()?;
             let table_index = if let Some(i) = selected.iter().position(|&s| s==source) {
                 i
@@ -178,6 +184,7 @@ fn native_compiled_binding_plan_preserves_order_and_admission() {
         (b.root,b.slot,b.word,b.table_index,b.kind)).collect();
     assert_eq!(actual,vec![(raw,7,0,0,Some(ResourceType::Srv)),
         (tex,2,0,1,Some(ResourceType::Srv)),(raw,2,8,1,Some(ResourceType::Cbv))]);
+    assert_eq!(plan.native_user_slots,vec![Some(0),None,Some(1),Some(0),Some(2)]);
     assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(tex,2,8)].into_iter(),&[]).is_none());
     assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(raw,2,16)].into_iter(),&[]).is_none());
     assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(dynamic,2,0)].into_iter(),&[]).is_none());
@@ -2169,7 +2176,7 @@ impl State {
 
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
-    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline,compute:bool) -> Option<Vec<(usize,RootType,u8,u32,u32)>> {
+    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline,compute:bool) -> Option<Vec<u32>> {
         use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE,USER_NATIVE_DYNAMIC_RAW_SRV};
         const REACH: u64 = 0xE000_0000;
         let mut textures = Vec::new();
@@ -2182,11 +2189,13 @@ impl State {
         // the individual native binding. Reuse it only within this draw;
         // every descriptor still receives its own exact snapshot validation.
         let mut admitted:Few<(u64,u32),8>=Few::default();
-        for (stage_index,stage) in p.stages.iter().enumerate() {
+        for stage in &p.stages {
             let mut tables = [None; 8];
             let t = stage.translated();
             for binding in &t.tables.native_bindings {
-                let position=(stage_index,binding.root,binding.slot,binding.word);
+                // The compiled stage order is also the payload's ordinal order.
+                let position=bindings.len();
+                bindings.push(0);
                 let source=&t.tables.native_sources[binding.source];
                 let max=source.max_dword;
                 let table=if let Some(table)=tables[binding.table_index] {
@@ -2241,18 +2250,21 @@ impl State {
         // Publish once per unique record, across the complete selected PSO.
         // Each chunk retains the original exact snapshot/generation check.
         let indices=raw.publish(|chunk|list.prepare_native_raw_requests(chunk))?;
-        bindings.extend(positions.into_iter().map(|((stage,root,slot,word),i)|
-            (stage,root,slot,word,indices[i])));
+        for (position,i) in positions {
+            bindings[position]=indices[i];
+        }
         if !textures.is_empty() {
             let slots = list.prepare_native_textures(textures.iter().map(|&(_,at)|at))?;
-            bindings.extend(textures.into_iter().zip(slots).map(|(((stage,root,slot,word),_),index)|
-                (stage,root,slot,word,index)));
+            if slots.len()!=textures.len(){return None;}
+            for ((position,_),index) in textures.into_iter().zip(slots) {
+                bindings[position]=index;
+            }
         }
         Some(bindings)
     }
 
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
-        native: &[(usize,RootType,u8,u32,u32)]) -> bool
+        native: &[u32]) -> bool
     {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -2338,8 +2350,11 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
-        for (stage_index,stage) in p.stages.iter().enumerate() {
+        let mut native_base=0;
+        for stage in &p.stages {
             let t = stage.translated();
+            let stage_base=native_base;
+            native_base+=t.tables.native_bindings.len();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
             let made = self.record_tables(list, canon, &t.tables, compute);
@@ -2435,13 +2450,13 @@ impl State {
                         &mut more
                     }
                 };
-                for u in &t.host.user_data {
+                for (user_index,u) in t.host.user_data.iter().enumerate() {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
                         | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
                         | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE
                         | victory_shader::emit::USER_NATIVE_DYNAMIC_RAW_SRV)) {
-                        let Some(index)=native_stage_binding(native,stage_index,u.root,u.slot,u.dword) else {
+                        let Some(index)=native_stage_binding(native,stage_base,&t.tables.native_user_slots,user_index) else {
                             return false;
                         };
                         values[u.index as usize] = index;
@@ -6400,21 +6415,24 @@ fn native_raw_batch_independent_indices_and_chunk_bounds(){
     assert_eq!(NativeRawBatch::<u32>::new().publish(|_|panic!("empty batch")),Some(vec![]));
 }
 
-fn native_stage_binding(bindings:&[(usize,RootType,u8,u32,u32)],stage:usize,
-    root:RootType,slot:u8,word:u32)->Option<u32>{
-    bindings.iter().find(|&&(s,r,sl,w,_)|s==stage&&r==root&&sl==slot&&w==word)
-        .map(|&(_,_,_,_,index)|index)
+fn native_stage_binding(bindings:&[u32],base:usize,slots:&[Option<usize>],user:usize)->Option<u32>{
+    let ordinal=slots.get(user).copied().flatten()?;
+    bindings.get(base.checked_add(ordinal)?).copied()
 }
 
 #[cfg(test)]
 #[test]
 fn native_stage_binding_preserves_independent_dynamic_proofs(){
-    let root=RootType::Other(victory_shader::emit::USER_NATIVE_DYNAMIC_CBV);
-    let bindings=[(0,root,3,0,17),(1,root,3,0,42)];
-    assert_eq!(native_stage_binding(&bindings,0,root,3,0),Some(17));
-    assert_eq!(native_stage_binding(&bindings,1,root,3,0),Some(42));
-    assert_eq!(native_stage_binding(&bindings,2,root,3,0),None);
-    assert_eq!(native_stage_binding(&bindings,1,root,3,1),None);
+    let bindings=[17,31,42,99];
+    let slots=[Some(0),None,Some(1),Some(0)];
+    assert_eq!(native_stage_binding(&bindings,0,&slots,0),Some(17));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,0),Some(42));
+    assert_eq!(native_stage_binding(&bindings,0,&slots,2),Some(31));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,2),Some(99));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,3),Some(42));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,1),None);
+    assert_eq!(native_stage_binding(&bindings,4,&slots,0),None);
+    assert_eq!(native_stage_binding(&bindings,2,&slots,4),None);
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit

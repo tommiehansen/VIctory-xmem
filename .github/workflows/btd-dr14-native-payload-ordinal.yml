@@ -1,0 +1,16 @@
+name: DR XIV direct native payload ordinals
+on:
+  push:
+    branches: ['btd/dr14-native-payload-ordinal-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib native_compiled_binding_plan_preserves_order_and_admission -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_stage_binding_preserves_independent_dynamic_proofs -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_raw_batch_independent_indices_and_chunk_bounds -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_root_payload_exact_and_invalidated -- --nocapture
