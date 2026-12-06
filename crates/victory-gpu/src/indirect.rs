@@ -2555,6 +2555,66 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     }
 
     #[test]
+    #[ignore = "isolated real ExecuteIndirect consumer qualification"]
+    fn prc_single_clamp_consumer_exact() {
+        let physical=std::env::var("PRC_CLAMP_AMD").as_deref()==Ok("1");
+        let mut gpu=WarpHarness::on(!physical).expect("qualification adapter");
+        if physical{assert!(amd(&gpu.device),"AMD required");}
+        let single=make_single(&gpu.device).expect("single clamp");
+        let worker=compile_cs(&gpu.device,r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(uint3 group : SV_GroupID) {
+    uint old;
+    seen.InterlockedAdd(0,1,old);
+    seen.InterlockedMax(4,group.x,old);
+}
+"#).expect("consumer");
+        let sig=gpu.signature(2,12);
+        let (source,ptr,_)=gpu.shared_buffer(4096);
+        let (_budget,budget_ptr,budget_gpu)=gpu.shared_buffer(256);
+        let (back,back_ptr,_)=gpu.shared_buffer(256);
+        let groups=[1u32,8,0,31,16,2,63,4];
+        let expected=groups.iter().sum::<u32>()*4;
+        for i in 0..32usize{
+            unsafe{ptr.add(i*12).cast::<[u32;3]>().write_unaligned([groups[i%groups.len()],1,1]);}
+        }
+        for block in 0..8{
+            let order=if block%2==0{[false,true,true,false]}else{[true,false,false,true]};
+            for (pos,optimized) in order.into_iter().enumerate(){
+                let dst=gpu.default_uav(256);
+                let seen=gpu.default_uav(256);
+                unsafe{std::ptr::write_bytes(budget_ptr,0,256);std::ptr::write_bytes(back_ptr,0,256);}
+                let mut before=D3D12_RESOURCE_STATE_COMMON;
+                let start=std::time::Instant::now();
+                for i in 0..32u64{
+                    assert!(record_clamp_as(if optimized{&single}else{&gpu.clamp},&gpu.list,(&dst,before),
+                        budget_gpu,(&source,i*12),None,(2,12,1),false));
+                    unsafe{
+                        gpu.list.SetComputeRootSignature(&worker.root);
+                        gpu.list.SetPipelineState(&worker.pso);
+                        gpu.list.SetComputeRootUnorderedAccessView(0,seen.GetGPUVirtualAddress());
+                        gpu.list.ExecuteIndirect(&sig,1,&dst,0,None,0);
+                        gpu.list.ResourceBarrier(&[uav_barrier()]);
+                    }
+                    before=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                }
+                unsafe{
+                    gpu.list.ResourceBarrier(&[transition(&seen,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    gpu.list.CopyBufferRegion(&back,0,&seen,0,256);
+                }
+                gpu.submit_and_wait();
+                let elapsed_ns=start.elapsed().as_nanos();
+                let got=unsafe{std::slice::from_raw_parts(back_ptr.cast::<u32>(),64)};
+                assert_eq!(&got[..2],&[expected,62]);assert!(got[2..].iter().all(|&x|x==0));
+                println!("PRC_CLAMP_CONSUMER physical={physical} block={block} pos={pos} optimized={} groups={expected} elapsed_ns={elapsed_ns} oracle=exact",u8::from(optimized));
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "compile-only production DXBC export for AMD qualification"]
     fn export_consumer_clamp_dxbc() {
         let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_CLAMP_EXPORT").expect("export path"));

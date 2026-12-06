@@ -1,0 +1,26 @@
+name: Single clamp actual indirect consumer
+on:
+  push:
+    branches: [handover/dr14-single-clamp-20261206]
+    paths: ['.github/workflows/prc-clamp-consumer.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  consumer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          cargo test --locked --release -p victory-gpu --lib prc_single_clamp_consumer_exact -- --ignored --nocapture --test-threads=1 | tee consumer.log
+          test "$(grep -c 'PRC_CLAMP_CONSUMER .*oracle=exact' consumer.log)" = 32
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: single-clamp-consumer
+          path: consumer.log
