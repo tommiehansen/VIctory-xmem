@@ -616,3 +616,60 @@ mod tests {
             (object, Span::new(0x10000, 160), 2));
     }
 }
+
+#[cfg(all(windows,test,feature="diagnostics"))]
+#[test]
+#[ignore="requires WARP and an isolated process"]
+fn dr15_queued_piece_upload_warp_exact(){
+    use std::sync::atomic::Ordering;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=crate::host::host().expect("WARP device");
+    hooked();
+    assert!(unsafe{open_pieces(1<<36,1)});
+    let sizes=[4096usize,8192,(4<<20)+256];
+    let mut sources:Vec<_>=sizes.iter().enumerate().map(|(i,&n)|
+        (0..n).map(|k|((k+i*71)%251) as u8).collect::<Vec<_>>()).collect();
+    let expected=sources.clone();
+    let mut views=Vec::new();
+    for (i,source) in sources.iter_mut().enumerate(){
+        with_registry(|r|{
+            r.allocate(i+1,Span::new(source.as_ptr() as usize,source.len()).unwrap(),true,true).unwrap();
+        });
+        let address=unsafe{make_uploaded_piece(i+1)}.expect("queued default piece");
+        assert_eq!(unsafe{make_uploaded_piece(i+1)},Some(address),"same generation must not upload twice");
+        views.push(piece_view(address,source.len()).unwrap());
+        source.fill(0x99); // pending bytes are independent of later CPU memory
+    }
+    let bytes=sizes.iter().sum::<usize>();
+    let back=host.read_back_buffer(bytes as u64).unwrap();
+    let list=host.new_list().unwrap();
+    list.keep(&back);
+    let mut offset=0;
+    for (i,view) in views.iter().enumerate(){
+        view.binding.retain(&list);
+        unsafe{list.list.CopyBufferRegion(&back,offset,view.binding.buffer(),view.offset,sizes[i] as u64);}
+        offset+=sizes[i] as u64;
+        // The title ends the piece before its recorded consumer is sent.
+        with_registry(|r|r.release(i+1));
+    }
+    list.close();
+    crate::host::DR15_PIECE_COPY_UPLOADS.store(0,Ordering::Relaxed);
+    host.execute(&[&list]);
+    assert_eq!(crate::host::DR15_PIECE_COPY_UPLOADS.load(Ordering::Relaxed),3,
+        "both small arena cuts and the dedicated upload must actually run through COPY");
+    unsafe{
+        let mut data=std::ptr::null_mut();
+        back.Map(0,None,Some(&mut data)).unwrap();
+        let actual=std::slice::from_raw_parts(data.cast::<u8>(),bytes);
+        let mut at=0;
+        for expected in &expected{
+            assert_eq!(&actual[at..at+expected.len()],expected.as_slice());
+            at+=expected.len();
+        }
+        back.Unmap(0,None);
+    }
+    assert!(take_piece_uploads().is_empty());
+    drop(views);drop(list);
+    maintain_pieces(host);
+    println!("DR15_QUEUED_PIECES_WARP_EXACT uploads=3 bytes={bytes}");
+}
