@@ -567,7 +567,10 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         })
     }
 
-    pub(super) fn get(&self, key: &K) -> Option<&V> {
+    pub(super) fn get(&self,key:&K)->Option<&V> {self.get_inline(key)}
+
+    #[inline(always)]
+    pub(super) fn get_inline(&self, key: &K) -> Option<&V> {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get(key),
             Layout::Partitioned(parts) => {
@@ -593,7 +596,10 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         }
     }
 
-    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub(super) fn insert(&mut self,key:K,value:V)->Option<V> {self.insert_inline(key,value)}
+
+    #[inline(always)]
+    pub(super) fn insert_inline(&mut self, key: K, value: V) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) => map.insert(key, value),
             Layout::Partitioned(parts) => {
@@ -651,7 +657,10 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         old
     }
 
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+    pub(super) fn remove(&mut self,key:&K)->Option<V> {self.remove_inline(key)}
+
+    #[inline(always)]
+    pub(super) fn remove_inline(&mut self, key: &K) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.remove(key),
             Layout::Partitioned(parts) => {

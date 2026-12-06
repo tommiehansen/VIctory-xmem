@@ -133,7 +133,7 @@ impl<T> MeshletCache<T> {
     // recency only as ownership approaches the budget, before eviction.
     #[inline]
     pub(super) fn get_lazy(&self, key: &Key, clock: impl FnOnce() -> u64) -> Option<&T> {
-        let entry = self.map.get(key)?;
+        let entry = self.map.get_inline(key)?;
         if self.bytes >= self.track_at {
             let now = clock();
             if now > entry.used.load(Ordering::Relaxed) {
@@ -148,7 +148,7 @@ impl<T> MeshletCache<T> {
     // clock on misses or hits, and at most one recency write per epoch.
     #[inline(always)]
     pub(super) fn get_packed(&self,key:&Key)->Option<&T> {
-        let entry=self.map.get(key)?;
+        let entry=self.map.get_inline(key)?;
         if self.tracking { self.touch(entry); }
         Some(&entry.value)
     }
@@ -173,7 +173,7 @@ impl<T> MeshletCache<T> {
     }
 
     fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
-        let Some(entry) = self.map.remove(key) else { return false };
+        let Some(entry) = self.map.remove_inline(key) else { return false };
         let entry = *entry;
         self.entries -= 1;
         Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
@@ -219,7 +219,7 @@ impl<T> MeshletCache<T> {
             for _ in 0..count {
                 if self.bytes <= target { break; }
                 let Some((key,serial))=queue.pop_front() else { break; };
-                let Some(entry)=self.map.get(&key) else { continue; };
+                let Some(entry)=self.map.get_inline(&key) else { continue; };
                 if entry.serial != serial { continue; }
                 let used=entry.used.load(Ordering::Relaxed);
                 if protect && used & REUSED != 0 && epoch.saturating_sub(used & !REUSED) <= window {
@@ -294,7 +294,7 @@ impl<T> MeshletCache<T> {
         debug_assert!(self.bytes <= self.budget - added);
         self.bytes += added;
         let serial = self.misses;
-        if let Some(old) = self.map.insert(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now), serial })) {
+        if let Some(old) = self.map.insert_inline(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now), serial })) {
             let old = *old;
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
             dropped.push(old.value);
