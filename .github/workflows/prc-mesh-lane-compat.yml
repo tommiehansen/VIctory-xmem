@@ -1,0 +1,33 @@
+name: PRC mesh lane compatibility
+on:
+  push:
+    branches: ['prc/mesh-lane-compat-20261206']
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --features diagnostics --lib mesh_lane_switches_independent -- --nocapture
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_MESH_LANE_CENSUS=1 VICTORY_MESH_LANE_COUNT=1
+          export VICTORY_NGG_EXPORT="$(cygpath -w "$PWD/offline-export")"
+          cargo test --locked -p victory-shader --features diagnostics --lib mesh_lane_switches_independent -- --nocapture | tee switches.log
+          test "$(grep -c 'MESH_LANE_COMPAT wave64=' switches.log)" -eq 4
+          cargo test --locked -p victory-shader --features diagnostics --lib mesh_lane_count64_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee render.log
+          test "$(grep -c 'MESH_W64_RENDER_EXACT case=' render.log)" -eq 4
+      - run: cargo check --locked -p victory-gpu --all-targets --features victory-shader/diagnostics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-lane-compat
+          path: |
+            '*.log'
+            offline-export/
