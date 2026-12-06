@@ -7,7 +7,7 @@ blocks="${3:-8}"
 gates="${PRC_AMD_GATES:-binder,relax,lane_batch,wave,sanitize,detile,mapping}"
 IFS=, read -r -a selected <<< "$gates"
 for gate in "${selected[@]}"; do
-  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture|direct_twin|bc_band|mesh32|mesh64|early_depth) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
+  case "$gate" in binder|relax|lane_batch|wave|sanitize|detile|fp16|mapping|vk_texture|direct_twin|bc_band|mesh32|mesh64|early_depth|compute_wait|smem_wave) ;; *) echo "unknown gate: $gate" >&2; exit 2;; esac
 done
 gate_enabled() { [[ ",$gates," == *",$1,"* ]]; }
 case "$blocks" in 4|8) ;; *) echo "blocks must be 4 or 8" >&2; exit 2;; esac
@@ -517,6 +517,55 @@ for pr,expected in [(656,7),(660,4),(670,12)]:
                 f.write(f'| {case} | {label} | {statistics.median(a for a,z in pairs):.2f} | {statistics.median(z for a,z in pairs):.2f} | {delta} | {sum(z<a for a,z in pairs)}/{blocks} |\n')
         f.write('\nGPU timestamps are instrumented whole-draw intervals, not isolated stage cost or gameplay FPS.\n')
 PY
+fi
+if gate_enabled compute_wait; then
+  checkout compute_wait bc5aed05433801018a9f19e3a5f98a309e46cbd2
+  (
+    cd "$tmp/compute_wait"
+    VICTORY_WAIT_PHYSICAL=1 VICTORY_WAIT_BLOCKS="$blocks" cargo test --locked --release -p victory-gpu --features diagnostics --lib compute_wait_recording_profile -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/672-physical.log"
+    grep -q 'WAIT_PHYSICAL_ADAPTER vendor=1002' "$out/672-physical.log"
+    grep -q 'test result: ok. 1 passed' "$out/672-physical.log"
+  )
+  python3 - "$out" "$blocks" <<'PY'
+import pathlib, re, statistics, sys
+root=pathlib.Path(sys.argv[1]); blocks=int(sys.argv[2])
+raw=(root/'672-physical.log').read_text(errors='replace')
+pat=r'WAIT_PROFILE case=(\w+) block=(\d+) pos=(\d+) arm=(\d+) asked=(\d+) issued=(\d+) access_ns=(\d+) record_ns=(\d+) total_ns=(\d+) gpu_ns=(\d+) words=512'
+rows={}
+periods={'none':0,'sparse':16,'quarter':4,'every':1}
+for case,b,p,arm,asked,issued,access,record,total,gpu in re.findall(pat,raw):
+    b,p,arm,asked,issued,access,record,total,gpu=map(int,(b,p,arm,asked,issued,access,record,total,gpu))
+    key=case,b,p
+    order=[0,1,2,2,1,0] if b%2==0 else [2,1,0,0,1,2]
+    assert key not in rows and case in periods and b<blocks and p<6 and arm==order[p]
+    duplicates=0 if periods[case]==0 else len(range(0,1023,periods[case]))
+    assert asked-issued==(duplicates if arm==2 else 0)
+    assert 0<access and 0<record<=total and gpu>0
+    rows[key]=(arm,access,record,total,gpu,issued)
+assert set(rows)=={(c,b,p) for c in periods for b in range(blocks) for p in range(6)}
+with (root/'672-summary.md').open('w') as f:
+    f.write('| Case | Metric | Baseline | Disabled | Enabled | Paired enabled vs baseline | Wins |\n|---|---|---:|---:|---:|---:|---:|\n')
+    for case in periods:
+        for i,name in enumerate(('access ns (65536 accesses)','record ns','submit/wait inclusive ns','GPU chain ns','issued barriers'),1):
+            pairs=[]
+            for b in range(blocks):
+                block=[rows[case,b,p] for p in range(6)]
+                pairs.append(tuple(statistics.median(r[i] for r in block if r[0]==a) for a in range(3)))
+            delta=[100*(c/a-1) for a,b,c in pairs]
+            f.write(f'| {case} | {name} | {statistics.median(v[0] for v in pairs):.2f} | {statistics.median(v[1] for v in pairs):.2f} | {statistics.median(v[2] for v in pairs):.2f} | {statistics.median(delta):+.2f}% | {sum(c<a for a,b,c in pairs)}/{blocks} |\n')
+    f.write('\nGPU timestamp interval covers an entire dependent compute chain over a CPU-visible L0 buffer; not isolated barrier latency, device-local memory or gameplay FPS.\n')
+PY
+fi
+if gate_enabled smem_wave; then
+  checkout smem_wave bf1152d7d74d342fe37d32df39dbd4c39ca9f429
+  (
+    cd "$tmp/smem_wave"
+    VICTORY_FIRSTLANE_PHYSICAL=1 cargo test --locked --release -p victory-shader --lib firstlane_guest_wave32_diagnostic -- --nocapture --test-threads=1 2>&1 | tee "$out/352-wave.log"
+    grep -q 'test result: ok. 1 passed' "$out/352-wave.log"
+    VICTORY_FIRSTLANE_PHYSICAL=1 VICTORY_FIRSTLANE_ONLY=1 cargo test --locked --release -p victory-shader --lib wide_smem_guest_directory_semantic_exact -- --nocapture --test-threads=1 2>&1 | tee "$out/352-semantic.log"
+    test "$(grep -c 'SMEM_SEMANTIC_EXACT case=shift_firstlane' "$out/352-semantic.log")" = 2
+    grep -q 'SMEM_FIRSTLANE_FALLBACK_PAIR exact=true' "$out/352-semantic.log"
+  )
 fi
 python3 - "$out" <<'PY'
 import hashlib, pathlib, sys, zipfile
