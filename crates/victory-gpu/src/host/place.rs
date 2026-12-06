@@ -350,10 +350,10 @@ impl HostList {
         &self, dst:usize, len:u64, texture:&ID3D12Resource, sub:u32,
         guest:&crate::resource::PlacedFootprint,
     )->bool{
-        static ON:OnceLock<bool>=OnceLock::new();
-        if !*ON.get_or_init(||std::env::var("VICTORY_TEXTURE_DIRECT_READBACK").as_deref()==Ok("1")){
-            return false;
-        }
+        if !direct_readback_enabled(){return false;}
+        // Older CPU landings in this list could otherwise overwrite
+        // the GPU copy. Refuse all of them, including unknown aliases.
+        if self.deferred().cpu_landing(){return false;}
         let Some(host)=host() else{return false;};
         let desc=unsafe{texture.GetDesc()};
         if desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||desc.SampleDesc.Count!=1
@@ -395,6 +395,7 @@ impl HostList {
             wait_for_all(host,&self.list);
         }
         to.gpu_writes(self,dst as u64,len);
+        self.deferred().direct_texture_readback=true;
         self.changed_something();
         DIRECT_READBACK[0].fetch_add(1,Ordering::Relaxed);
         DIRECT_READBACK[1].fetch_add(len,Ordering::Relaxed);
@@ -408,6 +409,11 @@ impl HostList {
         self.keep(&buffer);
         Some(buffer)
     }
+}
+
+pub(super) fn direct_readback_enabled()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_TEXTURE_DIRECT_READBACK").as_deref()==Ok("1"))
 }
 
 pub(crate) static DIRECT_READBACK:[std::sync::atomic::AtomicU64;2]=[const{std::sync::atomic::AtomicU64::new(0)};2];

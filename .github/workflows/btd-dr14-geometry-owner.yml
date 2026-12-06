@@ -15,7 +15,7 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib packed_scatter_uses_fewer_payload_bytes_only -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib front_spans_tests -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib gpu_written_tests -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --lib direct_readback_requires_exact_unpadded_span -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib direct_readback_ -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib prelude_upload_tests -- --nocapture --test-threads=1
       - name: Exact fragmented ownership and write-watch replay
         shell: bash
