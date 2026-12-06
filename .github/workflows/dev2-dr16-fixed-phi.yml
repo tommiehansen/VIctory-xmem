@@ -1,0 +1,28 @@
+name: DR XVI fixed descriptor phi
+on:
+  push:
+    branches: ['dev2/dr16-uniform-fixed-descriptor-phi-20261207']
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact translated GPU output
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib lanes_with_identical_fixed_table_phi_sample_exactly -- --nocapture --test-threads=1 | tee phi.log
+          grep -q 'DR16_FIXED_PHI_EXACT lanes=32 nonuniform=0' phi.log
+          cargo test --locked -p victory-shader --lib lanes_sample_the_texture_their_if_else_arm_chose -- --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fixed-phi-oracle
+          path: phi.log

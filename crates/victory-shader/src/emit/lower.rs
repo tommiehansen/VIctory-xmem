@@ -390,6 +390,31 @@ fn lower_mode(
     }
 }
 
+// A missing LanePhi edge is explicitly proven by resource::track to
+// reach no lane that accesses this descriptor. Every remaining edge must
+// have the same complete, dispatch-uniform table key. A cycle cannot be
+// represented by Source; the depth cap also bounds compile-time work.
+fn common_lane_phi_key(
+    src: &Source,
+    depth: u32,
+    leaf: &impl Fn(Site, u8) -> Option<(usize, u32)>,
+) -> Option<(usize, u32)> {
+    match src {
+        Source::Loaded { load, first } => leaf(*load, *first),
+        Source::LanePhi { args, .. } if depth > 0 => {
+            let mut active = args.iter().flatten();
+            let key = common_lane_phi_key(active.next()?, depth - 1, leaf)?;
+            for arg in active {
+                if common_lane_phi_key(arg, depth - 1, leaf)? != key {
+                    return None;
+                }
+            }
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
@@ -12250,7 +12275,17 @@ impl<'a> Lower<'a> {
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 self.view_handle(src, index, sampler, false, props)
             }
-            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+            Source::LanePhi { .. } => {
+                // Different EXEC paths can still select the exact same fixed
+                // table entry. In that case the index is uniform even across
+                // a larger physical wave, without broadcasting any lane.
+                if let Some(index) = self.common_fixed_lane_index(src, sampler) {
+                    return self.view_handle(src, index, sampler, false, props);
+                }
+                let index = self.lane_heap_index(src, sampler)?;
+                self.view_handle(src, index, sampler, true, props)
+            }
+            Source::Fetched { .. } | Source::Lanes { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
@@ -13031,6 +13066,44 @@ impl<'a> Lower<'a> {
         let v = self.as_int(f);
         self.strides.insert(key, v);
         Ok(Some(v))
+    }
+
+    // Resolve only exact root-table addresses from the existing scalar
+    // provenance. No dynamic offsets, first-lane values or new registries.
+    fn fixed_lane_key(&self, load: Site, first: u8) -> Option<(usize, u32)> {
+        if self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        let a = self.scalar.get(&load)?;
+        if a.dynamic.is_some() || a.dynamic2.is_some()
+            || self.x.native.layout.get(a.param)?.root != RootType::Table
+        {
+            return None;
+        }
+        let li = self.x.p.blocks.get(load.0)?.insts.get(load.1)?;
+        if !matches!(
+            &li.fields,
+            Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. }
+        ) {
+            return None;
+        }
+        Some((a.param, a.offset.wrapping_add(4 * u32::from(first))))
+    }
+
+    fn common_fixed_lane_index(&mut self, src: &Source, sampler: bool) -> Option<V> {
+        let (param, byte_offset) =
+            common_lane_phi_key(src, 8, &|load, first| self.fixed_lane_key(load, first))?;
+        let Val::I32(base) = self.user(param, 0) else { return None };
+        let entry = self.s.entry;
+        let offset = self.s.m.i32(byte_offset);
+        let addr = self.s.m.bin(entry, Bin::Add, base, offset);
+        if super::shader::records() != 0 && !sampler {
+            let align = self.s.m.i32(!31);
+            Some(self.s.m.bin(entry, Bin::And, addr, align))
+        } else {
+            let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+            Some(self.s.m.bin(entry, Bin::LShr, addr, shift))
+        }
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -21204,6 +21277,28 @@ mod tests {
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
         }
+    }
+
+    #[test]
+    fn identical_fixed_table_lane_phi_is_uniform() {
+        use crate::resource::tests::WATERFALL_JOINED_WAVE32;
+        let mut words = WATERFALL_JOINED_WAVE32.to_vec();
+        let other = words.iter().position(|&w| w == 0xFA00_0020).unwrap();
+        words[other] = 0xFA00_0000;
+        let (layout, used) = texture_and_uav_tables();
+        let lowered = lower_group(&words, layout, used, false, [32, 1, 1]).unwrap();
+        assert_eq!(lowered.nonuniform_handles, 0);
+        assert!(!lowered.wave_ops);
+
+        let a = Source::Loaded { load: (0, 0), first: 0 };
+        let b = Source::Loaded { load: (1, 0), first: 0 };
+        let nested = Source::LanePhi { block: 2, args: vec![None, Some(a.clone())] };
+        let both = Source::LanePhi { block: 3, args: vec![Some(nested), Some(b)] };
+        assert_eq!(super::common_lane_phi_key(&both, 8, &|_, _| Some((0, 32))), Some((0, 32)));
+        assert_eq!(super::common_lane_phi_key(&both, 8, &|site, _| Some((0, site.0 as u32 * 32))), None);
+        assert_eq!(super::common_lane_phi_key(&both, 1, &|_, _| Some((0, 32))), None);
+        let missing = Source::LanePhi { block: 2, args: vec![None, None] };
+        assert_eq!(super::common_lane_phi_key(&missing, 8, &|_, _| Some((0, 32))), None);
     }
 
     #[test]

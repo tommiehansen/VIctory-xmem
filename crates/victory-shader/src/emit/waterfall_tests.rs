@@ -16,6 +16,10 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    build_expected(words, buffers, 1)
+}
+
+fn build_expected(words: &[u32], buffers: bool, nonuniform: u32) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -72,7 +76,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     })
     .expect("lower");
     // One access with each lane's own heap index, no wave operation.
-    assert_eq!(lowered.nonuniform_handles, 1);
+    assert_eq!(lowered.nonuniform_handles, nonuniform);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
         stage: HwStage::Cs,
@@ -175,6 +179,21 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
         let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
         assert_eq!(red, want, "{label}");
     }
+}
+
+#[test]
+fn lanes_with_identical_fixed_table_phi_sample_exactly() {
+    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
+    let mut words = WATERFALL_JOINED_WAVE32.to_vec();
+    let other = words.iter().position(|&w| w == 0xFA00_0020).unwrap();
+    words[other] = 0xFA00_0000;
+    let shader = build_expected(&words, false, 0);
+    let results = sampled(&shader);
+    assert!(results.iter().any(|(label, _)| *label == "warp"), "WARP required");
+    for (label, red) in results {
+        assert_eq!(red, vec![1.0; 32], "{label}");
+    }
+    println!("DR16_FIXED_PHI_EXACT lanes=32 nonuniform=0");
 }
 
 #[test]
