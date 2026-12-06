@@ -21750,6 +21750,7 @@ mod tests {
         let host=Host::new(true).expect("WARP");
         let mut validator=super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let flag_mode=std::env::var("PRC_ABI_MODE").ok();
         let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
         if let Some(dir)=&out{std::fs::create_dir_all(dir).unwrap();}
         const LANES:u32=32;
@@ -21829,10 +21830,12 @@ mod tests {
                 };
                 validator.validate(&mut shader.dxil).unwrap();
                 if let Some(dir)=&out{
+                    if flag_mode.is_none() || mode==1 {
                     let offset=if control{fields-16}else{fields};
-                    let stem=format!("{family}-{offset}-{mode}");
+                    let stem=format!("{family}-{offset}-{}",flag_mode.as_deref().map(str::to_owned).unwrap_or_else(||mode.to_string()));
                     std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
                     std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+                    }
                 }
                 let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
                 let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
@@ -21846,6 +21849,7 @@ mod tests {
                         _=>panic!("unexpected visibility root {u:?}"),
                     };
                 }
+                let mut elapsed=0u64;
                 for (seed,iterations) in [(0x1234_5678u32,3u32),(0xcafe_babe,5)]{
                     if control{
                         for u in &shader.user_data{
@@ -21877,8 +21881,11 @@ mod tests {
                     for i in 0..SOURCES{
                         views[(first_view+i) as usize]=View::Buffer{data:&data[i as usize],stride:Stride::Raw};
                     }
-                    let got=host.dispatch(&root,&pso,&Dispatch{
-                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let dispatch=Dispatch{roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]};
+                    let measure=flag_mode.is_some()&&mode==1;
+                    let warm=if measure{Some(host.dispatch(&root,&pso,&dispatch).unwrap())}else{None};
+                    let (got,ns)=host.dispatch_measured(&root,&pso,&dispatch,measure).unwrap();
+                    if let Some(warm)=warm{assert_eq!(warm,got);assert!(ns>0);elapsed+=ns;}
                     let mut expected=vec![0u32;(LANES*out_words) as usize];
                     for lane in 0..LANES{
                         for field in 0..fields{
@@ -21895,6 +21902,7 @@ mod tests {
                     }
                     assert_eq!(got,vec![expected],"fields={fields} mode={mode} seed={seed}");
                 }
+                if let Some(flag)=&flag_mode{if mode==1{println!("PRC_ABI_TIMED family=entry fields={fields} mode={flag} block={} gpu_ns={elapsed} oracle=exact",std::env::var("PRC_ABI_BLOCK").unwrap());}}
                 if control {
                     println!("DR14_CONTROL_FLOW_EXACT fields={fields} mode={mode} lanes={LANES} iterations=3,5 resources={SOURCES}");
                 }else{
@@ -22113,8 +22121,11 @@ mod tests {
             .filter(|u|u.root==RootType::Other(super::super::USER_NATIVE_TEXTURE_SRV))
             .map(|u|u.dword).collect();
         bindings.sort_unstable();
-        assert_eq!(bindings,[0,8]);
-        assert_eq!(native.record_places,(0,0));
+        let flag_mode=std::env::var("PRC_ABI_MODE").ok();
+        if flag_mode.as_deref()!=Some("0"){
+            assert_eq!(bindings,[0,8]);
+            assert_eq!(native.record_places,(0,0));
+        }
         for (mode,lowered) in [base,native].into_iter().enumerate(){
             let mut shader=HostShader{
                 stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
@@ -22123,6 +22134,7 @@ mod tests {
                 root_indexed_views:vec![],half_views:lowered.half_views,
             };
             validator.validate(&mut shader.dxil).unwrap();
+            if mode==1{if let (Some(flag),Some(dir))=(&flag_mode,std::env::var_os("VICTORY_NATIVE_ABI_EXPORT")){let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();let stem=format!("abi-texture-pair-0-{flag}");std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();}}
             let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
             let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
             let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
@@ -22135,6 +22147,7 @@ mod tests {
                     _=>panic!("unexpected pair root {u:?}"),
                 };
             }
+            let mut elapsed=0u64;
             for (a,b) in [(0.25f32,17.0f32),(-3.0f32,0.5f32)]{
                 let mut records=vec![0u32;24];
                 // Synthetic carried places with distinct keys/slots.
@@ -22152,10 +22165,14 @@ mod tests {
                 views[slot2 as usize]=View::Texture(1,1,&p1);
                 views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(2);
                 views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
-                let got=host.dispatch(&root,&pso,&Dispatch{
-                    roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                let dispatch=Dispatch{roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]};
+                let measure=flag_mode.is_some()&&mode==1;
+                let warm=if measure{Some(host.dispatch(&root,&pso,&dispatch).unwrap())}else{None};
+                let (got,ns)=host.dispatch_measured(&root,&pso,&dispatch,measure).unwrap();
+                if let Some(warm)=warm{assert_eq!(warm,got);assert!(ns>0);elapsed+=ns;}
                 assert_eq!(got,vec![vec![a.to_bits(),b.to_bits()]]);
             }
+            if let Some(flag)=&flag_mode{if mode==1{println!("PRC_ABI_TIMED family=pair fields=2 mode={flag} block={} gpu_ns={elapsed} oracle=exact bindings={}",std::env::var("PRC_ABI_BLOCK").unwrap(),bindings.len());}}
             println!("DR14_TEXTURE_PAIR_EXACT mode={mode} bindings=2");
         }
         CARRY_PLACES_HERE.set(None);CARRY_RANGES_HERE.set(None);RECORDS_HERE.set(None);

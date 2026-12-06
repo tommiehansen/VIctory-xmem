@@ -1,7 +1,7 @@
 name: Native resource ABI final AMD ISA (compile only)
 on:
   push:
-    branches: ['btd/dr12-native-resource-20261206']
+    branches: ['prc/dr14-native-flags-qualification-20261206']
     paths:
       - 'crates/victory-shader/**'
       - 'tools/offline-aco/**'
@@ -23,9 +23,17 @@ jobs:
         run: |
           set -euo pipefail
           export VICTORY_NATIVE_ABI_EXPORT="$(cygpath -w "$PWD/abi-export")"
-          cargo test --locked -p victory-shader --lib native_visibility_control_flow_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
-          test "$(grep -c DR14_CONTROL_FLOW_EXACT abi.log)" = 6
-          test "$(find abi-export -name '*.dxil' | wc -l)" = 6
+          for block in {0..7}; do
+            for pos in 0 1; do
+              mode=$(( (block+pos)%2 ))
+              PRC_ABI_BLOCK="$block" PRC_ABI_MODE="$mode" VICTORY_NATIVE_ENTRY_HANDLES="$mode" VICTORY_NATIVE_TEXTURE_PAIR=0 cargo test --locked -p victory-shader --lib native_visibility_control_flow_exact -- --ignored --nocapture --test-threads=1 | tee -a abi.log
+              PRC_ABI_BLOCK="$block" PRC_ABI_MODE="$mode" VICTORY_NATIVE_ENTRY_HANDLES=0 VICTORY_NATIVE_TEXTURE_PAIR="$mode" cargo test --locked -p victory-shader --lib native_texture_pair_exact -- --ignored --nocapture --test-threads=1 | tee -a abi.log
+            done
+          done
+          test "$(grep -c DR14_CONTROL_FLOW_EXACT abi.log)" = 96
+          test "$(grep -c DR14_TEXTURE_PAIR_EXACT abi.log)" = 32
+          test "$(grep -c PRC_ABI_TIMED abi.log)" = 64
+          test "$(find abi-export -name '*.dxil' | wc -l)" = 8
       - uses: actions/upload-artifact@v4
         with:
           name: abi-compile-export
@@ -57,6 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(find position-input/new -name 'abi-visibility-control-*.dxil' | wc -l)" = 6
+          test "$(find position-input/new -name 'abi-texture-pair-*.dxil' | wc -l)" = 2
           git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
@@ -125,7 +134,7 @@ jobs:
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
       - name: Compile matched native resource ABI variants through SPIR-V and ACO
-        run: bash tools/offline-aco/run-native-abi.sh abi-visibility-control
+        run: PRC_ABI_FLAG_QUALIFY=1 bash tools/prc-native-flags.sh abi-visibility-control abi-texture-pair
       - uses: actions/upload-artifact@v4
         if: always()
         with:
