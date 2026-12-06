@@ -3392,13 +3392,21 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
         return None;
     }
     let r = resource(this);
-    (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+    if r.desc.dimension!=BUFFER{return None;}
+    #[cfg(windows)]
+    if let Backing::Piece{address,view}=&r.backing{
+        let current=crate::semantic_observer::piece_view(*address,usize::try_from(r.desc.width).ok()?)?;
+        if current.gpu_owned || !current.same_view(view){return None;}
+        return Some((current.system as *mut u8,r.desc.width));
+    }
+    Some((r.data(),r.desc.width))
 }
 
 #[cfg(windows)]
 pub(crate) fn buffer_gpu_extent(this:This)->Option<(u64,u64)> {
-    let (_,len)=buffer_bytes(this)?;
-    Some((gpu_address(this),len))
+    if this.is_null(){return None;}
+    let r=resource(this);
+    (r.desc.dimension==BUFFER).then(||(gpu_address(this),r.desc.width))
 }
 
 impl Resource {
@@ -4115,6 +4123,12 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        #[cfg(windows)]
+        if matches!(&resource(this).backing,Backing::Piece{..}){
+            let Some((data,_))=buffer_bytes(this)else{return E_INVALIDARG;};
+            unsafe{out.write(data);}
+            return S_OK;
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
     }

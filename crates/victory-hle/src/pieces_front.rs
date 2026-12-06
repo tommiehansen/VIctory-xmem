@@ -118,6 +118,9 @@ pub fn lock(original:Four,record:u64,b:u64,c:u64,d:u64)->u64{
         if resource==0{return original(record,b,c,d);}
         let gpu=get::<u64>(resource+0x38);
         if !victory_gpu::semantic_observer::holds_piece(gpu,1){return original(record,b,c,d);}
+        // CPU readback/lock handoff for GPU-written Pieces is not yet
+        // established. Do not expose their stale system copy.
+        if !victory_gpu::semantic_observer::piece_cpu_current(gpu,1){return 0;}
         u64::from(lock_resource(record as usize))
     }
 }

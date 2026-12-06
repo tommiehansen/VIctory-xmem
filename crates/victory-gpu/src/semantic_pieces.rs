@@ -319,6 +319,7 @@ pub(crate) mod native {
         pub(crate) system:usize,
         pub(crate) len:usize,
         pub(crate) read_only:bool,
+        pub(crate) gpu_owned:bool,
     }
     impl View {
         pub(crate) fn same_view(&self,other:&Self)->bool {
@@ -464,6 +465,24 @@ pub(crate) mod native {
             Some(Pending(Binding{piece,buffer:slot.buffer.clone()}))
         }
 
+        // Reference pieces::gpu_written: a shader write makes the
+        // existing DEFAULT placement GPU-authoritative. The registry and
+        // its placement index change together, without allocating again.
+        pub(crate) fn writer_version(&self,registry:&Registry,address:u64,len:usize)->Option<Version>{
+            let piece=self.book.lookup_ref(registry,address,len)?;
+            if self.slots[&piece.slot].mapped.is_some(){return None;}
+            let version=self.book.live.get(&piece.address)?.version;
+            matches!(version.owner,Ownership::Immutable|Ownership::GpuMutable).then_some(version)
+        }
+
+        pub(crate) fn declare_writer(&mut self,old:Version,next:Version)->bool{
+            if old.object!=next.object || old.span!=next.span || old.lifetime!=next.lifetime ||
+                next.owner!=Ownership::GpuMutable{return false;}
+            let Some(address)=self.existing_default(old)else{return false;};
+            self.book.live.get_mut(&address).expect("live default").version=next;
+            true
+        }
+
         pub(crate) fn existing_default(&self,version:Version)->Option<u64>{
             self.book.objects.get(&version.object)?.iter().find_map(|address|{
                 let p=self.book.live.get(address)?;
@@ -522,7 +541,7 @@ pub(crate) mod native {
             fresh:Option<crate::host::send::EventStaging>)->bool{
             let Some(address)=self.existing_default(old)else{return false;};
             if old.object!=next.object || old.span!=next.span || old.lifetime!=next.lifetime
-                || next.owner!=Ownership::Immutable || !old.span.contains(span){return false;}
+                || next.owner!=old.owner || !matches!(old.owner,Ownership::Immutable|Ownership::GpuMutable) || !old.span.contains(span){return false;}
             let len=span.len();
             let Some(bytes)=self.upload_bytes.checked_add(len).filter(|&n|n<=crate::semantic_heap::MAX_PENDING)else{return false;};
             let Some(source)=self.capture(span.start(),len,fresh)else{return false;};
@@ -630,7 +649,7 @@ pub(crate) mod native {
             let relative=usize::try_from(address.checked_sub(piece.address)?).ok()?;
             Some(View{binding:Binding::new(piece,&slot.buffer),offset,
                 gpu:slot.gpu.checked_add(offset)?,system:piece.version.span.start().checked_add(relative)?,
-                len,read_only:slot.mapped.is_some()})
+                len,read_only:slot.mapped.is_some(),gpu_owned:self.book.live.get(&piece.address)?.version.owner==Ownership::GpuMutable})
         }
 
         pub(crate) fn maintain(&mut self,host:&Host) {

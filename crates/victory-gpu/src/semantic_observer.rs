@@ -325,7 +325,21 @@ pub(crate) fn piece_tail(address:u64)->Option<crate::semantic_pieces::native::Vi
 #[cfg(windows)]
 pub(crate) fn piece_readable(address:u64,len:usize)->Option<u64>{
     if !piece_overlaps(address,len.max(1)){return Some(address);}
-    Some(piece_view(address,len.max(1))?.system as u64)
+    let view=piece_view(address,len.max(1))?;
+    (!view.gpu_owned).then_some(view.system as u64)
+}
+
+#[cfg(windows)]
+pub(crate) fn declare_piece_writer(address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
+    if !pieces_open(){return None;}
+    let mut result=None;
+    with_registry(|r|result=r.declare_piece_writer(address,len));
+    result
+}
+
+#[cfg(windows)]
+pub fn piece_cpu_current(address:u64,len:usize)->bool{
+    piece_view(address,len.max(1)).is_some_and(|view|!view.gpu_owned)
 }
 
 #[cfg(windows)]

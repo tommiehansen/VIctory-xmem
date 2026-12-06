@@ -76,6 +76,7 @@ struct WriteWindow {
     lifetime: u64,
     generation: u64,
     span: Option<Span>,
+    prior_owner:Ownership,
 }
 
 #[derive(Default)]
@@ -289,7 +290,7 @@ impl Registry {
         }
         // Generation zero is an observed but unqualified open. A later
         // close cannot silently turn it into a valid write window.
-        self.locks.insert(lock,WriteWindow{object,lifetime:0,generation:0,span});
+        self.locks.insert(lock,WriteWindow{object,lifetime:0,generation:0,span,prior_owner:Ownership::Legacy});
         let Some(span)=span else {self.invalidate_object(object);return;};
         let Some(key)=self.key(object) else {self.invalidate(span);return;};
         let a=self.allocations[&key];
@@ -308,12 +309,13 @@ impl Registry {
         if !preserve && let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
         // A known DEFAULT placement stays reserved, but its old version
         // cannot be looked up while the title's CPU write is open.
+        let prior_owner=a.version.owner;
         let generation=self.next();
         let a=self.allocations.get_mut(&key).expect("live allocation");
         a.version.generation=generation;
         a.version.owner=Ownership::CpuMutable;
         a.open_writes=1;
-        self.locks.insert(lock,WriteWindow{object,lifetime:a.version.lifetime,generation,span:Some(span)});
+        self.locks.insert(lock,WriteWindow{object,lifetime:a.version.lifetime,generation,span:Some(span),prior_owner});
     }
 
     pub fn lock_close(&mut self,lock:usize,object:usize,span:Span) {
@@ -347,7 +349,7 @@ impl Registry {
         let generation=self.next();
         let a=self.allocations.get_mut(&key.expect("validated lock identity")).expect("live allocation");
         a.open_writes=0;
-        a.version.owner=Ownership::Immutable;
+        a.version.owner=if window.prior_owner==Ownership::GpuMutable{Ownership::GpuMutable}else{Ownership::Immutable};
         a.version.generation=generation;
     }
 
@@ -375,7 +377,7 @@ impl Registry {
         if needs && arena.is_none(){return Some(false);}
         self.lock_close_fields(lock,old.object,Some(span),2);
         let next=self.version(old.object)?;
-        if next.owner!=Ownership::Immutable || next.lifetime!=old.lifetime{return None;}
+        if next.owner!=old.owner || next.lifetime!=old.lifetime{return None;}
         if !self.pieces.as_mut()?.queue_fill(old,next,span,arena){return None;}
         Some(true)
     }
@@ -420,6 +422,18 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn declare_piece_writer(&mut self,address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
+        let old=self.pieces.as_ref()?.writer_version(self,address,len)?;
+        if old.owner==Ownership::GpuMutable{return self.piece_view(address,len);}
+        let key=self.key(old.object)?;
+        if self.allocations[&key].open_writes!=0{return None;}
+        let next=Version{owner:Ownership::GpuMutable,generation:self.next(),..old};
+        if !self.pieces.as_mut()?.declare_writer(old,next){return None;}
+        self.allocations.get_mut(&key)?.version=next;
+        self.piece_view(address,len)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn piece_upload_needs_staging(&self,version:Version)->Option<bool>{
         if !self.current(version) || version.owner!=Ownership::Immutable{return None;}
         let book=self.pieces.as_ref()?;
@@ -439,7 +453,7 @@ impl Registry {
         let Some(book)=self.pieces.as_ref()else{return Vec::new();};
         self.overlapping(span).into_iter().filter_map(|key|{
             let v=self.allocations[&key].version;
-            if v.owner!=Ownership::Immutable || book.existing_default(v).is_none(){return None;}
+            if !matches!(v.owner,Ownership::Immutable|Ownership::GpuMutable) || book.existing_default(v).is_none(){return None;}
             let a=span.start().max(v.span.start());let b=span.end().min(v.span.end());
             Some((v,Span::new(a,b-a)?))
         }).collect()
@@ -454,7 +468,7 @@ impl Registry {
 
     #[cfg(windows)]
     pub(crate) fn queue_piece_fill(&mut self,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
-        if !self.current(old) || old.owner!=Ownership::Immutable{return false;}
+        if !self.current(old) || !matches!(old.owner,Ownership::Immutable|Ownership::GpuMutable){return false;}
         let Some(key)=self.key(old.object)else{return false;};
         if self.allocations[&key].open_writes!=0{return false;}
         let next=Version{generation:self.next(),..old};
