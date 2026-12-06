@@ -21192,6 +21192,97 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict wide scalar full-span WARP execution"]
+    fn full_span_smem_exact() {
+        use super::super::{HostShader,TEST_FULL_SPAN_SMEM};
+        use super::super::shader::{RECORDS_HERE,CARRY_RANGES_HERE,RECORD_TAG,RECORDS_SPACE,record_range_words};
+        use super::super::host::{Host,Root,Dispatch,View,Stride};
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).expect("DXIL validator");
+        let export=std::env::var_os("VICTORY_FULL_SPAN_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&export {std::fs::create_dir_all(dir).unwrap();}
+        const REC:u32=8;
+        let values:Vec<u32>=(0..32u32).map(|i|i.wrapping_mul(65599)^0x12345678).collect();
+        let mut rows=0;
+        for wave64 in [false,true] {
+            for count in [4u32,8,16] {
+            for offset in [0u32,8,24,64] {
+                let mut words=vec![
+                    0xBE820300,0xBE830380,
+                    0xF4080201,0xFA000000,
+                    0xF4080401,0xFA000040,
+                    0xBF8CC07F,
+                    0xF4280504+((count.ilog2()-2)<<18),0xFA000000|offset,
+                    0xBF8CC07F,
+                ];
+                for i in 0..count {
+                    words.extend([0x7E040214+i,0xE0700000+4*i,0x80040200]);
+                }
+                words.push(0xBF810000);
+                let mut shaders=Vec::new();
+                for on in [false,true] {
+                    let (layout,mut used)=texture_and_uav_tables();
+                    used[0].kind=ResourceType::Cbv;
+                    used[0].dwords=4;
+                    used.remove(1);
+                    RECORDS_HERE.set(Some(REC));
+                    CARRY_RANGES_HERE.set(Some(true));
+                    TEST_FULL_SPAN_SMEM.set(Some(on));
+                    let l=lower_wave(&words,layout,used,wave64).unwrap();
+                    RECORDS_HERE.set(None);CARRY_RANGES_HERE.set(None);
+                    TEST_FULL_SPAN_SMEM.set(None);
+                    let mut shader=HostShader{
+                        stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+                        static_samplers:Vec::new(),root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
+                        root_uavs:l.root_uavs,root_indexed_views:Vec::new(),half_views:l.half_views,
+                    };
+                    validator.validate(&mut shader.dxil).unwrap();
+                    if let Some(dir)=&export {std::fs::write(dir.join(format!("w{}-count{count}-off{offset}-{}.dxil",if wave64{64}else{32},u8::from(on))),&shader.dxil).unwrap();}
+                    shaders.push(shader);
+                }
+                assert_ne!(shaders[0].dxil,shaders[1].dxil);
+                let pipelines=shaders.iter().map(|s|host.compute_pipeline(s).unwrap()).collect::<Vec<_>>();
+                for len in [4u32,16,32,64,128] {
+                    {
+                        let first=RECORDS_SPACE+128;
+                        let second=(1<<30)|(len<<15);
+                        let mut memory=vec![0u32;64];
+                        memory[..4].copy_from_slice(&[RECORD_TAG,first,second,0]);
+                        // Output is a carried record in the second 2GiB chunk.
+                        let (tail,high)=record_range_words(7,1,u64::from(RECORDS_SPACE)+(1u64<<31),count*4);
+                        memory[16..20].copy_from_slice(&[RECORD_TAG,7,1,high]);
+                        memory[20..24].copy_from_slice(&tail);
+                        memory[32..64].copy_from_slice(&values);
+                        let views:Vec<_>=(0..REC+64+2).map(|i|match i{
+                            REC=>View::Buffer{data:&memory,stride:Stride::Raw},
+                            i if i==REC+64+1=>View::RawUav(count),
+                            _=>View::NullTexture,
+                        }).collect();
+                        let expected:Vec<_>=(0..count).map(|i| {
+                            let at=offset+4*i;
+                            if at+4<=len{values[at as usize/4]}else{0}
+                        }).collect();
+                        for (mode,shader) in shaders.iter().enumerate() {
+                            let (root,pso)=&pipelines[mode];
+                            let ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                            let start=std::time::Instant::now();
+                            let got=host.dispatch(root,pso,&Dispatch{roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                            assert_eq!(got[0],expected,"wave64={wave64} offset={offset} len={len} count={count} mode={mode}");
+                            println!("FULL_SPAN_SMEM_EXACT wave64={wave64} offset={offset} len={len} shape={shape} mode={mode} ns={}",start.elapsed().as_nanos());
+                            rows+=1;
+                        }
+                    }
+                }
+            }
+        }
+        }
+        assert_eq!(rows,240);
+    }
+
     /// A typed buffer hashes its key's places at any `VICTORY_RECORD_PLACES` level with
     /// `VICTORY_RECORD_RANGES`: its record carries its range where the places would be.
     #[test]
