@@ -999,6 +999,8 @@ fn dropped(pipeline: usize) {
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn dispatched() -> u64 {
+    #[cfg(all(feature="diagnostics",feature="direct-vulkan",target_pointer_width="64"))]
+    crate::probe::vk_census_flush();
     DISPATCHED.load(Ordering::Relaxed)
 }
 
@@ -4514,13 +4516,41 @@ impl State {
     #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
     fn direct_vk_dispatch(&mut self,list:&HostList,p:&HostPipeline,groups:[u32;3],flags:u32)->Option<bool>{
         use crate::host::vulkan::{Binding,title_enabled};
-        if !title_enabled(){return None;}
         let stage=p.stages.first()?;
+        let note=|reason:&'static str|{
+            #[cfg(feature="diagnostics")]
+            crate::probe::vk_census_note(&stage.shader.hash,reason);
+            #[cfg(not(feature="diagnostics"))]
+            let _=reason;
+        };
+        if !title_enabled(){
+            #[cfg(feature="diagnostics")]
+            if crate::probe::vk_census_enabled(){
+                note(if groups.iter().all(|&n|n>0&&n<=65535)
+                    && self.direct_vk_inputs(p,flags).is_some(){
+                    "baseline_raw_eligible"
+                }else{"baseline_raw_rejected"});
+            }
+            return None;
+        }
         let t=stage.translated();
-        let pack=stage.shader.vk_title(&t.host.dxil)?;
-        let (root,inputs)=self.direct_vk_inputs(p,flags)?;
+        let Some(pack)=stage.shader.vk_title(&t.host.dxil) else{
+            #[cfg(feature="diagnostics")]
+            if crate::probe::vk_census_enabled(){
+                note(if groups.iter().all(|&n|n>0&&n<=65535)
+                    && self.direct_vk_inputs(p,flags).is_some(){
+                    "eligible_pack_missing"
+                }else{"raw_rejected"});
+            }
+            return None;
+        };
+        let Some((root,inputs))=self.direct_vk_inputs(p,flags) else{
+            note("raw_rejected");return None;
+        };
         let spans:Vec<_>=inputs.iter().map(|&(w,s,_,bytes,_)|(w,s,bytes)).collect();
-        let plan=pack.select(groups,&root,&t.host.root_srvs,&t.host.root_uavs,&spans)?;
+        let Some(plan)=pack.select(groups,&root,&t.host.root_srvs,&t.host.root_uavs,&spans) else{
+            note("variant_mismatch");return None;
+        };
         let mut bindings=Vec::with_capacity(inputs.len());
         for &(write,slot,bytes) in &plan.bindings {
             let &(_,_,address,_,s)=inputs.iter().find(|&&(w,sl,_,n,_)|w==write&&sl==slot&&n==bytes)?;
@@ -4538,6 +4568,7 @@ impl State {
             Ok(true)=>{
                 // BeginVkCommandBufferInterop invalidates host state.
                 self.replay(list);
+                note("recorded");
                 #[cfg(feature="diagnostics")]
                 { static LOG:AtomicU64=AtomicU64::new(0);
                   if LOG.fetch_add(1,Ordering::Relaxed)<64 {
@@ -4546,7 +4577,7 @@ impl State {
                 }
                 Some(true)
             },
-            Ok(false)=>Some(false), // all failures before Begin leave baseline bound
+            Ok(false)=>{note("interop_refused");Some(false)}, // before Begin, baseline still bound
             Err(e)=>crate::host::fail(format_args!("direct Vulkan title dispatch interop failed after begin ({e:?})")),
         }
     }
