@@ -1,7 +1,7 @@
 name: Native resource ABI final AMD ISA (compile only)
 on:
   push:
-    branches: ['prc/dr14-wide-page-timing-20261206']
+    branches: ['prc/dr14-triangle-dataflow-qualification-20261206']
     paths:
       - 'crates/victory-shader/**'
       - 'tools/offline-aco/**'
@@ -26,14 +26,18 @@ jobs:
           for block in {0..7}; do
             for pos in 0 1; do
               mode=$(( (block+pos)%2 ))
-              VICTORY_BVH_REUSE_WIDE_PAGE="$mode" PRC_ABI_BLOCK="$block" cargo test --locked -p victory-shader --lib prc_wide_page_directory_exact -- --nocapture --test-threads=1 | tee -a abi.log
+              VICTORY_BVH_REUSE_WIDE_PAGE=0 VICTORY_BVH_TRIANGLE_VERTEX_STREAM="$mode" PRC_ABI_BLOCK="$block" cargo test --locked -p victory-shader --lib prc_triangle_directory_exact -- --nocapture --test-threads=1 | tee -a abi.log
             done
           done
           test "$(grep -c 'PRC_WIDE_PAGE_DIRECTORY missing=' abi.log)" = 48
           grep 'PRC_WIDE_PAGE_DIRECTORY missing=' abi.log | sed 's/.*PRC_WIDE_PAGE_DIRECTORY/PRC_WIDE_PAGE_DIRECTORY/' | sort | uniq -c > oracle-counts.log
           test "$(wc -l < oracle-counts.log)" = 3
-          test "$(grep -c PRC_WIDE_TIMED abi.log)" = 16
+          test "$(grep -c PRC_TRIANGLE_TIMED abi.log)" = 16
           test "$(find abi-export -name '*.dxil' | wc -l)" = 2
+          for mode in 0 1; do
+            VICTORY_BVH_REUSE_WIDE_PAGE=0 VICTORY_BVH_TRIANGLE_VERTEX_STREAM="$mode" cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee reference-$mode.log
+            grep -q '4 passed; 0 failed' reference-$mode.log
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: abi-compile-export
@@ -64,7 +68,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find position-input/new -name 'abi-bvh-wide-page-*.dxil' | wc -l)" = 2
+          test "$(find position-input/new -name 'abi-bvh-triangle-*.dxil' | wc -l)" = 2
           git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
@@ -133,7 +137,7 @@ jobs:
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
       - name: Compile matched native resource ABI variants through SPIR-V and ACO
-        run: PRC_ABI_FLAG_QUALIFY=1 bash tools/prc-native-flags.sh abi-bvh-wide-page
+        run: PRC_ABI_FLAG_QUALIFY=1 bash tools/prc-native-flags.sh abi-bvh-triangle
       - uses: actions/upload-artifact@v4
         if: always()
         with:

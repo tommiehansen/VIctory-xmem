@@ -18,7 +18,7 @@ if [[ "$family" == abi-wide* ]]; then offsets=(0 12 16);
 elif [[ "$family" == abi-cbv || "$family" == abi-dynamic-cbv ]]; then offsets=(0 4 12 16);
 elif [[ "$family" == abi-visibility ]]; then offsets=(8 12 16);
 elif [[ "$family" == abi-visibility-pressure ]]; then offsets=(20 24 28);
-elif [[ "$family" == abi-texture-pair || "$family" == abi-dynamic-texture || "$family" == abi-bvh-wide-page ]]; then offsets=(0);
+elif [[ "$family" == abi-texture-pair || "$family" == abi-dynamic-texture || "$family" == abi-bvh-wide-page || "$family" == abi-bvh-triangle ]]; then offsets=(0);
 else offsets=(0 4 8); fi
 expected=$((expected + ${#offsets[@]} * ${#modes[@]} * 6))
 for offset in "${offsets[@]}"; do
