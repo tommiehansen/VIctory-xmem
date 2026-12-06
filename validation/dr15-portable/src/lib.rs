@@ -29,3 +29,6 @@ mod semantic_ranges;
 
 #[path = "../../../crates/victory-gpu/src/semantic_heap.rs"]
 mod semantic_heap;
+
+#[path = "../../../crates/victory-gpu/src/semantic_pager.rs"]
+mod semantic_pager;
