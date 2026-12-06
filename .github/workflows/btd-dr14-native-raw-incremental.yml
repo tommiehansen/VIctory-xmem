@@ -13,6 +13,15 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib native_raw_batch_independent_indices_and_chunk_bounds -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_stage_binding_preserves_independent_dynamic_proofs -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+      - name: Real descriptor publication and changing independent resource sets
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_NATIVE_ABI_CACHE: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee cache.log
+          test "$(grep -c DR14_RAW_INCREMENTAL_EXACT cache.log)" -eq 2
       - name: Exact translated vector raw shader regression
         shell: bash
         env:
