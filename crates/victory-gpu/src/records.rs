@@ -588,9 +588,8 @@ mod native_record_tests {
                 let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
                 for (pos, reuse) in order.into_iter().enumerate() {
                     let list = host.new_list().expect("recording");
-                    let mut uncached = Vec::new();
-                    let mut indices = std::collections::HashSet::new();
-                    let mut first = None;
+                    let mut uncached = Vec::with_capacity(128);
+                    let mut indices = [0; 128];
                     let begin = std::time::Instant::now();
                     let mut cold_ns = 0;
                     for op in 0..128 {
@@ -605,19 +604,18 @@ mod native_record_tests {
                         };
                         if op == 0 {
                             cold_ns = begin.elapsed().as_nanos();
-                            first = Some(index);
                         }
-                        indices.insert(index);
-                        if reuse { assert_eq!(Some(index), first); }
+                        indices[op] = index;
                     }
                     let prepare_ns = begin.elapsed().as_nanos();
-                    assert_eq!(indices.len(), if reuse {1} else {128});
+                    let unique = indices.into_iter().collect::<std::collections::HashSet<_>>().len();
+                    assert_eq!(unique, if reuse {1} else {128});
                     let retire = std::time::Instant::now();
                     drop(uncached);
                     drop(list);
                     let retire_ns = retire.elapsed().as_nanos();
                     println!("DR12_ABI_PREPARED count={count} block={block} pos={pos} cache={} operations=128 allocations={} cold_ns={cold_ns} prepare_ns={prepare_ns} retire_ns={retire_ns}",
-                        u32::from(reuse), indices.len());
+                        u32::from(reuse), unique);
                 }
             }
         }
