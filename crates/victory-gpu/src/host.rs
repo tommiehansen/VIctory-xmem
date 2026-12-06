@@ -6297,33 +6297,43 @@ impl HostList {
     /// itself rather than allocate and read the same bytes again.
     pub(crate) fn texture_upload_fill(&self, host: &Host, src: *const u8, size: u64)
         -> Option<(ID3D12Resource, u64)> {
-        let len = usize::try_from(size).ok()?;
-        {
-            let d = self.deferred();
-            if !d.cpu_landing() && !d.direct_texture_readback
-                && let Some(cursor) = &d.texture_upload_cursor
-                && let Some(at) = adjacent_texture_fill(cursor, d.copies.last(), src as usize, len)
-                && let Some(buffer) = d.uploads.get(cursor.index) {
-                return Some((buffer.clone(), at));
-            }
-        }
-        let (buffer, at, dst) = self.texture_upload(host, size)?;
-        self.defer_fill(dst, src, len);
-        Some((buffer, at))
+        self.texture_upload_inner(host, size, Some(src)).map(|(buffer, at, _)| (buffer, at))
     }
 
     pub(crate) fn texture_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.texture_upload_inner(host, size, None)
+    }
+
+    fn texture_upload_inner(&self, host: &Host, size: u64, source: Option<*const u8>)
+        -> Option<(ID3D12Resource, u64, *mut u8)> {
         const MAX: u64 = 4 << 20;
+        let len = usize::try_from(size).ok()?;
+        let dedicated = || {
+            let (buffer, data) = self.upload(host, size)?;
+            if let Some(src) = source { self.defer_fill(data, src, len); }
+            Some((buffer, 0, data))
+        };
         if size == 0 || size > MAX {
-            return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
+            return dedicated();
         }
         let mut d = self.deferred();
+        // Reuse and allocation use the same lock, so a cold miss adds no
+        // lock acquisition to the original allocation/fill sequence.
+        if let Some(src) = source
+            && !d.cpu_landing() && !d.direct_texture_readback
+            && let Some(cursor) = &d.texture_upload_cursor
+            && let Some(at) = adjacent_texture_fill(cursor, d.copies.last(), src as usize, len)
+            && let Some(buffer) = d.uploads.get(cursor.index) {
+            return Some((buffer.clone(), at, (cursor.data as *mut u8).wrapping_add(at as usize)));
+        }
         if let Some(cursor) = d.texture_upload_cursor.as_mut() {
             if let Some(at) = texture_upload_offset(cursor.used, cursor.capacity, size) {
                 cursor.used = at + size;
                 let (index, data) = (cursor.index, cursor.data);
                 let buffer = d.uploads.get(index)?.clone();
-                return Some((buffer, at, (data as *mut u8).wrapping_add(at as usize)));
+                let dst = (data as *mut u8).wrapping_add(at as usize);
+                if let Some(src) = source { d.copies.push(Step::Fill(dst as usize, src as usize, len)); }
+                return Some((buffer, at, dst));
             }
         }
         // Committed buffers are allocation-granular at 64 KiB. Reuse
@@ -6331,13 +6341,14 @@ impl HostList {
         let capacity = size.next_multiple_of(64 << 10);
         drop(d);
         let Some((buffer, data)) = host.shared_buffer(capacity) else {
-            return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
+            return dedicated();
         };
         name(&buffer, || format!("list texture upload {capacity:#x}"));
         let mut d = self.deferred();
         let index = d.uploads.len();
         d.hold_upload(buffer.clone(), capacity);
         d.texture_upload_cursor = Some(TextureUploadCursor { index, data: data as usize, used: size, capacity });
+        if let Some(src) = source { d.copies.push(Step::Fill(data as usize, src as usize, len)); }
         Some((buffer, 0, data))
     }
 
