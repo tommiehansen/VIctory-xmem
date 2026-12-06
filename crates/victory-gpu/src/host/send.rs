@@ -369,11 +369,14 @@ pub(super) fn take(
     host: &Host,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Own> {
-    let began = crate::clock::Instant::now();
-    pass(host)?;
     static PACK:OnceLock<bool>=OnceLock::new();
-    let pack=*PACK.get_or_init(||std::env::var("VICTORY_SEND_PACKED_RUNS").as_deref()==Ok("1"))
-        && scatter_pass(host,true).is_some();
+    take_with_policy(host,dirty,*PACK.get_or_init(||std::env::var("VICTORY_SEND_PACKED_RUNS").as_deref()==Ok("1")))
+}
+
+fn take_with_policy(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)],pack:bool)->Option<Own>{
+    let began=crate::clock::Instant::now();
+    pass(host)?;
+    let pack=pack&&scatter_pass(host,true).is_some();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -455,8 +458,8 @@ pub(super) fn take(
         }
     };
     crate::jobs::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[0].fetch_add(copies.iter().flat_map(|c|&c.runs).map(|r|r.2 as u64).sum(),Ordering::Relaxed);
+    STATS[1].fetch_add(copies.iter().map(|c|c.runs.len() as u64).sum(),Ordering::Relaxed);
     STATS[2].fetch_add(
         dirty.iter().zip(&copies).map(|((_,ranges),c)|if c.packed{
             ranges.iter().filter(|r|short(r)).map(|&(a,b)|((b-a)/4) as u64).sum()
@@ -539,6 +542,44 @@ mod tests {
         assert_eq!(packed_runs_fit(&[(0,4),(16,20)]),None);
         assert_eq!(packed_runs_fit(&[(0,16),(32,64)]),Some((2,48)));
         assert_eq!(packed_runs_fit(&[(0,256),(512,1024),(1025,1031)]),Some((1,256)));
+    }
+
+    #[test]
+    #[ignore="requires D3D12 host"]
+    fn packed_scatter_exact_gpu_replay(){
+        let host=crate::host::host().expect("WARP host");
+        let (initial,initial_data)=host.shared_buffer(4096).unwrap();
+        unsafe{std::ptr::write_bytes(initial_data,0x55,4096);}
+        let ranges=vec![(0,16),(32,64),(96,100),(128,384),(512,1024),(1025,1031)];
+        let mut expected=vec![0x55u8;4096];
+        let mut source=vec![0u8;4096];
+        for (i,b) in source.iter_mut().enumerate(){*b=(i*17+3) as u8;}
+        for &(a,b) in &ranges{expected[a..b].copy_from_slice(&source[a..b]);}
+        for packed in [false,true]{
+            let (shadow,staging)=Shadow::test_gpu_shadow(4096).unwrap();
+            let list=host.new_list().unwrap();
+            unsafe{
+                std::ptr::copy_nonoverlapping(source.as_ptr(),shadow.card_data() as *mut u8,4096);
+                list.list.CopyBufferRegion(&shadow.buffer,0,&initial,0,4096);
+            }
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            let dirty=vec![(shadow.clone(),ranges.clone())];
+            let own=take_with_policy(host,&dirty,packed).unwrap();
+            assert_eq!(own.copies[0].packed,packed);
+            unsafe{own.record(host,&list.list,&dirty);}
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            let (back,dst)=host.shared_buffer(4096).unwrap();
+            unsafe{list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,4096);}
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(unsafe{std::slice::from_raw_parts(dst,4096)},expected.as_slice());
+            drop((own,staging));
+        }
+        println!("PACKED_SCATTER_EXACT arms=2 bytes=4096");
     }
 
     fn sizes<T>(things: &[(T, u64)]) -> Vec<u64> {

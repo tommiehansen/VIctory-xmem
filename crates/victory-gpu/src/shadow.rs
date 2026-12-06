@@ -2095,6 +2095,14 @@ pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<A
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
+    pub(crate) fn test_gpu_shadow(len:u64)->Option<(Arc<Shadow>,ID3D12Resource)>{
+        let host=host()?;
+        let (staging,data)=host.shared_buffer(len)?;
+        let buffer=host.uav_buffer(len)?;
+        let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+        Some((Arc::new(Self::new(buffer,data,gpu,0,len)),staging))
+    }
+
     /// A copy at `data` of title memory `[start, start + len)` with two
     /// sides, as [`by_address`] makes them. It is never let go: there is no
     /// buffer to release.
