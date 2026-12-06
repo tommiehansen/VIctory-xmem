@@ -4547,6 +4547,8 @@ mod tests {
         assert!(!recordings[0].back().is_null());
         assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        // Observe the state after the queued guest submission, not before it.
+        crate::queue::before_sync();
 
         // Read the host texture back into a readback buffer.
         let readback_heap = D3D12_HEAP_PROPERTIES {
