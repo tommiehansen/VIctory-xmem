@@ -22212,6 +22212,87 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    #[ignore="uniform root-indexed texture selection and exact output"]
+    fn native_dynamic_texture_exact(){
+        use super::super::{HostShader,host::{Host,Dispatch,Root,View,Stride},
+            shader::{RECORDS_HERE,RECORDS_CHUNKS,RECORDS_SPACE,RECORD_TAG,
+                CARRY_RANGES_HERE,CARRY_PLACES_HERE,record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        RECORDS_HERE.set(Some(1));CARRY_RANGES_HERE.set(Some(true));CARRY_PLACES_HERE.set(Some(1));
+        let words=[
+            0xBE820300,0xBE830380,0xBE840301,0xBE850380,
+            0x8F06_8506, // root constant s6 << 5
+            0xF40C0201,0x0C000000, // x8 SRV at selected record
+            0xF4080602,0xFA000000, // independent UAV table
+            0xBF8CC07F,0x7E000280,0x7E020280,
+            0xF0000108,0x00020200,0xBF8C3F70,
+            0xE0700000,0x80060200,S_ENDPGM
+        ];
+        let layout=vec![root(RootType::Table,0,0),root(RootType::Table,1,1),
+            root(RootType::Constants,6,2)];
+        let (_,mut used)=texture_and_uav_tables();
+        used.retain(|u|u.kind!=ResourceType::Sampler);
+        let mut second=used[0];second.table_offset_dwords=8;
+        used[1].slot=1;used[1].user_data=1;used[1].table_offset_dwords=0;
+        used.push(second);
+        let base=lower_group_with_lds(&words,layout.clone(),used.clone(),false,[1,1,1],0).unwrap();
+        let native=super::with_native_fixed(||lower_group_with_lds(&words,layout,used,false,[1,1,1],0)).unwrap();
+        assert_eq!(native.record_places,(0,0));
+        assert!(native.user_data.iter().any(|u|u.root==RootType::Other(super::super::USER_NATIVE_DYNAMIC_TEXTURE)));
+        for (mode,lowered) in [base,native].into_iter().enumerate(){
+            let mut shader=HostShader{
+                stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+                samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
+                root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                root_indexed_views:vec![],half_views:lowered.half_views,
+            };
+            validator.validate(&mut shader.dxil).unwrap();
+            let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+            let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+            let slot2=3+2*RECORDS_CHUNKS;
+            for selected in 0..2{
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data{
+                    constants[u.index as usize]=match (u.root,u.slot){
+                        (RootType::Table,0)=>0,
+                        (RootType::Table,1)=>64,
+                        (RootType::Constants,2)=>selected,
+                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_DYNAMIC_TEXTURE=>
+                            if selected==0{3}else{slot2},
+                        _=>panic!("unexpected dynamic texture root {u:?}"),
+                    };
+                }
+                for (a,b) in [(0.25f32,17.0f32),(-3.0f32,0.5f32)]{
+                    let mut records=vec![0u32;24];
+                    records[..4].copy_from_slice(&[RECORD_TAG,0,0,3]);
+                    records[8..14].copy_from_slice(&[RECORD_TAG,1,0,slot2,16,16]);
+                    let (tail,high)=record_range_words(7,11,u64::from(RECORDS_SPACE),4);
+                    records[16..20].copy_from_slice(&[RECORD_TAG,7,11,(1<<31)|high]);
+                    records[20..24].copy_from_slice(&tail);
+                    let places=[0u32,0,3,0,1,0,slot2,0];
+                    let p0=[[a,0.,0.,1.]];let p1=[[b,0.,0.,1.]];
+                    let mut views:Vec<_>=(0..=slot2).map(|_|View::NullTexture).collect();
+                    views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[3]=View::Texture(1,1,&p0);
+                    views[slot2 as usize]=View::Texture(1,1,&p1);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
+                    views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
+                    let got=host.dispatch(&root,&pso,&Dispatch{
+                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    assert_eq!(got,vec![vec![if selected==0{a.to_bits()}else{b.to_bits()}]]);
+                }
+                println!("DR14_DYNAMIC_TEXTURE_EXACT mode={mode} selected={selected}");
+            }
+        }
+        CARRY_PLACES_HERE.set(None);CARRY_RANGES_HERE.set(None);RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    #[cfg(windows)]
     #[ignore = "translated fixed CBV execution and partial OOB oracle"]
     fn native_cbv_compute_exact() {
         native_cbv_compute_fixture(true,false);
