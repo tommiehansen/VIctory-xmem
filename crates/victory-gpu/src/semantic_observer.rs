@@ -13,6 +13,8 @@ static GRAPHICS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static GRAPHICS_REVISION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+#[cfg(windows)]
+static PIECES_OPEN:AtomicBool=AtomicBool::new(false);
 
 pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
@@ -202,6 +204,55 @@ pub fn invalidated(at: usize, len: usize) {
     } else if len != 0 {
         with_registry(Registry::invalidate_all);
     }
+}
+
+/// Open the exact reserved synthetic aperture after the unified title hook
+/// transaction. This does not certify any buffer or rewrite its address.
+#[cfg(windows)]
+pub fn open_pieces(base:u64,slots:u32)->bool {
+    let mut opened=false;
+    with_registry(|r|opened=r.open_pieces(base,slots));
+    if opened {PIECES_OPEN.store(true,Ordering::Release);}
+    opened
+}
+
+#[cfg(windows)]
+pub fn holds_piece(address:u64,len:usize)->bool {
+    if !PIECES_OPEN.load(Ordering::Acquire){return false;}
+    let mut holds=false;with_registry(|r|holds=r.holds_piece(address,len));holds
+}
+
+#[cfg(windows)]
+pub(crate) fn piece_view(address:u64,len:usize)->Option<crate::semantic_pieces::native::View> {
+    if !PIECES_OPEN.load(Ordering::Acquire){return None;}
+    let mut view=None;with_registry(|r|view=r.piece_view(address,len));view
+}
+
+#[cfg(windows)]
+pub(crate) fn maintain_pieces(host:&crate::host::Host){
+    if PIECES_OPEN.load(Ordering::Acquire){with_registry(|r|r.maintain_pieces(host));}
+}
+
+#[cfg(windows)]
+pub fn release_piece_memory(at:usize,len:usize){invalidated(at,len);}
+
+#[cfg(windows)]
+pub unsafe fn make_mapped_piece(object:usize)->Option<u64>{
+    if !PIECES_OPEN.load(Ordering::Acquire){return None;}
+    let host=crate::host::host()?;
+    // revalidate physical alias classification under the mapping gate;
+    // lock order matches creation and remap events.
+    crate::watch::stable_mapping(||{
+        let mut result=None;
+        with_registry(|r|{
+            if let Some(v)=r.version(object) {
+                if !crate::inplace::semantic_aliased(v.span.start(),v.span.len()) {
+                    result=unsafe{r.make_mapped_piece(host,object)};
+                }
+            }
+        });
+        result
+    }).flatten()
 }
 
 pub(crate) fn legacy_gpu_write(at:usize,len:usize) {

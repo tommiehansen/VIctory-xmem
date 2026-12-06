@@ -410,7 +410,9 @@ fn sweep_steps(all: bool) {
                 // The in-place probe and census, if asked for.
                 #[cfg(feature = "diagnostics")]
                 crate::book::check();
-                crate::pool::room(host().and_then(|h| h.video_memory()));
+                let h=host();
+                crate::pool::room(h.and_then(|h| h.video_memory()));
+                if let Some(h)=h {crate::semantic_observer::maintain_pieces(h);}
             }
             1 => crate::pipeline::trim_library(),
             2 => crate::shadow::let_go_idle(),

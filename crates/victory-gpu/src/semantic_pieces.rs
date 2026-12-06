@@ -9,7 +9,7 @@
 //! Title admission and engine address rewriting are not wired yet.
 
 use crate::semantic_memory::{Ownership,Registry,Version};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,BTreeSet};
 use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 
 pub(crate) const LARGE:u64=256<<20;
@@ -97,6 +97,8 @@ pub(crate) struct Book {
     free:BTreeMap<u32,BTreeMap<u32,u32>>,
     capacities:BTreeMap<u32,u32>,
     live:BTreeMap<u64,Placement>,
+    // placement index only: the registry remains the generation authority.
+    objects:BTreeMap<usize,BTreeSet<u64>>,
     resting:Vec<Arc<Piece>>,
 }
 
@@ -104,7 +106,7 @@ impl Book {
     pub(crate) fn new(base:u64,slots:u32)->Option<Self> {
         let end=base.checked_add(u64::from(slots).checked_mul(LARGE)?)?;
         if base==0 || !base.is_multiple_of(UNIT) || slots==0 || end>1u64<<40 {return None;}
-        Some(Self{base,slots,free:BTreeMap::new(),capacities:BTreeMap::new(),live:BTreeMap::new(),resting:Vec::new()})
+        Some(Self{base,slots,free:BTreeMap::new(),capacities:BTreeMap::new(),live:BTreeMap::new(),objects:BTreeMap::new(),resting:Vec::new()})
     }
 
     pub(crate) fn next_slot(&self)->Option<u32> {
@@ -144,6 +146,7 @@ impl Book {
         // retired or already released lease can never alter this book.
         let prior=self.live.insert(address,Placement{piece:piece.clone(),published:false});
         assert!(prior.is_none(),"piece allocator reused live units");
+        assert!(self.objects.entry(version.object).or_default().insert(address));
         Some(piece)
     }
 
@@ -173,8 +176,29 @@ impl Book {
         let Some(entry)=self.live.get(&piece.address) else{return false;};
         if !Arc::ptr_eq(&entry.piece,&piece) {return false;}
         self.live.remove(&piece.address);
+        let object=piece.version.object;
+        let addresses=self.objects.get_mut(&object).expect("indexed placement");
+        assert!(addresses.remove(&piece.address));
+        if addresses.is_empty(){self.objects.remove(&object);}
         self.resting.push(piece);
         true
+    }
+
+    // Revoke lookup immediately at a registry mutation; queued consumers
+    // retain the exact prior placement until their actual fence completes.
+    fn revoke_object(&mut self,object:usize)->usize {
+        let Some(addresses)=self.objects.remove(&object) else{return 0;};
+        let count=addresses.len();
+        for address in addresses {
+            let placement=self.live.remove(&address).expect("indexed placement");
+            self.resting.push(placement.piece);
+        }
+        count
+    }
+
+    fn holds(&self,address:u64,len:usize)->bool {
+        let Some(end)=address.checked_add(len as u64) else{return false;};
+        len!=0 && address>=self.base && end<=self.base+u64::from(self.slots)*LARGE
     }
 
     // A fully coalesced slot has neither live nor resting units.
@@ -236,6 +260,25 @@ pub(crate) mod native {
             Self{piece:piece.clone(),buffer:buffer.clone()}
         }
         pub(crate) fn submitted(&self,fence:u64)->bool {self.piece.submitted(fence)}
+        pub(crate) fn same_placement(&self,other:&Self)->bool {Arc::ptr_eq(&self.piece,&other.piece)}
+        pub(crate) fn buffer(&self)->&ID3D12Resource {&self.buffer}
+        pub(crate) fn retain(&self,list:&HostList){list.keep_piece(&self.piece,&self.buffer);}
+    }
+
+    /// exact descriptor/root view; COM identity alone does not identify a piece.
+    #[derive(Clone)]
+    pub(crate) struct View {
+        pub(crate) binding:Binding,
+        pub(crate) offset:u64,
+        pub(crate) gpu:u64,
+        pub(crate) system:usize,
+        pub(crate) len:usize,
+        pub(crate) read_only:bool,
+    }
+    impl View {
+        pub(crate) fn same_view(&self,other:&Self)->bool {
+            self.binding.same_placement(&other.binding) && self.offset==other.offset && self.len==other.len
+        }
     }
 
     pub(crate) struct Pending(Binding);
@@ -374,6 +417,22 @@ pub(crate) mod native {
 
         pub(crate) fn release(&mut self,piece:Arc<Piece>)->bool {
             self.book.release(piece)
+        }
+
+        pub(crate) fn revoke_object(&mut self,object:usize)->usize {self.book.revoke_object(object)}
+        pub(crate) fn holds(&self,address:u64,len:usize)->bool {self.book.holds(address,len)}
+        pub(crate) fn view(&self,registry:&Registry,address:u64,len:usize)->Option<View> {
+            let piece=self.book.lookup_ref(registry,address,len)?;
+            let offset=piece.offset(address,len)?;
+            let slot=self.slots.get(&piece.slot)?;
+            let relative=usize::try_from(address.checked_sub(piece.address)?).ok()?;
+            Some(View{binding:Binding::new(piece,&slot.buffer),offset,
+                gpu:slot.gpu.checked_add(offset)?,system:piece.version.span.start().checked_add(relative)?,
+                len,read_only:slot.mapped.is_some()})
+        }
+
+        pub(crate) fn maintain(&mut self,host:&Host) {
+            if host.piece_budget_allows(0) {self.settle(host);} else {self.trim(host);}
         }
 
         // Keep one warm empty slot per class only while there is budget.
@@ -612,6 +671,22 @@ mod tests {
         assert_eq!(a.settle(0),1);
         assert!(b.release(q));
         assert_eq!(b.settle(0),1);
+    }
+
+    #[test]
+    fn object_revocation_is_exact_and_preserves_old_consumer_leases() {
+        let mut r=Registry::default();
+        let a=version(&mut r,1,0x10000,256);
+        let z=version(&mut r,2,0x20000,256);
+        let mut b=Book::new(BASE,1).unwrap();assert!(b.add_buffer(0));
+        let p=b.reserve(&r,a).unwrap();let q=b.reserve(&r,a).unwrap();let other=b.reserve(&r,z).unwrap();
+        assert!(b.publish(&r,&p));assert!(b.publish(&r,&q));assert!(b.publish(&r,&other));
+        assert!(p.submitted(5));let address=p.address;
+        assert_eq!(b.revoke_object(1),2);assert_eq!(b.revoke_object(1),0);
+        assert!(b.lookup(&r,address,1).is_none());assert!(b.lookup(&r,other.address,1).is_some());
+        assert!(b.holds(address,1));assert_eq!(b.settle(5),0);
+        drop(p);drop(q);assert_eq!(b.settle(4),1);assert_eq!(b.settle(5),1);
+        assert!(b.release(other));assert_eq!(b.settle(5),1);
     }
 
     #[test]

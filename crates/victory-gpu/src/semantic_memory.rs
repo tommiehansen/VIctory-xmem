@@ -91,6 +91,8 @@ pub struct Registry {
     // Reservation provenance, not another ownership authority.
     reservations: BTreeMap<usize, Span>,
     pub(crate) graphics: crate::semantic_heap::Graphics,
+    #[cfg(windows)]
+    pieces:Option<crate::semantic_pieces::native::NativeBook>,
 }
 
 impl Registry {
@@ -120,6 +122,8 @@ impl Registry {
     }
 
     fn make_legacy(&mut self, key: (usize, usize)) {
+        #[cfg(windows)]
+        if let Some(book)=self.pieces.as_mut(){book.revoke_object(key.1);}
         let generation = self.next();
         if let Some(a) = self.allocations.get_mut(&key) {
             a.eligible = false;
@@ -224,6 +228,8 @@ impl Registry {
     }
 
     pub fn release(&mut self, object: usize) {
+        #[cfg(windows)]
+        if let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
         if let Some(start) = self.by_object.remove(&object) {
             if let Some(a)=self.allocations.remove(&(start, object)) {
                 self.graphics.invalidate(a.version.span);
@@ -285,6 +291,8 @@ impl Registry {
             self.make_legacy(key);
             return;
         }
+        #[cfg(windows)]
+        if let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
         let generation=self.next();
         let a=self.allocations.get_mut(&key).expect("live allocation");
         a.version.generation=generation;
@@ -326,6 +334,39 @@ impl Registry {
         a.open_writes=0;
         a.version.owner=Ownership::Immutable;
         a.version.generation=generation;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_pieces(&mut self,base:u64,slots:u32)->bool {
+        if self.pieces.is_some(){return false;}
+        self.pieces=crate::semantic_pieces::native::NativeBook::new(base,slots);
+        self.pieces.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn holds_piece(&self,address:u64,len:usize)->bool {
+        self.pieces.as_ref().is_some_and(|book|book.holds(address,len))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn piece_view(&self,address:u64,len:usize)->Option<crate::semantic_pieces::native::View> {
+        self.pieces.as_ref()?.view(self,address,len)
+    }
+
+    #[cfg(windows)]
+    pub(crate) unsafe fn make_mapped_piece(&mut self,host:&crate::host::Host,object:usize)->Option<u64> {
+        let version=self.version(object)?;
+        // the single registry lock protects the proof and publication;
+        // only callers with full title event coverage may request a piece.
+        let mut book=self.pieces.take()?;
+        let result=unsafe{book.make_mapped(host,self,version)}.map(|p|p.address);
+        self.pieces=Some(book);
+        result
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn maintain_pieces(&mut self,host:&crate::host::Host) {
+        if let Some(book)=self.pieces.as_mut(){book.maintain(host);}
     }
 
     /// Validate exact identity, ownership and current generation. A snapshot
