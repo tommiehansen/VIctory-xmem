@@ -88,6 +88,7 @@ pub(super) struct MeshletCache<T> {
     map: AddressMap<Key, Box<Entry<T>>>,
     budget: u64,
     track_at: u64,
+    tracking: bool,
     epoch_shift: u32,
     epoch_policy: bool,
     // Created only after actual pressure. Stale keys are generation checked.
@@ -109,7 +110,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
@@ -118,6 +119,7 @@ impl<T> MeshletCache<T> {
     pub(super) fn new_packed(indexed: bool, budget: u64) -> Self {
         let mut cache = Self::new(indexed, budget);
         cache.track_at = budget / 2;
+        cache.tracking = cache.track_at == 0;
         cache.epoch_policy = true;
         cache
     }
@@ -145,16 +147,20 @@ impl<T> MeshletCache<T> {
     // Admission epochs are sufficient for pressure ordering. No wall
     // clock on misses or hits, and at most one recency write per epoch.
     #[inline(always)]
-    pub(super) fn get_packed(&self, key: &Key) -> Option<&T> {
-        let entry = self.map.get(key)?;
-        if self.bytes >= self.track_at {
-            let epoch = ((self.misses >> self.epoch_shift) + 1) | REUSED;
-            if epoch > entry.used.load(Ordering::Relaxed) {
-                entry.used.fetch_max(epoch, Ordering::Relaxed);
-                self.hits.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub(super) fn get_packed(&self,key:&Key)->Option<&T> {
+        let entry=self.map.get(key)?;
+        if self.tracking { self.touch(entry); }
         Some(&entry.value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn touch(&self,entry:&Entry<T>) {
+        let epoch=((self.misses>>self.epoch_shift)+1)|REUSED;
+        if epoch>entry.used.load(Ordering::Relaxed) {
+            entry.used.fetch_max(epoch,Ordering::Relaxed);
+            self.hits.fetch_add(1,Ordering::Relaxed);
+        }
     }
 
     pub(super) fn insert_packed(&mut self, key: Key, value: T, group: Option<u64>, charge: u64) -> Vec<T> {
@@ -233,6 +239,7 @@ impl<T> MeshletCache<T> {
         if charge == 0 || charge > self.budget {
             self.remove(&key, &mut dropped);
             self.oversized += 1;
+            self.tracking=self.bytes>=self.track_at;
             dropped.push(value);
             return dropped;
         }
@@ -300,6 +307,7 @@ impl<T> MeshletCache<T> {
                 self.rebuild_eviction();
             }
         }
+        self.tracking=self.bytes>=self.track_at;
         self.peak = self.peak.max(self.bytes);
         dropped
     }
@@ -309,6 +317,7 @@ impl<T> MeshletCache<T> {
         let bytes = &mut self.bytes;
         let removed = self.map.invalidate(spans, |_, entry, _| Self::release_charge(groups, bytes, entry));
         self.entries -= removed;
+        self.tracking=self.bytes>=self.track_at;
         self.freed += removed as u64;
         if self.entries==0 { self.eviction=None; }
         else if self.eviction.as_ref().is_some_and(|q|q.len()>self.entries.saturating_mul(2).saturating_add(1024)) {
@@ -326,6 +335,7 @@ impl<T> MeshletCache<T> {
         for key in keys {
             if self.remove(&key, &mut dropped) { self.expired += 1; }
         }
+        self.tracking=self.bytes>=self.track_at;
         dropped
     }
 
