@@ -1,0 +1,97 @@
+name: PRC paired benchmark coverage
+on:
+  push:
+    branches: [prc/continuous-benchmark-coverage-20261206]
+    paths:
+      - '.github/workflows/prc-paired-coverage.yml'
+      - 'tools/benchmark-suite/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: prc-paired-coverage-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - {pr: 650, head: e6bca3983c2def5761a59baead29c13b83f3617b, os: windows-latest, mode: cpu}
+          - {pr: 651, head: 62e9f08e59edda437335b8bb58d818ad7bae8218, os: windows-latest, mode: cpu}
+          - {pr: 652, head: deebb254d287983ff9e7be4e97f5de1e4ef7ffad, os: windows-latest, mode: cpu}
+          - {pr: 653, head: 71193b41dfa1e108d95c54173cf38b1f2f9dd68b, os: ubuntu-24.04, mode: software}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      PR_NUMBER: ${{ matrix.pr }}
+      EXPECTED_HEAD: ${{ matrix.head }}
+      BENCH_MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify author and candidate pin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
+          python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['state']=='open'"
+      - name: Provision pinned Nextgen tools for software route
+        if: matrix.mode == 'software'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools glslang-tools b3sum cmake ninja-build
+          python tools/benchmark-suite/portable-gpu/nextgen/setup_tools.py --repo . --cache "$RUNNER_TEMP/nextgen-tools" --fetch --jobs 2 --budget 1200
+      - name: Existing Benchmark Suite Quick and Standard
+        shell: bash
+        run: |
+          if [ "$BENCH_MODE" = cpu ]; then
+            python tools/benchmark-suite/portable-gpu/auto_pr.py --repo . --pr "$PR_NUMBER" --cpu-only --trust-pr --budget 1200 --out "$RUNNER_TEMP/pr-comparison"
+          else
+            python tools/benchmark-suite/portable-gpu/nextgen/run_pr.py --repo . --pr "$PR_NUMBER" --tools "$RUNNER_TEMP/nextgen-tools/tools.json" --mode software --trust-pr --budget 1200 --out "$RUNNER_TEMP/pr-nextgen"
+          fi
+      - name: Validate report identity and publish coverage summary
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          out = root / ("pr-comparison" if os.environ["BENCH_MODE"] == "cpu" else "pr-nextgen/comparison")
+          report = out / "ai-summary.json"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## PR #{os.environ['PR_NUMBER']} — {os.environ['BENCH_MODE']}\n\n")
+              if not report.exists():
+                  summary.write("No comparison report; coverage unresolved.\n")
+                  raise SystemExit(1)
+              data = json.loads(report.read_text(encoding="utf-8"))
+              summary.write(f"Status: {data.get('status')}\n\n")
+              for phase in ("quick", "standard"):
+                  item = data.get(phase)
+                  if item:
+                      assert item["head_sha"] == os.environ["EXPECTED_HEAD"], "stale or changed PR head"
+                      summary.write(f"{phase}: base {item['base_sha']}, candidate {item['head_sha']}\n\n")
+              table = out / "pr-comment.md"
+              if table.exists():
+                  summary.write(table.read_text(encoding="utf-8"))
+              else:
+                  summary.write("No qualified Standard table; do not infer a performance result.\n")
+              assert data.get("status") == "complete", "Standard comparison not complete"
+              assert data.get("standard"), "missing Standard report"
+          PY
+      - name: Retain raw comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-${{ matrix.pr }}-${{ matrix.head }}
+          path: |
+            ${{ runner.temp }}/pr-comparison/
+            ${{ runner.temp }}/pr-nextgen/
+          if-no-files-found: warn
