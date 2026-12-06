@@ -426,6 +426,48 @@ mod card_tests {
     }
 
     #[test]
+    fn first_shadow_fill_is_exact_and_preserves_known_gpu_stores() {
+        use super::{PAGE,Shadow};
+        use windows_sys::Win32::System::Memory::*;
+        let size=3*PAGE;
+        // A real reserved title range, including an unmapped middle page.
+        unsafe {
+            let src=VirtualAlloc(std::ptr::null(),size,MEM_RESERVE,PAGE_NOACCESS).cast::<u8>();
+            assert!(!src.is_null());
+            for (offset,byte) in [(0,0x21),(2*PAGE,0x43)] {
+                assert!(!VirtualAlloc(src.add(offset).cast(),PAGE,MEM_COMMIT,PAGE_READWRITE).is_null());
+                src.add(offset).write_bytes(byte,PAGE);
+            }
+            let mut held=vec![0xcdu8;size];
+            let shadow=Shadow::unbacked(src as u64,held.as_mut_ptr(),size as u64);
+            shadow.keep_stores();
+            let start=src as usize;
+            let (lo,hi)=(17,size-19);
+            assert_eq!(shadow.take(start+lo,start+hi,false),hi-lo);
+            for (i,&byte) in held.iter().enumerate() {
+                let expected=if i<lo||i>=hi {0xcd}
+                    else if i<PAGE {0x21} else if i<2*PAGE {0} else {0x43};
+                assert_eq!(byte,expected,"byte {i:#x}");
+            }
+            let card=shadow.card.as_ref().unwrap();
+            assert_eq!(&*card.dirty.lock().unwrap(),&[(lo,hi)]);
+            card.dirty.lock().unwrap().clear();
+            // The known path must still compare the old bytes and publish
+            // only changed DWORDs, not overwrite the entire GPU copy.
+            src.add(32).write_bytes(0x99,4);
+            assert_eq!(shadow.take(start+lo,start+PAGE,true),PAGE-lo);
+            assert_eq!(&held[32..36],&[0x99;4]);
+            assert_eq!(&*card.dirty.lock().unwrap(),&[(32,36)]);
+            card.dirty.lock().unwrap().clear();
+            assert_ne!(VirtualFree(src.cast(),0,MEM_RELEASE),0);
+            // The test double is intentionally retained by unbacked();
+            // keep its CPU mapping alive as well.
+            std::mem::forget(held);
+            println!("DR14_DIRECT_SHADOW_FILL_EXACT bytes={} intermediate_bytes=0",hi-lo);
+        }
+    }
+
+    #[test]
     fn sparse_dirty_queue_drains_and_rearms_exact_ranges(){
         use super::{DirtyQueue,Shadow,card_dirty_queued};
         let queue=DirtyQueue::default();
@@ -1558,7 +1600,22 @@ impl Shadow {
         if !self.changes_only.load(Ordering::Relaxed) {
             return self.copy(from, to);
         }
-        let whole = !known;
+        // For a range without a previous copy, every byte must go up.
+        // Read straight into the independent CPU-side mapping instead of
+        // allocating/borrowing the comparison page and copying it again.
+        // Retain the original page granularity and dirty publication order.
+        if !known {
+            let mut at=from;
+            while at<to {
+                let n=(PAGE-at%PAGE).min(to-at);
+                self.copy(at,at+n);
+                SEND[0].fetch_add(n as u64,Ordering::Relaxed);
+                SEND[2].fetch_add(n as u64,Ordering::Relaxed);
+                SEND[3].fetch_add(1,Ordering::Relaxed);
+                at+=n;
+            }
+            return to-from;
+        }
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -1573,11 +1630,7 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let runs = if whole {
-                    vec![(0, n)]
-                } else {
-                    dword_runs(at, held, title, 0)
-                };
+                let runs = dword_runs(at, held, title, 0);
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                 }

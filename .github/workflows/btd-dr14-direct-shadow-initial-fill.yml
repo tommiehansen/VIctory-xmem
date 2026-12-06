@@ -1,0 +1,15 @@
+name: DR XIV direct initial shadow fill
+on:
+  push:
+    branches: ['btd/dr14-direct-shadow-initial-fill-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib first_shadow_fill_is_exact_and_preserves_known_gpu_stores -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib sparse_dirty_queue_drains_and_rearms_exact_ranges -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib what_is_there_is_read_and_the_rest_is_zeros -- --nocapture
