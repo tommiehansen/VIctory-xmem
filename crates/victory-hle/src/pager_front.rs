@@ -77,6 +77,13 @@ pub extern "system" fn pager_init(window_size:u64,pool_size:u64)->u64 {
     });
     if PAGER.get().is_some_and(Option::is_some){done}else{0}
 }
+/// Exact current pager provenance and no outstanding storage writer.
+/// Lock order is pager -> destination index -> semantic registry.
+/// No separate ownership registry or CPU discovery pass.
+pub(crate) fn with_streamed<T>(at:usize,len:usize,f:impl FnOnce()->T)->Option<T>{
+    PAGER.get()?.as_ref()?.with_live(at,len,||crate::stream_dest::with_clear(at,len,f)).flatten()
+}
+
 pub extern "system" fn alloc_map(_commands:usize,map:*mut u8)->u64 {
     u64::from(PAGER.get().and_then(Option::as_ref).is_some_and(|p|unsafe{p.alloc(map)}))
 }

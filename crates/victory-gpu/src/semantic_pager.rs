@@ -144,6 +144,13 @@ impl Counters for Locked<'_> {
         pub fn contains(&self,at:usize,len:usize)->bool {
             len!=0 && at>=self.base && at.checked_add(len).is_some_and(|end|end<=self.base+self.len)
         }
+        /// A live allocator range, not just an address within its reservation.
+        /// Hold the existing pager lock until the caller captured its bytes;
+        /// a free/reuse cannot intervene in that interval.
+        pub fn with_live<T>(&self,at:usize,len:usize,f:impl FnOnce()->T)->Option<T>{
+            let state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+            state.live_range(at,len).then(f)
+        }
         /// # Safety
         /// Exact live title map ABI, including every chunk in the header.
         pub unsafe fn alloc(&self,map:*mut u8)->bool {
@@ -383,6 +390,25 @@ impl State {
         let off = address.checked_sub(self.base)?;
         let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
+    }
+
+    // Larp checks the arena; VIctory additionally requires a live committed
+    // allocation and excludes resting storage destinations. The pager is
+    // the authority here, so no duplicate live-range registry is needed.
+    fn live_range(&self,at:usize,len:usize)->bool{
+        let Some(end)=at.checked_add(len)else{return false;};
+        let Some(page)=self.page_of(at)else{return false;};
+        if len==0 || end>self.base+self.pages as usize*PAGE{return false;}
+        if let Some((&first,block))=self.blocks.range(..=page).next_back(){
+            let limit=self.address(first)+block.committed as usize*PAGE;
+            if end<=limit{return true;}
+        }
+        let Some(small)=self.small.get(&page)else{return false;};
+        let base=self.address(page);
+        if end>base+PAGE{return false;}
+        let from=(at-base)/SLOT;let to=(end-base).div_ceil(SLOT);
+        let mask=(((1u32<<(to-from))-1)<<from) as u16;
+        small.used&mask==mask && small.resting&mask==0
     }
 
     /// Whether a storage read still writes the block of 2^`order` pages at

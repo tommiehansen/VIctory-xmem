@@ -4,7 +4,7 @@
 //! Production lifecycle event adapter. Observe only: no refresh bypass,
 //! GPU-owned admission or replica allocation is authorized by this module.
 
-use crate::semantic_memory::{Registry, Span};
+use crate::semantic_memory::{Registry, Span, Version};
 use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +53,7 @@ struct Creation {
     allocates: bool,
     initial_data: bool,
     ring: bool,
+    streamed:Option<Version>,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +110,13 @@ unsafe fn resource_at(object: usize) -> Resource {
 }
 
 fn created(registry: &mut Registry, object: usize, resource: Resource, before: Creation,aliased:bool) {
+    if let Some(version)=before.streamed{
+        // The creation replacement prepared the piece before making the
+        // resource/view. The wrapper must not allocate a second lifetime.
+        assert!(!aliased && version.object==object && registry.current(version)
+            && Span::new(resource.memory,resource.len)==Some(version.span),"streamed creation identity changed");
+        return;
+    }
     if let Some(span) = Span::new(resource.memory, resource.len) {
         let eligible = !aliased && before.object == object && resource.candidate(before)
             && registry.in_write_combined(span);
@@ -131,6 +139,7 @@ pub unsafe fn create(object: usize, init: usize, done: Option<bool>) {
             CREATING.with(|stack| stack.borrow_mut().push(Creation {
                 object, allocates, initial_data,
                 ring: RING_DEPTH.with(|d| d.get() != 0),
+                streamed:None,
             }));
         }
         Some(ok) => {
@@ -160,6 +169,8 @@ pub unsafe fn create(object: usize, init: usize, done: Option<bool>) {
                 }
                 #[cfg(not(windows))]
                 with_registry(|r|created(r,object,resource,before,false));
+            }else if before.streamed.is_some(){
+                with_registry(|r|r.release(object));
             }
         }
     }
@@ -324,6 +335,33 @@ pub unsafe fn make_uploaded_piece(object:usize)->Option<u64>{
         arena=Some(crate::host::send::EventStaging::reserve_piece(host,version.span.len())?);
     }
     None
+}
+
+/// Called only by the reference creation replacement, inside its live
+/// pager allocation and DirectStorage exclusion guard. Placed read-only
+/// buffers need not have the write-combined heap's allocation flags.
+/// # Safety
+/// Caller proves exact live initialized pager bytes, not merely an arena
+/// address. The creation wrapper is active and the title owns the object.
+#[cfg(windows)]
+pub unsafe fn prepare_streamed_piece(object:usize,at:usize,len:usize,bind:u16)->Option<u64>{
+    if !pieces_open() || bind&(0x80|0x100)!=0{return None;}
+    let span=Span::new(at,len)?;
+    let allowed=CREATING.with(|stack|stack.borrow().last().is_some_and(|c|
+        c.object==object && !c.ring && c.streamed.is_none()));
+    if !allowed{return None;}
+    let mut version=None;
+    with_registry(|r|{
+        if r.can_admit_streamed(object,span){version=r.allocate(object,span,true,true);}
+    });
+    let version=version?;
+    let result=unsafe{make_uploaded_piece(object)};
+    if result.is_some(){
+        CREATING.with(|stack|stack.borrow_mut().last_mut().expect("creation wrapper").streamed=Some(version));
+    }else{
+        with_registry(|r|{if r.current(version){r.release(object);}});
+    }
+    result
 }
 
 /// Port of larp-amd pieces::filled. The caller has completed the known
@@ -612,7 +650,7 @@ mod tests {
     fn admission_requires_exact_reservation_and_compatible_creation() {
         let mut r = Registry::default();
         let resource = Resource { mem_flags: 4, bind: 4, memory: 200, len: 40 };
-        let before = Creation { object: 1, allocates: true, initial_data: true, ring: false };
+        let before = Creation { object: 1, allocates: true, initial_data: true, ring: false, streamed:None };
         created(&mut r, 1, resource, before,false);
         assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
         r.reserve(Span::new(100, 1000).unwrap(), 0x2000_3000, 0x283, 0x2404);

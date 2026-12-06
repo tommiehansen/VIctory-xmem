@@ -105,6 +105,15 @@ pub fn in_flight(at:usize,len:usize)->bool {
     ON.load(Relaxed) && index().meets(at,len)
 }
 
+/// The existing destination index excludes a new enqueue for the exact
+/// capture boundary, not just a racy in_flight() observation.
+/// Caller owns the pager allocation; the callback cannot enter storage.
+pub(crate) fn with_clear<T>(at:usize,len:usize,f:impl FnOnce()->T)->Option<T>{
+    if !ON.load(Relaxed) || at==0 || len==0 || at.checked_add(len).is_none(){return None;}
+    let guard=index();
+    (!guard.meets(at,len)).then(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

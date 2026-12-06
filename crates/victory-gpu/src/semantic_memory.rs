@@ -189,6 +189,11 @@ impl Registry {
     /// The caller must establish the reservation, allocation and CPU-write
     /// contract before setting eligible. Unknown/borrowed/GPU-write classes
     /// stay Legacy. An alias permanently invalidates both current lifetimes.
+    pub(crate) fn can_admit_streamed(&self,object:usize,span:Span)->bool{
+        object!=0 && !self.lock_tracking_lost && self.overlapping(span).iter().all(|key|key.1==object)
+            && !self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span)))
+    }
+
     pub fn allocate(
         &mut self, object: usize, span: Span, eligible: bool, initialized: bool,
     ) -> Option<Version> {
