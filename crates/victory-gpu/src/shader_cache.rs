@@ -121,6 +121,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_EMPTY_GROUP_PRUNE",
             "VICTORY_BVH_EMPTY_NODE_PRUNE",
             "VICTORY_BVH_SPARSE_HIT_SORT",
+            "VICTORY_BVH_REUSE_WIDE_PAGE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

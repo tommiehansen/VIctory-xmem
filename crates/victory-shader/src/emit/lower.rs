@@ -4804,6 +4804,11 @@ impl<'a> Lower<'a> {
         nonuniform: bool,
         notes: usize,
     ) -> (V, V) {
+        let (slot,byte)=self.memory_view_slot(address,guard,store,notes);
+        (self.memory_slot_handle(slot,nonuniform),byte)
+    }
+
+    fn memory_view_slot(&mut self,address:GuestAddress,guard:Option<V>,store:bool,notes:usize)->(V,V){
         use super::shader::{
             MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY,
             USER_MEMORY_BASE,
@@ -4902,20 +4907,17 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) {
-            0x4000
-        } else {
-            0
-        };
-        let h = self
-            .s
-            .heap_handle(c, slot, nonuniform, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (slot,byte)
+    }
+
+    fn memory_slot_handle(&mut self,slot:V,nonuniform:bool)->V{
+        // The builder's threads read what others of the dispatch wrote (a
+        // refit climbs from children to parents): globally coherent.
+        let coherent=if crate::spill::is_spilled(self.x.native){0x4000}else{0};
+        self.s.heap_handle(self.cur,slot,nonuniform,(11|0x1000|coherent,0))
     }
 
     /// The title address in the root view `src` is built around, in a program

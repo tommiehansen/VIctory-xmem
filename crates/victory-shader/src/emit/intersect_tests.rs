@@ -324,6 +324,10 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     for bounds in [lined, around, [off; 4]] {
         box_nodes.push((s.add(nodes::box32([ids[0], ids[1], bvh::NONE, bvh::NONE], bounds), 32), 5));
     }
+    // A wide node starting in the final 64 bytes of a directory page.
+    // The second half must still use the full independent lookup.
+    s.words.resize(0x10000/4-16,0);
+    box_nodes.push((s.add(nodes::box32(ids,lined),32),5));
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {

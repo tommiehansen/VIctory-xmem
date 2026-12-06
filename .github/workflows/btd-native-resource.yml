@@ -72,6 +72,8 @@ jobs:
           grep -q '4 passed; 0 failed' abi-bvh-node.log
           VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 VICTORY_BVH_SPARSE_HIT_SORT=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee abi-bvh-sparse-sort.log
           grep -q '4 passed; 0 failed' abi-bvh-sparse-sort.log
+          VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 VICTORY_BVH_REUSE_WIDE_PAGE=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee abi-bvh-wide-page.log
+          grep -q '4 passed; 0 failed' abi-bvh-wide-page.log
           VICTORY_PROVEN_UNIFORM_VIEWS=1 cargo test --locked -p victory-shader --lib descriptor_uniformity_keeps_lane_varying_waterfall_handles -- --nocapture --test-threads=1 | tee abi-uniform.log
           grep -q '1 passed; 0 failed' abi-uniform.log
       - uses: actions/upload-artifact@v4
@@ -99,5 +101,6 @@ jobs:
             abi-bvh-group.log
             abi-bvh-node.log
             abi-bvh-sparse-sort.log
+            abi-bvh-wide-page.log
             abi-uniform.log
             abi-export/

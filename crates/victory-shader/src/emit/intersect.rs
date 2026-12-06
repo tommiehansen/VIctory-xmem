@@ -59,6 +59,7 @@ enum NodeAt {
         low: V,
         high: V,
         mapped: V,
+        slot: V,
     },
 }
 
@@ -194,14 +195,9 @@ impl<'a> Lower<'a> {
                     // One look for the node's copy, before the branches: a
                     // node is 64 bytes on 64, so its first half lies in one
                     // 64 KiB page whatever its kind.
-                    let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
-                    Some(NodeAt::Memory {
-                        handle,
-                        byte,
-                        low,
-                        high,
-                        mapped,
-                    })
+                    let (slot,byte,mapped)=self.bvh_memory_slot(low,high,guard);
+                    let handle=self.bvh_slot_handle(slot);
+                    Some(NodeAt::Memory{handle,byte,low,high,mapped,slot})
                 };
                 match read {
                     Some(at) if !card => Test::Inline(at, Some((number, last))),
@@ -425,7 +421,7 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
+    fn bvh_memory_slot(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -433,7 +429,6 @@ impl<'a> Lower<'a> {
             // which is zeros.
             let c = self.cur;
             let slot = self.s.m.i32(slot);
-            let handle = self.s.heap_handle(c, slot, false, (11, 0));
             let (base_low, base_high) =
                 (self.s.m.i32(base as u32), self.s.m.i32((base >> 32) as u32));
             let at = self.s.m.bin(c, Bin::Sub, low, base_low);
@@ -442,7 +437,7 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (slot, at, inside);
         }
         // (An address past the directory's 40 bits is past its last entry.)
         let top = self.s.m.i32(0xff);
@@ -454,9 +449,18 @@ impl<'a> Lower<'a> {
             40,
             &[high, top],
         );
-        let (handle, byte) = self.memory(low, high, guard, false);
-        let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        let address=self.guest_address(low,high,0);
+        let (slot,byte)=self.memory_view_slot(address,guard,false,1);
+        let mapped=self.page_there.expect("memory says");
+        (slot,byte,mapped)
+    }
+
+    fn bvh_slot_handle(&mut self,slot:V)->V{
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some(){
+            return self.s.heap_handle(self.cur,slot,false,(11,0));
+        }
+        self.memory_slot_handle(slot,true)
     }
 
     /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
@@ -468,17 +472,44 @@ impl<'a> Lower<'a> {
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
                 NodeAt::Buffer { handle, byte }
             }
-            NodeAt::Memory { low, high, .. } => {
-                let (low, high) = self.address_plus(low, high, 64);
-                // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
-                }
+            NodeAt::Memory { low, high, slot, byte, mapped, .. } => {
+                static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+                let reuse=*ON.get_or_init(||std::env::var("VICTORY_BVH_REUSE_WIDE_PAGE").as_deref()==Ok("1"))
+                    &&!self.ray_probe&&!self.loop_probe;
+                let (next_low,next_high)=self.address_plus(low,high,64);
+                let (slot,byte,mapped)=if reuse{
+                    // The directory is immutable throughout the dispatch.
+                    // A mapped first half and the same 64 KiB page prove
+                    // the very same slot and base. Missing/cross-page lanes
+                    // take the complete original fault and lookup path.
+                    let head=self.cur;
+                    let mask=self.s.m.i32(0xffff);
+                    let within=self.s.m.bin(head,Bin::And,low,mask);
+                    let limit=self.s.m.i32(0xffbf);
+                    let same=self.s.m.cmp(head,pred::IULE,within,limit);
+                    let same=self.s.m.bin(head,Bin::And,same,mapped);
+                    let size=self.s.m.i32(64);
+                    let next_byte=self.s.m.bin(head,Bin::Add,byte,size);
+                    let slow=self.s.m.new_block();
+                    let join=self.s.m.new_block();
+                    self.s.m.terminate(head,Term::CondBr(same,join,slow));
+                    self.cur=slow;
+                    let (other,other_byte,other_mapped)=self.bvh_memory_slot(next_low,next_high,None);
+                    let end=self.cur;
+                    self.s.m.terminate(end,Term::Br(join));
+                    self.cur=join;
+                    // Join integer slots, never opaque DXIL handles.
+                    let s=self.s.m.phi(join,self.s.t.i32);
+                    self.s.m.set_phi(s,vec![(slot,head),(other,end)]);
+                    let at=self.s.m.phi(join,self.s.t.i32);
+                    self.s.m.set_phi(at,vec![(next_byte,head),(other_byte,end)]);
+                    let yes=self.s.m.bool(true);
+                    let valid=self.s.m.phi(join,self.s.t.i1);
+                    self.s.m.set_phi(valid,vec![(yes,head),(other_mapped,end)]);
+                    (s,at,valid)
+                }else{self.bvh_memory_slot(next_low,next_high,None)};
+                let handle=self.bvh_slot_handle(slot);
+                NodeAt::Memory{handle,byte,low:next_low,high:next_high,mapped,slot}
             }
         }
     }
