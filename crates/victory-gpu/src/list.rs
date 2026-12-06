@@ -1738,6 +1738,16 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    sync_recorded(this, flags, control, address, size, false);
+}
+
+#[cfg(all(test, windows))]
+pub(super) static SYNC_ISSUED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+// The thin translator can prove that the preceding full host barrier
+// already covers this cache operation. Preserve guest batch invalidation.
+fn sync_recorded(this: This, flags: u32, control: u32, address: u64, size: u64, covered: bool) {
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced(crate::waits::SHADERS));
@@ -1762,8 +1772,14 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                         "a pipeline sync"
                     );
                 }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
+            if covered {
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+            #[cfg(test)]
+            SYNC_ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: the same layout; no resource named.
             let barrier =
                 unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -1771,7 +1787,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             unsafe { list.list.barriers(&[barrier]) };
         }
     }
-    let _ = (this, flags, control, address, size);
+    let _ = (this, flags, control, address, size, covered);
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only

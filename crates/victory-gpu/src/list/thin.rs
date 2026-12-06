@@ -846,11 +846,31 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+// Only exact observed whole-cache shapes, never unknown flags or ranged
+// maintenance. A previous full host wait must be in this same replay chunk.
+fn full_partial_flush(words: &[u64]) -> bool {
+    matches!(words, [0x100000 | 0x700000, 0 | 0x20000, 0, 0])
+}
+
+fn cache_sync_after_wait(words: &[u64]) -> bool {
+    matches!(
+        words,
+        [0xc280 | 0xc380, 0 | 0x20000, 0, 0] | [0xc3c0, 0x80020000, 0, 0]
+    )
+}
+
+fn adjacent_cache_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ADJACENT_CACHE_SYNC"))
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let cache_sync = adjacent_cache_sync();
+    let mut prior_full = false;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -859,6 +879,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+        // Every other packet, skipped work and every replay boundary
+        // discard the proof. No state persists across external calls.
+        let covered = prior_full && op == Plain::SYNC as u64 && cache_sync_after_wait(w);
+        prior_full = false;
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -868,6 +892,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if cache_sync && op == Plain::SYNC as u64 && w.len() == 4 {
+            super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], covered);
+            prior_full = !covered && full_partial_flush(w);
             continue;
         }
         if run_plain(op, list, w) {
@@ -1047,6 +1076,91 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_sync_exact_shapes() {
+        for flags in [0x100000, 0x700000] {
+            assert!(full_partial_flush(&[flags, 0, 0, 0]));
+            assert!(full_partial_flush(&[flags, 0x20000, 0, 0]));
+            assert!(!full_partial_flush(&[flags, 0, 1, 0]));
+            assert!(!full_partial_flush(&[flags, 0, 0, 1]));
+        }
+        for flags in [0xc280, 0xc380] {
+            assert!(cache_sync_after_wait(&[flags, 0, 0, 0]));
+            assert!(cache_sync_after_wait(&[flags, 0x20000, 0, 0]));
+        }
+        assert!(cache_sync_after_wait(&[0xc3c0, 0x80020000, 0, 0]));
+        for words in [
+            [0xc3c0, 0, 0, 0], [0xc280, 0, 1, 0],
+            [0xc380, 0, 0, 1], [0xc280, 1, 0, 0],
+            [0x10c280, 0, 0, 0], [0, 0, 0, 0],
+        ] {
+            assert!(!cache_sync_after_wait(&words), "{words:x?}");
+        }
+        assert!(!cache_sync_after_wait(&[0xc280]));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires WARP"]
+    fn thin_adjacent_cache_sync_exact() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let host = crate::host::host().expect("WARP host");
+        let enabled = adjacent_cache_sync();
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(super::create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        assert!(super::host_list(list).is_none(), "must use thin frontend");
+        let (root, pso) = crate::indirect::tests::semantic_sync_worker(&host.device);
+        let (buffer, ptr) = host.shared_buffer(2048).expect("shared UAV");
+        for round in 0..2 {
+            if round != 0 {
+                assert_eq!(list_reset(list, allocator, null), S_OK);
+            }
+            // Flush preceding frontend packets before recording external commands.
+            let back = for_external(list).expect("translated back list");
+            let rec = &super::host_list(back).unwrap().list;
+            let before = super::SYNC_ISSUED.load(Relaxed);
+            unsafe {
+                std::ptr::write_bytes(ptr, 0xA5, 2048);
+                rec.SetComputeRootSignature(&root);
+                rec.SetPipelineState(&pso);
+                rec.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+                for phase in 0..4 {
+                    rec.SetComputeRoot32BitConstant(0, phase, 0);
+                    rec.Dispatch(4, 1, 1);
+                    if phase < 3 {
+                        sync(list, 0x100000, 0x20000, 0, 0);
+                        let (flags, control) = [(0xc280, 0x20000), (0xc380, 0x20000), (0xc3c0, 0x80020000)][phase as usize];
+                        sync(list, flags, control, 0, 0);
+                        assert_eq!(for_external(list), Some(back));
+                    }
+                }
+            }
+            let recordings = submitted(&[list]);
+            assert_eq!(recordings.len(), 1);
+            recordings[0].wait();
+            assert_eq!(recordings[0].back(), back);
+            let after = super::SYNC_ISSUED.load(Relaxed);
+            let expected = if enabled { 3 } else { 6 };
+            assert_eq!(after - before, expected);
+            host.execute(&[super::host_list(back).unwrap()]);
+            for i in 0..256 {
+                let v = (((255-i) as u32*17+3)*3+5)^0x12345678;
+                unsafe {
+                    assert_eq!(ptr.cast::<u32>().add(i).read(),v);
+                    assert_eq!(ptr.cast::<u32>().add(256+i).read(),v+7);
+                }
+            }
+            println!("DR16_CACHE_SYNC_EXACT round={round} enabled={enabled} issued={expected} words=512");
+        }
+        let release = |o: This| object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list),0);
+        assert_eq!(release(allocator),0);
+    }
+
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

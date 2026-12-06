@@ -1,0 +1,28 @@
+name: DR XVI adjacent cache sync
+on:
+  push:
+    branches: ['dev2/dr16-adjacent-cache-sync-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib cache_sync_exact_shapes
+      - name: Exact thin replay GPU chain
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -o pipefail
+          for enabled in 0 1; do
+            VICTORY_ADJACENT_CACHE_SYNC=$enabled cargo test --locked -p victory-gpu --features diagnostics --lib thin_adjacent_cache_sync_exact -- --ignored --nocapture --test-threads=1 | tee "cache-$enabled.log"
+            test "$(grep -c DR16_CACHE_SYNC_EXACT "cache-$enabled.log")" = 2
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cache-sync-oracles
+          path: 'cache-*.log'
