@@ -43,7 +43,7 @@ def mean_ci(xs):
 	# descriptive within-run interval, not independent runner uncertainty.
 	rng = random.Random(15)
 	n = len(xs)
-	length = min(8, n)
+	length = min(8, max(1, n // 4))
 	draws = []
 	for _ in range(1000):
 		sample = []

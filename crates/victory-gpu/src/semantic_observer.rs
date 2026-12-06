@@ -15,6 +15,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 #[cfg(windows)]
 static PIECES_OPEN:AtomicBool=AtomicBool::new(false);
+#[cfg(windows)]
+static PIECES_BASE:AtomicU64=AtomicU64::new(0);
+#[cfg(windows)]
+static PIECES_END:AtomicU64=AtomicU64::new(0);
 
 pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
@@ -214,11 +218,17 @@ pub fn invalidated(at: usize, len: usize) {
 
 /// Open the exact reserved synthetic aperture after the unified title hook
 /// transaction. This does not certify any buffer or rewrite its address.
+/// # Safety
+/// The caller owns the entire reserved aperture until shutdown.
 #[cfg(windows)]
 pub unsafe fn open_pieces(base:u64,slots:u32)->bool {
     let mut opened=false;
     with_registry(|r|opened=r.open_pieces(base,slots));
-    if opened {PIECES_OPEN.store(true,Ordering::Release);}
+    if opened {
+        PIECES_BASE.store(base,Ordering::Relaxed);
+        PIECES_END.store(base+u64::from(slots)*(256<<20),Ordering::Relaxed);
+        PIECES_OPEN.store(true,Ordering::Release);
+    }
     opened
 }
 
@@ -229,8 +239,12 @@ pub fn holds_piece(address:u64,len:usize)->bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn pieces_open()->bool {PIECES_OPEN.load(Ordering::Acquire)}
+
+#[cfg(windows)]
 pub(crate) fn piece_overlaps(address:u64,len:usize)->bool {
-    PIECES_OPEN.load(Ordering::Acquire) && read_registry(|r|r.piece_overlaps(address,len)).unwrap_or(false)
+    pieces_open() && len!=0 && address<PIECES_END.load(Ordering::Relaxed)
+        && address.saturating_add(len as u64)>PIECES_BASE.load(Ordering::Relaxed)
 }
 
 #[cfg(windows)]

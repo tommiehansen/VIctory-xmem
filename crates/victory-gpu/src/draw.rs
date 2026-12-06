@@ -2896,6 +2896,7 @@ impl State {
                 );
             }
             TESTED_DEPTH.set((tested.0, false));
+            c.host.retain_piece(slot,list);
             table_readable(list, kind, &view, group.slot, k * 8);
             let depth = TESTED_DEPTH.get().1;
             read_depth |= depth;
@@ -5333,6 +5334,7 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            host.retain_piece(index,list);
             table_readable(list, u.kind, &view, u.slot, u.table_offset_dwords);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {

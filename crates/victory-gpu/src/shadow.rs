@@ -1631,6 +1631,7 @@ fn card_reads(found: Option<Arc<Shadow>>, address: u64, len: u64) -> Option<Arc<
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
     if let Some(replica)=crate::host::semantic_feed::lookup(address,len) { return Some(replica); }
     let end = address.checked_add(len.max(1))?;
     let found = buffers_read()
@@ -1643,6 +1644,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
     if let Some(replica)=crate::host::semantic_feed::lookup(address,len) { return Some(replica); }
     if let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -1823,6 +1825,7 @@ mod card_reserve_tests {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::semantic_observer::piece_overlaps(start,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
     if let Some(replica)=crate::host::semantic_feed::lookup(start,len) { return Some(replica); }
     two_sided(start, len, true)
 }

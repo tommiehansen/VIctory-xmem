@@ -27,6 +27,27 @@ pub unsafe fn prepare(base:usize,open_pieces:fn(usize)->bool,
     CONFIG.set(Config{base,open_pieces,release_pieces,holds_piece}).is_ok()
 }
 
+// Reserve virtual addresses, not physical VRAM. Slots commit on demand.
+fn reserve_piece_aperture(size:usize)->bool {
+    const SLOT:usize=256<<20;
+    let Some(rounded)=size.checked_add(SLOT-1).map(|n|n/SLOT*SLOT) else{return false;};
+    let Ok(slots)=u32::try_from(rounded/SLOT) else{return false;};
+    if slots==0{return false;}
+    let base=crate::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(),rounded,0x2000,0x21,4) as usize;
+    if base==0{return false;}
+    if unsafe{victory_gpu::semantic_observer::open_pieces(base as u64,slots)}{return true;}
+    crate::modules::xmem::title_virtual_free(base as *mut _,0,0x8000);
+    false
+}
+
+/// # Safety
+/// Same preflight and unified transaction requirements as prepare.
+/// Does not install or activate any title hooks.
+pub unsafe fn prepare_native(base:usize)->bool {
+    unsafe{prepare(base,reserve_piece_aperture,victory_gpu::semantic_observer::release_piece_memory,
+        victory_gpu::semantic_observer::holds_piece)}
+}
+
 /// Start destination tracking before title execution, not after first read.
 /// The caller has committed all 26 rewrites and shared handlers.
 pub unsafe fn activate_storage_tracking(){crate::stream_dest::track();}

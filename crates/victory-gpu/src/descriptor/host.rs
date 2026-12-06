@@ -3322,6 +3322,15 @@ impl HostHeap {
         Some(record_key(c.handle(index))).filter(|&key| key != 0)
     }
 
+    // Retain the exact placement for recorded commands, not just its slot buffer.
+    pub(crate) fn retain_piece(&self,index:u32,list:&crate::host::HostList) {
+        if !crate::semantic_observer::pieces_open(){return;}
+        let Some(slot)=self.kept.get(index as usize) else{return;};
+        if let Some(SlotResource::Piece(view))=slot.lock().unwrap_or_else(|e|e.into_inner()).as_ref(){
+            view.binding.retain(list);
+        }
+    }
+
     /// What slot `index` views.
     pub(crate) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner())
@@ -3923,7 +3932,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
             desc[..10].try_into().ok()?,
         ),
         View::Unordered(r, _, Some(desc)) => {
-            let base = crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64;
+            let base = crate::resource::buffer_gpu_extent(*r as crate::object::This)?.0;
             return unordered_range(base, desc);
         }
         View::Placed(true, resource, desc) if resource[0] == 1 => {
@@ -4010,7 +4019,7 @@ pub(crate) fn buffer_copy(
     view: &View,
 ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len) = buffer_range(view)?;
-    if len == 0 {
+    if len == 0 || crate::semantic_observer::piece_overlaps(address,usize::try_from(len).unwrap_or(usize::MAX)) {
         return None;
     }
     if let Some((base, width)) = buffer_extent(view)

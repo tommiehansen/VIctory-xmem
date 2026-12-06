@@ -26,6 +26,7 @@ jobs:
       # Compile the exact portable production sources in isolation on Linux.
       - run: cargo test --manifest-path validation/dr15-portable/Cargo.toml
       - run: python3 validation/dr15-replay-assess.py --self-test
+      - run: python3 -m py_compile validation/dr15-replay-diagnostics.py
   native:
     runs-on: windows-latest
     timeout-minutes: 45
