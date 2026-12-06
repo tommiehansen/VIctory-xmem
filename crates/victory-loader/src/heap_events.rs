@@ -1705,30 +1705,53 @@ pub unsafe fn install(
     hash: &str, base: usize, size: usize, sinks: Sinks,
 ) -> Result<(), crate::detour::Error> {
     use crate::detour::Error;
-    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
     if hash != crate::root_sizes::BUILD_HASH {
         return Err(Error::UnsupportedBuild);
     }
     if ATTEMPTED.swap(true, Ordering::AcqRel) {
         return Err(Error::AlreadyAttempted);
     }
-    unsafe { crate::detour::leaf_bytes(base, size, &WRITE_BACK_LEAF) }?;
-    let hooks = handlers();
-    let mut transaction=crate::detour::Transaction::new(HOOKS);
-    let result=install_all(
-        |site| unsafe { crate::detour::displaced(base, size, site) }.map(|_| ()),
-        |row, site| unsafe {
-            transaction.place(base, size, site, hooks[row], &ORIGINALS[row])
-        },
-        || unsafe { crate::detour::detour_leaf(base, size, &WRITE_BACK_LEAF, write_back_leaf as *const () as usize,&ORIGINAL_WRITE_BACK) },
-        || {
-            IMAGE.store(base, Ordering::Release);
-            assert!(SINKS.set(sinks).is_ok(), "heap event sink published twice");
-            HOOKED.store(true, Ordering::Release);
-        },
-    );
-    if result.is_ok() {transaction.commit();} else {drop(transaction);}
-    result
+    unsafe{preflight(base,size)?;}
+    let mut transaction=crate::detour::Transaction::new(HOOKS+1);
+    unsafe{place_in(base,size,&mut transaction)?;}
+    publish(base,sinks);
+    transaction.commit();
+    Ok(())
+}
+
+static ATTEMPTED:AtomicBool=AtomicBool::new(false);
+pub(crate) fn claim_install()->Result<(),crate::detour::Error>{
+    if ATTEMPTED.swap(true,Ordering::AcqRel){Err(crate::detour::Error::AlreadyAttempted)}else{Ok(())}
+}
+
+pub(crate) fn ranges()->impl Iterator<Item=(usize,usize)> {
+    TABLE.sites.iter().map(|s|(s.at,s.len))
+        .chain(std::iter::once((WRITE_BACK_LEAF.at,WRITE_BACK_LEAF.len)))
+}
+
+pub(crate) unsafe fn preflight(base:usize,size:usize)->Result<(),crate::detour::Error>{
+    for site in &TABLE.sites{unsafe{crate::detour::displaced(base,size,site)?;}}
+    unsafe{crate::detour::leaf_bytes(base,size,&WRITE_BACK_LEAF)?;}
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::detour::Transaction)->Result<(),crate::detour::Error>{
+    let hooks=handlers();
+    for (row,site) in TABLE.sites.iter().enumerate(){
+        unsafe{transaction.place(base,size,site,hooks[row],&ORIGINALS[row])?;}
+    }
+    unsafe{transaction.leaf(base,size,&WRITE_BACK_LEAF,write_back_leaf as *const () as usize,&ORIGINAL_WRITE_BACK)}
+}
+#[cfg(not(windows))]
+pub(crate) unsafe fn place_in(_:usize,_:usize,_:&mut crate::detour::Transaction)->Result<(),crate::detour::Error>{
+    Err(crate::detour::Error::NoRoom)
+}
+
+pub(crate) fn publish(base:usize,sinks:Sinks){
+    IMAGE.store(base,Ordering::Release);
+    assert!(SINKS.set(sinks).is_ok(),"heap event sink published twice");
+    HOOKED.store(true,Ordering::Release);
 }
 
 fn install_all(

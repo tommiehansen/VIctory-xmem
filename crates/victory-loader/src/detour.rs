@@ -377,6 +377,17 @@ impl Transaction {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(crate) unsafe fn leaf(&mut self,base:usize,size:usize,leaf:&Leaf,
+        handler:usize,original:&'static AtomicUsize)->Result<(),Error>{
+        self.placed.try_reserve(1).map_err(|_|Error::NoRoom)?;
+        let bytes=unsafe{leaf_bytes(base,size,leaf)}?;
+        let entry=leaf_entry(leaf.len,handler)?;
+        unsafe{detour_leaf(base,size,leaf,handler,original)?;}
+        self.placed.push((base+leaf.at,bytes,entry,Some(original)));
+        Ok(())
+    }
+
     pub(crate) fn commit(mut self) {
         self.placed.clear();
     }

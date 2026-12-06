@@ -281,7 +281,7 @@ impl Handlers {
 }
 
 /// Install the complete reference group together with the existing
-/// lifecycle owners (35 unique sites). The caller must choose this instead
+/// lifecycle and HeapFeed owners (52 unique sites). The caller must choose this instead
 /// of separate lifecycle/root installation, before any title thread runs.
 /// # Safety
 /// All replacements implement the pinned ABI; no partially wired Pieces
@@ -290,7 +290,7 @@ impl Handlers {
 /// before allowing the title to execute.
 #[cfg(windows)]
 pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
-    sinks:crate::semantic_events::Sinks)->Result<(),crate::detour::Error>{
+    sinks:crate::semantic_events::Sinks,heap_sinks:crate::heap_events::Sinks)->Result<(),crate::detour::Error>{
     use crate::detour::{self,Error};
     if hash!=BUILD{return Err(Error::UnsupportedBuild);}
     let extra=handlers.plan();
@@ -305,14 +305,18 @@ pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
     }
     for site in crate::semantic_events::sites(){unsafe{detour::displaced(base,size,site)?;}}
     for patch in &LOADS{unsafe{patch.original(base,size)?;}}
+    unsafe{crate::heap_events::preflight(base,size)?;}
     crate::semantic_events::claim_install()?;
-    let mut transaction=detour::Transaction::new(35);
+    crate::heap_events::claim_install()?;
+    let mut transaction=detour::Transaction::new(52);
     unsafe{crate::semantic_events::place_in(base,size,&mut transaction)?;}
     for (site,h) in extra{
         unsafe{transaction.place(base,size,site,h.address,h.original)?;}
     }
     for patch in &LOADS{unsafe{transaction.patch(base,size,patch)?;}}
+    unsafe{crate::heap_events::place_in(base,size,&mut transaction)?;}
     crate::semantic_events::publish_pager(sinks,handlers.lifecycle);
+    crate::heap_events::publish(base,heap_sinks);
     transaction.commit();
     Ok(())
 }
@@ -321,6 +325,17 @@ pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
 mod tests {
     use super::*;
     fn overlap(a:usize,n:usize,b:usize,m:usize)->bool {a<b+m && b<a+n}
+
+    #[test]
+    fn all_52_sites_including_cache_leaf_are_disjoint(){
+        let mut ranges:Vec<_>=crate::semantic_events::sites().iter().map(|s|(s.at,s.len)).collect();
+        ranges.extend(sites().iter().filter(|(_,s)|owner(s)!=Owner::Lifecycle).map(|(_,s)|(s.at,s.len)));
+        ranges.extend(LOADS.iter().map(|p|(p.at,p.len)));
+        ranges.extend(crate::heap_events::ranges());
+        assert_eq!(ranges.len(),52);
+        ranges.sort_unstable();
+        for pair in ranges.windows(2){assert!(pair[0].0+pair[0].1<=pair[1].0,"overlap: {pair:?}");}
+    }
 
     #[test]
     fn reference_sites_have_one_owner_and_disjoint_rewrites() {
