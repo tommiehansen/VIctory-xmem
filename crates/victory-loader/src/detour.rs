@@ -101,6 +101,11 @@ pub fn well_formed(site: &Site) -> Result<(), Error> {
     if let Some(&at) = site.rip_relative.iter().find(|&&at| at.checked_add(4).is_none_or(|end| end > site.len)) {
         return Err(Error::Displacement(at));
     }
+    for (i,&at) in site.rip_relative.iter().enumerate() {
+        if site.rip_relative[..i].iter().any(|&b|b.abs_diff(at)<4) {
+            return Err(Error::Displacement(at));
+        }
+    }
     if !hash_ok(site.hash) {
         return Err(Error::NoHash);
     }
@@ -112,7 +117,7 @@ pub fn well_formed(site: &Site) -> Result<(), Error> {
 ///
 /// # Safety
 /// `size` bytes at `base` are mapped and readable.
-pub unsafe fn displaced(base: usize, size: usize, site: &Site) -> Result<&'static [u8], Error> {
+pub unsafe fn displaced(base: usize, size: usize, site: &Site) -> Result<Vec<u8>, Error> {
     well_formed(site)?;
     if base.checked_add(size).is_none() || site.at.checked_add(site.len).is_none_or(|end| end > size) {
         return Err(Error::Outside);
@@ -123,7 +128,7 @@ pub unsafe fn displaced(base: usize, size: usize, site: &Site) -> Result<&'stati
     if blake3::hash(there).to_hex().as_str() != site.hash {
         return Err(Error::Differs);
     }
-    Ok(there)
+    Ok(there.to_vec())
 }
 
 /// The code of one slot at `relay`, for the function at `target` whose first
@@ -142,7 +147,9 @@ pub fn slot_code(
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(Error::Length(len));
     }
-    let copy = relay + JUMP_LEN;
+    let copy = relay.checked_add(JUMP_LEN).ok_or(Error::Outside)?;
+    target.checked_add(len).ok_or(Error::Outside)?;
+    relay.checked_add(SLOT).ok_or(Error::Outside)?;
     let mut code = Vec::with_capacity(SLOT);
     code.extend_from_slice(&JUMP);
     code.extend_from_slice(&(handler as u64).to_le_bytes());
@@ -157,8 +164,8 @@ pub fn slot_code(
         // that is the end of the displacement.)
         let field = JUMP_LEN + at;
         let old = i32::from_le_bytes(code[field..field + 4].try_into().expect("four bytes"));
-        let aimed = (target + at + 4).wrapping_add_signed(old as isize);
-        let new = i32::try_from(aimed as i64 - (copy + at + 4) as i64).map_err(|_| Error::Reach(aimed))?;
+        let aimed = (target + at + 4).checked_add_signed(old as isize).ok_or(Error::Outside)?;
+        let new = i32::try_from(aimed as i128 - (copy + at + 4) as i128).map_err(|_| Error::Reach(aimed))?;
         code[field..field + 4].copy_from_slice(&new.to_le_bytes());
     }
     code.extend_from_slice(&JUMP);
@@ -172,7 +179,8 @@ pub fn entry_code(target: usize, len: usize, relay: usize) -> Result<Vec<u8>, Er
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(Error::Length(len));
     }
-    let jump = i32::try_from(relay as i64 - (target + 5) as i64).map_err(|_| Error::Reach(relay))?;
+    let next=target.checked_add(5).ok_or(Error::Outside)?;
+    let jump = i32::try_from(relay as i128 - next as i128).map_err(|_| Error::Reach(relay))?;
     let mut code = vec![0xCC; len];
     code[0] = 0xE9;
     code[1..5].copy_from_slice(&jump.to_le_bytes());
@@ -216,7 +224,7 @@ pub unsafe fn detour(
 
     // SAFETY: by the caller.
     let _one = crate::console_insn::PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = unsafe { displaced(base, size, site) }?.to_vec();
+    let bytes = unsafe { displaced(base, size, site) }?;
     let target = base + site.at;
     if (target % PAGE) + site.len > PAGE {
         return Err(Error::CrossPage);
@@ -311,7 +319,7 @@ impl Transaction {
         use std::sync::atomic::Ordering;
         // Reserve undo storage before modifying executable code.
         self.placed.try_reserve(1).map_err(|_|Error::NoRoom)?;
-        let bytes=unsafe {displaced(base,size,site)}?.to_vec();
+        let bytes=unsafe {displaced(base,size,site)}?;
         let target=base+site.at;
         unsafe {detour(base,size,site,handler,original)}?;
         let relay=original.load(Ordering::Acquire).checked_sub(JUMP_LEN)
@@ -381,19 +389,44 @@ pub unsafe fn leaf_bytes(base: usize, size: usize, leaf: &Leaf) -> Result<Vec<u8
     Ok(bytes.to_vec())
 }
 
+/// Observe a complete position-independent leaf without changing its
+/// original behavior. A private executable copy retains internal branches.
 /// # Safety
-/// As leaf_bytes; handler has the original ABI and process lifetime. The
-/// caller proves replacement preserves required host-visible behavior.
+/// As leaf_bytes. The pinned full leaf has no references outside its own
+/// code (including RIP-relative operands), no external branch targets or
+/// stack/unwind frame; handler and original have the exact leaf ABI.
 #[cfg(windows)]
-pub unsafe fn replace_leaf(base: usize, size: usize, leaf: &Leaf, handler: usize) -> Result<(), Error> {
-    let _one = crate::console_insn::PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = unsafe { leaf_bytes(base, size, leaf) }?;
-    let entry = leaf_entry(leaf.len, handler)?;
-    unsafe { publish_entry(base + leaf.at, &bytes, &entry) }
+pub unsafe fn detour_leaf(base:usize,size:usize,leaf:&Leaf,handler:usize,
+    original:&AtomicUsize)->Result<(),Error> {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,VirtualProtect,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE,PAGE_EXECUTE_READ};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let _one=crate::console_insn::PATCHING.lock().unwrap_or_else(|e|e.into_inner());
+    let bytes=unsafe {leaf_bytes(base,size,leaf)}?;
+    let entry=leaf_entry(leaf.len,handler)?;
+    // SAFETY: private page, never executable while it is written.
+    unsafe {
+        let copy=VirtualAlloc(std::ptr::null(),PAGE,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        if copy.is_null(){return Err(Error::NoRoom);}
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(),copy.cast::<u8>(),bytes.len());
+        let mut old=0;
+        if VirtualProtect(copy,PAGE,PAGE_EXECUTE_READ,&mut old)==0
+            || FlushInstructionCache(GetCurrentProcess(),copy,bytes.len())==0 {
+            VirtualFree(copy,0,MEM_RELEASE);
+            return Err(Error::Protect);
+        }
+        if let Err(e)=publish_entry(base+leaf.at,&bytes,&entry) {
+            VirtualFree(copy,0,MEM_RELEASE);
+            return Err(e);
+        }
+        original.store(copy as usize,Ordering::Release);
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-pub unsafe fn replace_leaf(_: usize, _: usize, _: &Leaf, _: usize) -> Result<(), Error> {
+pub unsafe fn detour_leaf(_:usize,_:usize,_:&Leaf,_:usize,_:&AtomicUsize)->Result<(),Error> {
     Err(Error::NoRoom)
 }
 
@@ -422,6 +455,7 @@ mod tests {
         assert_eq!(well_formed(&site(20, &[])), Err(Error::Length(20)));
         assert_eq!(well_formed(&site(7, &[4])), Err(Error::Displacement(4)));
         assert_eq!(well_formed(&site(7, &[3])), Ok(()));
+        assert_eq!(well_formed(&site(9, &[3,4])),Err(Error::Displacement(4)));
         assert_eq!(well_formed(&site(5, &[])), Ok(()));
         let upper = Site { hash: "B5F350944D522A7931D90CCF29586793029E98B63A69DBAC975909953924A23D", ..site(7, &[]) };
         assert_eq!(well_formed(&upper), Err(Error::NoHash));
@@ -434,7 +468,7 @@ mod tests {
         let base = image.as_ptr() as usize;
         let ok = Site { at: 8, len: 7, hash: leak_hash(&image[8..15]), rip_relative: &[] };
         // SAFETY: the image is ours and readable.
-        assert_eq!(unsafe { displaced(base, image.len(), &ok) }, Ok(&image[8..15]));
+        assert_eq!(unsafe { displaced(base, image.len(), &ok) }, Ok(image[8..15].to_vec()));
         let other = Site { hash: leak_hash(&image[9..16]), ..ok };
         // SAFETY: as above.
         assert_eq!(unsafe { displaced(base, image.len(), &other) }, Err(Error::Differs));
@@ -545,6 +579,33 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn complete_leaf_keeps_original_internal_branch_and_result() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualProtect,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE,PAGE_EXECUTE_READ};
+        static ORIGINAL:AtomicUsize=AtomicUsize::new(0);
+        extern "system" fn handler(a:u64)->u64 {
+            let original:extern "system" fn(u64)->u64=unsafe{std::mem::transmute(ORIGINAL.load(Ordering::Acquire))};
+            original(a)+100
+        }
+        // Our own leaf: jump over a trap to mov rax,rcx; add rax,1; ret.
+        let mut code=vec![0xeb,0x01,0xcc,0x48,0x89,0xc8,0x48,0x83,0xc0,0x01,0xc3];
+        code.resize(30,0x90);
+        let page=unsafe{VirtualAlloc(std::ptr::null(),PAGE,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)} as usize;
+        assert_ne!(page,0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(),page as *mut u8,code.len());
+            let mut old=0;
+            assert_ne!(VirtualProtect(page as *const _,PAGE,PAGE_EXECUTE_READ,&mut old),0);
+        }
+        let call:extern "system" fn(u64)->u64=unsafe{std::mem::transmute(page)};
+        assert_eq!(call(7),8);
+        let leaf=Leaf{at:0,len:30,hash:leak_hash(&code)};
+        unsafe{detour_leaf(page,PAGE,&leaf,handler as *const () as usize,&ORIGINAL)}.unwrap();
+        assert_eq!(call(7),108);
+    }
+
     /// A detour of a function of ours, run: the handler is called in its
     /// place, calls the function as it was through `original`, and the
     /// function's RIP-relative load, moved into the copy, still reads its
@@ -627,7 +688,7 @@ mod tests {
             assert!(unsafe {transaction.place(image,PAGE,&other,handler as *const () as usize,&UNUSED)}.is_err());
         }
         assert_eq!(SECOND.load(Ordering::Acquire),0);
-        assert_eq!(unsafe {displaced(image,PAGE,&second_site)},Ok(&second_code[..7]));
+        assert_eq!(unsafe {displaced(image,PAGE,&second_site)},Ok(second_code[..7].to_vec()));
         let call_second:extern "system" fn(u64)->u64=unsafe {std::mem::transmute(second)};
         assert_eq!(call_second(2),42);
     }

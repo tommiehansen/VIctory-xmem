@@ -2,8 +2,8 @@
 // Adapted from BoyfriendOfMandy/victory-linux-nvidia #151 (3e4d09d),
 // based on the Larp AMD heap event implementation, GPL-3.0-or-later.
 //! Engine graphics-heap event translation for DR XV.
-//! Hook installation is not wired into the application until the complete
-//! event-time staging and submission backend is ready. Keep legacy
+//! Hook installation is diagnostic-only until live admission is qualified.
+//! Keep legacy
 //! constant filling; alignment patches are deferred to backend qualification.
 
 use std::cell::Cell;
@@ -414,8 +414,13 @@ pub const WRITE_BACK_LEN: usize = 30;
 pub const WRITE_BACK_HASH: &str = "64f9fc06c1b628c35b844991221fbf292eea927658a36ef001c88a9e2276732c";
 const WRITE_BACK_LEAF: crate::detour::Leaf = crate::detour::Leaf { at: WRITE_BACK_RVA, len: WRITE_BACK_LEN, hash: WRITE_BACK_HASH };
 
-// Reference's coherent-host replacement. Installed last, after all detours.
+// Preserve the original cache writeback when merely observing the title.
+// The pinned reference describes a position-independent leaf whose loop
+// touches only the supplied range, with no external data or calls.
+static ORIGINAL_WRITE_BACK:AtomicUsize=AtomicUsize::new(0);
 extern "system" fn write_back_leaf(address: usize, len: usize) {
+    let original:extern "system" fn(usize,usize)=unsafe{std::mem::transmute(ORIGINAL_WRITE_BACK.load(Ordering::Acquire))};
+    original(address,len);
     fence(Ordering::Release);
     written_back(address, len);
 }
@@ -1715,7 +1720,7 @@ pub unsafe fn install(
         |row, site| unsafe {
             transaction.place(base, size, site, hooks[row], &ORIGINALS[row])
         },
-        || unsafe { crate::detour::replace_leaf(base, size, &WRITE_BACK_LEAF, write_back_leaf as *const () as usize) },
+        || unsafe { crate::detour::detour_leaf(base, size, &WRITE_BACK_LEAF, write_back_leaf as *const () as usize,&ORIGINAL_WRITE_BACK) },
         || {
             IMAGE.store(base, Ordering::Release);
             assert!(SINKS.set(sinks).is_ok(), "heap event sink published twice");
