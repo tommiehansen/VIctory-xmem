@@ -8,7 +8,7 @@ use super::{Host, send, fail};
 use crate::shadow::Shadow;
 use crate::semantic_heap::HeapProof;
 use crate::semantic_memory::Span;
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Resource,D3D12_RESOURCE_DIMENSION_BUFFER,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_HEAP_PROPERTIES,D3D12_HEAP_TYPE_DEFAULT};
 use windows::core::{Interface,IUnknown};
 use std::sync::{Arc,Mutex,OnceLock};
 
@@ -39,8 +39,17 @@ pub(crate) unsafe fn admit(
             && replica.shadow.buffer==buffer
             && crate::semantic_observer::graphics_current(&replica.proof)).then_some(replica);
     }
-    // SAFETY: caller provides a live resource.
-    if unsafe { buffer.GetDesc() }.Width < span.len() as u64 { return None; }
+    // SAFETY: caller provides a live resource. A texture, upload heap,
+    // placed/shared heap or buffer without UAV permission is not a replica.
+    let desc=unsafe {buffer.GetDesc()};
+    let mut props=D3D12_HEAP_PROPERTIES::default();
+    if desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width<span.len() as u64
+        || desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0==0
+        || unsafe {buffer.GetHeapProperties(Some(&mut props),None)}.is_err()
+        || props.Type!=D3D12_HEAP_TYPE_DEFAULT || unsafe {buffer.GetGPUVirtualAddress()}==0
+        || crate::inplace::shown_bytes(span.start(),span.len()).is_some() {
+        return None;
+    }
     let identity=buffer.cast::<IUnknown>().ok()?.as_raw() as usize;
     let proof=crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic)?;
     assert!(REPLICA.set(Replica{shadow:Arc::new(Shadow::semantic_replica(buffer,span)),identity,proof,diagnostic}).is_ok(),"semantic replica published twice");
@@ -50,8 +59,9 @@ pub(crate) unsafe fn admit(
 /// Route every admitted view to the same native resource; never mix replicas.
 pub(crate) fn lookup(address:u64,len:u64)->Option<Arc<Shadow>> {
     let replica=REPLICA.get()?;
-    let span=Span::new(address as usize,len.max(1) as usize)?;
-    if !replica.proof.span.overlaps(span) { return None; }
+    if !overlaps(address,len) {return None;}
+    let span=Span::new(address as usize,len.max(1) as usize)
+        .unwrap_or_else(||fail(format_args!("invalid overlapping semantic graphics range")));
     if !replica.proof.span.contains(span) || !crate::semantic_observer::graphics_current(&replica.proof) {
         fail(format_args!("semantic graphics view straddles or outlives its admission"));
     }
@@ -79,14 +89,20 @@ pub(crate) fn directory_page(start:u64,len:u64)->Option<(Arc<Shadow>,bool)> {
 }
 
 pub(crate) fn reject_legacy_overlap(start:u64,len:u64) {
-    if let Some(replica)=REPLICA.get()
-        && let Some(span)=Span::new(start as usize,len as usize)
-        && replica.proof.span.overlaps(span) {
+    if len!=0 && overlaps(start,len) {
         fail(format_args!("legacy window overlaps the semantic graphics replica"));
     }
 }
 
 pub(crate) fn admitted()->bool {REPLICA.get().is_some()}
+
+/// Check the exact ownership epoch even for an upload-free consumer.
+pub(super) fn validate_consumer() {
+    let r=REPLICA.get().expect("marked semantic consumer");
+    if !crate::semantic_observer::graphics_current(&r.proof) {
+        fail(format_args!("semantic ownership changed before consumer execution"));
+    }
+}
 
 pub(crate) fn is_resource(object:&IUnknown)->bool {
     REPLICA.get().is_some_and(|r|r.identity==object.as_raw() as usize)

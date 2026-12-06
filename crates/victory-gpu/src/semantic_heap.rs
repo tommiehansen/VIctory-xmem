@@ -434,22 +434,17 @@ impl Graphics {
         let Some(proof)=&self.proof else { return false; };
         if !proof.span.contains(span) { return false; }
         let at=span.start()-proof.span.start();
-        let mut bytes=Vec::new();
-        if bytes.try_reserve_exact(span.len()).is_err() {
-            self.poisoned=true; return false;
-        }
-        bytes.resize(span.len(),0);
-        // Compare only CPU-owned runs; a GPU-owned page may not be CPU mapped.
-        let mut i=0;
-        while i<bytes.len() {
-            if proof.excluded.iter().any(|&(a,b)| a<=at+i && at+i<b) {
-                i+=1; continue;
-            }
-            let first=i;
-            while i<bytes.len() && !proof.excluded.iter().any(|&(a,b)| a<=at+i && at+i<b) { i+=1; }
-            if !read(span.start()+first,&mut bytes[first..i])
-                || bytes[first..i]!=model[at+first..at+i] {
-                self.poisoned=true; return false;
+        let mut scratch=[0u8;4096];
+        // Never allocate a full heap-sized temporary for a diagnostic read.
+        // The same CPU-only clipping applies to every independent chunk.
+        for (a,b) in outside_iter(at,at+span.len(),&proof.excluded) {
+            for from in (a..b).step_by(scratch.len()) {
+                let n=(b-from).min(scratch.len());
+                if !read(proof.span.start()+from,&mut scratch[..n])
+                    || scratch[..n]!=model[from..from+n] {
+                    self.poisoned=true;
+                    return false;
+                }
             }
         }
         !self.poisoned

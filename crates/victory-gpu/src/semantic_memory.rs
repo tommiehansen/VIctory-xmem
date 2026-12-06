@@ -226,6 +226,7 @@ impl Registry {
     /// which lifetime. Disable immutable classification for the process;
     /// retain legacy behavior rather than guessing or recycling a token.
     fn lose_lock_tracking(&mut self) {
+        if self.lock_tracking_lost {return;}
         self.lock_tracking_lost=true;
         self.locks.clear();
         let keys:Vec<_>=self.allocations.keys().copied().collect();
@@ -291,6 +292,10 @@ impl Registry {
             self.invalidate_object(object);
             return;
         };
+        if window.object!=object || window.span!=span {
+            // A mismatched close may not retire the actual outstanding open.
+            self.lose_lock_tracking();
+        }
         let key=self.key(window.object);
         let valid=key.is_some_and(|key| {
             let a=self.allocations[&key];

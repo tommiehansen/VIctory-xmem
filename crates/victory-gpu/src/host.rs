@@ -2746,6 +2746,7 @@ fn placed_landed(finished: u64) {
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    semantic:bool,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -2804,6 +2805,7 @@ struct Sent {
 /// shaders (as on the console, where the card reads title memory when it
 /// runs, not when the list is submitted).
 struct Flight {
+    semantic:bool,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -4298,7 +4300,7 @@ impl Host {
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
-                    let semantic=semantic_feed::admitted() || flight.card.as_ref().is_some_and(|p|p.events.is_some());
+                    let semantic=flight.semantic || flight.card.as_ref().is_some_and(|p|p.events.is_some());
                     let completed=if semantic {unsafe {self.fence.GetCompletedValue()}}else{0};
                     if semantic && !crate::semantic_heap::fence_complete(flight.fence,completed) {
                         fail(format_args!("semantic flight cannot land before its actual fence"));
@@ -4430,6 +4432,7 @@ impl Host {
             join_ranges(written, sent.texture_back_ranges.iter().copied());
             *flying += order.len();
             items.push(Late::Run(Flight {
+                semantic:sent.semantic,
                 number: sent.number,
                 fence: *submitted,
                 lists,
@@ -4482,6 +4485,7 @@ impl Host {
             join_ranges(written, sent.texture_back_ranges.iter().copied());
             *flying += 1;
             items.push(Late::Run(Flight {
+                semantic:sent.semantic,
                 number,
                 fence: *submitted,
                 lists: Vec::new(),
@@ -4811,6 +4815,7 @@ impl Host {
                 Err(lists)
             };
             // SAFETY: closed lists; the fence is ours.
+            if semantic {semantic_feed::validate_consumer();}
             let signalled = unsafe {
                 image_fence::sending(*submitted);
                 match &lists {
@@ -4866,6 +4871,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
+                semantic,
                 number: this_submission,
                 card,
                 texture_back_ranges,
@@ -4877,6 +4883,7 @@ impl Host {
         submitting(2, runs.len());
         *submitted += 1;
         let sent_at = crate::clock::Instant::now();
+        if semantic {semantic_feed::validate_consumer();}
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
@@ -4902,7 +4909,7 @@ impl Host {
         }
         let _ = &firsts;
         let completed=unsafe {self.fence.GetCompletedValue()};
-        if (semantic_feed::admitted() || card.as_ref().is_some_and(|p|p.events.is_some()))
+        if (semantic || card.as_ref().is_some_and(|p|p.events.is_some()))
             && !crate::semantic_heap::fence_complete(*submitted,completed) {
             fail(format_args!("semantic synchronous submission fence did not complete"));
         }
@@ -6052,7 +6059,7 @@ impl HostList {
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
-        if semantic_feed::gpu_owned_source(src as usize,len) || semantic_feed::overlaps(dst as u64,len as u64) {
+        if len!=0 && (semantic_feed::overlaps(src as u64,len as u64) || semantic_feed::overlaps(dst as u64,len as u64)) {
             fail(format_args!("semantic buffer copy cannot fall back to title memory"));
         }
         let mut deferred = self.deferred();
@@ -6077,7 +6084,7 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        if semantic_feed::gpu_owned_source(src as usize,len){fail(format_args!("GPU-owned semantic source cannot be filled from title memory"));}
+        if len!=0 && semantic_feed::overlaps(src as u64,len as u64){fail(format_args!("semantic source cannot be filled from a potentially later title version"));}
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len));
@@ -7640,6 +7647,12 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // Generic CPU copies do not carry a semantic event revision or a
+    // completed GPU-to-CPU handoff. Never bypass that contract indirectly.
+    if len!=0 && semantic_feed::admitted() {
+        semantic_feed::reject_legacy_overlap(src as u64,len as u64);
+        semantic_feed::reject_legacy_overlap(dst as u64,len as u64);
+    }
     let _cost = crate::texture::cost(1);
     #[cfg(feature = "diagnostics")]
     let _cpu = crate::texture::read_profile(src as usize, len);
