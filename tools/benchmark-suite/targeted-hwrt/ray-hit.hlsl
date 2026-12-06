@@ -12,6 +12,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(scene,RAY_FLAG_NONE,0xff,ray);
     while(q.Proceed()) {}
-    bool hit=q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
-    result.Store3(tid.x*12,uint3(hit?1:0,hit?q.CommittedInstanceID():0xffffffffu,hit?asuint(q.CommittedRayT()):0));
+    if(q.CommittedStatus()==COMMITTED_TRIANGLE_HIT) {
+        result.Store3(tid.x*12,uint3(1,q.CommittedInstanceID(),asuint(q.CommittedRayT())));
+    } else {
+        result.Store3(tid.x*12,uint3(0,0xffffffffu,0));
+    }
 }
