@@ -13,15 +13,17 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git ed1dbaff31d858f2c486c796a5e5d7c8db7ceea2
-          git show ed1dbaff31d858f2c486c796a5e5d7c8db7ceea2:crates/victory-gpu/src/descriptor/host.rs > /tmp/host.rs
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git cc7ffe1fd319c6efc1f708fd7b9bde34f7bf440c
+          git show cc7ffe1fd319c6efc1f708fd7b9bde34f7bf440c:crates/victory-gpu/src/descriptor/host.rs > /tmp/host.rs
           python3 - <<'PY'
           from pathlib import Path
           s=Path("/tmp/host.rs").read_text()
           a=s.index("fn promote_stream_materials(")
           b=s.index("#[cfg(test)]",a)
           e=s.index("#[cfg(test)]\n#[test]\nfn stream_exact_scan",b)
-          Path("/tmp/queue.rs").write_text(s[a:e]+r'''
+          x=s.index("    fn in_order(")
+          y=s.index("    /// The entry of",x)
+          Path("/tmp/queue.rs").write_text("type Due = [Vec<(u64,u32,u64)>;2]; struct TextureQueue; impl TextureQueue {\n"+s[x:y]+"}\n"+s[a:e]+r'''
           fn legacy(mut order: Vec<(u32,u64)>, priority: &[(u32,u64)], frame:u64)->Vec<(u32,u64)> {
               let mut at=(frame%4) as usize;
               for &item in priority {
@@ -66,6 +68,37 @@ jobs:
                           let seq=if block%2==0{[false,true,true,false]}else{[true,false,false,true]};
                           for mode in seq{let t=run(mode);if mode{c.push(t);}else{b.push(t);}}
                           println!("DEV313_QUEUE n={n} wanted={w} block={block} base_ns={:.1} candidate_ns={:.1}",(b[0]+b[1])/2.,(c[0]+c[1])/2.);
+                      }
+                  }
+              }
+          }
+          #[test]
+          fn paired_production_due_window() {
+              use std::{hint::black_box,time::Instant};
+              let mut seed=739u64;
+              for (n, max) in [(1024usize,4096usize),(8192,4096),(22000,4096),(32768,4096),(22000,512)] {
+                  let mut entries:Vec<_>=(0..n as u32).map(|i|(u64::from(i%7),i,u64::from(i)+1)).collect();
+                  for i in (1..entries.len()).rev(){
+                      seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                      entries.swap(i,(seed>>32) as usize%(i+1));
+                  }
+                  for split in [0,n/4,n/2,n] {
+                      let due=[entries[..split].to_vec(),entries[split..].to_vec()];
+                      let run=|fast:bool|{
+                          let start=Instant::now();
+                          for f in 0..8 {
+                              let d=black_box(due.clone());
+                              let out=if fast {TextureQueue::in_order_exact(d,max,f%4)}else{TextureQueue::in_order(d,max,f%4)};
+                              black_box(out);
+                          }
+                          start.elapsed().as_nanos() as f64/8.
+                      };
+                      run(false);run(true);
+                      for block in 0..8 {
+                          let mut b=Vec::new();let mut c=Vec::new();
+                          let seq=if block%2==0{[false,true,true,false]}else{[true,false,false,true]};
+                          for mode in seq{let t=run(mode);if mode{c.push(t);}else{b.push(t);}}
+                          println!("DEV313_WINDOW n={n} max={max} retry={split} block={block} base_ns={:.1} candidate_ns={:.1}",(b[0]+b[1])/2.,(c[0]+c[1])/2.);
                       }
                   }
               }
