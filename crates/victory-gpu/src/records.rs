@@ -432,6 +432,28 @@ pub(crate) fn carried_range(view: &View) -> Option<(u64, u32)> {
     }
 }
 
+/// Optional production-path census. Do not mix these diagnostic timings
+/// with the uninstrumented paired benchmark or infer physical GPU time.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn native_profile_start() -> Option<std::time::Instant> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    (*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_PROFILE").as_deref()==Ok("1")))
+        .then(std::time::Instant::now)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn native_profile_end(start: Option<std::time::Instant>, event: &'static str,
+    count: usize, active: bool) {
+    if let Some(start) = start {
+        let ns = start.elapsed().as_nanos() as u64;
+        static ROWS: AtomicU64 = AtomicU64::new(0);
+        if ROWS.fetch_add(1,Relaxed) < 32768 {
+            tracing::info!(target:"native_abi_profile",frame=crate::frame::current(),
+                event,count,active,ns,"NATIVE_ABI_COMPONENT");
+        }
+    }
+}
+
 /// An immutable descriptor slot owned by the recording, not by a submission.
 pub(crate) struct NativeRawLease {
     heap: &'static HostHeap,
@@ -448,10 +470,14 @@ impl NativeRawLease {
 impl Drop for NativeRawLease {
     fn drop(&mut self) {
         // The recording owns these slots until its last execution retires.
+        #[cfg(feature = "diagnostics")]
+        let started = native_profile_start();
         for slot in self.slot..self.slot+self.count {
             self.heap.null_raw_at(slot);
         }
         self.heap.release(self.slot, self.count);
+        #[cfg(feature = "diagnostics")]
+        native_profile_end(started,"slot_retirement",self.count as usize,true);
     }
 }
 
@@ -497,12 +523,22 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
     let count = u32::try_from(prepared.len()).ok()?;
     if count == 0 || count > 8 { return None; }
     let heap = canon().host;
-    let slot = heap.dynamic(count)?;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    let slot = heap.dynamic(count);
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"slot_allocation",count as usize,slot.is_some());
+    let slot = slot?;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
     for (i,p) in prepared.iter().enumerate() {
         heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
     }
-    Some(NativeRawLease { heap, slot, count,
-        _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() })
+    let lease = NativeRawLease { heap, slot, count,
+        _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() };
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"descriptor_publication",count as usize,true);
+    Some(lease)
 }
 
 /// Validate the complete carried record, not just its tag or slot hint.

@@ -4512,14 +4512,36 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
-        let alternate = crate::pipeline::host_pipeline_for_native_raw(self.pipeline as This)
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let variant = crate::pipeline::host_pipeline_for_native_raw(self.pipeline as This);
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,"pipeline_variant",1,variant.is_some());
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let alternate = variant
             .and_then(|variant| self.native_raw_bindings(list, variant).map(|bindings| (variant, bindings)));
+        #[cfg(feature = "diagnostics")]
+        if variant.is_some() {
+            crate::records::native_profile_end(started,"guest_admission_and_prepare",
+                alternate.as_ref().map_or(0,|(_,v)|v.len()),alternate.is_some());
+        }
         let (p, native) = match &alternate {
             Some((variant, bindings)) => (*variant, bindings.as_slice()),
             None => (p, &[][..]),
         };
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
         let bound = self.bind_native(list, p, true, native)
             && (!self.planes_due(list) || self.bind_native(list, p, true, native));
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::records::native_profile_end(started,
+                if native.is_empty() {"legacy_bind"} else {"native_bind"},native.len(),bound);
+            if bound && !native.is_empty() {
+                crate::records::native_profile_end(started,"native_dispatch_recorded_candidate",native.len(),true);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {

@@ -6434,9 +6434,19 @@ impl HostList {
     }
 
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
-        let key = crate::records::native_raw_key(prepared)?;
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let key = crate::records::native_raw_key(prepared);
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
+        let key = key?;
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
         let mut deferred = self.deferred();
-        if let Some(&index) = deferred.native_raw_cache.get(&key) { return Some(index); }
+        let hit = deferred.native_raw_cache.get(&key).copied();
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,"cache_lookup",prepared.len(),hit.is_some());
+        if let Some(index) = hit { return Some(index); }
         let lease = crate::records::native_raw_publish(prepared)?;
         let index = lease.index();
         deferred.native_raw.push(lease);
