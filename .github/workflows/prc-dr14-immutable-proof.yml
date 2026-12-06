@@ -23,4 +23,5 @@ jobs:
           test "$(grep -c DR14_RAW_INCREMENTAL_EXACT cache.log)" -eq 2
           test "$(grep -c PRC_IMMUTABLE_PROOF cache.log)" -eq 24
           test "$(grep -c PRC_COLD_MATERIALIZE cache.log)" -eq 24
+          test "$(grep -c PRC_RAW_FIRST_GROUP cache.log)" -eq 48
       - run: cargo test --locked -p victory-shader --lib
