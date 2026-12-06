@@ -342,6 +342,81 @@ impl HostList {
         Some(between)
     }
 
+    /// A texture copy into a genuine unified-memory destination needs
+    /// neither a readback allocation nor a CPU landing copy. Keep the
+    /// exact mapped generation and publish its writes using the normal
+    /// placed-buffer flight/fence path.
+    pub(crate) fn texture_to_placed(
+        &self, dst:usize, len:u64, texture:&ID3D12Resource, sub:u32,
+        guest:&crate::resource::PlacedFootprint,
+        source_box:Option<[u32;6]>, private_source_span:impl FnOnce()->Option<(u64,u64)>,
+    )->bool{
+        if !direct_readback_enabled(){return false;}
+        // Older CPU landings in this list could otherwise overwrite
+        // the GPU copy. Refuse all of them, including unknown aliases.
+        if self.deferred().cpu_landing(){return false;}
+        let Some(host)=host() else{return false;};
+        let desc=unsafe{texture.GetDesc()};
+        if desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||desc.SampleDesc.Count!=1
+            ||!direct_texture_plane0_subresource(desc.MipLevels,desc.DepthOrArraySize,sub){return false;}
+        // Preserve the original single-layer whole-copy route. Expanded
+        // admission requires a private source and disjoint guest span.
+        let expanded = source_box.is_some() || desc.DepthOrArraySize != 1;
+        let private_source_span = if expanded {
+            let Some(span) = private_source_span() else { return false; };
+            Some(span)
+        } else { None };
+        let (footprint_desc, footprint_sub) = if let Some(region) = source_box {
+            let Some(region_desc) = guest.direct_readback_region_desc(&desc,sub,region) else {return false;};
+            (region_desc,0)
+        } else { (desc,sub) };
+        let mut footprint=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows=0u32;
+        let mut row=0u64;
+        let mut total=0u64;
+        unsafe{host.device.GetCopyableFootprints(&footprint_desc,footprint_sub,1,0,Some(&mut footprint),
+            Some(&mut rows),Some(&mut row),Some(&mut total));}
+        // No row repacking, partially written footprint or padded span.
+        if !guest.exact_host_copy(&footprint.Footprint)
+            ||!direct_readback_span(row,rows,footprint.Footprint.RowPitch,len,total)
+            ||!crate::um::placeable(dst as u64,len){return false;}
+        let Some(to)=crate::shadow::find(dst as u64,len).filter(|s|s.in_place()) else{return false;};
+        let offset=to.offset(dst as u64);
+        if !offset.is_multiple_of(512)||offset.checked_add(len).is_none_or(|end|end>to.width()){
+            return false;
+        }
+        if expanded && !private_source_span.is_some_and(|span|
+            direct_source_span(dst as u64,len,offset,to.width(),span)) {return false;}
+        footprint.Offset=offset;
+        // Hold both the buffer and its opened heap until retirement;
+        // refresh on an in-place shadow is a lease, not an upload.
+        to.refresh(self,dst as u64,len);
+        let from=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(texture)},
+            Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:sub},
+        };
+        let target=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(&to.buffer)},
+            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint},
+        };
+        // Same synchronization contract as place_copy. The texture's
+        // COPY_SOURCE state is established by the caller.
+        unsafe{
+            wait_for_all(host,&self.list);
+            let region = source_box.as_ref().map(|b| (b as *const [u32;6]).cast::<D3D12_BOX>());
+            self.list.CopyTextureRegion(&target,0,0,0,&from,region);
+            wait_for_all(host,&self.list);
+        }
+        to.gpu_writes(self,dst as u64,len);
+        self.deferred().direct_texture_readback=true;
+        self.changed_something();
+        DIRECT_READBACK[0].fetch_add(1,Ordering::Relaxed);
+        DIRECT_READBACK[1].fetch_add(len,Ordering::Relaxed);
+        true
+    }
+
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
@@ -351,8 +426,63 @@ impl HostList {
     }
 }
 
+pub(super) fn direct_readback_enabled()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_TEXTURE_DIRECT_READBACK").as_deref()==Ok("1"))
+}
+
+pub(crate) static DIRECT_READBACK:[std::sync::atomic::AtomicU64;2]=[const{std::sync::atomic::AtomicU64::new(0)};2];
+
+// D3D12 subresources are mip + layer*mips + plane*mips*layers.
+// Admit only the first plane, with the exact native footprint checked later.
+fn direct_texture_plane0_subresource(mips: u16, layers: u16, sub: u32) -> bool {
+    mips != 0 && layers != 0 && sub < u32::from(mips) * u32::from(layers)
+}
+
+#[cfg(test)]
+#[test]
+fn direct_texture_array_plane0_bounds() {
+    assert!(direct_texture_plane0_subresource(4, 6, 0));
+    assert!(direct_texture_plane0_subresource(4, 6, 4));
+    assert!(direct_texture_plane0_subresource(4, 6, 23));
+    assert!(!direct_texture_plane0_subresource(4, 6, 24));
+    assert!(!direct_texture_plane0_subresource(4, 1, 4));
+    assert!(!direct_texture_plane0_subresource(0, 6, 0));
+    assert!(!direct_texture_plane0_subresource(4, 0, 0));
+    assert!(!direct_texture_plane0_subresource(u16::MAX, u16::MAX, u32::MAX));
+}
+
+fn direct_source_span(src: u64, len: u64, offset: u64, width: u64, target: (u64, u64)) -> bool {
+    if len == 0 || target.1 == 0 || !offset.is_multiple_of(512)
+        || offset.checked_add(len).is_none_or(|end| end > width)
+    { return false; }
+    let (Some(end), Some(target_end)) = (src.checked_add(len), target.0.checked_add(target.1)) else {
+        return false;
+    };
+    end <= target.0 || target_end <= src
+}
+
+// A texture upload reads only the texels of each row. Padding need not
+// be materialized in a second buffer. The exact native extent still has
+// to fit, including every inter-row gap. Do not apply this to readbacks.
+
+fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
+    row!=0&&rows!=0&&row==u64::from(pitch)&&pitch.is_multiple_of(256)
+        &&row.checked_mul(u64::from(rows))==Some(len)&&total==len
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_readback_requires_exact_unpadded_span(){
+        use super::direct_readback_span as ok;
+        assert!(ok(1024,256,1024,262144,262144));
+        assert!(!ok(80,1,256,80,80));
+        assert!(!ok(1024,256,1024,262140,262144));
+        assert!(!ok(1024,256,1024,262144,262400));
+        assert!(!ok(0,0,0,0,0));
+    }
+
     /// What copies with two sides cost to make: buffers of 64 KiB on the card
     /// and in the PC's memory.
     #[test]

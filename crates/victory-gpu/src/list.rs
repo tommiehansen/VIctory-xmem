@@ -1352,10 +1352,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
-    let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
+    let (copy, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
         .ok_or("no host texture subresource")?;
-    let texture = &texture.texture;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let texture = &copy.texture;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1363,6 +1362,15 @@ fn read_back(
         crate::texture::upload(list, src.resource, texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
+    if list.texture_to_placed(data as usize,bytes,texture,src_sub,&dst.footprint,
+        unsafe {source_box.as_ref()}.copied(), || {
+            if copy.private_copy_target() && crate::resource::twin(src.resource).is_none() {
+                crate::resource::texture_copy_span(src.resource)
+            } else { None }
+        }){
+        return Ok(());
+    }
+    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     from.footprint.offset = u64::from(src_sub);
