@@ -37,6 +37,17 @@ pub fn resolve_pr_with_base(
         std::fs::read_to_string(&cache).with_context(|| {
             format!("no verified metadata for {pr_repo} #{pr_number}; resolve once online first")
         })?
+    } else if let Some(path) = std::env::var_os("BENCH_VERIFIED_PR_METADATA") {
+        // The workflow fetched this document using authenticated gh in a
+        // separate step. Never pass its token to candidate benchmark code.
+        // Require independent discovered pins; all ordinary JSON and git
+        // identity checks below still apply, plus the workflow's post-check.
+        if std::env::var("BENCH_EXPECTED_PR_HEAD").is_err()
+            || std::env::var("BENCH_EXPECTED_PR_BASE_TIP").is_err()
+        {
+            bail!("verified PR metadata requires both discovered revision pins");
+        }
+        std::fs::read_to_string(path).context("reading authenticated workflow PR metadata")?
     } else {
         fetch_metadata(repo_root, &endpoint)?
     };

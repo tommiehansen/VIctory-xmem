@@ -83,6 +83,7 @@ jobs:
         if: matrix.mode != 'native'
         shell: bash
         run: |
+          export BENCH_VERIFIED_PR_METADATA="$RUNNER_TEMP/pr.json"
           if [ "$BENCH_MODE" = cpu ]; then
             python tools/benchmark-suite/portable-gpu/auto_pr.py --repo . --pr "$PR_NUMBER" --cpu-only --trust-pr --budget 1800 --out "$RUNNER_TEMP/pr-comparison"
           else
