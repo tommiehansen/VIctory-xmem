@@ -10601,7 +10601,8 @@ impl<'a> Lower<'a> {
     /// are read as numbers: its own dwords from its own view (#30).
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         if self.native_fixed_descriptor(site).is_some() || self.native_texture_descriptor(site).is_some()
-            || self.native_dynamic_cbv_descriptor(site).is_some() {
+            || self.native_dynamic_cbv_descriptor(site).is_some()
+            || self.native_dynamic_texture_descriptor(site).is_some() {
             for &(_, v) in &inst.writes {
                 self.stale.insert(v);
                 self.vals.insert(v, Val::Missing("native resource descriptor used as data"));
@@ -12466,6 +12467,44 @@ impl<'a> Lower<'a> {
         Some((root.slot,word.checked_add(u32::from(first))?))
     }
 
+    // A draw-uniform root constant selects the exact SRV record, not a
+    // per-lane descriptor or a value computed by the shader.
+    fn native_dynamic_texture_descriptor(&self,load:Site)->Option<(u8,u32)>{
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        if !*ON.get_or_init(||std::env::var("VICTORY_NATIVE_DYNAMIC_TEXTURE").as_deref()==Ok("1"))
+            || !NATIVE_FIXED.get()||super::shader::records()==0
+            || self.x.res.waterfall.loads.contains(&load){return None;}
+        let producer=&self.x.p.blocks[load.0].insts[load.1];
+        if producer.name()!="s_load_dwordx8"{return None;}
+        let a=self.scalar.get(&load)?;
+        let root=self.x.native.layout.get(a.param)?;
+        if root.root!=RootType::Table||a.dynamic.is_none()||a.dynamic2.is_some()||a.offset%32!=0{
+            return None;
+        }
+        let mut proofs=self.x.res.root_indexed_sites.iter().enumerate().filter(|&(_,site)|*site==load);
+        let (index,_)=proofs.next()?;
+        let proof=self.x.res.root_indexed_views.get(index)?;
+        if proof.table_slot!=root.slot||proof.byte_offset!=a.offset||proof.shift!=5
+            ||proofs.any(|(i,_)|self.x.res.root_indexed_views.get(i)!=Some(proof)){return None;}
+        let mut entries=self.x.native.used.iter().filter(|u|u.root==RootType::Table&&u.slot==root.slot);
+        if !entries.clone().any(|u|u.table_offset_dwords==a.offset/4)
+            ||entries.any(|u|u.kind!=ResourceType::Srv||u.dwords!=8||u.table_offset_dwords%8!=0){
+            return None;
+        }
+        let mut sites=HashSet::new();
+        for d in self.x.res.descriptors.iter().filter(|d|d.source.leaves().iter().any(|leaf|
+            matches!(leaf,Source::Loaded{load:l,..} if *l==load))){
+            if d.role!=Role::Resource||!matches!(&d.source,Source::Loaded{load:l,first:0} if *l==load)
+                ||!Self::native_texture_read(self.x.p.blocks[d.site.0].insts[d.site.1].name()){return None;}
+            sites.insert(d.site);
+        }
+        if sites.is_empty()||producer.writes.iter().any(|&(_,v)|
+            self.idx.phi_uses.contains_key(&v)
+                ||self.idx.inst_uses.get(&v).is_some_and(|uses|uses.iter().any(|u|!sites.contains(u)))
+                ||!self.descriptor_only(v)){return None;}
+        Some((root.slot,u32::try_from(index).ok()?))
+    }
+
     // A native binding is a pinned, uniform host slot for the whole
     // draw/dispatch. Unlike a guest heap load it cannot change in a
     // shader loop. Optionally materialize it once in the entry block,
@@ -12518,6 +12557,16 @@ impl<'a> Lower<'a> {
                     let index = self.host_word(RootType::Other(super::USER_NATIVE_TEXTURE_SRV), slot, word);
                     let h = self.s.heap_handle_at(block, index, false, false, props, true);
                     self.handles.insert(key, h);
+                    return Ok(h);
+                }
+                if !sampler&&*first==0&&(1..=9).contains(&(props.0&0xFF))&&props.0&0xF000==0
+                    &&let Some((slot,proof))=self.native_dynamic_texture_descriptor(*load){
+                    let block=self.native_handle_block();
+                    let key=(block,*load,*first,sampler,props);
+                    if let Some(&h)=self.handles.get(&key){return Ok(h);}
+                    let index=self.host_word(RootType::Other(super::USER_NATIVE_DYNAMIC_TEXTURE),slot,proof);
+                    let h=self.s.heap_handle_at(block,index,false,false,props,true);
+                    self.handles.insert(key,h);
                     return Ok(h);
                 }
                 let entry = self.s.entry;
