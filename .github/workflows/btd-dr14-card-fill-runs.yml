@@ -1,0 +1,17 @@
+name: DR XIV card fill runs
+on:
+  push:
+    branches: ['btd/dr14-card-fill-runs-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib card_fill_runs_preserve_boundaries_and_full_fallback -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib pull::tests -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib adjacent_texture_upload_reuses_recording_owned_bytes -- --ignored --nocapture
+        env:
+          VICTORY_WARP: '1'
