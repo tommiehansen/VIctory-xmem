@@ -1,7 +1,7 @@
-name: 313 exact-order production lifecycle
+name: 313 hardened legacy-equivalent production lifecycle
 on:
   push:
-    branches: [dev/313-exact-validation-20261206]
+    branches: [dev/313-regression-warp-20261206]
 permissions:
   contents: read
 jobs:
@@ -16,30 +16,30 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 d203c0ddce117f3a319c5c25fb0933b00113c9e2 cc7ffe1fd319c6efc1f708fd7b9bde34f7bf440c
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 previous:d203c0ddce117f3a319c5c25fb0933b00113c9e2 candidate:cc7ffe1fd319c6efc1f708fd7b9bde34f7bf440c; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 fe29c0dbdb85451a3a607a7cf9c750556e84cd66
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:fe29c0dbdb85451a3a607a7cf9c750556e84cd66; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
             cat tools/benchmark-suite/targeted-313/stage.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/texture.rs"
             cat tools/benchmark-suite/targeted-313/queue.rs >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/descriptor/host.rs"
-            fixture=base; if [[ "$name" = previous ]]; then fixture=candidate; fi
+            fixture=base
             cat "tools/benchmark-suite/targeted-313/$fixture.rs" >> "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
             # Keep all existing cases and add a material-dense burst.
-            python -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); s=p.read_text(encoding="utf-8"); s=s.replace("(\"pressure\",128,4096,true)]", "(\"pressure\",128,4096,true),(\"dense\",1024,4096,false)]"); s=s.replace(".step_by(2).take(64)", ".step_by(2).take(if case==\"dense\"{256}else{64})"); s=s.replace("let mut finished=vec![false;n as usize];", "let mut delivery=0xcbf29ce484222325u64;let mut finished=vec![false;n as usize];"); s=s.replace("selected+=1;", "selected+=1; delivery=(delivery ^ u64::from(slot)).wrapping_mul(0x100000001b3); delivery=(delivery ^ stamp).wrapping_mul(0x100000001b3);"); s=s.replace("oracle=exact\"", "delivery={delivery} oracle=exact\""); p.write_text(s,encoding="utf-8")' "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
+            python -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); s=p.read_text(encoding="utf-8"); s=s.replace("(\"pressure\",128,4096,true)]", "(\"pressure\",128,4096,true),(\"dense\",1024,4096,false),(\"all_due\",2048,0,false)]"); s=s.replace(".step_by(2).take(64)", ".step_by(2).take(if case==\"dense\"{256}else{64})"); s=s.replace("let mut finished=vec![false;n as usize];", "let mut delivery=0xcbf29ce484222325u64;let mut finished=vec![false;n as usize];"); s=s.replace("selected+=1;", "selected+=1; delivery=(delivery ^ u64::from(slot)).wrapping_mul(0x100000001b3); delivery=(delivery ^ stamp).wrapping_mul(0x100000001b3);"); s=s.replace("oracle=exact\"", "delivery={delivery} oracle=exact\""); p.write_text(s,encoding="utf-8")' "$RUNNER_TEMP/$name/crates/victory-gpu/src/draw.rs"
             (cd "$RUNNER_TEMP/$name" && cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle --no-run)
           done
           (cd "$RUNNER_TEMP/candidate" && cargo test --locked --release -p victory-gpu --features diagnostics --lib stream_exact -- --nocapture)
           for b in 0 1 2 3 4 5 6 7; do
-            if ((b%2==0)); then order=(base disabled previous enabled enabled previous disabled base); else order=(enabled previous disabled base base disabled previous enabled); fi
-            for p in 0 1 2 3 4 5 6 7; do
+            if ((b%2==0)); then order=(base enabled enabled base); else order=(enabled base base enabled); fi
+            for p in 0 1 2 3; do
               arm="${order[$p]}"
-              if [[ "$arm" = base ]]; then tree=base; elif [[ "$arm" = previous ]]; then tree=previous; else tree=candidate; fi
-              on=0; exact=0; if [[ "$arm" = previous ]]; then on=1; fi; if [[ "$arm" = enabled ]]; then exact=1; fi
+              if [[ "$arm" = base ]]; then tree=base; else tree=candidate; fi
+              on=0; exact=0
               (cd "$RUNNER_TEMP/$tree" && VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_STREAM_FRAME="$on" VICTORY_TEXTURE_STREAM_EXACT="$exact" PRC_ARM="$arm" PRC_BLOCK="$b" PRC_POS="$p" cargo test --locked --release -p victory-gpu --features diagnostics --lib prc_native_stream_lifecycle -- --ignored --nocapture --test-threads=1) 2>&1 | tee -a "$GITHUB_WORKSPACE/evidence.txt"
             done
           done
-          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 256
+          test "$(grep -c 'STREAM313 arm=' evidence.txt)" = 160
           python - <<'PY'
           import collections, re, statistics
           rows=[]
@@ -48,32 +48,36 @@ jobs:
               row=dict(re.findall(r'(\w+)=(\w+)',line.split("STREAM313 ",1)[1]))
               assert row["oracle"]=="exact", row
               rows.append(row)
-          assert len(rows)==256
-          for case in ("sparse","burst","pressure","dense"):
+          assert len(rows)==160
+          failures=[]
+          for case in ("sparse","burst","pressure","dense","all_due"):
               by=collections.defaultdict(list)
               for row in rows:
                   if row["case"]==case: by[row["block"],row["arm"]].append(row)
               for block in map(str,range(8)):
-                  arms=[by[block,arm] for arm in ("base","disabled","enabled","previous")]
+                  arms=[by[block,arm] for arm in ("base","enabled")]
                   assert all(len(a)==2 for a in arms)
-                  signatures={(r["delivery"],r["frames"],r["bytes"],r["selected"]) for a in arms[:3] for r in a}
+                  signatures={(r["delivery"],r["frames"],r["bytes"],r["selected"]) for a in arms for r in a}
                   assert len(signatures)==1,(case,block,signatures)
               for key in ("scan_ns","prepare_ns","max_frame_ns","submit_ns","total_ns","seed_ns"):
                   def value(r): return int(r["prepare_ns"])+int(r["submit_ns"]) if key=="total_ns" else int(r[key])
-                  ratios=[]
+                  ratios=[]; deltas=[]
                   for block in map(str,range(8)):
                       base=statistics.median(value(r) for r in by[block,"base"])
                       new=statistics.median(value(r) for r in by[block,"enabled"])
-                      ratios.append((new/base-1)*100)
-                  print(f"DEV313_RESULT case={case} metric={key} paired_pct={statistics.median(ratios):.3f} wins={sum(x<0 for x in ratios)}/8")
+                      ratios.append((new/base-1)*100); deltas.append(new-base)
+                  pct=statistics.median(ratios); delta=statistics.median(deltas); wins=sum(x<0 for x in ratios)
+                  print(f"DEV313_RESULT case={case} metric={key} paired_pct={pct:.3f} delta_ns={delta:.0f} wins={wins}/8")
+                  threshold=5000 if key=="scan_ns" else 20000
+                  if pct>5 and delta>threshold and wins<=1: failures.append((case,key,pct,delta))
+          assert not failures,failures
           PY
       - shell: bash
         run: |
           cd "$RUNNER_TEMP/candidate"
-          cargo test --locked -p victory-gpu --lib stream_exact -- --nocapture
-          cargo test --locked -p victory-gpu --lib stream_policy -- --nocapture
-          cargo test --locked -p victory-gpu --lib background_cursor -- --nocapture
-          cargo test --locked -p victory-gpu --lib stream_wanted_index_matches_linear_stamps -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib stream_hardened -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib the_due_index_matches_a_walk_of_every_slot -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib the_texture_queue_serves -- --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
