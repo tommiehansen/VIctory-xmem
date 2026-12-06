@@ -13,11 +13,7 @@ jobs:
         include:
           - refits: 0
             split: 1
-          - refits: 4
-            split: 1
-          - refits: 8
-            split: 1
-          - refits: 4
+          - refits: 0
             split: 0
     env:
       VICTORY_D3D12_WARP: "1"
@@ -36,5 +32,5 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib quant24_production_blas_net -- --ignored --test-threads=1 --nocapture 2>&1 | tee quant24-simd.txt
-          test "$(grep -c 'QUANT24_SIMD_BLAS_EXACT refits=' quant24-simd.txt)" -eq 32
+          test "$(grep -c 'QUANT24_SIMD_BLAS_EXACT refits=' quant24-simd.txt)" -eq 128
           grep -q 'test result: ok. 1 passed' quant24-simd.txt

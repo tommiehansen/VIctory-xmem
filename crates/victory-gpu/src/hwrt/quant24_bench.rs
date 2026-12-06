@@ -225,7 +225,7 @@ fn quant24_production_blas_net() {
     println!("QUANT24_MIN_VERTICES {}",quant24_min_vertices());
     let input: Vec<_> = VERTICES.iter().map(|&n| packed(n,8)).collect();
     let updated: Vec<_> = VERTICES.iter().map(|&n| packed(n,16)).collect();
-    let blocks = if verify_inputs_on() { 1 } else if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {8};
+    let blocks = if verify_inputs_on() { 1 } else if std::env::var_os("VICTORY_QUANT24_QUICK").is_some() {2} else {32};
     let selected = std::env::var("VICTORY_QUANT24_REFITS").ok().map(|s| s.parse::<usize>().unwrap());
     assert!(selected.is_none_or(|n| matches!(n, 0 | 4 | 8)));
     for refits in [0usize,4,8].into_iter().filter(|n| selected.is_none_or(|s| s == *n)) {
