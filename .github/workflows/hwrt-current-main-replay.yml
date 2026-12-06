@@ -1,28 +1,12 @@
-name: Reconciled current-main HWRT stack qualification
+name: Guest frame workload replay qualification
 on:
   push:
     branches: [prc/hwrt-current-main-replay-20261206]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  shader:
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: foundation
-            ref: cc15ca75876f6fdf0fdc0797af6ae7727171fe41
-          - name: full
-            ref: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.ref }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-shader --lib
-  native:
+  guest:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,72 +16,13 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git rev-parse HEAD | tee revision.txt
           cargo check --locked --workspace --all-targets
-          cargo test --locked -p victory-gpu --lib hwrt:: -- --test-threads=1
-          cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_ray_hit_equivalence --no-run
-          VICTORY_D3D12_WARP=1 cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle -- --ignored --nocapture --test-threads=1 2>&1 | tee remap.txt
-          test "$(grep -c 'HWRT_REMAP_LIFECYCLE mode=direct_proxy.*oracle=exact' remap.txt)" = 32
+          VICTORY_D3D12_WARP=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 2>&1 | tee guest-replay.log
+          test "$(grep -c 'PRC_GUEST_REPLAY backend=warp.*oracle=exact' guest-replay.log)" = 8
+          test "$(grep -c 'case=dense_geometry.*oracle=exact' guest-replay.log)" = 4
+          test "$(grep -c 'case=world_streaming.*oracle=exact' guest-replay.log)" = 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: reconciled-native
-          path: |
-            revision.txt
-            remap.txt
-  compare:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: invalidation
-            base: 0008362fd63bb477df277f361879f7bea2df47fc
-            head: 0008362fd63bb477df277f361879f7bea2df47fc
-            required_case: rt_freed_invalidation
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
-          - name: snapshots
-            base: 0008362fd63bb477df277f361879f7bea2df47fc
-            head: 0008362fd63bb477df277f361879f7bea2df47fc
-            required_case: rt_remap_sustained_streaming
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
-    env:
-      BASE_SHA: ${{ matrix.base }}
-      HEAD_SHA: ${{ matrix.head }}
-      BASE_FLAGS: ${{ matrix.base_flags }}
-      CAND_FLAGS: ${{ matrix.cand_flags }}
-      REQUIRED_CASE: ${{ matrix.required_case }}
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 418c0174aea9b84dd53ba422b57c93a0153fee3e
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
-        run: |
-          set -euo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$BASE_SHA" "$HEAD_SHA"
-          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
-          cargo fetch --locked
-          for sha in $(printf '%s\n' "$BASE_SHA" "$HEAD_SHA" | sort -u); do
-            p="$RUNNER_TEMP/deps-$sha"
-            git worktree add --detach "$p" "$sha"
-            (cd "$p" && cargo fetch --locked)
-            git worktree remove "$p"
-          done
-          args=()
-          for f in $BASE_FLAGS; do args+=(--base-env "$f"); done
-          for f in $CAND_FLAGS; do args+=(--cand-env "$f"); done
-          tools/benchmark-suite/run compare "$BASE_SHA" "$HEAD_SHA" --cpu-only --offline --suite raytracing --profile standard --blocks 8 --out "$RUNNER_TEMP/evidence" "${args[@]}" | tee "$RUNNER_TEMP/compare.log"
-          # Same production revision, nested feature arms; reject absent or unsupported evidence.
-          grep -E "raytracing/$REQUIRED_CASE[[:space:]]+[0-9.]+[[:space:]]+[0-9.]+.*identical" "$RUNNER_TEMP/compare.log" | grep -v Unsupported
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: reconciled-${{ matrix.name }}
-          path: ${{ runner.temp }}/evidence/
+          name: guest-replay
+          path: guest-replay.log
