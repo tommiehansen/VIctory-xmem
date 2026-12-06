@@ -2422,6 +2422,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+    vk_compute: Vec<vulkan::Lease>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -3740,6 +3742,8 @@ pub mod node_test;
 mod panel;
 mod place;
 pub(crate) mod rec;
+#[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+pub(crate) mod vulkan;
 #[cfg(test)]
 mod rtbench;
 #[cfg(feature = "diagnostics")]
