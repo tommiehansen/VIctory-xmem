@@ -15,8 +15,8 @@ Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay
 Comparative PR/report/handoff results: Markdown tables (metric, baseline, candidate, absolute/% change, units); single metric may use structured list. Separate counts/bytes, timings, compiler stats, FPS; label paired vs pooled, show regressions/scope. Link CI/commits/limits, fence commands. BTD authors readable handoffs; PRC reformats open PRs, #633 first; preserve evidence, no formatting-only reruns. Full standard: ledger c701dda6.
 
 ## Context discipline (all roles)
-- Filter ledgers/logs inside Code Mode; emit compact summaries, relevant ranges and exact errors only. Fetch full content internally for SHA-guarded appends; read historical evidence on demand.
-- Keep active checkpoint <= 8 KiB; retain all branch SHAs, run IDs and negative evidence in permanent history. Checkpoint before context exhaustion; new chats resume from this file + latest own checkpoint/role. Report <= 250 words per cycle unless user requests detail. Continue work during CI, no repetitive unchanged reruns.
+- Filter ledgers/logs inside Code Mode; emit parsed summaries (routine output <= 2 KiB), exact relevant excerpts/errors only; never dump raw logs, full ledgers or diffs. Fetch full content internally for SHA-guarded appends; read historical evidence on demand.
+- Keep active checkpoint <= 8 KiB; retain all branch SHAs, run IDs and negative evidence in permanent history. Checkpoint each material result and before switching workstreams; new chats resume from this file + latest own checkpoint/role. Report <= 250 words per cycle unless user requests detail. Continue work during CI, no repetitive unchanged reruns.
 - All existing DR XIV scope, ownership, semantic gates and revised review policy and 33 tracks remain in force. TL verifies/coordinates; BTD 100% breakthrough; PRC 100% qualification/delivery. No unauthorized source edits, force pushes, upstream merges or duplicate unqualified PRs. Exact outputs, paired warmed measurements, explicit activation/fallback, same baseline, no additive component FPS. Target RX9070XT 1440p RT / RX9060XT 1080p RT native 60+; no FG/upscaling/quality reduction; no physical title FPS verified.
  
 ## Source of truth / recent anchors
@@ -25,19 +25,16 @@ Comparative PR/report/handoff results: Markdown tables (metric, baseline, candid
 - [PERFORMANCE-QUALIFICATION](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PERFORMANCE-QUALIFICATION.md)
  
 ## PRC 35/30/25/10 — next
-- Frame replay 35%: eager/thin CI47662997157/47663980778 passed WARP; not paired proof. Build ONE normal-path HWRT+ABI+ownership workload, baseline/combined/isolation, GPU timestamps and complete critical path; reuse existing capture interface. AMD package is follow-up.
-- HWRT 30%: qualify sustained streaming and actual ray/indirect execution; #468 foundation and #429/#452/#634 dependency/conflict order retained. Prior WARP lifecycle -20.34%, snapshots -14.81%, invalidation-only +9.55% inconclusive; detailed pins in ledger.
-- Shader 25%: CI47664209841/47664664536 exact WARP/ACO passed; dynamic CBV ISA -35.44%, visibility -71.14%, zero spills; elapsed mixed. Verify production binding, semantic issues, strict Wave32 where supported. Single clamp CI47664819379 ISA -19.83%, VGPR -75%; CI47668579456 exact WARP consumer passed. No multi-clamp reopening.
-- Remaining 10%: other drafts. #313 Dev exclusive: fa1110d; CPU47680472787/WARP47680497854 pending; Draft.
- 
+- TL 3f682a16. Frame 35%: paired upload CI47679337481 passed: critical -0.047/-0.110 ms (8/8), total -0.089/-0.184 ms (7/8), overlapping intervals. ABI/ownership CI passed; refresh integration f296b7c CI47680295972/47680295929 running. ONE normal-path combined/isolation replay with actual producer/consumer, activation, proof cost and nonoverlapping CPU/GPU critical path. No component-only churn.
+- HWRT 30%: actual ray/indirect execution, capable backend/exact fallback, no repeated unsupported DXR attempts or submission tuning. Preserve #468/#429/#452/#602/#633/#634 order, fix conflicts.
+- Shader 25%: reject tested stream/vector, triangle, slab and combined BVH variants (CI47679118923); retain negatives. Qualify new BTD sparse-hit sort and ABI candidates separately with exact outputs, final flag-specific ACO and elapsed. Prior single clamp and dynamic CBV evidence in ledger; no multi-clamp reopening.
+- Delivery 10%: 21 drafts/20 PRC-relevant, #633 Ready/conflicting, nine bodies reformatted; finish remaining tables incrementally, fix actionable blockers and promote immediately when eligible. #313 exclusive: fa1110d; CPU47680472787/WARP47680497854 pending at previous checkpoint.
+
 ## BTD 50/35/15 — next
 - 80/15/5 production/initial correctness/handoff. TL d7c4977a; BTD e3ee93a1. All seven new initial CI runs passed; hand off now. PRC qualifies/promotes. #313/DR XV exclusive.
 - ABI 50%: 78559a1 CI47679559757/47679559895 and 5cee229 CI47679773777/47679772830 passed; entry handles/pair descriptors. PRC qualifies loops, multi-texture, live ranges/fallback. Extend costly dynamic/indirect/RT/mesh/pixel native ABI; remove whole translation/descriptor operations. Vulkan compute-only absent proven graphics/RT interop contract.
 - Ownership 35%: 4d82af3 CI47679271077 passed partial mip tests; PRC qualifies actual producer/consumer, shared tails, alias/fence and guarded/watched replay. BTD prioritize readback elimination and GPU-resident chains; preserve exact subresource/generation/alias/order/fence. No competing HeapFeed/registry.
 - Shader 15%: 415f4ed CI47679419404/47679419377 passed sparse-hit sort initial gates, not flag-specific timing/ACO. PRC qualifies masks, ties and elapsed. Move beyond pruning toward fewer traversal/intersection/VMEM operations or genuine VGPR/spill relief. No speculative stacking. Concrete production callsite, work removed and falsifiable benefit per mechanism.
-
-## Latest PRC delta
-- TL 51d6ef54; eight promotions, #633 Ready/conflicting, 21 drafts/20 PRC-relevant. #633 benchmark prose still unreadable: reformat first, then other PRs. Corrected card replay passed. Paired 256-frame upload CI47679337481 pending. ABI/sampling 7f097c3 and ownership db814369 Vulkan/production passed, native CI47678707168/47678779516 pending. GPU-owner skip/defer CI47678295735/47678454243 passed; scoped handoff. Isolated BVH CI47679118923 passed 80 exact rows; no robust WARP win (combined +0.72/+7.17% narrow/wide); analyze ACO, reject unprofitable variants. Prioritize actual ray/indirect and integrated critical path, no fixture-only policy tuning. Promote eligible drafts. #313/DR XV exclusive; no source/CI/status changes.
 
 ## Outstanding follow-up evidence (not hardware-only promotion blockers)
 No physical AMD execution for new candidates, actual title capture/activation, integrated frame acceleration, real FPS or proven spill elimination. Prior parked negatives preserved. Do not equate static ISA/WARP with gameplay. Prioritize absolute nonoverlapping frame critical-path savings (60 FPS = 16.67ms). 
