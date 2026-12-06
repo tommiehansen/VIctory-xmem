@@ -40,4 +40,4 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_upload_warp_exact -- --ignored --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --nocapture --test-threads=1
