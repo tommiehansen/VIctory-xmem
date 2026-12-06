@@ -133,7 +133,7 @@ pub(crate) fn gpu_owned_source(address:usize,len:usize)->bool {
     read_proof(address,len,false);
     let r=REPLICA.get().unwrap();
     let at=address-r.proof.span.start();
-    r.proof.excluded.iter().any(|&(a,b)|a<at+len && at<b)
+    crate::semantic_ranges::intersection(&r.proof.excluded,at,at+len).is_some()
 }
 
 pub(crate) fn gpu_write(address:usize,len:usize) {
@@ -141,7 +141,7 @@ pub(crate) fn gpu_write(address:usize,len:usize) {
     if len==0 { return; }
     let r=REPLICA.get().unwrap();
     let at=address-r.proof.span.start();
-    if !r.proof.excluded.iter().any(|&(a,b)|a<=at && at+len<=b) {
+    if !crate::semantic_ranges::intersection(&r.proof.excluded,at,at+len).is_some_and(|(a,b)|a<=at && at+len<=b) {
         fail(format_args!("GPU write outside the exact semantic ownership proof"));
     }
 }

@@ -905,7 +905,7 @@ impl EventUpload {
             let Some(staged)=w.staged() else{return false;};
             let Some(end)=w.offset.checked_add(staged.len) else{return false;};
             if staged.len==0 || w.offset<previous_end || end>proof.span.len()
-                || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b)
+                || crate::semantic_ranges::intersection(&proof.excluded,w.offset,end).is_some()
                 || staged.offset.checked_add(staged.len).is_none_or(|n|n as u64>staged.memory.size) {
                 return false;
             }
@@ -925,7 +925,7 @@ impl EventUpload {
         // copied to upload memory. Use the existing native Copy/Own layout.
         let range=|i:usize,w:&crate::semantic_heap::Capture| {
             let end=w.offset.checked_add(w.len())?;
-            if w.offset>=end || end>proof.span.len() || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b) {return None;}
+            if w.offset>=end || end>proof.span.len() || crate::semantic_ranges::intersection(&proof.excluded,w.offset,end).is_some() {return None;}
             Some(EventRange{at:w.offset,end,source:i,offset:0})
         };
         let single;

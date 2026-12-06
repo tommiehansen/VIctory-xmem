@@ -4,7 +4,7 @@
 //! owned by the unified Registry, not a second global ownership map.
 //! Host upload allocation is deliberately outside the registry lock.
 
-use crate::semantic_ranges::{joined, outside, outside_iter, Copies, CopyRange};
+use crate::semantic_ranges::{intersection, joined, outside, outside_iter, Copies, CopyRange};
 use crate::semantic_memory::Span;
 use std::collections::VecDeque;
 
@@ -87,9 +87,11 @@ impl HeapProof {
     pub(crate) fn page_writable(&self,span:Span)->Option<bool> {
         if !self.span.contains(span) {return None;}
         let a=span.start()-self.span.start();let b=span.end()-self.span.start();
-        if self.excluded.iter().any(|&(x,y)|x<=a && b<=y) {return Some(true);}
-        if self.excluded.iter().any(|&(x,y)|x<b && a<y) {return None;}
-        Some(false)
+        match intersection(&self.excluded,a,b) {
+            Some((x,y)) if x<=a && b<=y=>Some(true),
+            Some(_)=>None,
+            None=>Some(false),
+        }
     }
 }
 
@@ -309,7 +311,7 @@ impl Graphics {
     }
 
     pub(crate) fn covered(&self, span: Span) -> bool {
-        self.parts.iter().any(|&(a,b)| a <= span.start() && span.end() <= b)
+        intersection(&self.parts,span.start(),span.end()).is_some_and(|(a,b)|a<=span.start() && span.end()<=b)
     }
 
     pub(crate) fn forget(&mut self, span: Span) {
@@ -321,7 +323,7 @@ impl Graphics {
     }
 
     pub(crate) fn invalidate(&mut self, span: Span) {
-        if self.parts.iter().any(|&(a,b)| a<span.end() && span.start()<b) {
+        if intersection(&self.parts,span.start(),span.end()).is_some() {
             self.changed();
             if let Some(audit)=&mut self.audit {audit.pieces.remove(span.start(),span.end());}
         }
@@ -441,7 +443,7 @@ impl Graphics {
     }
 
     pub(crate) fn announced(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
-        if self.parts.iter().any(|&(a,b)|a<span.end() && span.start()<b) {self.changed();}
+        if intersection(&self.parts,span.start(),span.end()).is_some() {self.changed();}
         self.statements=self.statements.saturating_add(1);
         self.announced_bytes=self.announced_bytes.saturating_add(span.len() as u64);
         if self.audit.is_some() && self.proof.is_none() {

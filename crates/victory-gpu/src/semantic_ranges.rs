@@ -18,6 +18,14 @@ pub(crate) fn joined(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     out
 }
 
+/// First overlapping interval in an already sorted, joined range set.
+#[inline]
+pub(crate) fn intersection(ranges:&[(usize,usize)],from:usize,to:usize)->Option<(usize,usize)> {
+    if from>=to {return None;}
+    let i=ranges.partition_point(|&(_,end)|end<=from);
+    ranges.get(i).copied().filter(|&(start,_)|start<to)
+}
+
 /// Outside the sorted, joined GPU-owned ranges, in address order.
 pub(crate) fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     outside_iter(from,to,skip).collect()
@@ -112,6 +120,20 @@ pub(crate) fn final_ranges(mut ranges:Vec<CopyRange>)->Option<Vec<CopyRange>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_intersection_matches_linear_reference() {
+        for ranges in [vec![],vec![(5,10)],joined(&[(5,9),(8,12),(15,20),(30,40)])] {
+            for a in 0..=45 {
+                for b in a..=45 {
+                    let expected=if a==b {None}else{ranges.iter().copied().find(|&(x,y)|x<b && a<y)};
+                    assert_eq!(intersection(&ranges,a,b),expected);
+                    let covered=expected.is_some_and(|(x,y)|x<=a && b<=y);
+                    assert_eq!(covered,a<b && ranges.iter().any(|&(x,y)|x<=a && b<=y));
+                }
+            }
+        }
+    }
+
     #[test]
     fn exclusions_are_exact_even_for_unsorted_overlapping_ranges() {
         let own=joined(&[(15,20),(5,9),(8,12),(30,40),(2,2)]);
