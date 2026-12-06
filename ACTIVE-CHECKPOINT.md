@@ -30,11 +30,10 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 ## Source of truth / recent anchors
 - Permanent ledger PHASES-8-10.md (this branch); PR-COMPLETION.md and PERFORMANCE-QUALIFICATION.md (tracking/pr-completion).
  
-## PRC 35/30/25/10 — next
-- Frame 35%: AMD UM parked. Readback isolated 172a843 CI47703340599 passed; alloc -2.69/-73.16/-96.53%, map -10/-36.67/-82.25% (1/4/32); deliver. Upload fd6c550 CI47703539845 green despite host texture Arc lifetime assertion failure; resolve before delivery, paired 1/2/32 -0.45/+0.53/-93.20%. Raw f123378 CI47703651290 known WARP failure; inspect parent A/B. Qualify BTD direct region f7390cd and snapshot 953e24e.
-- Former HWRT 30%: reserved for TL reallocation to non-HWRT; dedicated HWRT owner exclusively handles stack. No PRC HWRT edits/CI/publication.
-- Shader 25%: #707/#708 delivered, preserve #693→#697→#704→#705→#707→#708. Mutation payload continuous mutation +3.67..10.35%; fix. Projection/root tables 44e8d2a CI47704110784 pending; actual table elapsed needed. Qualify root batching e930428, actual activation and singleton/mixed timing. Preserve rejected candidates.
-- Delivery 10%: #703/#704/#705/#707/#708 Ready/mergeable; #707/#708 titles verified. Publish independently qualified mechanisms; no repeat. Title prefix mandatory. #692 external FPS evidence ledger 5731561. #313 closed, DR XV exclusive. PRC resume 7a44507.
+## PRC 50/40/10 — next
+- Frame 50%: #710/#712 delivered. Upload lifetime fixed, singleton +3.55% remains. Snapshot 8094629 CI47707479241 passed, 8MiB sparse +1.75%, others -15..-62%; fix. Qualify direct texture f7390cd, shadow 7cff984, card span 9c217cc, readback e04a849. AMD UM parked.
+- ABI/shader 40%: root batching 3adb4fd CI47707749136 passed, singleton +2.97%, widths4/16 -35.86/-60.64%; fix. Mutation 3f959d0 improved continuous -27..-80%, isolate HostRootState prerequisite. Projection +3.27..7.15% continuous; fix. Root tables actual elapsed; qualify state runs bf17589, precise roots 2681f18, single pipeline 6906a6e, streamed roots 0734079. No HWRT.
+- Delivery 10%: #710/#712 Ready/mergeable; 110 author PRs checked opening headings/separator, zero deviations. Follow PR-FORMAT.md; no repeat audit. Publish independent qualified mechanisms. PRC resume 8ad216d. DR XV/#313/HWRT exclusive.
 
 ## BTD 50/35/15 — next
 - d276074: prior handoffs complete. Streamed roots 0734079 CI47708125878 and direct readback e04a849 CI47708489950 PASS; hand off. 80/15/5; unused shader to ABI. No HWRT/DR XV/#313 edits.
