@@ -913,9 +913,34 @@ impl<'a> Lower<'a> {
 
     fn bvh_box_slab(&mut self,bx:&[V],child_id:V,there:Option<V>,ray:&Ray,
         inverse:[V;3],none:V,infinity:V,fzero:V)->(V,V){
-        let c=self.cur;
-            let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
-            for a in 0..3 {
+        static PRUNE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let prune=*PRUNE.get_or_init(||std::env::var("VICTORY_BVH_SLAB_PRUNE").as_deref()==Ok("1"));
+        let head=self.cur;
+        let mut c=head;
+        let (mut near,mut far)=([fzero;3],[fzero;3]);
+        let mut rejected=None;
+        for a in 0..3 {
+            if prune&&a==2{
+                // XY interval already excludes the ray: intersecting one
+                // more interval cannot restore it. Require ordered partial
+                // bounds; NaN cases follow the original full slab math.
+                let enter=self.binary(35,near[0],near[1]);
+                let leave=self.binary(36,far[0],far[1]);
+                let from=self.binary(35,enter,fzero);
+                let separated=self.s.m.cmp(c,pred::OLT,leave,from);
+                let beyond=self.s.m.cmp(c,pred::OGE,enter,ray.extent);
+                let miss=self.s.m.bin(c,Bin::Or,separated,beyond);
+                let ordered_enter=self.s.m.cmp(c,pred::OEQ,enter,enter);
+                let ordered_leave=self.s.m.cmp(c,pred::OEQ,leave,leave);
+                let ordered=self.s.m.bin(c,Bin::And,ordered_enter,ordered_leave);
+                let miss=self.s.m.bin(c,Bin::And,miss,ordered);
+                let work=self.s.m.new_block();
+                let join=self.s.m.new_block();
+                self.s.m.terminate(c,Term::CondBr(miss,join,work));
+                rejected=Some((c,join));
+                self.cur=work;
+                c=work;
+            }
                 let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
                 let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
                 let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
@@ -949,7 +974,17 @@ impl<'a> Lower<'a> {
                 None => hit,
             };
 
-        (self.s.m.select(c,hit,child_id,none),self.s.m.select(c,hit,from,infinity))
+        let id=self.s.m.select(c,hit,child_id,none);
+        let dist=self.s.m.select(c,hit,from,infinity);
+        if let Some((head,join))=rejected{
+            self.s.m.terminate(c,Term::Br(join));
+            self.cur=join;
+            let result=self.s.m.phi(join,self.s.t.i32);
+            self.s.m.set_phi(result,vec![(none,head),(id,c)]);
+            let distance=self.s.m.phi(join,self.s.t.f32);
+            self.s.m.set_phi(distance,vec![(infinity,head),(dist,c)]);
+            (result,distance)
+        }else{(id,dist)}
     }
 
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):

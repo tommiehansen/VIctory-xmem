@@ -12617,8 +12617,16 @@ impl<'a> Lower<'a> {
         Some((root.slot,u32::try_from(index).ok()?))
     }
 
-    // First texture family: a fixed eight-dword SRV, read only by image
-    // loads, with no numerical descriptor uses or waterfall selection.
+    // Fixed eight-dword SRVs: no numerical descriptor uses, writes or
+    // waterfall selection. Sampler lowering is independent and unchanged.
+    // The opt-in sample family preserves the original resource properties.
+    fn native_texture_read(name:&str)->bool{
+        if name=="image_load"{return true;}
+        static SAMPLES:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *SAMPLES.get_or_init(||std::env::var("VICTORY_NATIVE_TEXTURE_SAMPLES").as_deref()==Ok("1"))
+            && name=="image_sample_lz"
+    }
+
     fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
         if !NATIVE_FIXED.get() || super::shader::records() == 0
             || self.x.res.waterfall.loads.contains(&load)
@@ -12643,7 +12651,7 @@ impl<'a> Lower<'a> {
         {
             if d.role != Role::Resource
                 || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
-                || self.x.p.blocks[d.site.0].insts[d.site.1].name() != "image_load"
+                || !Self::native_texture_read(self.x.p.blocks[d.site.0].insts[d.site.1].name())
             { return None; }
             sites.insert(d.site);
         }
@@ -22201,15 +22209,20 @@ mod tests {
     #[test]
     #[cfg(windows)]
     #[ignore = "translated texture SRV execution including OOB"]
-    fn native_texture_compute_exact() { native_texture_compute_fixture(true); }
+    fn native_texture_compute_exact() { native_texture_compute_fixture(true,false); }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "translated fixed sampled SRV execution"]
+    fn native_texture_sample_exact(){native_texture_compute_fixture(true,true);}
 
     #[test]
     #[cfg(windows)]
     #[ignore = "fixed texture compile-only export"]
-    fn native_texture_compute_export() { native_texture_compute_fixture(false); }
+    fn native_texture_compute_export() { native_texture_compute_fixture(false,false); }
 
     #[cfg(windows)]
-    fn native_texture_compute_fixture(execute: bool) {
+    fn native_texture_compute_fixture(execute: bool,sampled:bool) {
         use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
             shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
                 CARRY_RANGES_HERE, CARRY_PLACES_HERE, record_range_words}};
@@ -22222,16 +22235,29 @@ mod tests {
         if let Some(dir)=&out { std::fs::create_dir_all(dir).unwrap(); }
         RECORDS_HERE.set(Some(1)); CARRY_RANGES_HERE.set(Some(true)); CARRY_PLACES_HERE.set(Some(1));
         for offset in [0u32,4,8] {
-            let words = [
+            let words=if sampled{
+                vec![
+                    0xBE820300,0xBE830380,0xBE840301,0xBE850380,
+                    0xF40C0201,0xFA000000, // fixed texture
+                    0xF4080401,0xFA000040, // UAV
+                    0xF4080502,0xFA000000, // sampler s[20:23]
+                    0xBF8CC07F,
+                    0x7E0002FF,[0.25f32,0.5,0.75][(offset/4) as usize].to_bits(),
+                    0x7E0202FF,0.5f32.to_bits(),
+                    0xF09C0108,0x00A20200, // image_sample_lz, one channel
+                    0xBF8C3F70,
+                    0xE0700000,0x80040200,S_ENDPGM,
+                ]
+            }else{vec![
                 0xBE820300, 0xBE830380,
-                0xF40C0201, 0xFA000000, // fixed texture
-                0xF4080401, 0xFA000040, // UAV at word 16
+                0xF40C0201, 0xFA000000,
+                0xF4080401, 0xFA000040,
                 0xBF8CC07F,
-                0x7E000280 | offset/4, 0x7E020280, // x and y
-                0xF0000108, 0x00020200, // image_load v2, v[0:1]
-                0xE0700000, 0x80040200, // buffer_store_dword v2 at zero
+                0x7E000280 | offset/4, 0x7E020280,
+                0xF0000108, 0x00020200,
+                0xE0700000, 0x80040200,
                 S_ENDPGM,
-            ];
+            ]};
             let (layout,used)=texture_and_uav_tables();
             let base=lower_group_with_lds(&words,layout.clone(),used.clone(),false,[1,1,1],0).unwrap();
             let native=super::with_native_fixed(|| lower_group_with_lds(&words,layout,used,false,[1,1,1],0)).unwrap();
@@ -22257,6 +22283,7 @@ mod tests {
                 for u in &shader.user_data {
                     constants[u.index as usize]=match (u.root,u.slot) {
                         (RootType::Table,0)=>0,
+                        (RootType::Table,1) if sampled=>0,
                         (RootType::Other(k),0) if k==super::super::USER_NATIVE_TEXTURE_SRV=>3,
                         _=>panic!("unexpected texture root {u:?}"),
                     };
@@ -22276,12 +22303,25 @@ mod tests {
                     views[3]=View::Texture(2,1,&pixels);
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
                     views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
+                    use windows::Win32::Graphics::Direct3D12::*;
+                    let sampler=D3D12_SAMPLER_DESC{
+                        Filter:D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                        AddressU:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressV:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressW:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        MaxAnisotropy:1,ComparisonFunc:D3D12_COMPARISON_FUNC_ALWAYS,
+                        MaxLOD:f32::MAX,..Default::default()
+                    };
+                    let samplers=if sampled{std::slice::from_ref(&sampler)}else{&[]};
                     let got=host.dispatch(&root,&pso,&Dispatch {
-                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
-                    let expected=pixels.get((offset/4) as usize).map_or(0,|p|p[0].to_bits());
+                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers,groups:[1,1,1]}).unwrap();
+                    let expected=if sampled{
+                        match offset {0=>pixels[0][0],4=>(pixels[0][0]+pixels[1][0])*0.5,_=>pixels[1][0]}.to_bits()
+                    }else{pixels.get((offset/4) as usize).map_or(0,|p|p[0].to_bits())};
                     assert_eq!(got,vec![vec![expected]],"texture offset={offset} mode={mode}");
                 }
-                println!("DR12_ABI_TEXTURE_EXACT offset={offset} mode={mode}");
+                if sampled{println!("DR14_ABI_SAMPLE_EXACT offset={offset} mode={mode}");}
+                else{println!("DR12_ABI_TEXTURE_EXACT offset={offset} mode={mode}");}
             }
         }
         CARRY_PLACES_HERE.set(None); CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);

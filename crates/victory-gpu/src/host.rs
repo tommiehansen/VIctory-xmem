@@ -6993,6 +6993,8 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
+    /// Exact requested intervals pending the next write boundary.
+    sparse_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>,usize,usize)>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize>,
@@ -7152,6 +7154,11 @@ mod front_spans_tests {
     }
 }
 
+fn sparse_flush_enabled()->bool{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_SHADOW_SPARSE_FLUSH").as_deref()==Ok("1"))
+}
+
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
@@ -7161,6 +7168,10 @@ impl Batch {
             .get(&key)
             .is_some_and(|ranges|ranges.iter().any(|&(from,to)|from<=address&&end<=to))
         {
+            return;
+        }
+        if sparse_flush_enabled(){
+            if address<end{self.sparse_refreshes.push((shadow.clone(),address,end));}
             return;
         }
         match self.index.get(&key) {
@@ -7429,6 +7440,15 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        if !self.sparse_refreshes.is_empty(){
+            let mut owners:ByCopy<_>=ByCopy::default();
+            let spans=sparse_front_spans(self.sparse_refreshes.drain(..).map(|(shadow,from,to)|{
+                let key=std::sync::Arc::as_ptr(&shadow) as usize;
+                owners.entry(key).or_insert(shadow);
+                (key,from,to)
+            }));
+            self.refreshes.extend(spans.into_iter().map(|(key,from,to)|(owners[&key].clone(),from,to)));
+        }
         if self.refreshes.is_empty() {
             return;
         }
@@ -7487,14 +7507,23 @@ impl Batch {
             {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                let mut work:Vec<(usize,usize)>=Vec::new();
+                for (i,(shadow,_,_)) in refreshes.iter().enumerate(){
+                    if let Some(last)=work.last_mut()
+                        && std::sync::Arc::ptr_eq(&refreshes[last.0].0,shadow){
+                        last.1=i+1;
+                    }else{work.push((i,i+1));}
+                }
+                crate::shadow::wide_each(work.len(),move |i|{
+                    let (first,end)=work[i];
+                    for (shadow,from,to) in &refreshes[first..end]{
+                        if (refreshes.len()>FEW||beside)&&shadow.nothing_new(*from,*to-*from){
+                            #[cfg(feature="diagnostics")]
+                            FLUSHES[2].fetch_add(1,Ordering::Relaxed);
+                            continue;
+                        }
+                        Self::update(shadow,*from,*to);
                     }
-                    Self::update(shadow, *from, *to);
                 });
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
