@@ -4788,7 +4788,15 @@ mod tests {
         };
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_third, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        // Inspect retention after translation and before submission can retire the flight.
+        let recordings = crate::list::thin::submitted(&[list]);
+        assert_eq!(recordings.len(), 1);
+        recordings[0].wait();
+        assert!(!recordings[0].back().is_null());
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        crate::queue::before_sync();
+        crate::host::settle_for_fence();
 
         // Read the host texture back into a readback buffer.
         let readback_heap = D3D12_HEAP_PROPERTIES {
@@ -4826,8 +4834,6 @@ mod tests {
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
         let (_, before) = host_transition(image, 0x800).unwrap();
-        // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
