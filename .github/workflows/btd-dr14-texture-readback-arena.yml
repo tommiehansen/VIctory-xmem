@@ -1,7 +1,7 @@
 name: DR XIV shared texture readback arena
 on:
   push:
-    branches: ['btd/dr14-texture-readback-arena-20261206']
+    branches: ['prc/dr14-shared-readback-qualification-20261206']
 jobs:
   host:
     runs-on: windows-latest
@@ -16,8 +16,9 @@ jobs:
           VICTORY_D3D12_WARP: '1'
         run: |
           set -o pipefail
-          cargo test --locked -p victory-gpu --lib texture_readback_arena_exact_offsets -- --ignored --nocapture --test-threads=1 | tee arena.log
+          cargo test --locked --release -p victory-gpu --lib texture_readback_arena_exact_offsets -- --ignored --nocapture --test-threads=1 | tee arena.log
           grep -q DR14_TEXTURE_READBACK_ARENA_EXACT arena.log
+          test "$(grep -c PRC_READBACK_ARENA arena.log)" -eq 24
       - name: Production guest upload and interleaved readbacks
         shell: bash
         env:

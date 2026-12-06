@@ -2361,6 +2361,42 @@ fn texture_readback_arena_exact_offsets() {
     assert_eq!(a.as_raw(),b.as_raw());
     assert_ne!(a.as_raw(),c.as_raw());
     println!("DR14_TEXTURE_READBACK_ARENA_EXACT allocations=2 requests=3 second_offset=512");
+    for requests in [1usize, 4, 32] {
+        for pair in 0..8 {
+            let mut alloc_ns = [0u128; 2];
+            let mut map_ns = [0u128; 2];
+            for mode in [pair % 2, 1 - pair % 2] {
+                let recording = host.new_list().expect("paired recording");
+                let started = std::time::Instant::now();
+                let mut slices = Vec::new();
+                for i in 0..requests {
+                    let size = if i % 2 == 0 { 256 } else { 1024 };
+                    let (buffer, offset) = if mode == 0 {
+                        host.read_back_buffer(size).map(|b| (b, 0))
+                    } else { recording.texture_readback(host, size) }.expect("readback");
+                    assert_eq!(offset % 512, 0);
+                    assert!(offset + size <= unsafe { buffer.GetDesc().Width });
+                    slices.push((buffer, offset));
+                }
+                alloc_ns[mode] = started.elapsed().as_nanos();
+                let started = std::time::Instant::now();
+                let mut maps = 0;
+                for group in slices.chunk_by(|a,b| a.0.as_raw()==b.0.as_raw()) {
+                    let mut data = std::ptr::null_mut();
+                    unsafe {
+                        group[0].0.Map(0, None, Some(&mut data)).expect("map");
+                        assert!(!data.is_null());
+                        std::hint::black_box(data);
+                        group[0].0.Unmap(0, None);
+                    }
+                    maps += 1;
+                }
+                map_ns[mode] = started.elapsed().as_nanos();
+                assert_eq!(maps, if mode == 0 { requests } else { 1 });
+            }
+            println!("PRC_READBACK_ARENA requests={requests} pair={pair} baseline_alloc_ns={} candidate_alloc_ns={} baseline_map_ns={} candidate_map_ns={}",alloc_ns[0],alloc_ns[1],map_ns[0],map_ns[1]);
+        }
+    }
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
