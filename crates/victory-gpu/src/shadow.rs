@@ -452,6 +452,29 @@ mod card_tests {
             let card=shadow.card.as_ref().unwrap();
             assert_eq!(&*card.dirty.lock().unwrap(),&[(lo,hi)]);
             card.dirty.lock().unwrap().clear();
+            // Exercise the new successful bulk route and a failed pull
+            // that has already overwritten the whole destination.
+            for succeeds in [true, false] {
+                held.fill(0xcd);
+                let mut calls = 0;
+                assert_eq!(shadow.take_first(start+lo,start+hi,|dst,src,n| {
+                    calls += 1;
+                    if succeeds {
+                        crate::host::copy_mapped(dst,src,n,false);
+                    } else {
+                        dst.write_bytes(0xee,n);
+                    }
+                    succeeds
+                }),hi-lo);
+                assert_eq!(calls,1);
+                for (i,&byte) in held.iter().enumerate() {
+                    let expected=if i<lo||i>=hi {0xcd}
+                        else if i<PAGE {0x21} else if i<2*PAGE {0} else {0x43};
+                    assert_eq!(byte,expected,"bulk {succeeds} byte {i:#x}");
+                }
+                assert_eq!(&*card.dirty.lock().unwrap(),&[(lo,hi)]);
+                card.dirty.lock().unwrap().clear();
+            }
             // The known path must still compare the old bytes and publish
             // only changed DWORDs, not overwrite the entire GPU copy.
             src.add(32).write_bytes(0x99,4);
@@ -1600,21 +1623,8 @@ impl Shadow {
         if !self.changes_only.load(Ordering::Relaxed) {
             return self.copy(from, to);
         }
-        // For a range without a previous copy, every byte must go up.
-        // Read straight into the independent CPU-side mapping instead of
-        // allocating/borrowing the comparison page and copying it again.
-        // Retain the original page granularity and dirty publication order.
         if !known {
-            let mut at=from;
-            while at<to {
-                let n=(PAGE-at%PAGE).min(to-at);
-                self.copy(at,at+n);
-                SEND[0].fetch_add(n as u64,Ordering::Relaxed);
-                SEND[2].fetch_add(n as u64,Ordering::Relaxed);
-                SEND[3].fetch_add(1,Ordering::Relaxed);
-                at+=n;
-            }
-            return to-from;
+            return self.take_first(from, to, crate::host::try_copy_card_span);
         }
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
@@ -1648,6 +1658,41 @@ impl Shadow {
             }
         });
         to - from
+    }
+
+    /// All bytes of an unknown run must be uploaded. For a card-backed
+    /// span, use the existing batched pull instead of waiting per page.
+    /// No freshness is published until take_all returns under copied's lock.
+    fn take_first(&self, from: usize, to: usize,
+        mut bulk: impl FnMut(*mut u8, *const u8, usize) -> bool) -> usize {
+        let n = to - from;
+        let start = self.start as usize;
+        if n > PAGE && from >= start && to <= (self.start + self.len) as usize {
+            // SAFETY: this is the independent CPU mapping of the exact
+            // unknown run; parallel refresh parts do not overlap.
+            let dst = unsafe { self.data.add(from - start) };
+            if bulk(dst, from as *const u8, n) {
+                self.card_changed(from - start, to - start);
+                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                SEND[2].fetch_add(n as u64, Ordering::Relaxed);
+                // Keep the existing logical dirty-page count, not the
+                // number of physical readback submissions.
+                SEND[3].fetch_add(((to - 1) / PAGE - from / PAGE + 1) as u64, Ordering::Relaxed);
+                return n;
+            }
+        }
+        // A failed bulk pull can have written a prefix. Retry EVERY byte
+        // with the original mapped-read/zero and dirty-publication rules.
+        let mut at = from;
+        while at < to {
+            let n = (PAGE - at % PAGE).min(to - at);
+            self.copy(at, at + n);
+            SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+            SEND[2].fetch_add(n as u64, Ordering::Relaxed);
+            SEND[3].fetch_add(1, Ordering::Relaxed);
+            at += n;
+        }
+        n
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
