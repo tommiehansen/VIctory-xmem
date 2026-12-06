@@ -1204,6 +1204,8 @@ impl Host {
         measure: bool,
     ) -> Result<(Vec<Vec<u32>>,u64), String> {
         let dev = &self.device;
+        let measure_phases=measure&&std::env::var("PRC_DISPATCH_PHASES").as_deref()==Ok("1");
+        let begin=std::time::Instant::now();
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
         unsafe {
@@ -1639,6 +1641,8 @@ impl Host {
                     }
                 }
             }
+            let setup_ns=begin.elapsed().as_nanos();
+            let phase=std::time::Instant::now();
             let timing=if measure{
                 let mut heap:Option<ID3D12QueryHeap>=None;
                 dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0},&mut heap).map_err(err)?;
@@ -1673,6 +1677,7 @@ impl Host {
                 }
             }
             list.Close().map_err(err)?;
+            let record_ns=phase.elapsed().as_nanos();let phase=std::time::Instant::now();
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
             queue.Signal(&fence, 1).map_err(err)?;
@@ -1682,6 +1687,7 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            let submit_ns=phase.elapsed().as_nanos();let phase=std::time::Instant::now();
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
@@ -1715,6 +1721,8 @@ impl Host {
                 (u128::from(delta)*1_000_000_000/u128::from(freq)) as u64
             }else{0};
             drop(keep);
+            let readback_ns=phase.elapsed().as_nanos();
+            if measure_phases{println!("PRC_DISPATCH_PHASES setup_ns={setup_ns} record_ns={record_ns} submit_ns={submit_ns} readback_ns={readback_ns} gpu_ns={gpu_ns}");}
             Ok((out,gpu_ns))
         }
     }

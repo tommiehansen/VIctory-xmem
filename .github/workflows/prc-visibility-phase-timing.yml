@@ -1,0 +1,34 @@
+name: Visibility regression phase attribution
+on:
+  push:
+    branches: [prc/shader-family-resource-abi-20261206]
+    paths: ['.github/workflows/prc-visibility-phase-timing.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  phases:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          cat tools/benchmark-suite/targeted-351/visibility-page-factorial.rs >> crates/victory-shader/src/emit/raw_load_tests.rs
+          cargo test --locked --release -p victory-shader --lib prc_visibility_page_factorial_exact --no-run
+          for block in $(seq 0 7); do
+            if (( block % 2 == 0 )); then arms=(base abi shader both); else arms=(both shader abi base); fi
+            for pos in 0 1 2 3; do
+              PRC_DISPATCH_PHASES=1 PRC_BLOCK="$block" PRC_POS="$pos" PRC_ARM="${arms[$pos]}" cargo test --locked --release -p victory-shader --lib prc_visibility_page_factorial_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee -a phases.log
+            done
+          done
+          test "$(grep -c 'PRC_DISPATCH_PHASES setup_ns=' phases.log)" = 480
+          test "$(grep -c 'PRC_VISIBILITY_PAGE_EXACT .*oracle=exact' phases.log)" = 480
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: visibility-regression-phases
+          path: phases.log
