@@ -590,3 +590,163 @@ mod tests {
         assert_eq!(sizes(&kept.things), [64]);
     }
 }
+
+// DR XV: immutable event-time uploads, using the existing send memory pool.
+// Larp's queued/cut model is adapted to XMEM's existing submission ownership.
+// No separate D3D12 allocator, retirement queue or staging cache is created.
+use crate::semantic_ranges::{Copies as EventCopies, CopyRange as EventRange, joined as join_events, outside as outside_events};
+
+/// A pending batch for one persistent replica. The engine adapter must
+/// serialize capture and detach under its event lock, with the ownership
+/// registry supplying GPU-only exclusions. The batch cannot be reused after
+/// submission; its memory remains owned until the consumer fence completes.
+pub(super) struct EventBatch {
+    width: usize,
+    excluded: Vec<(usize,usize)>,
+    buffers: Vec<Memory>,
+    used: usize,
+    copies: EventCopies,
+    failed: bool,
+}
+
+impl EventBatch {
+    pub(super) fn new(width: usize, excluded: &[(usize,usize)]) -> Self {
+        Self {
+            width, excluded: join_events(excluded), buffers: Vec::new(),
+            used: 0, copies: EventCopies::default(), failed: false,
+        }
+    }
+
+    /// The caller provides live bytes at event time (not a deferred pointer).
+    /// Allocation/read failure permanently poisons this batch. The consumer
+    /// must stop rather than fall back to a stale replica.
+    pub(super) fn capture(&mut self, host: &Host, at: usize, bytes: &[u8]) -> bool {
+        let Some(end) = at.checked_add(bytes.len()).filter(|&end| end <= self.width) else {
+            self.failed = true;
+            return false;
+        };
+        if self.failed { return false; }
+        for (a,b) in outside_events(at,end,&self.excluded) {
+            let len=b-a;
+            let aligned=self.used.checked_add(15).map(|v| v & !15);
+            let fits=aligned.and_then(|v| v.checked_add(len))
+                .is_some_and(|end| self.buffers.last().is_some_and(|m| end as u64 <= m.size));
+            let offset=if fits { aligned.expect("checked alignment") } else {
+                // Reuse the existing bounded SPARE pool. Never reuse
+                // a buffer still held by another batch or flight.
+                let Some(m)=memory(host,len as u64) else {
+                    self.failed=true;
+                    return false;
+                };
+                self.buffers.push(m);
+                0
+            };
+            let source=self.buffers.len()-1;
+            let m=&self.buffers[source];
+            // SAFETY: this batch exclusively owns this mapped upload buffer;
+            // [offset, offset+len) is checked and never overwritten.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(a-at),
+                    (m.data as *mut u8).add(offset),len);
+            }
+            self.used=offset+len;
+            if !self.copies.insert(EventRange{at:a,end:b,source,offset}) {
+                self.failed=true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Record only when the exact exclusion set is still current. The
+    /// destination starts in COMMON, and the caller orders the list before
+    /// all consumers. No command is emitted on a failed or stale batch.
+    /// # Safety
+    /// Open direct list; live matching replica; caller retains this batch
+    /// and replica through the consumer fence. No concurrent GPU access.
+    pub(super) unsafe fn record(
+        &self, list: &ID3D12GraphicsCommandList, dest: &ID3D12Resource,
+        excluded: &[(usize,usize)],
+    ) -> bool {
+        if self.failed || self.excluded != join_events(excluded)
+            || unsafe { dest.GetDesc() }.Width < self.width as u64 {
+            return false;
+        }
+        for r in self.copies.iter() {
+            // SAFETY: disjoint destinations and exclusively held staging.
+            unsafe { list.CopyBufferRegion(dest,r.at as u64,
+                &self.buffers[r.source].buffer,r.offset as u64,(r.end-r.at) as u64) };
+        }
+        true
+    }
+
+    /// Return the immutable staging buffers to the same pool used by
+    /// CardPlan. Call only once the real consumer fence is complete.
+    /// # Safety
+    /// No submitted GPU work still refers to these buffers.
+    pub(super) unsafe fn finished(self) {
+        for m in self.buffers { give_back(m); }
+    }
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore = "requires explicit software D3D12 adapter"]
+fn dr15_event_upload_warp_exact() {
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=host().expect("WARP device");
+    let _submission=host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    const N:usize=8192;
+    let card=host.uav_buffer(N as u64).expect("persistent replica");
+    let back=host.read_back_buffer(N as u64).expect("readback");
+    let own=[(2048,3072)];
+    let mut expected=vec![0x31u8;N];
+    let mut initial=EventBatch::new(N,&[]);
+    assert!(initial.capture(host,0,&expected));
+    let mut update=EventBatch::new(N,&own);
+    let mut title=vec![0x79u8;N];
+    assert!(update.capture(host,1024,&title[1024..4096]));
+    expected[1024..2048].fill(0x79);
+    expected[3072..4096].fill(0x79);
+    title[1536..3584].fill(0xab);
+    assert!(update.capture(host,1536,&title[1536..3584]));
+    expected[1536..2048].fill(0xab);
+    expected[3072..3584].fill(0xab);
+    // Source changes after announcement must not alter queued bytes.
+    title.fill(0xff);
+    let mut bad=EventBatch::new(N,&own);
+    assert!(!bad.capture(host,N,&[1]));
+    let (a,l)=host.make_prelude().expect("initial list");
+    let (b,m)=host.make_prelude().expect("update list");
+    let (c,n)=host.make_prelude().expect("consumer list");
+    // SAFETY: independent allocators and lists; keep all resources alive.
+    unsafe {
+        a.Reset().unwrap(); l.Reset(&a,None).unwrap();
+        assert!(initial.record(&l,&card,&[])); l.Close().unwrap();
+        b.Reset().unwrap(); m.Reset(&b,None).unwrap();
+        assert!(!bad.record(&m,&card,&own));
+        assert!(!update.record(&m,&card,&[]));
+        assert!(update.record(&m,&card,&own)); m.Close().unwrap();
+        c.Reset().unwrap(); n.Reset(&c,None).unwrap();
+        n.CopyBufferRegion(&back,0,&card,0,N as u64); n.Close().unwrap();
+        // Separate execute calls reuse the existing implicit buffer decay
+        // contract. The consumer is queued strictly behind both preludes.
+        host.queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        host.queue.ExecuteCommandLists(&[Some(m.cast().unwrap())]);
+        host.queue.ExecuteCommandLists(&[Some(n.cast().unwrap())]);
+        let fence:ID3D12Fence=host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        let event=CreateEventW(None,false,false,None).unwrap();
+        host.queue.Signal(&fence,1).unwrap();
+        fence.SetEventOnCompletion(1,event).unwrap();
+        assert_eq!(WaitForSingleObject(event,60_000).0,0);
+        let _=windows::Win32::Foundation::CloseHandle(event);
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+        let mut data=std::ptr::null_mut();
+        back.Map(0,None,Some(&mut data)).unwrap();
+        assert!(!data.is_null());
+        assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
+        back.Unmap(0,None);
+        initial.finished(); update.finished(); bad.finished();
+    }
+    println!("DR15_EVENT_UPLOAD_WARP_EXACT bytes={N} excluded=1024");
+}

@@ -38,3 +38,12 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib semantic_observer::tests
       - run: cargo check --locked -p victory
       - run: cargo check --locked -p victory --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib semantic_ranges::tests
+      - name: WARP event-time staging exact consumer
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_event_upload_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-warp.log -Pattern 'DR15_EVENT_UPLOAD_WARP_EXACT bytes=8192 excluded=1024' -Quiet)) { exit 1 }
