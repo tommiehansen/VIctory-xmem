@@ -2639,3 +2639,15 @@ User assigned a second Dev, separate from DR XIV Dev. Owns Xbox semantic acceler
 - Independent [Dev #2 checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-CHECKPOINT.md) c95c4d5, no overlap with Dev DR XIV, HWRT or DR XV. A1 HANDOFF TO PR: c64d5f0aca967631a921649a6a4132b2febf59fd CI47717937792 PASS, exact WARP thin replay 6→3 UAV barriers, 512 words identical each of two reset rounds. PR ledger 7431dc9, PR owns remaining elapsed/cold/mixed/copy/graphics/indirect gates. No measured latency/FPS claim. A4 CI47717609231 PASS 1728 exact comparisons and 48 paired GPU producer→clamp→ExecuteIndirect rows; width2 paired total -1.80% (-52.75 us), width4 +1.66%, width8 -0.56%. Width4/8 parked; narrowed width2 pin 3f4777a CI47718712452 pending actual production admission. A6 1bfd679 CI47718643716 Linux 309 pass/1 fail/2 ignored, fixture rejected descriptor format/address read as data; not handed off. A2/A3/A5 not implemented; existing proofs/dependencies reviewed, next gates in checkpoint. No public PR or upstream merge/force push.
 
 - Dev subsequent verification: initial full-depth clear c9034b6 CI47718563312 job146300545831 SUCCESS, four 16-texel WARP readbacks exact, prelude need baseline true/candidate false without prior read and retained true with prior read. Final same-list producer pin 7d96f6d CI47718702927 still in progress (job146300986228); no handoff before final exact execution gate. Shader investigation: generic spilled-root address pair could remove a duplicate address resolution, but no execution-weighted coverage or independent material VMEM/occupancy benefit demonstrated; no speculative shader code, PR's #574/#467 and Dev #2's DR XVI remain untouched. Unused shader allocation to ABI; actual 80/15/5 and 50/35/15 not measured. No physical FPS claim, upstream merges or force pushes. Resume final depth-clear CI and verify copy counts before handoff.
+
+## Dev — Full Depth Clear HANDOFF TO PR (2026-12-07)
+- Exact pin `7d96f6d2ff87c5f930b6a93d28669fc32d9cd9d3`, btd/dr14-full-depth-clear-20261207; [CI47718702927](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47718702927) job146300986228 SUCCESS, verified execution log DR14_DEPTH_CLEAR. Independent upstream parent 8c4e663; no twin publication dependency. Automatic exact full depth overwrite; original fallback for unproved view/rectangles/flags/alias, earlier read need retained.
+
+| WARP metric | Baseline | Candidate | Change |
+|---|---:|---:|---:|
+| Same-list producer cases: recorded twin copies (each, prior read off/on) | 1 | 0 | -1 (-100%) |
+| No producer/no prior read: prelude need | 1 | 0 | -1 (-100%) |
+| Prior read: prelude need (each) | 1 | 1 | 0 |
+| Exact D16 texels checked per arm | 16 | 16 | 0 |
+
+- Eight execution arms, 128 texels checked, all exact; structural copy elimination, no elapsed or title FPS claim. PR owns paired cold/mixed/hot elapsed, activation census and delivery; Dev stops editing this pin. Placed/Raster/Twin handoffs unchanged. #574 returned to Dev; #467 PR-owned.
