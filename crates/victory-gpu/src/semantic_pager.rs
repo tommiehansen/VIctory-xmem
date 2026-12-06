@@ -48,6 +48,55 @@ pub(crate) trait System: Send {
     fn given_back(&mut self, at: usize, len: usize);
 }
 
+// Native System adapter from Mandy #152, using the existing XMEM watch,
+// texture-readback and generation lifecycle. The frontend supplies exact
+// DirectStorage and Pieces callbacks; do not activate without both.
+#[cfg(windows)]
+pub(crate) struct NativeSystem {
+    pub(crate) in_flight: fn(usize,usize)->bool,
+    pub(crate) release_pieces: fn(usize,usize),
+}
+
+#[cfg(windows)]
+impl System for NativeSystem {
+    fn commit(&mut self,at:usize,len:usize)->bool {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,PAGE_READWRITE};
+        let started=std::time::Instant::now();
+        // SAFETY: allocator owns this exact subrange of its reservation.
+        let done=unsafe{VirtualAlloc(at as *const _,len,MEM_COMMIT,PAGE_READWRITE)};
+        add(SYSTEM_NS,started.elapsed().as_nanos() as u64);
+        if done as usize!=at {return false;}
+        crate::watch::title_memory_allocated(at,len);
+        true
+    }
+
+    fn decommit(&mut self,at:usize,len:usize)->bool {
+        use windows_sys::Win32::System::Memory::{VirtualFree,MEM_DECOMMIT};
+        // The core calls this only after checking in-flight storage writes.
+        // Invalidate before unmapping; on failure the core quarantines pages.
+        crate::texback::remapped(at,len);
+        crate::watch::title_memory_freed(at,len);
+        let started=std::time::Instant::now();
+        let done=unsafe{VirtualFree(at as *mut _,len,MEM_DECOMMIT)}!=0;
+        add(SYSTEM_NS,started.elapsed().as_nanos() as u64);
+        done
+    }
+
+    fn written(&self,at:usize,len:usize)->bool {
+        add(IN_FLIGHT_ASKS,1);
+        (self.in_flight)(at,len)
+    }
+
+    fn given_back(&mut self,at:usize,len:usize) {
+        // A sub-page release does not necessarily decommit its parent page.
+        // Revoke old GPU placements and exact generation/readback identity
+        // now, not only in decommit.
+        (self.release_pieces)(at,len);
+        crate::semantic_observer::invalidated(at,len);
+        crate::texback::remapped(at,len);
+    }
+}
+
 /// What a block was handed out for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -1189,6 +1238,47 @@ mod tests {
         assert!(!alloc(&mut st, &t, &mut map(&[u64::MAX], &[], 0)));
         assert_eq!(t.used(), 0);
         assert_eq!(st.buddy.free_pages(), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_pages_remain_committed_until_storage_finishes() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,VirtualQuery,
+            MEMORY_BASIC_INFORMATION,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+        use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+        static WRITING:AtomicBool=AtomicBool::new(false);
+        static RELEASED:AtomicUsize=AtomicUsize::new(0);
+        fn writing(_:usize,_:usize)->bool {WRITING.load(Ordering::Acquire)}
+        fn released(_:usize,len:usize) {RELEASED.fetch_add(len,Ordering::Relaxed);}
+        fn committed(at:usize)->bool {
+            let mut info:MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
+            assert_ne!(unsafe{VirtualQuery(at as *const _,&mut info,std::mem::size_of_val(&info))},0);
+            info.State==MEM_COMMIT
+        }
+        let base=unsafe{VirtualAlloc(std::ptr::null(),4*PAGE,MEM_RESERVE,PAGE_READWRITE)} as usize;
+        assert_ne!(base,0);
+        let mut st=State::new(base,4,Box::new(NativeSystem{in_flight:writing,release_pieces:released}));
+        let t=Title::with_budget((4*PAGE) as u64);
+        let mut m=map(&[(4*PAGE) as u64],&[],0);
+        assert!(alloc(&mut st,&t,&mut m));
+        assert_eq!(destinations(&m),vec![base]);
+        assert!(committed(base));
+        unsafe{std::ptr::write_bytes(base as *mut u8,0x71,4*PAGE);}
+        WRITING.store(true,Ordering::Release);
+        free(&mut st,&t,&mut m);
+        assert_eq!(RELEASED.load(Ordering::Relaxed),4*PAGE);
+        assert_eq!(t.used(),0);
+        assert!(committed(base));
+        assert!(!alloc(&mut st,&t,&mut m));
+        WRITING.store(false,Ordering::Release);
+        st.settle();
+        assert!(!committed(base));
+        assert!(alloc(&mut st,&t,&mut m));
+        assert!(unsafe{std::slice::from_raw_parts(base as *const u8,4*PAGE)}.iter().all(|&b|b==0));
+        free(&mut st,&t,&mut m);
+        assert!(!committed(base));
+        drop(st);
+        assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
     }
 
     #[test]
