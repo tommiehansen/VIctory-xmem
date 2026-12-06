@@ -1,7 +1,7 @@
-name: 313 compact covering index full cost oracle
+name: 313 packed covering index full cost oracle
 on:
   push:
-    branches: [dev/313-compact-oracle-20261206]
+    branches: [dev/313-packed-oracle-20261206]
 permissions:
   contents: read
 jobs:
@@ -13,9 +13,9 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 c2207d846dbfd38979cc19740fd9c5fde6d188de
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 6db19847004ae66b11a21c38a8e29836bdf14f29
           git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
-          git show c2207d846dbfd38979cc19740fd9c5fde6d188de:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
+          git show 6db19847004ae66b11a21c38a8e29836bdf14f29:crates/victory-gpu/src/descriptor/host.rs > /tmp/candidate-host.rs
           python3 - <<'PY'
           from pathlib import Path
           def extract(path, mod, call, scan):
@@ -205,7 +205,47 @@ jobs:
                   }
               }
           }
+          #[cfg(memory_profile)]
+          #[global_allocator]
+          static ALLOCATOR: CountingAllocator = CountingAllocator;
+          #[cfg(memory_profile)]
+          struct CountingAllocator;
+          #[cfg(memory_profile)]
+          static LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+          #[cfg(memory_profile)]
+          unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+              unsafe fn alloc(&self, layout:std::alloc::Layout)->*mut u8 {
+                  let p=unsafe{std::alloc::System.alloc(layout)};
+                  if !p.is_null(){LIVE.fetch_add(layout.size() as isize,std::sync::atomic::Ordering::Relaxed);}
+                  p
+              }
+              unsafe fn dealloc(&self,p:*mut u8,layout:std::alloc::Layout){
+                  LIVE.fetch_sub(layout.size() as isize,std::sync::atomic::Ordering::Relaxed);
+                  unsafe{std::alloc::System.dealloc(p,layout);}
+              }
+          }
+          #[cfg(memory_profile)]
+          #[test]
+          fn allocated_queue_bytes() {
+              use std::sync::atomic::Ordering::Relaxed;
+              for n in [64u32,1024,8192,27000] {
+                  for mix in 0..2 {
+                      let entries:Vec<_>=(0..n).map(|i|(i,1,1+u64::from(i%7),if mix==0{0}else{(i%9).min(4) as u8})).collect();
+                      let before=LIVE.load(Relaxed);
+                      let b=base::build(&entries);
+                      let original=LIVE.load(Relaxed)-before;
+                      drop(b);
+                      let before=LIVE.load(Relaxed);
+                      let c=candidate::build(&entries);
+                      let packed=LIVE.load(Relaxed)-before;
+                      drop(c);
+                      println!("DEV313_MEMORY n={n} mix={mix} original_bytes={original} candidate_bytes={packed} delta_bytes={}",packed-original);
+                  }
+              }
+          }
           RS
+          rustc --edition 2024 --test -O -Awarnings --cfg memory_profile /tmp/queue.rs -o /tmp/queue-memory
+          /tmp/queue-memory --nocapture --test-threads=1 allocated_queue_bytes | tee memory.txt
           rustc --edition 2024 --test -O -Awarnings /tmp/queue.rs -o /tmp/queue
           /tmp/queue --nocapture --test-threads=1 | tee evidence.txt
           python3 - <<'PY'
@@ -240,4 +280,6 @@ jobs:
         if: always()
         with:
           name: adversarial-queue-evidence
-          path: evidence.txt
+          path: |
+            evidence.txt
+            memory.txt
