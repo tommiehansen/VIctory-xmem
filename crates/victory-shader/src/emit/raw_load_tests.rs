@@ -226,8 +226,12 @@ fn wide_smem_guest_directory_semantic_exact() {
         ("shift_uniform",0x1000,1,1),
         ("shift_firstlane",0x1000,1,2),
     ];
+    let first_only=std::env::var("VICTORY_FIRSTLANE_ONLY").as_deref()==Ok("1");
     let mut completed=0;
+    let mut guest_failures=0;
     for (name,addr,count,shift) in cases {
+        if first_only && shift!=2 {continue;}
+        let mut firstlane_outputs=Vec::new();
         let mut words=vec![
             0xBE85_0380u32,0xF408_0202,0xFA00_0000, // UAV at s[8:11]
             0x8F06_9003, // s6=s3<<16, dynamic page-aligned base
@@ -284,6 +288,7 @@ fn wide_smem_guest_directory_semantic_exact() {
             TEST_UNIFORM_GUEST_LOADS.set(None);
             TEST_CLUSTER_GUEST_LOADS.set(None);
             let l=l.expect("lower");
+            println!("SMEM_WAVE_METADATA case={name} enabled={enabled} wave_size={:?}",l.wave_size);
             handles.push(l.nonuniform_handles);
             binaries.push(l.dxil.clone());
             let shader=HostShader{
@@ -329,19 +334,26 @@ fn wide_smem_guest_directory_semantic_exact() {
             assert_eq!(out[3],b,"mapped page B modified");
             println!("SMEM_ORACLE case={name} enabled={enabled} sentinel={:?} actual_words={:?} fault_pages={:?}",&out[0][(count*32) as usize..],out[0].chunks(32).map(|w|w[0]).collect::<Vec<_>>(),out[4].iter().copied().filter(|&x|x!=0).collect::<Vec<_>>());
             assert!(out[0][(count*32) as usize..].iter().all(|&x|x==0x1234_5678),"output binding or store failed");
-            assert_eq!(out[0],expected,"{name} output enabled={enabled}");
+            if shift==2 {
+                let guest_exact=out[0]==expected;
+                guest_failures+=usize::from(!guest_exact);
+                println!("SMEM_FIRSTLANE case={name} enabled={enabled} guest_exact={guest_exact} actual={:?}",&out[0][..32]);
+                firstlane_outputs.push(out[0].clone());
+            } else {assert_eq!(out[0],expected,"{name} output enabled={enabled}");}
             assert_eq!(out[4],faults,"{name} fault output enabled={enabled}");
-            println!("SMEM_SEMANTIC_EXACT case={name} enabled={enabled} words={} faults={} oracle=exact",expected.len(),faults.iter().filter(|&&x|x!=0).count());
+            if out[0]==expected {println!("SMEM_SEMANTIC_EXACT case={name} enabled={enabled} words={} faults={} oracle=exact",expected.len(),faults.iter().filter(|&&x|x!=0).count());}
             completed+=1;
         }
         // Uniform proof and clustering can both reduce the nonuniform count.
         if shift==1 || (count>4 && effective%65536+count*4<=65536) {
             assert!(handles[1]<handles[0],"{name}: expected activation {handles:?}");
         }
+        if shift==2 {assert_eq!(firstlane_outputs[0],firstlane_outputs[1],"candidate fallback output differs"); println!("SMEM_FIRSTLANE_FALLBACK_PAIR exact=true");}
         if shift==2 || (count>4 && effective%65536+count*4>65536) {
             assert_eq!(handles[0],handles[1],"{name}: fallback");
             assert_eq!(binaries[0],binaries[1]);
         }
     }
-    assert_eq!(completed,18);
+    assert_eq!(completed,if first_only {2}else{18});
+    assert_eq!(guest_failures,0,"strict guest wave32 first-lane oracle");
 }

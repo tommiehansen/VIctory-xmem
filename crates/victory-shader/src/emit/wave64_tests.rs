@@ -2163,3 +2163,73 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+/// Independent DXIL probe and minimal guest first-lane shader. The host
+/// probe measures actual subgroup width, not an advertised maximum.
+#[test]
+fn firstlane_guest_wave32_diagnostic() {
+    use super::bitcode::{Attr,Bin,Term};
+    use super::shader::{Shader,flags};
+    let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let physical=std::env::var("VICTORY_FIRSTLANE_PHYSICAL").as_deref()==Ok("1");
+    let host=Host::new(!physical).expect("requested adapter");
+    let caps=host.translation_caps().expect("wave caps");
+    println!("FIRSTLANE_CAPS adapter={:?} max={} wave32={} rdna={}",host.adapter_name(),caps.0,host.runs_wave32(),caps.1);
+    if physical {assert!(caps.1,"physical RDNA required");}
+    for size in [None,Some(32)] {
+        if size.is_some() && !host.runs_wave32() {println!("FIRSTLANE_FORCED32_UNSUPPORTED");continue;}
+        let mut s=Shader::new(false);
+        s.threads=Some([32,1,1]);
+        s.wave_size=size;
+        s.flags|=flags::WAVE_OPS|flags::RAW_BUFFERS;
+        let c=s.entry;
+        let t=s.t.i32;
+        let zero=s.m.i32(0);
+        let id=s.op(c,"threadIdInGroup.i32",Attr::ReadNone,t,95,&[zero]);
+        let lanes=s.op(c,"waveGetLaneCount",Attr::ReadNone,t,112,&[]);
+        let lane=s.op(c,"waveGetLaneIndex",Attr::ReadOnly,t,111,&[]);
+        let first=s.op(c,"waveReadLaneFirst.i32",Attr::NoUnwind,t,118,&[id]);
+        let four=s.m.i32(4);
+        let sixteen=s.m.i32(16);
+        let addr=s.m.bin(c,Bin::Mul,id,sixteen);
+        let h=s.heap_handle(c,zero,false,(11|0x1000,0));
+        let undef=s.m.undef(t);
+        let mask=s.m.i8(15);
+        s.op(c,"rawBufferStore.i32",Attr::NoUnwind,s.t.void,140,&[h,addr,undef,id,lanes,lane,first,mask,four]);
+        s.m.terminate(c,Term::Ret);
+        let dxil=s.finish();
+        let shader=HostShader{stage:HwStage::Cs,dxil,user_data:vec![],samplers:vec![],static_samplers:vec![],root_cbvs:vec![],root_srvs:vec![],root_uavs:vec![],root_indexed_views:vec![],half_views:vec![]};
+        let (root,pso)=host.compute_pipeline(&shader).expect("direct DXIL pipeline");
+        let out=host.dispatch(&root,&pso,&Dispatch{roots:vec![],views:&[View::RawUav(128)],samplers:&[],groups:[1,1,1]}).expect("direct DXIL dispatch");
+        let rows:Vec<_>=out[0].chunks_exact(4).map(|a|[a[0],a[1],a[2],a[3]]).collect();
+        println!("FIRSTLANE_NATIVE requested={size:?} rows={rows:?}");
+        assert_eq!(rows.len(),32);
+        for (i,row) in rows.iter().enumerate() {
+            assert_eq!(row[0],i as u32);
+            assert!(row[1]>0 && row[2]<row[1]);
+            assert_eq!(rows[row[3] as usize][2],0);
+            if size==Some(32) {assert_eq!(row[1],32);assert_eq!(row[3],0);}
+        }
+    }
+    let mut failures=0;
+    for partial in [false,true] {
+        let mut body=Vec::new();
+        if partial {
+            body.extend([0x7D86_0085,0xBE863C6A]); // EXEC: lane >=5
+        }
+        body.push(0x7E0E_0500); // v_readfirstlane_b32 s7,v0
+        if partial {body.push(0xBEFE0306);} // restore EXEC
+        body.extend([0x7E02_0207,0x3404_0082,0xE070_1000,0x8002_0102]);
+        let native=native_of(&body,false,32);
+        let p=ir::build(&native.code,false,16).unwrap();
+        let (wave,shader)=lowered_sized(&native,&p,&HashSet::new(),caps.0,false).unwrap();
+        let (root,pso)=host.compute_pipeline(&shader).expect("translated pipeline");
+        let out=host.dispatch(&root,&pso,&Dispatch{roots:vec![(0,Root::Constants(vec![0;shader.user_data_dwords().max(1) as usize]))],views:&[View::RawUav(32)],samplers:&[],groups:[1,1,1]}).expect("translated dispatch");
+        let expected=vec![if partial {5}else{0};32];
+        let exact=out[0]==expected;
+        println!("FIRSTLANE_TRANSLATED partial={partial} wave={wave:?} exact={exact} values={:?}",out[0]);
+        failures+=usize::from(!exact);
+    }
+    assert_eq!(failures,0,"guest wave32 oracle (not host subgroup oracle)");
+}

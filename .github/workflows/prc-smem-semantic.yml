@@ -1,4 +1,4 @@
-name: Guest SMEM semantic execution
+name: Guest wave semantic isolation
 on:
   push:
     branches: [prc/smem-semantic-execution-20261206]
@@ -7,24 +7,24 @@ permissions:
 jobs:
   exact:
     runs-on: windows-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Pinned guest memory semantic execution
+      - name: Independent guest wave and fallback execution
         shell: bash
         run: |
-          set -euo pipefail
-          git rev-parse HEAD > revision.txt
-          cargo test --locked -p victory-shader --lib wide_smem_guest_directory_semantic_exact -- --nocapture --test-threads=1 2>&1 | tee smem.txt
-          test "$(grep -c 'SMEM_SEMANTIC_EXACT case=' smem.txt)" = 18
-          grep -q 'test result: ok. 1 passed' smem.txt
+          set -uo pipefail
+          cargo test --locked -p victory-shader --lib firstlane_guest_wave32_diagnostic -- --nocapture --test-threads=1 2>&1 | tee wave.txt
+          wave_status=${PIPESTATUS[0]}
+          VICTORY_FIRSTLANE_ONLY=1 cargo test --locked -p victory-shader --lib wide_smem_guest_directory_semantic_exact -- --nocapture --test-threads=1 2>&1 | tee smem.txt
+          smem_status=${PIPESTATUS[0]}
+          test "$wave_status" = 0 && test "$smem_status" = 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guest-smem-semantic
+          name: firstlane-isolation
           path: |
-            revision.txt
+            wave.txt
             smem.txt
