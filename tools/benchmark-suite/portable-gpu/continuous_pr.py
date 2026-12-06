@@ -25,9 +25,10 @@ LEGACY_VERIFIED = [
 	(651, "62e9f08e59edda437335b8bb58d818ad7bae8218", "8c4e6633098326b94873f86140974306824b0cce", "cpu"),
 	(651, "62e9f08e59edda437335b8bb58d818ad7bae8218", "8c4e6633098326b94873f86140974306824b0cce", "native"),
 ]
-# Run 47593100884: both routes for each PR passed the comparison and
+# Run 47593100884: successful routes passed the comparison and
 # post-run revision checks. Raw artifact names identify the exact mode.
 LEGACY_SECOND = [
+	(308, "8904c820e8b8178fe7e181246a20823987fe48d1", "b581f7e0a8086158953a64068ba29305d5450d68", "cpu"),
 	(655, "dcbc7c9a6b104f146ad86969774caf9530a88b80", "8c4e6633098326b94873f86140974306824b0cce", "cpu"),
 	(655, "dcbc7c9a6b104f146ad86969774caf9530a88b80", "8c4e6633098326b94873f86140974306824b0cce", "native"),
 	(656, "5917d4af18b73e1954f88cbfebfe6bdb7bbe1348", "8c4e6633098326b94873f86140974306824b0cce", "software"),
