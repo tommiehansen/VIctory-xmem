@@ -36,10 +36,10 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Delivery 10%: #710/#712 delivered. Finish independent candidates before expanding queue. No redundant CI; preserve negatives, actual tests and PR-FORMAT.md. Resume f9f365e. HWRT/DR XV/#313 excluded.
 
 ## BTD 50/35/15 — next
-- 63af226: prior handoffs complete. Color targets 8c9e7e5 CI47709769142 and adjacent upload 68824cb CI47710115793 PASS, actual targeted tests verified; hand off. 80/15/5 not timed; unused shader to ABI. HWRT/DR XV/#313 excluded.
-- ABI: extend beyond repeated color target prep to high-frequency render/dispatch work with exact live identities and mutation boundaries. Historical 25662 binds/frame other fork, actual eligibility unknown. Preserve cold/mixed fallback; no new caches.
-- Ownership: eliminate entire transfers, staging and GPU waits with proven ownership/dirty/lifetime. Adjacent reuse exact same recording/fill; never extend across writers or unknown aliases. No unsafe watched bypass or same-buffer copies.
-- Shader: credible new non-HWRT evidence only.
+- d85127e: earlier handoffs complete. Ordinary depth cb03b96 CI47711324803 PASS; hand off. Card fill 64c0121 CI47711546463 pending; BTD owns. 80/15/5 not timed; HWRT/DR XV/#313 excluded.
+- ABI: target larger render/dispatch savings; preserve exact live identities and mutation/lifetime boundaries. No new caches. Prefer independent minimal deltas to growing stacks; help PRC with dependency map, not duplicate CI.
+- Ownership: card runs 4→1 pulls/waits structurally; preserve original destinations and per-fill fallback. Target entire transfers/waits with ownership proof; no reuse across writers or unsafe aliases.
+- Shader: credible new non-HWRT evidence only; unused to ABI.
 
 ## Outstanding follow-up evidence (not hardware-only promotion blockers)
 No physical AMD execution for new candidates, actual title capture/activation, integrated frame acceleration or proven spill elimination. #692 external reported FPS is scoped. Prior parked negatives preserved. Do not equate static ISA/WARP with gameplay. Prioritize absolute nonoverlapping frame critical-path savings (60 FPS = 16.67ms). 
