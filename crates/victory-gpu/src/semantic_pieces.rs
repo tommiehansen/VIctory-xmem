@@ -163,6 +163,30 @@ impl Book {
         true
     }
 
+    // A fully coalesced slot has neither live nor resting units.
+    fn empty_slots(&self)->impl Iterator<Item=u32>+'_ {
+        self.free.iter().filter_map(|(&slot,runs)|
+            (runs.len()==1 && runs.get(&0)==Some(&UNITS)).then_some(slot))
+    }
+
+    fn remove_empty(&mut self,slot:u32)->bool {
+        if self.free.get(&slot).is_none_or(|runs|runs.len()!=1 || runs.get(&0)!=Some(&UNITS)){
+            return false;
+        }
+        debug_assert!(!self.live.values().any(|e|e.piece.slot==slot));
+        debug_assert!(!self.resting.iter().any(|p|p.slot==slot));
+        self.free.remove(&slot);
+        true
+    }
+
+    // Free bytes and largest contiguous free run, per slot. Never count
+    // pending retirement as available space.
+    fn fragmentation(&self,slot:u32)->Option<(u64,u64)> {
+        let runs=self.free.get(&slot)?;
+        Some((runs.values().map(|&n|u64::from(n)*UNIT).sum(),
+            runs.values().copied().max().map_or(0,|n|u64::from(n)*UNIT)))
+    }
+
     pub(crate) fn settle(&mut self,completed:u64)->usize {
         if completed==u64::MAX {return 0;}
         let before=self.resting.len();
@@ -231,7 +255,16 @@ pub(crate) mod native {
         // Larp/Mandy's large persistent buffers, allocated lazily in the
         // existing device-local allocator. No silent system-memory fallback.
         fn add_slot(&mut self,host:&Host,mapped:bool)->Option<()> {
-            let slot=self.book.next_slot()?;
+            // Evict fully retired slots of either class before adding VRAM.
+            self.trim_empty(false);
+            if !host.piece_budget_allows(LARGE) {
+                self.trim_empty(true);
+                if !host.piece_budget_allows(LARGE){return None;}
+            }
+            let slot=self.book.next_slot().or_else(||{
+                self.trim_empty(true);
+                self.book.next_slot()
+            })?;
             let (buffer,data)=if mapped {
                 let (buffer,data)=host.mapped_piece_buffer(LARGE)?;
                 (buffer,Some(data as usize))
@@ -246,7 +279,7 @@ pub(crate) mod native {
         pub(crate) fn reserve(&mut self,host:&Host,registry:&Registry,version:Version)->Option<Pending> {
             if version.owner!=Ownership::Immutable || !registry.current(version) {return None;}
             units_for(version.span.len())?;
-            self.book.settle(host.completed_piece_fence());
+            self.settle(host);
             let slots=&self.slots;
             let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none()) {
                 Some(p)=>p,
@@ -272,7 +305,7 @@ pub(crate) mod native {
             if version.owner!=Ownership::Immutable || !registry.current(version){return None;}
             units_for(version.span.len())?;
             if !crate::safecopy::on(){return None;}
-            self.book.settle(host.completed_piece_fence());
+            self.settle(host);
             let slots=&self.slots;
             let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some()){
                 Some(p)=>p,
@@ -326,8 +359,35 @@ pub(crate) mod native {
             self.book.release(piece)
         }
 
+        // Keep one warm empty slot per class only while there is budget.
+        // Slot removal releases the actual COM resource, not just its units.
+        fn trim_empty(&mut self,all:bool)->u64 {
+            let mut kept=[false;2];
+            let remove:Vec<_>=self.book.empty_slots().filter(|s|{
+                let class=usize::from(self.slots[s].mapped.is_some());
+                if !all && !kept[class]{kept[class]=true;false}else{true}
+            }).collect();
+            let mut bytes=0;
+            for slot in remove{
+                assert!(self.book.remove_empty(slot));
+                let old=self.slots.remove(&slot).expect("retired native slot");
+                if old.mapped.is_some(){unsafe{old.buffer.Unmap(0,None);}}
+                drop(old);
+                bytes+=LARGE;
+            }
+            bytes
+        }
+
         pub(crate) fn settle(&mut self,host:&Host)->usize {
-            self.book.settle(host.completed_piece_fence())
+            let n=self.book.settle(host.completed_piece_fence());
+            if n!=0 {self.trim_empty(!host.piece_budget_allows(0));}
+            n
+        }
+
+        // Called from maintenance even when there are no new placements.
+        pub(crate) fn trim(&mut self,host:&Host)->u64 {
+            self.book.settle(host.completed_piece_fence());
+            self.trim_empty(true)
         }
     }
 
@@ -385,6 +445,10 @@ pub(crate) mod native {
         assert_eq!(next.0.piece.address,address);
         assert!(book.cancel(next));
         assert_eq!(book.settle(host),1);
+        let remaining=book.slots.len() as u64*LARGE;
+        assert_eq!(book.trim(host),remaining);
+        assert!(book.slots.is_empty());
+        assert!(book.book.free.is_empty());
         println!("DR15_NATIVE_PIECE_WARP_EXACT bytes={N}");
     }
 }
@@ -397,6 +461,30 @@ mod tests {
 
     fn version(r:&mut Registry,object:usize,at:usize,len:usize)->Version {
         r.allocate(object,Span::new(at,len).unwrap(),true,true).unwrap()
+    }
+
+    #[test]
+    fn empty_slots_require_coalescing_and_actual_retirement() {
+        let mut r=Registry::default();
+        let v=version(&mut r,1,0x10000,256);
+        let mut b=Book::new(BASE,2).unwrap();
+        assert!(b.add_buffer(0));assert!(b.add_buffer(1));
+        let p=b.reserve(&r,v).unwrap();
+        let q=b.reserve(&r,v).unwrap();
+        assert!(b.publish(&r,&p));assert!(b.publish(&r,&q));
+        assert_eq!(b.empty_slots().collect::<Vec<_>>(),vec![1]);
+        assert!(!b.remove_empty(0));
+        assert!(b.remove_empty(1));
+        assert!(p.submitted(5));
+        assert!(b.release(p));assert!(b.release(q));
+        assert_eq!(b.settle(4),1);
+        assert!(!b.remove_empty(0));
+        let (free,largest)=b.fragmentation(0).unwrap();
+        assert_eq!(free,largest);
+        assert!(free<u64::from(UNITS)*UNIT);
+        assert_eq!(b.settle(5),1);
+        assert!(b.remove_empty(0));
+        assert_eq!(b.next_slot(),Some(0));
     }
 
     #[test]

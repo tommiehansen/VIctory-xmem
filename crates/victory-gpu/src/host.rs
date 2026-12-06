@@ -9872,9 +9872,7 @@ impl Host {
                 (&raw mut options).cast(),size_of_val(&options) as u32).is_ok()};
             supported && options.GPUUploadHeapSupported.as_bool()
         }){return None;}
-        if self.video_memory().is_some_and(|[budget,used,..]|used.saturating_add(size)>=budget/100*97){
-            return None;
-        }
+        if !self.piece_budget_allows(size){return None;}
         let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_GPU_UPLOAD,..Default::default()};
         let desc=D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,
             Width:size,Height:1,DepthOrArraySize:1,MipLevels:1,
@@ -9895,6 +9893,13 @@ impl Host {
             MADE[5].fetch_add(size,Ordering::Relaxed);
             Some((buffer,data.cast()))
         }
+    }
+
+    /// Fail closed on absent or zero local-memory budget. Shared memory
+    /// usage is not a substitute for a local residency budget.
+    pub(crate) fn piece_budget_allows(&self,size:u64)->bool {
+        self.video_memory().is_some_and(|[budget,used,..]|
+            budget!=0 && used.checked_add(size).is_some_and(|next|next<budget/100*90))
     }
 
     pub(crate) fn completed_piece_fence(&self)->u64 {
