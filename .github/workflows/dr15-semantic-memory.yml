@@ -66,7 +66,7 @@ jobs:
         run: |
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_queued_piece_upload_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-uploads.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Select-String -Path dr15-piece-uploads.log -Pattern 'DR15_QUEUED_PIECES_WARP_EXACT uploads=5 bytes=4206848' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-piece-uploads.log -Pattern 'DR15_QUEUED_PIECES_WARP_EXACT uploads=6 bytes=4206848' -Quiet)) { exit 1 }
       - name: WARP RT directory native piece and two-phase retirement
         env:
           VICTORY_D3D12_WARP: '1'

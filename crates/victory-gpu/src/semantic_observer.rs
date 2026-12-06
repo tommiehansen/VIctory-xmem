@@ -158,6 +158,13 @@ pub unsafe fn create(object: usize, init: usize, done: Option<bool>) {
             if ok {
                 // SAFETY: successful creation returned a live resource.
                 let resource = unsafe { resource_at(object) };
+                // Prepared streamed placement already passed the mapping
+                // gate; an actual intervening alias invalidates its version.
+                // An unrelated busy mapping gate is not proof of aliasing.
+                if before.streamed.is_some(){
+                    with_registry(|r|created(r,object,resource,before,false));
+                    return;
+                }
                 // The alias lookup and generation publication must be one
                 // classification against the existing remap transaction.
                 #[cfg(windows)]
@@ -198,6 +205,32 @@ pub unsafe fn locked(lock: usize) {
 pub unsafe fn unlocking(lock: usize) {
     if !active() || lock == 0 { return; }
     let (object, span, mode) = unsafe { lock_fields(lock) };
+    #[cfg(windows)]
+    if pieces_open(){
+        if let Some((old,range,needs))=read_registry(|r|r.piece_unlock_plan(lock,object,span,mode)).flatten(){
+            let host=crate::host::host().expect("piece host");
+            let mut arena=needs.then(||crate::host::send::EventStaging::reserve_piece(host,range.len())
+                .unwrap_or_else(||crate::host::fail(format_args!("piece unlock staging refused"))));
+            for _ in 0..2{
+                let copied=crate::watch::stable_mapping(||{
+                    if crate::inplace::semantic_aliased(range.start(),range.len()){return None;}
+                    let mut copied=None;
+                    with_registry(|r|{
+                        copied=r.close_piece_lock(lock,old,range,arena.take());
+                        if copied==Some(true){PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+                    });
+                    copied
+                }).flatten();
+                match copied{
+                    Some(true)=>return,
+                    Some(false)=>arena=Some(crate::host::send::EventStaging::reserve_piece(host,range.len())
+                        .unwrap_or_else(||crate::host::fail(format_args!("piece unlock staging refused")))),
+                    None=>break,
+                }
+            }
+            crate::host::fail(format_args!("live piece unlock could not publish exact bytes"));
+        }
+    }
     with_registry(|r|r.lock_close_fields(lock,object,span,mode));
 }
 
@@ -727,7 +760,20 @@ fn dr15_queued_piece_upload_warp_exact(){
         assert!(unsafe{fill_piece_memory(sources[0].as_ptr() as usize+from,to-from)});
         expected[0][from..to].fill(value);
     }
+    // An ordinary partial CPU lock of a previously initialized DEFAULT
+    // piece must preserve its address and copy only the unlocked bytes.
+    let mut lock=[0u8;0x40];
+    let from=768;let to=1024;
+    lock[..8].copy_from_slice(&((sources[0].as_ptr() as usize+from) as u64).to_le_bytes());
+    lock[0x18..0x1c].copy_from_slice(&((to-from) as u32).to_le_bytes());
+    lock[0x30..0x38].copy_from_slice(&1u64.to_le_bytes());lock[0x3c]=2;
+    let prior=unsafe{make_uploaded_piece(1)}.unwrap();
+    unsafe{locked(lock.as_ptr() as usize);}
+    assert!(piece_view(prior,1).is_none(),"open CPU write is not a current generation");
+    sources[0][from..to].fill(0xab);expected[0][from..to].fill(0xab);
+    unsafe{unlocking(lock.as_ptr() as usize);}
     let current=unsafe{make_uploaded_piece(1)}.expect("stable piece after fill");
+    assert_eq!(current,prior);
     assert!(piece_view(current,sizes[0]).unwrap().same_view(&views[0]));
     let bytes=sizes.iter().sum::<usize>();
     let back=host.read_back_buffer(bytes as u64).unwrap();
@@ -744,7 +790,7 @@ fn dr15_queued_piece_upload_warp_exact(){
     list.close();
     crate::host::DR15_PIECE_COPY_UPLOADS.store(0,Ordering::Relaxed);
     host.execute(&[&list]);
-    assert_eq!(crate::host::DR15_PIECE_COPY_UPLOADS.load(Ordering::Relaxed),5,
+    assert_eq!(crate::host::DR15_PIECE_COPY_UPLOADS.load(Ordering::Relaxed),6,
         "both small arena cuts and the dedicated upload must actually run through COPY");
     unsafe{
         let mut data=std::ptr::null_mut();
@@ -760,5 +806,5 @@ fn dr15_queued_piece_upload_warp_exact(){
     assert!(take_piece_uploads().is_empty());
     drop(views);drop(list);
     maintain_pieces(host);
-    println!("DR15_QUEUED_PIECES_WARP_EXACT uploads=5 bytes={bytes}");
+    println!("DR15_QUEUED_PIECES_WARP_EXACT uploads=6 bytes={bytes}");
 }

@@ -293,14 +293,21 @@ impl Registry {
         let Some(span)=span else {self.invalidate_object(object);return;};
         let Some(key)=self.key(object) else {self.invalidate(span);return;};
         let a=self.allocations[&key];
-        if !a.eligible || mode!=2 || a.version.span!=span
+        #[cfg(windows)]
+        let preserve=self.pieces.as_ref().is_some_and(|book|book.existing_default(a.version).is_some());
+        #[cfg(not(windows))]
+        let preserve=false;
+        let exact=if preserve{a.version.span.contains(span)}else{a.version.span==span};
+        if !a.eligible || mode!=2 || !exact
             || a.open_writes!=0 || self.overlapping(span).as_slice()!=[key] {
             self.invalidate(span);
             self.make_legacy(key);
             return;
         }
         #[cfg(windows)]
-        if let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
+        if !preserve && let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
+        // A known DEFAULT placement stays reserved, but its old version
+        // cannot be looked up while the title's CPU write is open.
         let generation=self.next();
         let a=self.allocations.get_mut(&key).expect("live allocation");
         a.version.generation=generation;
@@ -342,6 +349,35 @@ impl Registry {
         a.open_writes=0;
         a.version.owner=Ownership::Immutable;
         a.version.generation=generation;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn piece_unlock_plan(&self,lock:usize,object:usize,span:Option<Span>,mode:u8)->Option<(Version,Span,bool)>{
+        let span=span?;
+        let w=self.locks.get(&lock)?;
+        let a=self.allocations.get(&self.key(object)?)?;
+        if mode!=2 || w.object!=object || w.span!=Some(span) || w.generation==0
+            || w.lifetime!=a.version.lifetime || w.generation!=a.version.generation
+            || a.open_writes!=1 || !a.eligible || !a.version.span.contains(span)
+            || a.version.owner!=Ownership::CpuMutable{return None;}
+        let book=self.pieces.as_ref()?;
+        let old=book.prior_default(a.version)?;
+        Some((old,span,book.needs_staging(span.len())))
+    }
+
+    /// Some(false) asks the caller to reserve an arena outside the lock.
+    /// None is an invalidated or failed announced write, never success.
+    #[cfg(windows)]
+    pub(crate) fn close_piece_lock(&mut self,lock:usize,old:Version,span:Span,
+        arena:Option<crate::host::send::EventStaging>)->Option<bool>{
+        let (current,range,needs)=self.piece_unlock_plan(lock,old.object,Some(span),2)?;
+        if current!=old || range!=span{return None;}
+        if needs && arena.is_none(){return Some(false);}
+        self.lock_close_fields(lock,old.object,Some(span),2);
+        let next=self.version(old.object)?;
+        if next.owner!=Ownership::Immutable || next.lifetime!=old.lifetime{return None;}
+        if !self.pieces.as_mut()?.queue_fill(old,next,span,arena){return None;}
+        Some(true)
     }
 
     #[cfg(windows)]

@@ -471,6 +471,14 @@ pub(crate) mod native {
             })
         }
 
+        pub(crate) fn prior_default(&self,current:Version)->Option<Version>{
+            self.book.objects.get(&current.object)?.iter().find_map(|address|{
+                let p=self.book.live.get(address)?;
+                (p.published && p.version.lifetime==current.lifetime && p.version.span==current.span
+                    && self.slots[&p.piece.slot].mapped.is_none()).then_some(p.version)
+            })
+        }
+
         pub(crate) fn needs_staging(&self,len:usize)->bool{
             len>4<<20 || self.staging.as_ref().is_none_or(|s|!s.fits(len))
         }
