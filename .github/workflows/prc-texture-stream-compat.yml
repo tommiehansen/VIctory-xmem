@@ -1,0 +1,29 @@
+name: PRC texture streaming compatibility
+on:
+  push:
+    branches: ['prc/texture-stream-compat-20261206']
+jobs:
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          for linear in 0 1; do
+            for bc in 0 1; do
+              export VICTORY_LINEAR_TEXTURE_STREAM=$linear VICTORY_BC_BAND_STREAM=$bc
+              cargo test --release --locked -p victory-gpu --features diagnostics --lib linear_stream_production_refresh_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "linear-$linear-$bc.log"
+              cargo test --release --locked -p victory-gpu --features diagnostics --lib bc_band_production_refresh_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "bc-$linear-$bc.log"
+              test "$(grep -c 'LINEAR_PRODUCTION pass=' "linear-$linear-$bc.log")" -eq 6
+              test "$(grep -c 'BC_PRODUCTION pass=' "bc-$linear-$bc.log")" -eq 12
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stream-compat
+          path: '*.log'
