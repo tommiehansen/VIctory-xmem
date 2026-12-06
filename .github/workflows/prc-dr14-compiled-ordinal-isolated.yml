@@ -1,0 +1,34 @@
+name: PRC isolated compiled resource plan and ordinals
+on:
+  push:
+    branches: ['prc/dr14-compiled-ordinal-isolated-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib native_compiled_binding_plan_preserves_order_and_admission -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_stage_binding_preserves_independent_dynamic_proofs -- --nocapture
+      - name: Paired release static metadata and ordinal lookup
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-gpu --lib prc_compiled_binding_plan_paired -- --nocapture | tee plan.log
+          test "$(grep -c PRC_COMPILED_PLAN plan.log)" -eq 24
+          cargo test --locked --release -p victory-gpu --lib prc_native_payload_ordinals_paired -- --nocapture | tee ordinal.log
+          test "$(grep -c PRC_PAYLOAD_ORDINAL ordinal.log)" -eq 24
+      - name: Actual retained and raw publication
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_NATIVE_ABI_CACHE: '1'
+          VICTORY_RECORD_RANGES: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-gpu --lib native_texture_recording_retains_one_lease -- --ignored --nocapture --test-threads=1 | tee texture.log
+          grep -q DR14_TEXTURE_RETAINED_EXACT texture.log
+          cargo test --locked --release -p victory-gpu --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee raw.log
+          test "$(grep -c DR14_RAW_INCREMENTAL_EXACT raw.log)" -eq 2
