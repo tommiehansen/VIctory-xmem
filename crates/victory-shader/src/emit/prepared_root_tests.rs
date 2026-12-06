@@ -279,7 +279,21 @@ fn direct_root_va_exact() {
                 else if i==1+RECORDS_CHUNKS+dst_chunk {View::RawUav(64)}
                 else {View::NullTexture}
             }).collect();
-            for (arm,slot) in [(0,0),(1,1),(1,0)] {
+            let benchmark = std::env::var("VICTORY_DIRECT_ROOT_VA_BENCH").as_deref() == Ok("1");
+            let mut cases = vec![(0, 0, 0, 0)];
+            cases.extend([(0, 1, 1, 1), (0, 2, 1, 0)]);
+            if benchmark {
+                for block in 1..=8 {
+                    for admitted in [0, 1] {
+                        let order = if block % 2 == 1 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                        for (order_index, arm) in order.into_iter().enumerate() {
+                            cases.push((block, 3 + admitted * 4 + order_index, arm, if arm == 1 { admitted } else { 0 }));
+                        }
+                    }
+                }
+            }
+            for (block, order_index, arm, slot) in cases {
+                let started = std::time::Instant::now();
                 let shader=&shaders[arm];
                 let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
                 for u in &shader.user_data {
@@ -294,10 +308,15 @@ fn direct_root_va_exact() {
                 let mut roots=vec![(0,Root::Constants(ud))];
                 if arm==1 {roots.push((1,Root::View{srv:true,data:if slot==1 {data[base..base+1024].to_vec()} else {vec![0;1024]}}));}
                 let out=host.dispatch(root,pso,&Dispatch {roots,views:&views,samplers:&[],groups:[1,1,1]}).expect("dispatch");
+                let elapsed_ns = started.elapsed().as_nanos();
                 let mut expected=vec![data[base];32];
                 expected.extend([data[base+15];32]);
                 assert_eq!(out.as_slice(),&[expected],"arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
-                println!("DIRECT_ROOT_VA_EXACT arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
+                if block == 0 {
+                    println!("DIRECT_ROOT_VA_EXACT arm={arm} slot={slot} chunk={src_chunk} offset={src_offset}");
+                } else {
+                    println!("DIRECT_ROOT_VA_BENCH block={block} order={order_index} arm={arm} slot={slot} chunk={src_chunk} offset={src_offset} elapsed_ns={elapsed_ns} exact=true");
+                }
             }
         }
     }
