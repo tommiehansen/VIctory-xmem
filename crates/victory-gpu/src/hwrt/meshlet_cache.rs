@@ -20,6 +20,57 @@ struct Entry<T> {
     serial: u64,
 }
 
+// Sequential admissions usually append to the current shared upload block.
+// Keep that group's accounting inline; only a block change needs hashing.
+struct Groups {
+    last: Option<(u64,u64,usize)>,
+    rest: HashMap<u64,(u64,usize),DirectHashBuilder>,
+}
+impl Groups {
+    fn new()->Self { Self {last:None,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
+
+    #[inline]
+    fn contains(&self,id:u64)->bool {
+        self.last.is_some_and(|(key,_,_)|key==id)||self.rest.contains_key(&id)
+    }
+
+    #[inline]
+    fn add(&mut self,id:u64,charge:u64)->u64 {
+        if let Some((key,old,count))=&mut self.last {
+            if *key==id {debug_assert_eq!(*old,charge);*count+=1;return 0;}
+        }
+        let (old,count,added)=match self.rest.remove(&id) {
+            Some((old,count))=>{debug_assert_eq!(old,charge);(old,count,0)},
+            None=>(charge,0,charge),
+        };
+        if let Some((key,old,count))=self.last.replace((id,old,count+1)) {
+            self.rest.insert(key,(old,count));
+        }
+        added
+    }
+
+    #[inline]
+    fn release(&mut self,id:u64,charge:u64)->u64 {
+        if let Some((key,old,count))=&mut self.last {
+            if *key==id {
+                debug_assert_eq!(*old,charge);
+                *count-=1;
+                if *count==0 {self.last=None;return charge;}
+                return 0;
+            }
+        }
+        use std::collections::hash_map::Entry;
+        let Entry::Occupied(mut e)=self.rest.entry(id) else {panic!("owned block")};
+        let (old,count)=e.get_mut();
+        debug_assert_eq!(*old,charge);
+        *count-=1;
+        if *count==0 {e.remove();charge}else{0}
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self)->bool {self.last.is_none()&&self.rest.is_empty()}
+}
+
 pub(super) struct Stats {
     pub entries: usize,
     pub bytes: u64,
@@ -43,7 +94,7 @@ pub(super) struct MeshletCache<T> {
     eviction: Option<VecDeque<(Key,u64)>>,
     entries: usize,
     // committed block address -> (charge, number of cache entries)
-    groups: HashMap<u64, (u64, usize), DirectHashBuilder>,
+    groups: Groups,
     bytes: u64,
     peak: u64,
     hits: AtomicU64,
@@ -58,7 +109,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, entries: 0, groups: HashMap::with_hasher(DirectHashBuilder::seeded()), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
@@ -111,19 +162,8 @@ impl<T> MeshletCache<T> {
         self.insert_inner(key, value, group, charge, (self.misses >> self.epoch_shift) + 1)
     }
 
-    fn release_charge(groups: &mut HashMap<u64, (u64, usize), DirectHashBuilder>, bytes: &mut u64, entry: &Entry<T>) {
-        if let Some(group) = entry.group {
-            let group = group.get();
-            let (charge, count) = groups.get_mut(&group).expect("owned block");
-            debug_assert_eq!(*charge, entry.charge);
-            *count -= 1;
-            if *count == 0 {
-                *bytes -= *charge;
-                groups.remove(&group);
-            }
-        } else {
-            *bytes -= entry.charge;
-        }
+    fn release_charge(groups: &mut Groups, bytes: &mut u64, entry: &Entry<T>) {
+        *bytes-=if let Some(group)=entry.group {groups.release(group.get(),entry.charge)} else {entry.charge};
     }
 
     fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
@@ -146,19 +186,9 @@ impl<T> MeshletCache<T> {
         self.insert_inner(key, value, Some(NonZeroU64::new(group).expect("nonzero committed GPU address")), charge, now)
     }
 
-    fn add_charge(&mut self, group: Option<NonZeroU64>, charge: u64) -> u64 {
-        use std::collections::hash_map::Entry as GroupEntry;
-        if let Some(group) = group {
-            match self.groups.entry(group.get()) {
-                GroupEntry::Occupied(mut e) => {
-                    let (old_charge, count) = e.get_mut();
-                    debug_assert_eq!(*old_charge, charge);
-                    *count += 1;
-                    0
-                }
-                GroupEntry::Vacant(e) => { e.insert((charge,1)); charge }
-            }
-        } else { charge }
+    #[inline]
+    fn add_charge(&mut self,group:Option<NonZeroU64>,charge:u64)->u64 {
+        if let Some(group)=group {self.groups.add(group.get(),charge)} else {charge}
     }
 
     #[cold]
@@ -212,7 +242,7 @@ impl<T> MeshletCache<T> {
         // the block is shared and admits it; no duplicate hash lookup.
         let added = if self.bytes <= self.budget - charge {
             self.add_charge(group, charge)
-        } else if let Some(g) = group.filter(|g| self.groups.contains_key(&g.get())) {
+        } else if let Some(g) = group.filter(|g| self.groups.contains(g.get())) {
             self.add_charge(Some(g), charge)
         } else {
             self.remove(&key, &mut dropped);
@@ -312,6 +342,22 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_interleaved_group_accounting() {
+        let mut c=MeshletCache::new_packed(true,1024);
+        for (i,g) in [1,2,1,3,2,3,1,4,4,2].into_iter().enumerate() {
+            c.insert_packed((0x1000+i as u64*256,3,false),i,Some(g),64);
+        }
+        assert_eq!(c.stats().bytes,256);
+        c.invalidate(&Spans::One((0x1000,0x1700)));
+        assert_eq!(c.stats().bytes,128);
+        c.insert_packed((0x1900,3,false),99,Some(4),64);
+        assert_eq!(c.stats().bytes,64);
+        c.invalidate(&Spans::One((0,u64::MAX)));
+        assert_eq!(c.stats().bytes,0);
+        assert!(c.groups.is_empty());
+    }
 
     #[test]
     fn hwrt_meshlet_cache_pressure_queue_stale_generations_are_bounded() {
