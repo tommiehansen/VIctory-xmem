@@ -435,6 +435,7 @@ pub(crate) fn carried_range(view: &View) -> Option<(u64, u32)> {
 pub(crate) struct NativeRawLease {
     heap: &'static HostHeap,
     slot: u32,
+    count: u32,
 }
 
 impl NativeRawLease {
@@ -442,7 +443,43 @@ impl NativeRawLease {
 }
 
 impl Drop for NativeRawLease {
-    fn drop(&mut self) { self.heap.release(self.slot, 1); }
+    fn drop(&mut self) {
+        // The recording owns these slots until its last execution retires.
+        for slot in self.slot..self.slot+self.count {
+            self.heap.null_raw_at(slot);
+        }
+        self.heap.release(self.slot, self.count);
+    }
+}
+
+pub(crate) struct NativeRawPrepared {
+    handle: u64,
+    words: [u32; 8],
+    view: View,
+    buffer: ID3D12Resource,
+    offset: u64,
+    len: u32,
+}
+
+fn read_native_record(handle: u64) -> Option<[u32; 8]> {
+    let mut bytes = [0u8; 32];
+    crate::host::read_into(handle as *const u8, &mut bytes).then(||
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap())))
+}
+
+/// Publish only a complete prepared table. No partial allocations or binds.
+pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
+    let count = u32::try_from(prepared.len()).ok()?;
+    if count == 0 || count > 8 || prepared.iter().any(|p|
+        read_native_record(p.handle) != Some(p.words)
+        || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view))
+    { return None; }
+    let heap = canon().host;
+    let slot = heap.dynamic(count)?;
+    for (i,p) in prepared.iter().enumerate() {
+        heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
+    }
+    Some(NativeRawLease { heap, slot, count })
 }
 
 /// Validate the complete carried record, not just its tag or slot hint.
@@ -459,26 +496,18 @@ fn native_record_range(words: [u32; 8], start: u64, len: u64) -> Option<(u64, u3
 /// Prepare one native view from the exact CPU snapshot of a table that
 /// the baseline already copies at record time. Direct GPU-read tables
 /// must never call this: their contents may change before execution.
-pub(crate) fn native_raw_snapshot(handle: u64) -> Option<NativeRawLease> {
+pub(crate) fn native_raw_snapshot(handle: u64) -> Option<NativeRawPrepared> {
     if !victory_shader::emit::records_carry_ranges() { return None; }
-    let read = || {
-        let mut bytes = [0u8; 32];
-        crate::host::read_into(handle as *const u8, &mut bytes).then(||
-            std::array::from_fn::<u32, 8, _>(|i| u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap())))
-    };
-    let words = read()?;
+    let words = read_native_record(handle)?;
     let view = crate::descriptor::view_of(words[1], words[2])?;
     if !matches!(&view, View::Placed(false, resource, _) if resource[0] == 1) { return None; }
     let (start, len) = crate::descriptor::host::buffer_range(&view)?;
     let (start, len) = native_record_range(words, start, len)?;
     let (buffer, offset) = crate::um::mirror_at(start, u64::from(len))?;
     if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
-        || read()? != words
+        || read_native_record(handle)? != words
     { return None; }
-    let heap = canon().host;
-    let slot = heap.dynamic(1)?;
-    heap.raw_at(slot, &buffer, offset, u64::from(len));
-    Some(NativeRawLease { heap, slot })
+    Some(NativeRawPrepared { handle, words, view, buffer, offset, len })
 }
 
 #[cfg(test)]

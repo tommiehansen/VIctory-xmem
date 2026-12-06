@@ -2018,6 +2018,7 @@ impl State {
         use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
+        let mut positions = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
             for u in t.host.user_data.iter().filter(|u| u.root == RootType::Other(USER_NATIVE_RAW_SRV)) {
@@ -2036,12 +2037,15 @@ impl State {
                     .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
                 { return None; }
                 let address = table.checked_add(u64::from(u.dword) * 4)?;
-                pending.push((u.slot, u.dword, crate::records::native_raw_snapshot(address)?));
+                if positions.contains(&(u.slot, u.dword)) { continue; }
+                pending.push(crate::records::native_raw_snapshot(address)?);
+                positions.push((u.slot, u.dword));
             }
         }
-        if pending.is_empty() { return None; }
-        Some(pending.into_iter().map(|(slot, word, lease)|
-            (slot, word, list.hold_native_raw(lease))).collect())
+        let lease = crate::records::native_raw_publish(&pending)?;
+        let first = list.hold_native_raw(lease);
+        Some(positions.into_iter().enumerate().map(|(i,(slot, word))|
+            (slot, word, first+i as u32)).collect())
     }
 
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
