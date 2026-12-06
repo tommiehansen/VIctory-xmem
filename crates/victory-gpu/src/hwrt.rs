@@ -10958,10 +10958,10 @@ mod tests {
         let mode = if physical { "indirect" } else { "direct_proxy" };
         println!("HWRT_REMAP_ADAPTER mode={mode} vendor={vendor:#x} adapter={adapter:?} driver={} tier={}",h.driver(),raytracing_tier(device).0);
         let sustained=std::env::var("PRC_HWRT_SUSTAINED").as_deref()==Ok("1");
-        let overlap=std::env::var("PRC_HWRT_OVERLAP").as_deref()==Ok("1");
-        assert!(!overlap || sustained,"overlap requires sustained mode");
+        let overlap_requested=std::env::var("PRC_HWRT_OVERLAP").as_deref()==Ok("1");
+        let paired=std::env::var("PRC_HWRT_PAIRED").as_deref()==Ok("1");
+        assert!(!(overlap_requested || paired) || sustained,"overlap requires sustained mode");
         let generations=if sustained{192u64}else{16};
-        let flight_depth=if overlap{4usize}else{1};
         let n = 256usize;
         let bytes = (n * 64) as u64;
         let (source, source_ptr) = h.upload_buffer(bytes).unwrap();
@@ -10985,7 +10985,17 @@ mod tests {
         for block in 0..8 {
             let mut order=if sustained{vec![0,1,2,2,1,0]}else{vec![0,2,2,0]};
             if block%2!=0{let half=order.len()/2;order.rotate_left(half);}
-            for (pos,arm) in order.into_iter().enumerate() {
+            let order:Vec<(usize,usize)>=if paired {
+                let mut both=Vec::new();
+                for (i,arm) in order.into_iter().enumerate(){
+                    let depths=if (block+i)%2==0{[1,4]}else{[4,1]};
+                    both.extend(depths.into_iter().map(|d|(arm,d)));
+                }
+                both
+            }else{order.into_iter().map(|arm|(arm,if overlap_requested{4}else{1})).collect()};
+            for (pos,(arm,flight_depth)) in order.into_iter().enumerate() {
+                let overlap=paired || overlap_requested;
+                let slot_count=if paired{4}else{flight_depth};
                 let reuse=arm!=0;let batch=arm==2;
                 let mut ledger = Ledger::<u64>::new();
                 ledger.map = AddressMap::new(reuse);
@@ -11032,7 +11042,7 @@ mod tests {
                 // remap snapshot and guest allocator until a completed fence.
                 let mut flights=Vec::new();
                 if overlap {
-                    for _ in 0..flight_depth {
+                    for _ in 0..slot_count {
                         let (input,input_ptr)=h.upload_buffer(bytes).unwrap();
                         let output=create_default_buffer(device,bytes,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
                         let counts=create_default_buffer(device,256,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
@@ -11045,6 +11055,7 @@ mod tests {
                     }
                 }
                 let mut pending:Vec<Box<dyn FnOnce()>>=Vec::new();
+                let mut pending_enqueued=Vec::new();let mut completion_ns=Vec::new();
                 let mut completed_generation=0u64;let mut max_pending=0usize;
                 let mut batch_started=std::time::Instant::now();let mut batch_ns=Vec::new();
                 let mut prepare_ns=0u128;
@@ -11052,11 +11063,12 @@ mod tests {
                 let mut record_ns=0u128;
                 let mut retire_ns=0u128;
                 let mut frame_ns=Vec::new();let mut batch_events=0u64;let mut snapshot_oracle=0u64;let mut prior_version=None;
-                let arm_started=std::time::Instant::now();
+                let mut arm_started=std::time::Instant::now();
                 for generation in 1..=generations {
+                    if paired && generation==5 {assert!(pending.is_empty());arm_started=std::time::Instant::now();}
                     if pending.is_empty(){batch_started=std::time::Instant::now();}
                     let (source,source_ptr,dst,stats,read,counters,args,args_ptr,run,alloc)=if overlap {
-                        let (s,sp,d,t,r,c,a,ap,run,alloc)=&mut flights[(generation as usize-1)%flight_depth];
+                        let (s,sp,d,t,r,c,a,ap,run,alloc)=&mut flights[(generation as usize-1)%slot_count];
                         (&*s,*sp,&*d,&*t,&*r,&*c,&*a,*ap,run,*alloc)
                     }else{(&source,source_ptr,&dst,&stats,&read,&counters,&args,args_ptr,&mut run,allocator)};
                     let started=std::time::Instant::now();
@@ -11188,6 +11200,7 @@ mod tests {
                         assert_eq!(signal(queue,fence,fence_value),crate::object::S_OK);
                         if overlap {
                             let elapsed=started.elapsed().as_nanos();submit_ns+=elapsed;frame_ns.push(elapsed);
+                            pending_enqueued.push((generation,started));
                             let read=(*read).clone();let counters=(*counters).clone();
                             pending.push(Box::new(move || {
                                 unsafe {
@@ -11207,7 +11220,9 @@ mod tests {
                                 crate::queue::before_sync();crate::host::settle_for_fence();
                                 assert_eq!(crate::fence::completed(fence),fence_value);
                                 submit_ns+=wait.elapsed().as_nanos();completed_generation=generation;
-                                batch_ns.push(batch_started.elapsed().as_nanos());
+                                let observed=std::time::Instant::now();
+                                for (g,t) in pending_enqueued.drain(..){if !paired || g>4{completion_ns.push(observed.duration_since(t).as_nanos());}}
+                                if !paired || generation>4 {batch_ns.push(batch_started.elapsed().as_nanos());}
                                 let retire=std::time::Instant::now();for check in pending.drain(..){check();}retire_ns+=retire.elapsed().as_nanos();
                             }
                             continue;
@@ -11246,8 +11261,12 @@ mod tests {
                 assert!(pending.is_empty());
                 if overlap {
                     assert_eq!(max_pending,flight_depth);assert_eq!(completed_generation,generations);
-                    batch_ns.sort_unstable();
-                    println!("PRC_HWRT_OVERLAP mode={mode} block={block} pos={pos} arm={arm} submissions={generations} depth={flight_depth} max_pending={max_pending} arm_wall_ns={arm_wall_ns} batch_p50_ns={} batch_p95_ns={} oracle=exact",batch_ns[batch_ns.len()/2],batch_ns[(batch_ns.len()*95).div_ceil(100)-1]);
+                    batch_ns.sort_unstable();completion_ns.sort_unstable();
+                    let timed=if paired{generations-4}else{generations};
+                    assert_eq!(completion_ns.len() as u64,timed);
+                    if paired {
+                        println!("PRC_HWRT_PAIRED mode={mode} block={block} pos={pos} arm={arm} submissions={generations} timed={timed} depth={flight_depth} slots={slot_count} max_pending={max_pending} arm_wall_ns={arm_wall_ns} complete_p50_ns={} complete_p95_ns={} batch_p50_ns={} batch_p95_ns={} oracle=exact",completion_ns[completion_ns.len()/2],completion_ns[(completion_ns.len()*95).div_ceil(100)-1],batch_ns[batch_ns.len()/2],batch_ns[(batch_ns.len()*95).div_ceil(100)-1]);
+                    }else{println!("PRC_HWRT_OVERLAP mode={mode} block={block} pos={pos} arm={arm} submissions={generations} depth={flight_depth} max_pending={max_pending} arm_wall_ns={arm_wall_ns} batch_p50_ns={} batch_p95_ns={} oracle=exact",batch_ns[batch_ns.len()/2],batch_ns[(batch_ns.len()*95).div_ceil(100)-1]);}
                     for (_,_,_,_,_,_,_,_,_,alloc) in flights{let release:extern "system" fn(This)->u32=unsafe{std::mem::transmute(slot(alloc,0x10))};release(alloc);}
                 }
                 let stats=cache.stats;
