@@ -151,6 +151,20 @@ jobs:
               test "$(grep -c 'RESIDENCY_303_EXACT .*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 144
               ;;
 
+            352)
+              cargo test --locked -p victory-shader --lib wide_smem_and_uniform_shifted_guest_loads -- --nocapture 2>&1 | tee "$RUNNER_TEMP/native/lowering.log"
+              grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/native/lowering.log"
+              printf 'Structural lowering activation only; semantic execution and physical timing remain open.\n' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            381)
+              cargo test --locked --release -p victory-gpu --lib clean_guard_production_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/guard.log"
+              test "$(grep -c 'CLEAN_GUARD_PAIRED .*oracle=exact' "$RUNNER_TEMP/native/guard.log")" -eq 96
+              ;;
+            646)
+              export VICTORY_D3D12_WARP=1
+              cargo test --locked --release -p victory-shader --lib bounded_relative_full_translation_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/relative.log"
+              test "$(grep -c 'RELATIVE_FULL .*oracle=exact' "$RUNNER_TEMP/native/relative.log")" -eq 128
+              ;;
             565)
               export VICTORY_BCPACK_SCALAR=0
               for mode in default packed scalar; do
