@@ -114,9 +114,16 @@ impl Book {
     /// The caller reserves one piece for a current generation and
     /// publishes it only after the backend has established exact bytes.
     pub(crate) fn reserve(&mut self,registry:&Registry,version:Version)->Option<Arc<Piece>> {
+        self.reserve_where(registry,version,|_|true)
+    }
+
+    fn reserve_where(&mut self,registry:&Registry,version:Version,allowed:impl Fn(u32)->bool)->Option<Arc<Piece>> {
         if version.owner!=Ownership::Immutable || !registry.current(version) {return None;}
         let units=units_for(version.span.len())?;
-        let (slot,first)=self.free.iter_mut().find_map(|(&slot,free)|Some((slot,take_units(free,units)?)))?;
+        let (slot,first)=self.free.iter_mut().find_map(|(&slot,free)|{
+            if !allowed(slot){return None;}
+            Some((slot,take_units(free,units)?))
+        })?;
         let address=self.base+u64::from(slot)*LARGE+u64::from(first)*UNIT+PAD;
         let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0)});
         // Track the exact reservation before publication so a foreign,
@@ -204,9 +211,16 @@ pub(crate) mod native {
         }
     }
 
+    struct NativeSlot {
+        buffer:ID3D12Resource,
+        gpu:u64,
+        // A mapped read-only slot cannot be a GPU producer destination.
+        mapped:Option<usize>,
+    }
+
     pub(crate) struct NativeBook {
         book:Book,
-        slots:BTreeMap<u32,(ID3D12Resource,u64)>,
+        slots:BTreeMap<u32,NativeSlot>,
     }
 
     impl NativeBook {
@@ -216,13 +230,16 @@ pub(crate) mod native {
 
         // Larp/Mandy's large persistent buffers, allocated lazily in the
         // existing device-local allocator. No silent system-memory fallback.
-        fn add_slot(&mut self,host:&Host)->Option<()> {
+        fn add_slot(&mut self,host:&Host,mapped:bool)->Option<()> {
             let slot=self.book.next_slot()?;
-            let buffer=host.uav_buffer(LARGE)?;
+            let (buffer,data)=if mapped {
+                let (buffer,data)=host.mapped_piece_buffer(LARGE)?;
+                (buffer,Some(data as usize))
+            }else{(host.uav_buffer(LARGE)?,None)};
             let gpu=unsafe{buffer.GetGPUVirtualAddress()};
             if gpu==0 || !gpu.is_multiple_of(UNIT) || gpu.checked_add(LARGE).is_none() {return None;}
             if !self.book.add_buffer(slot) {return None;}
-            self.slots.insert(slot,(buffer,gpu));
+            self.slots.insert(slot,NativeSlot{buffer,gpu,mapped:data});
             Some(())
         }
 
@@ -230,12 +247,54 @@ pub(crate) mod native {
             if version.owner!=Ownership::Immutable || !registry.current(version) {return None;}
             units_for(version.span.len())?;
             self.book.settle(host.completed_piece_fence());
-            let piece=match self.book.reserve(registry,version) {
+            let slots=&self.slots;
+            let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none()) {
                 Some(p)=>p,
-                None=>{self.add_slot(host)?;self.book.reserve(registry,version)?}
+                None=>{
+                    self.add_slot(host,false)?;
+                    let slots=&self.slots;
+                    self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none())?
+                }
             };
-            let (buffer,_)=self.slots.get(&piece.slot).expect("native slot reserved");
-            Some(Pending(Binding{piece,buffer:buffer.clone()}))
+            let slot=self.slots.get(&piece.slot).expect("native slot reserved");
+            Some(Pending(Binding{piece,buffer:slot.buffer.clone()}))
+        }
+
+        /// Capture CPU-produced immutable bytes directly in their final
+        /// GPU-visible VRAM placement, not via a second staging buffer.
+        /// No system-memory fallback here. Caller may retain legacy before
+        /// publication. Only exact payload views are supported (no header
+        /// or out-of-range padded reads without a separate proof).
+        /// # Safety
+        /// The title source stays stable through capture/publication; the
+        /// fault handler is installed and the Registry version is live.
+        pub(crate) unsafe fn make_mapped(&mut self,host:&Host,registry:&Registry,version:Version)->Option<Arc<Piece>> {
+            if version.owner!=Ownership::Immutable || !registry.current(version){return None;}
+            units_for(version.span.len())?;
+            if !crate::safecopy::on(){return None;}
+            self.book.settle(host.completed_piece_fence());
+            let slots=&self.slots;
+            let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some()){
+                Some(p)=>p,
+                None=>{
+                    self.add_slot(host,true)?;
+                    let slots=&self.slots;
+                    self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some())?
+                }
+            };
+            let data=self.slots[&piece.slot].mapped.expect("mapped slot");
+            let offset=(u64::from(piece.first)*UNIT+PAD) as usize;
+            let len=version.span.len();
+            // The piece has not been published; fault-safe copy includes
+            // sfence for WC visibility. No partial data can become visible.
+            let copied=data.checked_add(offset).is_some_and(|dst|unsafe{
+                crate::safecopy::copy_event(dst as *mut u8,version.span.start() as *const u8,len)
+            });
+            if !copied || !self.book.publish(registry,&piece) {
+                assert!(self.book.release(piece));
+                return None;
+            }
+            Some(piece)
         }
 
         /// # Safety
@@ -255,11 +314,11 @@ pub(crate) mod native {
         pub(crate) fn bind(&self,registry:&Registry,list:&HostList,address:u64,len:usize)->Option<u64> {
             let piece=self.book.lookup_ref(registry,address,len)?;
             let offset=piece.offset(address,len)?;
-            let (buffer,gpu_base)=self.slots.get(&piece.slot)?;
-            let gpu=gpu_base.checked_add(offset)?;
+            let slot=self.slots.get(&piece.slot)?;
+            let gpu=slot.gpu.checked_add(offset)?;
             // No temporary COM AddRef/Release or Arc clone on a repeated
             // bind; the recording list already owns the exact lease.
-            list.keep_piece(piece,buffer);
+            list.keep_piece(piece,&slot.buffer);
             Some(gpu)
         }
 
@@ -299,9 +358,10 @@ pub(crate) mod native {
         let gpu=book.bind(&registry,&consumer,address,N).unwrap();
         assert_eq!(gpu%UNIT,0);
         let entry=book.book.live.get(&address).unwrap();
-        let (buffer,base)=book.slots.get(&entry.piece.slot).unwrap();
+        let slot=book.slots.get(&entry.piece.slot).unwrap();
+        let buffer=&slot.buffer;
         let offset=entry.piece.offset(address,N).unwrap();
-        assert_eq!(gpu,*base+offset);
+        assert_eq!(gpu,slot.gpu+offset);
         let back=host.read_back_buffer(N as u64).unwrap();
         consumer.keep(&back);
         unsafe{consumer.list.CopyBufferRegion(&back,0,buffer,offset,N as u64);}
@@ -337,6 +397,20 @@ mod tests {
 
     fn version(r:&mut Registry,object:usize,at:usize,len:usize)->Version {
         r.allocate(object,Span::new(at,len).unwrap(),true,true).unwrap()
+    }
+
+    #[test]
+    fn distinct_placement_classes_never_share_a_slot() {
+        let mut r=Registry::default();
+        let v=version(&mut r,1,0x10000,256);
+        let mut b=Book::new(BASE,2).unwrap();
+        assert!(b.add_buffer(0));assert!(b.add_buffer(1));
+        let p=b.reserve_where(&r,v,|s|s==1).unwrap();
+        let q=b.reserve_where(&r,v,|s|s==0).unwrap();
+        assert_eq!((p.slot,q.slot),(1,0));
+        assert!(b.reserve_where(&r,v,|_|false).is_none());
+        assert!(b.release(p));assert!(b.release(q));
+        assert_eq!(b.settle(0),2);
     }
 
     #[test]

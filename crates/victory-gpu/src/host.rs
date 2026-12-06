@@ -9861,6 +9861,42 @@ impl Host {
         }
     }
 
+    /// Mandy/Larp's persistent CPU-visible VRAM path, limited to read-only
+    /// immutable pieces. GPU_UPLOAD resources remain GENERIC_READ, never
+    /// UAV/COPY_DEST. A driver without support gets no mapped placement.
+    pub(crate) fn mapped_piece_buffer(&self,size:u64)->Option<(ID3D12Resource,*mut u8)> {
+        static SUPPORTED:OnceLock<bool>=OnceLock::new();
+        if !*SUPPORTED.get_or_init(||{
+            let mut options=D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            unsafe{self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),size_of_val(&options) as u32).is_ok()}
+                && options.GPUUploadHeapSupported.as_bool()
+        }){return None;}
+        if self.video_memory().is_some_and(|[budget,used,..]|used.saturating_add(size)>=budget/100*97){
+            return None;
+        }
+        let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_GPU_UPLOAD,..Default::default()};
+        let desc=D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width:size,Height:1,DepthOrArraySize:1,MipLevels:1,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()};
+        let mut buffer:Option<ID3D12Resource>=None;
+        let mut data=std::ptr::null_mut();
+        unsafe{
+            self.device.CreateCommittedResource(&heap,not_resident(),&desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,None,&mut buffer).ok()?;
+            let buffer=buffer?;
+            resident(&buffer).ok()?;
+            let no_read=D3D12_RANGE{Begin:0,End:0};
+            buffer.Map(0,Some(&no_read),Some(&mut data)).ok()?;
+            if data.is_null(){return None;}
+            MADE[4].fetch_add(1,Ordering::Relaxed);
+            MADE[5].fetch_add(size,Ordering::Relaxed);
+            Some((buffer,data.cast()))
+        }
+    }
+
     pub(crate) fn completed_piece_fence(&self)->u64 {
         unsafe{self.fence.GetCompletedValue()}
     }
