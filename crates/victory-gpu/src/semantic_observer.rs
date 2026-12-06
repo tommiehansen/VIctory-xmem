@@ -293,10 +293,10 @@ pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool) -> 
 }
 
 #[cfg(windows)]
-pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<crate::semantic_heap::Captured,()> {
+pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<Option<crate::semantic_heap::Captured>,()> {
     let mut result=Err(());
     let boundary=SUBMISSION_BOUNDARY.with(Cell::get);
-    with_registry(|r| { result=r.graphics.take_at(proof,boundary); });
+    with_registry(|r| { result=r.graphics.take_upload_at(proof,boundary); });
     result
 }
 

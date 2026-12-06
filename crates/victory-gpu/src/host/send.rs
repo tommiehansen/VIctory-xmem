@@ -721,12 +721,13 @@ impl EventUpload {
         let proof=captured.proof;
         // Overlay before staging: overwritten bytes are never packed or
         // copied to upload memory. Use the existing native Copy/Own layout.
-        let mut final_ranges=EventCopies::default();
+        let mut ranges=Vec::with_capacity(captured.writes.len());
         for (i,w) in captured.writes.iter().enumerate() {
             let end=w.offset.checked_add(w.bytes.len())?;
             if end>proof.span.len() || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b) {return None;}
-            if !final_ranges.insert(EventRange{at:w.offset,end,source:i,offset:0}) {return None;}
+            ranges.push(EventRange{at:w.offset,end,source:i,offset:0});
         }
+        let final_ranges=crate::semantic_ranges::final_ranges(ranges)?;
         let scatter=final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
         let short_run=|r:&EventRange|scatter && short(r.at,r.end-r.at);
         let mut at=0u64;let mut runs=Vec::new();let mut words=0u32;

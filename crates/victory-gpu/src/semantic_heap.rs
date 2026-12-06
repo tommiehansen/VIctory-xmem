@@ -4,7 +4,7 @@
 //! owned by the unified Registry, not a second global ownership map.
 //! Host upload allocation is deliberately outside the registry lock.
 
-use crate::semantic_ranges::{joined, outside, Copies, CopyRange};
+use crate::semantic_ranges::{joined, outside, outside_iter, Copies, CopyRange};
 use crate::semantic_memory::Span;
 use std::collections::VecDeque;
 
@@ -298,8 +298,7 @@ impl Graphics {
         let from=span.start().max(base);
         let to=span.end().min(proof.span.end());
         if from>=to { return true; }
-        let ranges=outside(from-base,to-base,&proof.excluded);
-        for (a,b) in ranges {
+        for (a,b) in outside_iter(from-base,to-base,&proof.excluded) {
             let n=b-a;
             if self.pending_bytes.checked_add(n).is_none_or(|v| v>MAX_PENDING)
                 || self.pending.len()>=MAX_EVENTS {
@@ -340,6 +339,10 @@ impl Graphics {
     }
 
     pub(crate) fn take_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Captured,()> {
+        Ok(self.take_upload_at(proof,boundary)?.unwrap_or_else(||Captured{proof:proof.clone(),writes:Vec::new()}))
+    }
+
+    pub(crate) fn take_upload_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Option<Captured>,()> {
         if !self.current(proof) {return Err(());}
         let target=match boundary {
             None=>self.revision,
@@ -352,6 +355,11 @@ impl Graphics {
         if target<self.admission_revision || target<self.submitted_revision || target>self.revision {
             return Err(());
         }
+        // A clean submission does not allocate or clone ownership exclusions.
+        if self.pending.front().is_none_or(|w|w.revision>target) {
+            self.submitted_revision=target;
+            return Ok(None);
+        }
         let count=self.pending.iter().take_while(|w|w.revision<=target).count();
         let mut writes=Vec::new();
         writes.try_reserve_exact(count).map_err(|_|())?;
@@ -361,7 +369,7 @@ impl Graphics {
             writes.push(w);
         }
         self.submitted_revision=target;
-        Ok(Captured {proof:proof.clone(),writes})
+        Ok(Some(Captured {proof:proof.clone(),writes}))
     }
 
     /// Independent diagnostic comparison, not a production refresh path.

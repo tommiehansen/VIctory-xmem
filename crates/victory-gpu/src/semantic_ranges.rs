@@ -20,17 +20,27 @@ pub(crate) fn joined(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 
 /// Outside the sorted, joined GPU-owned ranges, in address order.
 pub(crate) fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut at = from;
-    for &(a,b) in skip {
-        if b <= at { continue; }
-        if a >= to { break; }
-        if at < a { out.push((at, a)); }
-        at = at.max(b);
-        if at >= to { break; }
-    }
-    if at < to { out.push((at,to)); }
-    out
+    outside_iter(from,to,skip).collect()
+}
+
+/// Allocation-free exclusion traversal. Callers supply sorted joined ranges.
+pub(crate) fn outside_iter(from:usize,to:usize,skip:&[(usize,usize)]) -> impl Iterator<Item=(usize,usize)>+'_ {
+    let mut at=from;
+    let mut i=skip.partition_point(|&(_,b)|b<=from);
+    std::iter::from_fn(move || {
+        while at<to {
+            match skip.get(i).copied() {
+                Some((a,b)) if a<to=>{
+                    i+=1;
+                    let old=at;
+                    at=at.max(b);
+                    if old<a {return Some((old,a));}
+                }
+                _=>{let old=at;at=to;return Some((old,to));}
+            }
+        }
+        None
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +88,22 @@ impl Copies {
     }
 }
 
+/// A common batch contains no overlap. Sort a flat vector only in that case;
+/// use the general last-writer map solely when overlap actually exists.
+pub(crate) fn final_ranges(mut ranges:Vec<CopyRange>)->Option<Vec<CopyRange>> {
+    if ranges.iter().any(|r|r.at>=r.end || r.offset.checked_add(r.end-r.at).is_none()) {return None;}
+    if !ranges.windows(2).all(|p|p[0].end<=p[1].at) {
+        ranges.sort_unstable_by_key(|r|(r.at,r.source));
+    }
+    if ranges.windows(2).all(|p|p[0].end<=p[1].at) {return Some(ranges);}
+    // Restore announcement order; source indexes are unique per announcement.
+    // Stable sort preserves order for source pieces within one announcement.
+    ranges.sort_by_key(|r|r.source);
+    let mut overlay=Copies::default();
+    for r in ranges {if !overlay.insert(r) {return None;}}
+    Some(overlay.0.into_values().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +137,25 @@ mod tests {
             assert_eq!(actual,oracle);
         }
     }
+    #[test]
+    fn flat_batch_fast_path_matches_general_overlay() {
+        let mut seed=19u64;
+        for mask in [0,1,7,31] {
+            for _ in 0..128 {
+                let mut input=Vec::new();let mut oracle=Copies::default();
+                for source in 0..64 {
+                    seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let at=((seed>>32) as usize & mask)*8+source*(32-mask);
+                    let r=CopyRange{at,end:at+8,source,offset:source%3};
+                    assert!(oracle.insert(r));input.push(r);
+                }
+                assert_eq!(final_ranges(input).unwrap(),oracle.iter().copied().collect::<Vec<_>>());
+            }
+        }
+        assert_eq!(outside_iter(3,4,&[]).collect::<Vec<_>>(),[(3,4)]);
+        assert_eq!(outside_iter(0,20,&[(2,5),(8,12),(15,30)]).collect::<Vec<_>>(),[(0,2),(5,8),(12,15)]);
+    }
+
     #[test]
     fn split_at_high_address_uses_relative_offset_without_overflow() {
         let mut copies=Copies::default();
