@@ -2464,6 +2464,25 @@ impl State {
                 let admitted = !cfg!(feature = "diagnostics") && p.stages.len() == 1
                     && stage.shader.material_fields.is_none() && span.is_some() && param < 64;
                 if !admitted || !self.constant_published(compute, param) {
+                // Borrow an exact live constant range directly for a mutated payload.
+                // D3D12 consumes the words during the call; no staging copy is needed.
+                let direct = if admitted {
+                    span.and_then(|(slot,start,n)| {
+                        let Root::Constants(words) = self.roots_ref(compute).get(slot as usize)? else {return None;};
+                        let start=start as usize;
+                        words.get(start..start.checked_add(n)?)
+                    })
+                } else {None};
+                if let Some(values) = direct {
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
+                        }
+                    }
+                    self.published_root_constants[usize::from(compute)] |= 1u64 << param;
+                } else {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
                 let mut more = Vec::new();
@@ -2474,8 +2493,7 @@ impl State {
                         &mut more
                     }
                 };
-                if !(admitted && span.is_some_and(|(slot,start,_)|
-                    self.copy_constant_span(compute,slot,start,values))) {
+                {
                 for (user_index,u) in t.host.user_data.iter().enumerate() {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
@@ -2548,6 +2566,7 @@ impl State {
                     }
                 }
                 self.publish_constant(compute,param,admitted);
+                }
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
