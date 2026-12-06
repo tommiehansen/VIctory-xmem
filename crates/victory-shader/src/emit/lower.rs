@@ -609,9 +609,10 @@ fn position_first(x: &Parts<'_>) -> Option<PositionFirst> {
     }
     let insts = &x.p.blocks[0].insts;
     let exports: HashMap<_, _> = x.io.exports.iter().map(|e| (e.site.1, e)).collect();
-    // Resource operations remain in the early slice (including all their
-    // SSA inputs). This first resource-bearing family eliminates expensive
-    // dependent attribute ALU, not the descriptor or texture loads.
+    // Keep descriptor producers early. Explicit, noncoherent texture
+    // reads have no observable effect in this read-only family. The reverse
+    // dependency slice retains any reads needed by position/primitive exports;
+    // attribute-only reads can execute under the live-vertex guard.
     let static_srv = |site, words: u8| {
         let Some((_, address)) = x.res.scalar.iter().find(|(s, _)| *s == site) else { return false; };
         let Some(root) = x.native.layout.get(address.param) else { return false; };
@@ -669,7 +670,7 @@ fn position_first(x: &Parts<'_>) -> Option<PositionFirst> {
                     && matches!(inst.name(), "image_load" | "image_load_mip")
                     && static_image((0, i))
                     && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::V(_)))
-                => early[i] = true,
+                => early[i] = !super::mesh_defer_attribute_reads(),
             Fields::Sopp { .. } if inst.name() == "s_endpgm" => early[i] = true,
             _ => return None,
         }

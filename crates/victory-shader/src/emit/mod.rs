@@ -232,9 +232,18 @@ pub fn mesh_position_first() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_POSITION_FIRST").is_some_and(|v| v == "1"))
 }
 
+/// Defer statically traced, noncoherent attribute-only texture reads.
+pub fn mesh_defer_attribute_reads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_DEFER_ATTRIBUTE_READS.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_DEFER_ATTRIBUTE_READS").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_MESH_POSITION_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_MESH_DEFER_ATTRIBUTE_READS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -2989,6 +2998,23 @@ mod tests {
     }
 
     #[test]
+    fn position_first_attribute_texture_deferral_activation() {
+        for wave64 in [false, true] {
+            for texture in [false, true] {
+                let old = super::TEST_MESH_POSITION_FIRST.replace(Some(true));
+                let shaders = [false, true].map(|defer| {
+                    let old_defer = super::TEST_MESH_DEFER_ATTRIBUTE_READS.replace(Some(defer));
+                    let shader = position_first_fixture_with_texture(TRIANGLE, 48, wave64, texture);
+                    super::TEST_MESH_DEFER_ATTRIBUTE_READS.set(old_defer);
+                    shader
+                });
+                super::TEST_MESH_POSITION_FIRST.set(old);
+                assert_eq!(shaders[0].dxil != shaders[1].dxil, texture);
+            }
+        }
+    }
+
+    #[test]
     #[cfg(windows)]
     #[ignore = "strict translated position-first mesh with real texture"]
     fn position_first_texture_exact() {
@@ -3015,13 +3041,16 @@ mod tests {
         validator.validate(&mut ps).unwrap();
         for wave64 in [false,true] {
             for (case,prim) in [("visible",TRIANGLE),("culled",TRIANGLE|CULL)] {
-                let mut shaders=[false,true].map(|enabled|{
+                let mut shaders=[(false,false),(true,false),(true,true)].map(|(enabled,defer)|{
                     let old=super::TEST_MESH_POSITION_FIRST.replace(Some(enabled));
+                    let old_defer=super::TEST_MESH_DEFER_ATTRIBUTE_READS.replace(Some(defer));
                     let shader=position_first_fixture_with_texture(prim,48,wave64,true);
                     super::TEST_MESH_POSITION_FIRST.set(old);
+                    super::TEST_MESH_DEFER_ATTRIBUTE_READS.set(old_defer);
                     shader
                 });
-                assert_ne!(shaders[0].dxil,shaders[1].dxil,"actual production activation");
+                assert_ne!(shaders[0].dxil,shaders[1].dxil,"actual position-first activation");
+                assert_ne!(shaders[1].dxil,shaders[2].dxil,"actual texture deferral activation");
                 for ms in &mut shaders { validator.validate(&mut ms.dxil).unwrap(); }
                 for red in [0.125f32,0.75] {
                     let texels=[[red,0.25,0.5,1.0]];
