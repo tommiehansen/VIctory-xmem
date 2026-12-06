@@ -4584,9 +4584,16 @@ mod tests {
             slot::<Copy>(list, 0x80)(list, &target, 0, 0, 0, &to, null.cast());
         }
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
-        // Before submission, the recording must hold the texture. A completed
-        // submission can retire its references immediately on a fast adapter.
+        // Thin lists translate asynchronously, even after Close. Inspect
+        // the translated recording before queue submission can retire it.
+        let recordings = crate::list::thin::submitted(&[list]);
+        assert_eq!(recordings.len(), 1);
+        recordings[0].wait();
+        assert!(!recordings[0].back().is_null());
         assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
+        if chain {
+            assert!(std::sync::Arc::strong_count(&host_copy(final_image).unwrap()) > 2);
+        }
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
 
         let image = if chain { final_image } else { image };
