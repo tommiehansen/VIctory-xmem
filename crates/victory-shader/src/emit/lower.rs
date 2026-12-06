@@ -21301,6 +21301,60 @@ mod tests {
     }
 
     #[test]
+    fn native_fixed_raw_srvs_use_bounded_handles() {
+        use super::super::{container::SigElement, shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE}};
+        let mut words = vec![0xBE82_0300u32, 0xBE83_0380];
+        for i in 0..8u32 {
+            words.extend([0xF408_0201 + (i << 8), 0xFA00_0000 + i * 32]);
+        }
+        words.extend([0xBF8C_C07F, 0x7E00_0280, 0xBF06_8001, 0xBF85_0001, 0x7E00_0284]);
+        for i in 0..8u32 {
+            words.extend([0xE030_0000, 0x8002_0200 + (i << 16) + (i << 8)]);
+        }
+        words.extend([0xF800_000F, 0x0504_0302, 0xF800_181F, 0x0908_0706, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)],
+            used: (0..8u32).map(|i| UsedResource {
+                kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: i * 8,
+                lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0,
+            }).collect(),
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![], formats: None },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(res.descriptors.len(), 8);
+        let outputs = (0..2).map(|n| SigElement {
+            name: "SV_Target".into(), index: n, kind: 16, comp: 9, interp: 0,
+            row: Some(n), col: 0, cols: 4, usage: 15, half: false,
+        }).collect::<Vec<_>>();
+        let parts = Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs, prims: vec![], mesh_stride: 0 };
+        RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+        CARRY_RANGES_HERE.set(Some(true));
+        super::LATE_FIXED_DESCRIPTOR_HERE.set(Some(false));
+        let baseline = lower(&parts).unwrap();
+        let native = super::with_native_fixed(|| lower(&parts)).unwrap();
+        let native_words: Vec<_> = native.user_data.iter()
+            .filter(|u| u.root == RootType::Other(super::super::USER_NATIVE_RAW_SRV))
+            .map(|u| (u.slot, u.dword)).collect();
+        assert_eq!(native_words.len(), 8);
+        for i in 0..8u32 { assert!(native_words.contains(&(0, i * 8))); }
+        assert_eq!(native.record_ranges, (0, 0));
+        assert_ne!(baseline.dxil, native.dxil);
+        assert!(baseline.record_ranges.1 > 0);
+        println!("DR12_NATIVE_RAW_ACTIVATION 8 bounded descriptors");
+        super::LATE_FIXED_DESCRIPTOR_HERE.set(None);
+        CARRY_RANGES_HERE.set(None);
+        RECORDS_HERE.set(None);
+    }
+
+    #[test]
     fn late_fixed_descriptor_reuses_eight_raw_srvs_locally() {
         use super::super::{container::SigElement, shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE}};
         let mut words = vec![0xBE82_0300u32, 0xBE83_0380];
