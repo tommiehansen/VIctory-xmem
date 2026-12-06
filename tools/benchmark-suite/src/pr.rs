@@ -1084,6 +1084,11 @@ pub fn select_suites(files: &[String], functions: &BTreeMap<String, Vec<String>>
             || path.ends_with("/pull.rs")
         {
             &[Residency]
+        } else if path == "crates/victory-gpu/src/inplace.rs"
+            || path == "crates/victory-hle/src/modules/xmem.rs"
+            || path.starts_with("crates/victory-hle/src/modules/xmem/")
+        {
+            &[Mapping]
         } else if path.contains("/um/") || path.ends_with("/um.rs") {
             &[Mapping, Residency]
         } else if path.ends_with("/draw.rs") {
@@ -1438,6 +1443,21 @@ mod tests {
     use super::*;
     use crate::protocol::{AdapterInfo, BenchmarkResult, EnvInfo, PROTOCOL_VERSION};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn native_xmem_mapping_paths_select_mapping_without_claiming_activation() {
+        let files = vec![
+            "crates/victory-gpu/src/inplace.rs".to_owned(),
+            "crates/victory-hle/src/modules/xmem/bind.rs".to_owned(),
+        ];
+        assert_eq!(select_suites(&files, &BTreeMap::new()), vec![SuiteId::Mapping]);
+        let passed = BTreeSet::from(["mapping/radv_shown_cursor_model"]);
+        for file in files {
+            let (exercised, gap) = classify_file_coverage(&file, &passed);
+            assert!(exercised.is_empty());
+            assert!(gap.is_some());
+        }
+    }
 
     #[test]
     fn explicit_baseline_must_be_a_full_strict_ancestor() {
