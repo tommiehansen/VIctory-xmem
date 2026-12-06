@@ -490,6 +490,26 @@ macro_rules! plain {
             }
             true
         }
+
+        #[inline]
+        fn run_plain_batched(op: u64, list: This, w: &[u64], stream: &[u64], i: &mut usize, calls: &mut u64) -> bool {
+            match op {
+                $(n if n == Plain::$op as u64 => {
+                    // Only admitted plain root setters pay a lookahead.
+                    // Ordinary plain commands retain their original dispatch.
+                    if !cfg!(feature="diagnostics") && root_mutation(Plain::$op as u64)
+                        && try_same_root_run(op,list,stream,i,calls,w.len()) {
+                        return true;
+                    }
+                    let mut words = w.iter();
+                    $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
+                    let _ = words;
+                    $was(list $(, $a)*);
+                })*
+                _ => return false,
+            }
+            true
+        }
     };
 }
 
@@ -854,7 +874,7 @@ extern "system" fn copy_texture_region_x(
 // chunk boundary, draw, dispatch, barrier or any other observing command.
 #[inline]
 #[inline(always)]
-fn root_mutation(op:u64)->bool {
+const fn root_mutation(op:u64)->bool {
     // All six plain root setters are consecutive; keep the two packed
     // constants commands separate from the plain opcode interval.
     op.wrapping_sub(Plain::COMPUTE_TABLE as u64) <=
@@ -909,6 +929,22 @@ fn apply_root_run(state:&mut crate::draw::State, mut words:&[u64]) {
     }
 }
 
+
+#[inline]
+fn try_same_root_run(op:u64,list:This,stream:&[u64],i:&mut usize,calls:&mut u64,len:usize)->bool {
+    // A repeated plain opcode admits the run. Mixed neighbors alone and
+    // packed-only runs use the original dispatch without a global scan.
+    if stream.get(*i).is_none_or(|&next| next&0xffff!=op) || *calls%64==63 {
+        return false;
+    }
+    let (end,more)=root_run_end(stream,*i,63-*calls%64);
+    if more==0 {return false;}
+    super::with_state(list,|_,state|apply_root_run(state,&stream[*i-1-len..end]));
+    *i=end;
+    *calls+=more;
+    true
+}
+
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
@@ -931,20 +967,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        // A singleton keeps the old path. Diagnostics retain per-call
-        // attribution. The next cancellation observation remains exact.
-        if !cfg!(feature="diagnostics") && i<stream.len()
-            && root_mutation(stream[i]&0xffff) && root_mutation(op) && calls%64!=63 {
-            let max_more=63-calls%64;
-            let (end,more)=root_run_end(stream,i,max_more);
-            if more!=0 {
-                super::with_state(list,|_,state|apply_root_run(state,&stream[i-1-len..end]));
-                i=end;
-                calls+=more;
-                continue;
-            }
-        }
-        if run_plain(op, list, w) {
+        if run_plain_batched(op, list, w, stream, &mut i, &mut calls) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
