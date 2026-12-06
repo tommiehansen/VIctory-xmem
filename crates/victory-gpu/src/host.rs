@@ -1036,6 +1036,11 @@ fn create() -> windows::core::Result<Host> {
 
 impl Host {
     /// The driver's version, as the system counts it (0: not known).
+    #[cfg(test)]
+    pub(crate) fn prc_replay_timestamp_frequency(&self) -> u64 {
+        unsafe { self.queue.GetTimestampFrequency().expect("timestamp frequency") }
+    }
+
     pub(crate) fn adapter_id(&self) -> [u8; 16] {
         let desc = self
             .adapter
