@@ -529,6 +529,54 @@ pub(crate) fn native_texture_binding(handle: u64, retained: &mut HashMap<u32, Na
     let header = [words[0],words[1],words[2],words[3]];
     let slot = resolve(c,&header);
     if slot == 0 || !c.hold(slot,key) { return None; }
+    let lease = NativeTextureLease { canon:c, slot, key, view };
+    // Match the shader's existing lookup, not just its stale slot hint.
+    if places()?.find(&c.keys,key) != slot || read_native_record(handle)? != words
+        || crate::descriptor::view_of(words[1],words[2]).as_ref() != Some(&lease.view)
+    { return None; }
+    // The acquired reference must be balanced even on validation failure.
+    match retained.entry(slot) {
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            let previous = entry.get();
+            if previous.key != key || previous.view != lease.view { return None; }
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(lease);
+        }
+    }
+    Some(slot)
+}
+
+#[cfg(test)]
+fn prc_baseline_native_texture_binding(handle: u64, retained: &mut HashMap<u32, NativeTextureLease>, reuse: bool) -> Option<u32> {
+    let words = read_native_record(handle)?;
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0
+        || words[4..6] != victory_shader::emit::record_place_offsets(words[1], words[2])
+    { return None; }
+    let c = canon();
+    let key = key_of(words[1],words[2]);
+    if reuse && !retained.is_empty() {
+        let slot = places()?.find(&c.keys, key);
+        if let Some(lease) = retained.get(&slot) {
+            if lease.key != key || !c.holds(slot, key) { return None; }
+            // Exact encoded placed shapes never change. Recycled object
+            // views still require a live generation and the original view.
+            if read_native_record(handle)? != words
+                || (!crate::descriptor::native_placed_record(words[2])
+                    && crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(&lease.view))
+            { return None; }
+            #[cfg(feature = "diagnostics")]
+            native_profile_end(native_profile_start(), "native_texture_retained", 1, true);
+            return Some(slot);
+        }
+    }
+    let view = crate::descriptor::view_of(words[1], words[2])?;
+    if !matches!(kind(&view), Kind::Texture) || !crate::descriptor::host::is_texture_view(&view) {
+        return None;
+    }
+    let header = [words[0],words[1],words[2],words[3]];
+    let slot = resolve(c,&header);
+    if slot == 0 || !c.hold(slot,key) { return None; }
     let lease = NativeTextureLease { canon:c, slot, key, view: view.clone() };
     // Match the shader's existing lookup, not just its stale slot hint.
     if places()?.find(&c.keys,key) != slot || read_native_record(handle)? != words
@@ -588,7 +636,12 @@ fn native_texture_recording_retains_one_lease() {
                     if workload == 0 || (workload == 1 && i % 4 == 0) {
                         local.clear();
                     }
-                    assert_eq!(std::hint::black_box(native_texture_binding(alias, &mut local, reuse)), Some(slot));
+                    let result = if reuse {
+                        native_texture_binding(alias, &mut local, true)
+                    } else {
+                        prc_baseline_native_texture_binding(alias, &mut local, false)
+                    };
+                    assert_eq!(std::hint::black_box(result), Some(slot));
                 }
                 timings[mode] = started.elapsed().as_nanos() as f64 / 2048.0;
                 assert_eq!(local.len(), 1);
