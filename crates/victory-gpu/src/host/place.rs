@@ -401,7 +401,7 @@ impl HostList {
     pub(crate) fn direct_texture_source(
         &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
         guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
-        region:Option<D3D12_RESOURCE_DESC>,
+        private_target:bool, dst:[u32;3], source_box:Option<[u32;6]>,
     ) -> Option<(ID3D12Resource, u64)> {
         if !self.direct_texture_source_enabled() { return None; }
         let host = host()?;
@@ -414,6 +414,10 @@ impl HostList {
         let mut rows = 0;
         let mut row = 0;
         let mut total = 0;
+        // Derive the region only after real placement/landing admission.
+        // Reuse the target description already queried for the whole path.
+        let region=if private_target {guest.direct_region_desc(&desc,sub,dst,source_box)} else {None};
+        if region.is_none()&&(source_box.is_some()||dst!=[0,0,0]){return None;}
         let (source_desc,source_sub)=region.map_or((desc,sub),|source|(source,0));
         unsafe {
             host.device.GetCopyableFootprints(&source_desc, source_sub, 1, 0, Some(&mut footprint),

@@ -1140,13 +1140,10 @@ extern "system" fn copy_texture_region(
                 && crate::resource::twin(dst.resource).is_none()
             {
                 let whole=source_box.is_null()&&(x,y,z)==(0,0,0);
-                let region=if private_target {
-                    src.footprint.direct_region_desc(&unsafe {to.GetDesc()},dst_sub,[x,y,z],
-                        unsafe {source_box.as_ref()}.copied())
-                } else {None};
-                if whole||region.is_some() {
+                if whole||private_target {
                     crate::resource::texture_copy_span(dst.resource).and_then(|span|
-                        list.direct_texture_source(data as u64, bytes, to, dst_sub, &src.footprint, span,region))
+                        list.direct_texture_source(data as u64, bytes, to, dst_sub, &src.footprint, span,
+                            private_target,[x,y,z],unsafe {source_box.as_ref()}.copied()))
                 } else {None}
             } else { None };
             let (buffer, offset) = if let Some((buffer, offset)) = direct {
