@@ -1,5 +1,10 @@
 # Phases 8–12 optimization ledger
 
+## Exclusive DR XV ownership — user directive (2026-12-06)
+
+[DR XV — Unified Semantic Memory Architecture](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-XV-SEMANTIC-MEMORY.md) is a separate, exclusively owned development track. Dedicated Semantic Event Driven GPU events (DR XV Dev) owns production, CI, qualification and one upstream PR on isolated `dev/dr15-semantic-*` branches. TL/BTD/PRC continue their current allocations and established DR XIV candidates; read-only coordination and pinned handoffs only for DR XV. Do not edit its branches, launch its CI, promote its PR, or implement a competing HeapFeed/ownership registry. Existing PRs remain open and scoped until demonstrated supersession; preserve #313 Dev exclusivity. This supersedes any conflicting DR XV role assignment. Read the linked contract and preserve this directive in subsequent checkpoints.
+
+
 ## Mandatory benchmark presentation — user directive (2026-12-06)
 
 Applies to TL, BTD and PRC, all new and existing author PR descriptions, benchmark summaries/reports, handoffs and current register entries. Benchmark results must be human-readable, not dense paragraphs or raw log dumps. Use rendered GitHub Markdown tables for comparative results (or a short structured list for a genuinely single metric); put the primary results first.
