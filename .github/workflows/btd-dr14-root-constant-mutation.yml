@@ -1,0 +1,16 @@
+name: DR XIV precise root constant mutations
+on:
+  push:
+    branches: ['btd/dr14-root-constant-mutation-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib constant_mutations_preserve_unaffected_root_table_preparation -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib root_table_publication_requires_recording_epoch_and_mutations -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_projection_requires_exact_slots_and_root_mutation -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib list::thin::tests -- --nocapture

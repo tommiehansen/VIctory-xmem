@@ -785,6 +785,36 @@ fn root_table_publication_requires_recording_epoch_and_mutations() {
     assert!(!state.host_roots[1].root_table_prepared(11,63,true));
 }
 
+#[cfg(test)]
+#[test]
+fn constant_mutations_preserve_unaffected_root_table_preparation() {
+    let mut state=State::default();
+    state.set_constants(false,0,&[1,2,3],0);
+    state.host_roots[0].publish_constant(3,true);
+    state.host_roots[0].publish_root_table(9,4,true);
+    state.host_roots[1].publish_constant(3,true);
+    state.host_roots[1].publish_root_table(9,4,true);
+    state.set_constants(false,0,&[2],1);
+    assert!(state.host_roots[0].constant_published(3));
+    assert!(state.host_roots[0].root_table_prepared(9,4,true));
+    state.set_constants(false,0,&[7],1);
+    assert!(!state.host_roots[0].constant_published(3));
+    assert!(state.host_roots[0].root_table_prepared(9,4,true));
+    assert!(state.host_roots[1].constant_published(3));
+    assert!(state.host_roots[1].root_table_prepared(9,4,true));
+    state.host_roots[0].publish_constant(3,true);
+    state.set_constants(false,0,&[],5);
+    assert!(!state.host_roots[0].constant_published(3));
+    assert!(state.host_roots[0].root_table_prepared(9,4,true));
+    assert!(matches!(&state.graphics[0],Root::Constants(v) if v==&[1,7,3,0,0]));
+    // Replacing a descriptor is a different mutation class.
+    set(&mut state.graphics,1,Root::View(0x10000));
+    state.set_constants(false,1,&[9],0);
+    assert!(!state.host_roots[0].root_table_prepared(9,4,false));
+    assert!(state.host_roots[1].root_table_prepared(9,4,true));
+    println!("DR14_CONSTANT_MUTATION_EXACT no_op_preserved=1 changed_tables_preserved=1 kind_change_invalidated=1");
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -1664,13 +1694,27 @@ impl State {
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let roots = self.roots(compute);
         let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
-        }
+        let end = offset as usize + values.len();
+        let same_kind=if let Some(Root::Constants(old))=self.roots_ref(compute).get(s) {
+            // No mutation: the exact previous words and their extent
+            // already cover this write. Keep all existing publication proofs.
+            if old.get(offset as usize..end)==Some(values) {return;}
+            true
+        }else{false};
+        let roots=if same_kind {
+            // Constants cannot change a root SRV/UAV address or its null
+            // status. Keep its retained table proof; native resource
+            // selection still runs and constant payloads must be republished.
+            self.host_roots[usize::from(compute)].constant_payloads=0;
+            if compute {&mut self.compute}else{&mut self.graphics}
+        }else{
+            // A root kind change can replace a view or table.
+            let roots=self.roots(compute);
+            set(roots,slot,Root::Constants(Vec::new()));
+            roots
+        };
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
             if c.len() < end {
                 c.resize(end, 0);
             }
