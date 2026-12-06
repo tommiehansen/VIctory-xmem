@@ -548,7 +548,8 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
         // A whole table group must be covered: never retain the old shader
         // lookup chain for that group or remove unrelated descriptor work.
         if baseline.used.iter().any(|u| u.root == RootType::Table && specialized(u.slot)
-            && (u.kind != ResourceType::Srv || !words.contains(&(u.slot, u.table_offset_dwords))))
+            && (!matches!(u.kind, ResourceType::Srv | ResourceType::Cbv)
+                || !words.contains(&(u.slot, u.table_offset_dwords))))
             || native.root_indexed_views.iter().any(|v| specialized(v.table_slot))
             || native.user_data.iter().any(|u| u.root == RootType::Table && specialized(u.slot))
         { return None; }

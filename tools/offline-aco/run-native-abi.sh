@@ -7,9 +7,15 @@ python3 - "$PWD/mesa-build/src/amd/vulkan/libvulkan_radeon.so" "$out/icd.json" <
 import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
-new="$(dirname "$(find position-input/new -name abi-0-0.dxil -print -quit)")"
-for family in abi abi-structured abi-wide2 abi-wide3 abi-wide4; do
-if [[ "$family" == abi-wide* ]]; then offsets=(0 12 16); else offsets=(0 4 8); fi
+new="$(dirname "$(find position-input/new -name 'abi-*.dxil' -print -quit)")"
+families=("$@")
+if (( ${#families[@]} == 0 )); then families=(abi abi-structured abi-wide2 abi-wide3 abi-wide4); fi
+expected=0
+for family in "${families[@]}"; do
+if [[ "$family" == abi-wide* ]]; then offsets=(0 12 16);
+elif [[ "$family" == abi-cbv ]]; then offsets=(0 4 12 16);
+else offsets=(0 4 8); fi
+expected=$((expected + ${#offsets[@]} * 12))
 for offset in "${offsets[@]}"; do
   for mode in 0 1; do
     stem="$out/$family-$offset-$mode"
@@ -41,10 +47,11 @@ PY
 done
 done
 sha256sum "$out"/*.dxil "$out"/*.spv > "$out/abi-input-sha256.txt"
-python3 - "$out" <<'PY'
+python3 - "$out" "$expected" <<'PY'
 from pathlib import Path
 import re,sys,json
 out=Path(sys.argv[1]); rows=[]
+expected=int(sys.argv[2])
 for f in sorted(out.glob('abi-*-*-*-*.log')):
     txt=f.read_text(errors='replace')
     groups=re.split(r'^ACO_EXECUTABLE (.+)$',txt,flags=re.M)
@@ -55,7 +62,7 @@ for f in sorted(out.glob('abi-*-*-*-*.log')):
         family,offset,mode,target,wave=f.stem.rsplit('-',4)
         assert f'wave={wave} ' in groups[i]
         rows.append(dict(family=family,offset=offset,mode=mode,target=target,requested_wave=wave,stats=stats))
-assert len(rows)==180 and len({(r['family'],r['offset'],r['mode'],r['target'],r['requested_wave']) for r in rows})==180
+assert len(rows)==expected and len({(r['family'],r['offset'],r['mode'],r['target'],r['requested_wave']) for r in rows})==expected
 for r in rows: print('RESOURCE_ABI_ACO '+json.dumps(r,separators=(',',':')))
 (out/'resource-abi-stats.json').write_text(json.dumps(rows,indent=2))
 print('RESOURCE_ABI_COMPILE_ONLY',len(rows))

@@ -2038,7 +2038,9 @@ impl State {
                 { return None; }
                 let address = table.checked_add(u64::from(u.dword) * 4)?;
                 if positions.contains(&(u.slot, u.dword)) { continue; }
-                pending.push(crate::records::native_raw_snapshot(address)?);
+                let kind = t.used.iter().find(|v| v.root == RootType::Table
+                    && v.slot == u.slot && v.table_offset_dwords == u.dword)?.kind;
+                pending.push(crate::records::native_raw_snapshot(address, kind)?);
                 positions.push((u.slot, u.dword));
             }
         }

@@ -555,13 +555,30 @@ fn native_record_range(words: [u32; 8], start: u64, len: u64) -> Option<(u64, u3
 /// Prepare one native view from the exact CPU snapshot of a table that
 /// the baseline already copies at record time. Direct GPU-read tables
 /// must never call this: their contents may change before execution.
-pub(crate) fn native_raw_snapshot(handle: u64) -> Option<NativeRawPrepared> {
+fn native_cbv_record_range(words: [u32; 8], start: u64, len: u32) -> Option<(u64, u32)> {
+    // The inline constant record names the whole extent in its header.
+    // Its trailing words do not carry the range and are not interpreted.
+    if words[0] != VIEW_TAG || words[3] != BUFFER
+        || start == 0 || start >> 40 != 0 || start % 16 != 0
+        || len == 0 || len % 4 != 0 || start.checked_add(u64::from(len)).is_none()
+        || crate::descriptor::constant_record(start, len)? != [words[1], words[2]]
+    { return None; }
+    Some((start, len))
+}
+
+pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
+    use victory_shader::ResourceType;
     if !victory_shader::emit::records_carry_ranges() { return None; }
     let words = read_native_record(handle)?;
     let view = crate::descriptor::view_of(words[1], words[2])?;
-    if !matches!(&view, View::Placed(false, resource, _) if resource[0] == 1) { return None; }
-    let (start, len) = crate::descriptor::host::buffer_range(&view)?;
-    let (start, len) = native_record_range(words, start, len)?;
+    let (start, len) = match (&view, kind) {
+        (View::Constant(start, len), ResourceType::Cbv) => native_cbv_record_range(words, *start, *len)?,
+        (View::Placed(false, resource, _), ResourceType::Srv) if resource[0] == 1 => {
+            let (start, len) = crate::descriptor::host::buffer_range(&view)?;
+            native_record_range(words, start, len)?
+        }
+        _ => return None,
+    };
     let (buffer, offset) = crate::um::mirror_at(start, u64::from(len))?;
     if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
         || read_native_record(handle)? != words
@@ -655,6 +672,25 @@ mod native_record_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_cbv_inline_record_requires_exact_bounded_header() {
+        let start = 0x1234_5670;
+        let len = 128;
+        let [first, second] = crate::descriptor::constant_record(start, len).unwrap();
+        let words = [VIEW_TAG, first, second, BUFFER, 9, 8, 7, 6];
+        assert_eq!(native_cbv_record_range(words, start, len), Some((start, len)));
+        for i in 0..4 {
+            let mut changed = words;
+            changed[i] ^= 1;
+            assert_eq!(native_cbv_record_range(changed, start, len), None);
+        }
+        assert_eq!(native_cbv_record_range(words, start + 16, len), None);
+        assert_eq!(native_cbv_record_range(words, start, len + 4), None);
+        let mut trailing = words;
+        trailing[7] ^= 1;
+        assert_eq!(native_cbv_record_range(trailing, start, len), Some((start, len)));
     }
 
     #[test]

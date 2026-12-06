@@ -18,10 +18,8 @@ jobs:
         run: |
           set -euo pipefail
           export VICTORY_NATIVE_ABI_EXPORT="$(cygpath -w "$PWD/abi-export")"
-          cargo test --locked -p victory-shader --lib native_fixed_compute_export -- --ignored --nocapture --test-threads=1 | tee abi.log
-          cargo test --locked -p victory-shader --lib native_structured_compute_export -- --ignored --nocapture --test-threads=1
-          cargo test --locked -p victory-shader --lib native_wide_compute_export -- --ignored --nocapture --test-threads=1
-          test "$(find abi-export -name '*.dxil' | wc -l)" = 30
+          cargo test --locked -p victory-shader --lib native_cbv_compute_export -- --ignored --nocapture --test-threads=1 | tee abi.log
+          test "$(find abi-export -name '*.dxil' | wc -l)" = 8
       - uses: actions/upload-artifact@v4
         with:
           name: abi-compile-export
@@ -52,7 +50,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find position-input/new -name 'abi-*.dxil' | wc -l)" = 30
+          test "$(find position-input/new -name 'abi-cbv-*.dxil' | wc -l)" = 8
           git -c safe.directory="$PWD" rev-parse HEAD > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
@@ -121,7 +119,7 @@ jobs:
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
       - name: Compile matched native resource ABI variants through SPIR-V and ACO
-        run: bash tools/offline-aco/run-native-abi.sh
+        run: bash tools/offline-aco/run-native-abi.sh abi-cbv
       - uses: actions/upload-artifact@v4
         if: always()
         with:

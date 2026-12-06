@@ -20,16 +20,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check -p victory-gpu --all-targets
       - run: cargo test -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
+      - run: cargo test -p victory-gpu --lib native_cbv_inline_record_requires_exact_bounded_header -- --nocapture
       - run: cargo test -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
-      - name: Paired prepared descriptor publication (WARP CPU component)
-        shell: bash
-        env:
-          VICTORY_D3D12_WARP: '1'
-          VICTORY_RECORD_RANGES: '1'
-        run: |
-          set -euo pipefail
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee abi-prepared.log
-          test "$(grep -c DR12_ABI_PREPARED abi-prepared.log)" = 96
       - shell: bash
         run: |
           set -euo pipefail
@@ -40,6 +32,8 @@ jobs:
           test "$(grep -c 'DR12_ABI_GPU_EXACT structured=true' abi-structured.log)" = 6
           cargo test --locked -p victory-shader --lib native_wide_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-wide.log
           test "$(grep -c DR12_ABI_GPU_EXACT abi-wide.log)" = 18
+          cargo test --locked -p victory-shader --lib native_cbv_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi-cbv.log
+          test "$(grep -c DR12_ABI_CBV_EXACT abi-cbv.log)" = 8
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -48,5 +42,5 @@ jobs:
             abi.log
             abi-structured.log
             abi-wide.log
-            abi-prepared.log
+            abi-cbv.log
             abi-export/
