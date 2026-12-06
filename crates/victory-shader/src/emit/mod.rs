@@ -224,6 +224,53 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
     }
 
+/// Count translated Wave64 mesh lane-count opportunities, not runtime lanes.
+#[cfg(feature = "diagnostics")]
+fn note_mesh_lane_count64(eligible: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_LANE_CENSUS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+    if eligible { ELIGIBLE.fetch_add(1, Relaxed); }
+    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    if total.is_power_of_two() {
+        eprintln!("MESH_LANE_CENSUS guest_wave=64 translated={total} eligible={} enabled={}", ELIGIBLE.load(Relaxed), mesh_lane_count64());
+    }
+}
+
+/// Count translated mesh lane-count instructions, not executed invocations.
+#[cfg(feature = "diagnostics")]
+fn note_mesh_lane_count(eligible: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_LANE_CENSUS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+    if eligible { ELIGIBLE.fetch_add(1, Relaxed); }
+    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    if total.is_power_of_two() {
+        eprintln!("MESH_LANE_CENSUS guest_wave=32 translated={total} eligible={} enabled={}", ELIGIBLE.load(Relaxed), mesh_lane_count());
+    }
+}
+
+/// Fold the literal all-ones Wave32 mesh lane count.
+pub fn mesh_lane_count() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_LANE_COUNT.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_LANE_COUNT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_LANE_COUNT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Fold literal full-half masks in guest Wave64 mesh shaders.
 pub fn mesh_lane_count64() -> bool {
     #[cfg(test)]
@@ -2783,6 +2830,34 @@ mod tests {
             assert_eq!(images[0],images[1]);
             assert_ne!(std::fs::read(out.join(format!("{case}-0.dxil"))).unwrap(),std::fs::read(out.join(format!("{case}-1.dxil"))).unwrap());
             println!("MESH_W64_RENDER_EXACT case={case}");
+        }
+    }
+
+    #[test]
+    fn mesh_lane_switches_independent() {
+        for wave64 in [false,true] {
+            for masked in [false,true] {
+                let mut arms=Vec::new();
+                for (w32,w64) in [(false,false),(true,false),(false,true),(true,true)] {
+                    let old32=super::TEST_MESH_LANE_COUNT.replace(Some(w32));
+                    let old64=super::TEST_MESH_LANE_COUNT64.replace(Some(w64));
+                    let shader=triangle_mesh_variant(TRIANGLE,4.0,wave64,masked).unwrap();
+                    super::TEST_MESH_LANE_COUNT.set(old32);
+                    super::TEST_MESH_LANE_COUNT64.set(old64);
+                    arms.push(shader.dxil);
+                }
+                if wave64 {
+                    assert_eq!(arms[0],arms[1]);
+                    assert_eq!(arms[2],arms[3]);
+                    if !masked {assert_ne!(arms[0],arms[2]);}
+                } else {
+                    assert_eq!(arms[0],arms[2]);
+                    assert_eq!(arms[1],arms[3]);
+                    if !masked {assert_ne!(arms[0],arms[1]);}
+                    else {assert_eq!(arms[0],arms[1]);}
+                }
+                println!("MESH_LANE_COMPAT wave64={wave64} masked={masked} oracle=exact");
+            }
         }
     }
 
