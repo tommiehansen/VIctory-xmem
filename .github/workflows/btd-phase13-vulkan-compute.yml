@@ -63,7 +63,10 @@ jobs:
           PY
           bash tools/qualify-vk-capture-set.sh domain.spv pack-fixture replay-fixture/00000.vk-capture replay-fixture/00001.vk-capture
           test "$(wc -l < "pack-fixture/$key.index")" = 1
-          grep -q '^captures=2 variants=2
+          grep -Fxq 'captures=2 variants=2' pack-fixture/evidence/status
+          test "$(grep -h 'VK_CAPTURE_EXACT replay=' pack-fixture/evidence/*.log | wc -l)" = 6
+          if bash tools/qualify-vk-capture-set.sh domain.spv duplicate-fixture replay-fixture/00000.vk-capture replay-fixture/00000.vk-capture; then exit 1; fi
+          test ! -e duplicate-fixture
           echo 'block,arm,mode,ns,output_bytes' > borrowed.csv
           grep 'VK_BORROWED_EXACT block=' domain.log | sed -E 's/.*VK_BORROWED_EXACT block=([0-9]+) arm=([0-9]+) mode=([0-9]+) ns=([0-9]+) output_bytes=([0-9]+).*/\1,\2,\3,\4,\5/' >> borrowed.csv
           echo 'block,arm,mode,ns,output_bytes' > domain-bda.csv
