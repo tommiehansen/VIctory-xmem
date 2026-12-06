@@ -153,10 +153,7 @@ unsafe fn lock_fields(lock: usize) -> (usize, Option<Span>, u8) {
 pub unsafe fn locked(lock: usize) {
     if !active() || lock == 0 { return; }
     let (object, span, mode) = unsafe { lock_fields(lock) };
-    with_registry(|r| match span {
-        Some(span) => r.lock_open(lock, object, span, mode),
-        None => r.invalidate_object(object),
-    });
+    with_registry(|r|r.lock_open_fields(lock,object,span,mode));
 }
 
 /// # Safety
@@ -164,11 +161,7 @@ pub unsafe fn locked(lock: usize) {
 pub unsafe fn unlocking(lock: usize) {
     if !active() || lock == 0 { return; }
     let (object, span, mode) = unsafe { lock_fields(lock) };
-    with_registry(|r| match span {
-        Some(span) if mode == 2 => r.lock_close(lock, object, span),
-        Some(span) => { r.invalidate(span); r.invalidate_object(object); }
-        None => r.invalidate_object(object),
-    });
+    with_registry(|r|r.lock_close_fields(lock,object,span,mode));
 }
 
 /// # Safety
@@ -176,9 +169,7 @@ pub unsafe fn unlocking(lock: usize) {
 pub unsafe fn parts_released(parts: usize) {
     if !active() || parts == 0 { return; }
     let memory = unsafe { load::<u64>(parts + 0x18) as usize };
-    if let Some(span) = Span::new(memory, 1) {
-        with_registry(|r| r.invalidate(span));
-    }
+    with_registry(|r|r.release_parts(memory));
 }
 
 /// # Safety

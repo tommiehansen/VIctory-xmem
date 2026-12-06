@@ -64,7 +64,7 @@ struct WriteWindow {
     object: usize,
     lifetime: u64,
     generation: u64,
-    span: Span,
+    span: Option<Span>,
 }
 
 #[derive(Default)]
@@ -123,6 +123,7 @@ impl Registry {
 
     pub fn invalidate_all(&mut self) {
         self.graphics.invalidate_all();
+        self.reservations.clear();
         let keys: Vec<_> = self.allocations.keys().copied().collect();
         for key in keys { self.make_legacy(key); }
     }
@@ -179,7 +180,8 @@ impl Registry {
         if object == 0 { return None; }
         self.release(object);
         let overlap = self.overlapping(span);
-        let eligible = eligible && overlap.is_empty() && !self.lock_tracking_lost;
+        let outstanding=self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span)));
+        let eligible = eligible && overlap.is_empty() && !outstanding && !self.lock_tracking_lost;
         for key in overlap { self.make_legacy(key); }
         let lifetime = self.next();
         let owner = if !eligible { Ownership::Legacy }
@@ -212,78 +214,102 @@ impl Registry {
 
     pub fn release(&mut self, object: usize) {
         if let Some(start) = self.by_object.remove(&object) {
-            self.allocations.remove(&(start, object));
+            if let Some(a)=self.allocations.remove(&(start, object)) {
+                self.graphics.invalidate(a.version.span);
+            }
             // Keep unresolved lock records until their actual close. An old
             // close must never match a fresh object at the same address.
         }
     }
 
-    /// Only a whole, exclusive, announced write lock can make a new
-    /// immutable generation on close. Partial, read, discard, overlapping
-    /// or ambiguous locks remain legacy until their semantics are proved.
-    pub fn lock_open(&mut self, lock: usize, object: usize, span: Span, mode: u8) {
-        if lock == 0 || self.lock_tracking_lost {
-            self.invalidate(span); self.invalidate_object(object); return;
-        }
-        if let Some(old) = self.locks.remove(&lock) {
-            if let Some(key) = self.key(old.object) { self.make_legacy(key); }
-            self.invalidate(span); self.invalidate_object(object);
-            return;
-        }
-        let Some(key) = self.key(object) else { self.invalidate(span); return; };
-        let a = self.allocations[&key];
-        let overlapping = self.overlapping(span);
-        if !a.eligible || mode != 2 || a.version.span != span
-            || a.open_writes != 0 || overlapping.as_slice() != [key] {
-            self.invalidate(span);
-            self.make_legacy(key);
-            return;
-        }
-        // Bound abandoned lock records. If the event stream is incomplete,
-        // refuse further immutable admission rather than recycle a token.
-        if self.locks.len()>=65_536 {
-            self.lock_tracking_lost=true;
-            self.locks.clear();
-            let keys:Vec<_>=self.allocations.keys().copied().collect();
-            for k in keys {self.make_legacy(k);}
-            return;
-        }
-        let generation = self.next();
-        let a = self.allocations.get_mut(&key).expect("live allocation");
-        a.version.generation = generation;
-        a.version.owner = Ownership::CpuMutable;
-        a.open_writes = 1;
-        self.locks.insert(lock, WriteWindow {
-            object, lifetime: a.version.lifetime, generation, span,
-        });
+    /// A reused live lock record cannot identify which close belongs to
+    /// which lifetime. Disable immutable classification for the process;
+    /// retain legacy behavior rather than guessing or recycling a token.
+    fn lose_lock_tracking(&mut self) {
+        self.lock_tracking_lost=true;
+        self.locks.clear();
+        let keys:Vec<_>=self.allocations.keys().copied().collect();
+        for key in keys {self.make_legacy(key);}
     }
 
-    pub fn lock_close(&mut self, lock: usize, object: usize, span: Span) {
-        let Some(window) = self.locks.remove(&lock) else {
-            self.invalidate(span);
-            if let Some(key) = self.key(object) { self.make_legacy(key); }
-            return;
-        };
-        let Some(key) = self.key(window.object) else {
-            self.invalidate(span);
-            if let Some(key) = self.key(object) { self.make_legacy(key); }
-            return;
-        };
-        let a = self.allocations[&key];
-        if window.object != object || window.span != span
-            || a.version.lifetime != window.lifetime
-            || a.version.generation != window.generation
-            || !a.eligible || a.open_writes != 1 {
-            self.make_legacy(key);
-            self.invalidate(span);
-            if let Some(other) = self.key(object) { self.make_legacy(other); }
+    /// The parts record has no length. Revoke complete known allocations
+    /// containing that address, including shifted aliases of their extents.
+    /// If there is no matching object, revoke the containing WC reservation's
+    /// classifications, not merely one byte of unknown provenance.
+    pub(crate) fn release_parts(&mut self,at:usize) {
+        let Some(point)=Span::new(at,1) else {return;};
+        let keys=self.overlapping(point);
+        let mut spans:Vec<_>=keys.iter().map(|k|self.allocations[k].version.span).collect();
+        if spans.is_empty() {
+            if let Some((_,s))=self.reservations.range(..=at).next_back()
+                && s.contains(point) {spans.push(*s);}
+        }
+        if spans.is_empty(){spans.push(point);}
+        for span in spans {self.invalidate(span);}
+    }
+
+    /// Track every successful lock, including unqualified modes and ranges.
+    /// Only a complete exclusive write can certify a generation.
+    pub fn lock_open(&mut self, lock:usize,object:usize,span:Span,mode:u8) {
+        self.lock_open_fields(lock,object,Some(span),mode);
+    }
+
+    pub(crate) fn lock_open_fields(&mut self,lock:usize,object:usize,span:Option<Span>,mode:u8) {
+        if lock==0 || self.lock_tracking_lost || self.locks.contains_key(&lock) || self.locks.len()>=65_536 {
+            self.lose_lock_tracking();
+            if let Some(span)=span {self.invalidate(span);}
+            self.invalidate_object(object);
             return;
         }
-        let generation = self.next();
-        let a = self.allocations.get_mut(&key).expect("live allocation");
-        a.open_writes = 0;
-        a.version.owner = Ownership::Immutable;
-        a.version.generation = generation;
+        // Generation zero is an observed but unqualified open. A later
+        // close cannot silently turn it into a valid write window.
+        self.locks.insert(lock,WriteWindow{object,lifetime:0,generation:0,span});
+        let Some(span)=span else {self.invalidate_object(object);return;};
+        let Some(key)=self.key(object) else {self.invalidate(span);return;};
+        let a=self.allocations[&key];
+        if !a.eligible || mode!=2 || a.version.span!=span
+            || a.open_writes!=0 || self.overlapping(span).as_slice()!=[key] {
+            self.invalidate(span);
+            self.make_legacy(key);
+            return;
+        }
+        let generation=self.next();
+        let a=self.allocations.get_mut(&key).expect("live allocation");
+        a.version.generation=generation;
+        a.version.owner=Ownership::CpuMutable;
+        a.open_writes=1;
+        self.locks.insert(lock,WriteWindow{object,lifetime:a.version.lifetime,generation,span:Some(span)});
+    }
+
+    pub fn lock_close(&mut self,lock:usize,object:usize,span:Span) {
+        self.lock_close_fields(lock,object,Some(span),2);
+    }
+
+    pub(crate) fn lock_close_fields(&mut self,lock:usize,object:usize,span:Option<Span>,mode:u8) {
+        let Some(window)=self.locks.remove(&lock) else {
+            if let Some(span)=span {self.invalidate(span);}
+            self.invalidate_object(object);
+            return;
+        };
+        let key=self.key(window.object);
+        let valid=key.is_some_and(|key| {
+            let a=self.allocations[&key];
+            mode==2 && window.generation!=0 && window.object==object
+                && window.span==span && a.version.lifetime==window.lifetime
+                && a.version.generation==window.generation && a.eligible && a.open_writes==1
+        });
+        if !valid {
+            if let Some(s)=window.span {self.invalidate(s);}
+            if let Some(s)=span {self.invalidate(s);}
+            self.invalidate_object(window.object);
+            self.invalidate_object(object);
+            return;
+        }
+        let generation=self.next();
+        let a=self.allocations.get_mut(&key.expect("validated lock identity")).expect("live allocation");
+        a.open_writes=0;
+        a.version.owner=Ownership::Immutable;
+        a.version.generation=generation;
     }
 
     /// Validate exact identity, ownership and current generation. A snapshot
@@ -435,6 +461,47 @@ mod tests {
         r.allocate(2,s(300,100),true,true);
         r.lock_open(0,2,s(900,10),2);
         assert_eq!(r.version(2).unwrap().owner,Ownership::Legacy);
+    }
+
+    #[test]
+    fn ambiguous_and_unqualified_locks_never_certify_reused_objects() {
+        let mut r=Registry::default();
+        r.allocate(1,s(100,100),true,true);
+        r.lock_open(5,1,s(100,100),1);
+        r.release(1);
+        assert_eq!(r.allocate(2,s(120,50),true,true).unwrap().owner,Ownership::Legacy);
+        r.lock_open(5,2,s(120,50),2);
+        r.release(2);
+        let next=r.allocate(3,s(300,100),true,true).unwrap();
+        assert_eq!(next.owner,Ownership::Legacy);
+        r.lock_open(5,3,next.span,2);
+        r.lock_close(5,3,next.span);
+        assert_eq!(r.version(3).unwrap().owner,Ownership::Legacy);
+    }
+
+    #[test]
+    fn ordinary_nonwrite_close_retires_its_unqualified_token() {
+        let mut r=Registry::default();
+        r.allocate(1,s(100,100),true,true);
+        r.lock_open(5,1,s(100,100),1);
+        r.lock_close_fields(5,1,Some(s(100,100)),1);
+        r.release(1);
+        let next=r.allocate(2,s(100,100),true,true).unwrap();
+        assert_eq!(next.owner,Ownership::Immutable);
+        r.lock_open(5,2,next.span,2);
+        r.lock_close(5,2,next.span);
+        assert_eq!(r.version(2).unwrap().owner,Ownership::Immutable);
+    }
+
+    #[test]
+    fn unknown_parts_release_and_global_invalidation_revoke_reservation_proof() {
+        let mut r=Registry::default();
+        r.reserve(s(100,1000),0x2000_3000,0x283,0x2404);
+        let v=r.allocate(1,s(200,20),true,true).unwrap();
+        r.release_parts(150);
+        assert!(!r.current(v));
+        r.invalidate_all();
+        assert!(!r.in_write_combined(v.span));
     }
 
     #[test]

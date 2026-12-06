@@ -1704,7 +1704,9 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
-    crate::semantic_observer::invalidated(at, len);
+    // A successful host allocation may reuse an old address. XMem records
+    // its fresh reservation proof after this notification.
+    crate::semantic_observer::remapped(at, len);
     if len == 0 {
         return;
     }
