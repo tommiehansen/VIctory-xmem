@@ -2745,7 +2745,16 @@ mod tests {
             (&[0xBEFC_03FF, 0x1021, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_0383, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_0300, 0xBF90_0009][..], (32, 32)),
-            (&[0xBF82_0000, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
+            (&[0xBF82_0000, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+            // SCC diamond: both paths compute the same M0, joined by SSA.
+            (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+            // Different incoming packed counts must remain on the old path.
+            (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                0xBF82_0002, 0xBEFC_03FF, 0x2003, 0xBF90_0009][..], (32, 32)),
+            // Mutually exclusive requests with identical counts.
+            (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0004, 0xBEFC_03FF, 0x1003,
+                0xBF90_0009, 0xBF82_0003, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
             (&[][..], (32, 32)),
         ] {
             let shader = super::lower::with_mesh_optimizations(true, true, || {

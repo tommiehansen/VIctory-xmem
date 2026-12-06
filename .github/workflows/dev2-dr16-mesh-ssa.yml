@@ -1,0 +1,18 @@
+name: DR XVI mesh allocation SSA
+on:
+  push:
+    branches: ['dev2/dr16-mesh-allocation-ssa-20261207']
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib mesh_metadata -- --nocapture
+      - run: cargo test --locked -p victory-shader --lib edge_flagged_triangles_draw_as_unflagged_ones -- --nocapture --test-threads=1
