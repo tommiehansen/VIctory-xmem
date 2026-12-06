@@ -9,7 +9,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { variant: baseline, linear: '0', bc: '0' }
           - { variant: combined, linear: '0', bc: '0' }
           - { variant: combined, linear: '0', bc: '1' }
           - { variant: combined, linear: '1', bc: '0' }
@@ -25,32 +24,6 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Baseline production source with identical test-only fixture
-        if: matrix.variant == 'baseline'
-        shell: bash
-        run: |
-          set -euo pipefail
-          base=8c4e6633098326b94873f86140974306824b0cce
-          # Keep only test helpers and the exact async fixture; restore every
-          # production change, including the formats implementation.
-          python - <<'PY'
-          import pathlib, subprocess
-          base="8c4e6633098326b94873f86140974306824b0cce"
-          for file in ("list.rs","resource.rs","texture.rs"):
-              p=pathlib.Path("crates/victory-gpu/src")/file
-              s=p.read_text()
-              original=subprocess.check_output(["git","show",f"{base}:{p.as_posix()}"],text=True)
-              if file=="texture.rs":
-                  marker='#[cfg(test)]\n#[test]\n#[ignore = "real asynchronous texture prelude uploads with independent overlapping replicas"]'
-                  original += "\n"+s[s.index(marker):]
-              else:
-                  # The combined changes in these modules consist only of the test helper.
-                  assert "test_" in s
-                  continue
-              p.write_text(original)
-          PY
-          git restore --source="$base" -- crates/victory-formats/src/texture.rs
-          git diff --stat "$base"
       - name: Async prelude with debug layer
         shell: bash
         run: |
@@ -58,7 +31,7 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib stream_prelude_flight_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee flight.log
           status=${PIPESTATUS[0]}
           test "$status" -eq 0 || exit "$status"
-          test "$(grep -c 'STREAM_FLIGHT_EXACT width=' flight.log)" -eq 2
+          test "$(grep -c 'STREAM_FLIGHT_EXACT width=' flight.log)" -eq 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:
