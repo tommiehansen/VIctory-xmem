@@ -16,5 +16,12 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --lib warp_single_record_clamp_exact -- --nocapture --test-threads=1 | tee single.log
           grep -q 'DR14_SINGLE_INDIRECT_EXACT cases=384' single.log
+          cargo test --locked -p victory-gpu --lib warp_single_record_gpu_producer_consumer_exact -- --nocapture --test-threads=1 | tee chain.log
+          grep -q 'DR14_SINGLE_GPU_CHAIN_EXACT records=6 arms=2' chain.log
+      - name: Production HostList bound and execution
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_INDIRECT_SINGLE_RECORD: '1'
+        run: cargo test --locked -p victory-gpu --lib host_list_budget_starts_empty_at_each_submission -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib warp_budget_saturates_without_wraparound_and_preserves_draw_fields -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib warp_batch_clamps_as_the_clamp_of_one_does -- --nocapture --test-threads=1
