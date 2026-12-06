@@ -78,11 +78,16 @@ impl Piece {
 
 /// Native placement allocation, independent of title object discovery.
 /// Only the shared Registry can validate a current immutable generation.
+struct Placement {
+    piece:Arc<Piece>,
+    published:bool,
+}
+
 pub(crate) struct Book {
     base:u64,
     slots:u32,
     free:BTreeMap<u32,BTreeMap<u32,u32>>,
-    live:BTreeMap<u64,Arc<Piece>>,
+    live:BTreeMap<u64,Placement>,
     resting:Vec<Arc<Piece>>,
 }
 
@@ -113,33 +118,35 @@ impl Book {
         let (slot,first)=self.free.iter_mut().find_map(|(&slot,free)|Some((slot,take_units(free,units)?)))?;
         let address=self.base+u64::from(slot)*LARGE+u64::from(first)*UNIT+PAD;
         let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0)});
-        // A reservation is not a readable GPU binding until publish.
+        // Track the exact reservation before publication so a foreign,
+        // retired or already released lease can never alter this book.
+        let prior=self.live.insert(address,Placement{piece:piece.clone(),published:false});
+        assert!(prior.is_none(),"piece allocator reused live units");
         Some(piece)
     }
 
     pub(crate) fn publish(&mut self,registry:&Registry,piece:&Arc<Piece>)->bool {
-        if !registry.current(piece.version) || piece.version.owner!=Ownership::Immutable
-            || self.live.contains_key(&piece.address) {return false;}
-        self.live.insert(piece.address,piece.clone());
+        if !registry.current(piece.version) || piece.version.owner!=Ownership::Immutable {return false;}
+        let Some(entry)=self.live.get_mut(&piece.address) else{return false;};
+        if entry.published || !Arc::ptr_eq(&entry.piece,piece) {return false;}
+        entry.published=true;
         true
     }
 
     pub(crate) fn lookup(&self,registry:&Registry,address:u64,len:usize)->Option<Arc<Piece>> {
-        let (_,piece)=self.live.range(..=address).next_back()?;
-        if !registry.current(piece.version) {return None;}
-        piece.offset(address,len)?;
-        Some(piece.clone())
+        let (_,entry)=self.live.range(..=address).next_back()?;
+        if !entry.published || !registry.current(entry.piece.version) {return None;}
+        entry.piece.offset(address,len)?;
+        Some(entry.piece.clone())
     }
 
     /// Remove the address from lookup immediately. An older queued list
     /// still owns its immutable placement. Abandoned unpublished
     /// reservations use the same retirement path.
     pub(crate) fn release(&mut self,piece:Arc<Piece>)->bool {
-        if let Some(current)=self.live.get(&piece.address) {
-            if !Arc::ptr_eq(current,&piece) {return false;}
-            self.live.remove(&piece.address);
-        }
-        if self.resting.iter().any(|p|Arc::ptr_eq(p,&piece)) {return false;}
+        let Some(entry)=self.live.get(&piece.address) else{return false;};
+        if !Arc::ptr_eq(&entry.piece,&piece) {return false;}
+        self.live.remove(&piece.address);
         self.resting.push(piece);
         true
     }
@@ -147,12 +154,12 @@ impl Book {
     pub(crate) fn settle(&mut self,completed:u64)->usize {
         if completed==u64::MAX {return 0;}
         let before=self.resting.len();
-        self.resting.retain(|p| {
-            // Acquire both lifetime ownership and actual fence completion.
-            // A deferred list can still publish a later fence while holding
-            // another reference, so a fence number alone is insufficient.
-            if Arc::strong_count(p)!=1 || p.last_fence.load(Ordering::Acquire)>completed {return true;}
-            give(self.free.get_mut(&p.slot).expect("live native slot"),p.first,p.units);
+        self.resting.retain_mut(|p| {
+            // Establish exclusive Arc ownership, including against a
+            // concurrent deferred-list reference, before reading its fence.
+            let Some(piece)=Arc::get_mut(p) else{return true;};
+            if piece.last_fence.load(Ordering::Acquire)>completed {return true;}
+            give(self.free.get_mut(&piece.slot).expect("live native slot"),piece.first,piece.units);
             false
         });
         before-self.resting.len()
@@ -207,6 +214,28 @@ mod tests {
         assert_eq!(b.settle(u64::MAX),0);
         assert_eq!(b.settle(101),1);
         assert_eq!(b.reserve(&r,v).unwrap().address,BASE+PAD);
+    }
+
+    #[test]
+    fn foreign_released_and_unpublished_leases_are_not_bindable() {
+        let mut r=Registry::default();
+        let v=version(&mut r,1,0x10000,1024);
+        let mut a=Book::new(BASE,1).unwrap();assert!(a.add_buffer(0));
+        let mut b=Book::new(BASE,1).unwrap();assert!(b.add_buffer(0));
+        let p=a.reserve(&r,v).unwrap();
+        let q=b.reserve(&r,v).unwrap();
+        assert_eq!(p.address,q.address);
+        assert!(!b.publish(&r,&p));
+        assert!(!b.release(p.clone()));
+        assert!(b.publish(&r,&q));
+        assert!(a.release(p.clone()));
+        assert!(!a.publish(&r,&p));
+        assert!(!a.release(p.clone()));
+        assert_eq!(a.settle(0),0);
+        drop(p);
+        assert_eq!(a.settle(0),1);
+        assert!(b.release(q));
+        assert_eq!(b.settle(0),1);
     }
 
     #[test]
