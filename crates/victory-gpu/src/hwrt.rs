@@ -4344,11 +4344,28 @@ impl<T: Clone> Ledger<T> {
             return;
         }
         let n = self.frees.partition_point(|f| f.0 < seq);
-        for (_, spans) in self.frees.drain(..n) {
-            let mut blas = false;
-            self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
-            if blas {
-                self.version += 1;
+        // No events can observe the ledger between these eligible frees.
+        // For a bounded burst, visit the address map once, while attributing
+        // each removed BLAS to its first original notice for exact versions.
+        if (4..=32).contains(&n) {
+            let notices=&self.frees[..n];
+            let union=freed::Spans::joined(notices.iter().flat_map(|(_,s)|s.as_slice().iter().copied()).collect());
+            let mut touched=0u32;
+            self.map.invalidate(&union,|va,p,_|{
+                if p.blas {
+                    let i=notices.iter().position(|(_,s)|s.containing(va).is_some()).expect("union has original notice");
+                    touched|=1u32<<i;
+                }
+            });
+            self.version+=u64::from(touched.count_ones());
+            self.frees.drain(..n);
+        } else {
+            for (_, spans) in self.frees.drain(..n) {
+                let mut blas = false;
+                self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
+                if blas {
+                    self.version += 1;
+                }
             }
         }
     }
@@ -10296,6 +10313,42 @@ mod tests {
         ledger.catch_up(5);
         assert_eq!(ledger.map.len(), 1);
         assert_eq!(ledger.map[&0x1000].host, 103);
+    }
+
+    #[test]
+    fn prc_ledger_free_burst_exact_and_paired() {
+        let make=||{
+            let mut l=Ledger::new();
+            for i in 0..2048u64{
+                l.apply(1,&[built(0x1000+i*0x1000,i+1,10000+i,0)]);
+            }
+            // Overlapping, repeated, empty and disjoint notices, plus one future free.
+            for (seq,lo,hi) in [(2,0x1000,0x41000),(3,0x21000,0x81000),(4,0x1000,0x41000),
+                (5,0x81000,0x81000),(6,0x100000,0x140000),(7,0x180000,0x1a0000),
+                (8,0x190000,0x1b0000),(9,0x1b0000,0x1c0000),(40,0x200000,0x240000)]{
+                l.free(seq,lo,hi);
+            }
+            l
+        };
+        let mut expected=None;
+        for block in 0..8{
+            for (pos,batched) in (if block%2==0{[false,true,true,false]}else{[true,false,false,true]}).into_iter().enumerate(){
+                let mut l=make();
+                let begin=std::time::Instant::now();
+                if batched{l.catch_up(20);}
+                else{
+                    for seq in 3..=10{l.catch_up(seq);}
+                    l.catch_up(20);
+                }
+                let elapsed_ns=begin.elapsed().as_nanos();
+                let mut keys:Vec<_>=l.blases().map(|(va,host)|(va,*host)).collect();
+                keys.sort_unstable();
+                let actual=(l.version,keys);
+                assert_eq!(l.frees.len(),1);assert_eq!(l.frees[0].0,40);
+                if let Some(expected)=&expected{assert_eq!(&actual,expected);}else{expected=Some(actual);}
+                println!("PRC_LEDGER_FREE_BURST block={block} pos={pos} batched={} elapsed_ns={elapsed_ns} oracle=exact",u8::from(batched));
+            }
+        }
     }
 
     /// Writes at one address in another order than their identities were
