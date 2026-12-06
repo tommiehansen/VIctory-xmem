@@ -1467,26 +1467,52 @@ fn note_stream_promotion(frame: u64, item: (u32, u64)) {
 /// Build the same promoted prefix as the rotation loop without moving the
 /// unserved tail on every priority request. Queue generations are unique.
 fn promote_stream_materials(
-    order: Vec<(u32, u64)>,
+    order: &[(u32, u64)],
     priority: &[(u32, u64)],
     frame: u64,
     mut promoted: impl FnMut((u32, u64)),
-) -> Vec<(u32, u64)> {
-    use std::collections::HashMap;
-    const EMITTED: usize = usize::MAX;
+) -> Option<Vec<(u32, u64)>> {
+    const MISSING: usize = usize::MAX;
+    const EMITTED: usize = usize::MAX - 1;
     let len = order.len();
-    let mut positions: HashMap<_, _> = order.iter().copied().enumerate()
-        .map(|(i, item)| (item, i)).collect();
-    debug_assert_eq!(positions.len(), len);
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    // A generation is unique within this queue. Only the current generation
+    // of each requested slot reaches this function. Bound scratch memory by
+    // queue size, and use the exact legacy path for dispersed generations.
+    let (min, max) = order.iter().chain(priority).map(|v| v.1)
+        .fold((u64::MAX, 0), |(lo, hi), w| (lo.min(w), hi.max(w)));
+    let span = usize::try_from(max.checked_sub(min)?.checked_add(1)?).ok()?;
+    if span > len.saturating_mul(8) {
+        return None;
+    }
+    let index = |item: (u32, u64)| (item.1 - min) as usize;
+    let mut positions = vec![MISSING; span];
+    for (i, &item) in order.iter().enumerate() {
+        let p = &mut positions[index(item)];
+        if *p != MISSING {
+            return None;
+        }
+        *p = i;
+    }
+    // Check any overlapping generation before committing a promotion.
+    // The queue's generation invariant also excludes conflicting extras.
+    for &item in priority {
+        let p = positions[index(item)];
+        if p != MISSING && order[p] != item {
+            return None;
+        }
+    }
     let mut out = Vec::with_capacity(len);
     let mut front = 0;
     let mut back = len;
-    let emit_next = |out: &mut Vec<_>, positions: &mut HashMap<_, _>, front: &mut usize| {
-        while positions.get(&order[*front]) != Some(&*front) {
+    let emit_next = |out: &mut Vec<_>, positions: &mut [usize], front: &mut usize| {
+        while positions[index(order[*front])] != *front {
             *front += 1;
         }
         let item = order[*front];
-        positions.insert(item, EMITTED);
+        positions[index(item)] = EMITTED;
         out.push(item);
         *front += 1;
     };
@@ -1497,24 +1523,26 @@ fn promote_stream_materials(
         if out.len() == len {
             break;
         }
-        while positions.get(&order[front]) != Some(&front) {
+        while positions[index(order[front])] != front {
             front += 1;
         }
-        match positions.get(&item).copied() {
-            Some(EMITTED) => continue,
-            Some(i) if i == front => continue,
-            Some(_) => {},
-            None => {
+        let p = index(item);
+        match positions[p] {
+            EMITTED => continue,
+            i if i == front => continue,
+            MISSING => {
                 loop {
                     back -= 1;
-                    if positions.get(&order[back]) == Some(&back) {
-                        positions.remove(&order[back]);
+                    let p = index(order[back]);
+                    if positions[p] == back {
+                        positions[p] = MISSING;
                         break;
                     }
                 }
             }
+            _ => {}
         }
-        positions.insert(item, EMITTED);
+        positions[p] = EMITTED;
         out.push(item);
         promoted(item);
         for _ in 0..3.min(len - out.len()) {
@@ -1524,7 +1552,7 @@ fn promote_stream_materials(
     while out.len() < len {
         emit_next(&mut out, &mut positions, &mut front);
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1559,11 +1587,24 @@ fn stream_exact_material_order_matches_rotations() {
                 at += 4;
             }
             let mut actual_promoted = Vec::new();
-            let actual = promote_stream_materials(order, &priority, frame, |i| actual_promoted.push(i));
-            assert_eq!(actual, expected, "len={len} frame={frame}");
-            assert_eq!(actual_promoted, expected_promoted);
+            if let Some(actual) = promote_stream_materials(&order, &priority, frame, |i| actual_promoted.push(i)) {
+                assert_eq!(actual, expected, "len={len} frame={frame}");
+                assert_eq!(actual_promoted, expected_promoted);
+            } else {
+                assert!(len < 4, "unexpected fallback len={len}");
+                assert!(actual_promoted.is_empty());
+            }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_exact_material_order_rejects_dispersed_generations() {
+    let order = [(1, 1), (2, u64::MAX)];
+    assert!(promote_stream_materials(&order, &[(1, 1)], 0, |_| panic!("unexpected promotion")).is_none());
+    let order = [(1, 1), (2, 2)];
+    assert!(promote_stream_materials(&order, &[(3, 1)], 0, |_| panic!("unexpected promotion")).is_none());
 }
 
 #[cfg(test)]
@@ -2403,10 +2444,12 @@ impl HostHeap {
             (due, census, priority)
         };
         let mut order = TextureQueue::in_order(due, max, frame);
-        if exact_stream_order() && order.len() >= 512 && priority.len() >= 128 {
-            return (promote_stream_materials(order, &priority, frame, |item| {
+        if exact_stream_order() && order.len() >= 512 && priority.len() >= 64
+            && let Some(promoted) = promote_stream_materials(&order, &priority, frame, |item| {
                 note_stream_promotion(frame, item);
-            }), census);
+            })
+        {
+            return (promoted, census);
         }
         if !priority.is_empty() {
             let mut at = (frame % 4) as usize;
