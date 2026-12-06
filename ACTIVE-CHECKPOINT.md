@@ -28,7 +28,7 @@ Comparative PR/report/handoff results: Markdown tables (metric, baseline, candid
 - Frame replay 35%: eager/thin CI47662997157/47663980778 passed WARP; not paired proof. Build ONE normal-path HWRT+ABI+ownership workload, baseline/combined/isolation, GPU timestamps and complete critical path; reuse existing capture interface. AMD package is follow-up.
 - HWRT 30%: qualify sustained streaming and actual ray/indirect execution; #468 foundation and #429/#452/#634 dependency/conflict order retained. Prior WARP lifecycle -20.34%, snapshots -14.81%, invalidation-only +9.55% inconclusive; detailed pins in ledger.
 - Shader 25%: CI47664209841/47664664536 exact WARP/ACO passed; dynamic CBV ISA -35.44%, visibility -71.14%, zero spills; elapsed mixed. Verify production binding, semantic issues, strict Wave32 where supported. Single clamp CI47664819379 ISA -19.83%, VGPR -75%; CI47668579456 exact WARP consumer passed. No multi-clamp reopening.
-- Remaining 10%: qualify other drafts; #313 transferred exclusively to #313 Dev.
+- Remaining 10%: other drafts. #313 Dev exclusive: 86ee93e, strict CPU47680236063 pending; old pacing rejected; Draft.
  
 ## BTD 50/35/15 — next
 - 80/15/5 production/initial correctness/handoff. TL d7c4977a; BTD e3ee93a1. All seven new initial CI runs passed; hand off now. PRC qualifies/promotes. #313/DR XV exclusive.
