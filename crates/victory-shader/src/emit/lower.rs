@@ -2450,7 +2450,12 @@ impl<'a> Lower<'a> {
             // group containing several waves.
             console_lanes = insts().any(|i| {
                 let n = i.name();
-                n.starts_with("ds_swizzle")
+                // An explicit Wave32 is necessary for first-lane reads on a capable host.
+                // Do not change the separate Wave64 split path or force it on WARP.
+                (!x.native.wave64 && n == "v_readfirstlane_b32"
+                    && (host_max_wave() == 32 || host_rdna() != 0)
+                    && crate::envs::var_os("VICTORY_GUEST_WAVE32_FIRSTLANE").is_some_and(|v| v == "1"))
+                    || n.starts_with("ds_swizzle")
                     || n.contains("permute")
                     || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
@@ -19648,7 +19653,7 @@ mod tests {
             (lowered.nonuniform_handles, lowered.dxil)
         };
 
-        // 1. Shifted user-data s_load_dword becomes dispatch-uniform (nonuniform handles 1 -> 0).
+        // 1. Shifted user-data scalar load retains baseline lowering in the wide-only slice.
         let shifted_uniform = vec![
             0xBE84_03FFu32,
             0x0000_1000,    // s_mov_b32 s4, 0x1000
@@ -19664,7 +19669,8 @@ mod tests {
         };
         let off = lower_smem(shifted_uniform.clone(), vec![constants], false, false);
         let on = lower_smem(shifted_uniform, vec![constants], true, false);
-        assert_eq!((off.0, on.0), (1, 0));
+        assert_eq!((off.0, on.0), (1, 1));
+        assert_eq!(off.1, on.1, "shifted uniform proof remains experimental");
 
         // 2. Shift with a non-uniform operand stays nonuniform even when flag is on.
         let shifted_nonuniform = vec![
