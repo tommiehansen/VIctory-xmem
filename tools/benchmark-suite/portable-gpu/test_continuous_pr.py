@@ -21,7 +21,7 @@ class Discovery(unittest.TestCase):
 
 	def test_completed_compiler_physical_only_gates(self):
 		for head in ("a", "c"):
-			rows, pending = plan([pr(664, head=head), pr(670, head=head)], {}, 20)
+			rows, pending = plan([pr(664, head=head), pr(670, head=head), pr(672, head=head)], {}, 20)
 			self.assertEqual((rows, pending), ([], 0))
 
 	def test_explicit_non_generic_gates(self):

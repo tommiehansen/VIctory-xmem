@@ -24,6 +24,7 @@ EXCLUDED_GENERIC = {
 	663: "Diagnostic timestamp lifecycle and overhead, not gameplay FPS.",
 	664: "120 matched AMD triplets show increased ISA and VGPRs; suspend unchanged runs until physical net benefit or a materially cheaper architecture.",
 	670: "WARP parity and matched AMD shader ISA established; fixed-function depth behavior and physical benefit require AMD execution.",
+	672: "Exact direct/guest/thin duplicate-wait activation at pinned head; measure actual recording overhead and physical compute barrier cost, not generic CPU substitution.",
 }
 NATIVE = {356: "windows-latest", 352: "ubuntu-latest", 381: "windows-latest", 646: "windows-latest", 303: "ubuntu-24.04", 565: "windows-latest", 599: "windows-latest", 663: "windows-latest", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
