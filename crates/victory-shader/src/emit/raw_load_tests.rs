@@ -203,7 +203,9 @@ fn wide_smem_guest_directory_semantic_exact() {
     use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, USER_MEMORY_BASE};
     use super::{TEST_CLUSTER_GUEST_LOADS, TEST_UNIFORM_GUEST_LOADS};
     let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let host=Host::new(true).expect("WARP with SM 6.6");
+    let physical=std::env::var("VICTORY_FIRSTLANE_PHYSICAL").as_deref()==Ok("1");
+    let host=Host::new(!physical).expect("requested adapter with SM 6.6");
+    if physical {assert!(host.translation_caps().is_some_and(|(_,amd)|amd),"physical RDNA required");}
     println!("SMEM_SEMANTIC_ADAPTER {:?}",host.adapter_name());
     // Copy slots 2 and 3 use different patterns and different base offsets.
     let page=0x40000usize;
