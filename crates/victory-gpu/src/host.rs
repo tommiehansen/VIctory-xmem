@@ -7005,7 +7005,7 @@ struct Batch {
     fills: Vec<(usize, usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_front`]).
-    ahead: ByCopy<(usize, usize)>,
+    ahead: ByCopy<Vec<(usize, usize)>>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -7034,6 +7034,44 @@ fn front_spans(steps: impl Iterator<Item = (usize, usize, usize)>) -> Vec<(usize
     }
     spans.retain(|s| s.1 < s.2);
     spans
+}
+
+// Union exact requested intervals by live shadow identity, rather than
+// filling all gaps between the first and last request. Bound fragmentation
+// so a heavily scattered resource can still use the original envelope.
+fn sparse_front_spans(steps:impl Iterator<Item=(usize,usize,usize)>)->Vec<(usize,usize,usize)>{
+    let mut at:ByCopy<usize>=ByCopy::default();
+    let mut groups:Vec<(usize,Vec<(usize,usize)>)>=Vec::new();
+    for (copy,from,to) in steps.filter(|&(_,a,b)|a<b){
+        let index=*at.entry(copy).or_insert_with(||{
+            groups.push((copy,Vec::new()));
+            groups.len()-1
+        });
+        groups[index].1.push((from,to));
+    }
+    let mut out=Vec::new();
+    for (copy,mut ranges) in groups{
+        ranges.sort_unstable();
+        let mut merged:Vec<(usize,usize)>=Vec::new();
+        for (from,to) in ranges{
+            if let Some(last)=merged.last_mut() && from<=last.1{
+                last.1=last.1.max(to);
+            }else{merged.push((from,to));}
+        }
+        if merged.len()>16{
+            out.push((copy,merged[0].0,merged.last().unwrap().1));
+        }else{
+            out.extend(merged.into_iter().map(|(from,to)|(copy,from,to)));
+        }
+    }
+    out
+}
+
+fn plan_front_spans(steps:impl Iterator<Item=(usize,usize,usize)>)->Vec<(usize,usize,usize)>{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if *ON.get_or_init(||std::env::var("VICTORY_SHADOW_SPARSE_FRONT").as_deref()==Ok("1")){
+        sparse_front_spans(steps)
+    }else{front_spans(steps)}
 }
 
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
@@ -7071,7 +7109,7 @@ fn list_front(steps: &[Step]) -> ListFront {
         }
         _ => None,
     });
-    let copies = front_spans(touches);
+    let copies = plan_front_spans(touches);
     ListFront {
         copies,
         shadows,
@@ -7089,15 +7127,22 @@ fn join_fronts<'a>(
             shadows.entry(*key).or_insert_with(|| shadow.clone());
         }
     }
-    front_spans(fronts.flat_map(|f| f.copies.iter().copied()))
+    plan_front_spans(fronts.flat_map(|f| f.copies.iter().copied()))
         .into_iter()
-        .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
+        .filter_map(|(key, from, to)| Some((shadows.get(&key)?.clone(), from, to)))
         .collect()
 }
 
 #[cfg(test)]
 mod front_spans_tests {
-    use super::front_spans;
+    use super::{front_spans,sparse_front_spans};
+
+    #[test]
+    fn sparse_front_preserves_gaps_and_generation_identity(){
+        let spans=sparse_front_spans([(1,10,20),(1,15,25),(2,10,20),(1,100,120),(1,120,125),(1,7,7)].into_iter());
+        assert_eq!(spans,[(1,10,25),(1,100,125),(2,10,20)]);
+        assert_eq!(sparse_front_spans((0..17).map(|i|(1,i*8,i*8+4))),[(1,0,132)]);
+    }
 
     #[test]
     fn a_copy_is_refreshed_once_over_all_its_refreshes() {
@@ -7114,7 +7159,7 @@ impl Batch {
         if self
             .ahead
             .get(&key)
-            .is_some_and(|&(from, to)| from <= address && end <= to)
+            .is_some_and(|ranges|ranges.iter().any(|&(from,to)|from<=address&&end<=to))
         {
             return;
         }
@@ -7237,9 +7282,9 @@ impl Batch {
             }
         }
         planning.next("refreshes in front: the spans");
-        let spans: Vec<_> = front_spans(touches.into_iter())
+        let spans: Vec<_> = plan_front_spans(touches.into_iter())
             .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
+            .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         self.refresh_spans(spans, due, planning);
     }
@@ -7255,8 +7300,8 @@ impl Batch {
         planning.end();
         self.front = true;
         for (shadow, from, to) in &spans {
-            self.ahead
-                .insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.ahead.entry(std::sync::Arc::as_ptr(shadow) as usize)
+                .or_default().push((*from,*to));
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -7291,19 +7336,26 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+        // All intervals of one shadow stay on one worker: do not race
+        // partial-page freshness or staging writes within a generation.
+        let mut work:Vec<(usize,usize)>=Vec::new();
+        for (i,(shadow,_,_)) in spans.iter().enumerate(){
+            if let Some(last)=work.last_mut()
+                && std::sync::Arc::ptr_eq(&spans[last.0].0,shadow){
+                last.1=i+1;
+            }else{work.push((i,i+1));}
+        }
+        crate::shadow::wide_each(work.len()+due.len(),move |i|{
+            let Some(i)=i.checked_sub(due.len()) else{due[i].refresh();return;};
+            let (first,end)=work[i];
+            for (shadow,from,to) in &spans[first..end]{
+                if many&&shadow.nothing_new(*from,*to-*from){
+                    #[cfg(feature="diagnostics")]
+                    FLUSHES[2].fetch_add(1,Ordering::Relaxed);
+                    continue;
+                }
+                Self::update(shadow,*from,*to);
             }
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
