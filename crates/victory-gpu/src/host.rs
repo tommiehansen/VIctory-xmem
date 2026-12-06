@@ -4177,8 +4177,8 @@ impl Host {
         // Legacy scatter and mixed shadow sends retain their decay boundary.
         let inline = allow_inline && dirty.is_empty()
             && events.as_ref().is_some_and(send::EventUpload::copy_only);
-        #[cfg(all(test,feature="diagnostics"))]
-        let inline = inline && !stamps::replay_on();
+        #[cfg(test)]
+        let inline = inline && !DR15_SEPARATE_UPLOAD.get();
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if dirty.is_empty() { None } else { send::take(self, &dirty) };
@@ -4241,7 +4241,10 @@ impl Host {
                 #[cfg(all(test,feature="diagnostics"))]
                 if stamps::replay_on(){
                     let (ahead,behind)=stamps::lists(stamps::take().expect("upload stamp")).unwrap();
-                    self.queue.ExecuteCommandLists(&[Some(ahead),Some(list.cast()?),Some(behind)]);
+                    let lists=[Some(ahead),Some(list.cast()?),Some(behind)];
+                    let began=std::time::Instant::now();
+                    self.queue.ExecuteCommandLists(&lists);
+                    stamps::replay_queue(began.elapsed().as_nanos() as u64,true);
                 }else{self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);}
                 #[cfg(not(all(test,feature="diagnostics")))]
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -4864,10 +4867,20 @@ impl Host {
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
+        let mut stamp_front=0;
+        #[cfg(all(test,feature="diagnostics"))]
+        if stamps::replay_on() && card.as_ref().is_some_and(|p|p.inline) {
+            let (ahead,behind)=stamps::lists(stamps::take().expect("inline upload stamp")).unwrap();
+            lists.insert(0,Some(ahead));
+            lists.insert(2,Some(behind));
+            firsts.iter_mut().for_each(|first|*first+=2);
+            stamp_front=3;
+        }
+        #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
-            lists.insert(0, Some(ahead));
+            lists.insert(stamp_front, Some(ahead));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
@@ -4966,12 +4979,20 @@ impl Host {
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
+            #[cfg(all(test,feature="diagnostics"))]
+            let queue_start=stamps::replay_on().then(std::time::Instant::now);
             self.queue.ExecuteCommandLists(&lists);
+            #[cfg(all(test,feature="diagnostics"))]
+            if let Some(start)=queue_start {stamps::replay_queue(start.elapsed().as_nanos() as u64,false);}
             self.card_sent();
+            #[cfg(all(test,feature="diagnostics"))]
+            let signal_start=stamps::replay_on().then(std::time::Instant::now);
             let waited = self
                 .queue
                 .Signal(&self.fence, *submitted)
                 .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            #[cfg(all(test,feature="diagnostics"))]
+            if let Some(start)=signal_start {stamps::replay_signal(start.elapsed().as_nanos() as u64);}
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -6898,6 +6919,8 @@ impl HostList {
 static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
 #[cfg(test)]
 static DR15_EMPTY_DEFERRED_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 

@@ -378,6 +378,8 @@ fn dr15_submission_replay_exact() {
     let mode=std::env::var("DR15_REPLAY_MODE").expect("baseline or semantic");
     assert!(mode=="baseline" || mode=="semantic");
     let semantic=mode=="semantic";
+    let separate=std::env::var("DR15_REPLAY_SEPARATE").as_deref()==Ok("1");
+    super::DR15_SEPARATE_UPLOAD.set(separate);
     let host=super::host().expect("WARP device");
     const N:usize=1<<20;
     const WARM:usize=16;
@@ -458,7 +460,7 @@ fn dr15_submission_replay_exact() {
         let wall_ns=begin.elapsed().as_nanos() as u64;
         if timed {
             let (upload,consumer,gap,wait)=super::stamps::replay_end(stamp_start);
-            if frame>=WARM {gpu_trace.push((frame,kind,upload,consumer,gap,wait));}
+            if frame>=WARM {gpu_trace.push((frame,kind,upload,consumer,gap,wait,super::stamps::replay_cpu()));}
         }
         assert_eq!(super::DR15_EMPTY_PREP_SKIPPED.swap(0,Ordering::Relaxed),u64::from(semantic),
             "only native-only semantic submissions omit the empty watch/refresh plan");
@@ -469,8 +471,8 @@ fn dr15_submission_replay_exact() {
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
         assert_eq!(super::DR15_INLINE_UPLOADS.swap(0,Ordering::Relaxed),
-            u64::from(semantic && !timed && bytes>0),
-            "native-only copy batches share the consumer queue call; timestamp replay retains separate calls");
+            u64::from(semantic && !separate && bytes>0),
+            "native-only copy batches share the consumer queue call unless control mode requests separation");
         if semantic && frame==3 {
             assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
         }
@@ -497,8 +499,8 @@ fn dr15_submission_replay_exact() {
         }
         list.reset();
     }
-    for (frame,kind,upload,consumer,gap,wait) in gpu_trace {
-        println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait}");
+    for (frame,kind,upload,consumer,gap,wait,[pre_queue,body_queue,signal]) in gpu_trace {
+        println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait} pre_queue_cpu_ns={pre_queue} body_queue_cpu_ns={body_queue} signal_cpu_ns={signal} separate={}",u8::from(separate));
     }
     for (kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us) in trace {
         println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us}");
