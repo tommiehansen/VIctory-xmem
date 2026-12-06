@@ -415,6 +415,7 @@ fn sweep_steps(all: bool) {
                 let h=host();
                 crate::pool::room(h.and_then(|h| h.video_memory()));
                 if let Some(h)=h {crate::semantic_observer::maintain_pieces(h);}
+                crate::memory::maintain_piece_directory();
             }
             1 => crate::pipeline::trim_library(),
             2 => crate::shadow::let_go_idle(),

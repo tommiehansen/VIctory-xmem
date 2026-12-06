@@ -226,15 +226,17 @@ pub fn invalidated(at: usize, len: usize) {
 /// The caller owns the entire reserved aperture until shutdown.
 #[cfg(windows)]
 pub unsafe fn open_pieces(base:u64,slots:u32)->bool {
-    let mut opened=false;
-    with_registry(|r|opened=r.open_pieces(base,slots));
-    if opened {
-        PIECES_BASE.store(base,Ordering::Relaxed);
-        PIECES_END.store(base+u64::from(slots)*(256<<20),Ordering::Relaxed);
-        PIECE_DIRECTORY_REVISION.store(1,Ordering::Release);
-        PIECES_OPEN.store(true,Ordering::Release);
-    }
-    opened
+    crate::memory::admit_piece_aperture(base,slots,||{
+        let mut opened=false;
+        with_registry(|r|opened=r.open_pieces(base,slots));
+        if opened {
+            PIECES_BASE.store(base,Ordering::Relaxed);
+            PIECES_END.store(base+u64::from(slots)*(256<<20),Ordering::Relaxed);
+            PIECE_DIRECTORY_REVISION.store(1,Ordering::Release);
+            PIECES_OPEN.store(true,Ordering::Release);
+        }
+        opened
+    })
 }
 
 #[cfg(windows)]

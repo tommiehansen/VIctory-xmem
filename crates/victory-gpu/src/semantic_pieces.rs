@@ -341,6 +341,9 @@ pub(crate) mod native {
         pub(crate) start:u64,
         pub(crate) bytes:u64,
         pub(crate) buffer:ID3D12Resource,
+        // Clear its directory pages first; keep the descriptor unchanged
+        // until all recorded readers of the old mapping retire.
+        pub(crate) visible:bool,
     }
 
     struct NativeSlot {
@@ -349,6 +352,7 @@ pub(crate) mod native {
         bytes:u64,
         // A mapped read-only slot cannot be a GPU producer destination.
         mapped:Option<usize>,
+        retiring:Option<u64>,
     }
 
     pub(crate) struct NativeBook {
@@ -383,7 +387,7 @@ pub(crate) mod native {
             let gpu=unsafe{buffer.GetGPUVirtualAddress()};
             if gpu==0 || !gpu.is_multiple_of(UNIT) || gpu.checked_add(bytes).is_none() {return None;}
             if !self.book.add_buffer_sized(slot,bytes) {return None;}
-            self.slots.insert(slot,NativeSlot{buffer,gpu,bytes,mapped:data});
+            self.slots.insert(slot,NativeSlot{buffer,gpu,bytes,mapped:data,retiring:None});
             if !mapped{self.directory_changed();}
             Some(())
         }
@@ -395,7 +399,7 @@ pub(crate) mod native {
             // Shader memory views in VIctory are raw UAVs. GPU_UPLOAD
             // resources cannot legally be installed in this directory.
             self.slots.iter().filter(|(_,slot)|slot.mapped.is_none()).map(|(&index,slot)|DirectorySlot{
-                index,start:self.book.base+u64::from(index)*LARGE,bytes:slot.bytes,buffer:slot.buffer.clone()
+                index,start:self.book.base+u64::from(index)*LARGE,bytes:slot.bytes,buffer:slot.buffer.clone(),visible:slot.retiring.is_none()
             }).collect()
         }
 
@@ -404,12 +408,12 @@ pub(crate) mod native {
             units_for(version.span.len())?;
             self.settle(host);
             let slots=&self.slots;
-            let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none()) {
+            let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none() && slots[&s].retiring.is_none()) {
                 Some(p)=>p,
                 None=>{
                     self.add_slot(host,false,version.span.len())?;
                     let slots=&self.slots;
-                    self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none())?
+                    self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_none() && slots[&s].retiring.is_none())?
                 }
             };
             let slot=self.slots.get(&piece.slot).expect("native slot reserved");
@@ -439,12 +443,12 @@ pub(crate) mod native {
             if !crate::safecopy::on(){return None;}
             self.settle(host);
             let slots=&self.slots;
-            let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some()){
+            let piece=match self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some() && slots[&s].retiring.is_none()){
                 Some(p)=>p,
                 None=>{
                     self.add_slot(host,true,version.span.len())?;
                     let slots=&self.slots;
-                    self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some())?
+                    self.book.reserve_where(registry,version,|s|slots[&s].mapped.is_some() && slots[&s].retiring.is_none())?
                 }
             };
             let data=self.slots[&piece.slot].mapped.expect("mapped slot");
@@ -518,11 +522,27 @@ pub(crate) mod native {
         fn trim_empty(&mut self,all:bool)->u64 {
             let mut kept=[false;2];
             let remove:Vec<_>=self.book.empty_slots().filter(|s|{
-                let class=usize::from(self.slots[s].mapped.is_some());
+                let slot=&self.slots[s];
+                if slot.retiring.is_some(){return true;}
+                let class=usize::from(slot.mapped.is_some());
                 if !all && !kept[class]{kept[class]=true;false}else{true}
             }).collect();
             let mut bytes=0;
             for slot in remove{
+                let oldest=self.book.readers.keys().next().copied();
+                if self.slots[&slot].mapped.is_none(){
+                    if let Some(epoch)=self.slots[&slot].retiring{
+                        if oldest.is_some_and(|r|r<=epoch){continue;}
+                    }else if oldest.is_some(){
+                        // No live pieces remain. Withdraw the pages now,
+                        // but preserve their descriptor and virtual slot
+                        // until every older indirect reader has completed.
+                        let epoch=self.book.retire_epoch();
+                        self.slots.get_mut(&slot).unwrap().retiring=Some(epoch);
+                        self.directory_changed();
+                        continue;
+                    }
+                }
                 assert!(self.book.remove_empty(slot));
                 let old=self.slots.remove(&slot).expect("retired native slot");
                 if old.mapped.is_some(){unsafe{old.buffer.Unmap(0,None);}}else{self.directory_changed();}
@@ -534,7 +554,7 @@ pub(crate) mod native {
 
         pub(crate) fn settle(&mut self,host:&Host)->usize {
             let n=self.book.settle(host.completed_piece_fence());
-            if n!=0 {self.trim_empty(!host.piece_budget_allows(0));}
+            if n!=0 || self.slots.values().any(|s|s.retiring.is_some()) {self.trim_empty(!host.piece_budget_allows(0));}
             n
         }
 
