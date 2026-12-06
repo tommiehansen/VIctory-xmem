@@ -358,7 +358,7 @@ impl HostList {
         let host = host()?;
         let desc = unsafe { target.GetDesc() };
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
-            || desc.DepthOrArraySize != 1 || sub >= u32::from(desc.MipLevels)
+            || !direct_texture_plane0_subresource(desc.MipLevels, desc.DepthOrArraySize, sub)
             || !crate::um::placeable(src, len) || self.deferred().cpu_landing()
         { return None; }
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -468,6 +468,25 @@ pub(crate) static DIRECT_READBACK:[std::sync::atomic::AtomicU64;2]=[const{std::s
 
 pub(crate) static DIRECT_SOURCE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+// D3D12 subresources are mip + layer*mips + plane*mips*layers.
+// Admit only the first plane, with the exact native footprint checked later.
+fn direct_texture_plane0_subresource(mips: u16, layers: u16, sub: u32) -> bool {
+    mips != 0 && layers != 0 && sub < u32::from(mips) * u32::from(layers)
+}
+
+#[cfg(test)]
+#[test]
+fn direct_texture_array_plane0_bounds() {
+    assert!(direct_texture_plane0_subresource(4, 6, 0));
+    assert!(direct_texture_plane0_subresource(4, 6, 4));
+    assert!(direct_texture_plane0_subresource(4, 6, 23));
+    assert!(!direct_texture_plane0_subresource(4, 6, 24));
+    assert!(!direct_texture_plane0_subresource(4, 1, 4));
+    assert!(!direct_texture_plane0_subresource(0, 6, 0));
+    assert!(!direct_texture_plane0_subresource(4, 0, 0));
+    assert!(!direct_texture_plane0_subresource(u16::MAX, u16::MAX, u32::MAX));
+}
 
 fn direct_source_span(src: u64, len: u64, offset: u64, width: u64, target: (u64, u64)) -> bool {
     if len == 0 || target.1 == 0 || !offset.is_multiple_of(512)
