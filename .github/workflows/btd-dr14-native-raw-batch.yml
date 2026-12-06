@@ -1,0 +1,23 @@
+name: DR XIV shared native raw binding batch
+on:
+  push:
+    branches: ['btd/dr14-native-raw-batch-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib native_raw_batch_independent_indices_and_chunk_bounds -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_stage_binding_preserves_independent_dynamic_proofs -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+      - name: Exact translated vector raw shader regression
+        shell: bash
+        env:
+          VICTORY_NATIVE_DYNAMIC_RAW_SRV: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib native_dynamic_raw_srv_exact -- --ignored --nocapture --test-threads=1 | tee raw.log
+          test "$(grep -c DR14_DYNAMIC_RAW_WIDE_EXACT raw.log)" -eq 64

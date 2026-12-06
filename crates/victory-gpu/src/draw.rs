@@ -2056,6 +2056,8 @@ impl State {
         const REACH: u64 = 0xE000_0000;
         let mut textures = Vec::new();
         let mut bindings = Vec::new();
+        let mut raw = NativeRawBatch::new();
+        let mut positions = Vec::new();
         // Keep each stage's dynamic proof index in its own namespace.
         // Each raw lease remains within the existing eight-view limit.
         // Admission depends on the table and its declared extent, not on
@@ -2063,14 +2065,12 @@ impl State {
         // every descriptor still receives its own exact snapshot validation.
         let mut admitted:Few<(u64,u32),8>=Few::default();
         for (stage_index,stage) in p.stages.iter().enumerate() {
-            let mut pending=Vec::new();
-            let mut positions=Vec::new();
             let mut tables:Few<(u8,u64,u32),8>=Few::default();
             let t = stage.translated();
             for u in t.host.user_data.iter().filter(|u| matches!(u.root,
                 RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE | USER_NATIVE_DYNAMIC_RAW_SRV))) {
                 let position=(stage_index,u.root,u.slot,u.dword);
-                if positions.contains(&position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
+                if positions.iter().any(|&(p,_)|p==position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
                 let source=t.tables.native_source(u.slot)?;
                 let (table,max)=if let Some(&(_,table,max))=tables.iter().find(|&&(slot,_,_)|slot==u.slot){
                     (table,max)
@@ -2121,16 +2121,17 @@ impl State {
                     bindings.push((stage_index,u.root,u.slot,u.dword,lease.index()));
                     textures.push(lease);
                 } else {
-                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
-                    positions.push(position);
+                    let index=raw.intern(address,kind,||
+                        crate::records::native_raw_snapshot(address,kind))?;
+                    positions.push((position,index));
                 }
             }
-            if !pending.is_empty() {
-                let first=list.prepare_native_raw(&pending)?;
-                bindings.extend(positions.into_iter().enumerate().map(|(i,(stage,root,slot,word))|
-                    (stage,root,slot,word,first+i as u32)));
-            }
         }
+        // Publish once per unique record, across the complete selected PSO.
+        // Each chunk retains the original exact snapshot/generation check.
+        let indices=raw.publish(|chunk|list.prepare_native_raw(chunk))?;
+        bindings.extend(positions.into_iter().map(|((stage,root,slot,word),i)|
+            (stage,root,slot,word,indices[i])));
         list.keep_native_textures(textures);
         Some(bindings)
     }
@@ -6208,6 +6209,61 @@ impl State {
 }
 
 // A proof number is local to the translated shader stage, not the PSO.
+// Recording-local only: no reuse of unvalidated guest records across draws.
+struct NativeRawBatch<T> {
+    keys: Vec<(u64,ResourceType)>,
+    prepared: Vec<T>,
+}
+
+impl<T> NativeRawBatch<T> {
+    fn new() -> Self {
+        Self { keys:Vec::new(),prepared:Vec::new() }
+    }
+
+    fn intern(&mut self,address:u64,kind:ResourceType,prepare:impl FnOnce()->Option<T>)->Option<usize>{
+        if let Some(i)=self.keys.iter().position(|&k|k==(address,kind)){return Some(i);}
+        let value=prepare()?;
+        let i=self.prepared.len();
+        self.keys.push((address,kind));
+        self.prepared.push(value);
+        Some(i)
+    }
+
+    fn publish(&self,mut publish:impl FnMut(&[T])->Option<u32>)->Option<Vec<u32>>{
+        let mut indices=Vec::with_capacity(self.prepared.len());
+        // The existing descriptor lease has a hard eight-entry limit.
+        for chunk in self.prepared.chunks(8){
+            let first=publish(chunk)?;
+            for i in 0..chunk.len(){indices.push(first.checked_add(i as u32)?);}
+        }
+        Some(indices)
+    }
+}
+
+#[test]
+fn native_raw_batch_independent_indices_and_chunk_bounds(){
+    let mut batch=NativeRawBatch::new();
+    let mut prepares=0;
+    for i in 0..10u64 {
+        assert_eq!(batch.intern(32*i,ResourceType::Srv,||{prepares+=1;Some(i)}),Some(i as usize));
+    }
+    // Two stages/proofs selecting the same record share the validated lease.
+    assert_eq!(batch.intern(64,ResourceType::Srv,||{prepares+=1;Some(99)}),Some(2));
+    assert_eq!(batch.intern(64,ResourceType::Cbv,||{prepares+=1;Some(100)}),Some(10));
+    assert_eq!(batch.intern(999,ResourceType::Srv,||None),None);
+    assert_eq!(prepares,11);
+    let mut chunks=Vec::new();
+    let slots=batch.publish(|values|{
+        chunks.push(values.to_vec());
+        Some(if chunks.len()==1{100}else{200})
+    }).unwrap();
+    assert_eq!(chunks,vec![(0..8).collect::<Vec<_>>(),vec![8,9,100]]);
+    assert_eq!(slots,vec![100,101,102,103,104,105,106,107,200,201,202]);
+    assert!(batch.publish(|_|None).is_none());
+    assert!(batch.publish(|_|Some(u32::MAX)).is_none());
+    assert_eq!(NativeRawBatch::<u32>::new().publish(|_|panic!("empty batch")),Some(vec![]));
+}
+
 fn native_stage_binding(bindings:&[(usize,RootType,u8,u32,u32)],stage:usize,
     root:RootType,slot:u8,word:u32)->Option<u32>{
     bindings.iter().find(|&&(s,r,sl,w,_)|s==stage&&r==root&&sl==slot&&w==word)
