@@ -1,0 +1,26 @@
+name: PRC DR XIV real wide-page directory oracle
+on:
+  push:
+    branches: ['prc/dr14-wide-page-directory-qualification-20261206']
+jobs:
+  directory:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          for mode in 0 1; do
+            VICTORY_BVH_REUSE_WIDE_PAGE=$mode cargo test --locked -p victory-shader --lib prc_wide_page_directory_exact -- --nocapture --test-threads=1 | tee "directory-$mode.log"
+            grep 'PRC_WIDE_PAGE_DIRECTORY missing=' "directory-$mode.log" > "oracle-$mode.log"
+            test "$(wc -l < "oracle-$mode.log")" = 3
+          done
+          diff -u oracle-0.log oracle-1.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: directory-oracles
+          path: |
+            directory-*.log
+            oracle-*.log

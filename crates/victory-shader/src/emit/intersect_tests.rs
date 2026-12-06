@@ -929,3 +929,64 @@ fn mask_operations_on_a_joined_number_give_the_number() {
         eprintln!("not run on a device; lowered only");
     }
 }
+
+ 
+/// Actual directory and fault UAV, not TEST_MEMORY's flat stand-in.
+#[test]
+fn prc_wide_page_directory_exact() {
+    use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+    assert!(TEST_MEMORY.get().is_none());
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (shader, _) = build(true, WHOLE).expect("directory shader");
+    assert_eq!(shader.root_srvs, vec![SLOT_MEMORY]);
+    assert_eq!(shader.root_uavs, vec![SLOT_FAULTS]);
+    assert!(shader.root_cbvs.is_empty());
+    let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+    let memory = shader.user_data.iter().find(|u| u.root == RootType::Other(USER_MEMORY_BASE)).expect("memory base");
+    constants[memory.index as usize] = 2;
+    let host = Host::new(true).expect("WARP required");
+    let (root, pso) = host.compute_pipeline(&shader).expect("directory pipeline");
+    let (scene, batches) = scene();
+    let find_case = |start: usize| {
+        batches.iter().flatten().copied().find(|case| {
+            matches!(case, Some((n, 5, _)) if scene.starts[*n] == start)
+                && expected(&scene, case, true).iter().any(|&v| v != bvh::NONE)
+        }).expect("wide hit case")
+    };
+    let same = find_case(0);
+    let cross = find_case(0x8000 / 4 - 16);
+    let batch = [same, cross, None];
+    let data = buffer(&scene, &batch, 0x18000);
+    let mut pages = [vec![0u32; 0x10000 / 4], vec![0u32; 0x10000 / 4]];
+    for (i, &word) in scene.words.iter().enumerate() {
+        let at = 0x8000 / 4 + i;
+        pages[at / (0x10000 / 4)][at % (0x10000 / 4)] = word;
+    }
+    let zeros = vec![0u32; 0x10000 / 4];
+    let faults = vec![0u32; MEMORY_FAULTS as usize];
+    for missing in [0u32, 1, 2] {
+        let mut directory = vec![0u32; MEMORY_PAGES as usize * 2];
+        if missing != 1 { directory[2] = 1; }
+        if missing != 2 { directory[4] = 2; }
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(constants.clone())),
+                (1, Root::Uav(4)), (2, Root::View { srv: true, data: directory })],
+            views: &[View::Buffer { data: &data, stride: Stride::Raw },
+                View::RawUav(4 * THREADS), View::RawUavInit(&zeros),
+                View::RawUavInit(&pages[0]), View::RawUavInit(&pages[1]),
+                View::RawUavInit(&faults)],
+            samplers: &[], groups: [1, 1, 1],
+        }).expect("actual directory dispatch");
+        assert_eq!(&out[0][8..12], &BEFORE);
+        if missing == 0 {
+            for (i, case) in batch.iter().enumerate() {
+                assert_eq!(&out[0][4*i..4*i+4], &expected(&scene, case, true));
+            }
+        }
+        if missing == 2 { assert_eq!(&out[0][..4], &expected(&scene, &same, true)); }
+        let notes: Vec<_> = out[4].iter().enumerate().filter(|(_, v)| **v != 0).map(|(i, v)| (i, *v)).collect();
+        if missing == 0 { assert!(notes.is_empty()); }
+        else { assert_eq!(notes, vec![(missing as usize + 1, missing)]); }
+        println!("PRC_WIDE_PAGE_DIRECTORY missing={missing} results={:x?} faults={notes:?}", &out[0][..12]);
+    }
+}
