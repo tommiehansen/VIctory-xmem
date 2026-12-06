@@ -16,8 +16,8 @@ jobs:
       - shell: bash
         run: |
           set -euxo pipefail
-          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 73cd719ce1edcfa878b60d7d60bde82c870c167e
-          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:73cd719ce1edcfa878b60d7d60bde82c870c167e; do
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 6502c1857b804de2da8b0b30b8304a0205ec66cf
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:6502c1857b804de2da8b0b30b8304a0205ec66cf; do
             name="${pair%%:*}"; sha="${pair#*:}"
             git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
             test "$(git -C "$RUNNER_TEMP/$name" rev-parse HEAD)" = "$sha"
