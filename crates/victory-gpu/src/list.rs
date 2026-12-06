@@ -672,6 +672,15 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
+/// Test-only eager guest list: same vtable and state/resource handlers as the
+/// production translator, without the asynchronous thin-list front end.
+#[cfg(all(test,windows))]
+pub(crate) fn prc_replay_eager_list(pipeline: This) -> This {
+    let mut list=std::ptr::null();
+    assert_eq!(object::hand_out(LIST,boxed(0,pipeline,false),&crate::object::IUNKNOWN,&mut list),S_OK);
+    list
+}
+
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
