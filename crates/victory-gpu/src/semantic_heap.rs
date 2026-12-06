@@ -26,6 +26,9 @@ struct Audit {
     snapshots:Vec<Vec<u8>>,
     bytes:usize,
     stats:[u64;8],
+    flip_stats:[u64;8],
+    regions:Vec<(&'static str,usize,usize)>,
+    transient:Option<(usize,usize)>,
 }
 
 impl Audit {
@@ -158,6 +161,43 @@ impl Graphics {
 
     pub(crate) fn audit_stats(&self)->[u64;8] { self.audit.as_ref().map_or([0;8],|a|a.stats) }
 
+    pub(crate) fn flip_audit_stats(&self)->[u64;8] { self.audit.as_ref().map_or([0;8],|a|a.flip_stats) }
+
+    pub(crate) fn audit_regions(&mut self,named:&[(&'static str,usize,usize)]) {
+        if let Some(a)=&mut self.audit {
+            a.regions.clear();
+            // The pinned title supplies at most 16 named heap/pool regions.
+            // Malformed or unexpected layouts never create coverage.
+            if named.len()<=32 && named.iter().all(|&(_,a,b)|a!=0 && a<b) {
+                a.regions.extend_from_slice(named);
+            }
+        }
+    }
+
+    pub(crate) fn audit_transient(&mut self,from:usize,to:usize) {
+        if let Some(a)=&mut self.audit {a.transient=(from!=0 && from<to).then_some((from,to));}
+    }
+
+    /// The frame flip runs with rendering idle in the pinned engine contract.
+    /// The transient pool may have contexts still recording: exclude it here,
+    /// but not at the actual submission's read audit. Keep the two scopes separate.
+    pub(crate) fn audit_flip(&mut self,mut read:impl FnMut(usize,&mut[u8])->bool) {
+        if self.proof.is_some() {return;}
+        let Some(a)=&self.audit else{return;};
+        let ranges=joined(&a.regions.iter().flat_map(|&(_,from,to)| {
+            self.audit_ranges(Span::new(from,to-from).expect("validated region"))
+        }).collect::<Vec<_>>());
+        let skip=a.transient.into_iter().collect::<Vec<_>>();
+        let audit=self.audit.as_mut().unwrap();
+        // Compare known bytes only; unknown bytes are counted. The stored
+        // snapshot cap bounds the bytes read at a flip.
+        std::mem::swap(&mut audit.stats,&mut audit.flip_stats);
+        for (from,to) in ranges {
+            for (a,b) in outside_iter(from,to,&skip) {audit.compare(a,b,&mut read);}
+        }
+        std::mem::swap(&mut audit.stats,&mut audit.flip_stats);
+    }
+
     // Only successful graphics reservations with known CPU ownership are sampled.
     fn audit_ranges(&self,span:Span)->Vec<(usize,usize)> {
         let Some(own)=&self.owned else {return Vec::new()};
@@ -198,11 +238,25 @@ impl Graphics {
     pub(crate) fn invalidate(&mut self, span: Span) {
         if self.parts.iter().any(|&(a,b)| a<span.end() && span.start()<b) {
             self.changed();
-            if let Some(audit)=&mut self.audit {audit.clear();}
+            if let Some(audit)=&mut self.audit {audit.pieces.remove(span.start(),span.end());}
         }
         if self.proof.as_ref().is_some_and(|p| p.span.overlaps(span)) {
             self.poisoned = true;
         }
+    }
+
+    /// A declared GPU write in a GPU-only region cannot invalidate unrelated
+    /// CPU announcements. Still poison a live semantic replica if an ordinary
+    /// GPU resource rather than its own binding writes into its range.
+    pub(crate) fn legacy_gpu_write(&mut self,span:Span) {
+        if self.proof.as_ref().is_some_and(|p|p.span.overlaps(span)) {
+            self.invalidate(span);
+            return;
+        }
+        if self.owned.as_ref().is_some_and(|ranges|ranges.iter().any(|&(a,b)|a<=span.start() && span.end()<=b)) {
+            return;
+        }
+        self.invalidate(span);
     }
 
     pub(crate) fn invalidate_all(&mut self) {
@@ -473,6 +527,26 @@ mod tests {
         let stats=g.audit_stats();
         assert_eq!(&stats[..5],&[175,30,1,0,145]);
         assert_eq!(stats[6],1);
+    }
+
+    #[test]
+    fn flip_audit_excludes_transient_and_preserves_unrelated_snapshots() {
+        let mut g=fixture();g.enable_audit();
+        g.audit_regions(&[("heap",100,200),("duplicate",150,200)]);
+        g.audit_transient(160,180);
+        g.announced(s(100,100),|_,b|{b.fill(7);true});
+        g.legacy_gpu_write(s(130,10)); // exact GPU-only range
+        g.invalidate(s(110,5)); // CPU provenance unknown only here
+        g.audit_flip(|a,b| {
+            assert!(a+b.len()<=160 || a>=180);
+            assert!(a+b.len()<=130 || a>=140);
+            assert!(a+b.len()<=110 || a>=115);
+            b.fill(7);true
+        });
+        assert_eq!(&g.flip_audit_stats()[..5],&[70,65,0,0,5]);
+        assert_eq!(g.audit_stats(),[0;8]);
+        g.audit_read(s(100,100),|_,b|{b.fill(7);true});
+        assert_eq!(&g.audit_stats()[..5],&[90,85,0,0,5]);
     }
 
     #[test]

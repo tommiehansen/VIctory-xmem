@@ -203,6 +203,12 @@ pub fn invalidated(at: usize, len: usize) {
     }
 }
 
+pub(crate) fn legacy_gpu_write(at:usize,len:usize) {
+    if !active(){return;}
+    if let Some(span)=Span::new(at,len){with_registry(|r|r.legacy_gpu_write(span));}
+    else if len!=0 {with_registry(Registry::invalidate_all);}
+}
+
 pub fn remapped(at: usize, len: usize) {
     if !active() { return; }
     if let Some(span) = Span::new(at, len) {
@@ -280,8 +286,12 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
 pub fn graphics_cards_own(ranges:&[(usize,usize)]) {
     if graphics_on() { with_registry(|r| r.graphics.cards_own(ranges)); }
 }
-pub fn graphics_regions(_: &[(&'static str,usize,usize)]) {}
-pub fn graphics_transient_pool(_:usize,_:usize) {}
+pub fn graphics_regions(regions: &[(&'static str,usize,usize)]) {
+    if graphics_on(){with_registry(|r|r.graphics.audit_regions(regions));}
+}
+pub fn graphics_transient_pool(from:usize,to:usize) {
+    if graphics_on(){with_registry(|r|r.graphics.audit_transient(from,to));}
+}
 /// Single-registry admission; called only after the backend has established
 /// the resource's identity and initial GPU-owned content.
 #[cfg(windows)]
@@ -323,11 +333,14 @@ pub fn graphics_flipped() {
     with_registry(|r| {
         let g=&mut r.graphics;
         g.flips=g.flips.saturating_add(1);
+        // Sample at the engine's frame boundary, not in every normal bind.
         if g.flips.is_multiple_of(300) {
+            g.audit_flip(read_exact);
+            let flip=g.flip_audit_stats();
             let [asked,compared,mismatch,unreadable,unknown,dropped,resets,runs]=g.audit_stats();
             let [submissions,advanced,mixed,reordered]=g.boundary_stats();
             tracing::info!(flips=g.flips, statements=g.statements, bytes=g.announced_bytes,
-                asked,compared,mismatch,unreadable,unknown,dropped,resets,runs,submissions,advanced,mixed,reordered,
+                asked,compared,mismatch,unreadable,unknown,dropped,resets,runs,submissions,advanced,mixed,reordered,flip=?flip,
                 "semantic graphics event coverage (legacy binding retained; submission-time sample)");
         }
     });

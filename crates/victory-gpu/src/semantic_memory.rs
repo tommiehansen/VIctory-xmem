@@ -201,6 +201,11 @@ impl Registry {
         self.invalidate_allocations(span);
     }
 
+    pub(crate) fn legacy_gpu_write(&mut self,span:Span) {
+        self.graphics.legacy_gpu_write(span);
+        self.invalidate_allocations(span);
+    }
+
     fn invalidate_allocations(&mut self, span: Span) {
         for key in self.overlapping(span) { self.make_legacy(key); }
     }

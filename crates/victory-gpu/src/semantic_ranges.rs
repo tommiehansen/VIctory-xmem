@@ -61,22 +61,27 @@ impl Copies {
         if next.at >= next.end || next.offset.checked_add(next.end-next.at).is_none() {
             return false;
         }
-        let start = self.0.range(..=next.at).next_back()
-            .filter(|(_,r)| r.end > next.at).map_or(next.at, |(&k,_)| k);
-        let keys: Vec<_> = self.0.range(start..next.end).map(|(&k,_)| k).collect();
+        self.remove(next.at,next.end);
+        self.0.insert(next.at,next);
+        true
+    }
+
+    pub(crate) fn remove(&mut self,from:usize,to:usize) {
+        if from>=to {return;}
+        let start = self.0.range(..=from).next_back()
+            .filter(|(_,r)| r.end > from).map_or(from, |(&k,_)| k);
+        let keys: Vec<_> = self.0.range(start..to).map(|(&k,_)| k).collect();
         for key in keys {
             let old = self.0.remove(&key).expect("existing range");
-            if old.at < next.at {
-                self.0.insert(old.at, CopyRange { end: next.at, ..old });
+            if old.at < from {
+                self.0.insert(old.at, CopyRange { end: from, ..old });
             }
-            if old.end > next.end {
-                self.0.insert(next.end, CopyRange {
-                    at: next.end, offset: old.offset + (next.end-old.at), ..old
+            if old.end > to {
+                self.0.insert(to, CopyRange {
+                    at: to, offset: old.offset + (to-old.at), ..old
                 });
             }
         }
-        self.0.insert(next.at,next);
-        true
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item=&CopyRange> { self.0.values() }
@@ -164,6 +169,19 @@ mod tests {
         assert!(copies.insert(CopyRange{at:at+10,end:at+20,source:1,offset:0}));
         assert_eq!(copies.iter().last().unwrap().offset,1044);
     }
+    #[test]
+    fn remove_preserves_unaffected_byte_sources() {
+        let mut c=Copies::default();
+        assert!(c.insert(CopyRange{at:10,end:50,source:3,offset:7}));
+        c.remove(20,30);
+        assert_eq!(c.iter().copied().collect::<Vec<_>>(),[
+            CopyRange{at:10,end:20,source:3,offset:7},
+            CopyRange{at:30,end:50,source:3,offset:27},
+        ]);
+        c.remove(0,100);
+        assert_eq!(c.iter().count(),0);
+    }
+
     #[test]
     fn invalid_copy_does_not_change_previous_ranges() {
         let mut copies=Copies::default();

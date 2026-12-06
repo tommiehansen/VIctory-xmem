@@ -1110,7 +1110,7 @@ impl Shadow {
         if self.fed { crate::host::semantic_feed::gpu_write(address as usize,len as usize); list.keep(&self.buffer); return; }
         // Recording a possible GPU write revokes CPU-final admission; it is not submitted ownership.
         if crate::semantic_observer::active() {
-            crate::semantic_observer::invalidated(address as usize, len.min(self.left(address)) as usize);
+            crate::semantic_observer::legacy_gpu_write(address as usize, len.min(self.left(address)) as usize);
         }
         if self.place.is_some() {
             let len = len.min(self.left(address));
