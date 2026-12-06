@@ -653,12 +653,14 @@ fn decode_title_quant24_vb(
     let use_simd = !quant24_bench::FORCE_SCALAR.with(|v| v.get());
     #[cfg(not(test))]
     let use_simd = true;
-    let (first_pos,classes)=if let Some(result)=use_simd.then(||quant24_cpu::decode(
-        &vb,vcount as usize,actual_stride as usize,bias,scale,swizzle,stage
-    )).flatten() {
-        #[cfg(test)]
-        quant24_bench::SIMD_JOBS.fetch_add(1,Ordering::Relaxed);
-        result
+    let (first_pos,classes)=if use_simd {
+        if let Some(result)=quant24_cpu::decode(&vb,vcount as usize,actual_stride as usize,bias,scale,swizzle,stage) {
+            #[cfg(test)]
+            quant24_bench::SIMD_JOBS.fetch_add(1,Ordering::Relaxed);
+            result
+        } else {
+            quant24_cpu::scalar(&vb,vcount as usize,actual_stride as usize,bias,scale,swizzle,stage)
+        }
     } else {
         let mut first_pos = [0.0f32; 3];
         let mut classes = [0u64; 5];

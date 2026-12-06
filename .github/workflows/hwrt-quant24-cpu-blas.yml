@@ -25,6 +25,8 @@ jobs:
       VICTORY_BVH_BUILDER: "1"
       VICTORY_HW_RT_QUANT24_GPU: "0"
       VICTORY_QUANT24_REQUIRE_DXR: "1"
+      VICTORY_QUANT24_MASKED_EMPTY_TLAS: "1"
+      VICTORY_HW_RT_DEMOTE: "0"
       VICTORY_QUANT24_REFITS: ${{ matrix.refits }}
       VICTORY_QUANT24_SPLIT_ORACLE: ${{ matrix.split }}
     steps:
