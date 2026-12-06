@@ -4227,8 +4227,11 @@ impl Host {
     }
 
     /// The plan's submission has run: its list is free for the next plan.
-    fn card_done(&self, plan: CardPlan) {
+    fn card_done(&self, plan: CardPlan,required:u64,completed:u64) {
         if let Some(events) = plan.events {
+            if !crate::semantic_heap::fence_complete(required,completed) {
+                fail(format_args!("semantic staging retirement without a completed consumer fence"));
+            }
             // SAFETY: card_done is called only after this flight's consumer
             // fence finished, just as for the normal send pool below.
             unsafe { events.finished() };
@@ -4285,13 +4288,18 @@ impl Host {
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
+                    let semantic=semantic_feed::admitted() || flight.card.as_ref().is_some_and(|p|p.events.is_some());
+                    let completed=if semantic {unsafe {self.fence.GetCompletedValue()}}else{0};
+                    if semantic && !crate::semantic_heap::fence_complete(flight.fence,completed) {
+                        fail(format_args!("semantic flight cannot land before its actual fence"));
+                    }
                     last = flight.number;
                     placed_landed(last);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
-                        self.card_done(card);
+                        self.card_done(card,flight.fence,completed);
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
@@ -4879,9 +4887,12 @@ impl Host {
             }
         }
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        let completed=unsafe {self.fence.GetCompletedValue()};
+        if (semantic_feed::admitted() || card.as_ref().is_some_and(|p|p.events.is_some()))
+            && !crate::semantic_heap::fence_complete(*submitted,completed) {
+            fail(format_args!("semantic synchronous submission fence did not complete"));
+        }
+        preludes_sent(pooled,*submitted,completed);
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -4935,7 +4946,7 @@ impl Host {
         submitting(3, runs.len());
         stage.next("submit: telling the title");
         if let Some(card) = card {
-            self.card_done(card);
+            self.card_done(card,*submitted,completed);
         }
         // Nothing of this submission goes back to the title: no value
         // written when it is done. The wait for such a one is only for

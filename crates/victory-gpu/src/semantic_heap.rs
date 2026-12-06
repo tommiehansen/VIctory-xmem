@@ -7,6 +7,11 @@
 use crate::semantic_ranges::{joined, outside, Copies, CopyRange};
 use crate::semantic_memory::Span;
 
+// D3D12's removed-device sentinel is not a completed fence.
+pub(crate) fn fence_complete(required:u64,completed:u64)->bool {
+    required!=0 && completed!=u64::MAX && completed>=required
+}
+
 const MAX_PENDING: usize = 512 << 20;
 const MAX_EVENTS: usize = 262_144;
 const AUDIT_BYTES:usize=64<<20;
@@ -374,6 +379,16 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn fence_retirement_rejects_unsignalled_incomplete_and_removed_device() {
+        assert!(!fence_complete(0,0));
+        assert!(!fence_complete(0,10));
+        assert!(!fence_complete(4,3));
+        assert!(!fence_complete(4,u64::MAX));
+        assert!(fence_complete(4,4));
+        assert!(fence_complete(4,5));
     }
 
     #[test]

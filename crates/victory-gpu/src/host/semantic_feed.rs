@@ -82,6 +82,8 @@ pub(crate) fn reject_legacy_overlap(start:u64,len:u64) {
     }
 }
 
+pub(crate) fn admitted()->bool {REPLICA.get().is_some()}
+
 pub(crate) fn diagnostic()->bool {
     REPLICA.get().is_some_and(|r|r.diagnostic)
 }
@@ -190,8 +192,9 @@ fn dr15_graphics_replica_warp_exact() {
         assert!(!data.is_null());
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
+        let completed=fence.GetCompletedValue();
+        host.card_done(init,1,completed);host.card_done(first,1,completed);host.card_done(second,1,completed);
     }
-    host.card_done(init);host.card_done(first);host.card_done(second);
     // Independent check must find the late write; it may never repair it.
     assert!(!events::check_graphics(span));
     assert!(!events::graphics_current(&replica.proof));

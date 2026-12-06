@@ -802,7 +802,8 @@ fn dr15_event_upload_warp_exact() {
         assert!(!data.is_null());
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
-        host.card_done(first); host.card_done(second);
+        let completed=fence.GetCompletedValue();
+        host.card_done(first,1,completed); host.card_done(second,1,completed);
         bad.finished(); allocation_failure.finished(); invalid_exclusion.finished();
     }
     println!("DR15_EVENT_UPLOAD_WARP_EXACT bytes={N} excluded=1024");
