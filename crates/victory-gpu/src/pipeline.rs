@@ -567,16 +567,20 @@ fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
         if dynamic.iter().any(|u|native.root_indexed_views.get(u.dword as usize)
             .is_none_or(|v|v.table_slot!=u.slot||v.shift!=5)){return None;}
         let specialized = |slot| words.iter().any(|&(s, _)| s == slot);
-        // A whole table group must be covered: never retain the old shader
-        // lookup chain for that group or remove unrelated descriptor work.
-        if baseline.used.iter().any(|u| u.root == RootType::Table && specialized(u.slot)
-            && (!matches!(u.kind, ResourceType::Srv | ResourceType::Cbv)
-                || !words.contains(&(u.slot, u.table_offset_dwords))))
-            || native.root_indexed_views.iter().any(|v| specialized(v.table_slot))
-            || native.user_data.iter().any(|u| u.root == RootType::Table && specialized(u.slot))
-        { return None; }
-        let remaining: Vec<_> = baseline.used.iter().copied()
-            .filter(|u| u.root != RootType::Table || !specialized(u.slot)).collect();
+        let removable=|slot|specialized(slot)
+            && !baseline.used.iter().any(|u|u.root==RootType::Table&&u.slot==slot
+                && (!matches!(u.kind,ResourceType::Srv|ResourceType::Cbv)
+                    || !words.contains(&(slot,u.table_offset_dwords))))
+            && !native.root_indexed_views.iter().any(|v|v.table_slot==slot)
+            && !native.user_data.iter().any(|u|u.root==RootType::Table&&u.slot==slot);
+        // Partial specialization still removes proven shader loads. Keep
+        // the complete original group scan for unrelated SRVs/UAVs and
+        // indexed views; never delete individual mixed-table entries.
+        static MIXED:OnceLock<bool>=OnceLock::new();
+        let mixed=*MIXED.get_or_init(||std::env::var("VICTORY_NATIVE_MIXED_TABLES").as_deref()==Ok("1"));
+        if !mixed&&words.iter().any(|&(slot,_)|!removable(slot)){return None;}
+        let remaining:Vec<_>=baseline.used.iter().copied()
+            .filter(|u|u.root!=RootType::Table||!removable(u.slot)).collect();
         let tables = crate::draw::TablePlan::new(&remaining, &native.root_indexed_views);
         let translated = Translated {
             host: native, threads: baseline.threads, used: baseline.used.clone(), tables,
