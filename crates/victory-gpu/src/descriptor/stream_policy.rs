@@ -222,6 +222,10 @@ pub(crate) fn admit_stream_pass(stats: &StreamQueueStats, room: bool) -> bool {
 pub(crate) fn texture_stream_micros(interval_us: u64, due_pending: usize, room: bool) -> u64 {
     if !room {
         1_000
+    } else if due_pending >= BACKLOG_THRESHOLD / 2 && interval_us >= 25_000 {
+        // A slower present interval permits bounded catch-up without raising
+        // the 60 FPS frame budget or overriding pressure/overdue fallback.
+        6_500
     } else if due_pending >= BACKLOG_THRESHOLD && interval_us != 0 {
         5_000
     } else if due_pending >= BACKLOG_THRESHOLD / 2 && interval_us != 0 {
@@ -950,7 +954,9 @@ mod tests {
         assert_eq!(texture_stream_micros(0, 4096, true), 3_000);
         assert_eq!(texture_stream_micros(16_667, 2048, true), 5_000);
         assert_eq!(texture_stream_micros(16_667, 12, true), 3_000);
-        assert_eq!(texture_stream_micros(36_000, 2048, true), 5_000);
+        assert_eq!(texture_stream_micros(36_000, 2048, true), 6_500);
+        assert_eq!(texture_stream_micros(33_333, 512, true), 6_500);
+        assert_eq!(texture_stream_micros(16_667, 512, true), 4_000);
         assert_eq!(texture_stream_micros(36_000, 12, true), 2_000);
         assert_eq!(texture_stream_micros(16_667, 2048, false), 1_000);
         assert_eq!(texture_stream_spent(50, (50, 3999), 4000), Some(3999));
