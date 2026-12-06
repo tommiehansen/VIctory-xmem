@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+from pathlib import Path
 from collections import defaultdict
 
 UPSTREAM = "lobomfz/VIctory-xmem"
@@ -26,6 +27,11 @@ EXCLUDED_GENERIC = {
 	670: "WARP parity and matched AMD shader ISA established; fixed-function depth behavior and physical benefit require AMD execution.",
 	672: "Exact direct/guest/thin duplicate-wait activation at pinned head; measure actual recording overhead and physical compute barrier cost, not generic CPU substitution.",
 }
+DR12_PENDING = ("resource abi", "resource_abi", "gpu memory architecture", "gpu_memory_architecture", "render graph", "render_graph", "semantic gpu memory", "semantic gpu work elimination")
+
+def architecture_route(p):
+	return any(name in p["title"].lower() for name in DR12_PENDING)
+
 NATIVE = {356: "windows-latest", 352: "ubuntu-latest", 381: "windows-latest", 646: "windows-latest", 303: "ubuntu-24.04", 565: "windows-latest", 599: "windows-latest", 663: "windows-latest", 601: "windows-latest", 651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
@@ -61,12 +67,14 @@ def eligible(p):
 		and (p["head"].get("repo") or {}).get("full_name", "").lower() == FORK.lower()
 		and p["base"]["repo"]["full_name"].lower() == UPSTREAM.lower()
 		and p["number"] not in PARKED
-		and (p["number"] in NATIVE or p["number"] in EXCLUDED_GENERIC or title.startswith("perf") or title.startswith(("feat(gpu)", "feat(shader)"))))
+		and (architecture_route(p) or p["number"] in NATIVE or p["number"] in EXCLUDED_GENERIC or title.startswith("perf") or title.startswith(("feat(gpu)", "feat(shader)"))))
 
 
 def routes(p):
 	n = p["number"]
 	title = p["title"].lower()
+	if architecture_route(p):
+		return # independent targeted route required after handover
 	# the private Vulkan path already failed software timing; native here
 	# means the targeted capability/exactness fixture, not physical AMD.
 	if n not in (303, 565, 599, 653) and n not in EXCLUDED_GENERIC:
@@ -123,6 +131,32 @@ def plan(prs, history, limit):
 	return [r[-1] for r in rows[:limit]], len(rows)
 
 
+def coverage_audit(prs, history):
+	"""Route coverage is not performance qualification."""
+	rows=[]
+	for p in sorted(prs,key=lambda p:p["number"]):
+		if p["user"]["login"].lower()!="tommiehansen" or p["state"]!="open" or (p["head"].get("repo") or {}).get("full_name","").lower()!=FORK.lower():
+			continue
+		n,head,base=p["number"],p["head"]["sha"],p["base"]["sha"]
+		if n in PARKED:
+			state,note="parked","Previously recorded negative/blocked mechanism."
+		elif architecture_route(p):
+			state,note="missing_targeted_dr12_route","Register independent production benchmark after explicit handover."
+		elif not eligible(p):
+			state,note="nonperformance_or_unclassified","Review actual changed production path; no generic benchmark assumption."
+		elif n in EXCLUDED_GENERIC:
+			state,note="targeted_gate_open",EXCLUDED_GENERIC[n]
+		else:
+			state,note="route_evidence_only","Route result requires independent scope and net-benefit review."
+		routes_seen=[]
+		for mode,_ in routes(p) if eligible(p) else ():
+			key=route_key(n,head,base,mode)
+			attempts=history.get((n,mode,key),[])
+			routes_seen.append(dict(mode=mode,key=key,qualified_route_runs=[r for r,status in attempts if status=="success"]))
+		rows.append(dict(pr=n,title=p["title"],head=head,base=base,state=state,note=note,routes=routes_seen))
+	return rows
+
+
 def main():
 	p = argparse.ArgumentParser()
 	p.add_argument("--limit", type=int, default=8)
@@ -150,6 +184,9 @@ def main():
 				if key := proof_identity(artifact["name"]):
 					history[key].append((run["id"], "success"))
 	rows, pending = plan(prs, history, a.limit)
+	audit=coverage_audit(prs,history)
+	Path("coverage-audit.json").write_text(json.dumps(audit,indent=2)+"\n")
+	print(f"coverage audit: {len(audit)} authored open PRs; targeted/missing gates are not qualified")
 	matrix = json.dumps({"include": rows}, separators=(",", ":"))
 	print(f"eligible pending routes: {pending}; selected: {len(rows)}")
 	print(matrix)
@@ -164,6 +201,11 @@ def main():
 		for p in sorted(prs, key=lambda x: x["number"]):
 			if eligible(p) and p["number"] in EXCLUDED_GENERIC:
 				out.write(f"- #{p['number']} `{p['head']['sha']}`: {EXCLUDED_GENERIC[p['number']]}\n")
+		out.write("\n### All authored open PR route audit (not a profitability verdict)\n\n")
+		out.write("| PR | Head | State | Routes |\n|---|---|---|---|\n")
+		for item in audit:
+			route_note=", ".join(r["mode"]+":"+str(len(r["qualified_route_runs"])) for r in item["routes"]) or "none"
+			out.write(f"| #{item['pr']} | {item['head']} | {item['state']} | {route_note} |\n")
 		out.write("\nParked unchanged mechanisms: " + ", ".join(f"#{n}" for n in sorted(PARKED)) + "\n")
 
 

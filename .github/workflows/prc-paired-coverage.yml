@@ -27,6 +27,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python tools/benchmark-suite/portable-gpu/continuous_pr.py --limit 8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: authored-pr-coverage-audit
+          path: coverage-audit.json
+          if-no-files-found: error
   compare:
     needs: discover
     if: needs.discover.outputs.count != '0'
@@ -358,3 +363,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-benchmark-suite --lib native_xmem_mapping_paths_select_mapping_without_claiming_activation
       - run: python tools/benchmark-suite/portable-gpu/test_continuous_pr.py
+      - run: python tools/benchmark-suite/portable-gpu/test_dr12_qualification.py

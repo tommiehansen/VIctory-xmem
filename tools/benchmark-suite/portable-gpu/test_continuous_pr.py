@@ -1,5 +1,5 @@
 import unittest
-from continuous_pr import plan, route_key, job_identity, proof_identity, LEGACY_VERIFIED, FORK, UPSTREAM
+from continuous_pr import coverage_audit, plan, route_key, job_identity, proof_identity, LEGACY_VERIFIED, FORK, UPSTREAM
 
 
 def pr(n, head="a", base="b", title="perf(gpu): test"):
@@ -78,6 +78,16 @@ class Discovery(unittest.TestCase):
 		self.assertEqual(plan([p],history,8)[1],0)
 		p["base"]["sha"]="c"*40
 		self.assertEqual(plan([p],history,8)[1],1)
+
+	def test_architecture_routes_not_generic(self):
+		p=pr(777,title="perf(gpu): hardware-native resource ABI")
+		self.assertEqual(plan([p],{},8)[1],0)
+		self.assertEqual(coverage_audit([p],{})[0]["state"],"missing_targeted_dr12_route")
+
+	def test_full_audit_separate_from_dedup(self):
+		rows=coverage_audit([pr(402),pr(672),pr(217),pr(999,title="fix: a fix")],{})
+		self.assertEqual(len(rows),4)
+		self.assertEqual({r["pr"]:r["state"] for r in rows},{402:"parked",672:"targeted_gate_open",217:"route_evidence_only",999:"nonperformance_or_unclassified"})
 
 	def test_foreign_pr_never_executes(self):
 		p=pr(655);p["user"]["login"]="someone-else"
