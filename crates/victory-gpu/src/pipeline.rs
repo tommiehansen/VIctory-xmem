@@ -544,7 +544,14 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
     }
     shader.native_raw.get_or_init(|| {
         let baseline = shader.translated()?;
-        let native = victory_shader::emit::translate_native_resource(&shader.container).ok()??;
+        // Until the native binder is qualified for lifted ray queries, preserve
+        // the original RT pipeline and use native resources only on non-RT passes.
+        if baseline.ray_queries.found()!=0 || !baseline.ray_queries.tlas_srvs.is_empty(){return None;}
+        let _=victory_shader::emit::take_ray_queries();
+        let native_result=victory_shader::emit::translate_native_resource(&shader.container);
+        let ray_queries=victory_shader::emit::take_ray_queries();
+        let native=native_result.ok()??;
+        if ray_queries!=baseline.ray_queries{return None;}
         let words: Vec<_> = native.user_data.iter()
             .filter(|u| u.root == RootType::Other(USER_NATIVE_RAW_SRV))
             .map(|u| (u.slot, u.dword)).collect();
@@ -570,6 +577,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
         let translated = Translated {
             host: native, threads: baseline.threads, used: baseline.used.clone(), tables,
             stores: baseline.stores, stores_by_address: baseline.stores_by_address,
+            ray_queries,
         };
         let mut key = blake3::Hasher::new();
         key.update(b"native-resource-v3");
