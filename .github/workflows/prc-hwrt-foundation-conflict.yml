@@ -1,0 +1,21 @@
+name: PRC isolated HWRT foundation conflict qualification
+on:
+  push:
+    branches: [prc/dr14-hwrt-foundation-conflict-20261206]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          cargo check --locked --workspace --all-targets
+          cargo test --locked -p victory-shader --lib rayquery_tests -- --nocapture --test-threads=1 --skip a_ray_query_program_validates_and_makes_a_pipeline_on_warp
+          cargo test --locked -p victory-shader --lib sat_under_atoms_and_implies_atom_handle_deep_diamonds -- --nocapture
+          cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1
