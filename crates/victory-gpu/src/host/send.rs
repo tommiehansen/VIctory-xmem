@@ -700,7 +700,14 @@ impl EventBatch {
 
 /// A detached batch plus the exact persistent destination and exclusion
 /// snapshot. No title pointers or mutable staging survive detachment.
-enum EventData { Direct(EventBatch), Packed(Own,(u64,u64)) }
+// A semantic upload has exactly one destination; no vector of per-copy
+// plans is needed. Retain the same shared send-pool memory and recorder.
+enum EventData { Direct(EventBatch), Packed(Memory,Copy,(u64,u64)) }
+
+// Larp a02f9164 heapfeed queues native contiguous copies, not word pairs.
+// Try a bounded direct batch before paying for scatter encoding and dispatch.
+// This is a conservative candidate crossover, not a measured hardware limit.
+const DIRECT_EVENT_RUNS:usize=16;
 
 pub(super) struct EventUpload {
     data: EventData,
@@ -739,12 +746,11 @@ impl EventUpload {
             multiple=crate::semantic_ranges::final_ranges(ranges)?;
             &multiple
         };
-        // One contiguous run needs just one native copy. Scatter would
-        // double its staging bytes and set a compute root, PSO and dispatch.
-        // Keep the batched dispatch for multiple short runs.
-        let scatter=final_ranges.len()>1 && final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
+        // A bounded batch of native copies needs no pair encoding or
+        // compute dispatch. Retain scatter for highly fragmented batches.
+        let scatter=final_ranges.len()>DIRECT_EVENT_RUNS && final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
         let short_run=|r:&EventRange|scatter && short(r.at,r.end-r.at);
-        let mut at=0u64;let mut runs=Vec::new();let mut words=0u32;
+        let mut at=0u64;let mut runs=Vec::with_capacity(if scatter {0}else{final_ranges.len()});let mut words=0u32;
         let mut logical=0u64;let mut ranges=0u64;
         for r in final_ranges.iter() {
             let len=r.end-r.at;logical+=len as u64;ranges+=1;
@@ -779,8 +785,7 @@ impl EventUpload {
         STATS[1].fetch_add(runs.len() as u64,Ordering::Relaxed);
         STATS[2].fetch_add(u64::from(words),Ordering::Relaxed);
         STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
-        let own=Own{memory,copies:vec![Copy{runs,pairs}]};
-        Some(Self{data:EventData::Packed(own,(logical,ranges)),dest,excluded,proof:Some(proof)})
+        Some(Self{data:EventData::Packed(memory,Copy{runs,pairs},(logical,ranges)),dest,excluded,proof:Some(proof)})
     }
 
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
@@ -789,7 +794,7 @@ impl EventUpload {
     pub(super) fn counts(&self)->(u64,u64) {
         match &self.data {
             EventData::Direct(batch)=>batch.copies.iter().fold((0,0),|(bytes,runs),r|(bytes+(r.end-r.at) as u64,runs+1)),
-            EventData::Packed(_,counts)=>*counts,
+            EventData::Packed(_,_,counts)=>*counts,
         }
     }
 
@@ -800,8 +805,8 @@ impl EventUpload {
         if self.proof.as_ref().is_some_and(|p| !crate::semantic_observer::graphics_current(p)) { return false; }
         match &self.data {
             EventData::Direct(batch)=>unsafe {batch.record(list,&self.dest,&self.excluded)},
-            EventData::Packed(own,_)=>{
-                unsafe {record_copies(host,list,&own.memory.buffer,std::iter::once((&self.dest,&own.copies[0])));}
+            EventData::Packed(memory,copy,_)=>{
+                unsafe {record_copies(host,list,&memory.buffer,std::iter::once((&self.dest,copy)));}
                 true
             }
         }
@@ -812,7 +817,7 @@ impl EventUpload {
     pub(super) unsafe fn finished(self) {
         match self.data {
             EventData::Direct(batch)=>unsafe{batch.finished()},
-            EventData::Packed(own,_)=>give_back(own.memory()),
+            EventData::Packed(memory,_,_)=>give_back(memory),
         }
     }
 }
