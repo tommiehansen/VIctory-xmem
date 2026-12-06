@@ -68,10 +68,12 @@ jobs:
         with:
           path: |
             dxil-build/dxil-spirv
+            dxil-build/libdxil-spirv-c-shared.so*
+            dxil-build/**/libdxil-spirv-c-shared.so*
             mesa-build/src/amd/vulkan/libvulkan_radeon.so
             mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so
             compiler-provenance/
-          key: aco-fedora44-fec8830-b540c8a-${{ steps.compiler-env.outputs.rpm_hash }}-${{ hashFiles('patches/vkd3d.dxil-spirv.patch', 'tools/offline-aco/derive-gfx1200.py') }}
+          key: aco-v2-fedora44-fec8830-b540c8a-${{ steps.compiler-env.outputs.rpm_hash }}-${{ hashFiles('patches/vkd3d.dxil-spirv.patch', 'tools/offline-aco/derive-gfx1200.py') }}
       - name: Build exact XMEM dxil-spirv revision
         if: steps.compiler-cache.outputs.cache-hit != 'true'
         run: |
@@ -97,6 +99,8 @@ jobs:
         with:
           path: |
             dxil-build/dxil-spirv
+            dxil-build/libdxil-spirv-c-shared.so*
+            dxil-build/**/libdxil-spirv-c-shared.so*
             mesa-build/src/amd/vulkan/libvulkan_radeon.so
             mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so
             compiler-provenance/
@@ -105,6 +109,11 @@ jobs:
         run: |
           test "$(cat compiler-provenance/mesa-revision.txt)" = fec8830e9c94b1d67f3d8469467d5529fb2978cd
           cp compiler-provenance/* offline-export/
+          libdir="$(dirname "$(find dxil-build -name 'libdxil-spirv-c-shared.so.2' -print -quit)")"
+          test -e "$libdir/libdxil-spirv-c-shared.so.2"
+          echo "LD_LIBRARY_PATH=$PWD/$libdir" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$PWD/$libdir" ldd dxil-build/dxil-spirv | tee offline-export/dxil-ldd.txt
+          ! grep -q 'not found' offline-export/dxil-ldd.txt
           for binary in dxil-build/dxil-spirv mesa-build/src/amd/vulkan/libvulkan_radeon.so mesa-build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so; do
             test -s "$binary"
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
