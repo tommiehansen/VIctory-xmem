@@ -6575,7 +6575,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(upload) => {
-                    if batch.texture_due(&upload.staging) {
+                    if !upload.skip_owned_refresh() && batch.texture_due(&upload.staging) {
                         batch.due.push(upload.staging.clone());
                     }
                     textures.push(upload.clone());
@@ -6921,7 +6921,7 @@ fn list_front(steps: &[Step]) -> ListFront {
             Some((key, *from, *from + *len))
         }
         Step::Texture(upload) => {
-            staged.push(upload.staging.clone());
+            if !upload.skip_owned_refresh(){staged.push(upload.staging.clone());}
             None
         }
         _ => None,
@@ -7125,7 +7125,7 @@ impl Batch {
                         touches.push((key, *at, *at + *len));
                     }
                     Step::Texture(upload) => {
-                        if self.texture_due(&upload.staging) {
+                        if !upload.skip_owned_refresh() && self.texture_due(&upload.staging) {
                             due.push(upload.staging.clone());
                         }
                     }

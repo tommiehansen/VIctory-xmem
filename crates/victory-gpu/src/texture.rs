@@ -1387,6 +1387,16 @@ impl GpuWritten {
             .fetch_or(written, std::sync::atomic::Ordering::Relaxed);
     }
 
+    // Require complete representable coverage, never recorded-only bits
+    // or an out-of-range/truncated array. The submitted mask is monotonic
+    // and belongs to this retained host texture generation.
+    fn fully_submitted(&self,first:u32,count:usize)->bool{
+        count!=0&&count<=64&&self.all()!=0
+            && usize::try_from(first).ok().and_then(|n|n.checked_add(count))
+                .is_some_and(|end|end<=(self.levels*self.layers) as usize)
+            && self.submitted_of(first,count)==low_bits(count)
+    }
+
     /// Of the `count` subresources from `first` on, those that copies and
     /// resolves of submitted lists wrote: a bit each, the first one's bit 0.
     fn submitted_of(&self, first: u32, count: usize) -> u64 {
@@ -1482,6 +1492,17 @@ impl PreludeUpload {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
+    }
+
+    /// The existing finish_refresh path will discard this entire upload
+    /// regardless of title bytes. Do not schedule the corresponding
+    /// read/watch/hash/detile work. Keep the staging claim untouched.
+    pub(crate) fn skip_owned_refresh(&self)->bool{
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ON.get_or_init(||std::env::var("VICTORY_TEXTURE_GPU_OWNER_SKIP").as_deref()==Ok("1"))
+            && self.staging.serial==self.copy.serial
+            && self.copy.gpu_written.fully_submitted(
+                self.staging.first-self.staging.level0,self.staging.footprints.len())
     }
 
     /// Called on the submitting thread after `self.staging.refresh()` has
@@ -2784,6 +2805,26 @@ mod gpu_written_tests {
             MipLevels: levels,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn full_gpu_ownership_requires_submitted_generation_and_exact_range(){
+        let a=texture(9,1);
+        let b=texture(9,1);
+        let recorded=a.record(None);
+        assert!(!a.fully_submitted(0,9));
+        a.submit(recorded&!1);
+        assert!(!a.fully_submitted(0,9));
+        assert!(a.fully_submitted(1,8));
+        a.submit(1);
+        assert!(a.fully_submitted(0,9));
+        assert!(!a.fully_submitted(0,0));
+        assert!(!a.fully_submitted(1,9));
+        assert!(!b.fully_submitted(0,9));
+        let wide=texture(16,8);
+        wide.submit(u64::MAX);
+        assert!(!wide.fully_submitted(0,64));
+        assert!(!wide.fully_submitted(0,128));
     }
 
     /// The baked decoration (256x256, nine levels): a draw list asks for
