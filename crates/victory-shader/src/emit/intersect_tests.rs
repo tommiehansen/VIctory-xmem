@@ -326,7 +326,8 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     }
     // A wide node starting in the final 64 bytes of a directory page.
     // The second half must still use the full independent lookup.
-    s.words.resize(0x10000/4-16,0);
+    // The title-memory fixtures start their nodes at BASE + NODES = ...8000.
+    s.words.resize(0x8000/4-16,0);
     box_nodes.push((s.add(nodes::box32(ids,lined),32),5));
     // Random boxes.
     for n in 0..6 {

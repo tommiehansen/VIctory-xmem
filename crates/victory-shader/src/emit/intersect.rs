@@ -508,6 +508,7 @@ impl<'a> Lower<'a> {
                     self.s.m.set_phi(valid,vec![(yes,head),(other_mapped,end)]);
                     (s,at,valid)
                 }else{self.bvh_memory_slot(next_low,next_high,None)};
+                self.page_there=Some(mapped);
                 let handle=self.bvh_slot_handle(slot);
                 NodeAt::Memory{handle,byte,low:next_low,high:next_high,mapped,slot}
             }
