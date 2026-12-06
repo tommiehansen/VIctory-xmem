@@ -1,0 +1,16 @@
+name: PR minimal direct texture region placement
+on:
+  push:
+    branches: ['prc/dr14-direct-texture-minimal-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib direct_readback_region_requires_complete_footprint -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib direct_texture_array_plane0_bounds -- --nocapture

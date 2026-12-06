@@ -346,6 +346,60 @@ impl HostList {
     /// neither a readback allocation nor a CPU landing copy. Keep the
     /// exact mapped generation and publish its writes using the normal
     /// placed-buffer flight/fence path.
+    pub(crate) fn direct_texture_source_enabled(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1"))
+    }
+
+    /// Use a retained placed buffer directly as a texture-copy source.
+    /// The caller admits a whole copy or an exact color region of a
+    /// private committed target, with no intervening uploads or writes.
+    pub(crate) fn direct_texture_source(
+        &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
+        guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
+        private_target:bool, dst:[u32;3], source_box:Option<[u32;6]>,
+    ) -> Option<(ID3D12Resource, u64)> {
+        if !self.direct_texture_source_enabled() { return None; }
+        let host = host()?;
+        let desc = unsafe { target.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
+            || !direct_texture_plane0_subresource(desc.MipLevels, desc.DepthOrArraySize, sub)
+            || !crate::um::placeable(src, len) || self.deferred().cpu_landing()
+        { return None; }
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0;
+        let mut row = 0;
+        let mut total = 0;
+        // Derive the region only after real placement/landing admission.
+        // Reuse the target description already queried for the whole path.
+        let region=if private_target {guest.direct_region_desc(&desc,sub,dst,source_box)} else {None};
+        if region.is_none()&&(source_box.is_some()||dst!=[0,0,0]){return None;}
+        let (source_desc,source_sub)=region.map_or((desc,sub),|source|(source,0));
+        unsafe {
+            host.device.GetCopyableFootprints(&source_desc, source_sub, 1, 0, Some(&mut footprint),
+                Some(&mut rows), Some(&mut row), Some(&mut total));
+        }
+        if !guest.exact_host_copy(&footprint.Footprint)
+            || !direct_pitched_source_span(row, rows, footprint.Footprint.RowPitch, len, total)
+        { return None; }
+        let from = crate::shadow::find(src, len).filter(|s| s.in_place())?;
+        let offset = from.offset(src);
+        if !direct_source_span(src, len, offset, from.width(), target_span) { return None; }
+        // Keep the exact resource and opened heap until the list retires.
+        from.refresh(self, src, len);
+        unsafe { wait_for_all(host, &self.list) };
+        Some((from.buffer.clone(), offset))
+    }
+
+    /// The direct source stays live until the actual texture copy, not an
+    /// earlier staging snapshot; order later writers after its final read.
+    pub(crate) fn finish_direct_texture_source(&self, len: u64) {
+        let host = host().expect("direct texture source requires the host");
+        unsafe { wait_for_all(host, &self.list) };
+        DIRECT_SOURCE[0].fetch_add(1, Ordering::Relaxed);
+        DIRECT_SOURCE[1].fetch_add(len, Ordering::Relaxed);
+    }
+
     pub(crate) fn texture_to_placed(
         &self, dst:usize, len:u64, texture:&ID3D12Resource, sub:u32,
         guest:&crate::resource::PlacedFootprint,
@@ -465,6 +519,16 @@ fn direct_source_span(src: u64, len: u64, offset: u64, width: u64, target: (u64,
 // A texture upload reads only the texels of each row. Padding need not
 // be materialized in a second buffer. The exact native extent still has
 // to fit, including every inter-row gap. Do not apply this to readbacks.
+
+fn direct_pitched_source_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
+    let pitch=u64::from(pitch);
+    if row==0 || rows==0 || row>pitch || !pitch.is_multiple_of(256) {return false;}
+    pitch.checked_mul(u64::from(rows-1)).and_then(|n|n.checked_add(row))==Some(len)
+        &&total==len
+}
+
+
+pub(crate) static DIRECT_SOURCE: [std::sync::atomic::AtomicU64; 2] = [const {std::sync::atomic::AtomicU64::new(0)};2];
 
 fn direct_readback_span(row:u64,rows:u32,pitch:u32,len:u64,total:u64)->bool{
     row!=0&&rows!=0&&row==u64::from(pitch)&&pitch.is_multiple_of(256)
