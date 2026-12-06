@@ -49,7 +49,7 @@ impl At {
     }
     /// The pager's windows: A's base, their size, B's base.
     fn windows(&self) -> (u64, u64, u64) {
-        let g = &self.p;
+        let g = &victory_loader::semantic_pager::PAGER;
         (self.global(g.window_a), self.global(g.window_size), self.global(g.window_b))
     }
     /// `x` moved from window B to window A where it lies in B, as the title's
