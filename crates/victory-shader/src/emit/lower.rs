@@ -370,7 +370,21 @@ fn lower_mode(
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         match lower.run(counted, exits) {
-            Ok(l) => return Ok(l),
+            Ok(l) => {
+                let direct = l.user_data.iter().any(|u| u.root == RootType::Other(super::USER_DIRECT_ROOT_VA));
+                let words = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+                // Conservative worst-case budget: every resource costs two DWORDs.
+                let cost = words as usize + 2 * (l.root_cbvs.len() + l.root_srvs.len() + l.root_uavs.len());
+                if direct && cost > 64 {
+                    return super::DISABLE_DIRECT_ROOT_VA.with(|disable| {
+                        let old = disable.replace(true);
+                        let result = lower_mode(parts, counted, exits, pages, ray_probe, sick, early_depth, loop_probe, fault_tag);
+                        disable.set(old);
+                        result
+                    });
+                }
+                return Ok(l);
+            },
             Err(Stop::Retry(many)) => {
                 let mut progressed = false;
                 for (v, why) in many {
@@ -10478,7 +10492,7 @@ impl<'a> Lower<'a> {
         // A bounded static root CBV can use the actual hardware descriptor
         // with a constant byte offset. The uniform fallback retains the
         // original chunked address and descriptor semantics.
-        if super::native_root_srv()
+        if (super::native_root_srv() || super::direct_root_va())
             && super::shader::records() != 0
             && self.x.native.stage == HwStage::Cs
             && !crate::spill::is_spilled(self.x.native)
@@ -10496,6 +10510,34 @@ impl<'a> Lower<'a> {
             && (*offset as u32).checked_add(count * 4).is_some_and(|end| end <= super::shader::NATIVE_ROOT_SRV_BYTES)
         {
             let slot = rp.slot;
+            if super::direct_root_va() && slot < 32
+                && self.x.native.layout.iter().all(|p| p.slot < 32)
+            {
+                let flag = self.host_word(RootType::Other(super::USER_DIRECT_ROOT_VA), slot, 0);
+                let zero = self.s.m.i32(0);
+                let direct = self.s.m.cmp(self.cur, pred::NE, flag, zero);
+                let yes = self.s.m.new_block();
+                let no = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s.m.terminate(self.cur, Term::CondBr(direct, yes, no));
+                self.cur = yes;
+                let h = self.s.root_srv_handle(super::DIRECT_ROOT_VA_FIRST + slot);
+                let fast = self.raw_dwords(h, addr, count);
+                let fast_end = self.cur;
+                self.s.m.terminate(fast_end, Term::Br(join));
+                self.cur = no;
+                let h = self.root_view(slot, false);
+                let slow = self.raw_dwords(h, addr, count);
+                let slow_end = self.cur;
+                self.s.m.terminate(slow_end, Term::Br(join));
+                self.cur = join;
+                for (k, (a, b)) in fast.into_iter().zip(slow).enumerate() {
+                    let x = self.s.m.phi(join, self.s.m.type_of(a));
+                    self.s.m.set_phi(x, vec![(a, fast_end), (b, slow_end)]);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             // In the prepared ABI the binder selects the actual descriptor
             // and byte base together. Both direct and fallback use the
             // same raw-load sequence; no per-load control flow or phis.

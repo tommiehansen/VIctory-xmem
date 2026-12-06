@@ -675,6 +675,9 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || (victory_shader::emit::DIRECT_ROOT_VA_FIRST..victory_shader::emit::DIRECT_ROOT_VA_END).contains(&slot)
+                                && t.user_data.iter().any(|u| u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_DIRECT_ROOT_VA)
+                                    && u.slot == slot - victory_shader::emit::DIRECT_ROOT_VA_FIRST)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours {
                         // A one-view table: the view's size bounds the

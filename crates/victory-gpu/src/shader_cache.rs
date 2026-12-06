@@ -136,6 +136,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v3");
         }
+        if victory_shader::emit::direct_root_va() {
+            bytes.extend_from_slice(b"direct bounded root GPU VA v1");
+        }
         if victory_shader::emit::native_root_srv() {
             bytes.extend_from_slice(b"native bounded root srv v2 host-selected descriptor and base");
         }

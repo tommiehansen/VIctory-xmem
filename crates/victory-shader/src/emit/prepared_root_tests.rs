@@ -237,3 +237,15 @@ fn native_root_srv_exact() {
         }
     }
 }
+
+#[test]
+fn direct_root_va_production_admission() {
+    use super::{DIRECT_ROOT_VA_FIRST, USER_DIRECT_ROOT_VA};
+    let old = super::TEST_DIRECT_ROOT_VA.replace(Some(true));
+    let s = direct_cbv_shader(true, 0);
+    assert!(s.root_srvs.contains(&(DIRECT_ROOT_VA_FIRST + 2)));
+    assert!(s.user_data.iter().any(|u| u.root == RootType::Other(USER_DIRECT_ROOT_VA) && u.slot == 2));
+    let rejected = direct_cbv_shader(true, 4096);
+    assert!(!rejected.root_srvs.contains(&(DIRECT_ROOT_VA_FIRST + 2)));
+    super::TEST_DIRECT_ROOT_VA.set(old);
+}

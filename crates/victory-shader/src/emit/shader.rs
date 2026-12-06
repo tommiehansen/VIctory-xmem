@@ -111,6 +111,10 @@ pub const USER_ROOT_CHUNK: u32 = 0x10B;
 /// Only proven static CBV loads consume this ABI.
 pub const USER_NATIVE_ROOT_SRV: u32 = 0x10C;
 pub const NATIVE_ROOT_SRV_BYTES: u32 = 4096;
+/// Reserved host SRV registers for bounded, directly bound GPU addresses.
+pub const DIRECT_ROOT_VA_FIRST: u8 = 192;
+pub const DIRECT_ROOT_VA_END: u8 = 224;
+pub const USER_DIRECT_ROOT_VA: u32 = 0x10D;
 
 /// Exact host equivalent of Lower::address_view, including its legacy
 /// 40-bit address mask, overlapping mirror stride and last-slot clamp.

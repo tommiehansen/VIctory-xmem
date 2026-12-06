@@ -148,6 +148,7 @@ pub use shader::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
     USER_MEMORY_CARD, USER_RECORDS,
+    DIRECT_ROOT_VA_FIRST, DIRECT_ROOT_VA_END, USER_DIRECT_ROOT_VA,
     USER_ROOT_ADDRESS, USER_ROOT_CHUNK, USER_NATIVE_ROOT_SRV, NATIVE_ROOT_SRV_BYTES, root_chunk_words, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
@@ -248,6 +249,21 @@ pub fn prepared_root_chunks() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_PREPARED_ROOT_CHUNKS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Use a bounded native buffer subview for statically proven root CBV reads.
+pub fn direct_root_va() -> bool {
+    if DISABLE_DIRECT_ROOT_VA.get() { return false; }
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRECT_ROOT_VA.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_DIRECT_ROOT_VA").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    static DISABLE_DIRECT_ROOT_VA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static TEST_DIRECT_ROOT_VA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Use a bounded native buffer subview for statically proven root CBV reads.

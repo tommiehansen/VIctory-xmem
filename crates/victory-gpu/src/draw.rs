@@ -2186,6 +2186,17 @@ impl State {
             } else {
                 None
             };
+            let mut direct_va = std::collections::BTreeMap::<u8, (u64, bool)>::new();
+            for u in &t.host.user_data {
+                if u.root == RootType::Other(victory_shader::emit::USER_DIRECT_ROOT_VA) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = direct_va.entry(u.slot) {
+                        let Some(binding) = self.direct_root_va_binding(list, compute, u.slot) else {
+                            return false;
+                        };
+                        entry.insert(binding);
+                    }
+                }
+            }
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2202,6 +2213,10 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::{USER_ROOT_ADDRESS, USER_ROOT_CHUNK};
+                        if kind == victory_shader::emit::USER_DIRECT_ROOT_VA {
+                            values[u.index as usize] = u32::from(direct_va.get(&u.slot).is_some_and(|b| b.1));
+                            continue;
+                        }
                         if kind == victory_shader::emit::USER_NATIVE_ROOT_SRV {
                             if victory_shader::emit::prepared_root_chunks() {
                                 let words = match native_binding {
@@ -2302,6 +2317,13 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && (victory_shader::emit::DIRECT_ROOT_VA_FIRST..victory_shader::emit::DIRECT_ROOT_VA_END).contains(&slot)
+                        && let Some(&(gpu, _)) = direct_va.get(&(slot - victory_shader::emit::DIRECT_ROOT_VA_FIRST))
+                    {
+                        // SAFETY: the actual mirror or valid dummy is held by the list.
+                        unsafe { l.SetComputeRootShaderResourceView(param, gpu); }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -2457,6 +2479,28 @@ impl State {
     /// VA offset. The descriptor and resource survive until list retirement.
     /// Any uncertain mapping, side copy or allocation failure uses ACO's
     /// original record-mode chunk path instead.
+    fn direct_root_va_binding(&mut self, list: &HostList, compute: bool, slot: u8) -> Option<(u64, bool)> {
+        let len = u64::from(victory_shader::emit::NATIVE_ROOT_SRV_BYTES);
+        if compute
+            && let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+            && address != 0 && address.is_multiple_of(16)
+            && !crate::um::cpu_ask(address, len, "direct root VA")
+            && self.root_title_address(list, compute, slot, false) == address
+            && let Some((buffer, offset)) = crate::um::mirror_at(address, len)
+            && offset.checked_add(len).is_some_and(|end| end <= unsafe { buffer.GetDesc().Width })
+            && let Some(gpu) = crate::um::gpu_at(address, len)
+            && gpu == unsafe { buffer.GetGPUVirtualAddress() }.checked_add(offset)?
+        {
+            list.keep(&buffer);
+            return Some((gpu, true));
+        }
+        // Root descriptors cannot be null. The branch never accesses this
+        // valid dummy when the original chunk-based path is selected.
+        let (buffer, offset, data) = list.scratch_at(len)?;
+        unsafe { data.write_bytes(0, len as usize); }
+        Some((unsafe { buffer.GetGPUVirtualAddress() }.checked_add(offset)?, false))
+    }
+
     fn native_root_srv(&mut self, list: &HostList, compute: bool, slot: u8) -> u32 {
         use victory_shader::emit::{NATIVE_ROOT_SRV_BYTES, root_chunk_words};
         if !compute || self.tables_gone {
