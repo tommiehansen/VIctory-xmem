@@ -938,6 +938,14 @@ fn prc_wide_page_directory_exact() {
     assert!(TEST_MEMORY.get().is_none());
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (shader, _) = build(true, WHOLE).expect("directory shader");
+    let mode=std::env::var("VICTORY_BVH_REUSE_WIDE_PAGE").unwrap_or_else(|_|"0".into());
+    let block=std::env::var("PRC_ABI_BLOCK").unwrap_or_default();
+    if let Some(dir)=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT") {
+        let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+        let stem=format!("abi-bvh-wide-page-0-{mode}");
+        std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
+        std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+    }
     assert_eq!(shader.root_srvs, vec![SLOT_MEMORY]);
     assert_eq!(shader.root_uavs, vec![SLOT_FAULTS]);
     assert!(shader.root_cbvs.is_empty());
@@ -968,7 +976,7 @@ fn prc_wide_page_directory_exact() {
         let mut directory = vec![0u32; MEMORY_PAGES as usize * 2];
         if missing != 1 { directory[2] = 1; }
         if missing != 2 { directory[4] = 2; }
-        let out = host.dispatch(&root, &pso, &Dispatch {
+        let dispatch = Dispatch {
             roots: vec![(0, Root::Constants(constants.clone())),
                 (1, Root::Uav(4)), (2, Root::View { srv: true, data: directory })],
             views: &[View::Buffer { data: &data, stride: Stride::Raw },
@@ -976,7 +984,11 @@ fn prc_wide_page_directory_exact() {
                 View::RawUavInit(&pages[0]), View::RawUavInit(&pages[1]),
                 View::RawUavInit(&faults)],
             samplers: &[], groups: [1, 1, 1],
-        }).expect("actual directory dispatch");
+        };
+        let warm=host.dispatch(&root,&pso,&dispatch).expect("warm exact directory");
+        let (out,ns)=host.dispatch_measured(&root,&pso,&dispatch,missing==0).expect("actual directory dispatch");
+        assert_eq!(warm,out);
+        if missing==0 { assert!(ns>0); println!("PRC_WIDE_TIMED block={block} mode={mode} gpu_ns={ns} oracle=exact"); }
         assert_eq!(&out[0][8..12], &BEFORE);
         if missing == 0 {
             for (i, case) in batch.iter().enumerate() {
