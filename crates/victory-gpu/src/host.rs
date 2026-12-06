@@ -7298,6 +7298,11 @@ impl Batch {
         planning: crate::timeline::Span,
     ) {
         planning.end();
+        #[cfg(test)]
+        if std::env::var("PRC_UPLOAD_TRACE").as_deref()==Ok("1") {
+            let bytes:usize=spans.iter().map(|(_,a,b)|b-a).sum();
+            println!("PRC_FRONT_PLAN ranges={} requested={bytes}",spans.len());
+        }
         self.front = true;
         for (shadow, from, to) in &spans {
             self.ahead.entry(std::sync::Arc::as_ptr(shadow) as usize)

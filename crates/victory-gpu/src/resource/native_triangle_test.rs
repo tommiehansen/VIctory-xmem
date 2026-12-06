@@ -304,6 +304,8 @@ fn prc_guest_geometry_stream_replay() {
     const PAGE:usize=65536;
     let backend=if physical{"amd"}else{"warp"};
     println!("PRC_GUEST_ADAPTER backend={backend} adapter={adapter:?} driver={} timestamp_hz={frequency}",host.driver());
+    let card_replay=std::env::var("PRC_CARD_REPLAY").as_deref()==Ok("1");
+    assert!(!card_replay || thin);
     for (case,tiles,pages) in [("dense_geometry",32u32,0usize),("world_streaming",8,16)] {
         for block in 0..10 {
             let begin=std::time::Instant::now();
@@ -327,7 +329,25 @@ fn prc_guest_geometry_stream_replay() {
             let mut slot_record=[0u64;16];
             let handle=slot_record.as_mut_ptr() as u64;
             crate::descriptor::create_rtv(null,source,std::ptr::null(),handle);
-            let readback=host.read_back_buffer(IMAGE+32).unwrap();
+            let card=if card_replay && pages!=0 {
+                let initial=host.shared_buffer(4096).unwrap();
+                unsafe{std::ptr::write_bytes(initial.1,0x55,4096);}
+                let list=host.new_list().unwrap();
+                let mut shadows=Vec::new();
+                for (i,ranges) in [vec![(128usize,384usize)],vec![(16,80),(128,384),(512,1024),(1025,1031)]].into_iter().enumerate(){
+                    let shadow=crate::shadow::by_address(0x10000000+(i as u64)*65536,4096).unwrap();
+                    unsafe{list.list.CopyBufferRegion(&shadow.buffer,0,&initial.0,0,4096);}
+                    let mut data=vec![0u8;4096];
+                    for (n,b) in data.iter_mut().enumerate(){*b=(n*17+block+3) as u8;}
+                    let mut expected=vec![0x55u8;4096];
+                    for &(a,b) in &ranges{expected[a..b].copy_from_slice(&data[a..b]);}
+                    shadow.prc_test_card_write(&ranges,&data);
+                    shadows.push((shadow,expected));
+                }
+                list.close();host.execute(&[&list]);
+                Some(shadows)
+            }else{None};
+            let readback=host.read_back_buffer(IMAGE+32+if card.is_some(){8192}else{0}).unwrap();
             let mut queries:Option<ID3D12QueryHeap>=None;
             unsafe {host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:4,NodeMask:0},&mut queries).unwrap();}
             let queries=queries.unwrap();
@@ -371,6 +391,7 @@ fn prc_guest_geometry_stream_replay() {
             slot::<extern "system" fn(This,This,This)>(guest,0x88)(guest,dest,source);
             stamp(3);
             let dest_id=dest as usize;
+            let card_buffers=card.as_ref().map(|shadows|shadows.iter().map(|(s,_)|s.buffer.clone()).collect::<Vec<_>>()).unwrap_or_default();
             let readback_copy=readback.clone();let queries_copy=queries.clone();
             assert!(crate::list::external(guest,Box::new(move |list,_|{
             let dest=dest_id as This;
@@ -382,6 +403,9 @@ fn prc_guest_geometry_stream_replay() {
             unsafe {
                 list.list.CopyTextureRegion(&to,0,0,0,&from,None);
                 list.list.ResolveQueryData(&queries,D3D12_QUERY_TYPE_TIMESTAMP,0,4,&readback,IMAGE);
+                for (i,buffer) in card_buffers.iter().enumerate(){
+                    list.list.CopyBufferRegion(&readback,IMAGE+32+i as u64*4096,buffer,0,4096);
+                }
                 std::mem::ManuallyDrop::drop(&mut from.pResource);std::mem::ManuallyDrop::drop(&mut to.pResource);
             }
             false
@@ -412,7 +436,14 @@ fn prc_guest_geometry_stream_replay() {
                 }}
                 let t=std::slice::from_raw_parts(mapped.cast::<u8>().add(IMAGE as usize).cast::<u64>(),4);
                 assert!(t.windows(2).all(|p|p[1]>=p[0])&&t[3]>t[0],"ordered timestamps");
-                let out=(t[1]-t[0],t[3]-t[2],t[3]-t[0]);readback.Unmap(0,None);
+                let out=(t[1]-t[0],t[3]-t[2],t[3]-t[0]);
+                if let Some(shadows)=&card {
+                    for (i,(_,expected)) in shadows.iter().enumerate(){
+                        assert_eq!(std::slice::from_raw_parts(mapped.cast::<u8>().add(IMAGE as usize+32+i*4096),4096),expected.as_slice(),"actual card prelude bytes including untouched gaps");
+                    }
+                    println!("PRC_CARD_REPLAY_EXACT block={block} resources=2 bytes=8192");
+                }
+                readback.Unmap(0,None);
                 assert_eq!(std::slice::from_raw_parts(src_ptr,pages*PAGE),std::slice::from_raw_parts(dst_ptr,pages*PAGE),"streamed bytes");
                 out
             };

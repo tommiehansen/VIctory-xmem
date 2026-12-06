@@ -2095,6 +2095,17 @@ pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<A
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
+    // Test-only dirty publication through the real carded-shadow queue.
+    pub(crate) fn prc_test_card_write(&self, ranges:&[(usize,usize)], data:&[u8]){
+        assert!(self.card.is_some());
+        assert_eq!(data.len(),self.len as usize);
+        for &(a,b) in ranges {
+            assert!(a<b && b<=data.len());
+            unsafe{std::ptr::copy_nonoverlapping(data.as_ptr().add(a),self.data.add(a),b-a);}
+        }
+        self.card_changed_runs(ranges.iter().copied());
+    }
+
     pub(crate) fn test_gpu_shadow(len:u64)->Option<(Arc<Shadow>,ID3D12Resource)>{
         let host=host()?;
         let (staging,data)=host.shared_buffer(len)?;
