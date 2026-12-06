@@ -374,6 +374,9 @@ pub(crate) fn graphics_outer(span:Span)->Option<Span>{
 #[cfg(windows)]
 pub(crate) fn graphics_legacy(span:Span)->bool{
     if !graphics_production(){return true;}
+    // Only the single admitted heap can alias a legacy shadow from now on.
+    // The persistent replica already publishes its extent atomically.
+    if crate::host::semantic_feed::admitted(){return !crate::host::semantic_feed::overlaps(span.start() as u64,span.len() as u64);}
     let mut allowed=false;with_registry(|r|allowed=r.graphics.note_legacy(span));allowed
 }
 

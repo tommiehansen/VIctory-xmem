@@ -232,7 +232,10 @@ impl Registry {
         if let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
         if let Some(start) = self.by_object.remove(&object) {
             if let Some(a)=self.allocations.remove(&(start, object)) {
-                self.graphics.invalidate(a.version.span);
+                // Buffer object lifetime is not the lifetime of the fed
+                // graphics heap reservation. Its bytes remain in the one
+                // persistent replica; real remap/free events revoke it.
+                if !self.graphics.covered(a.version.span){self.graphics.invalidate(a.version.span);}
             }
             // Keep unresolved lock records until their actual close. An old
             // close must never match a fresh object at the same address.
@@ -680,4 +683,26 @@ mod tests {
         assert!(!c.mark(&r, v, s(99, 2)));
         assert!(!c.mark(&r, v, s(109, 2)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn graphics_heap_survives_object_release_but_not_reservation_release(){
+    let mut registry=Registry::default();
+    let heap=Span::new(0x10000,0x20000).unwrap();
+    let span=Span::new(0x18000,4096).unwrap();
+    registry.reserve(heap,0,0x27,0);
+    registry.graphics.cards_own(&[]);
+    let proof=registry.graphics.begin(heap,false,false,|_,b|{b.fill(0);true}).unwrap();
+    let old=registry.allocate(1,span,true,true).unwrap();
+    registry.release(1);
+    assert!(!registry.current(old));
+    assert!(registry.graphics.current(&proof));
+    let new=registry.allocate(1,span,true,true).unwrap();
+    assert_ne!(old.lifetime,new.lifetime);
+    assert!(registry.graphics.announced(span,|_,b|{b.fill(7);true}));
+    assert!(registry.graphics.current(&proof));
+    registry.free_memory(heap.start(),heap.len());
+    assert!(!registry.graphics.current(&proof));
+    assert!(!registry.current(new));
 }

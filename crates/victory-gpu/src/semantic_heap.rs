@@ -316,9 +316,14 @@ impl Graphics {
     }
 
     pub(crate) fn note_legacy(&mut self,span:Span)->bool {
-        if self.proof.as_ref().is_some_and(|p|p.span.overlaps(span)){return false;}
-        self.legacy.push((span.start(),span.end()));
-        self.legacy=joined(&self.legacy);
+        if let Some(proof)=&self.proof{return !proof.span.overlaps(span);}
+        // The intervals are already sorted and disjoint. Only the touched
+        // intervals need merging, not a sort of all prior legacy views.
+        let first=self.legacy.partition_point(|&(_,end)|end<span.start());
+        let last=self.legacy.partition_point(|&(start,_)|start<=span.end());
+        let from=self.legacy.get(first).filter(|_|first<last).map_or(span.start(),|(start,_)|span.start().min(*start));
+        let to=last.checked_sub(1).filter(|&i|i>=first).map_or(span.end(),|i|span.end().max(self.legacy[i].1));
+        self.legacy.splice(first..last,std::iter::once((from,to)));
         true
     }
 
