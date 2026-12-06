@@ -326,6 +326,44 @@ pub unsafe fn make_uploaded_piece(object:usize)->Option<u64>{
     None
 }
 
+/// Port of larp-amd pieces::filled. The caller has completed the known
+/// title write; only exact intersections of existing DEFAULT pieces go up.
+/// A false result must not be treated as a successful title fill.
+/// # Safety
+/// The announced system range is stable until this callback returns.
+#[cfg(windows)]
+pub unsafe fn fill_piece_memory(at:usize,len:usize)->bool{
+    if !pieces_open() || len==0{return true;}
+    let Some(span)=Span::new(at,len)else{return false;};
+    let Some(host)=crate::host::host()else{return false;};
+    let targets=read_registry(|r|r.piece_fill_targets(span)).unwrap_or_default();
+    for (old,range) in targets{
+        let Some(needs)=read_registry(|r|r.piece_fill_needs_staging(old,range)).flatten()else{return false;};
+        let mut arena=if needs{
+            let Some(arena)=crate::host::send::EventStaging::reserve_piece(host,range.len())else{return false;};
+            Some(arena)
+        }else{None};
+        let mut queued=false;
+        for _ in 0..2{
+            queued=crate::watch::stable_mapping(||{
+                if crate::inplace::semantic_aliased(range.start(),range.len()){return false;}
+                let mut queued=false;
+                with_registry(|r|{
+                    queued=r.queue_piece_fill(old,range,arena.take());
+                    if queued{PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+                });
+                queued
+            }).unwrap_or(false);
+            if queued{break;}
+            if read_registry(|r|r.piece_fill_needs_staging(old,range)).flatten()!=Some(true){return false;}
+            let Some(fresh)=crate::host::send::EventStaging::reserve_piece(host,range.len())else{return false;};
+            arena=Some(fresh);
+        }
+        if !queued{return false;}
+    }
+    true
+}
+
 #[cfg(windows)]
 pub(crate) fn take_piece_uploads()->Vec<crate::semantic_pieces::native::PieceUpload>{
     if !PIECE_UPLOADS_PENDING.load(Ordering::Acquire){return Vec::new();}
@@ -629,7 +667,7 @@ fn dr15_queued_piece_upload_warp_exact(){
     let sizes=[4096usize,8192,(4<<20)+256];
     let mut sources:Vec<_>=sizes.iter().enumerate().map(|(i,&n)|
         (0..n).map(|k|((k+i*71)%251) as u8).collect::<Vec<_>>()).collect();
-    let expected=sources.clone();
+    let mut expected=sources.clone();
     let mut views=Vec::new();
     for (i,source) in sources.iter_mut().enumerate(){
         with_registry(|r|{
@@ -640,6 +678,13 @@ fn dr15_queued_piece_upload_warp_exact(){
         views.push(piece_view(address,source.len()).unwrap());
         source.fill(0x99); // pending bytes are independent of later CPU memory
     }
+    for (from,to,value) in [(128,512,0x53),(256,640,0x79)]{
+        sources[0][from..to].fill(value);
+        assert!(unsafe{fill_piece_memory(sources[0].as_ptr() as usize+from,to-from)});
+        expected[0][from..to].fill(value);
+    }
+    let current=unsafe{make_uploaded_piece(1)}.expect("stable piece after fill");
+    assert!(piece_view(current,sizes[0]).unwrap().same_view(&views[0]));
     let bytes=sizes.iter().sum::<usize>();
     let back=host.read_back_buffer(bytes as u64).unwrap();
     let list=host.new_list().unwrap();
@@ -655,7 +700,7 @@ fn dr15_queued_piece_upload_warp_exact(){
     list.close();
     crate::host::DR15_PIECE_COPY_UPLOADS.store(0,Ordering::Relaxed);
     host.execute(&[&list]);
-    assert_eq!(crate::host::DR15_PIECE_COPY_UPLOADS.load(Ordering::Relaxed),3,
+    assert_eq!(crate::host::DR15_PIECE_COPY_UPLOADS.load(Ordering::Relaxed),5,
         "both small arena cuts and the dedicated upload must actually run through COPY");
     unsafe{
         let mut data=std::ptr::null_mut();
@@ -671,5 +716,5 @@ fn dr15_queued_piece_upload_warp_exact(){
     assert!(take_piece_uploads().is_empty());
     drop(views);drop(list);
     maintain_pieces(host);
-    println!("DR15_QUEUED_PIECES_WARP_EXACT uploads=3 bytes={bytes}");
+    println!("DR15_QUEUED_PIECES_WARP_EXACT uploads=5 bytes={bytes}");
 }

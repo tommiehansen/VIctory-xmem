@@ -394,6 +394,36 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn piece_fill_targets(&self,span:Span)->Vec<(Version,Span)>{
+        let Some(book)=self.pieces.as_ref()else{return Vec::new();};
+        self.overlapping(span).into_iter().filter_map(|key|{
+            let v=self.allocations[&key].version;
+            if v.owner!=Ownership::Immutable || book.existing_default(v).is_none(){return None;}
+            let a=span.start().max(v.span.start());let b=span.end().min(v.span.end());
+            Some((v,Span::new(a,b-a)?))
+        }).collect()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn piece_fill_needs_staging(&self,old:Version,span:Span)->Option<bool>{
+        if !self.current(old) || !old.span.contains(span){return None;}
+        let book=self.pieces.as_ref()?;book.existing_default(old)?;
+        Some(book.needs_staging(span.len()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn queue_piece_fill(&mut self,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
+        if !self.current(old) || old.owner!=Ownership::Immutable{return false;}
+        let Some(key)=self.key(old.object)else{return false;};
+        if self.allocations[&key].open_writes!=0{return false;}
+        let next=Version{generation:self.next(),..old};
+        let Some(book)=self.pieces.as_mut()else{return false;};
+        if !book.queue_fill(old,next,span,arena){return false;}
+        self.allocations.get_mut(&key).expect("live piece generation").version=next;
+        true
+    }
+
+    #[cfg(windows)]
     pub(crate) fn take_piece_uploads(&mut self)->Vec<crate::semantic_pieces::native::PieceUpload>{
         self.pieces.as_mut().map_or_else(Vec::new,|book|book.take_uploads())
     }

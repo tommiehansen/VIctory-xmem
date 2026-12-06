@@ -618,8 +618,9 @@ impl StagedCapture {
     pub(crate) fn len(&self)->usize { self.len }
 
     /// The caller orders this native copy before its first consumer.
-    pub(crate) unsafe fn copy_to(&self,list:&ID3D12GraphicsCommandList,buffer:&ID3D12Resource,offset:u64){
-        unsafe{list.CopyBufferRegion(buffer,offset,&self.memory.buffer,self.offset as u64,self.len as u64);}
+    pub(crate) unsafe fn copy_range_to(&self,list:&ID3D12GraphicsCommandList,buffer:&ID3D12Resource,offset:u64,from:usize,len:usize){
+        assert!(from.checked_add(len).is_some_and(|end|end<=self.len));
+        unsafe{list.CopyBufferRegion(buffer,offset,&self.memory.buffer,(self.offset+from) as u64,len as u64);}
     }
 
     /// Return the allocation only when its final GPU reader has completed.

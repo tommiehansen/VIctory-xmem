@@ -88,6 +88,9 @@ impl Piece {
 /// Only the shared Registry can validate a current immutable generation.
 struct Placement {
     piece:Arc<Piece>,
+    // Stable placement identity survives an exact, announced fill. The
+    // registry generation still controls whether this address is readable.
+    version:Version,
     published:bool,
 }
 
@@ -174,7 +177,7 @@ impl Book {
         let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0)});
         // Track the exact reservation before publication so a foreign,
         // retired or already released lease can never alter this book.
-        let prior=self.live.insert(address,Placement{piece:piece.clone(),published:false});
+        let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false});
         assert!(prior.is_none(),"piece allocator reused live units");
         assert!(self.objects.entry(version.object).or_default().insert(address));
         Some(piece)
@@ -190,7 +193,7 @@ impl Book {
 
     fn lookup_ref(&self,registry:&Registry,address:u64,len:usize)->Option<&Arc<Piece>> {
         let (_,entry)=self.live.range(..=address).next_back()?;
-        if !entry.published || !registry.current(entry.piece.version) {return None;}
+        if !entry.published || !registry.current(entry.version) {return None;}
         entry.piece.offset(address,len)?;
         Some(&entry.piece)
     }
@@ -328,12 +331,35 @@ pub(crate) mod native {
     pub(crate) struct PieceUpload {
         binding:Binding,
         source:crate::host::send::StagedCapture,
+        relative:usize,
     }
     impl PieceUpload {
         pub(crate) fn submitted(&self,fence:u64)->bool{self.binding.submitted(fence)}
-        pub(crate) unsafe fn record(&self,list:&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList){
+        unsafe fn record_range(&self,list:&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,from:usize,len:usize){
             let piece=&self.binding.piece;
-            unsafe{self.source.copy_to(list,self.binding.buffer(),u64::from(piece.first)*UNIT+PAD);}
+            let at=u64::from(piece.first)*UNIT+PAD+self.relative as u64+from as u64;
+            unsafe{self.source.copy_range_to(list,self.binding.buffer(),at,from,len);}
+        }
+
+        // Larp copy_runs separates overlapping destination writes. Here
+        // reuse HeapFeed's existing exact last-writer overlay so all
+        // final ranges can share one COPY command list. Distinct retained
+        // placements cannot alias even when they share the same buffer.
+        pub(crate) unsafe fn record_batch(copies:&[Self],list:&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList){
+            use crate::semantic_ranges::{CopyRange,final_ranges};
+            if copies.is_empty(){return;}
+            if let [copy]=copies{unsafe{copy.record_range(list,0,copy.source.len());}return;}
+            let mut by_piece:BTreeMap<usize,Vec<CopyRange>>=BTreeMap::new();
+            for (source,c) in copies.iter().enumerate(){
+                let at=c.relative;
+                by_piece.entry(Arc::as_ptr(&c.binding.piece) as usize).or_default().push(
+                    CopyRange{at,end:at+c.source.len(),source,offset:0});
+            }
+            for ranges in by_piece.into_values(){
+                for r in final_ranges(ranges).expect("validated piece copy ranges"){
+                    unsafe{copies[r.source].record_range(list,r.offset,r.end-r.at);}
+                }
+            }
         }
         pub(crate) unsafe fn finished(self){unsafe{self.source.finished();}}
     }
@@ -441,7 +467,7 @@ pub(crate) mod native {
         pub(crate) fn existing_default(&self,version:Version)->Option<u64>{
             self.book.objects.get(&version.object)?.iter().find_map(|address|{
                 let p=self.book.live.get(address)?;
-                (p.published && p.piece.version==version && self.slots[&p.piece.slot].mapped.is_none()).then_some(*address)
+                (p.published && p.version==version && self.slots[&p.piece.slot].mapped.is_none()).then_some(*address)
             })
         }
 
@@ -462,12 +488,7 @@ pub(crate) mod native {
             if bytes>crate::semantic_heap::MAX_PENDING{return None;}
             // The caller allocates the upload arena outside the registry.
             // Recheck its need under the same lock as publication.
-            let source=if len>4<<20{
-                fresh?.capture(version.span.start(),len).ok().flatten()?
-            }else{
-                if self.needs_staging(len){self.staging=Some(fresh?);}
-                self.staging.as_mut()?.capture(version.span.start(),len).ok().flatten()?
-            };
+            let source=self.capture(version.span.start(),len,fresh)?;
             let pending=self.reserve(host,registry,version)?;
             let address=pending.0.piece.address;
             let binding=pending.0;
@@ -475,9 +496,35 @@ pub(crate) mod native {
                 self.book.release(binding.piece);
                 return None;
             }
-            self.uploads.push(PieceUpload{binding,source});
+            self.uploads.push(PieceUpload{binding,source,relative:0});
             self.upload_bytes=bytes;
             Some(address)
+        }
+
+        fn capture(&mut self,at:usize,len:usize,fresh:Option<crate::host::send::EventStaging>)->Option<crate::host::send::StagedCapture>{
+            if len>4<<20{return fresh?.capture(at,len).ok().flatten();}
+            if self.needs_staging(len){self.staging=Some(fresh?);}
+            self.staging.as_mut()?.capture(at,len).ok().flatten()
+        }
+
+        // Exact fill of a published DEFAULT piece. An old consumer keeps
+        // the placement, while the queue preserves the title's event order.
+        // Mapped GPU_UPLOAD placements are deliberately excluded.
+        pub(crate) fn queue_fill(&mut self,old:Version,next:Version,span:crate::semantic_memory::Span,
+            fresh:Option<crate::host::send::EventStaging>)->bool{
+            let Some(address)=self.existing_default(old)else{return false;};
+            if old.object!=next.object || old.span!=next.span || old.lifetime!=next.lifetime
+                || next.owner!=Ownership::Immutable || !old.span.contains(span){return false;}
+            let len=span.len();
+            let Some(bytes)=self.upload_bytes.checked_add(len).filter(|&n|n<=crate::semantic_heap::MAX_PENDING)else{return false;};
+            let Some(source)=self.capture(span.start(),len,fresh)else{return false;};
+            let placement=self.book.live.get_mut(&address).expect("live default piece");
+            let slot=&self.slots[&placement.piece.slot];
+            let binding=Binding::new(&placement.piece,&slot.buffer);
+            placement.version=next;
+            self.uploads.push(PieceUpload{binding,source,relative:span.start()-old.span.start()});
+            self.upload_bytes=bytes;
+            true
         }
 
         pub(crate) fn take_uploads(&mut self)->Vec<PieceUpload>{
@@ -498,7 +545,7 @@ pub(crate) mod native {
             if let Some(addresses)=self.book.objects.get(&version.object) {
                 for address in addresses {
                     let placement=&self.book.live[address];
-                    if placement.published && placement.piece.version==version
+                    if placement.published && placement.version==version
                         && self.slots[&placement.piece.slot].mapped.is_some() {
                         return Some(placement.piece.clone());
                     }

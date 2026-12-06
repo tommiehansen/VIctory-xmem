@@ -4235,8 +4235,8 @@ impl Host {
                             if upload.is_some_and(|u|!u.record(self,&sync.1)){fail(format_args!("semantic copy proof invalid"));}
                             for piece in &piece_uploads{
                                 if !piece.submitted(required){fail(format_args!("piece producer fence invalid"));}
-                                piece.record(&sync.1);
                             }
+                            crate::semantic_pieces::native::PieceUpload::record_batch(&piece_uploads,&sync.1);
                             sync.1.Close()?;
                             let completed=self.fence.GetCompletedValue();
                             if completed==u64::MAX{fail(format_args!("device removed before semantic copy"));}
@@ -4308,7 +4308,7 @@ impl Host {
                     crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
                 }
                 if extra_copy.is_none(){
-                    for piece in &piece_uploads{piece.record(list);}
+                    crate::semantic_pieces::native::PieceUpload::record_batch(&piece_uploads,list);
                 }
                 if let Some(own) = &own {
                     own.record(self, list, &dirty);
