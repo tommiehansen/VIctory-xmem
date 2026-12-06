@@ -1424,7 +1424,8 @@ fn read_back(
     from.footprint.offset = u64::from(src_sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
-    to.footprint = crate::resource::PlacedFootprint { offset, ..footprint };
+    to.footprint = footprint;
+    to.footprint.offset = offset;
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
