@@ -57,22 +57,54 @@ checkout binder b5db9b272751b26d436352d4b762f3b5f5752863
 )
 fi
 if gate_enabled relax; then
-checkout relax c9ff09561bec166f0e128ff571a1b728be72e2ed
+checkout relax e622fd4b02dfea9e86b87dd5eca1868b0777da36
 (
   cd "$tmp/relax"
   cargo test --locked --release -p victory-shader --lib rdna_wave32_relaxation_hardware_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/574.log"
   test "$(grep -c 'PHASE12_RELAX_HARDWARE block=' "$out/574.log")" -eq "$blocks"
+  test "$(grep -c 'PRC_WAVE_ADAPTER vendor=0x1002' "$out/574.log")" -eq 1
   grep -q 'test result: ok. 1 passed' "$out/574.log"
 )
 fi
 if gate_enabled lane_batch; then
-checkout lane_batch 28a1a55745bf2a073ac10ef285806406f5c22126
+checkout lane_batch 9f1d386c5c2e73b8021cacdf3261f1b2424b14a8
 (
   cd "$tmp/lane_batch"
   cargo test --locked --release -p victory-shader --lib phase12_lane_batch_hardware_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "$out/630.log"
   test "$(grep -c 'PHASE12_LANE_BATCH_HARDWARE reference=' "$out/630.log")" -eq "$((blocks*2))"
+  test "$(grep -c 'PRC_WAVE_ADAPTER vendor=0x1002' "$out/630.log")" -eq 1
   grep -q 'test result: ok. 1 passed' "$out/630.log"
 )
+fi
+if gate_enabled relax || gate_enabled lane_batch; then
+python3 - "$out" "$blocks" <<'PY'
+import pathlib, re, statistics, sys
+root=pathlib.Path(sys.argv[1]); count=int(sys.argv[2])
+for pr,pattern in [
+    ('574',r'PHASE12_RELAX_HARDWARE block=(\d+) order=\[([^]]+)\] host_dispatch_ns=\[([^]]+)\] oracle=exact'),
+    ('630',r'PHASE12_LANE_BATCH_HARDWARE reference=(\d+) block=(\d+) order=\[([^]]+)\] host_dispatch_ns=\[([^]]+)\] oracle=exact')
+]:
+    log=root/f'{pr}.log'
+    if not log.exists(): continue
+    groups={}
+    for row in re.findall(pattern,log.read_text(errors='replace')):
+        ref,block,order,times=('0',*row) if pr=='574' else row
+        ref=int(ref); block=int(block)
+        modes=[int(x) for x in order.split(',')]
+        ns=[int(x) for x in times.split(',')]
+        assert sorted(modes)==sorted([ref,1,1,ref]) and len(ns)==4
+        assert (ref,block) not in groups
+        groups[ref,block]=(statistics.median(t for m,t in zip(modes,ns) if m==ref),statistics.median(t for m,t in zip(modes,ns) if m==1))
+    refs=[0] if pr=='574' else [0,2]
+    assert set(groups)=={(ref,b) for ref in refs for b in range(count)}
+    with (root/f'{pr}-summary.md').open('w') as f:
+        f.write('| Reference | Host dispatch before (us) | After (us) | Paired time change | Wins |\n|---|---:|---:|---:|---:|\n')
+        for ref in refs:
+            pairs=[groups[ref,b] for b in range(count)]
+            changes=[100*(y/x-1) for x,y in pairs]
+            label='Native Wave64' if pr=='574' or ref==2 else 'Unbatched split'
+            f.write(f'| {label} | {statistics.median(x for x,y in pairs)/1000:.3f} | {statistics.median(y for x,y in pairs)/1000:.3f} | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/{count} |\n')
+PY
 fi
 if gate_enabled wave; then
 checkout wave 9e475bf8ebd0d16a343c24a2c0f26665dba07c13
