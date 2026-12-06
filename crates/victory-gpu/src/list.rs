@@ -1112,7 +1112,7 @@ extern "system" fn copy_texture_region(
         // Only the branch which would otherwise zero a fresh texture is
         // admitted. Existing contents, staged reads and other subresources
         // must continue to use their existing initialization contract.
-        let skip_zero = full_base && src.kind == FOOTPRINT && dst_sub == 0
+        let mut skip_zero = full_base && src.kind == FOOTPRINT && dst_sub == 0
             && source_box.is_null() && x == 0 && y == 0 && z == 0
             && full_overwrite_enabled()
             && crate::texture::title_written(to)
@@ -1174,6 +1174,7 @@ extern "system" fn copy_texture_region(
             else {
                 return;
             };
+            let source_full_base = texture.base == 0;
             let texture = &texture.texture;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
@@ -1189,6 +1190,19 @@ extern "system" fn copy_texture_region(
             }
             from.resource = texture.as_raw().cast_const().cast();
             from.footprint.offset = u64::from(src_sub);
+            // The source is now prepared. Do not initialize a fresh
+            // destination if this copy replaces its entire guest resource.
+            skip_zero = full_overwrite_enabled() && !same && full_base && source_full_base
+                && src.kind == 0 && dst.kind == 0 && src_sub == 0 && dst_sub == 0
+                && source_box.is_null() && x == 0 && y == 0 && z == 0
+                && crate::texture::title_written(to)
+                && !crate::texture::host_wrote(dst.resource as usize)
+                && !list.used(dst.resource as usize)
+                && !crate::texture::is_staged(dst.resource)
+                && crate::resource::twin(src.resource).is_none()
+                && crate::resource::twin(dst.resource).is_none()
+                && crate::resource::full_overwrite_texture_pair(dst.resource, src.resource,
+                    &unsafe { to.GetDesc() }, &unsafe { texture.GetDesc() });
         }
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
