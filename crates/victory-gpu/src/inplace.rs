@@ -270,9 +270,22 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let semantic=crate::semantic_observer::active();
+    let mut aliases=Vec::new();
     {
         let mut v = views_mut();
         v.generation.entry(section).or_insert_with(next_version);
+        if semantic {
+            // Use the existing physical-view directory, including views
+            // above the write-watch MANY_VIEWS limit. Do not copy its state.
+            for (&base,&(bytes,sec,off)) in &v.views {
+                if sec==section && base!=at
+                    && let Some(view)=crate::semantic_memory::Span::new(base,bytes)
+                    && let Some(span)=crate::semantic_memory::physical_overlap(view,off,offset,len) {
+                    aliases.push(span);
+                }
+            }
+        }
         v.extend(at, at + len, section, offset);
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
@@ -289,6 +302,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
+    }
+    if !aliases.is_empty() {
+        // Drop the view lock before entering the semantic registry.
+        crate::semantic_observer::physical_alias_created(at,len,&aliases);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -739,6 +756,26 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         }
     }
     runs
+}
+
+/// Check existing physical aliases at lifecycle admission, not on binds.
+pub(crate) fn semantic_aliased(at:usize,len:usize)->bool {
+    let Some(span)=crate::semantic_memory::Span::new(at,len) else{return true;};
+    let v=views();
+    if v.pages_twice==0{return false;}
+    let first=v.views.range(..=at).next_back();
+    let rest=v.views.range(at.saturating_add(1)..span.end());
+    for (&base,&(bytes,section,offset)) in first.into_iter().chain(rest) {
+        let a=base.max(at);let b=base.saturating_add(bytes).min(span.end());
+        if a>=b{continue;}
+        let Some(off)=offset.checked_add((a-base) as u64) else{return true;};
+        if v.views.iter().any(|(&other,&(n,sec,o))|other!=base && sec==section
+            && crate::semantic_memory::Span::new(other,n)
+                .is_some_and(|s|crate::semantic_memory::physical_overlap(s,o,off,b-a).is_some())) {
+            return true;
+        }
+    }
+    false
 }
 
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`

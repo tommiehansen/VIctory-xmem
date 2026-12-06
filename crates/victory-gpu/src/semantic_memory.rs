@@ -34,6 +34,17 @@ impl Span {
     }
 }
 
+/// Project a physical intersection back to a view's title addresses.
+/// Overflow or malformed spans are refused, never rounded into a proof.
+pub(crate) fn physical_overlap(view:Span,offset:u64,other_offset:u64,other_len:usize)->Option<Span> {
+    let end=offset.checked_add(view.len() as u64)?;
+    let other_end=other_offset.checked_add(other_len as u64)?;
+    let from=offset.max(other_offset);
+    let to=end.min(other_end);
+    if from>=to {return None;}
+    Span::new(view.start().checked_add(usize::try_from(from-offset).ok()?)?,usize::try_from(to-from).ok()?)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ownership {
     Legacy,
@@ -534,6 +545,16 @@ mod tests {
         r.free_memory(5000, 0);
         assert!(!r.current(fresh));
         assert!(!r.in_write_combined(fresh.span));
+    }
+
+    #[test]
+    fn physical_alias_projection_is_exact_and_handles_shifted_views() {
+        let v=s(0x10000,0x30000);
+        assert_eq!(physical_overlap(v,0x20000,0x30000,0x10000),Some(s(0x20000,0x10000)));
+        assert_eq!(physical_overlap(v,0x20000,0x10000,0x20000),Some(s(0x10000,0x10000)));
+        assert_eq!(physical_overlap(v,0x20000,0x50000,0x10000),None);
+        assert_eq!(physical_overlap(v,u64::MAX-5,0,10),None);
+        assert_eq!(physical_overlap(v,0,u64::MAX-5,10),None);
     }
 
     #[test]

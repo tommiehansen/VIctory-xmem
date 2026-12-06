@@ -92,9 +92,9 @@ unsafe fn resource_at(object: usize) -> Resource {
     }
 }
 
-fn created(registry: &mut Registry, object: usize, resource: Resource, before: Creation) {
+fn created(registry: &mut Registry, object: usize, resource: Resource, before: Creation,aliased:bool) {
     if let Some(span) = Span::new(resource.memory, resource.len) {
-        let eligible = before.object == object && resource.candidate(before)
+        let eligible = !aliased && before.object == object && resource.candidate(before)
             && registry.in_write_combined(span);
         registry.allocate(object, span, eligible, before.initial_data);
     } else {
@@ -133,7 +133,12 @@ pub unsafe fn create(object: usize, init: usize, done: Option<bool>) {
             if ok {
                 // SAFETY: successful creation returned a live resource.
                 let resource = unsafe { resource_at(object) };
-                with_registry(|r| created(r, object, resource, before));
+                // Query the existing physical view directory before the registry lock.
+                #[cfg(windows)]
+                let aliased=crate::inplace::semantic_aliased(resource.memory,resource.len);
+                #[cfg(not(windows))]
+                let aliased=false;
+                with_registry(|r| created(r, object, resource, before,aliased));
             }
         }
     }
@@ -198,6 +203,15 @@ pub(crate) fn legacy_gpu_write(at:usize,len:usize) {
     if !active(){return;}
     if let Some(span)=Span::new(at,len){with_registry(|r|r.legacy_gpu_write(span));}
     else if len!=0 {with_registry(Registry::invalidate_all);}
+}
+
+pub(crate) fn physical_alias_created(at:usize,len:usize,aliases:&[Span]) {
+    if !active(){return;}
+    with_registry(|r|{
+        if let Some(span)=Span::new(at,len){r.forget_reservations(span);}
+        else{r.invalidate_all();return;}
+        for &span in aliases {r.forget_reservations(span);}
+    });
 }
 
 pub fn remapped(at: usize, len: usize) {
@@ -346,21 +360,23 @@ mod tests {
         let mut r = Registry::default();
         let resource = Resource { mem_flags: 4, bind: 4, memory: 200, len: 40 };
         let before = Creation { object: 1, allocates: true, initial_data: true, ring: false };
-        created(&mut r, 1, resource, before);
+        created(&mut r, 1, resource, before,false);
         assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
         r.reserve(Span::new(100, 1000).unwrap(), 0x2000_3000, 0x283, 0x2404);
-        created(&mut r, 1, resource, before);
+        created(&mut r, 1, resource, before,false);
         assert_eq!(r.version(1).unwrap().owner, Ownership::Immutable);
+        created(&mut r,1,resource,before,true);
+        assert_eq!(r.version(1).unwrap().owner,Ownership::Legacy);
         for bind in [0x80, 0x104, 0x108, 0x180] {
-            created(&mut r, 1, Resource { bind, ..resource }, before);
+            created(&mut r, 1, Resource { bind, ..resource }, before,false);
             assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
         }
         for mem_flags in [0, 6, 0x14, 0x984] {
-            created(&mut r, 1, Resource { mem_flags, ..resource }, before);
+            created(&mut r, 1, Resource { mem_flags, ..resource }, before,false);
             assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
         }
         for before in [Creation { ring: true, ..before }, Creation { allocates: false, ..before }] {
-            created(&mut r, 1, resource, before);
+            created(&mut r, 1, resource, before,false);
             assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
         }
     }
