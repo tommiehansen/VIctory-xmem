@@ -1128,6 +1128,17 @@ impl TextureQueue {
         order
     }
 
+    #[inline]
+    fn ordered_due(due: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+        if max != 0 && due[0].len() + due[1].len() > max.saturating_mul(2)
+            && due[0].len().max(due[1].len()) >= 4096
+        {
+            Self::in_order_exact(due, max, frame)
+        } else {
+            Self::in_order(due, max, frame)
+        }
+    }
+
     // A small fixed sample avoids partitioning nearly sorted runs, where
     // the standard library's adaptive full sort is already inexpensive.
     fn worth_partition(lane: &[(u64, u32, u64)], take: usize) -> bool {
@@ -1379,6 +1390,7 @@ impl TextureQueue {
     /// statistics under the queue lock. A scheduled recheck sets looks to one too, but
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
+    #[inline]
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         if self.slots.len() >= 1024
             && self.by_due.last().is_some_and(|&(due, _)| due <= frame)
@@ -1489,7 +1501,7 @@ fn stream_exact_window_matches_full_sort() {
             let due = [entries[..split].to_vec(), entries[split..].to_vec()];
             for frame in 0..4 {
                 for max in [0,1,2,3,7,64,512,4096,65536] {
-                    assert_eq!(TextureQueue::in_order(due.clone(), max, frame), TextureQueue::in_order_exact(due.clone(), max, frame),
+                    assert_eq!(TextureQueue::in_order(due.clone(), max, frame), TextureQueue::ordered_due(due.clone(), max, frame),
                         "n={n} split={split} frame={frame} max={max}");
                 }
             }
@@ -2314,13 +2326,7 @@ impl HostHeap {
             let (due, census) = textures.scan(frame, max != 0);
             (due, census, priority)
         };
-        let mut order = if max != 0 && due[0].len() + due[1].len() > max.saturating_mul(2)
-            && due[0].len().max(due[1].len()) >= 4096
-        {
-            TextureQueue::in_order_exact(due, max, frame)
-        } else {
-            TextureQueue::in_order(due, max, frame)
-        };
+        let mut order = TextureQueue::ordered_due(due, max, frame);
         if !priority.is_empty() {
             let mut at = (frame % 4) as usize;
             for item in priority.drain(..) {
