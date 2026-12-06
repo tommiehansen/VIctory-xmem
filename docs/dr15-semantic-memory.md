@@ -1,0 +1,41 @@
+# DR XV: unified semantic GPU memory — implementation checkpoint
+Status: in development; no PR or performance claim yet.
+Base: upstream main 8c4e6633098326b94873f86140974306824b0cce.
+Dedicated owner: DR XV Dev; no unrelated branch changes.
+
+## Source provenance
+GPL-3.0-or-later; upstream and reference repositories contain GPLv3 license.
+- BoyfriendOfMandy/victory-linux-nvidia #149, merge 51c18bd0516bdba51a0174bfbaefc780545f8b07: detours, engine root sizes and production binding integration.
+- #150, merge 0db9a7e7eacf84267933aab8a6f0c5d0bc63c9d6: final generations, write-combined heap, GPU-owned buffers and placed buffer objects.
+- #151, merge 3e4d09d25b7d92b1af7514aaa338e82cc7adae1d: graphics HeapFeed, fed shadows, upload capture, queue ordering and diagnostic checks.
+- iceboerg00/larp-amd a02f9164: heapfeed.rs, heap_events.rs, hooks.rs, shadow.rs, sparse.rs and texheap.rs. Initial import history for heapfeed: 85b5b41a99d7685823ce43854b5f524f3109f536 (from larp 1c2a608).
+Reference files and PR patches retrieved, interface and dependency audit ongoing; no claim that the full port has been qualified.
+
+## Implemented first slice
+- 1bfb6372: port hash-checked loader detour and root setter infrastructure; exact original image hash; both sites validated before installation; event sink published only after both hooks succeed. Partial hooks forward to originals with no semantic event sink.
+- 23e174ff: real graphics and compute SRV recording stores the engine-provided length; refresh uses the smaller of the stated length and shadow remainder. Descriptor extent, CBV/UAV behavior and unsized fallback unchanged. A mismatched/expired event is consumed, not recycled. Root sizes are thread/kind-separated. This is a conservative adaptation of Mandy #149.
+- One process-lifetime master opt-in: `VICTORY_SEMANTIC_MEMORY=1`. Default disabled. Unsupported executable hashes refuse the hooks. No live A/B switching.
+- Initial CI covers Linux pure logic, Windows live synthetic detours and root-size unit tests, and native application compilation. Actual WARP/production replay and comparative benchmarks still required.
+
+## Initial overlap register (provisional)
+| Mechanism | Classification | Reason |
+|---|---|---|
+| Mandy #149 exact root lengths | Integrated (initial code, qualification pending) | Supplies engine range information |
+| Existing legacy shadow/watch | Required fallback | No admitted HeapFeed region yet |
+| #652 announced credit + freshness recheck | Supersession candidate, not established | Still uses write-watch; paired net benefit not established in its PR |
+| #611 placed streamed geometry | Integration candidate, not established | Requires exact CPU/GPU alias and fence lifetime contract; current frame/time reuse policy is not proof of retirement |
+| BTD generation and sparse ownership work | Integration candidate | Audit pinned revisions and unify registry before importing |
+| Mandy #150/#151 and Larp HeapFeed | Required implementation, not yet integrated | Port lifecycle/event table, persistent heap, fence ordering and checker |
+
+## Remaining gates
+Complete audit of the full reference implementations and history before corresponding code is ported. Root size carry still assumes the matching setter's view covers shader reads; same-address reuse and actual engine callback order require replay validation. The root-size port alone is not discovery elimination.
+One authoritative ownership registry, complete graphics HeapFeed, streaming geometry, event-time capture, independent diagnostic model, explicit GPU-owned exclusions and real fence retirement remain mandatory. No shadow or write-watch bypass has been introduced.
+Compare real production baseline vs existing ownership vs DR XV vs compatible combinations using warmed ABBA/BAAB and exact-output oracles. Record absolute CPU/submit/complete timing, calls/bytes/waits/VRAM and frame distributions in Markdown tables. No benchmark or FPS claim yet. Physical AMD gameplay is follow-up, not a promotion blocker.
+
+## Reproduction (initial)
+```sh
+cargo test --locked -p victory-loader --lib detour::tests
+cargo test --locked -p victory-loader --lib root_sizes::tests
+cargo test --locked -p victory-gpu --lib rootsize::tests
+cargo check --locked -p victory
+```

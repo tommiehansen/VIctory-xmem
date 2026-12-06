@@ -1,0 +1,36 @@
+name: DR XV semantic memory qualification
+on:
+  push:
+    branches:
+      - 'dev/dr15-semantic-*'
+  pull_request:
+    paths:
+      - 'crates/victory-loader/**'
+      - 'crates/victory-gpu/**'
+      - 'crates/victory-hle/**'
+      - 'apps/victory/**'
+      - '.github/workflows/dr15-semantic-memory.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo test --locked -p victory-loader --lib detour::tests
+      - run: cargo test --locked -p victory-loader --lib root_sizes::tests
+      - run: cargo test --locked -p victory-gpu --lib rootsize::tests
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo test --locked -p victory-loader --lib detour::tests
+      - run: cargo test --locked -p victory-loader --lib root_sizes::tests
+      - run: cargo test --locked -p victory-gpu --lib rootsize::tests
+      - run: cargo check --locked -p victory
+      - run: cargo check --locked -p victory --features diagnostics
