@@ -112,6 +112,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_STREAM_VECTOR_LOADS",
             "VICTORY_NATIVE_TEXTURE_SAMPLES",
             "VICTORY_BVH_TRIANGLE_EARLY",
+            "VICTORY_BVH_SLAB_PRUNE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
