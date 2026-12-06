@@ -7522,38 +7522,45 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// and by pieces where that fails; memory it has no record of by pieces.
 #[track_caller]
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
-    dst.fill(0);
-    let (start, len) = (src as usize, dst.len());
-    let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
-    }
-    for (at, n) in runs {
-        let piece = &mut dst[at - start..at - start + n];
-        if read_into(at as *const u8, piece) {
-            got += n;
+    let (start,len)=(src as usize,dst.len());
+    if len==0 {return 0;}
+    let runs=crate::inplace::shown_runs(start,len);
+    // With no mapping record, the original attempts the entire span.
+    // Avoid allocating a single-element Vec solely for that attempt.
+    let whole=[(start,len)];
+    let runs=if runs.is_empty(){&whole[..]}else{&runs[..]};
+    read_there_runs(start,dst,runs,|at,piece|read_into(at as *const u8,piece))
+}
+
+fn read_there_runs(start:usize,dst:&mut [u8],runs:&[(usize,usize)],
+    mut read:impl FnMut(usize,&mut [u8])->bool)->usize {
+    let mut got=0;
+    let mut covered=0;
+    for &(at,n) in runs {
+        let offset=at-start;
+        if offset>covered {dst[covered..offset].fill(0);}
+        covered=covered.max(offset+n);
+        let piece=&mut dst[offset..offset+n];
+        if read(at,piece){
+            got+=n;
             continue;
         }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
-        for_pieces(at, n, 64 << 10, |from, n| {
-            let piece = &mut dst[from - start..from - start + n];
-            if read_into(from as *const u8, piece) {
-                got += n;
+        // A failed read may have written a prefix. Every byte is retried
+        // below; zero only a leaf that ultimately fails.
+        for_pieces(at,n,64<<10,|from,n|{
+            let piece=&mut dst[from-start..from-start+n];
+            if read(from,piece){
+                got+=n;
                 return;
             }
-            piece.fill(0);
-            for_pieces(from, n, 4 << 10, |from, n| {
-                let piece = &mut dst[from - start..from - start + n];
-                if read_into(from as *const u8, piece) {
-                    got += n;
-                } else {
-                    piece.fill(0);
-                }
+            for_pieces(from,n,4<<10,|from,n|{
+                let piece=&mut dst[from-start..from-start+n];
+                if read(from,piece){got+=n;}
+                else{piece.fill(0);}
             });
         });
     }
+    dst[covered..].fill(0);
     got
 }
 
@@ -10481,6 +10488,113 @@ fn long_frame() {
                 texture_mb = crate::two(d[5] as f64 / 1e6),
                 "long frame"
             );
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod prc_snapshot_transfer {
+    use super::*;
+        #[test]
+    fn read_there_only_initializes_unread_bytes() {
+        let base=0x10000usize;
+        let mut dense=vec![0xcdu8;128<<10];
+        let len=dense.len();
+        let mut reads=0;
+        assert_eq!(super::read_there_runs(base,&mut dense,&[(base,len)],|_,dst|{
+            reads+=1;
+            // Direct proof that a successful full read wasn't precleared.
+            assert!(dst.iter().all(|&b|b==0xcd));
+            dst.fill(0x5a);
+            true
+        }),len);
+        assert_eq!(reads,1);
+        assert!(dense.iter().all(|&b|b==0x5a));
+        // Known holes at both ends and between runs; a failed bulk read
+        // corrupts its prefix, then individual pages settle the bytes.
+        let mut sparse=vec![0xcdu8;0x8000];
+        let runs=[(base+0x1000,0x3000),(base+0x6000,0x1000)];
+        let got=super::read_there_runs(base,&mut sparse,&runs,|at,dst|{
+            if at==base+0x1000 && dst.len()==0x1000 {
+                dst.fill(0x11);true
+            }else if at==base+0x3000 && dst.len()==0x1000 {
+                dst.fill(0x33);true
+            }else if at==base+0x6000 && dst.len()==0x1000 {
+                assert!(dst.iter().all(|&b|b==0xcd));
+                dst.fill(0x66);true
+            }else{
+                dst.fill(0xee);false
+            }
+        });
+        assert_eq!(got,0x3000);
+        for (page,expected) in [0,0x11,0,0x33,0,0,0x66,0].into_iter().enumerate(){
+            assert!(sparse[page*0x1000..(page+1)*0x1000].iter().all(|&b|b==expected),"page {page}");
+        }
+        println!("DR14_SNAPSHOT_EXACT dense_bytes={} preclear_bytes=0 sparse_pages=8",len);
+    }
+    #[test]
+    #[ignore = "release paired transfer timings"]
+    fn prc_snapshot_transfer_paired() {
+        fn baseline(start:usize,dst:&mut [u8],runs:&[(usize,usize)],
+            mut read:impl FnMut(usize,&mut [u8])->bool)->usize {
+            dst.fill(0);
+            let mut got=0;
+            for &(at,n) in runs {
+                let piece=&mut dst[at-start..at-start+n];
+                if read(at,piece) { got+=n; continue; }
+                piece.fill(0);
+                super::for_pieces(at,n,64<<10,|from,n|{
+                    let piece=&mut dst[from-start..from-start+n];
+                    if read(from,piece) { got+=n; return; }
+                    piece.fill(0);
+                    super::for_pieces(from,n,4<<10,|from,n|{
+                        let piece=&mut dst[from-start..from-start+n];
+                        if read(from,piece) {got+=n;} else {piece.fill(0);}
+                    });
+                });
+            }
+            got
+        }
+        let base=0x10000usize;
+        for len in [128usize<<10,1usize<<20,8usize<<20] {
+            let source:Vec<u8>=(0..len).map(|i|(i%251) as u8).collect();
+            for workload in 0..3 {
+                let runs:Vec<_>=if workload==1 {
+                    (0..len).step_by(8192).map(|at|(base+at,4096)).collect()
+                } else {vec![(base,len)]};
+                let read=|at:usize,piece:&mut[u8]| {
+                    let offset=at-base;
+                    // Mixed failed bulk reads may partially write, then exact
+                    // leaf retries determine the bytes that must be zeroed.
+                    if workload==2 && (piece.len()>4096 || offset/4096%3==1) {
+                        let prefix=piece.len().min(128);
+                        piece[..prefix].fill(0xee);
+                        return false;
+                    }
+                    piece.copy_from_slice(&source[offset..offset+piece.len()]);
+                    true
+                };
+                let mut reference=vec![0xcdu8;len];
+                let mut actual=reference.clone();
+                let expected=baseline(base,&mut reference,&runs,read);
+                assert_eq!(super::read_there_runs(base,&mut actual,&runs,read),expected);
+                assert_eq!(actual,reference);
+                for pair in 0..8 {
+                    let mut times=[0u128;2];
+                    for mode in [pair%2,1-pair%2] {
+                        let mut dst=vec![0xcdu8;len];
+                        let start=std::time::Instant::now();
+                        let count=if mode==0 {baseline(base,&mut dst,&runs,read)}
+                            else {super::read_there_runs(base,&mut dst,&runs,read)};
+                        times[mode]=start.elapsed().as_nanos();
+                        assert_eq!(count,expected);
+                        assert_eq!(dst,reference);
+                        std::hint::black_box(&dst);
+                    }
+                    println!("PRC_SNAPSHOT_TRANSFER bytes={len} workload={workload} pair={pair} baseline_ns={} candidate_ns={} exact_read_bytes={expected}",times[0],times[1]);
+                }
+            }
         }
     }
 }
