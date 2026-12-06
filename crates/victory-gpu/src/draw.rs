@@ -610,6 +610,10 @@ struct HostRootState {
     payloads: Vec<(u32, Vec<u32>)>,
     // Root parameters whose pure constant projection is already published.
     constant_payloads: u64,
+    // Published root tables are valid within the existing recording epoch.
+    root_table_epoch: u64,
+    root_tables: u64,
+    root_table_writes: u64,
 }
 
 impl HostRootState {
@@ -626,6 +630,28 @@ impl HostRootState {
     fn clear_payloads(&mut self) {
         self.payloads.clear();
         self.constant_payloads = 0;
+        self.invalidate_root_tables();
+    }
+
+    fn invalidate_root_tables(&mut self) {
+        self.root_tables = 0;
+        self.root_table_writes = 0;
+    }
+
+    fn root_table_prepared(&self, epoch:u64, param:u32, writes:bool) -> bool {
+        self.root_table_epoch == epoch && 1u64.checked_shl(param).is_some_and(|bit|
+            self.root_tables & bit != 0 && (!writes || self.root_table_writes & bit != 0))
+    }
+
+    fn publish_root_table(&mut self, epoch:u64, param:u32, writes:bool) {
+        if self.root_table_epoch != epoch {
+            self.invalidate_root_tables();
+            self.root_table_epoch = epoch;
+        }
+        if let Some(bit) = 1u64.checked_shl(param) {
+            self.root_tables |= bit;
+            if writes { self.root_table_writes |= bit; }
+        }
     }
 
     fn constant_published(&self, param: u32) -> bool {
@@ -728,6 +754,35 @@ fn native_projection_requires_exact_slots_and_root_mutation() {
     state.host_roots[0].publish_constant(2,true);
     state.host_roots[0].clear_payloads();
     assert!(!state.host_roots[0].projection_matches(2,5,&slots,&words));
+}
+
+#[cfg(test)]
+#[test]
+fn root_table_publication_requires_recording_epoch_and_mutations() {
+    let mut state=State::default();
+    state.host_roots[0].set_signature(1);
+    state.host_roots[1].set_signature(2);
+    state.host_roots[0].publish_root_table(9,3,false);
+    state.host_roots[1].publish_root_table(9,3,true);
+    assert!(state.host_roots[0].root_table_prepared(9,3,false));
+    assert!(!state.host_roots[0].root_table_prepared(9,3,true));
+    state.host_roots[0].publish_root_table(9,3,true);
+    assert!(state.host_roots[0].root_table_prepared(9,3,true));
+    assert!(!state.host_roots[0].root_table_prepared(10,3,false));
+    state.host_roots[0].publish_root_table(10,4,false);
+    assert!(!state.host_roots[0].root_table_prepared(10,3,false));
+    assert!(state.host_roots[0].root_table_prepared(10,4,false));
+    state.set_constants(false,0,&[1],0);
+    assert!(!state.host_roots[0].root_table_prepared(10,4,false));
+    assert!(state.host_roots[1].root_table_prepared(9,3,true));
+    state.set_heaps(&[]);
+    assert!(!state.host_roots[1].root_table_prepared(9,3,true));
+    state.host_roots[1].publish_root_table(11,63,true);
+    state.host_roots[1].publish_root_table(11,64,true);
+    assert!(!state.host_roots[1].root_table_prepared(11,64,false));
+    assert!(state.host_roots[1].root_table_prepared(11,63,true));
+    state.external_compute();
+    assert!(!state.host_roots[1].root_table_prepared(11,63,true));
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -867,6 +922,7 @@ impl State {
         self.reflection_miss = None;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.host_roots.iter_mut().for_each(HostRootState::invalidate_root_tables);
         self.tables_gone = true;
     }
 }
@@ -1574,6 +1630,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.host_roots.iter_mut().for_each(HostRootState::invalidate_root_tables);
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -1586,7 +1643,9 @@ impl State {
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         // Every guest root mutation (including replacing a constant with a
         // table/view) invalidates the pure constant projection for this bind point.
-        self.host_roots[usize::from(compute)].constant_payloads = 0;
+        let host = &mut self.host_roots[usize::from(compute)];
+        host.constant_payloads = 0;
+        host.invalidate_root_tables();
         if compute {
             &mut self.compute
         } else {
@@ -3371,6 +3430,13 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        // The root slot already owns the same shadow until table retirement.
+        // Refresh and placed-write declarations are deduplicated by the
+        // deferred recording until a title write (which advances its epoch).
+        if !cfg!(feature = "diagnostics")
+            && self.host_roots[usize::from(compute)].root_table_prepared(list.epoch(),param,writes) {
+            return true;
+        }
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -3440,6 +3506,7 @@ impl State {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
         }
+        self.host_roots[usize::from(compute)].publish_root_table(list.epoch(),param,writes);
         true
     }
 
@@ -3456,6 +3523,10 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        if !cfg!(feature = "diagnostics")
+            && self.host_roots[usize::from(compute)].root_table_prepared(list.epoch(),param,false) {
+            return true;
+        }
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3522,6 +3593,7 @@ impl State {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
         }
+        self.host_roots[usize::from(compute)].publish_root_table(list.epoch(),param,false);
         true
     }
 
