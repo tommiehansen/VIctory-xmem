@@ -2038,34 +2038,49 @@ impl State {
         let mut bindings = Vec::new();
         // Keep each stage's dynamic proof index in its own namespace.
         // Each raw lease remains within the existing eight-view limit.
+        // Admission depends on the table and its declared extent, not on
+        // the individual native binding. Reuse it only within this draw;
+        // every descriptor still receives its own exact snapshot validation.
+        let mut admitted: Vec<(u64,u32)> = Vec::new();
         for (stage_index,stage) in p.stages.iter().enumerate() {
             let mut pending=Vec::new();
             let mut positions=Vec::new();
+            let mut tables: Vec<(u8,u64,u32)> = Vec::new();
             let t = stage.translated();
             for u in t.host.user_data.iter().filter(|u| matches!(u.root,
                 RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV))) {
-                let Root::Table(table) = *self.roots_ref(compute).get(usize::from(u.slot))? else {
-                    return None;
+                let position=(stage_index,u.root,u.slot,u.dword);
+                if positions.contains(&position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
+                let (table,max)=if let Some(&(_,table,max))=tables.iter().find(|&&(slot,_,_)|slot==u.slot){
+                    (table,max)
+                }else{
+                    let Root::Table(table) = *self.roots_ref(compute).get(usize::from(u.slot))? else {
+                        return None;
+                    };
+                    let max = t.used.iter().filter(|v| v.root == RootType::Table && v.slot == u.slot)
+                        .map(|v| v.table_offset_dwords).max()?;
+                    if !admitted.contains(&(table,max)){
+                        if table % 32 != 0 { return None; }
+                        let heap = self.heap_of(table)?;
+                        if heap.samplers() { return None; }
+                        let bytes = u64::from(max) * 4 + 32;
+                        let n = u64::from(max / 8 + 1);
+                        if u64::from(heap.index(table)?) + n > u64::from(heap.count()) { return None; }
+                        // CPU-only reservations are snapshotted even inside the direct window.
+                        let cpu_only = crate::um::cpu_ask(table, bytes, "record table");
+                        if !cpu_only && table.checked_sub(u64::from(RECORDS_SPACE))
+                            .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
+                        {
+                            #[cfg(feature = "diagnostics")]
+                            crate::records::native_profile_end(crate::records::native_profile_start(),
+                                "reject_direct_mutable_table",1,false);
+                            return None;
+                        }
+                        admitted.push((table,max));
+                    }
+                    tables.push((u.slot,table,max));
+                    (table,max)
                 };
-                if table % 32 != 0 { return None; }
-                let heap = self.heap_of(table)?;
-                if heap.samplers() { return None; }
-                let max = t.used.iter().filter(|v| v.root == RootType::Table && v.slot == u.slot)
-                    .map(|v| v.table_offset_dwords).max()?;
-                let bytes = u64::from(max) * 4 + 32;
-                let n = u64::from(max / 8 + 1);
-                if u64::from(heap.index(table)?) + n > u64::from(heap.count()) { return None; }
-                // The baseline snapshots CPU-only reservations even inside
-                // the direct address window. Match its decision exactly.
-                let cpu_only = crate::um::cpu_ask(table, bytes, "record table");
-                if !cpu_only && table.checked_sub(u64::from(RECORDS_SPACE))
-                    .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
-                {
-                    #[cfg(feature = "diagnostics")]
-                    crate::records::native_profile_end(crate::records::native_profile_start(),
-                        "reject_direct_mutable_table",1,false);
-                    return None;
-                }
                 let word=if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV) {
                     let proof=t.host.root_indexed_views.get(u.dword as usize)?;
                     if proof.table_slot!=u.slot||proof.shift!=5{return None;}
@@ -2077,8 +2092,6 @@ impl State {
                     at/4
                 } else {u.dword};
                 let address=table.checked_add(u64::from(word)*4)?;
-                let position=(stage_index,u.root,u.slot,u.dword);
-                if positions.contains(&position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
                 let kind=t.used.iter().find(|v|v.root==RootType::Table
                     &&v.slot==u.slot&&v.table_offset_dwords==word)?.kind;
                 if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}

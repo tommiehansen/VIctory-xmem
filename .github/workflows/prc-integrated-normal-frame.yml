@@ -32,6 +32,10 @@ jobs:
           grep -q '4 passed; 0 failed' bvh-slab.log
           VICTORY_BVH_SLAB_PRUNE=1 VICTORY_BVH_TRIANGLE_EARLY=1 VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-all.log
           grep -q '4 passed; 0 failed' bvh-all.log
+          VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_EMPTY_CHILD_PRUNE=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-empty.log
+          grep -q '4 passed; 0 failed' bvh-empty.log
+          VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 VICTORY_BVH_EMPTY_CHILD_PRUNE=1 VICTORY_BVH_SLAB_PRUNE=1 VICTORY_BVH_TRIANGLE_EARLY=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-full.log
+          grep -q '4 passed; 0 failed' bvh-full.log
           VICTORY_NATIVE_TEXTURE_SAMPLES=1 VICTORY_D3D12_WARP=1 cargo test --locked -p victory-shader --lib native_texture_sample_exact -- --ignored --nocapture --test-threads=1 | tee abi-sample.log
           test "$(grep -c DR14_ABI_SAMPLE_EXACT abi-sample.log)" = 6
           cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay --no-run
@@ -39,6 +43,8 @@ jobs:
           cargo test --locked -p victory-gpu --lib geometry_card:: -- --test-threads=1
           cargo test --locked -p victory-gpu --lib shadow:: -- --test-threads=1
           cargo test --locked -p victory-gpu --lib front_spans_tests -- --nocapture
+          VICTORY_SHADOW_SPARSE_EPOCHS=1 VICTORY_D3D12_WARP=1 cargo test --locked -p victory-gpu --lib fragmented_refresh_versions_exact -- --ignored --nocapture --test-threads=1 | tee epoch.log
+          grep -q 'SPARSE_EPOCH_EXACT ranges=4 initial=256 repeated=0 dirty=64' epoch.log
           cargo test --locked -p victory-gpu --lib packed_scatter_uses_fewer_payload_bytes_only -- --nocapture
           VICTORY_D3D12_WARP=1 cargo test --locked -p victory-gpu --lib packed_scatter_exact_gpu_replay -- --ignored --nocapture --test-threads=1 | tee upload.log
           grep -q 'PACKED_SCATTER_EXACT arms=2 bytes=4096' upload.log
@@ -48,7 +54,7 @@ jobs:
           grep -q '1 passed; 0 failed' uniform.log
           PRC_CARD_REPLAY=1 PRC_UPLOAD_TRACE=1 PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee guest.log
           test "$(grep -c 'PRC_GUEST_REPLAY backend=warp mode=thin.*oracle=exact' guest.log)" = 20
-          PRC_CARD_REPLAY=1 PRC_UPLOAD_TRACE=1 PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1 VICTORY_SEND_PACKED_RUNS=1 VICTORY_SEND_DIRECT_SINGLE=1 VICTORY_SEND_DIRECT_MULTI=1 VICTORY_NATIVE_RAW_SRV=1 VICTORY_NATIVE_GRAPHICS_ABI=1 VICTORY_NATIVE_INDIRECT_ABI=1 VICTORY_SHADOW_SPARSE_FRONT=1 VICTORY_SHADOW_SPARSE_FLUSH=1 VICTORY_SHADOW_DIRTY_QUEUE=1 VICTORY_NATIVE_TEXTURE_SAMPLES=1 VICTORY_NATIVE_MIXED_TABLES=1 VICTORY_GEOMETRY_ALLOC_HINT=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee guest-enabled.log
+          PRC_CARD_REPLAY=1 PRC_UPLOAD_TRACE=1 PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1 VICTORY_SEND_PACKED_RUNS=1 VICTORY_SEND_DIRECT_SINGLE=1 VICTORY_SEND_DIRECT_MULTI=1 VICTORY_NATIVE_RAW_SRV=1 VICTORY_NATIVE_GRAPHICS_ABI=1 VICTORY_NATIVE_INDIRECT_ABI=1 VICTORY_SHADOW_SPARSE_FRONT=1 VICTORY_SHADOW_SPARSE_FLUSH=1 VICTORY_SHADOW_SPARSE_EPOCHS=1 VICTORY_SHADOW_DIRTY_QUEUE=1 VICTORY_NATIVE_TEXTURE_SAMPLES=1 VICTORY_NATIVE_MIXED_TABLES=1 VICTORY_GEOMETRY_ALLOC_HINT=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee guest-enabled.log
           test "$(grep -c 'PRC_GUEST_REPLAY backend=warp mode=thin.*oracle=exact' guest-enabled.log)" = 20
           for log in guest.log guest-enabled.log; do
             test "$(grep -c 'PRC_CARD_REPLAY_EXACT' "$log")" = 10
@@ -75,4 +81,7 @@ jobs:
             bvh-combined.log
             bvh-slab.log
             bvh-all.log
+            bvh-empty.log
+            bvh-full.log
+            epoch.log
             abi-sample.log
