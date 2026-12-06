@@ -9868,9 +9868,9 @@ impl Host {
         static SUPPORTED:OnceLock<bool>=OnceLock::new();
         if !*SUPPORTED.get_or_init(||{
             let mut options=D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            unsafe{self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
-                (&raw mut options).cast(),size_of_val(&options) as u32).is_ok()}
-                && options.GPUUploadHeapSupported.as_bool()
+            let supported=unsafe{self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),size_of_val(&options) as u32).is_ok()};
+            supported && options.GPUUploadHeapSupported.as_bool()
         }){return None;}
         if self.video_memory().is_some_and(|[budget,used,..]|used.saturating_add(size)>=budget/100*97){
             return None;
