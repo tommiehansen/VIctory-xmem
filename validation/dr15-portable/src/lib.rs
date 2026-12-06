@@ -11,3 +11,6 @@ mod frame {
     // The portable tests exercise explicit frame transitions directly.
     pub(crate) fn current() -> u64 { 0 }
 }
+
+#[path = "../../../crates/victory-loader/src/semantic_events.rs"]
+mod semantic_events;

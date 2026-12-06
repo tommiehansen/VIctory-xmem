@@ -43,6 +43,7 @@ pub(crate) mod publish;
 pub mod range_allocator;
 pub mod resolution;
 pub mod root_sizes;
+pub mod semantic_events;
 pub mod resolve;
 #[cfg(windows)]
 mod stacks;

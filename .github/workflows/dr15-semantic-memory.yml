@@ -31,6 +31,7 @@ jobs:
       - run: rustup show
       - run: cargo test --locked -p victory-loader --lib detour::tests
       - run: cargo test --locked -p victory-loader --lib root_sizes::tests
+      - run: cargo test --locked -p victory-loader --lib semantic_events::tests
       - run: cargo test --locked -p victory-gpu --lib rootsize::tests
       - run: cargo check --locked -p victory
       - run: cargo check --locked -p victory --features diagnostics
