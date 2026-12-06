@@ -87,8 +87,10 @@ impl ComputePipeline {
 /// or queue submission is transferred to this object.
 pub mod borrowed {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc,Mutex,OnceLock};
     use ash::{Entry,Instance};
+
+    const MAX_IDLE_DESCRIPTORS:usize=16;
 
     struct Handles {
         _entry:Entry,
@@ -99,7 +101,16 @@ pub mod borrowed {
 
     struct Pipeline {
         inner:ComputePipeline,
+        idle:Mutex<Vec<(vk::DescriptorPool,vk::DescriptorSet)>>,
         _owner:Arc<Handles>,
+    }
+    impl Drop for Pipeline {
+        fn drop(&mut self){
+            let idle=self.idle.get_mut().unwrap_or_else(|e|e.into_inner());
+            for (pool,_) in idle.drain(..){
+                unsafe{self.inner.device.destroy_descriptor_pool(pool,None);}
+            }
+        }
     }
 
     /// The range is relative to the real Vulkan buffer, not the D3D12
@@ -119,10 +130,19 @@ pub mod borrowed {
         set:vk::DescriptorSet,
         root:Vec<u8>,
         groups:[u32;3],
+        reuse:bool,
     }
 
     impl Drop for PreparedDispatch {
         fn drop(&mut self){
+            // The caller has retired every recording and submission using this set.
+            if self.reuse {
+                let mut idle=self.pipeline.idle.lock().unwrap_or_else(|e|e.into_inner());
+                if idle.len()<MAX_IDLE_DESCRIPTORS {
+                    idle.push((self.pool,self.set));
+                    return;
+                }
+            }
             unsafe {self.pipeline.inner.device.destroy_descriptor_pool(self.pool,None);}
         }
     }
@@ -160,6 +180,15 @@ pub mod borrowed {
         pub unsafe fn prepare(&mut self,words:&[u32],ranges:&[BufferRange],
             root:&[u8],groups:[u32;3])->Result<PreparedDispatch>
         {
+            static REUSE:OnceLock<bool>=OnceLock::new();
+            let reuse=*REUSE.get_or_init(||std::env::var("VICTORY_VK_DESCRIPTOR_REUSE").as_deref()!=Ok("0"));
+            unsafe{self.prepare_with_reuse(words,ranges,root,groups,reuse)}
+        }
+
+        // Separate control for matched qualification of the same production path.
+        pub(super) unsafe fn prepare_with_reuse(&mut self,words:&[u32],ranges:&[BufferRange],
+            root:&[u8],groups:[u32;3],reuse:bool)->Result<PreparedDispatch>
+        {
             use ash::vk::Handle;
             let limits=&self.handles.limits;
             if ranges.is_empty() || ranges.len()>MAX_BINDINGS
@@ -174,24 +203,28 @@ pub mod borrowed {
             } else {
                 if self.pipelines.len()>=MAX_PIPELINES{return Err(vk::Result::ERROR_TOO_MANY_OBJECTS);}
                 let inner=ComputePipeline::create(&self.handles.device,words,ranges.len(),root.len())?;
-                let p=Arc::new(Pipeline{inner,_owner:self.handles.clone()});
+                let p=Arc::new(Pipeline{inner,idle:Mutex::new(Vec::new()),_owner:self.handles.clone()});
                 self.pipelines.push(p.clone());
                 p
             };
             let d=&pipeline.inner.device;
             let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(ranges.len() as u32)];
-            let pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)}?;
-            let layouts=[pipeline.inner.set];
-            let set=match unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))}{
-                Ok(s)=>s[0],
-                Err(e)=>{unsafe{d.destroy_descriptor_pool(pool,None);}return Err(e);}
+            let cached=if reuse {pipeline.idle.lock().unwrap_or_else(|e|e.into_inner()).pop()} else {None};
+            let (pool,set)=if let Some(pair)=cached {pair} else {
+                let pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)}?;
+                let layouts=[pipeline.inner.set];
+                let set=match unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))}{
+                    Ok(s)=>s[0],
+                    Err(e)=>{unsafe{d.destroy_descriptor_pool(pool,None);}return Err(e);}
+                };
+                (pool,set)
             };
             let infos:Vec<_>=ranges.iter().map(|r|[vk::DescriptorBufferInfo::default()
                 .buffer(vk::Buffer::from_raw(r.handle)).offset(r.offset).range(r.bytes)]).collect();
             let writes:Vec<_>=infos.iter().enumerate().map(|(i,info)|vk::WriteDescriptorSet::default().dst_set(set)
                 .dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info)).collect();
             unsafe{d.update_descriptor_sets(&writes,&[]);}
-            Ok(PreparedDispatch{pipeline,pool,set,root:root.to_vec(),groups})
+            Ok(PreparedDispatch{pipeline,pool,set,root:root.to_vec(),groups,reuse})
         }
     }
 
@@ -504,6 +537,31 @@ fn exclusive_compute_domain_exact() {
                 println!("VK_BORROWED_EXACT block={block} arm={arm} mode={mode} ns={ns} output_bytes={}",expected.len());
             }
         }
+        // Compare complete prepare/record/submit/retire, including descriptor updates.
+        // Retained original sets must remain unchanged while other sets are recycled.
+        for block in 0..8 {
+            let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+            for (arm,reuse) in order.into_iter().enumerate(){
+                let start=Instant::now();
+                for _ in 0..8 {
+                    let p0=unsafe{borrowed.prepare_with_reuse(&words,&left,&root,[1024,1,1],reuse)}.unwrap();
+                    let p1=unsafe{borrowed.prepare_with_reuse(&words,&right,&next,[1024,1,1],reuse)}.unwrap();
+                    domain.submit(0,0,|_,cmd,_|{
+                        unsafe{p0.record(cmd.as_raw());p1.record(cmd.as_raw());}
+                        Ok(())
+                    }).unwrap();
+                    drop((p0,p1));
+                }
+                let ns=start.elapsed().as_nanos();
+                assert_eq!(domain.read(c).unwrap(),expected);
+                println!("VK_BORROWED_REUSE_EXACT block={block} arm={arm} reuse={} ns={ns}",u32::from(reuse));
+            }
+        }
+        domain.submit(0,0,|_,cmd,_|{
+            unsafe{prepared0.record(cmd.as_raw());prepared1.record(cmd.as_raw());}
+            Ok(())
+        }).unwrap();
+        assert_eq!(domain.read(c).unwrap(),expected);
         // Prepared descriptor leases remain valid across repeated
         // recordings and are dropped only after every submission is fenced.
     }
