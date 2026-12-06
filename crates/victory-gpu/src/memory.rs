@@ -1490,9 +1490,10 @@ fn sizes_wait() -> bool {
 /// Whether a dispatch of the builder is its program of a structure's size:
 /// one thread, the structure's address and what to store (1: the compacted
 /// size) as constants, a small title buffer to store into.
-fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> bool {
+fn asks_size(written: &[u64], mut constants: impl Iterator<Item = u32>, threads: Option<[u32; 3]>) -> bool {
     threads == Some([1, 1, 1])
-        && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
+        && matches!((constants.next(), constants.next(), constants.next()),
+            (Some(_), Some(hi), Some(1..=3)) if (1..0x20).contains(&hi))
         && written
             .first()
             .is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
@@ -1592,7 +1593,7 @@ pub(crate) fn ready(
     heap: &HostHeap,
     addresses: &[u64],
     written: &[u64],
-    constants: &[u32],
+    constants: impl Iterator<Item = u32> + Clone,
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
@@ -1645,10 +1646,10 @@ pub(crate) fn ready(
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
         m.trace
-            .dispatch(frame, list, addresses, written, constants, threads);
+            .dispatch(frame, list, addresses, written, &constants.clone().take(4).collect::<Vec<_>>(), threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
+    if builds && sizes_wait() && asks_size(written, constants.clone(), threads) {
         list.first_use(SIZES);
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
@@ -1664,8 +1665,9 @@ pub(crate) fn ready(
     // memory is refused.
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
+    let mut constants = constants.peekable();
+    while let Some(c) = constants.next() {
+        if let Some(&high) = constants.peek()
             && (1..=0x1F).contains(&high)
             && c >= 0x1_0000
         {

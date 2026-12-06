@@ -1,0 +1,15 @@
+name: DR XIV streamed memory root inputs
+on:
+  push:
+    branches: ['btd/dr14-stream-memory-root-inputs-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib memory_root_words_preserve_flattened_order -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib prepared_draw_pipeline_tracks_final_replay -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib list::thin::tests -- --nocapture

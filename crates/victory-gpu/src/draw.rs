@@ -1401,6 +1401,27 @@ macro_rules! once {
     }};
 }
 
+fn root_constant_words(roots: &[Root]) -> impl Iterator<Item = u32> + Clone + '_ {
+    roots.iter().flat_map(|root| match root {
+        Root::Constants(words) => words.as_slice(),
+        _ => &[],
+    }).copied()
+}
+
+#[cfg(test)]
+#[test]
+fn memory_root_words_preserve_flattened_order() {
+    let roots = [Root::Constants(vec![1, 0x12340000]), Root::View(7),
+        Root::Constants(vec![]), Root::Constants(vec![0x11, 3]), Root::None];
+    let words = root_constant_words(&roots);
+    assert_eq!(words.clone().collect::<Vec<_>>(), vec![1, 0x12340000, 0x11, 3]);
+    assert_eq!(words.collect::<Vec<_>>(), vec![1, 0x12340000, 0x11, 3]);
+    assert_eq!(root_constant_words(&[]).count(), 0);
+    let mut many = Few::<u64, 8>::default();
+    for x in 0..40 { many.push(x); }
+    assert_eq!(&*many, &(0..40).collect::<Vec<_>>()[..]);
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -2123,35 +2144,29 @@ impl State {
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
         let heap = self.view_heap().1;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
-        // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
-        for root in self.roots_ref(compute) {
-            match root {
-                // (Of a program that only walks structures, the structures'
-                // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => {
-                    addresses.push(*address)
+        let mut addresses = Few::<u64, 16>::default();
+        let mut written = Few::<u64, 8>::default();
+        let roots = self.roots_ref(compute);
+        for &slot in &t.memory_inputs.written_slots {
+            if let Some(&Root::View(address)) = roots.get(usize::from(slot)) {
+                written.push(address);
+            }
+        }
+        if use_ != crate::memory::Use::Reads {
+            for root in roots {
+                if let Root::View(address) = root {
+                    addresses.push(*address);
                 }
-                Root::Constants(values) => constants.extend_from_slice(values),
-                _ => {}
             }
         }
-        for u in &t.host.user_data {
-            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
-                addresses.push(self.view_address(compute, u.slot, u.dword));
-            }
+        for &(slot, dword) in &t.memory_inputs.view_addresses {
+            addresses.push(self.view_address(compute, slot, dword));
         }
+        // Stream exactly the old flattened sequence, including adjacent
+        // words across root slots. No allocation or copy of root constants.
+        let constants = root_constant_words(roots);
         crate::memory::ready(
-            list, heap, &addresses, &written, &constants, use_, t.threads,
+            list, heap, &addresses, &written, constants, use_, t.threads,
         )
     }
 
@@ -2619,15 +2634,8 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores) && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let uses_memory = t
-                .host
-                .root_srvs
-                .contains(&victory_shader::emit::SLOT_MEMORY);
-            let uses_card = t
-                .host
-                .user_data
-                .iter()
-                .any(|u| u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD));
+            let uses_memory = t.memory_inputs.uses_memory;
+            let uses_card = t.memory_inputs.uses_card;
             let memory = if uses_memory || uses_card {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
@@ -2953,12 +2961,8 @@ impl State {
     }
 
     fn root_writes(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool) {
-        for u in t
-            .used
-            .iter()
-            .filter(|u| u.root == RootType::Descriptor && u.kind == ResourceType::Uav)
-        {
-            let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(u.slot))
+        for &slot in &t.memory_inputs.written_slots {
+            let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
             else {
                 continue;
             };

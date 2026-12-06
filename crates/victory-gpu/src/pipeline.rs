@@ -152,6 +152,31 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// Immutable root argument projection for memory readiness and write declarations.
+/// Preserve the original order and duplicates; this is part of translation.
+#[cfg(windows)]
+pub(crate) struct MemoryInputs {
+    pub(crate) uses_memory: bool,
+    pub(crate) uses_card: bool,
+    pub(crate) written_slots: Vec<u8>,
+    pub(crate) view_addresses: Vec<(u8, u32)>,
+}
+
+#[cfg(windows)]
+impl MemoryInputs {
+    fn new(host: &victory_shader::emit::HostShader, used: &[victory_shader::UsedResource]) -> Self {
+        use victory_shader::{ResourceType, RootType, emit};
+        Self {
+            uses_memory: host.root_srvs.contains(&emit::SLOT_MEMORY),
+            uses_card: host.user_data.iter().any(|u| u.root == RootType::Other(emit::USER_MEMORY_CARD)),
+            written_slots: used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                .map(|u| u.slot).collect(),
+            view_addresses: host.user_data.iter().filter(|u| u.root == RootType::Other(emit::USER_VIEW_ADDRESS))
+                .map(|u| (u.slot, u.dword)).collect(),
+        }
+    }
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
@@ -162,6 +187,7 @@ pub(crate) struct Translated {
     pub(crate) tables: crate::draw::TablePlan,
     // True only when the payload is a pure projection of title root constants.
     pub(crate) constant_payload: bool,
+    pub(crate) memory_inputs: MemoryInputs,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
@@ -254,6 +280,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     let constant_payload = host.user_data.iter().all(|u| u.root == victory_shader::RootType::Constants);
     Ok(Translated {
+        memory_inputs: MemoryInputs::new(&host, &used),
         constant_payload,
         host,
         threads,
@@ -590,6 +617,7 @@ fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
             .compile_native_projection(native.user_data.iter().map(|u|(u.root,u.index as usize)));
         let constant_payload = native.user_data.iter().all(|u| u.root == RootType::Constants);
         let translated = Translated {
+            memory_inputs: MemoryInputs::new(&native, &baseline.used),
             constant_payload,
             host: native, threads: baseline.threads, used: baseline.used.clone(), tables,
             stores: baseline.stores, stores_by_address: baseline.stores_by_address,
