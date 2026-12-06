@@ -4623,6 +4623,11 @@ mod tests {
         assert_eq!(recordings.len(), 1);
         recordings[0].wait();
         assert!(!recordings[0].back().is_null());
+        if land {
+            let recording = crate::list::host_list(recordings[0].back()).expect("translated host recording");
+            let (at, _) = buffer_bytes(guest_back).unwrap();
+            recording.assert_texture_readback_pair(at as usize);
+        }
         assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         if chain {
             assert!(std::sync::Arc::strong_count(&host_copy(final_image).unwrap()) > 2);
@@ -4631,6 +4636,9 @@ mod tests {
         // Observe the state after the queued guest submission, not before it.
         crate::queue::before_sync();
         if land {
+            // Draining queued submissions is not a GPU fence: the relay
+            // may still own the flight and has not landed its CPU copies.
+            crate::host::settle_for_fence();
             let (at, _) = buffer_bytes(guest_back).unwrap();
             let landed = unsafe { std::slice::from_raw_parts(at, 2048) };
             for i in 0..8 {

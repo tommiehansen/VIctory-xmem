@@ -6161,6 +6161,19 @@ impl HostList {
         Some((buffer, 0))
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_texture_readback_pair(&self, dst: usize) {
+        let d = self.deferred();
+        assert_eq!(d.backs.len(), 2, "both guest readbacks must record");
+        let (a, x, at, shape) = &d.backs[0];
+        let (b, y, bt, second) = &d.backs[1];
+        assert_eq!(a.as_raw(), b.as_raw(), "actual shared destination resource");
+        assert_eq!((*x,*y), (0,1024));
+        assert_eq!((*at,*bt), (dst,dst+1024));
+        assert_eq!((*shape,*second), ([16,4,256],[16,4,256]));
+        println!("DR14_TEXTURE_READBACK_RECORDING_EXACT shared=1 offsets=0,1024");
+    }
+
     /// A read back: once the list has run, copy the exact pitched rows
     /// from the recording-owned buffer region into title memory.
     pub(crate) fn defer_read_back(

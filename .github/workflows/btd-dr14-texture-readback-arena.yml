@@ -23,9 +23,10 @@ jobs:
         env:
           VICTORY_D3D12_WARP: '1'
           VICTORY_TEXTURE_FULL_OVERWRITE: '0'
-          VICTORY_TEXTURE_DIRECT_DEST: '0'
+          VICTORY_TEXTURE_DIRECT_READBACK: '0'
         run: |
           set -o pipefail
           cargo test --locked -p victory-gpu --lib texture_readback_arena_production_exact -- --nocapture --test-threads=1 | tee production.log
+          grep -q DR14_TEXTURE_READBACK_RECORDING_EXACT production.log
           grep -q DR14_TEXTURE_READBACK_PRODUCTION_EXACT production.log
       - run: cargo test --locked -p victory-gpu --lib direct_readback_ -- --nocapture --test-threads=1
