@@ -1,5 +1,5 @@
 import unittest
-from continuous_pr import plan, route_key, job_identity, FORK, UPSTREAM
+from continuous_pr import plan, route_key, job_identity, proof_identity, LEGACY_VERIFIED, FORK, UPSTREAM
 
 
 def pr(n, head="a", base="b", title="perf(gpu): test"):
@@ -33,6 +33,26 @@ class Discovery(unittest.TestCase):
 		self.assertEqual(job_identity(f"compare #651 native {key}"),(651,"native",key))
 		self.assertEqual(job_identity(f"compare #651 {'a'*40} {'b'*40} native"),(651,"native",key))
 		self.assertIsNone(job_identity("compare (truncated...)"))
+
+	def test_latest_handovers(self):
+		rows, pending = plan([pr(657),pr(659),pr(660)],{},20)
+		self.assertEqual(pending,6)
+		self.assertEqual({(r["pr"],r["mode"]) for r in rows},
+			{(657,"cpu"),(657,"native"),(659,"cpu"),(659,"native"),(660,"software"),(660,"native")})
+
+	def test_qualification_marker(self):
+		key=route_key(217,"a"*40,"b"*40,"cpu")
+		self.assertEqual(proof_identity(f"qualified-route-217-cpu-{key}"),(217,"cpu",key))
+		self.assertIsNone(proof_identity(f"pr-217-{key}-cpu"))
+		self.assertEqual(plan([pr(217)],{(217,"cpu",key):[(123,"success")]},8)[1],0)
+
+	def test_migrated_success_is_exact(self):
+		n, head, base, mode=LEGACY_VERIFIED[0]
+		p=pr(n);p["head"]["sha"]=head;p["base"]["sha"]=base
+		history={(n,mode,route_key(n,head,base,mode)):[(47590692671,"success")]}
+		self.assertEqual(plan([p],history,8)[1],0)
+		p["base"]["sha"]="c"*40
+		self.assertEqual(plan([p],history,8)[1],1)
 
 	def test_foreign_pr_never_executes(self):
 		p=pr(655);p["user"]["login"]="someone-else"
