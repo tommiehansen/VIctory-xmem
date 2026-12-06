@@ -88,14 +88,14 @@ static const uint GROUPS = 1u << 20;
 // record, 64 threads racing for one word, cost a round for each record of a
 // window, and in memory the CPU maps every atomic crosses the bus on a card of
 // its own.
-#if !SINGLE
+#if !SINGLE && !SMALL_SERIAL
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
 #endif
 [RootSignature(RS)]
-#if SINGLE
+#if SINGLE || SMALL_SERIAL
 [numthreads(1, 1, 1)]
 #else
 [numthreads(64, 1, 1)]
@@ -106,6 +106,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
+#if SMALL_SERIAL
+    // At most four records, all in the original single group. The
+    // command-list UAV barriers exclude other budget writers here.
+    // Charge each record in original lane order, without LDS or atomics
+    // racing across lanes. The original source and payload stay intact.
+    for (uint record = 0; record < eff_count; ++record) {
+        id.x = record;
+#endif
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
@@ -115,7 +123,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
-#if !SINGLE
+#if !SINGLE && !SMALL_SERIAL
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
@@ -165,7 +173,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
-#if SINGLE
+#if SINGLE || SMALL_SERIAL
     // Exactly one record. Charge at consumption, in the same list order
     // as the original clamp. No workgroup scratch, idle lanes or LDS barriers.
     if (!active) return;
@@ -281,6 +289,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
         }
     }
+#if SMALL_SERIAL
+    }
+#endif
 }
 "#;
 
@@ -309,6 +320,30 @@ fn clamp() -> Option<&'static Clamp> {
 
 fn make_single(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, &format!("#define SINGLE 1\n{SOURCE}"))
+}
+
+fn small_serial_clamp() -> Option<&'static Clamp> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_INDIRECT_SMALL_SERIAL").as_deref()==Ok("1")) {
+        return None;
+    }
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP.get_or_init(|| {
+        let made = host().ok_or_else(windows::core::Error::empty)
+            .and_then(|host| make_from(&host.device, &format!("#define SMALL_SERIAL 1\n{SOURCE}")));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => { tracing::warn!(error=%e, "small serial clamp unavailable"); None }
+        }
+    }).as_ref()
+}
+
+fn select_clamp(records: u32) -> Option<&'static Clamp> {
+    match records {
+        1 => single_clamp(),
+        2..=4 => small_serial_clamp(),
+        _ => None,
+    }.or_else(clamp)
 }
 
 fn single_clamp() -> Option<&'static Clamp> {
@@ -402,10 +437,27 @@ fn one_dim() -> bool {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let code = compile_clamp_code(amd(device), source)?;
+    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            ..Default::default()
+        })?;
+        #[cfg(feature = "diagnostics")]
+        crate::host::name(&pso, || crate::replay::play::CLAMP.into());
+        Ok(Clamp { root, pso })
+    }
+}
+
+fn compile_clamp_code(is_amd: bool, source: &str) -> windows::core::Result<ID3DBlob> {
     let parallel = true;
     let source = &format!(
         "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define ONE_DIM {}\n{source}",
-        widest(amd(device)),
+        widest(is_amd),
         REST,
         u8::from(parallel),
         u32::from(one_dim())
@@ -441,24 +493,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         }
         return Err(e);
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
-    unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
-            },
-            ..Default::default()
-        })?;
-        #[cfg(feature = "diagnostics")]
-        crate::host::name(&pso, || crate::replay::play::CLAMP.into());
-        Ok(Clamp { root, pso })
-    }
+    code.ok_or_else(windows::core::Error::empty)
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
@@ -503,7 +538,7 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let c = (spec.2 == 1).then(single_clamp).flatten().or_else(clamp)?;
+    let c = select_clamp(spec.2)?;
     let (budget, dst) = (list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
@@ -524,7 +559,7 @@ pub(crate) fn bound_ahead(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, budget, dst) = (select_clamp(spec.2)?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
@@ -2537,6 +2572,89 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     println!("DR12_SINGLE_CLAMP initial={initial} block={block} pos={pos} optimized={} records={N} elapsed_ns={elapsed_ns}",u32::from(optimized));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn warp_small_serial_clamp_exact_and_paired() {
+        let mut gpu = WarpHarness::new().expect("WARP required");
+        let serial = make_from(&gpu.device,&format!("#define SMALL_SERIAL 1\n{SOURCE}")).unwrap();
+        const STRIDE: u32 = 24;
+        const BUDGET: u32 = 1 << 27;
+        const CALLS: usize = 32;
+        let (src, src_ptr, _) = gpu.shared_buffer(4*u64::from(STRIDE));
+        let (count, count_ptr, _) = gpu.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+        let (back, back_ptr, _) = gpu.shared_buffer(CALLS as u64*4*u64::from(STRIDE));
+        for n in [2u32,4] {
+            for ahead in [false,true] {
+                for initial in [0,BUDGET-128,BUDGET] {
+                    unsafe {
+                        for i in 0..4 {
+                            let words = [[3u32,2,1,7,9,11],[1<<22,u32::MAX,1,13,17,19],
+                                [u32::MAX,65535,65535,23,29,31],[0,1,1,37,41,43]][i];
+                            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(),
+                                src_ptr.add(i*STRIDE as usize),STRIDE as usize);
+                        }
+                        for i in 0..CALLS { count_ptr.cast::<u32>().add(i).write_volatile(i as u32%(n+1)); }
+                    }
+                    for block in 0..4 {
+                        let order = if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                        let mut expected = None;
+                        for (pos,optimized) in order.into_iter().enumerate() {
+                            let dst = gpu.default_uav(4*u64::from(STRIDE));
+                            unsafe {
+                                std::ptr::write_bytes(budget_ptr,0,256);
+                                budget_ptr.cast::<u32>().write_volatile(initial);
+                                std::ptr::write_bytes(back_ptr,0,CALLS*4*STRIDE as usize);
+                            }
+                            let mut state = D3D12_RESOURCE_STATE_COMMON;
+                            let start = std::time::Instant::now();
+                            for i in 0..CALLS {
+                                let kind = [0u32,1,2,10][i%4];
+                                let active = if ahead {n} else {i as u32%(n+1)};
+                                assert!(record_clamp_as(if optimized {&serial} else {&gpu.clamp},&gpu.list,
+                                    (&dst,state),budget_gpu,(&src,0),
+                                    (!ahead).then_some((&count,(i*4) as u64)),(kind,STRIDE,n),ahead));
+                                unsafe {
+                                    gpu.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                                    if active!=0 {
+                                        gpu.list.CopyBufferRegion(&back,i as u64*4*u64::from(STRIDE),&dst,0,
+                                            u64::from(active*STRIDE));
+                                    }
+                                    gpu.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                                }
+                                state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                            }
+                            gpu.submit_and_wait();
+                            let elapsed_ns = start.elapsed().as_nanos();
+                            let got = unsafe {
+                                (std::slice::from_raw_parts(back_ptr,CALLS*4*STRIDE as usize).to_vec(),
+                                 std::slice::from_raw_parts(budget_ptr.cast::<u32>(),5).to_vec())
+                            };
+                            if let Some(expected)=&expected { assert_eq!(&got,expected); }
+                            else { expected=Some(got); }
+                            println!("DR12_SMALL_CLAMP records={n} ahead={} initial={initial} block={block} pos={pos} optimized={} elapsed_ns={elapsed_ns}",
+                                u32::from(ahead),u32::from(optimized));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "compile-only production DXBC export for AMD qualification"]
+    fn export_consumer_clamp_dxbc() {
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_CLAMP_EXPORT").expect("export path"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name,prefix) in [("legacy",""),("single","#define SINGLE 1\n"),("small","#define SMALL_SERIAL 1\n")] {
+            let code = compile_clamp_code(true,&format!("{prefix}{SOURCE}")).unwrap();
+            let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize()) };
+            std::fs::write(dir.join(format!("{name}.dxbc")),bytes).unwrap();
+            println!("DR12_CLAMP_DXBC {name} bytes={}",bytes.len());
         }
     }
 

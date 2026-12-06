@@ -37,6 +37,19 @@ jobs:
           set -o pipefail
           cargo test --locked -p victory-gpu --features diagnostics --lib host_list_budget_starts_empty_at_each_submission -- --nocapture | tee single-budget.log
           grep -q 'INDIRECT_BUDGET_ORACLE same_arguments=1 exhausted_hits=0 fresh_hits=1' single-budget.log
+      - name: Small serial ordered consumer qualification (WARP)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib warp_small_serial_clamp_exact_and_paired -- --nocapture --test-threads=1 | tee small-clamp.log
+          test "$(grep -c DR12_SMALL_CLAMP small-clamp.log)" = 192
+      - name: Export exact AMD-targeted production clamp DXBC
+        shell: bash
+        run: |
+          set -o pipefail
+          export VICTORY_CLAMP_EXPORT="$(cygpath -w "$PWD/clamp-dxbc")"
+          cargo test --locked -p victory-gpu --lib export_consumer_clamp_dxbc -- --ignored --nocapture
+          test "$(find clamp-dxbc -name '*.dxbc' | wc -l)" = 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -44,3 +57,5 @@ jobs:
           path: |
             single-clamp.log
             single-budget.log
+            small-clamp.log
+            clamp-dxbc/
