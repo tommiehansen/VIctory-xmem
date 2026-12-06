@@ -224,6 +224,23 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
     }
 
+/// Immutable raw SRVs reserved below even the portable one-million-slot cap.
+/// Slot zero of the range is the key/length metadata buffer.
+pub const BOUNDED_CONSTANT_KEYS: u32 = 900_000;
+pub const BOUNDED_CONSTANT_COUNT: u32 = 4096;
+
+pub fn bounded_constant_abi() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BOUNDED_CONSTANT_ABI.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BOUNDED_CONSTANT_ABI").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BOUNDED_CONSTANT_ABI: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
