@@ -10,9 +10,10 @@
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "requirement failed: %s\n", #x); exit(1); } } while (0)
 int main(int argc, char **argv)
 {
-    REQUIRE(argc == 5);
+    REQUIRE(argc == 5 || argc == 6);
+    int mesh = argc == 6;
     unsigned words = strtoul(argv[2], NULL, 10), wave = strtoul(argv[3], NULL, 10);
-    REQUIRE(words && words <= 64 && (wave == 32 || wave == 64));
+    REQUIRE((mesh ? words == 0 : (words && words <= 64)) && (wave == 32 || wave == 64));
     FILE *f = fopen(argv[1], "rb");
     REQUIRE(f);
     REQUIRE(!fseek(f, 0, SEEK_END));
@@ -46,7 +47,9 @@ int main(int argc, char **argv)
     REQUIRE(expected_id && props.properties.deviceID == expected_id);
     char family_name[64]; snprintf(family_name,sizeof(family_name),"RADV %s",argv[4]);
     REQUIRE(strcasestr(props.properties.deviceName,family_name) != NULL);
-    REQUIRE(wave>=sub.minSubgroupSize && wave<=sub.maxSubgroupSize && (sub.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT));
+    VkShaderStageFlagBits requested_stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_COMPUTE_BIT;
+    int fixed_wave = (sub.requiredSubgroupSizeStages & requested_stage) != 0;
+    REQUIRE(wave>=sub.minSubgroupSize && wave<=sub.maxSubgroupSize && (mesh || fixed_wave));
     printf("ACO_DEVICE %s driver=%s requested_wave=%u\n",props.properties.deviceName,driver.driverInfo,wave);
     uint32_t nq=0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical,&nq,NULL);
@@ -54,19 +57,21 @@ int main(int argc, char **argv)
     REQUIRE(qs);
     vkGetPhysicalDeviceQueueFamilyProperties(physical,&nq,qs);
     uint32_t family=0;
-    while(family<nq && !(qs[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+    while(family<nq && !(qs[family].queueFlags & (mesh ? VK_QUEUE_GRAPHICS_BIT : VK_QUEUE_COMPUTE_BIT))) ++family;
     REQUIRE(family<nq);
     free(qs);
-    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR exec={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR exec={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,.pNext=mesh ? &mesh_features : NULL};
     VkPhysicalDeviceVulkan13Features v13={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,.pNext=&exec};
     VkPhysicalDeviceVulkan12Features v12={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,.pNext=&v13};
     VkPhysicalDeviceFeatures2 features={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&v12};
     vkGetPhysicalDeviceFeatures2(physical,&features);
     REQUIRE(exec.pipelineExecutableInfo && v12.runtimeDescriptorArray && v13.subgroupSizeControl);
+    REQUIRE(!mesh || (mesh_features.meshShader && v13.dynamicRendering));
     float priority=1.0f;
     VkDeviceQueueCreateInfo q={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=family,.queueCount=1,.pQueuePriorities=&priority};
-    const char *extensions[]={VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME};
-    VkDeviceCreateInfo dci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.pNext=&features,.queueCreateInfoCount=1,.pQueueCreateInfos=&q,.enabledExtensionCount=1,.ppEnabledExtensionNames=extensions};
+    const char *extensions[]={VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,VK_EXT_MESH_SHADER_EXTENSION_NAME};
+    VkDeviceCreateInfo dci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.pNext=&features,.queueCreateInfoCount=1,.pQueueCreateInfos=&q,.enabledExtensionCount=mesh ? 2 : 1,.ppEnabledExtensionNames=extensions};
     VkDevice device;
     CHECK(vkCreateDevice(physical,&dci,NULL,&device));
     VkDescriptorSetLayoutBinding binding={.binding=0,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=16,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
@@ -74,7 +79,7 @@ int main(int argc, char **argv)
     VkDescriptorSetLayout set;
     CHECK(vkCreateDescriptorSetLayout(device,&dlci,NULL,&set));
     VkPushConstantRange pc={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.size=words*4};
-    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&set,.pushConstantRangeCount=1,.pPushConstantRanges=&pc};
+    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=mesh ? 0 : 1,.pSetLayouts=mesh ? NULL : &set,.pushConstantRangeCount=mesh ? 0 : 1,.pPushConstantRanges=mesh ? NULL : &pc};
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(device,&plci,NULL,&layout));
     VkShaderModuleCreateInfo smci={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=(size_t)len,.pCode=code};
@@ -84,17 +89,57 @@ int main(int argc, char **argv)
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,.requiredSubgroupSize=wave};
     VkComputePipelineCreateInfo cp={.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,.flags=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR|VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,.stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.pNext=&sg,.stage=VK_SHADER_STAGE_COMPUTE_BIT,.module=module,.pName="main"},.layout=layout};
     VkPipeline pipeline;
-    CHECK(vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&cp,NULL,&pipeline));
+    VkShaderModule fragment = VK_NULL_HANDLE;
+    if (!mesh) {
+        CHECK(vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&cp,NULL,&pipeline));
+    } else {
+        FILE *ff = fopen(argv[5],"rb"); REQUIRE(ff);
+        REQUIRE(!fseek(ff,0,SEEK_END));
+        long flen=ftell(ff); REQUIRE(flen>20 && flen%4==0);
+        rewind(ff);
+        uint32_t *fcode=malloc((size_t)flen); REQUIRE(fcode);
+        REQUIRE(fread(fcode,1,(size_t)flen,ff)==(size_t)flen && fcode[0]==0x07230203);
+        fclose(ff);
+        VkShaderModuleCreateInfo fm={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=(size_t)flen,.pCode=fcode};
+        CHECK(vkCreateShaderModule(device,&fm,NULL,&fragment));
+        free(fcode);
+        VkPipelineShaderStageCreateInfo stages[]={
+            {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.pNext=fixed_wave ? &sg : NULL,.stage=VK_SHADER_STAGE_MESH_BIT_EXT,.module=module,.pName="main"},
+            {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_FRAGMENT_BIT,.module=fragment,.pName="main"}
+        };
+        VkViewport viewport={.width=16,.height=16,.maxDepth=1};
+        VkRect2D scissor={.extent={16,16}};
+        VkPipelineViewportStateCreateInfo vp={.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,.viewportCount=1,.pViewports=&viewport,.scissorCount=1,.pScissors=&scissor};
+        VkPipelineRasterizationStateCreateInfo rs={.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,.polygonMode=VK_POLYGON_MODE_FILL,.cullMode=VK_CULL_MODE_NONE,.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE,.lineWidth=1};
+        VkPipelineMultisampleStateCreateInfo ms={.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT};
+        VkPipelineColorBlendAttachmentState blend={.colorWriteMask=0xf};
+        VkPipelineColorBlendStateCreateInfo cb={.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,.attachmentCount=1,.pAttachments=&blend};
+        VkFormat format=VK_FORMAT_R32G32B32A32_SFLOAT;
+        VkPipelineRenderingCreateInfo rendering={.sType=VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,.colorAttachmentCount=1,.pColorAttachmentFormats=&format};
+        VkGraphicsPipelineCreateInfo gp={.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,.pNext=&rendering,.flags=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR|VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,.stageCount=2,.pStages=stages,.pViewportState=&vp,.pRasterizationState=&rs,.pMultisampleState=&ms,.pColorBlendState=&cb,.layout=layout};
+        CHECK(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,NULL,&pipeline));
+        printf("NGG_GRAPHICS_PIPELINE requested_wave=%u forced=%d\n",wave,fixed_wave);
+    }
     PFN_vkGetPipelineExecutablePropertiesKHR get_props=(void*)vkGetDeviceProcAddr(device,"vkGetPipelineExecutablePropertiesKHR");
     PFN_vkGetPipelineExecutableStatisticsKHR get_stats=(void*)vkGetDeviceProcAddr(device,"vkGetPipelineExecutableStatisticsKHR");
     PFN_vkGetPipelineExecutableInternalRepresentationsKHR get_ir=(void*)vkGetDeviceProcAddr(device,"vkGetPipelineExecutableInternalRepresentationsKHR");
     REQUIRE(get_props && get_stats && get_ir);
     VkPipelineInfoKHR pi={.sType=VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR,.pipeline=pipeline};
-    n=0; CHECK(get_props(device,&pi,&n,NULL)); REQUIRE(n==1);
-    VkPipelineExecutablePropertiesKHR ep={.sType=VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR};
-    CHECK(get_props(device,&pi,&n,&ep)); REQUIRE(ep.subgroupSize==wave);
-    printf("ACO_EXECUTABLE %s wave=%u\n",ep.name,ep.subgroupSize);
-    VkPipelineExecutableInfoKHR ei={.sType=VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,.pipeline=pipeline,.executableIndex=0};
+    n=0; CHECK(get_props(device,&pi,&n,NULL)); REQUIRE(mesh ? n>=1 : n==1);
+    uint32_t num_exec=n;
+    VkPipelineExecutablePropertiesKHR *eps=calloc(n,sizeof(*eps)); REQUIRE(eps);
+    for(uint32_t i=0;i<n;++i) eps[i].sType=VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+    CHECK(get_props(device,&pi,&n,eps));
+    int saw_mesh=0;
+    for(uint32_t e=0;e<num_exec;++e) {
+    VkPipelineExecutablePropertiesKHR ep=eps[e];
+    if (mesh && (ep.stages & VK_SHADER_STAGE_MESH_BIT_EXT)) {
+        saw_mesh=1;
+        REQUIRE(!fixed_wave || ep.subgroupSize==wave);
+    }
+    REQUIRE(mesh || ep.subgroupSize==wave);
+    printf("ACO_EXECUTABLE %s wave=%u stages=0x%x\n",ep.name,ep.subgroupSize,ep.stages);
+    VkPipelineExecutableInfoKHR ei={.sType=VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,.pipeline=pipeline,.executableIndex=e};
     n=0; CHECK(get_stats(device,&ei,&n,NULL)); REQUIRE(n>0);
     VkPipelineExecutableStatisticKHR *stats=calloc(n,sizeof(*stats)); REQUIRE(stats);
     for(uint32_t i=0;i<n;++i) stats[i].sType=VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
@@ -123,7 +168,11 @@ int main(int argc, char **argv)
         free(ir[i].pData);
     }
     free(ir);
+    }
+    free(eps);
+    REQUIRE(!mesh || saw_mesh);
     vkDestroyPipeline(device,pipeline,NULL);
+    if (fragment) vkDestroyShaderModule(device,fragment,NULL);
     vkDestroyShaderModule(device,module,NULL);
     vkDestroyPipelineLayout(device,layout,NULL);
     vkDestroyDescriptorSetLayout(device,set,NULL);
