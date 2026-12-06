@@ -232,25 +232,37 @@ impl<T> MeshletCache<T> {
         if charge!=0 && charge<=self.budget && self.bytes<=self.budget-charge && self.eviction.is_none() {
             self.misses+=1;
             let added=self.add_charge(group,charge);
-            self.bytes+=added;
+            if added!=0 {
+                self.bytes+=added;
+            }
             let allocation=Self::allocation(group,charge);
             let entry=Box::new(Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses});
-            let mut dropped=Removed::new();
             if let Some(old)=self.map.insert_inline(key,entry) {
-                let old=*old;
-                Self::release_charge(&mut self.groups,&mut self.bytes,&old);
-                dropped.push(old.value);
-                self.tracking=self.bytes>=self.track_at;
-            } else {
-                self.entries+=1;
+                return self.finish_replacement(old,added);
             }
+            self.entries+=1;
             if added!=0 {
                 self.tracking=self.bytes>=self.track_at;
                 self.peak=self.peak.max(self.bytes);
             }
-            return dropped;
+            return Removed::new();
         }
         self.insert_inner(key,value,group,charge,0)
+    }
+
+    // Concurrent miss replacement is uncommon in sequential streaming.
+    #[cold]
+    #[inline(never)]
+    fn finish_replacement(&mut self,old:Box<Entry<T>>,added:u64)->Removed<T> {
+        let old=*old;
+        Self::release_charge(&mut self.groups,&mut self.bytes,&old);
+        self.tracking=self.bytes>=self.track_at;
+        if added!=0 {
+            self.peak=self.peak.max(self.bytes);
+        }
+        let mut dropped=Removed::new();
+        dropped.push(old.value);
+        dropped
     }
 
     #[inline]
