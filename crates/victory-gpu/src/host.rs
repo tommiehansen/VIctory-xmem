@@ -1280,7 +1280,6 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
-    texture_upload_seen: std::sync::atomic::AtomicBool,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -2489,6 +2488,7 @@ struct Deferred {
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
     texture_upload_cursor: Option<TextureUploadCursor>,
+    texture_upload_seen: bool,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -4138,7 +4138,6 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
-                texture_upload_seen: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -5302,7 +5301,6 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
-        self.texture_upload_seen.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6207,14 +6205,14 @@ impl HostList {
         if size == 0 || size > MAX {
             return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
         }
-        // Use the original allocation path before acquiring the recording
-        // lock. Concurrent first observations only allocate distinct buffers.
-        if !self.texture_upload_seen.load(Ordering::Relaxed) {
-            let (buffer, data) = self.upload(host, size)?;
-            self.texture_upload_seen.store(true, Ordering::Relaxed);
+        let mut d = self.deferred();
+        if !d.texture_upload_seen {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            d.hold_upload(buffer.clone(), size);
+            d.texture_upload_seen = true;
             return Some((buffer, 0, data));
         }
-        let mut d = self.deferred();
         if let Some(cursor) = d.texture_upload_cursor.as_mut() {
             if let Some(at) = texture_upload_offset(cursor.used, cursor.capacity, size) {
                 cursor.used = at + size;
