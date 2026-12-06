@@ -239,6 +239,7 @@ pub fn bounded_constant_abi() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_BOUNDED_CONSTANT_ABI: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BOUNDED_SLOTS: std::cell::Cell<Option<(u32,u32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Group consecutive guest loads only where their page and guard are proven.
