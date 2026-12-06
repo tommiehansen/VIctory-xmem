@@ -1,0 +1,63 @@
+name: Targeted write-watch lifecycle
+on:
+  push:
+    branches: [prc/312-native-watch-20261206]
+permissions:
+  contents: read
+jobs:
+  intervals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/benchmark-suite/targeted-312
+          rustc --edition=2024 -O intervals.rs -o intervals
+          ./intervals | tee interval.txt
+          test "$(grep -c '^INTERVAL312 ' interval.txt)" = 352
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: interval-production-components
+          path: tools/benchmark-suite/targeted-312/interval.txt
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cp tools/benchmark-suite/targeted-312/native.rs "$RUNNER_TEMP/native.rs"
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68 d34f1cb433b891a84f6740ac2b644a8c7dedc916
+          for pair in base:b581f7e0a8086158953a64068ba29305d5450d68 candidate:d34f1cb433b891a84f6740ac2b644a8c7dedc916; do
+            name="${pair%%:*}"; sha="${pair#*:}"
+            git worktree add --detach "$RUNNER_TEMP/$name" "$sha"
+            cd "$RUNNER_TEMP/$name"
+            test "$(git rev-parse HEAD)" = "$sha"
+            cat "$RUNNER_TEMP/native.rs" >> crates/victory-gpu/src/watch.rs
+            cargo test --locked --release -p victory-gpu --lib native_ahead_lifecycle --no-run
+            cd "$GITHUB_WORKSPACE"
+          done
+          for b in 0 1 2 3 4 5 6 7; do
+            if ((b%2==0)); then order=(base candidate candidate base); else order=(candidate base base candidate); fi
+            for p in 0 1 2 3; do
+              arm="${order[$p]}"
+              if [[ "$arm" = base ]]; then enabled=0; else enabled=1; fi
+              cd "$RUNNER_TEMP/$arm"
+              VICTORY_ASK_Ad34f1cb433b891a84f6740ac2b644a8c7dedc916_SCOPED="$enabled" PRC_312_ARM="$arm" PRC_312_BLOCK="$b" PRC_312_POS="$p" cargo test --locked --release -p victory-gpu --lib native_ahead_lifecycle -- --ignored --nocapture --test-threads=1 2>&1 | tee -a "$GITHUB_WORKSPACE/native.txt"
+            done
+          done
+          test "$(grep -c 'NATIVE312 case=' "$GITHUB_WORKSPACE/native.txt")" = 160
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-write-watch
+          path: native.txt
