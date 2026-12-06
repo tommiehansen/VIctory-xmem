@@ -6678,3 +6678,94 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+#[cfg(test)]
+impl State {
+    pub(crate) fn prc_baseline_set_topology(&mut self, list: &HostList, topology: u32) {
+        self.topology = topology;
+        self.native_targets.topology = topology;
+        self.topology_set = true;
+        let host = match topology {
+            RECTANGLES => 4,
+            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+                once!(topology, "console topology drawn as a triangle list");
+                4
+            }
+            t => t,
+        };
+        // SAFETY: an open list.
+        unsafe {
+            list.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+        };
+    }
+
+
+    pub(crate) fn prc_baseline_set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(v) = viewports.first() {
+            crate::host::spans::viewport(v.Width as u32, v.Height as u32);
+        }
+        self.viewports.clear();
+        self.viewports.extend_from_slice(viewports);
+        crate::draw::viewports(list, viewports);
+    }
+
+
+    pub(crate) fn prc_baseline_set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        self.scissors.clear();
+        self.scissors.extend_from_slice(rects);
+        crate::draw::scissors(list, rects);
+    }
+
+
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "real D3D12 raster recording cost"]
+fn prc_raster_actual_recording_paired() {
+    let host=crate::host::host().expect("D3D12 host");
+    for (mode,views) in [(0,1usize),(1,1),(2,1),(0,4),(1,4),(2,4),(3,1)] {
+        let measure=|candidate:bool| {
+            let list=host.new_list().expect("list");
+            let mut state=State::default();
+            let a=vec![D3D12_VIEWPORT { TopLeftX:0.0,TopLeftY:0.0,Width:128.0,Height:64.0,MinDepth:0.0,MaxDepth:1.0 };views];
+            let mut b=a.clone(); b[views-1].Width=64.0;
+            let c=vec![RECT {left:0,top:0,right:128,bottom:64};views];
+            let mut d=c.clone(); d[views-1].right=64;
+            let began=std::time::Instant::now();
+            let n=if mode==3 {1}else{2048};
+            for i in 0..n {
+                let changed=match mode {1=>i%2==1,2=>(i/8)%2==1,_=>false};
+                let (top,v,sc)=if changed {(5,&b[..],&d[..])}else{(4,&a[..],&c[..])};
+                if candidate {
+                    state.set_topology(&list,top);
+                    state.set_viewports(&list,v);
+                    state.set_scissors(&list,sc);
+                }else {
+                    state.prc_baseline_set_topology(&list,top);
+                    state.prc_baseline_set_viewports(&list,v);
+                    state.prc_baseline_set_scissors(&list,sc);
+                }
+            }
+            let elapsed=began.elapsed().as_nanos();
+            let changed=mode==1 || mode==2;
+            assert_eq!(state.topology,if changed {5}else{4});
+            assert!(same_viewports(&state.viewports,if changed {&b}else{&a}));
+            assert!(same_scissors(&state.scissors,if changed {&d}else{&c}));
+            if candidate {
+                let calls=match mode {0|3=>1,1=>2048,2=>256,_=>unreachable!()};
+                assert_eq!(state.raster_publications,[calls;3]);
+            }
+            unsafe {list.list.Close().unwrap();}
+            elapsed
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..16 {
+            let (baseline,candidate)=if pair%2==0 {(measure(false),measure(true))}
+                else {let c=measure(true);(measure(false),c)};
+            println!("PR_RASTER mode={mode} views={views} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+        }
+    }
+}
