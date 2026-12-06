@@ -129,11 +129,20 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$EXPECTED_HEAD"
+          if [ "$PR_NUMBER" = 303 ]; then
+            mkdir -p "$RUNNER_TEMP/ranking-harness"
+            cp tools/benchmark-suite/portable-gpu/residency_303.{py,rs} "$RUNNER_TEMP/ranking-harness/"
+          fi
           git checkout --detach "$EXPECTED_HEAD"
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           mkdir -p "$RUNNER_TEMP/native"
           cd "$GITHUB_WORKSPACE"
           case "$PR_NUMBER" in
+            303)
+              python "$RUNNER_TEMP/ranking-harness/residency_303.py" --repo . --base "$EXPECTED_MERGE_BASE" --head "$EXPECTED_HEAD" --out "$RUNNER_TEMP/native" 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'RESIDENCY_303_EXACT .*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 144
+              ;;
+
             650)
               export VICTORY_D3D12_WARP=1 VICTORY_BATCH_LIST_RECYCLE=1
               cargo test --locked --release -p victory-gpu --features diagnostics --lib recycle_concurrent_paired_tail_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
