@@ -4740,7 +4740,9 @@ impl Host {
             skip
         };
         // What flights in the air may write.
-        let air = line().written.clone();
+        // Only deferred CPU work uses the airborne write ranges.
+        // A proven native-only submission never reads them.
+        let air = if skip_empty_prep {Vec::new()} else {line().written.clone()};
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
@@ -4754,7 +4756,13 @@ impl Host {
         let mut pooled = Vec::new();
         let mut piece_uses=false;
         for list in runs {
-            let uploads = list.run_deferred(&mut batch, &air);
+            let uploads=if skip_empty_prep {
+                // No CPU steps or audit reads. Avoid empty instrumentation,
+                // list locking and deferred texture refresh bookkeeping.
+                #[cfg(test)]
+                DR15_EMPTY_DEFERRED_SKIPPED.fetch_add(1,Ordering::Relaxed);
+                Vec::new()
+            }else{list.run_deferred(&mut batch,&air)};
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
                 lists.push(Some(prelude));
@@ -4782,10 +4790,12 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
-        batch.fill();
+        if !skip_empty_prep {batch.fill();}
         stage.next("submit: the last refreshes");
-        batch.flush();
-        if !skip_empty_prep {crate::watch::ask_once_end();}
+        if !skip_empty_prep {
+            batch.flush();
+            crate::watch::ask_once_end();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(split::STEPS);
         #[cfg(feature = "diagnostics")]
@@ -6844,6 +6854,8 @@ impl HostList {
 
 #[cfg(test)]
 static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_EMPTY_DEFERRED_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
