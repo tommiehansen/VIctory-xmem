@@ -412,6 +412,13 @@ pub const TABLE: Table = Table {
 pub const WRITE_BACK_RVA: usize = 0x4e4b670;
 pub const WRITE_BACK_LEN: usize = 30;
 pub const WRITE_BACK_HASH: &str = "64f9fc06c1b628c35b844991221fbf292eea927658a36ef001c88a9e2276732c";
+const WRITE_BACK_LEAF: crate::detour::Leaf = crate::detour::Leaf { at: WRITE_BACK_RVA, len: WRITE_BACK_LEN, hash: WRITE_BACK_HASH };
+
+// Reference's coherent-host replacement. Installed last, after all detours.
+extern "system" fn write_back_leaf(address: usize, len: usize) {
+    fence(Ordering::Release);
+    written_back(address, len);
+}
 
 /// The functions as they were, one per detour.
 static ORIGINALS: [AtomicUsize; HOOKS] = [const { AtomicUsize::new(0) }; HOOKS];
@@ -576,6 +583,7 @@ impl Marks {
 /// (no other writer starts there), and its end is that heap's mark for the
 /// flip. A length of 0 names no byte.
 pub fn written_back(address: usize, len: usize) {
+    if address.checked_add(len).is_none() { return; }
     called(WRITE_BACK);
     let Some(s) = feeding() else {
         return;
@@ -1699,12 +1707,14 @@ pub unsafe fn install(
     if ATTEMPTED.swap(true, Ordering::AcqRel) {
         return Err(Error::AlreadyAttempted);
     }
+    unsafe { crate::detour::leaf_bytes(base, size, &WRITE_BACK_LEAF) }?;
     let hooks = handlers();
     install_all(
         |site| unsafe { crate::detour::displaced(base, size, site) }.map(|_| ()),
         |row, site| unsafe {
             crate::detour::detour(base, size, site, hooks[row], &ORIGINALS[row])
         },
+        || unsafe { crate::detour::replace_leaf(base, size, &WRITE_BACK_LEAF, write_back_leaf as *const () as usize) },
         || {
             IMAGE.store(base, Ordering::Release);
             assert!(SINKS.set(sinks).is_ok(), "heap event sink published twice");
@@ -1716,10 +1726,12 @@ pub unsafe fn install(
 fn install_all(
     mut validate: impl FnMut(&Site) -> Result<(), crate::detour::Error>,
     mut place: impl FnMut(usize, &Site) -> Result<(), crate::detour::Error>,
+    leaf: impl FnOnce() -> Result<(), crate::detour::Error>,
     publish: impl FnOnce(),
 ) -> Result<(), crate::detour::Error> {
     for site in &TABLE.sites { validate(site)?; }
     for (row, site) in TABLE.sites.iter().enumerate() { place(row, site)?; }
+    leaf()?;
     publish();
     Ok(())
 }
@@ -1737,7 +1749,7 @@ mod tests {
         assert_eq!(install_all(
             |site| if site.at == TABLE.sites[HOOKS - 1].at { Err(Error::Differs) } else { Ok(()) },
             |_, _| { placed.set(placed.get() + 1); Ok(()) },
-            || published.set(true),
+            || Ok(()), || published.set(true),
         ), Err(Error::Differs));
         assert_eq!(placed.get(), 0);
         assert!(!published.get());
@@ -1748,12 +1760,14 @@ mod tests {
                 |row, _| if row == fail { Err(Error::Protect) } else {
                     placed.set(placed.get() + 1); Ok(())
                 },
-                || published.set(true),
+                || Ok(()), || published.set(true),
             ), Err(Error::Protect));
             assert_eq!(placed.get(), fail);
             assert!(!published.get());
         }
-        assert_eq!(install_all(|_| Ok(()), |_, _| Ok(()), || published.set(true)), Ok(()));
+        assert_eq!(install_all(|_| Ok(()), |_, _| Ok(()), || Err(Error::Protect), || published.set(true)), Err(Error::Protect));
+        assert!(!published.get());
+        assert_eq!(install_all(|_| Ok(()), |_, _| Ok(()), || Ok(()), || published.set(true)), Ok(()));
         assert!(published.get());
     }
 

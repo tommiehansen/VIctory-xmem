@@ -249,29 +249,93 @@ pub unsafe fn detour(
             return Err(Error::Protect);
         }
         pages[index].1 = used + SLOT;
-        if VirtualProtect(target as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(Error::Protect);
-        }
-        let protection = old;
-        std::ptr::copy_nonoverlapping(entry.as_ptr(), target as *mut u8, entry.len());
-        let restored = VirtualProtect(target as *const _, site.len, protection, &mut old) != 0;
-        let flushed = FlushInstructionCache(GetCurrentProcess(), target as *const _, site.len) != 0;
-        if !restored || !flushed {
-            // No title thread runs yet. Restore the original bytes before refusing.
-            if VirtualProtect(target as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                std::process::abort();
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), target as *mut u8, bytes.len());
-            if VirtualProtect(target as *const _, site.len, protection, &mut old) == 0
-                || FlushInstructionCache(GetCurrentProcess(), target as *const _, site.len) == 0 {
-                std::process::abort();
-            }
-            return Err(Error::Protect);
-        }
+        publish_entry(target, &bytes, &entry)?;
         // Publish only after the entry and relay are executable and coherent.
         original.store(relay + JUMP_LEN, Ordering::Release);
     }
     Ok(())
+}
+
+/// Shared transactional publication, with the caller holding PATCHING.
+#[cfg(windows)]
+unsafe fn publish_entry(target: usize, bytes: &[u8], entry: &[u8]) -> Result<(), Error> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    assert_eq!(bytes.len(), entry.len());
+    let len = bytes.len();
+    let mut old = 0u32;
+    // SAFETY: caller validated the mapped, single-page entry, before execution.
+    unsafe {
+        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(Error::Protect);
+        }
+        let protection = old;
+        std::ptr::copy_nonoverlapping(entry.as_ptr(), target as *mut u8, entry.len());
+        let restored = VirtualProtect(target as *const _, len, protection, &mut old) != 0;
+        let flushed = FlushInstructionCache(GetCurrentProcess(), target as *const _, len) != 0;
+        if !restored || !flushed {
+            // No title thread runs yet. Restore the original bytes before refusing.
+            if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                std::process::abort();
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), target as *mut u8, bytes.len());
+            if VirtualProtect(target as *const _, len, protection, &mut old) == 0
+                || FlushInstructionCache(GetCurrentProcess(), target as *const _, len) == 0 {
+                std::process::abort();
+            }
+            return Err(Error::Protect);
+        }
+    }
+    Ok(())
+}
+
+/// Complete verified leaf, adapted from Mandy #151's flush_hook.rs.
+#[derive(Clone, Copy)]
+pub struct Leaf {
+    pub at: usize,
+    pub len: usize,
+    pub hash: &'static str,
+}
+
+pub fn leaf_entry(len: usize, handler: usize) -> Result<Vec<u8>, Error> {
+    if !(JUMP_LEN..=PAGE).contains(&len) { return Err(Error::Length(len)); }
+    let mut out = vec![0xcc; len];
+    out[..JUMP.len()].copy_from_slice(&JUMP);
+    out[JUMP.len()..JUMP_LEN].copy_from_slice(&(handler as u64).to_le_bytes());
+    Ok(out)
+}
+
+/// # Safety
+/// The complete mapped image is readable and no thread executes it.
+pub unsafe fn leaf_bytes(base: usize, size: usize, leaf: &Leaf) -> Result<Vec<u8>, Error> {
+    if !hash_ok(leaf.hash) { return Err(Error::NoHash); }
+    if !(JUMP_LEN..=PAGE).contains(&leaf.len) { return Err(Error::Length(leaf.len)); }
+    if base.checked_add(size).is_none() || leaf.at.checked_add(leaf.len).is_none_or(|end| end > size) {
+        return Err(Error::Outside);
+    }
+    let target = base + leaf.at;
+    if target % PAGE + leaf.len > PAGE { return Err(Error::CrossPage); }
+    // SAFETY: checked complete image extent; copy owned bytes for rollback.
+    let bytes = unsafe { std::slice::from_raw_parts(target as *const u8, leaf.len) };
+    if blake3::hash(bytes).to_hex().as_str() != leaf.hash { return Err(Error::Differs); }
+    Ok(bytes.to_vec())
+}
+
+/// # Safety
+/// As leaf_bytes; handler has the original ABI and process lifetime. The
+/// caller proves replacement preserves required host-visible behavior.
+#[cfg(windows)]
+pub unsafe fn replace_leaf(base: usize, size: usize, leaf: &Leaf, handler: usize) -> Result<(), Error> {
+    let _one = crate::console_insn::PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = unsafe { leaf_bytes(base, size, leaf) }?;
+    let entry = leaf_entry(leaf.len, handler)?;
+    unsafe { publish_entry(base + leaf.at, &bytes, &entry) }
+}
+
+#[cfg(not(windows))]
+pub unsafe fn replace_leaf(_: usize, _: usize, _: &Leaf, _: usize) -> Result<(), Error> {
+    Err(Error::NoRoom)
 }
 
 /// Stand-in off Windows: nothing is ever placed.
@@ -398,6 +462,28 @@ mod tests {
         assert_eq!(page_for(&pages, target), Some(2), "the first is out of reach, the second full");
         assert_eq!(page_for(&pages[..2], target), None);
         assert_eq!(page_for(&[(target - PAGE, PAGE - SLOT)], target), Some(0), "room for exactly one more");
+    }
+
+    #[test]
+    fn full_leaf_entry_and_extent_are_checked() {
+        let code = leaf_entry(30, 0x1234).unwrap();
+        assert_eq!(&code[..6], &JUMP);
+        assert_eq!(u64::from_le_bytes(code[6..14].try_into().unwrap()), 0x1234);
+        assert!(code[14..].iter().all(|&b| b == 0xcc));
+        assert!(leaf_entry(13, 0).is_err());
+        let mut image = vec![0u8; 8192];
+        let base = image.as_mut_ptr() as usize;
+        let at = (PAGE - base % PAGE) % PAGE;
+        let leaf = Leaf { at, len: 30, hash: leak_hash(&[0u8; 30]) };
+        assert_eq!(unsafe { leaf_bytes(base, image.len(), &leaf) }, Ok(vec![0;30]));
+        image[at+29]=1;
+        assert_eq!(unsafe { leaf_bytes(base, image.len(), &leaf) }, Err(Error::Differs));
+        assert_eq!(unsafe { leaf_bytes(base, at+29, &leaf) }, Err(Error::Outside));
+        let crossed = Leaf { at: at+PAGE-1, ..leaf };
+        // Use the full mapped length only if the crossed extent fits.
+        if crossed.at + crossed.len <= image.len() {
+            assert_eq!(unsafe { leaf_bytes(base,image.len(),&crossed) }, Err(Error::CrossPage));
+        }
     }
 
     /// A detour of a function of ours, run: the handler is called in its
