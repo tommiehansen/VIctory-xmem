@@ -738,3 +738,18 @@ Stream/vector inverse throughput estimates +15 to +34; triangle -2 to +3; slab i
 - Sparse-hit sort: transplanted the two semantic hunks of BTD 415f4ed0ea41459d09815ff72a93c5c35d15133c onto pinned prior PRC BVH harness 0219a29c (second hunk context ends before BTD-only node_skip), added cache key, pushed isolated prc/dr14-sparse-hit-qualification-20261206 4ca900b050db5c4f75b41a01f6cc11b1f00b393c. Four explicit modes: plain, stream/vector control, sparse only, stream/vector+sparse; 8 balanced blocks per mode/width = 64 exact WARP timing rows expected, 72 final ACO rows expected. Existing CPU oracle covers zero/one/two/three box hits and triangle hit/miss; explicit all-mask/tie coverage remains to be verified. No benefit asserted, prior rejected variants not reopened standalone. CI 47681323102 in_progress.
 
 - Benchmark formatting: updated and verified unchanged heads for #670 276f3409 (pixel invocations / static ISA), #469 755d41d8 (each mode, resource/translation metrics), #630 9f1d386c (counts; percentage N/A for zero baseline), #664 ef1fd4f0 (both historical and current static rows). Preserved all original evidence and numerical values, no reruns. 13 PR bodies corrected overall. HWRT live metadata: #468 LOCKhart07 draft/conflicting, #429/#452/#602/#633/#634 all Ready/conflicting, order retained; no edits to external foundation or upstream merge. No newly established promotion at this checkpoint.
+
+- Verified f296b7c CI47680295972/47680295929 all jobs successful; new 980477a8 CI47681096299 Vulkan/production passed, native CI47681096312 running. No simultaneous normal workload proof.
+- Sparse sort CI47681323102 timed/export passed; 64 exact WARP timing rows (8 blocks/mode/width), ACO compile pending. Values below are pooled arm medians and median within-block percentage change, not identical estimators.
+
+| Workload / comparison | Baseline µs | Candidate µs | Difference µs | Paired change | Wins |
+|---|---:|---:|---:|---:|---:|
+| Narrow plain → sparse | 514.35 | 556.45 | +42.10 | +8.19% | 2/8 |
+| Narrow stream → stream+sparse | 560.30 | 526.25 | -34.05 | -6.69% | 7/8 |
+| Narrow plain → stream+sparse | 514.35 | 526.25 | +11.90 | +1.92% | 3/8 |
+| Wide plain → sparse | 528.45 | 518.90 | -9.55 | +2.91% | 4/8 |
+| Wide stream → stream+sparse | 525.00 | 493.45 | -31.55 | -4.59% | 7/8 |
+| Wide plain → stream+sparse | 528.45 | 493.45 | -35.00 | -7.98% | 6/8 |
+
+Sparse alone fails net benefit; combined relative to stream control improves but narrow versus vanilla regresses; no promotion/default-on, await final flag-specific ACO and targeted sparse density/ties. No gameplay claims.
+- HWRT conflict: upstream main 8c4e6633098326b94873f86140974306824b0cce diverged 150 ahead/5 behind #468 pinned 27a168313d04af13ca3631c31dfee60c456a3383, merge base 0fd7614b. Dry-run identified 3 context conflicts (Features field in bitcode/opt.rs, structure.rs test insertion before newer tests, docs section before Runtime-only settings). Applied exact unique hunks elsewhere, preserved new upstream context and copied new rayquery files from pinned head. Isolated PRC-only branch prc/dr14-hwrt-foundation-conflict-20261206 commit de8bac671b613547dee65fc4a9aa82de6cb6a459 (13 foundation files + compile/regression CI). No edits to LOCKhart07 branch, no upstream merges, no repeated unsupported DXR pipeline test. CI 47681955131 in_progress; qualification pending. Hand off resolved foundation to TL/owner after passing; downstream stack not yet reconciled and no traversal/indirect elapsed gain.
