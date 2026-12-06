@@ -39,11 +39,6 @@ use crate::shadow::Shadow;
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
-fn shared_snapshot_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_SHARE_SNAPSHOT").is_some_and(|v| v == "1"))
-}
-
 // Only adjacent CPU-source, card-only copies. The same submission snapshot
 // must cover exactly the same bytes and neither destination may touch it.
 fn shared_snapshot_span(src: usize, len: usize, dst: usize, previous: (usize, usize, usize)) -> bool {
@@ -265,10 +260,17 @@ impl HostList {
         let Some(to) = placed.or_else(|| crate::shadow::peek(dst as u64, len as u64)) else {
             return false;
         };
-        let card_only = to.in_place();
         let own = shaders_own(src, len);
-        let share = card_only && own.is_none() && (65536..=MOST).contains(&len)
-            && shared_snapshot_on();
+        self.place_copy_resolved(host, dst, src, len, to, own, true)
+    }
+
+    // The title-address resolver above is unchanged. The test drives this
+    // recording and submission path with real D3D12 placed buffers.
+    fn place_copy_resolved(&self, host: &Host, dst: usize, src: usize, len: usize,
+        to: std::sync::Arc<Shadow>, own: Option<std::sync::Arc<Shadow>>, allow_share: bool,
+    ) -> bool {
+        let card_only = to.in_place();
+        let share = allow_share && card_only && own.is_none() && (65536..=MOST).contains(&len);
         let reused = if share {
             let deferred = self.deferred();
             match deferred.copies.last() {
@@ -449,5 +451,125 @@ mod shared_snapshot_tests {
         assert!(!ok(source, n, 0x40000, (source, n, source + 4)));
         assert!(!ok(source, n, usize::MAX - 4, previous));
         assert!(!ok(usize::MAX - 4, n, 0x40000, (usize::MAX - 4, n, 0x30000)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_placed_snapshot_submission() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+    const N: usize = 128 << 10;
+    let host = host().expect("D3D12 host");
+    // Reserve guest labels for two real placed GPU destinations and a sparse CPU source.
+    let mem = unsafe { VirtualAlloc(std::ptr::null(), N * 4, MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+    assert!(!mem.is_null());
+    let src = mem as usize;
+    let a = src + N;
+    let b = src + 2*N;
+    let mutation = src + 3*N;
+    for at in [src, mutation] {
+        assert_eq!(unsafe { VirtualAlloc(at as *const _, N/2, MEM_COMMIT, PAGE_READWRITE) } as usize, at);
+    }
+
+    let target = |at: usize| {
+        let heap: ID3D12Heap = unsafe { host.device.CreateHeap(&D3D12_HEAP_DESC {
+            SizeInBytes: N as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        }) }.expect("placed heap");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: N as u64,
+            Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { host.device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }.unwrap();
+        let buffer = buffer.unwrap();
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Shadow::test_placed_copy_target(crate::inplace::Placed { buffer, heap, gpu, bias: 0 }, at as u64, N as u64)
+    };
+    let queue: ID3D12CommandQueue = unsafe { host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+    }) }.unwrap();
+    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    let mut tick = 0u64;
+    let pattern = |seed: u8, at: usize| {
+        for i in 0..N/2 {
+            unsafe { (at as *mut u8).add(i).write(seed.wrapping_add((i ^ (i>>7)) as u8)) };
+        }
+    };
+    let expected = |seed: u8| {
+        let mut bytes = vec![0; N];
+        for (i, v) in bytes[..N/2].iter_mut().enumerate() { *v = seed.wrapping_add((i ^ (i>>7)) as u8); }
+        bytes
+    };
+
+    // Both arms, with exact fallback for an intervening title copy or
+    // a destination that aliases the preceding one. Re-submit each list.
+    for allow in [false, true] {
+        for scenario in 0..3 {
+            let list = host.new_list().expect("list");
+            let x = target(a);
+            let y = if scenario == 2 { x.clone() } else { target(b) };
+            let second = if scenario == 2 { a } else { b };
+            let wx = std::sync::Arc::downgrade(&x);
+            let wy = std::sync::Arc::downgrade(&y);
+            assert!(list.place_copy_resolved(host, a, src, N, x.clone(), None, allow));
+            if scenario == 1 {
+                list.defer_copy(src as *mut u8, mutation as *const u8, N/2);
+            }
+            assert!(list.place_copy_resolved(host, second, src, N, y.clone(), None, allow));
+            {
+                let d = list.deferred();
+                let copies: Vec<_> = d.copies.iter().filter_map(|s| match s { Step::Placed(p) => Some(p), _ => None }).collect();
+                assert_eq!(copies.len(), 2);
+                assert_eq!(copies[1].reused_source, allow && scenario == 0);
+                assert_eq!(copies[0].from == copies[1].from, allow && scenario == 0);
+            }
+            let rb = host.read_back_buffer((2*N) as u64).expect("readback");
+            unsafe {
+                wait_for_all(host, &list.list);
+                list.list.CopyBufferRegion(&rb, 0, &x.buffer, 0, N as u64);
+                list.list.CopyBufferRegion(&rb, N as u64, &y.buffer, 0, N as u64);
+                list.list.Close().unwrap();
+            }
+            drop(x); drop(y);
+            assert!(wx.upgrade().is_some() && wy.upgrade().is_some());
+            for seed in [11u8, 79] {
+                pattern(seed, src);
+                pattern(seed.wrapping_add(29), mutation);
+                let mut batch = Batch::default();
+                let _ = list.run_deferred(&mut batch, &[]);
+                batch.fill();
+                assert!(batch.placed.is_empty());
+                tick += 1;
+                unsafe {
+                    let cmd: ID3D12CommandList = list.list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cmd)]);
+                    queue.Signal(&fence, tick).unwrap();
+                    fence.SetEventOnCompletion(tick, event).unwrap();
+                    assert_eq!(WaitForSingleObject(event, INFINITE).0, 0);
+                    let mut data = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut data)).unwrap();
+                    let actual = std::slice::from_raw_parts(data.cast::<u8>(), 2*N);
+                    assert_eq!(&actual[..N], expected(seed).as_slice());
+                    let second_seed = if scenario == 1 { seed.wrapping_add(29) } else { seed };
+                    assert_eq!(&actual[N..], expected(second_seed).as_slice());
+                    rb.Unmap(0, None);
+                }
+                println!("DR14_PLACED_SNAPSHOT allow={allow} scenario={scenario} seed={seed} exact_bytes={} reused={}", 2*N, allow && scenario == 0);
+            }
+            drop(list);
+            assert!(wx.upgrade().is_none() && wy.upgrade().is_none());
+        }
+    }
+    unsafe {
+        windows::Win32::Foundation::CloseHandle(event).unwrap();
+        assert_ne!(VirtualFree(mem.cast(), 0, MEM_RELEASE), 0);
     }
 }

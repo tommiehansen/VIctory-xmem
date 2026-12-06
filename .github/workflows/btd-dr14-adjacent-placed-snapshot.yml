@@ -11,3 +11,6 @@ jobs:
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --lib adjacent_placed_snapshot_requires_exact_disjoint_ranges -- --nocapture
+      - run: cargo test --locked -p victory-gpu --features diagnostics --lib adjacent_placed_snapshot_submission -- --nocapture
+        env:
+          VICTORY_D3D12_WARP: '1'
