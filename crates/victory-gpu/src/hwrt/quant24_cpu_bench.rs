@@ -133,6 +133,16 @@ fn quant24_cpu_exact_and_paired() {
             println!("quant24_cpu,{count},{block},{},{}",if simd{"simd"}else{"original"},start.elapsed().as_nanos());
         }}
     }
+    for (count,stride) in [(1usize,8usize),(3,8),(32,8),(127,8),(128,12),(1024,16),(129,9),(257,24)] {
+        for &(bias,scale) in &headers {for swizzle in [0,1,2,3,255]{
+            let(mut a,mut b)=(vec![0x5a;16],vec![0x5a;16]);
+            let x=baseline(&input,count,stride,bias,scale,swizzle,&mut a);
+            let y=quant24_cpu::auto(&input,count,stride,bias,scale,swizzle,&mut b);
+            assert_eq!(a,b,"fallback count {count}, stride {stride}, swizzle {swizzle}");
+            assert_eq!(x.0.map(f32::to_bits),y.0.map(f32::to_bits));
+            assert_eq!(x.1,y.1);
+        }}
+    }
     println!("quant24_fallback,count,stride,block,variant,ns");
     for (count,stride) in [(3usize,8usize),(32,8),(127,8),(128,12),(1024,16)] {
         let repeats=(262144/count).max(4);
@@ -144,8 +154,7 @@ fn quant24_cpu_exact_and_paired() {
                 out.clear();
                 let swizzle=(i%3) as u32;
                 let result=if candidate {
-                    quant24_cpu::decode(black_box(&input),count,stride,bias,scale,swizzle,&mut out)
-                        .unwrap_or_else(||baseline(black_box(&input),count,stride,bias,scale,swizzle,&mut out))
+                    quant24_cpu::auto(black_box(&input),count,stride,bias,scale,swizzle,&mut out)
                 }else{baseline(black_box(&input),count,stride,bias,scale,swizzle,&mut out)};
                 black_box((&out,result));
             }

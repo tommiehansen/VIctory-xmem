@@ -34,6 +34,37 @@ pub(super) fn decode(vb:&[u8],count:usize,stride:usize,bias:[f32;3],scale:[f32;3
     {let _=(bias,scale,swizzle,stage);None}
 }
 
+// One classification and one append per vertex, preserving the original
+// scalar FMA order, packed stride, and diagnostic classes.
+pub(super) fn scalar(vb:&[u8],count:usize,stride:usize,bias:[f32;3],scale:[f32;3],swizzle:u32,stage:&mut Vec<u8>)->([f32;3],[u64;5]) {
+    let mut classes=[0u64;5];
+    let mut first=[0.0f32;3];
+    stage.reserve(count*12);
+    for i in 0..count {
+        let at=i*stride;
+        let w0=u32::from_le_bytes(vb[at..at+4].try_into().unwrap());
+        let w1=u32::from_le_bytes(vb[at+4..at+8].try_into().unwrap());
+        let a=scale[0].mul_add((w0>>8) as f32,bias[0]);
+        let b=scale[1].mul_add((((w1&0xffff)<<8)|(w0&0xff)) as f32,bias[1]);
+        let c=scale[2].mul_add((w1>>16) as f32,bias[2]);
+        let p=match swizzle {0=>[c,b,a],1=>[b,c,a],_=>[a,b,c]};
+        let pos=classify(p,&mut classes);
+        if i==0 {first=pos;}
+        let mut bytes=[0u8;12];
+        bytes[..4].copy_from_slice(&pos[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&pos[1].to_le_bytes());
+        bytes[8..].copy_from_slice(&pos[2].to_le_bytes());
+        stage.extend_from_slice(&bytes);
+    }
+    (first,classes)
+}
+
+#[inline]
+pub(super) fn auto(vb:&[u8],count:usize,stride:usize,bias:[f32;3],scale:[f32;3],swizzle:u32,stage:&mut Vec<u8>)->([f32;3],[u64;5]) {
+    decode(vb,count,stride,bias,scale,swizzle,stage)
+        .unwrap_or_else(||scalar(vb,count,stride,bias,scale,swizzle,stage))
+}
+
 #[cfg(target_arch="x86_64")]
 #[target_feature(enable="avx2,fma")]
 unsafe fn decode_avx2(vb:&[u8],count:usize,bias:[f32;3],scale:[f32;3],swizzle:u32,stage:&mut Vec<u8>)->([f32;3],[u64;5]) {
