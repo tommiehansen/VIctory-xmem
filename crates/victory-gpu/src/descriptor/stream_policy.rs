@@ -36,6 +36,10 @@ pub(crate) struct StreamQueueStats {
 pub(crate) struct ReadyIndex(BTreeSet<(u64, u64, u32)>);
 
 impl ReadyIndex {
+    pub(crate) fn from_slots(slots: impl IntoIterator<Item=(u32,u64,u64)>) -> Self {
+        Self(slots.into_iter().map(|(slot,due,written)| (due.max(written),written,slot)).collect())
+    }
+
     pub(crate) fn update(&mut self, slot: u32, due: u64, written: u64, add: bool) {
         let key = (due.max(written), written, slot);
         if add {
@@ -270,6 +274,23 @@ mod tests {
         assert!(!admit_stream_pass(&stats, true));
         stats.due_sample += 1;
         assert!(admit_stream_pass(&stats, true));
+    }
+
+    #[test]
+    fn bulk_ready_index_preserves_keys_ages_and_updates() {
+        let slots: Vec<_>=(0..4096u32).map(|slot| (slot,u64::from(slot%31),u64::from(slot%23))).collect();
+        let mut bulk=ReadyIndex::from_slots(slots.iter().rev().copied());
+        let mut incremental=ReadyIndex::default();
+        for &(slot,due,written) in &slots { incremental.update(slot,due,written,true); }
+        assert_eq!(bulk.0,incremental.0);
+        for frame in 0..64 { assert_eq!(bulk.ages(frame),incremental.ages(frame)); }
+        for &(slot,due,written) in slots.iter().step_by(7) {
+            for index in [&mut bulk,&mut incremental] {
+                index.update(slot,due,written,false);index.update(slot,due+41,written+41,true);
+            }
+        }
+        assert_eq!(bulk.0,incremental.0);
+        for frame in 0..96 { assert_eq!(bulk.ages(frame),incremental.ages(frame)); }
     }
 
     #[test]

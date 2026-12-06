@@ -2307,11 +2307,9 @@ impl HostHeap {
         if due_sample >= crate::descriptor::stream_policy::BACKLOG_THRESHOLD / 2
             && due_age < 2 && q.stream_ready.is_none()
         {
-            let mut ready = crate::descriptor::stream_policy::ReadyIndex::default();
-            for (&slot, waiting) in &q.slots {
-                ready.update(slot, waiting.due, waiting.written, true);
-            }
-            q.stream_ready = Some(ready);
+            q.stream_ready = Some(crate::descriptor::stream_policy::ReadyIndex::from_slots(
+                q.slots.iter().map(|(&slot,waiting)| (slot,waiting.due,waiting.written))
+            ));
             q.stream_cursor = Default::default();
         }
         let (sampled_oldest_write, oldest_overdue) = q.stream_ready.as_ref()
