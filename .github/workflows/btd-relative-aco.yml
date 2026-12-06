@@ -1,7 +1,7 @@
-name: Wide SMEM matched actual AMD ISA
+name: Wide-only SMEM exact fallback and AMD qualification
 on:
   push:
-    branches: ['prc/352-final-aco-20261206']
+    branches: ['prc/352-wide-only-validation-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -23,12 +23,20 @@ jobs:
           set -euo pipefail
           VICTORY_SMEM_EXPORT_ONLY="$GITHUB_WORKSPACE/smem-export" cargo test --locked -p victory-shader --lib wide_smem_guest_directory_semantic_exact -- --nocapture --test-threads=1 2>&1 | tee export.txt
           test "$(grep -c 'SMEM_EXPORT case=' export.txt)" = 16
+      - name: Exact wide and shifted-fallback semantic controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib wide_smem_and_uniform_shifted_guest_loads -- --nocapture
+          cargo test --locked -p victory-shader --lib wide_smem_guest_directory_semantic_exact -- --nocapture --test-threads=1 2>&1 | tee semantic.txt
+          test "$(grep -c SMEM_SEMANTIC_EXACT semantic.txt)" = 16
       - uses: actions/upload-artifact@v4
         with:
           name: smem-export
           path: |
             smem-export/
             export.txt
+            semantic.txt
   compile:
     needs: export
     runs-on: ubuntu-24.04
@@ -52,7 +60,7 @@ jobs:
           find compute-input -name '*.dxil' -o -name '*.words' | while read -r f; do cp "$f" offline-export/; done
           test "$(find offline-export -name '*.dxil' | wc -l)" = 16
           cp "$(find compute-input -name export.txt -print -quit)" offline-export/
-          printf '%s\n' '352 376aa905bd68c4fee3fc0ace6258f7ebf218512f semantic-fixture bf1152d7d74d342fe37d32df39dbd4c39ca9f429' > offline-export/production-revision.txt
+          printf '%s\n' '352 wide-only 8dfee4322d34abd25b89ccbdd56e68b80a900dc3 (fixture from pinned qualification)' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |

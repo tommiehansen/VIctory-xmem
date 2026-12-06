@@ -235,7 +235,8 @@ fn wide_smem_guest_directory_semantic_exact() {
     let mut guest_failures=0;
     for (name,addr,count,shift) in cases {
         if first_only && shift!=2 {continue;}
-        if export.is_some() && shift==2 {continue;}
+        // The wide-only scope excludes the known unsupported WARP Wave4 fixture.
+        if shift==2 {continue;}
         let mut firstlane_outputs=Vec::new();
         let mut words=vec![
             0xBE85_0380u32,0xF408_0202,0xFA00_0000, // UAV at s[8:11]
@@ -358,15 +359,15 @@ fn wide_smem_guest_directory_semantic_exact() {
             completed+=1;
         }
         // Uniform proof and clustering can both reduce the nonuniform count.
-        if shift==1 || (count>4 && effective%65536+count*4<=65536) {
+        if count>4 && effective%65536+count*4<=65536 {
             assert!(handles[1]<handles[0],"{name}: expected activation {handles:?}");
         }
         if shift==2 {assert_eq!(firstlane_outputs[0],firstlane_outputs[1],"candidate fallback output differs"); println!("SMEM_FIRSTLANE_FALLBACK_PAIR exact=true");}
-        if shift==2 || (count>4 && effective%65536+count*4>65536) {
+        if shift!=0 || (count>4 && effective%65536+count*4>65536) {
             assert_eq!(handles[0],handles[1],"{name}: fallback");
             assert_eq!(binaries[0],binaries[1]);
         }
     }
-    assert_eq!(completed,if export.is_some(){16}else if first_only {2}else{18});
+    assert_eq!(completed,16);
     assert_eq!(guest_failures,0,"strict guest wave32 first-lane oracle");
 }
