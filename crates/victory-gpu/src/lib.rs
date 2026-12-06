@@ -93,6 +93,7 @@ mod pull;
 mod residency;
 pub mod resource;
 pub mod root;
+pub mod semantic_memory;
 #[cfg(any(windows, test))]
 pub mod rootsize;
 #[cfg(windows)]

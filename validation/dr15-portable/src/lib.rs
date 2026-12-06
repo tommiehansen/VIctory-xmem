@@ -14,3 +14,6 @@ mod frame {
 
 #[path = "../../../crates/victory-loader/src/semantic_events.rs"]
 mod semantic_events;
+
+#[path = "../../../crates/victory-gpu/src/semantic_memory.rs"]
+mod semantic_memory;

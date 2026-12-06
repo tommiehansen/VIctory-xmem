@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from Larp finals and Mandy #150; sparse coverage follows Mandy Held
+// and BTD f77f25f/0ed0160. Unlike the reference, one registry owns every class.
+//! DR XV semantic allocation lifetimes and replica generation proofs.
+//!
+//! This is the common registry for lifecycle hooks and the future HeapFeed.
+//! It does not authorize production scan bypass until engine event coverage,
+//! submission ordering, and GPU/CPU visibility transitions are connected.
+
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Span {
+    start: usize,
+    end: usize,
+}
+
+impl Span {
+    pub fn new(start: usize, len: usize) -> Option<Self> {
+        let end = start.checked_add(len)?;
+        (start != 0 && start < end).then_some(Self { start, end })
+    }
+
+    fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ownership {
+    Legacy,
+    CpuMutable,
+    Immutable,
+    GpuMutable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Version {
+    pub object: usize,
+    pub span: Span,
+    pub lifetime: u64,
+    pub generation: u64,
+    pub owner: Ownership,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Allocation {
+    version: Version,
+    // Eligibility is lost permanently for this lifetime on ambiguous events.
+    eligible: bool,
+    open_writes: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WriteWindow {
+    object: usize,
+    lifetime: u64,
+    generation: u64,
+    span: Span,
+}
+
+#[derive(Default)]
+pub struct Registry {
+    // All overlapping live objects remain represented. This is the only
+    // ownership state; by_object is an index, not a second registry.
+    allocations: BTreeMap<(usize, usize), Allocation>,
+    by_object: BTreeMap<usize, usize>,
+    locks: BTreeMap<usize, WriteWindow>,
+    max_len: usize,
+    next_generation: u64,
+}
+
+impl Registry {
+    fn next(&mut self) -> u64 {
+        // Never allow an old proof to become valid through wraparound.
+        self.next_generation = self.next_generation.checked_add(1)
+            .expect("semantic memory generation exhausted");
+        self.next_generation
+    }
+
+    fn key(&self, object: usize) -> Option<(usize, usize)> {
+        self.by_object.get(&object).map(|&start| (start, object))
+    }
+
+    pub fn version(&self, object: usize) -> Option<Version> {
+        self.allocations.get(&self.key(object)?).map(|a| a.version)
+    }
+
+    // Adapt Mandy's ordered overlap search. Overlapping aliases are kept,
+    // so the maximum live allocation length bounds the backward search.
+    // This runs on lifecycle events, never as a refresh-discovery pass.
+    fn overlapping(&self, span: Span) -> Vec<(usize, usize)> {
+        let low = span.start.saturating_sub(self.max_len);
+        self.allocations.range((low, 0)..(span.end, 0))
+            .filter(|(_, a)| a.version.span.overlaps(span))
+            .map(|(&key, _)| key).collect()
+    }
+
+    fn make_legacy(&mut self, key: (usize, usize)) {
+        let generation = self.next();
+        if let Some(a) = self.allocations.get_mut(&key) {
+            a.eligible = false;
+            a.version.owner = Ownership::Legacy;
+            a.version.generation = generation;
+        }
+    }
+
+    /// The caller must establish the reservation, allocation and CPU-write
+    /// contract before setting eligible. Unknown/borrowed/GPU-write classes
+    /// stay Legacy. An alias permanently invalidates both current lifetimes.
+    pub fn allocate(
+        &mut self, object: usize, span: Span, eligible: bool, initialized: bool,
+    ) -> Option<Version> {
+        if object == 0 { return None; }
+        self.release(object);
+        let overlap = self.overlapping(span);
+        let eligible = eligible && overlap.is_empty();
+        for key in overlap { self.make_legacy(key); }
+        let lifetime = self.next();
+        let owner = if !eligible { Ownership::Legacy }
+            else if initialized { Ownership::Immutable }
+            else { Ownership::CpuMutable };
+        let version = Version { object, span, lifetime, generation: lifetime, owner };
+        self.max_len = self.max_len.max(span.end - span.start);
+        self.allocations.insert((span.start, object), Allocation {
+            version, eligible, open_writes: 0,
+        });
+        self.by_object.insert(object, span.start);
+        Some(version)
+    }
+
+    /// Invalidate before the engine or layer is allowed to write through
+    /// an unknown route, or before releasing/reusing underlying memory.
+    pub fn invalidate(&mut self, span: Span) {
+        for key in self.overlapping(span) { self.make_legacy(key); }
+    }
+
+    pub fn release(&mut self, object: usize) {
+        if let Some(start) = self.by_object.remove(&object) {
+            self.allocations.remove(&(start, object));
+            self.locks.retain(|_, lock| lock.object != object);
+        }
+    }
+
+    /// Only a whole, exclusive, announced write lock can make a new
+    /// immutable generation on close. Partial, read, discard, overlapping
+    /// or ambiguous locks remain legacy until their semantics are proved.
+    pub fn lock_open(&mut self, lock: usize, object: usize, span: Span, mode: u8) {
+        if lock == 0 { self.invalidate(span); return; }
+        if let Some(old) = self.locks.remove(&lock) {
+            if let Some(key) = self.key(old.object) { self.make_legacy(key); }
+            self.invalidate(span);
+            return;
+        }
+        let Some(key) = self.key(object) else { self.invalidate(span); return; };
+        let a = self.allocations[&key];
+        let overlapping = self.overlapping(span);
+        if !a.eligible || mode != 2 || a.version.span != span
+            || a.open_writes != 0 || overlapping.as_slice() != [key] {
+            self.invalidate(span);
+            self.make_legacy(key);
+            return;
+        }
+        let generation = self.next();
+        let a = self.allocations.get_mut(&key).expect("live allocation");
+        a.version.generation = generation;
+        a.version.owner = Ownership::CpuMutable;
+        a.open_writes = 1;
+        self.locks.insert(lock, WriteWindow {
+            object, lifetime: a.version.lifetime, generation, span,
+        });
+    }
+
+    pub fn lock_close(&mut self, lock: usize, object: usize, span: Span) {
+        let Some(window) = self.locks.remove(&lock) else {
+            self.invalidate(span);
+            return;
+        };
+        let Some(key) = self.key(window.object) else {
+            self.invalidate(span);
+            return;
+        };
+        let a = self.allocations[&key];
+        if window.object != object || window.span != span
+            || a.version.lifetime != window.lifetime
+            || a.version.generation != window.generation
+            || !a.eligible || a.open_writes != 1 {
+            self.make_legacy(key);
+            self.invalidate(span);
+            return;
+        }
+        let generation = self.next();
+        let a = self.allocations.get_mut(&key).expect("live allocation");
+        a.open_writes = 0;
+        a.version.owner = Ownership::Immutable;
+        a.version.generation = generation;
+    }
+
+    /// Validate exact identity, ownership and current generation. A snapshot
+    /// is not permission to skip synchronization without submission ordering.
+    pub fn current(&self, version: Version) -> bool {
+        self.version(version.object) == Some(version)
+    }
+}
+
+/// Per-replica copied intervals, not a source of ownership. Adapted from
+/// Mandy Held/missing and BTD's adjacent sparse epoch coverage. Commit a
+/// range only after the backend has successfully established its contents.
+#[derive(Default)]
+pub struct ReplicaCoverage {
+    version: Option<Version>,
+    parts: Vec<Span>,
+}
+
+impl ReplicaCoverage {
+    pub fn reset(&mut self, version: Version) {
+        if self.version != Some(version) {
+            self.version = Some(version);
+            self.parts.clear();
+        }
+    }
+
+    pub fn mark(&mut self, registry: &Registry, version: Version, span: Span) -> bool {
+        if self.version != Some(version) || version.owner != Ownership::Immutable
+            || !registry.current(version) || !version.span.contains(span) {
+            return false;
+        }
+        self.parts.push(span);
+        self.parts.sort_unstable_by_key(|s| s.start);
+        let mut joined: Vec<Span> = Vec::with_capacity(self.parts.len());
+        for part in self.parts.drain(..) {
+            match joined.last_mut() {
+                Some(last) if part.start <= last.end => last.end = last.end.max(part.end),
+                _ => joined.push(part),
+            }
+        }
+        self.parts = joined;
+        true
+    }
+
+    pub fn covers(&self, registry: &Registry, version: Version, span: Span) -> bool {
+        self.version == Some(version) && version.owner == Ownership::Immutable
+            && registry.current(version) && version.span.contains(span)
+            && self.parts.iter().any(|p| p.contains(span))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn s(start: usize, len: usize) -> Span { Span::new(start, len).unwrap() }
+
+    #[test]
+    fn exact_generation_and_sparse_coverage() {
+        let mut r = Registry::default();
+        let mut c = ReplicaCoverage::default();
+        let old = r.allocate(1, s(100, 100), true, true).unwrap();
+        c.reset(old);
+        assert!(c.mark(&r, old, s(100, 20)));
+        assert!(c.mark(&r, old, s(140, 60)));
+        assert!(!c.covers(&r, old, s(100, 100)));
+        assert!(c.mark(&r, old, s(120, 20)));
+        assert!(c.covers(&r, old, s(100, 100)));
+        r.lock_open(5, 1, s(100, 100), 2);
+        assert_eq!(r.version(1).unwrap().owner, Ownership::CpuMutable);
+        assert!(!c.covers(&r, old, s(100, 100)));
+        r.lock_close(5, 1, s(100, 100));
+        let next = r.version(1).unwrap();
+        assert_eq!(next.owner, Ownership::Immutable);
+        assert_eq!(next.lifetime, old.lifetime);
+        assert_ne!(next.generation, old.generation);
+        c.reset(next);
+        assert!(!c.mark(&r, old, s(100, 100)));
+        assert!(!c.covers(&r, next, s(100, 100)));
+    }
+
+    #[test]
+    fn alias_and_release_never_resurrect_stale_proofs() {
+        let mut r = Registry::default();
+        let mut c = ReplicaCoverage::default();
+        let old = r.allocate(1, s(100, 100), true, true).unwrap();
+        c.reset(old);
+        assert!(c.mark(&r, old, old.span));
+        let alias = r.allocate(2, s(110, 10), false, false).unwrap();
+        assert_eq!(alias.owner, Ownership::Legacy);
+        assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+        assert!(!c.covers(&r, old, old.span));
+        r.release(1);
+        let third = r.allocate(3, s(100, 100), true, true).unwrap();
+        assert_eq!(third.owner, Ownership::Legacy);
+        r.release(2);
+        r.release(3);
+        let new = r.allocate(1, old.span, true, true).unwrap();
+        assert_ne!(new.lifetime, old.lifetime);
+        assert!(!c.covers(&r, old, old.span));
+    }
+
+    #[test]
+    fn partial_read_failed_and_overlapping_locks_are_not_final() {
+        for (span, mode) in [(s(100, 10), 2), (s(100, 100), 1), (s(100, 100), 3)] {
+            let mut r = Registry::default();
+            r.allocate(1, s(100, 100), true, true);
+            r.lock_open(5, 1, span, mode);
+            r.lock_close(5, 1, span);
+            assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+        }
+        let mut r = Registry::default();
+        r.allocate(1, s(100, 100), true, true);
+        r.lock_close(5, 1, s(100, 100));
+        assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+        r.allocate(1, s(100, 100), true, true);
+        r.lock_open(5, 1, s(100, 100), 2);
+        r.lock_open(6, 1, s(100, 100), 2);
+        r.lock_close(5, 1, s(100, 100));
+        r.lock_close(6, 1, s(100, 100));
+        assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+    }
+
+    #[test]
+    fn invalidation_rejects_late_uploads_and_old_locks() {
+        let mut r = Registry::default();
+        let mut c = ReplicaCoverage::default();
+        let first = r.allocate(1, s(100, 100), true, true).unwrap();
+        c.reset(first);
+        r.invalidate(s(199, 2));
+        assert!(!c.mark(&r, first, first.span));
+        r.allocate(1, first.span, true, true);
+        r.lock_open(5, 1, first.span, 2);
+        let fresh = r.allocate(1, first.span, true, true).unwrap();
+        r.lock_close(5, 1, first.span);
+        assert!(!r.current(fresh));
+        assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+    }
+
+    #[test]
+    fn invalid_spans_never_become_proofs() {
+        assert!(Span::new(0, 1).is_none());
+        assert!(Span::new(1, 0).is_none());
+        assert!(Span::new(usize::MAX, 1).is_none());
+        let mut r = Registry::default();
+        assert!(r.allocate(0, s(100, 10), true, true).is_none());
+        let v = r.allocate(1, s(100, 10), true, true).unwrap();
+        let mut c = ReplicaCoverage::default();
+        c.reset(v);
+        assert!(!c.mark(&r, v, s(99, 2)));
+        assert!(!c.mark(&r, v, s(109, 2)));
+    }
+}
