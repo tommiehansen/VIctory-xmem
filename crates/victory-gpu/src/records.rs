@@ -144,6 +144,7 @@ pub(crate) fn canon() -> &'static Canon {
                 "records: no table of the views' slots; textures read by their records read nothing"
             ),
         }
+        if victory_shader::emit::bounded_constant_abi() {let _=bounded_constants(c);}
         tracing::info!(
             slots = SLOTS,
             first = victory_shader::emit::records(),
@@ -151,6 +152,69 @@ pub(crate) fn canon() -> &'static Canon {
         );
     }
     c
+}
+
+// The immutable subrange is never recycled: copied records and already
+// recorded readers can refer to it for the life of the canonical heap.
+// A full cache falls back rather than replacing an in-flight descriptor.
+struct BoundedConstants {
+    table: Table,
+    by_key: HashMap<u64,u32>,
+}
+
+fn bounded_constants(c: &Canon) -> Option<&'static Mutex<BoundedConstants>> {
+    use victory_shader::emit::{BOUNDED_CONSTANT_KEYS,BOUNDED_CONSTANT_COUNT};
+    static STATE: OnceLock<Option<Mutex<BoundedConstants>>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let bytes = u64::from(BOUNDED_CONSTANT_COUNT)*16;
+        let Some((buffer,data))=crate::host::host().and_then(|h|h.upload_buffer(bytes)) else {
+            c.host.null_raw_at(BOUNDED_CONSTANT_KEYS);
+            return None;
+        };
+        unsafe {std::ptr::write_bytes(data as *mut u8,0,bytes as usize);}
+        c.host.raw_at(BOUNDED_CONSTANT_KEYS,&buffer,0,bytes);
+        Some(Mutex::new(BoundedConstants {
+            table:Table{buffer,offset:0,data:data as usize},
+            by_key:HashMap::new(),
+        }))
+    }).as_ref()
+}
+
+fn bounded_constant(view:&View,first:u32,second:u32) -> Option<u32> {
+    use victory_shader::emit::{BOUNDED_CONSTANT_KEYS,BOUNDED_CONSTANT_COUNT};
+    if !victory_shader::emit::bounded_constant_abi() || second>>30!=1 {return None;}
+    let View::Constant(start,len)=*view else{return None;};
+    if len==0 || len%4!=0 || start%16!=0 || start.checked_add(u64::from(len)).is_none() {
+        return None;
+    }
+    let c=canon();
+    let mut state=bounded_constants(c)?.lock().unwrap_or_else(|e|e.into_inner());
+    let key=key_of(first,second);
+    if let Some(&slot)=state.by_key.get(&key){return Some(slot);}
+    let n=state.by_key.len() as u32;
+    if n>=BOUNDED_CONSTANT_COUNT{return None;}
+    // A mirror is an address-stable resource, including remaps within the
+    // chunk. Require the exact extent, not the sampled coverage heuristic.
+    let (buffer,offset)=crate::um::mirror_at(start,u64::from(len))?;
+    if offset%16!=0 {return None;}
+    let slot=BOUNDED_CONSTANT_KEYS+1+n;
+    c.host.raw_at(slot,&buffer,offset,u64::from(len));
+    // Publish immutable metadata before the title record receives the hint.
+    unsafe {((state.table.data as *mut [u32;4]).add(n as usize)).write_volatile([first,second,len,1]);}
+    state.by_key.insert(key,slot);
+    #[cfg(feature="diagnostics")]
+    if (n+1).is_power_of_two(){tracing::info!(slots=n+1,"bounded constant SRVs installed");}
+    Some(slot)
+}
+
+fn canonical_slot_limit()->u32 {
+    if victory_shader::emit::bounded_constant_abi() {victory_shader::emit::BOUNDED_CONSTANT_KEYS} else {SLOTS}
+}
+
+fn bounded_hint(words:&[u32;4])->bool {
+    use victory_shader::emit::{BOUNDED_CONSTANT_KEYS,BOUNDED_CONSTANT_COUNT};
+    victory_shader::emit::bounded_constant_abi() && words[2]>>30==1
+        && (BOUNDED_CONSTANT_KEYS+1..=BOUNDED_CONSTANT_KEYS+BOUNDED_CONSTANT_COUNT).contains(&(words[3]&SLOT))
 }
 
 static READY: AtomicUsize = AtomicUsize::new(0);
@@ -517,10 +581,11 @@ impl Canon {
             return slot;
         }
         let slot = self.next.fetch_add(1, AcqRel);
-        if slot < SLOTS {
+        let limit=canonical_slot_limit();
+        if slot < limit {
             return slot;
         }
-        self.next.store(SLOTS, Release);
+        self.next.store(limit, Release);
         0
     }
 
@@ -729,7 +794,9 @@ pub(crate) fn describe(view: &View, i: u32, generation: u32) -> u32 {
                     word |= UNCOVERED;
                 }
             }
-            if typed(view) {
+            if let Some(slot)=bounded_constant(view,i,generation) {
+                word |= slot;
+            } else if typed(view) {
                 word |= canon().slot(key_of(i, generation), view, true);
             }
             word
@@ -741,7 +808,7 @@ pub(crate) fn describe(view: &View, i: u32, generation: u32) -> u32 {
 }
 
 pub(crate) fn viewed(words: &[u32; 4]) -> bool {
-    words[0] == VIEW_TAG && (words[3] & BUFFER == 0 || words[3] & SLOT != 0)
+    words[0] == VIEW_TAG && !bounded_hint(words) && (words[3] & BUFFER == 0 || words[3] & SLOT != 0)
 }
 
 fn made(c: &Canon, key: u64, words: &[u32; 4]) -> u32 {
