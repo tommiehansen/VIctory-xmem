@@ -1118,25 +1118,27 @@ mod tests {
                 );
                 at.add(from).write_bytes(0x5a, len);
             }
-            // From an address inside a page, as textures are packed.
-            let mut out = vec![0x77u8; SIZE - 0x300];
-            assert_eq!(
-                super::read_there(at.add(0x300), &mut out),
-                0x1_1000 - 0x300 + 0x1_0000
-            );
-            for (i, &b) in out.iter().enumerate() {
-                let from = i + 0x300;
-                let there = from < 0x1_1000 || (0x3_0000..0x4_0000).contains(&from);
-                assert_eq!(b, if there { 0x5a } else { 0 }, "byte {from:#x}");
+            for read in [super::read_there as fn(*const u8,&mut [u8])->usize,super::read_there_direct] {
+                // From an address inside a page, as textures are packed.
+                let mut out = vec![0x77u8; SIZE - 0x300];
+                assert_eq!(
+                    read(at.add(0x300), &mut out),
+                    0x1_1000 - 0x300 + 0x1_0000
+                );
+                for (i, &b) in out.iter().enumerate() {
+                    let from = i + 0x300;
+                    let there = from < 0x1_1000 || (0x3_0000..0x4_0000).contains(&from);
+                    assert_eq!(b, if there { 0x5a } else { 0 }, "byte {from:#x}");
+                }
+                // All there: one read.
+                let mut out = vec![0x77u8; 0x1_0000];
+                assert_eq!(read(at.add(0x1000), &mut out), 0x1_0000);
+                assert!(out.iter().all(|&b| b == 0x5a));
+                // Nothing there.
+                let mut out = vec![0x77u8; 0x1_0000];
+                assert_eq!(read(at.add(0x5_0000), &mut out), 0);
+                assert!(out.iter().all(|&b| b == 0));
             }
-            // All there: one read.
-            let mut out = vec![0x77u8; 0x1_0000];
-            assert_eq!(super::read_there(at.add(0x1000), &mut out), 0x1_0000);
-            assert!(out.iter().all(|&b| b == 0x5a));
-            // Nothing there.
-            let mut out = vec![0x77u8; 0x1_0000];
-            assert_eq!(super::read_there(at.add(0x5_0000), &mut out), 0);
-            assert!(out.iter().all(|&b| b == 0));
             assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
         }
     }

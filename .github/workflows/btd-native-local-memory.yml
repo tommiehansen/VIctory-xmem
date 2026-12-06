@@ -15,6 +15,7 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_local_demand_rejects_cold_and_same_frame -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib what_is_there_is_read_and_the_rest_is_zeros -- --nocapture
       - name: Exact private snapshot ordering and replay (WARP)
         shell: bash
         env:
