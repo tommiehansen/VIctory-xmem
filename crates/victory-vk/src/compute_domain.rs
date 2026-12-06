@@ -10,7 +10,8 @@ use ash::{Device, vk};
 use std::collections::BTreeMap;
 
 const MAX_DOMAIN_BYTES: u64 = 256 << 20;
-const MAX_BINDINGS: usize = 16;
+// Vulkan 1.1 guarantees at least four per-stage storage buffers.
+const MAX_BINDINGS: usize = 4;
 const MAX_PIPELINES: usize = 128;
 const MAX_DISPATCHES: usize = 256;
 const MAX_PUSH_BYTES: usize = 128;
@@ -251,4 +252,56 @@ impl ComputeDomain {
         })?;
         Ok(unsafe {std::slice::from_raw_parts(dst.ptr,src.bytes as usize)}.to_vec())
     }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit software or physical Vulkan device and SPIR-V fixture"]
+fn exclusive_compute_domain_exact() {
+    use std::time::Instant;
+    let path=std::env::var_os("VICTORY_VK_DOMAIN_SPV").expect("validated SPIR-V");
+    let words=ash::util::read_spv(&mut std::fs::File::open(path).unwrap()).unwrap();
+    let mut domain=ComputeDomain::new().expect("explicit Vulkan backend");
+    let p=unsafe {domain.pipeline(&words,2,8)}.unwrap();
+    assert_eq!(unsafe {domain.pipeline(&words,2,8)}.unwrap(),p);
+    const N:usize=65536;
+    let source:Vec<u32>=(0..N as u32).map(|i|i.wrapping_mul(65599)^0x12345678).collect();
+    let src_bytes:Vec<u8>=source.iter().flat_map(|w|w.to_ne_bytes()).collect();
+    let a=domain.allocate((N*4) as u64).unwrap();
+    let b=domain.allocate((N*4) as u64).unwrap();
+    let c=domain.allocate((N*4) as u64).unwrap();
+    let mut other=ComputeDomain::new().unwrap();
+    let foreign=other.allocate(4).unwrap();
+    let bindings=[a,b];
+    let wrong=[a,foreign];
+    let root=[(N as u32).to_ne_bytes(),7u32.to_ne_bytes()].concat();
+    let next=[(N as u32).to_ne_bytes(),11u32.to_ne_bytes()].concat();
+    assert!(unsafe {domain.dispatch(&[Dispatch{pipeline:p,buffers:&wrong,root:&root,groups:[1024,1,1]}])}.is_err());
+    let output=[b,c];
+    let ops=[Dispatch{pipeline:p,buffers:&bindings,root:&root,groups:[1024,1,1]},
+        Dispatch{pipeline:p,buffers:&output,root:&next,groups:[1024,1,1]}];
+    let expected:Vec<u8>=source.iter().enumerate().flat_map(|(i,w)|{
+        let first=(w^7).wrapping_mul(2654435761).wrapping_add(i as u32);
+        (first^11).wrapping_mul(2654435761).wrapping_add(i as u32).to_ne_bytes()
+    }).collect();
+    domain.upload(a,&src_bytes).unwrap();
+    for block in 0..8 {
+        let order=if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
+        for (arm,mode) in order.into_iter().enumerate() {
+            let start=Instant::now();
+            if mode==0 {
+                for op in &ops {unsafe {domain.dispatch(std::slice::from_ref(op))}.unwrap();}
+            } else {unsafe {domain.dispatch(&ops)}.unwrap();}
+            let ns=start.elapsed().as_nanos();
+            assert_eq!(domain.read(c).unwrap(),expected);
+            println!("VK_DOMAIN_EXACT block={block} arm={arm} mode={mode} ns={ns} output_bytes={} submissions={}",expected.len(),if mode==0 {2}else{1});
+        }
+    }
+    assert!(domain.release(b));
+    assert!(!domain.release(b));
+    assert!(unsafe {domain.dispatch(&ops)}.is_err());
+    assert!(domain.release(a));
+    assert!(domain.release(c));
+    assert_eq!(domain.allocated,0);
 }
