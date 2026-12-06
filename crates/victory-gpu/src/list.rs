@@ -1145,21 +1145,19 @@ extern "system" fn copy_texture_region(
                 direct_source_bytes = Some(bytes);
                 (buffer, offset)
             } else {
-                let buffer = match list.place_source(data as usize, bytes as usize) {
+                match list.place_source(data as usize, bytes as usize) {
                     // What shaders wrote to it, at this place of the list.
-                    Some(buffer) => buffer,
+                    Some(buffer) => (buffer, 0),
                     None => {
-                        let Some((buffer, staging)) = list.upload(host, bytes) else {
+                        let Some((buffer, offset, staging)) = list.texture_upload(host, bytes) else {
                             return;
                         };
-                        // The list owns this mapped D3D12 upload buffer. Wine can
-                        // report its address as MEM_FREE, so use the host-upload
-                        // path.
+                        // Same mapped write-back upload memory, now with an
+                        // aligned recording-local suballocation.
                         list.defer_fill(staging, data, bytes as usize);
-                        buffer
+                        (buffer, offset)
                     }
-                };
-                (buffer, 0)
+                }
             };
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = offset;

@@ -2310,6 +2310,44 @@ enum Step {
     Placed(place::Placed),
 }
 
+struct TextureUploadCursor {
+    index: usize,
+    data: usize,
+    used: u64,
+    capacity: u64,
+}
+
+fn texture_upload_offset(used: u64, capacity: u64, size: u64) -> Option<u64> {
+    let at = used.checked_add(511)? & !511;
+    (size != 0 && at.checked_add(size)? <= capacity).then_some(at)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn texture_upload_arena_exact_offsets() {
+    let host = host().expect("D3D12 host");
+    let list = host.new_list().expect("recording");
+    let (a, x, p) = list.texture_upload(host, 777).expect("first upload");
+    let (b, y, q) = list.texture_upload(host, 513).expect("second upload");
+    assert_eq!(a.as_raw(), b.as_raw());
+    assert_eq!((x, y), (0, 1024));
+    assert_eq!(q as usize - p as usize, y as usize);
+    unsafe {
+        p.write_bytes(0x35, 777);
+        q.write_bytes(0x9a, 513);
+        assert!(std::slice::from_raw_parts(p, 777).iter().all(|&b| b == 0x35));
+        assert!(std::slice::from_raw_parts(q, 513).iter().all(|&b| b == 0x9a));
+    }
+    let (c, z, _) = list.texture_upload(host, 65536).expect("new chunk");
+    assert_ne!(a.as_raw(), c.as_raw());
+    assert_eq!(z, 0);
+    assert_eq!(texture_upload_offset(u64::MAX, u64::MAX, 1), None);
+    assert_eq!(texture_upload_offset(65535, 65536, 1), None);
+    assert_eq!(list.deferred().uploads.len(), 2);
+    println!("DR14_TEXTURE_UPLOAD_ARENA_EXACT allocations=2 requests=3 second_offset=1024");
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2318,6 +2356,7 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    texture_upload_cursor: Option<TextureUploadCursor>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -6100,6 +6139,39 @@ impl HostList {
     /// reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// Fallback texture uploads are independent read-only GPU sources. Pack
+    /// them into the already retained shared upload allocations, with the
+    /// D3D12 placed-footprint alignment and no reuse before list retirement.
+    /// Keep the original write-back L0 heap, and at most one active cursor.
+    pub(crate) fn texture_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        const MAX: u64 = 4 << 20;
+        if size == 0 || size > MAX {
+            return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
+        }
+        let mut d = self.deferred();
+        if let Some(cursor) = d.texture_upload_cursor.as_mut() {
+            if let Some(at) = texture_upload_offset(cursor.used, cursor.capacity, size) {
+                cursor.used = at + size;
+                let (index, data) = (cursor.index, cursor.data);
+                let buffer = d.uploads.get(index)?.clone();
+                return Some((buffer, at, (data as *mut u8).wrapping_add(at as usize)));
+            }
+        }
+        // Committed buffers are allocation-granular at 64 KiB. Reuse
+        // their tail instead of allocating a new resource for every copy.
+        let capacity = size.next_multiple_of(64 << 10);
+        drop(d);
+        let Some((buffer, data)) = host.shared_buffer(capacity) else {
+            return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
+        };
+        name(&buffer, || format!("list texture upload {capacity:#x}"));
+        let mut d = self.deferred();
+        let index = d.uploads.len();
+        d.hold_upload(buffer.clone(), capacity);
+        d.texture_upload_cursor = Some(TextureUploadCursor { index, data: data as usize, used: size, capacity });
+        Some((buffer, 0, data))
+    }
+
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.shared_buffer(size)?;
         name(&buffer, || format!("list upload {size:#x}"));
@@ -6586,6 +6658,11 @@ impl HostList {
                     let started = crate::clock::Instant::now();
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
+                    } else if p.gpu_only() {
+                        // Pure placed-to-placed copies have no CPU reader or
+                        // writer. Keep their GPU order and ownership metadata,
+                        // but do not split unrelated CPU upload batches.
+                        continue;
                     }
                     let free = !p.card_only()
                         && !touches(air, p.src, p.src + p.len)
