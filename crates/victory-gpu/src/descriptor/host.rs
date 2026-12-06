@@ -1130,8 +1130,11 @@ impl TextureQueue {
 
     #[inline]
     fn ordered_due(due: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
-        if max != 0 && due[0].len() + due[1].len() > max.saturating_mul(2)
-            && due[0].len().max(due[1].len()) >= 4096
+        if max == 0 || (due[0].is_empty() && due[1].is_empty()) {
+            return Vec::new();
+        }
+        if due[0].len().max(due[1].len()) >= 4096
+            && due[0].len() + due[1].len() > max.saturating_mul(2)
         {
             Self::in_order_exact(due, max, frame)
         } else {
@@ -1390,14 +1393,24 @@ impl TextureQueue {
     /// statistics under the queue lock. A scheduled recheck sets looks to one too, but
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
-    #[inline]
+    #[cfg(test)]
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        self.scan_impl::<true>(frame, collect)
+    }
+
+    #[inline]
+    fn scan_for_order(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        self.scan_impl::<false>(frame, collect)
+    }
+
+    #[inline]
+    fn scan_impl<const SLOT_ORDER: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         if self.slots.len() >= 1024
             && self.by_due.last().is_some_and(|&(due, _)| due <= frame)
         {
             return self.scan_all_due(frame, collect);
         }
-        self.scan_indexed(frame, collect)
+        self.scan_indexed_impl::<SLOT_ORDER>(frame, collect)
     }
 
     fn scan_all_due(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
@@ -1418,7 +1431,12 @@ impl TextureQueue {
         (due, [slots, slots, away, partly, oldest, rechecks, overdue])
     }
 
+    #[cfg(test)]
     fn scan_indexed(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        self.scan_indexed_impl::<true>(frame, collect)
+    }
+
+    fn scan_indexed_impl<const SLOT_ORDER: bool>(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
         for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
@@ -1435,9 +1453,12 @@ impl TextureQueue {
                 due[fresh].push((w.written, index, w.write));
             }
         }
-        // In slot order, as a walk of `slots` gives them.
-        for d in &mut due {
-            d.sort_unstable_by_key(|v| v.1);
+        // Production consumers sort by the unique write generation next.
+        // Only the queue census oracle needs this intermediate slot order.
+        if SLOT_ORDER {
+            for d in &mut due {
+                d.sort_unstable_by_key(|v| v.1);
+            }
         }
         let [_, partly, rechecks, away] = self.kinds;
         let slots = self.slots.len() as u64;
@@ -2323,7 +2344,7 @@ impl HostHeap {
                         .then_some((slot, w.write))
                 })
                 .collect();
-            let (due, census) = textures.scan(frame, max != 0);
+            let (due, census) = textures.scan_for_order(frame, max != 0);
             (due, census, priority)
         };
         let mut order = TextureQueue::ordered_due(due, max, frame);
