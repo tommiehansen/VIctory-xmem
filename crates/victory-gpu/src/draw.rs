@@ -30,6 +30,15 @@ mod tiled;
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
+    // Full original declarations, including groups removed from scanning.
+    // Present only for a native variant, compiled once with the shader.
+    native_sources:Vec<NativeTableSource>,
+}
+
+struct NativeTableSource {
+    slot:u8,
+    max_dword:u32,
+    kinds:Vec<(u32,ResourceType)>,
 }
 
 struct TableGroup {
@@ -90,7 +99,29 @@ impl TablePlan {
                 .map(|&(k, _)| k)
                 .collect();
         }
-        Self { groups }
+        Self { groups,native_sources:Vec::new() }
+    }
+
+    pub(crate) fn with_native_sources(mut self,used:&[UsedResource])->Self{
+        let mut sources=std::collections::BTreeMap::<u8,std::collections::BTreeMap<u32,ResourceType>>::new();
+        for u in used.iter().filter(|u|u.root==RootType::Table){
+            // Preserve the original first declaration for duplicate words.
+            sources.entry(u.slot).or_default().entry(u.table_offset_dwords).or_insert(u.kind);
+        }
+        self.native_sources=sources.into_iter().map(|(slot,kinds)|NativeTableSource{
+            slot,max_dword:*kinds.last_key_value().unwrap().0,kinds:kinds.into_iter().collect(),
+        }).collect();
+        self
+    }
+
+    fn native_source(&self,slot:u8)->Option<&NativeTableSource>{
+        self.native_sources.binary_search_by_key(&slot,|s|s.slot).ok().map(|i|&self.native_sources[i])
+    }
+}
+
+impl NativeTableSource{
+    fn kind(&self,word:u32)->Option<ResourceType>{
+        self.kinds.binary_search_by_key(&word,|&(w,_)|w).ok().map(|i|self.kinds[i].1)
     }
 }
 
@@ -2030,24 +2061,24 @@ impl State {
         // Admission depends on the table and its declared extent, not on
         // the individual native binding. Reuse it only within this draw;
         // every descriptor still receives its own exact snapshot validation.
-        let mut admitted: Vec<(u64,u32)> = Vec::new();
+        let mut admitted:Few<(u64,u32),8>=Few::default();
         for (stage_index,stage) in p.stages.iter().enumerate() {
             let mut pending=Vec::new();
             let mut positions=Vec::new();
-            let mut tables: Vec<(u8,u64,u32)> = Vec::new();
+            let mut tables:Few<(u8,u64,u32),8>=Few::default();
             let t = stage.translated();
             for u in t.host.user_data.iter().filter(|u| matches!(u.root,
                 RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV))) {
                 let position=(stage_index,u.root,u.slot,u.dword);
                 if positions.contains(&position)||bindings.iter().any(|&(st,r,s,w,_)| (st,r,s,w)==position){continue;}
+                let source=t.tables.native_source(u.slot)?;
                 let (table,max)=if let Some(&(_,table,max))=tables.iter().find(|&&(slot,_,_)|slot==u.slot){
                     (table,max)
                 }else{
                     let Root::Table(table) = *self.roots_ref(compute).get(usize::from(u.slot))? else {
                         return None;
                     };
-                    let max = t.used.iter().filter(|v| v.root == RootType::Table && v.slot == u.slot)
-                        .map(|v| v.table_offset_dwords).max()?;
+                    let max=source.max_dword;
                     if !admitted.contains(&(table,max)){
                         if table % 32 != 0 { return None; }
                         let heap = self.heap_of(table)?;
@@ -2081,8 +2112,7 @@ impl State {
                     at/4
                 } else {u.dword};
                 let address=table.checked_add(u64::from(word)*4)?;
-                let kind=t.used.iter().find(|v|v.root==RootType::Table
-                    &&v.slot==u.slot&&v.table_offset_dwords==word)?.kind;
+                let kind=source.kind(word)?;
                 if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}
                 if u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV) {
                     if kind != ResourceType::Srv { return None; }

@@ -581,7 +581,8 @@ fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
         if !mixed&&words.iter().any(|&(slot,_)|!removable(slot)){return None;}
         let remaining:Vec<_>=baseline.used.iter().copied()
             .filter(|u|u.root!=RootType::Table||!removable(u.slot)).collect();
-        let tables = crate::draw::TablePlan::new(&remaining, &native.root_indexed_views);
+        let tables = crate::draw::TablePlan::new(&remaining, &native.root_indexed_views)
+            .with_native_sources(&baseline.used);
         let translated = Translated {
             host: native, threads: baseline.threads, used: baseline.used.clone(), tables,
             stores: baseline.stores, stores_by_address: baseline.stores_by_address,
