@@ -142,6 +142,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::mesh_lane_count() {
             bytes.extend_from_slice(b"mesh literal lane count v1\0");
         }
+        if victory_shader::emit::mesh_lane_count64() {
+            bytes.extend_from_slice(b"mesh literal lane count64 v1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
