@@ -362,6 +362,16 @@ fn read_exact(_:usize,_:&mut[u8])->bool { false }
 pub fn graphics_written(at:usize,len:usize,_event:u8) {
     if !graphics_on() { return; }
     if let Some(span)=Span::new(at,len) {
+        #[cfg(windows)]
+        {
+            // Same dedicated-upload threshold as larp-amd staging.rs.
+            // Allocation is outside the announcement lock.
+            let arena=if len>4<<20 && crate::host::semantic_feed::overlaps(at as u64,len as u64){
+                crate::host::host().and_then(|host|crate::host::send::EventStaging::reserve_dedicated(host,len))
+            }else{None};
+            with_registry(|r| { r.graphics.announced_staged(span,arena,read_exact); });
+        }
+        #[cfg(not(windows))]
         with_registry(|r| { r.graphics.announced(span,read_exact); });
     } else if len!=0 {
         with_registry(Registry::invalidate_all);

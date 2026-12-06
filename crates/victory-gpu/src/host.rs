@@ -2422,6 +2422,7 @@ struct CardPlan {
     // Native copy-only prelude recorded for the consumer's own queue call.
     inline: bool,
     copy_queue: bool,
+    extra_copy: Option<Prelude>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4217,7 +4218,8 @@ impl Host {
         // The copy lane has its own allocator pool and GPU-GPU fence edges.
         #[cfg(test)]
         let prior=prior.filter(|_|DR15_COPY_QUEUE.get());
-        if dirty.is_empty() && events.as_ref().is_some_and(send::EventUpload::copy_only) {
+        let mut extra_copy=None;
+        if events.as_ref().is_some_and(send::EventUpload::copy_only) {
             if let Some(prior)=prior {
                 if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
                     let upload=events.as_ref().expect("copy-only event");
@@ -4243,7 +4245,13 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
                         #[cfg(test)]
                         DR15_COPY_UPLOADS.fetch_add(1,Ordering::Relaxed);
-                        return Some(CardPlan{_synced:Vec::new(),list:sync,sends:None,events,inline:false,copy_queue:true});
+                        if dirty.is_empty(){
+                            return Some(CardPlan{_synced:Vec::new(),list:sync,sends:None,events,inline:false,copy_queue:true,extra_copy:None});
+                        }
+                        // The direct queue already waits for the semantic
+                        // copy. Record unrelated legacy copies on it, without
+                        // recording the semantic bytes a second time.
+                        extra_copy=Some(sync);
                     }
                 }
             }
@@ -4273,7 +4281,7 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
-                if let Some(events) = &events {
+                if let Some(events) = events.as_ref().filter(|_|extra_copy.is_none()) {
                     if !events.record(self,list) {
                         fail(format_args!("semantic event upload refused before consumer submission"));
                     }
@@ -4338,6 +4346,7 @@ impl Host {
             events,
             inline,
             copy_queue:false,
+            extra_copy,
         })
     }
 
@@ -4358,6 +4367,10 @@ impl Host {
             &self.semantic_copy.get().and_then(Option::as_ref).expect("copy lane").lists
         }else{&CARD_LISTS};
         pool.lock().unwrap_or_else(|e|e.into_inner()).push(plan.list);
+        if let Some(copy)=plan.extra_copy {
+            self.semantic_copy.get().and_then(Option::as_ref).expect("copy lane")
+                .lists.lock().unwrap_or_else(|e|e.into_inner()).push(copy);
+        }
     }
 
     /// On the thread that lands flights ([`relay_worker`]): `items` are the first

@@ -635,6 +635,13 @@ impl EventStaging {
         Some(arena)
     }
 
+    // Allocated before the registry lock; an event >4 MiB does not
+    // displace or consume the normal 16 MiB arena.
+    pub(crate) fn reserve_dedicated(host:&Host,len:usize)->Option<Self>{
+        if len<=4<<20 || len>crate::semantic_heap::MAX_PENDING{return None;}
+        Self::reserve_size(host,len as u64)
+    }
+
     fn reserve_size(host:&Host,size:u64)->Option<Self> {
         // Install the existing fault handler before entering the registry.
         let direct_read=crate::safecopy::on();
@@ -891,11 +898,6 @@ enum EventData {
     Ordered(Vec<crate::semantic_heap::Capture>,u64),
 }
 
-// Larp a02f9164 heapfeed queues native contiguous copies, not word pairs.
-// Try a bounded direct batch before paying for scatter encoding and dispatch.
-// This is a conservative candidate crossover, not a measured hardware limit.
-const DIRECT_EVENT_RUNS:usize=16;
-
 pub(super) struct EventUpload {
     data: EventData,
     dest: ID3D12Resource,
@@ -965,46 +967,29 @@ impl EventUpload {
             STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
             return Some(Self{data:EventData::Mapped(mapped),dest,excluded:Vec::new(),proof:Some(proof)});
         }
-        // A bounded batch of native copies needs no pair encoding or
-        // compute dispatch. Retain scatter for highly fragmented CPU batches.
-        let scatter=final_ranges.len()>DIRECT_EVENT_RUNS && final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
-        let short_run=|r:&EventRange|scatter && short(r.at,r.end-r.at);
-        let mut at=0u64;let mut runs=Vec::with_capacity(if scatter {0}else{final_ranges.len()});let mut words=0u32;
-        let mut logical=0u64;let mut ranges=0u64;
-        for r in final_ranges.iter() {
-            let len=r.end-r.at;logical+=len as u64;ranges+=1;
-            if short_run(r) {words=words.checked_add(u32::try_from(len/4).ok()?)?;}
-            else {runs.push((r.at,at,len));at=at.checked_add((len as u64).next_multiple_of(16))?;}
-        }
-        let pairs=(at,words);
-        let size=at.checked_add((u64::from(words)*8).next_multiple_of(16))?;
-        if size==0 || size>u32::MAX as u64 {return None;}
-        let memory=memory(host,size)?;
-        let mut raw=runs.iter();let mut pair_at=at as usize;
-        for r in final_ranges.iter() {
+        // larp-amd HeapFeed uses native copies, including CPU fallback
+        // bytes. Keep the existing overlay (disjoint final destinations),
+        // but never introduce a compute pass on the reference copy lane.
+        let mut size=0u64;
+        let mut runs=Vec::with_capacity(final_ranges.len());
+        let mut logical=0u64;
+        for r in final_ranges {
             let len=r.end-r.at;
-            let source=captured.writes[r.source].cpu_bytes()?.get(r.offset..r.offset+len)?;
-            if short_run(r) {
-                for (i,word) in source.chunks_exact(4).enumerate() {
-                    let value=u32::from_le_bytes(word.try_into().ok()?);
-                    // SAFETY: the exclusively owned staging region is
-                    // aligned and sized for all pairs.
-                    unsafe {((memory.data+pair_at) as *mut [u32;2]).write([(r.at+i*4) as u32,value]);}
-                    pair_at+=8;
-                }
-            }else{
-                let &(_,offset,n)=raw.next()?;
-                assert_eq!(n,len);
-                // SAFETY: allocated offsets and immutable source are disjoint.
-                unsafe {std::ptr::copy_nonoverlapping(source.as_ptr(),(memory.data+offset as usize) as *mut u8,len);}
-            }
+            runs.push((r.at,size,len));
+            size=size.checked_add((len as u64).next_multiple_of(16))?;
+            logical=logical.checked_add(len as u64)?;
         }
-        let excluded=proof.excluded.clone();
-        STATS[0].fetch_add(runs.iter().map(|r|r.2 as u64).sum(),Ordering::Relaxed);
-        STATS[1].fetch_add(runs.len() as u64,Ordering::Relaxed);
-        STATS[2].fetch_add(u64::from(words),Ordering::Relaxed);
+        if size==0 || size>u32::MAX as u64{return None;}
+        let memory=memory(host,size)?;
+        for (r,&(_,offset,len)) in final_ranges.iter().zip(&runs) {
+            let source=captured.writes[r.source].cpu_bytes()?.get(r.offset..r.offset+len)?;
+            unsafe {std::ptr::copy_nonoverlapping(source.as_ptr(),(memory.data+offset as usize) as *mut u8,len);}
+        }
+        let ranges=runs.len() as u64;
+        STATS[0].fetch_add(logical,Ordering::Relaxed);
+        STATS[1].fetch_add(ranges,Ordering::Relaxed);
         STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
-        Some(Self{data:EventData::Packed(memory,Copy{runs,pairs},(logical,ranges)),dest,excluded,proof:Some(proof)})
+        Some(Self{data:EventData::Packed(memory,Copy{runs,pairs:(size,0)},(logical,ranges)),dest,excluded:Vec::new(),proof:Some(proof)})
     }
 
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
@@ -1012,6 +997,7 @@ impl EventUpload {
     // These plans end in COPY_DEST, with no compute scatter or UAV writes.
     pub(super) fn copy_only(&self) -> bool {
         matches!(&self.data, EventData::Ordered(..) | EventData::Mapped(..))
+            || matches!(&self.data,EventData::Packed(_,copy,_) if copy.pairs.1==0)
     }
 
     /// Logical destination bytes and disjoint copy ranges, after overlay.

@@ -454,6 +454,17 @@ impl Graphics {
         self.capture(span,read)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn announced_staged(&mut self,span:Span,arena:Option<crate::host::send::EventStaging>,read:impl FnMut(usize,&mut[u8])->bool)->bool {
+        // A dedicated upload was made with the registry unlocked. Recheck
+        // current admission, then capture at this announcement boundary.
+        if self.proof.is_none() || self.model.is_some() || arena.is_none(){return self.announced(span,read);}
+        let regular=std::mem::replace(&mut self.staging,arena);
+        let result=self.announced(span,read);
+        self.staging=regular;
+        result
+    }
+
     fn capture(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
         if self.poisoned { return false; }
         let Some(proof)=&self.proof else { return true; };
