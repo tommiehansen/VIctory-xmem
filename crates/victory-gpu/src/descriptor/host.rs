@@ -922,33 +922,17 @@ impl Waiting {
     }
 }
 
-// The existing index covers the fields required by the scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DueEntry {
-    written: u64,
-    write: u64,
-    fresh: bool,
-}
-
-impl From<&Waiting> for DueEntry {
-    fn from(w: &Waiting) -> Self {
-        Self { written: w.written, write: w.write, fresh: w.looks == 0 && w.mapped == 0 }
-    }
-}
-
-type DueIndex = std::collections::BTreeMap<(u64, u32), DueEntry>;
-
 /// Puts `w` of slot `index` into a [`TextureQueue`]'s `by_due` and `kinds`
 /// (`add`), or takes it out.
 fn index_waiting(
-    by_due: &mut DueIndex,
+    by_due: &mut std::collections::BTreeSet<(u64, u32)>,
     kinds: &mut [u64; 4],
     index: u32,
     w: &Waiting,
     add: bool,
 ) {
     if add {
-        by_due.insert((w.due, index), DueEntry::from(w));
+        by_due.insert((w.due, index));
         kinds[w.kind()] += 1;
     } else {
         by_due.remove(&(w.due, index));
@@ -978,7 +962,7 @@ pub(crate) struct TextureQueue {
     /// the due ones from the front ([`TextureQueue::scan`]). Walking all of
     /// `slots` for them took 1.9 ms a frame on the pass's thread with the
     /// queue locked (27,000 slots waiting, some 150 of them due).
-    by_due: DueIndex,
+    by_due: std::collections::BTreeSet<(u64, u32)>,
     /// Slots of `slots` of each [`Waiting::kind`], for the census.
     kinds: [u64; 4],
 }
@@ -1086,7 +1070,6 @@ impl TextureQueue {
                 let old = entry.get();
                 let new = make(Some(old));
                 if old.due == new.due {
-                    self.by_due.insert((new.due, index), DueEntry::from(&new));
                     let old_kind = old.kind();
                     let new_kind = new.kind();
                     if old_kind != new_kind {
@@ -1164,14 +1147,10 @@ impl TextureQueue {
         };
         let old_due = w.due;
         let old_kind = w.kind();
-        let old_record = DueEntry::from(&*w);
         edit(w);
-        let new_record = DueEntry::from(&*w);
         if old_due != w.due {
             self.by_due.remove(&(old_due, index));
-            self.by_due.insert((w.due, index), new_record);
-        } else if old_record != new_record {
-            self.by_due.insert((w.due, index), new_record);
+            self.by_due.insert((w.due, index));
         }
         let new_kind = w.kind();
         if old_kind != new_kind {
@@ -1324,14 +1303,17 @@ impl TextureQueue {
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
-        for (&(due_frame, index), w) in self.by_due.range(..=(frame, u32::MAX)) {
+        for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
+            let Some(w) = self.slots.get(&index) else {
+                continue;
+            };
             count += 1;
             oldest = oldest.max(frame.saturating_sub(w.written));
             // A write due immediately uses zero. Its wait only starts
             // when the current view was written.
-            overdue = overdue.max(frame.saturating_sub(due_frame.max(w.written)));
+            overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
             if collect {
-                let fresh = usize::from(w.fresh);
+                let fresh = usize::from(w.looks == 0 && w.mapped == 0);
                 due[fresh].push((w.written, index, w.write));
             }
         }
@@ -1352,7 +1334,7 @@ impl TextureQueue {
 
 #[cfg(test)]
 #[test]
-fn stream_covering_index_mutations_match_slot_oracle() {
+fn stream_mutation_only_matches_slot_oracle() {
     let mut q = TextureQueue::default();
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut next = |n: u64| {
@@ -1383,7 +1365,7 @@ fn stream_covering_index_mutations_match_slot_oracle() {
         let mut expected = Due::default();
         let (mut count,mut oldest,mut overdue)=(0,0,0);
         for (&slot,w) in &q.slots {
-            assert_eq!(q.by_due.get(&(w.due,slot)),Some(&DueEntry::from(w)));
+            assert!(q.by_due.contains(&(w.due,slot)));
             kinds[w.kind()]+=1;
             if w.due<=frame {
                 count+=1;
