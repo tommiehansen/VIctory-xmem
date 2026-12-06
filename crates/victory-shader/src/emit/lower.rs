@@ -19944,6 +19944,17 @@ mod tests {
         wave64: bool,
         threads: [u32; 3],
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_group_with_lds(words, layout, used, wave64, threads, 1)
+    }
+
+    fn lower_group_with_lds(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        threads: [u32; 3],
+        lds_blocks: u32,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19954,7 +19965,7 @@ mod tests {
             used,
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
-                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                rsrc2: lds_blocks << 15 | sgprs.max(2) << 1,
                 threads,
             }),
             code,
@@ -21339,11 +21350,12 @@ mod tests {
                 stride: 1, dwords: 4, user_data: slot as u8, slot: slot as u8,
             }).collect();
 
-            let base=lower_wave(&words, layout(), used(), false).unwrap();
-            let native=super::with_native_fixed(|| lower_wave(&words, layout(), used(), false)).unwrap();
+            let base=lower_group_with_lds(&words, layout(), used(), false, [1,1,1], 0).unwrap();
+            let native=super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [1,1,1], 0)).unwrap();
             assert!(native.record_ranges.1 < base.record_ranges.1);
             assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
             for (mode, lowered) in [base,native].into_iter().enumerate() {
+                assert_eq!(lowered.wave_size,None,"lane-independent fixture must not require a fixed wave");
                 let mut shader=HostShader {
                     stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
                     samplers: lowered.samplers, static_samplers: vec![],
@@ -21356,7 +21368,7 @@ mod tests {
                     std::fs::write(dir.join(format!("abi-{offset}-{mode}.words")),shader.user_data_dwords().to_string()).unwrap();
                 }
                 let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
-                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap_or_else(|e|panic!("mode={mode} offset={offset} adapter={:?} caps={:?}: {e}",host.adapter_name(),host.translation_caps()));
                 let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
                 for u in &shader.user_data {
                     constants[u.index as usize]=match (u.root,u.slot) {
