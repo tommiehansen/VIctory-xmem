@@ -5,28 +5,44 @@ on:
     paths:
       - '.github/workflows/prc-paired-coverage.yml'
       - 'tools/benchmark-suite/**'
+      - '.github/benchmark-discovery-trigger.txt'
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: prc-paired-coverage-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/benchmark-suite/portable-gpu/continuous_pr.py --limit 8
   compare:
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    name: compare #${{ matrix.pr }} ${{ matrix.head }} ${{ matrix.base }} ${{ matrix.mode }}
     strategy:
       fail-fast: false
       max-parallel: 3
-      matrix:
-        include:
-          - {pr: 650, head: 264219f732e8b58991db6dded8feef201edeef3d, os: windows-latest, mode: cpu}
-          - {pr: 651, head: 62e9f08e59edda437335b8bb58d818ad7bae8218, os: windows-latest, mode: cpu}
-          - {pr: 652, head: 878ee0cfca06bda5e359f1ddc513206820cd4ec2, os: windows-latest, mode: cpu}
-          - {pr: 653, head: b192578e20c0812d1998d4f63e8d6106fb89b5dd, os: ubuntu-24.04, mode: software}
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 60
     env:
       PR_NUMBER: ${{ matrix.pr }}
       EXPECTED_HEAD: ${{ matrix.head }}
+      EXPECTED_BASE: ${{ matrix.base }}
+      BENCH_EXPECTED_PR_HEAD: ${{ matrix.head }}
+      BENCH_EXPECTED_PR_BASE_TIP: ${{ matrix.base }}
       BENCH_MODE: ${{ matrix.mode }}
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/lobomfz/VIctory-xmem/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
-          python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['state']=='open'"
+          python -c "import json,os; p=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'pr.json'))); assert p['user']['login']=='tommiehansen' and p['head']['repo']['full_name'].lower()=='tommiehansen/victory-xmem' and p['head']['sha']==os.environ['EXPECTED_HEAD'] and p['base']['sha']==os.environ['EXPECTED_BASE'] and p['state']=='open'"
       - name: Provision pinned Nextgen tools for software route
         if: matrix.mode == 'software'
         shell: bash
@@ -48,16 +64,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers spirv-tools glslang-tools b3sum cmake ninja-build
           python tools/benchmark-suite/portable-gpu/nextgen/setup_tools.py --repo . --cache "$RUNNER_TEMP/nextgen-tools" --fetch --jobs 2 --budget 1200
-      - name: Existing Benchmark Suite Quick and Standard
+      - name: Quick and Standard with verified revision identities
+        if: matrix.mode != 'native'
         shell: bash
         run: |
           if [ "$BENCH_MODE" = cpu ]; then
-            python tools/benchmark-suite/portable-gpu/auto_pr.py --repo . --pr "$PR_NUMBER" --cpu-only --trust-pr --budget 1200 --out "$RUNNER_TEMP/pr-comparison"
+            python tools/benchmark-suite/portable-gpu/auto_pr.py --repo . --pr "$PR_NUMBER" --cpu-only --trust-pr --budget 1800 --out "$RUNNER_TEMP/pr-comparison"
           else
-            python tools/benchmark-suite/portable-gpu/nextgen/run_pr.py --repo . --pr "$PR_NUMBER" --tools "$RUNNER_TEMP/nextgen-tools/tools.json" --mode software --trust-pr --budget 1200 --out "$RUNNER_TEMP/pr-nextgen"
+            python tools/benchmark-suite/portable-gpu/nextgen/run_pr.py --repo . --pr "$PR_NUMBER" --tools "$RUNNER_TEMP/nextgen-tools/tools.json" --mode software --trust-pr --budget 1800 --out "$RUNNER_TEMP/pr-nextgen"
           fi
       - name: Validate report identity and publish coverage summary
-        if: always()
+        if: always() && matrix.mode != 'native'
         shell: bash
         run: |
           python - <<'PY'
@@ -65,6 +82,9 @@ jobs:
           from pathlib import Path
           root = Path(os.environ["RUNNER_TEMP"])
           out = root / ("pr-comparison" if os.environ["BENCH_MODE"] == "cpu" else "pr-nextgen/comparison")
+          for path in (out/"build.log", out/"quick/run.log", out/"standard/run.log"):
+              if path.exists():
+                  print(path.name, path.read_text(encoding="utf-8", errors="replace")[-6000:])
           report = out / "ai-summary.json"
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(f"## PR #{os.environ['PR_NUMBER']} — {os.environ['BENCH_MODE']}\n\n")
@@ -85,14 +105,65 @@ jobs:
               else:
                   summary.write("No qualified Standard table; do not infer a performance result.\n")
               assert data.get("status") == "complete", "Standard comparison not complete"
-              assert data.get("standard"), "missing Standard report"
+              assert data.get("quick") and data.get("standard"), "missing phase report"
+              for phase in ("quick", "standard"):
+                  assert data[phase]["compatible"] is True
+              assert data["quick"]["base_sha"] == data["standard"]["base_sha"]
+              assert data["standard"]["rounds"] >= 8 and data["standard"]["interleaved"] is True
+              summary.write("\nGeneric workload coverage is not native activation evidence.\n")
           PY
+      - name: Run existing targeted production fixture on pinned candidate
+        if: matrix.mode == 'native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$EXPECTED_HEAD"
+          git checkout --detach "$EXPECTED_HEAD"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          mkdir -p "$RUNNER_TEMP/native"
+          cd "$GITHUB_WORKSPACE"
+          case "$PR_NUMBER" in
+            650)
+              export VICTORY_D3D12_WARP=1 VICTORY_BATCH_LIST_RECYCLE=1
+              cargo test --locked --release -p victory-gpu --features diagnostics --lib recycle_concurrent_paired_tail_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'RECYCLE_CONCURRENT shape=.*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 96
+              ;;
+            651)
+              cargo test --locked --release -p victory-gpu --lib page_run_paired_registration_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'MAPPING_REGISTER pages=.*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 40
+              ;;
+            652)
+              export VICTORY_D3D12_WARP=1 VICTORY_ANNOUNCED_SHADOW_COPY=1
+              cargo test --locked --release -p victory-gpu --features diagnostics --lib announced_copy_paired_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c 'ANNOUNCED_PAIRED shape=.*oracle=exact' "$RUNNER_TEMP/native/paired.log")" -eq 96
+              ;;
+            653)
+              sudo apt-get update
+              sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
+              export VICTORY_VK_COMPUTE=1 VICTORY_VK_DEVICE=0 VICTORY_VK_TEST_SOFTWARE=1
+              export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+              test -f "$VK_ICD_FILENAMES"
+              cargo test --locked --release -p victory-vk --features backend paired_conversion_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native/paired.log"
+              test "$(grep -c '^DIRECT_VK_PAIRED ' "$RUNNER_TEMP/native/paired.log")" -eq 96
+              ;;
+            *) exit 2 ;;
+          esac
+          printf 'Pinned native fixture: PR #%s head %s; raw paired samples retained. No physical GPU claim.\n' "$PR_NUMBER" "$EXPECTED_HEAD" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain raw comparison evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-${{ matrix.pr }}-${{ matrix.head }}
+          name: pr-${{ matrix.pr }}-${{ matrix.head }}-${{ matrix.mode }}
           path: |
             ${{ runner.temp }}/pr-comparison/
             ${{ runner.temp }}/pr-nextgen/
+            ${{ runner.temp }}/native/
           if-no-files-found: warn
+  routing-regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-benchmark-suite --lib native_xmem_mapping_paths_select_mapping_without_claiming_activation
