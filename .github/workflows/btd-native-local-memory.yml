@@ -14,3 +14,16 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib native_local_dirty_spans_are_exact_and_coalesced -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
       - run: cargo test --locked -p victory-gpu --lib native_recording_key_requires_exact_identity -- --nocapture
+      - name: Exact private snapshot ordering and replay (WARP)
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib native_local_ordered_snapshot_replay -- --ignored --nocapture --test-threads=1 | tee local-replay.log
+          test "$(grep -c DR12_LOCAL_SNAPSHOT_EXACT local-replay.log)" = 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-local-replay
+          path: local-replay.log

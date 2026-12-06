@@ -63,6 +63,8 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides ([`by_address`]): `buffer` is the side
     /// shaders see, and this is the rest of the copy.
     card: Option<Card>,
+    /// Private recording snapshot, not an ordinary coherent title shadow.
+    recording_snapshot: bool,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -174,6 +176,7 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not.
 pub(crate) fn send_copied(dst: usize, len: usize) {
     for shadow in carded_copies() {
+        if shadow.recording_snapshot { continue; }
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -1074,6 +1077,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            recording_snapshot: false,
             window: false,
             changes_only: Default::default(),
             place: None,
@@ -1675,7 +1679,7 @@ fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
             len,
             "a buffer outside unified memory: a copy with two sides"
         );
-        entry.shadow = Some(two_sided(key.0, len, false)?);
+        entry.shadow = Some(two_sided(key.0, len, false, false)?);
     }
     entry.shadow.clone()
 }
@@ -1796,7 +1800,7 @@ mod card_reserve_tests {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
-    two_sided(start, len, true)
+    two_sided(start, len, true, false)
 }
 
 /// A copy with two sides of `[start, start + len)`, memory of ours that is
@@ -1805,7 +1809,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// while that has room. `by_address`: memory the programs that find it by
 /// address read ([`by_address`]); else a buffer's (the lists' upload memory,
 /// `crate::upload`), of which the pages written go up whole.
-fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
+fn two_sided(start: u64, len: u64, by_address: bool, recording_snapshot: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
     // that the side shaders see is in the PC's memory.
@@ -1838,6 +1842,7 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = by_address;
+    shadow.recording_snapshot = recording_snapshot;
     shadow.changes_only = by_address.into();
     shadow.card = Some(Card {
         staging,
@@ -1978,7 +1983,7 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
     let [budget, used, ..] = host()?.video_memory()?;
     if used.checked_add(size)? >= budget / 100 * 95 { return None; }
     let version = reserve_card(&NATIVE_LOCAL_RESERVED, size, NATIVE_LOCAL_CAP, || {
-        let shadow = two_sided(start,len,false)?;
+        let shadow = two_sided(start,len,false,true)?;
         if !shadow.card.as_ref().is_some_and(|c| c.on_card) { return None; }
         // Initialize mapped memory before comparing even the first version.
         unsafe { std::ptr::write_bytes(shadow.data,0,len as usize); }
@@ -1992,6 +1997,49 @@ pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
 #[cfg(test)]
 mod native_local_tests {
     use super::*;
+    #[test]
+    #[ignore]
+    fn native_local_ordered_snapshot_replay() {
+        let host = host().expect("software D3D12 host");
+        let mut source = vec![0x11u8; 1024];
+        let first = vec![0x24u8; 1024];
+        let mut second = first.clone();
+        second[256..512].fill(0x56);
+        let last = vec![0x81u8; 1024];
+        let start = source.as_mut_ptr() as u64;
+        let make = || {
+            let shadow = two_sided(start, 1024, false, true).expect("private snapshot allocation");
+            unsafe { std::ptr::write_bytes(shadow.data, 0, 1024); }
+            // Test the production synchronization and submission after admission.
+            Arc::new(NativeLocal {shadow, scratch: Mutex::new((false, vec![0; 1024])), reserved: 0})
+        };
+        let a = make();
+        let b = make();
+        let (readback, mapped) = host.shared_buffer(2048).expect("readback");
+        let list = host.new_list().expect("list");
+        a.schedule(&list);
+        list.defer_copy(source.as_mut_ptr(), second.as_ptr(), second.len());
+        b.schedule(&list);
+        list.defer_copy(source.as_mut_ptr(), last.as_ptr(), last.len());
+        unsafe {
+            list.list.CopyBufferRegion(&readback, 0, &a.shadow.buffer, 0, 1024);
+            list.list.CopyBufferRegion(&readback, 1024, &b.shadow.buffer, 0, 1024);
+        }
+        list.close();
+        // Both readers must see their own snapshots, not the later copy.
+        for replay in 0..3 {
+            source.copy_from_slice(if replay == 0 { &first } else { &last });
+            host.execute(&[&list]);
+            let got = unsafe { std::slice::from_raw_parts(mapped, 2048) };
+            assert_eq!(&got[..1024], if replay == 0 { &first } else { &last });
+            assert_eq!(&got[1024..], &second);
+            assert_eq!(source, last);
+            println!("DR12_LOCAL_SNAPSHOT_EXACT replay={replay}");
+        }
+        drop(list);
+        assert!(Arc::strong_count(&a) == 1 && Arc::strong_count(&b) == 1);
+    }
+
     #[test]
     fn native_local_dirty_spans_are_exact_and_coalesced() {
         let old = vec![0u8; 1028];
