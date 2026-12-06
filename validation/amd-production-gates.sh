@@ -128,7 +128,7 @@ checkout sanitize d7bd1ba4f650b0000509c563627d63f551a2603b
 )
 fi
 if gate_enabled detile; then
-checkout detile 47b0fa475f8b7ff26ff202638e6d7306b6a729e9
+checkout detile 38d688c46edf632f1a2266520c27446b68c9622e
 (
   cd "$tmp/detile"
   export VICTORY_GPU_DETILE=1 VICTORY_GPU_DETILE_TEST_AMD=1
@@ -143,6 +143,11 @@ checkout detile 47b0fa475f8b7ff26ff202638e6d7306b6a729e9
       VICTORY_GPU_DETILE_REUSE="$reuse" cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
       test "$(grep -c 'GPU_DETILE_ADAPTER id=.*physical=true' "$log")" -eq 1
       test "$(grep -c 'GPU_DETILE_PRODUCTION block=.*oracle=exact physical=true' "$log")" -eq 8
+      if [[ "$reuse" == 1 ]]; then
+        test "$(grep -c 'GPU_DETILE_REUSE_SUMMARY enabled=true hits=16 physical=true' "$log")" -eq 1
+      else
+        test "$(grep -c 'GPU_DETILE_REUSE_SUMMARY enabled=false hits=0 physical=true' "$log")" -eq 1
+      fi
       for b in 0 1 2 3 4 5 6 7; do
         test "$(grep -c "GPU_DETILE_PRODUCTION block=$b " "$log")" -eq 1
       done
