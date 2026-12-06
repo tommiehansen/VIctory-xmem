@@ -76,12 +76,84 @@ pub(crate) struct Shadow {
 struct CopyEpochs {
     pages: Vec<u64>,
     ranged: [(usize,usize,u64);2],
+    // Extra exact ownership intervals for fragmented streaming buffers.
+    // Allocated only when the opt-in path actually sees a third range.
+    sparse: Vec<(usize,usize,u64)>,
 }
 
 impl CopyEpochs {
     fn ranged(&self,from:usize,to:usize)->u64 {
-        self.ranged.iter().filter(|r|r.0<=from&&to<=r.1).map(|r|r.2).max().unwrap_or(0)
+        self.ranged.iter().chain(&self.sparse)
+            .filter(|r|r.0<=from&&to<=r.1).map(|r|r.2).max().unwrap_or(0)
     }
+
+    fn remember(&mut self,from:usize,to:usize,now:u64,sparse:bool){
+        if sparse {
+            // Save proofs about to be displaced, unless the new proof
+            // covers them. Never invent ownership across a gap or epoch.
+            let prior=self.ranged;
+            for (a,b,epoch) in prior {
+                if epoch!=0 && !(from<=a&&b<=to&&now>=epoch) {
+                    self.remember_sparse(a,b,epoch);
+                }
+            }
+            self.sparse.retain(|&(a,b,epoch)|!(from<=a&&b<=to&&now>=epoch));
+        }
+        self.ranged[0]=(from,to,now);
+        if to-from>=self.ranged[1].1-self.ranged[1].0 {
+            self.ranged[1]=(from,to,now);
+        }
+    }
+
+    fn remember_sparse(&mut self,mut from:usize,mut to:usize,epoch:u64){
+        if self.sparse.iter().any(|&(a,b,e)|a<=from&&to<=b&&e>=epoch){return;}
+        self.sparse.retain(|&(a,b,e)|{
+            if e==epoch&&a<=to&&from<=b{
+                from=from.min(a);
+                to=to.max(b);
+                false
+            }else{true}
+        });
+        self.sparse.retain(|&(a,b,e)|!(from<=a&&b<=to&&epoch>=e));
+        const LIMIT:usize=8;
+        if self.sparse.len()==LIMIT{
+            // Eviction loses an optimization, never freshness information
+            // needed for correctness: the normal write watch is the fallback.
+            let i=self.sparse.iter().enumerate().min_by_key(|(_,r)|(r.2,r.1-r.0))
+                .map(|(i,_)|i).unwrap();
+            self.sparse.swap_remove(i);
+        }
+        self.sparse.push((from,to,epoch));
+    }
+}
+
+fn sparse_copy_epochs()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_SHADOW_SPARSE_EPOCHS").as_deref()==Ok("1"))
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_copy_epochs_preserve_disjoint_versions(){
+    let mut epochs=CopyEpochs{pages:vec![],ranged:[(0,0,0);2],sparse:Vec::new()};
+    for (a,b,e) in [(0,16,1),(32,48,2),(64,80,3),(96,112,4)]{
+        epochs.remember(a,b,e,true);
+    }
+    assert_eq!(epochs.ranged(0,16),1);
+    assert_eq!(epochs.ranged(32,48),2);
+    assert_eq!(epochs.ranged(64,80),3);
+    assert_eq!(epochs.ranged(96,112),4);
+    assert_eq!(epochs.ranged(0,48),0);
+    epochs.remember(32,48,5,true);
+    assert_eq!(epochs.ranged(32,48),5);
+    epochs.remember_sparse(128,144,6);
+    epochs.remember_sparse(144,160,6);
+    assert_eq!(epochs.ranged(128,160),6);
+    epochs.remember_sparse(160,176,7);
+    assert_eq!(epochs.ranged(128,176),0);
+    for i in 0..32{epochs.remember(256+i*32,272+i*32,8+i as u64,true);}
+    assert!(epochs.sparse.len()<=8);
+    assert_eq!(epochs.ranged(256+31*32,272+31*32),39);
 }
 
 /// What a copy in the card's memory ([`by_address`]) has beside the buffer
@@ -1209,7 +1281,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(CopyEpochs{pages:vec![0; pages as usize],ranged:[(0,0,0);2]}),
+            copied: Mutex::new(CopyEpochs{pages:vec![0; pages as usize],ranged:[(0,0,0);2],sparse:Vec::new()}),
             watched: AtomicU8::new(0),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -1407,10 +1479,7 @@ impl Shadow {
         };
         // All of the range is in the copy as of this asking. Publish both
         // epoch tables under the same lock only after all copies finish.
-        copied.ranged[0]=(from,to,now);
-        if to-from>=copied.ranged[1].1-copied.ranged[1].0 {
-            copied.ranged[1]=(from,to,now);
-        }
+        copied.remember(from,to,now,sparse_copy_epochs());
         bytes
     }
 
