@@ -286,6 +286,82 @@ fn dr15_graphics_replica_warp_exact() {
 }
 
 
+// Same allocation, independent concurrent writes followed by overlapping
+// ordered writes, then an actual remap while a writer's generation is open.
+// Exact GPU readback before invalidation; no unsafe concurrent writes to the
+// same bytes (the title must establish a statement boundary for those).
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="explicit WARP adapter; separate process"]
+fn dr15_same_resource_concurrent_remap_warp_exact(){
+    use super::*;
+    use crate::semantic_observer as events;
+    use windows_sys::Win32::System::Memory::*;
+    use std::sync::Barrier;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=super::host().expect("WARP");
+    const PAGE:usize=4096;
+    const N:usize=4*PAGE;
+    let base=unsafe{VirtualAlloc(std::ptr::null(),N,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    unsafe{std::ptr::write_bytes(base as *mut u8,0x31,N);}
+    events::hooked();events::graphics_hooked();
+    events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
+    let replica=unsafe{admit(Span::new(base,N).unwrap(),host.uav_buffer(N as u64).unwrap(),false,false)}.unwrap();
+    let back=host.read_back_buffer(N as u64).unwrap();
+    let list=host.new_list().unwrap();
+    for frame in 0..32u8{
+        let gate=Barrier::new(2);
+        let a=frame.wrapping_add(0x40);let b=frame.wrapping_add(0x80);
+        std::thread::scope(|scope|{
+            let gate=&gate;
+            scope.spawn(move||{
+                unsafe{std::ptr::write_bytes(base as *mut u8,a,2*PAGE);}
+                events::graphics_written(base,2*PAGE,0);
+                gate.wait();
+                // This overlaps both earlier statements, but happens after
+                // the other thread's earlier statement has completed.
+                unsafe{std::ptr::write_bytes((base+PAGE) as *mut u8,0xa5,2*PAGE);}
+                events::graphics_written(base+PAGE,2*PAGE,5);
+                gate.wait();
+            });
+            unsafe{std::ptr::write_bytes((base+2*PAGE) as *mut u8,b,2*PAGE);}
+            events::graphics_written(base+2*PAGE,2*PAGE,0);
+            gate.wait();gate.wait();
+        });
+        replica.shadow.refresh(&list,base as u64,N as u64);
+        list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
+        list.close();host.execute(&[&list]);
+        unsafe{
+            let mut p=std::ptr::null_mut();back.Map(0,None,Some(&mut p)).unwrap();
+            let bytes=std::slice::from_raw_parts(p.cast::<u8>(),N);
+            assert!(bytes[..PAGE].iter().all(|&x|x==a));
+            assert!(bytes[PAGE..3*PAGE].iter().all(|&x|x==0xa5));
+            assert!(bytes[3*PAGE..].iter().all(|&x|x==b));
+            back.Unmap(0,None);
+        }
+        list.reset();
+    }
+    // Remapping a page of the very same admitted resource revokes the
+    // proof before decommit. A future consumer must not reuse that proof.
+    std::thread::scope(|scope|{
+        scope.spawn(move||{
+            let _changing=crate::watch::title_memory_remapping();
+            crate::watch::title_memory_unmapping(base+PAGE,PAGE);
+            assert!(!events::graphics_current(&replica.proof));
+            unsafe{
+                assert_ne!(VirtualFree((base+PAGE) as *mut _,PAGE,MEM_DECOMMIT),0);
+                assert_eq!(VirtualAlloc((base+PAGE) as *const _,PAGE,MEM_COMMIT,PAGE_READWRITE) as usize,base+PAGE);
+            }
+            crate::watch::title_memory_remapped(base+PAGE,PAGE);
+        });
+    });
+    assert!(!events::graphics_current(&replica.proof));
+    assert!(events::take_graphics(&replica.proof).is_err());
+    println!("DR15_SAME_RESOURCE_REMAP_EXACT frames=32 bytes={N}");
+}
+
 /// Paired native replay. Separate processes run the baseline and candidate
 /// because the title's semantic admission is deliberately process-lifetime.
 /// Both execute actual HostList::refresh/Host::execute/CardPlan and a GPU

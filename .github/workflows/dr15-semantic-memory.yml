@@ -39,6 +39,7 @@ jobs:
       - run: cargo test --locked -p victory-loader --lib semantic_pager::tests
       - run: cargo test --locked -p victory-gpu --lib rootsize::tests
       - run: cargo test --locked -p victory-gpu --lib semantic_memory::tests
+      - run: cargo test --locked -p victory-gpu --lib concurrent_ownership_tests
       - run: cargo test --locked -p victory-gpu --lib semantic_observer::tests
       - run: cargo check --locked -p victory
       - run: cargo check --locked -p victory --features diagnostics
@@ -65,6 +66,14 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_mixed_native_legacy_texture_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-mixed-warp.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-mixed-warp.log -Pattern 'DR15_MIXED_NATIVE_LEGACY_EXACT frames=4 bytes=8192' -Quiet)) { exit 1 }
+      - name: WARP same-resource concurrent statements and remap
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_same_resource_concurrent_remap_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-same-resource-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-same-resource-warp.log -Pattern 'DR15_SAME_RESOURCE_REMAP_EXACT frames=32 bytes=16384' -Quiet)) { exit 1 }
       - name: WARP event-time staging exact consumer
         env:
           VICTORY_D3D12_WARP: '1'
