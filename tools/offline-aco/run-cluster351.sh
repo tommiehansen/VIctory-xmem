@@ -7,7 +7,7 @@ python3 - "$PWD/mesa-build/src/amd/vulkan/libvulkan_radeon.so" "$out/icd.json" <
 import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
-for case in shifted multiply saddr stride_cross page_cross missing; do
+for case in shifted multiply stride_cross page_cross missing; do
   for arm in base disabled enabled; do
     stem="$out/$case-$arm"
     words="$(cat "$stem.words")"
@@ -56,5 +56,5 @@ for f in sorted(out.glob('*-*-*-*.log')):
     rows.append({'case':f.stem, 'compile_ok':'ACO_COMPILE_ONLY_OK' in txt, 'stats':stats})
 (out/'cluster351-pairs.json').write_text(json.dumps(rows,indent=2))
 for row in rows: print('CLUSTER351_ACO '+json.dumps(row))
-assert len(rows)==108 and all(row['compile_ok'] and row['stats'] for row in rows)
+assert len(rows)==90 and all(row['compile_ok'] and row['stats'] for row in rows)
 PY

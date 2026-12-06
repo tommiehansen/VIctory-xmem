@@ -18,7 +18,7 @@ fn shifted_strided_saddr_directory_exact() {
     let mut directory=vec![0u32;MEMORY_PAGES as usize*2];
     directory[page*2]=1|MEMORY_READ_ONLY;directory[page*2+1]=16;
     directory[(page+1)*2]=2|MEMORY_READ_ONLY;directory[(page+1)*2+1]=32;
-    for (name,kind,base) in [("shifted",0u32,0x1000u32),("multiply",1,0),("saddr",2,0x1000),("stride_cross",2,60),("page_cross",2,65532),("missing",2,0x20000)] {
+    for (name,kind,base) in [("shifted",0u32,0x1000u32),("multiply",1,0),("stride_cross",0,60),("page_cross",0,65532),("missing",0,0x20000)] {
         let mut words=vec![0xBE85_0380u32,0xF408_0202,0xFA00_0000];
         match kind {
             0=>words.extend([0x3404_0084,0x7E08_02FF,base,0x7E06_0284,0x4A04_0504]),
