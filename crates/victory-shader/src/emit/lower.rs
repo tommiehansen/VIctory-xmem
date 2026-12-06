@@ -22243,7 +22243,14 @@ mod tests {
         let native=super::with_native_fixed(||lower_group_with_lds(&words,layout,used,false,[1,1,1],0)).unwrap();
         assert_eq!(native.record_places,(0,0));
         assert!(native.user_data.iter().any(|u|u.root==RootType::Other(super::super::USER_NATIVE_DYNAMIC_TEXTURE)));
-        for (mode,lowered) in [base,native].into_iter().enumerate(){
+        let selected_mode=std::env::var("PRC_ABI_MODE").ok().map(|x|x.parse::<usize>().unwrap());
+        let block=std::env::var("PRC_ABI_BLOCK").unwrap_or_default();
+        let mut arms=[Some(base),Some(native)];
+        let first=selected_mode.unwrap_or(0);
+        for mode in [first,1-first]{
+            let lowered=arms[mode].take().unwrap();
+            let measure=selected_mode==Some(mode);
+            let mut elapsed=0u64;
             let mut shader=HostShader{
                 stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
                 samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
@@ -22251,6 +22258,7 @@ mod tests {
                 root_indexed_views:vec![],half_views:lowered.half_views,
             };
             validator.validate(&mut shader.dxil).unwrap();
+            if measure { if let Some(dir)=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT") { let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();let stem=format!("abi-dynamic-texture-0-{mode}");std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap(); } }
             let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
             let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
             let slot2=3+2*RECORDS_CHUNKS;
@@ -22281,12 +22289,16 @@ mod tests {
                     views[slot2 as usize]=View::Texture(1,1,&p1);
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
                     views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
-                    let got=host.dispatch(&root,&pso,&Dispatch{
-                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let dispatch=Dispatch{roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]};
+                    let warm=if measure{Some(host.dispatch(&root,&pso,&dispatch).unwrap())}else{None};
+                    let (got,ns)=host.dispatch_measured(&root,&pso,&dispatch,measure).unwrap();
+                    if let Some(warm)=warm{assert_eq!(warm,got);}
+                    if measure{elapsed+=ns.expect("timestamp");}
                     assert_eq!(got,vec![vec![if selected==0{a.to_bits()}else{b.to_bits()}]]);
                 }
                 println!("DR14_DYNAMIC_TEXTURE_EXACT mode={mode} selected={selected}");
             }
+            if measure{println!("PRC_ABI_TIMED family=dynamic fields=2 mode={mode} block={block} gpu_ns={elapsed} oracle=exact");}
         }
         CARRY_PLACES_HERE.set(None);CARRY_RANGES_HERE.set(None);RECORDS_HERE.set(None);
     }
