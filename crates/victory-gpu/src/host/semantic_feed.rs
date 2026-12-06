@@ -200,3 +200,97 @@ fn dr15_graphics_replica_warp_exact() {
     assert!(!events::graphics_current(&replica.proof));
     println!("DR15_GRAPHICS_REPLICA_WARP_EXACT bytes={N} gpu_owned=1024 clean_uploads=0");
 }
+
+
+/// Paired native replay. Separate processes run the baseline and candidate
+/// because the title's semantic admission is deliberately process-lifetime.
+/// Both execute actual HostList::refresh/Host::execute/CardPlan and a GPU
+/// copy consumer, with independent exact readback on every frame.
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="explicit WARP adapter; separate baseline/semantic process"]
+fn dr15_submission_replay_exact() {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    use crate::semantic_observer as events;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let mode=std::env::var("DR15_REPLAY_MODE").expect("baseline or semantic");
+    assert!(mode=="baseline" || mode=="semantic");
+    let semantic=mode=="semantic";
+    let host=super::host().expect("WARP device");
+    const N:usize=1<<20;
+    const WARM:usize=8;
+    const FRAMES:usize=32;
+    const MEM_WRITE_WATCH:u32=0x20_0000;
+    let base=unsafe {VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    // Title allocation is kept for the process, just as the refresh fixture.
+    crate::watch::title_memory_allocated(base,N);
+    let mut expected=vec![0x31u8;N];
+    unsafe {std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,N);}
+    let span=Span::new(base,N).unwrap();
+    let shadow=if semantic {
+        events::hooked();events::graphics_hooked();
+        events::reserved(base,N,0,0x27,0);
+        events::graphics_cards_own(&[]);
+        let card=host.uav_buffer(N as u64).expect("device-local candidate");
+        unsafe {admit(span,card,false,false)}.expect("isolated admission").shadow.clone()
+    }else{
+        crate::shadow::by_address(base as u64,N as u64).expect("normal shadow")
+    };
+    assert!(shadow.device_local_copy(),"both paths require default-heap destinations");
+    let back=host.read_back_buffer(N as u64).expect("readback");
+    let list=host.new_list().expect("consumer list");
+    let mut metrics=[[0u64;6];4];
+    for frame in 0..WARM+FRAMES {
+        let kind=frame%4;
+        let ranges:Vec<(usize,usize)>=match kind {
+            0=>Vec::new(),
+            1=>vec![((frame%16)*65536+128,64)],
+            2=>vec![((frame%7)*65536,131072)],
+            _=>(0..16).map(|i|(i*65536+256+(frame%8)*64,64)).collect(),
+        };
+        let _=crate::shadow::card_stats();
+        super::SUBMISSION_US[0].store(0,Ordering::Relaxed);
+        super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
+        let begin=std::time::Instant::now();
+        for (at,len) in ranges {
+            let value=(frame+64) as u8;
+            expected[at..at+len].fill(value);
+            unsafe {std::ptr::write_bytes((base+at) as *mut u8,value,len);}
+            if semantic {events::graphics_written(base+at,len,0);}
+        }
+        let announce_ns=begin.elapsed().as_nanos() as u64;
+        shadow.refresh(&list,base as u64,N as u64);
+        list.keep(&shadow.buffer);list.keep(&back);
+        unsafe {list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,N as u64);}
+        list.close();
+        // Full host submission path, including real legacy refresh planning,
+        // CardPlan/event preparation, queue execution and consumer fence.
+        host.execute(&[&list]);
+        let wall_ns=begin.elapsed().as_nanos() as u64;
+        let prep_us=super::SUBMISSION_US[0].swap(0,Ordering::Relaxed);
+        let [bytes,runs,_,_]=crate::shadow::card_stats();
+        unsafe {
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            let mut data=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut data)).unwrap();
+            assert!(!data.is_null());
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice(),"mode={mode} frame={frame}");
+            back.Unmap(0,None);
+        }
+        if frame>=WARM {
+            let m=&mut metrics[kind];
+            m[0]+=1;m[1]+=announce_ns;m[2]+=prep_us;m[3]+=wall_ns;m[4]+=bytes;m[5]+=runs;
+        }
+        list.reset();
+    }
+    for (kind,m) in ["clean","sparse","dense","burst"].iter().zip(metrics) {
+        assert_eq!(m[0],8);
+        if semantic && *kind=="clean" {assert_eq!((m[4],m[5]),(0,0));}
+        println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} exact=1",
+            m[0],m[1],m[2],m[3],m[4],m[5]);
+    }
+    println!("DR15_REPLAY_EXACT mode={mode} frames={FRAMES} warmup={WARM} bytes={N}");
+}

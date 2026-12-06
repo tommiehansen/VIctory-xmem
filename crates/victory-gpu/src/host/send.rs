@@ -724,6 +724,11 @@ impl EventUpload {
 
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
 
+    /// Logical destination bytes and disjoint copy ranges, after overlay.
+    pub(super) fn counts(&self)->(u64,u64) {
+        self.batch.copies.iter().fold((0,0),|(bytes,runs),r|(bytes+(r.end-r.at) as u64,runs+1))
+    }
+
     /// # Safety
     /// The caller orders this prelude before consumers and keeps this upload
     /// alive until their fence completes.

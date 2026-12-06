@@ -56,3 +56,31 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_graphics_replica_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-graphics-warp.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-graphics-warp.log -Pattern 'DR15_GRAPHICS_REPLICA_WARP_EXACT bytes=8192 gpu_owned=1024 clean_uploads=0' -Quiet)) { exit 1 }
+
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Warmed native replay ABBA (optimized diagnostics build)
+        shell: pwsh
+        run: |
+          $blocks = @('baseline','semantic','semantic','baseline')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-replay-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=32 warmup=8 bytes=1048576" -Quiet)) { exit 1 }
+            if (@(Select-String -Path $log -Pattern 'DR15_REPLAY mode=.* exact=1').Count -ne 4) { exit 1 }
+          }
+      - name: Retain native replay evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr15-native-replay
+          path: dr15-replay-*.log
+          if-no-files-found: warn

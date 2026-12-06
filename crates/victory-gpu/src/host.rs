@@ -4183,6 +4183,9 @@ impl Host {
                     if !events.record(list) {
                         fail(format_args!("semantic event upload refused before consumer submission"));
                     }
+                    let (bytes,ranges)=events.counts();
+                    crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
+                    crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
                 }
                 if let Some(own) = &own {
                     own.record(self, list, &dirty);
