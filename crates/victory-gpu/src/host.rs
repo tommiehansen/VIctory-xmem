@@ -2461,6 +2461,7 @@ struct Deferred {
     semantic_uses:bool,
     // Lazily allocated only for direct native piece bindings.
     piece_leases:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::native::Binding>>>,
+    piece_directory_reader:Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4819,7 +4820,7 @@ impl Host {
             let mut legacy=false;
             for list in runs {
                 let d=list.deferred();
-                native |= d.semantic_uses || d.piece_leases.is_some();
+                native |= d.semantic_uses || d.piece_leases.is_some() || d.piece_directory_reader.is_some();
                 legacy |= !d.copies.is_empty() || !d.placed_views.is_empty()
                     || !d.placed_view_copies.is_empty();
                 #[cfg(feature="diagnostics")]
@@ -4885,6 +4886,11 @@ impl Host {
             // placed-view copies. The next list's prelude can see them.
             {
                 let deferred = list.deferred();
+                if let Some(reader)=&deferred.piece_directory_reader {
+                    piece_uses=true;
+                    let required=(*submitted).checked_add(1).unwrap_or_else(||fail(format_args!("piece directory fence exhausted")));
+                    if !reader.submitted(required){fail(format_args!("invalid piece directory fence"));}
+                }
                 if let Some(leases)=&deferred.piece_leases {
                     piece_uses=true;
                     let required=(*submitted).checked_add(1)
@@ -6196,6 +6202,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.piece_leases.is_none()
+                && deferred.piece_directory_reader.is_none()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -6716,6 +6723,13 @@ impl HostList {
             if semantic_feed::is_resource(&object) {d.semantic_uses=true;}
             d.kept.push(object);
         }
+    }
+
+    pub(crate) fn has_piece_directory_reader(&self)->bool{self.deferred().piece_directory_reader.is_some()}
+
+    pub(crate) fn keep_piece_directory_reader(&self,reader:std::sync::Arc<crate::semantic_pieces::DirectoryReader>){
+        let mut d=self.deferred();
+        if d.piece_directory_reader.is_none(){d.piece_directory_reader=Some(reader);}
     }
 
     pub(crate) fn keep_piece(&self,piece:&std::sync::Arc<crate::semantic_pieces::Piece>,buffer:&ID3D12Resource) {

@@ -359,6 +359,18 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn piece_directory_revision(&self)->u64{self.pieces.as_ref().map_or(0,|b|b.directory_revision())}
+
+    #[cfg(windows)]
+    pub(crate) fn piece_directory(&mut self,reader:bool,known:u64)->Option<(Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,u64,Option<Vec<crate::semantic_pieces::native::DirectorySlot>>)> {
+        let book=self.pieces.as_mut()?;
+        let lease=reader.then(||book.directory_reader());
+        let revision=book.directory_revision();
+        let slots=(known!=revision).then(||book.directory_slots());
+        Some((lease,revision,slots))
+    }
+
+    #[cfg(windows)]
     pub(crate) fn piece_tail(&self,address:u64)->Option<crate::semantic_pieces::native::View>{
         self.pieces.as_ref()?.tail(self,address)
     }

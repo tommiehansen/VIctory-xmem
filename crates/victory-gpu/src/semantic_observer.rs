@@ -19,6 +19,8 @@ static PIECES_OPEN:AtomicBool=AtomicBool::new(false);
 static PIECES_BASE:AtomicU64=AtomicU64::new(0);
 #[cfg(windows)]
 static PIECES_END:AtomicU64=AtomicU64::new(0);
+#[cfg(windows)]
+static PIECE_DIRECTORY_REVISION:AtomicU64=AtomicU64::new(0);
 
 pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
@@ -29,6 +31,8 @@ fn with_registry(f: impl FnOnce(&mut Registry)) {
     f(&mut registry);
     GRAPHICS_EPOCH.store(registry.graphics.published_epoch(), Ordering::Release);
     GRAPHICS_REVISION.store(registry.graphics.revision(),Ordering::Release);
+    #[cfg(windows)]
+    if PIECES_OPEN.load(Ordering::Relaxed){PIECE_DIRECTORY_REVISION.store(registry.piece_directory_revision(),Ordering::Release);}
 }
 
 #[cfg(windows)]
@@ -227,6 +231,7 @@ pub unsafe fn open_pieces(base:u64,slots:u32)->bool {
     if opened {
         PIECES_BASE.store(base,Ordering::Relaxed);
         PIECES_END.store(base+u64::from(slots)*(256<<20),Ordering::Relaxed);
+        PIECE_DIRECTORY_REVISION.store(1,Ordering::Release);
         PIECES_OPEN.store(true,Ordering::Release);
     }
     opened
@@ -251,6 +256,16 @@ pub(crate) fn piece_overlaps(address:u64,len:usize)->bool {
 pub(crate) fn piece_view(address:u64,len:usize)->Option<crate::semantic_pieces::native::View> {
     if !PIECES_OPEN.load(Ordering::Acquire){return None;}
     read_registry(|r|r.piece_view(address,len)).flatten()
+}
+
+#[cfg(windows)]
+pub(crate) fn piece_directory_revision()->u64{PIECE_DIRECTORY_REVISION.load(Ordering::Acquire)}
+
+#[cfg(windows)]
+pub(crate) fn piece_directory(reader:bool,known:u64)->Option<(Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,u64,Option<Vec<crate::semantic_pieces::native::DirectorySlot>>)> {
+    if !pieces_open(){return None;}
+    let mut result=None;
+    with_registry(|r|result=r.piece_directory(reader,known));result
 }
 
 #[cfg(windows)]

@@ -91,6 +91,22 @@ struct Placement {
     published:bool,
 }
 
+/// A shader can discover an address through a BVH without a root bind.
+/// An epoch protects all placements retired while such a reader can still
+/// run. The same token is shared by lists recorded between retirements.
+/// No scan of the live pieces on a draw or dispatch.
+pub(crate) struct DirectoryReader {
+    last_fence:AtomicU64,
+}
+
+impl DirectoryReader {
+    pub(crate) fn submitted(&self,fence:u64)->bool {
+        if fence==0 || fence==u64::MAX{return false;}
+        self.last_fence.fetch_max(fence,Ordering::AcqRel);
+        true
+    }
+}
+
 pub(crate) struct Book {
     base:u64,
     slots:u32,
@@ -99,14 +115,28 @@ pub(crate) struct Book {
     live:BTreeMap<u64,Placement>,
     // placement index only: the registry remains the generation authority.
     objects:BTreeMap<usize,BTreeSet<u64>>,
-    resting:Vec<Arc<Piece>>,
+    resting:Vec<(Arc<Piece>,u64)>,
+    reader_epoch:u64,
+    readers:BTreeMap<u64,Arc<DirectoryReader>>,
 }
 
 impl Book {
     pub(crate) fn new(base:u64,slots:u32)->Option<Self> {
         let end=base.checked_add(u64::from(slots).checked_mul(LARGE)?)?;
-        if base==0 || !base.is_multiple_of(UNIT) || slots==0 || end>1u64<<40 {return None;}
-        Some(Self{base,slots,free:BTreeMap::new(),capacities:BTreeMap::new(),live:BTreeMap::new(),objects:BTreeMap::new(),resting:Vec::new()})
+        // VIctory's shader directory has 21 bits of 64 KiB pages.
+        // Its last entry is the permanent null entry.
+        if base==0 || !base.is_multiple_of(65536) || slots==0 || end>(1u64<<37)-65536 {return None;}
+        Some(Self{base,slots,free:BTreeMap::new(),capacities:BTreeMap::new(),live:BTreeMap::new(),objects:BTreeMap::new(),resting:Vec::new(),reader_epoch:1,readers:BTreeMap::new()})
+    }
+
+    pub(crate) fn directory_reader(&mut self)->Arc<DirectoryReader>{
+        self.readers.entry(self.reader_epoch).or_insert_with(||Arc::new(DirectoryReader{last_fence:AtomicU64::new(0)})).clone()
+    }
+
+    fn retire_epoch(&mut self)->u64{
+        let old=self.reader_epoch;
+        self.reader_epoch=old.checked_add(1).expect("piece directory reader epoch exhausted");
+        old
     }
 
     pub(crate) fn next_slot(&self)->Option<u32> {
@@ -180,7 +210,8 @@ impl Book {
         let addresses=self.objects.get_mut(&object).expect("indexed placement");
         assert!(addresses.remove(&piece.address));
         if addresses.is_empty(){self.objects.remove(&object);}
-        self.resting.push(piece);
+        let epoch=self.retire_epoch();
+        self.resting.push((piece,epoch));
         true
     }
 
@@ -189,9 +220,10 @@ impl Book {
     fn revoke_object(&mut self,object:usize)->usize {
         let Some(addresses)=self.objects.remove(&object) else{return 0;};
         let count=addresses.len();
+        let epoch=self.retire_epoch();
         for address in addresses {
             let placement=self.live.remove(&address).expect("indexed placement");
-            self.resting.push(placement.piece);
+            self.resting.push((placement.piece,epoch));
         }
         count
     }
@@ -216,7 +248,7 @@ impl Book {
             return false;
         }
         debug_assert!(!self.live.values().any(|e|e.piece.slot==slot));
-        debug_assert!(!self.resting.iter().any(|p|p.slot==slot));
+        debug_assert!(!self.resting.iter().any(|(p,_)|p.slot==slot));
         self.free.remove(&slot);
         self.capacities.remove(&slot);
         true
@@ -232,8 +264,14 @@ impl Book {
 
     pub(crate) fn settle(&mut self,completed:u64)->usize {
         if completed==u64::MAX {return 0;}
+        // A dropped recorded reader is not sufficient if its real fence
+        // is still in flight. Book owns one Arc; every deferred list owns
+        // another. New leases can only be obtained under the Registry lock.
+        self.readers.retain(|_,r|Arc::strong_count(r)!=1 || r.last_fence.load(Ordering::Acquire)>completed);
+        let oldest=self.readers.keys().next().copied();
         let before=self.resting.len();
-        self.resting.retain_mut(|p| {
+        self.resting.retain_mut(|(p,epoch)| {
+            if oldest.is_some_and(|reader|reader<=*epoch){return true;}
             // Establish exclusive Arc ownership, including against a
             // concurrent deferred-list reference, before reading its fence.
             let Some(piece)=Arc::get_mut(p) else{return true;};
@@ -297,6 +335,14 @@ pub(crate) mod native {
         }
     }
 
+    #[derive(Clone)]
+    pub(crate) struct DirectorySlot {
+        pub(crate) index:u32,
+        pub(crate) start:u64,
+        pub(crate) bytes:u64,
+        pub(crate) buffer:ID3D12Resource,
+    }
+
     struct NativeSlot {
         buffer:ID3D12Resource,
         gpu:u64,
@@ -308,11 +354,12 @@ pub(crate) mod native {
     pub(crate) struct NativeBook {
         book:Book,
         slots:BTreeMap<u32,NativeSlot>,
+        directory_revision:u64,
     }
 
     impl NativeBook {
         pub(crate) fn new(base:u64,slots:u32)->Option<Self> {
-            Some(Self{book:Book::new(base,slots)?,slots:BTreeMap::new()})
+            Some(Self{book:Book::new(base,slots)?,slots:BTreeMap::new(),directory_revision:1})
         }
 
         // Larp/Mandy's large persistent buffers, allocated lazily in the
@@ -337,7 +384,19 @@ pub(crate) mod native {
             if gpu==0 || !gpu.is_multiple_of(UNIT) || gpu.checked_add(bytes).is_none() {return None;}
             if !self.book.add_buffer_sized(slot,bytes) {return None;}
             self.slots.insert(slot,NativeSlot{buffer,gpu,bytes,mapped:data});
+            if !mapped{self.directory_changed();}
             Some(())
+        }
+
+        fn directory_changed(&mut self){self.directory_revision=self.directory_revision.checked_add(1).expect("piece directory revision exhausted");}
+        pub(crate) fn directory_revision(&self)->u64{self.directory_revision}
+        pub(crate) fn directory_reader(&mut self)->Arc<DirectoryReader>{self.book.directory_reader()}
+        pub(crate) fn directory_slots(&self)->Vec<DirectorySlot>{
+            // Shader memory views in VIctory are raw UAVs. GPU_UPLOAD
+            // resources cannot legally be installed in this directory.
+            self.slots.iter().filter(|(_,slot)|slot.mapped.is_none()).map(|(&index,slot)|DirectorySlot{
+                index,start:self.book.base+u64::from(index)*LARGE,bytes:slot.bytes,buffer:slot.buffer.clone()
+            }).collect()
         }
 
         pub(crate) fn reserve(&mut self,host:&Host,registry:&Registry,version:Version)->Option<Pending> {
@@ -466,7 +525,7 @@ pub(crate) mod native {
             for slot in remove{
                 assert!(self.book.remove_empty(slot));
                 let old=self.slots.remove(&slot).expect("retired native slot");
-                if old.mapped.is_some(){unsafe{old.buffer.Unmap(0,None);}}
+                if old.mapped.is_some(){unsafe{old.buffer.Unmap(0,None);}}else{self.directory_changed();}
                 bytes+=old.bytes;
                 drop(old);
             }
@@ -725,4 +784,29 @@ mod tests {
         assert!(b.release(p));
         assert_eq!(b.settle(0),1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indirect_reader_epochs_protect_reuse_through_the_actual_fence(){
+    use crate::semantic_memory::Span;
+    let mut registry=Registry::default();
+    let version=registry.allocate(1,Span::new(0x10000,4096).unwrap(),true,true).unwrap();
+    let mut book=Book::new(1<<36,1).unwrap();assert!(book.add_buffer(0));
+    let a=book.reserve(&registry,version).unwrap();let address=a.address;
+    assert!(book.publish(&registry,&a));
+    let older=book.directory_reader();let same=book.directory_reader();
+    assert!(Arc::ptr_eq(&older,&same));drop(same);
+    assert!(older.submitted(9));
+    assert!(book.release(a));
+    let newer=book.directory_reader();
+    assert!(!Arc::ptr_eq(&older,&newer));
+    assert_eq!(book.settle(9),0,"an unreset recorded indirect list still owns its reader");
+    drop(older);
+    assert_eq!(book.settle(8),0,"dropping the list cannot bypass its fence");
+    assert_eq!(book.settle(9),1,"a newer reader need not block an older retirement");
+    let next=book.reserve(&registry,version).unwrap();assert_eq!(next.address,address);
+    assert!(book.release(next));assert_eq!(book.settle(9),0);
+    drop(newer);assert_eq!(book.settle(9),1);
+    assert!(Book::new(1<<37,1).is_none());
 }
