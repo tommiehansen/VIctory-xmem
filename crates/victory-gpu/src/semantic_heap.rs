@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Graphics-heap admission and immutable announcement capture.
+//! Adapted from Larp a02f9164 heapfeed.rs and Mandy #151. This state is
+//! owned by the unified Registry, not a second global ownership map.
+//! Host upload allocation is deliberately outside the registry lock.
+
+use crate::semantic_ranges::{joined, outside};
+use crate::semantic_memory::Span;
+
+const MAX_PENDING: usize = 512 << 20;
+const MAX_EVENTS: usize = 262_144;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HeapProof {
+    pub(crate) span: Span,
+    pub(crate) epoch: u64,
+    pub(crate) excluded: Vec<(usize, usize)>,
+}
+
+pub(crate) struct Capture {
+    pub(crate) offset: usize,
+    pub(crate) bytes: Vec<u8>,
+}
+
+pub(crate) struct Captured {
+    pub(crate) proof: HeapProof,
+    pub(crate) writes: Vec<Capture>,
+}
+
+#[derive(Default)]
+pub(crate) struct Graphics {
+    // Successful XMem reservations/commits with the reference's flags.
+    parts: Vec<(usize, usize)>,
+    // Exact GPU-only ranges announced by the engine's frame-heap flip.
+    owned: Option<Vec<(usize, usize)>>,
+    epoch: u64,
+    proof: Option<HeapProof>,
+    pending: Vec<Capture>,
+    pending_bytes: usize,
+    poisoned: bool,
+    // Optional independent byte oracle; never allocated in normal operation.
+    model: Option<Vec<u8>>,
+    pub(crate) statements: u64,
+    pub(crate) announced_bytes: u64,
+    pub(crate) flips: u64,
+}
+
+impl Graphics {
+    pub(crate) fn reserve(&mut self, span: Span) {
+        if self.covered(span) { return; }
+        if self.proof.as_ref().is_some_and(|p| p.span.overlaps(span)) {
+            self.poisoned = true;
+        }
+        self.parts.push((span.start(), span.end()));
+        self.parts = joined(&self.parts);
+    }
+
+    pub(crate) fn covered(&self, span: Span) -> bool {
+        self.parts.iter().any(|&(a,b)| a <= span.start() && span.end() <= b)
+    }
+
+    pub(crate) fn forget(&mut self, span: Span) {
+        self.invalidate(span);
+        // Keep only the portions whose reservation is still established.
+        self.parts = self.parts.iter().flat_map(|&(a,b)| {
+            outside(a,b,&[(span.start(),span.end())])
+        }).collect();
+    }
+
+    pub(crate) fn invalidate(&mut self, span: Span) {
+        if self.proof.as_ref().is_some_and(|p| p.span.overlaps(span)) {
+            self.poisoned = true;
+        }
+    }
+
+    pub(crate) fn invalidate_all(&mut self) {
+        if self.proof.is_some() { self.poisoned = true; }
+        self.parts.clear();
+        self.owned = None;
+    }
+
+    pub(crate) fn cards_own(&mut self, ranges: &[(usize,usize)]) {
+        if ranges.iter().any(|&(a,b)| a == 0 || a >= b) {
+            self.owned = None;
+            if self.proof.is_some() { self.poisoned = true; }
+            return;
+        }
+        let ranges = joined(ranges);
+        if let Some(proof) = &self.proof {
+            // A GPU->CPU handoff requires an explicit fence/readback or a
+            // complete new producer write. Never silently upload stale CPU bytes.
+            if proof.excluded != Self::relative(proof.span,&ranges) {
+                self.poisoned = true;
+            }
+        }
+        self.owned = Some(ranges);
+    }
+
+    fn relative(span: Span, ranges: &[(usize,usize)]) -> Vec<(usize,usize)> {
+        ranges.iter().filter_map(|&(a,b)| {
+            let from=a.max(span.start());
+            let to=b.min(span.end());
+            (from < to).then(|| (from-span.start(),to-span.start()))
+        }).collect()
+    }
+
+    /// Begin once, after the caller establishes one persistent destination,
+    /// the exact registered outer buffer, no competing placed/legacy replica,
+    /// and initial GPU-owned bytes produced on the same ordered queue.
+    /// No destination is exposed until the initial capture succeeds.
+    pub(crate) fn begin(
+        &mut self, span: Span, gpu_initialized: bool, diagnostic: bool,
+        mut read: impl FnMut(usize,&mut [u8])->bool,
+    ) -> Option<HeapProof> {
+        if self.proof.is_some() || self.poisoned || !self.covered(span) { return None; }
+        let excluded = Self::relative(span,self.owned.as_ref()?);
+        if !gpu_initialized && !excluded.is_empty() { return None; }
+        if span.len() > MAX_PENDING { return None; }
+        let epoch=self.epoch.checked_add(1)?;
+        let proof=HeapProof {span,epoch,excluded};
+        if diagnostic {
+            let mut model=Vec::new();
+            model.try_reserve_exact(span.len()).ok()?;
+            model.resize(span.len(),0);
+            self.model=Some(model);
+        }
+        self.proof=Some(proof.clone());
+        if !self.capture(span,&mut read) {
+            // No binding has escaped; initial failure may retain the legacy path.
+            self.proof=None;
+            self.pending.clear();
+            self.pending_bytes=0;
+            self.model=None;
+            self.poisoned=false;
+            return None;
+        }
+        self.epoch=epoch;
+        Some(proof)
+    }
+
+    pub(crate) fn announced(&mut self, span: Span, read: impl FnMut(usize,&mut[u8])->bool) -> bool {
+        self.statements=self.statements.saturating_add(1);
+        self.announced_bytes=self.announced_bytes.saturating_add(span.len() as u64);
+        self.capture(span,read)
+    }
+
+    fn capture(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
+        if self.poisoned { return false; }
+        let Some(proof)=&self.proof else { return true; };
+        let base=proof.span.start();
+        let from=span.start().max(base);
+        let to=span.end().min(proof.span.end());
+        if from>=to { return true; }
+        let ranges=outside(from-base,to-base,&proof.excluded);
+        for (a,b) in ranges {
+            let n=b-a;
+            if self.pending_bytes.checked_add(n).is_none_or(|v| v>MAX_PENDING)
+                || self.pending.len()>=MAX_EVENTS {
+                self.poisoned=true;
+                return false;
+            }
+            let mut bytes=Vec::new();
+            if bytes.try_reserve_exact(n).is_err() || self.pending.try_reserve(1).is_err() {
+                self.poisoned=true;
+                return false;
+            }
+            bytes.resize(n,0);
+            // Capture now, under the announcement lock; never store a live
+            // title pointer or call host GPU allocation while holding it.
+            if !read(base+a,&mut bytes) {
+                self.poisoned=true;
+                return false;
+            }
+            if let Some(model)=&mut self.model {
+                model[a..b].copy_from_slice(&bytes);
+            }
+            self.pending.push(Capture {offset:a,bytes});
+            self.pending_bytes+=n;
+        }
+        true
+    }
+
+    pub(crate) fn current(&self, proof: &HeapProof) -> bool {
+        !self.poisoned && self.proof.as_ref()==Some(proof)
+    }
+
+    pub(crate) fn take(&mut self, proof: &HeapProof) -> Result<Captured,()> {
+        if !self.current(proof) { return Err(()); }
+        self.pending_bytes=0;
+        Ok(Captured {proof:proof.clone(),writes:std::mem::take(&mut self.pending)})
+    }
+
+    /// Independent diagnostic comparison, not a production refresh path.
+    /// Compare live bytes against the announcement model, ignoring only the
+    /// exact GPU-owned bytes. A missed or late write poisons the proof.
+    pub(crate) fn check(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
+        let Some(model)=&self.model else { return !self.poisoned; };
+        let Some(proof)=&self.proof else { return false; };
+        if !proof.span.contains(span) { return false; }
+        let at=span.start()-proof.span.start();
+        let mut bytes=Vec::new();
+        if bytes.try_reserve_exact(span.len()).is_err() {
+            self.poisoned=true; return false;
+        }
+        bytes.resize(span.len(),0);
+        // Compare only CPU-owned runs; a GPU-owned page may not be CPU mapped.
+        let mut i=0;
+        while i<bytes.len() {
+            if proof.excluded.iter().any(|&(a,b)| a<=at+i && at+i<b) {
+                i+=1; continue;
+            }
+            let first=i;
+            while i<bytes.len() && !proof.excluded.iter().any(|&(a,b)| a<=at+i && at+i<b) { i+=1; }
+            if !read(span.start()+first,&mut bytes[first..i])
+                || bytes[first..i]!=model[at+first..at+i] {
+                self.poisoned=true; return false;
+            }
+        }
+        !self.poisoned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn s(a:usize,n:usize)->Span { Span::new(a,n).unwrap() }
+    fn fixture()->Graphics {
+        let mut g=Graphics::default();
+        g.reserve(s(100,50));g.reserve(s(150,50));
+        g.cards_own(&[(130,140)]);
+        g
+    }
+
+    #[test]
+    fn exact_reservations_and_initial_gpu_proof_are_required() {
+        let mut g=fixture();
+        assert!(g.covered(s(100,100)));
+        assert!(!g.covered(s(99,101)));
+        assert!(g.begin(s(100,100),false,false,|_,_|true).is_none());
+        let p=g.begin(s(100,100),true,false,|a,b| {
+            assert!(a+b.len()<=130 || a>=140);
+            b.fill(7);true
+        }).unwrap();
+        let c=g.take(&p).unwrap();
+        assert_eq!(c.writes.iter().map(|w|(w.offset,w.bytes.len())).collect::<Vec<_>>(),[(0,30),(40,60)]);
+        assert!(g.take(&p).unwrap().writes.is_empty());
+    }
+
+    #[test]
+    fn captures_are_immutable_and_last_writer_matches_independent_model() {
+        let mut g=fixture();let mut title=[1u8;100];
+        let p=g.begin(s(100,100),true,true,|a,b|{b.copy_from_slice(&title[a-100..a-100+b.len()]);true}).unwrap();
+        let init=g.take(&p).unwrap();
+        title[20..60].fill(2);
+        assert!(g.announced(s(120,40),|a,b|{b.copy_from_slice(&title[a-100..a-100+b.len()]);true}));
+        title[45..65].fill(3);
+        assert!(g.announced(s(145,20),|a,b|{b.copy_from_slice(&title[a-100..a-100+b.len()]);true}));
+        assert!(g.check(s(100,100),|a,b|{b.copy_from_slice(&title[a-100..a-100+b.len()]);true}));
+        let update=g.take(&p).unwrap();
+        let mut actual=[99u8;100];
+        for w in init.writes.into_iter().chain(update.writes) {
+            actual[w.offset..w.offset+w.bytes.len()].copy_from_slice(&w.bytes);
+        }
+        title[30..40].fill(99);
+        assert_eq!(actual,title);
+        title[0]=4; // missed/late event detected independently
+        assert!(!g.check(s(100,1),|a,b|{b.copy_from_slice(&title[a-100..a-100+b.len()]);true}));
+        assert!(g.take(&p).is_err());
+    }
+
+    #[test]
+    fn ownership_change_and_remap_never_fall_back_to_stale_replica() {
+        let mut g=fixture();
+        let p=g.begin(s(100,100),true,false,|_,_|true).unwrap();
+        g.cards_own(&[(130,145)]);
+        assert!(!g.current(&p));
+        assert!(g.take(&p).is_err());
+        assert!(g.begin(s(100,100),true,false,|_,_|true).is_none());
+        let mut g=fixture();
+        let p=g.begin(s(100,100),true,false,|_,_|true).unwrap();
+        g.forget(s(155,1));
+        assert!(!g.covered(s(100,100)));
+        assert!(!g.current(&p));
+    }
+
+    #[test]
+    fn failure_after_admission_is_sticky_but_initial_failure_never_admits() {
+        let mut g=fixture();
+        assert!(g.begin(s(100,100),true,false,|_,_|false).is_none());
+        let p=g.begin(s(100,100),true,false,|_,_|true).unwrap();
+        assert!(!g.announced(s(110,10),|_,_|false));
+        assert!(g.take(&p).is_err());
+        assert!(!g.announced(s(110,10),|_,_|true));
+    }
+}

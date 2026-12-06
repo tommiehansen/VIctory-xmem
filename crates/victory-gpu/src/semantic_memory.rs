@@ -21,11 +21,15 @@ impl Span {
         (start != 0 && start < end).then_some(Self { start, end })
     }
 
-    fn contains(self, other: Self) -> bool {
+    pub(crate) fn start(self) -> usize { self.start }
+    pub(crate) fn end(self) -> usize { self.end }
+    pub(crate) fn len(self) -> usize { self.end-self.start }
+
+    pub(crate) fn contains(self, other: Self) -> bool {
         self.start <= other.start && other.end <= self.end
     }
 
-    fn overlaps(self, other: Self) -> bool {
+    pub(crate) fn overlaps(self, other: Self) -> bool {
         self.start < other.end && other.start < self.end
     }
 }
@@ -74,6 +78,7 @@ pub struct Registry {
     next_generation: u64,
     // Reservation provenance, not another ownership authority.
     reservations: BTreeMap<usize, Span>,
+    pub(crate) graphics: crate::semantic_heap::Graphics,
 }
 
 impl Registry {
@@ -116,6 +121,7 @@ impl Registry {
     }
 
     pub fn invalidate_all(&mut self) {
+        self.graphics.invalidate_all();
         let keys: Vec<_> = self.allocations.keys().copied().collect();
         for key in keys { self.make_legacy(key); }
     }
@@ -123,7 +129,12 @@ impl Registry {
     /// Only the exact write-combined reservation identified by Larp/Mandy
     /// #150 is admitted initially. Other memory stays unclassified.
     pub fn reserve(&mut self, span: Span, kind: u32, flags: u64, protect: u32) {
-        self.forget_reservations(span);
+        // Graphics parts can be adjacent or overlapping successful commits
+        // inside a larger reservation; preserve the exact union.
+        if flags == 0x27 { self.graphics.reserve(span); }
+        else { self.graphics.forget(span); }
+        self.invalidate_allocations(span);
+        self.reservations.retain(|_, reservation| !reservation.overlaps(span));
         if (kind, flags, protect) == (0x2000_3000, 0x283, 0x2404) {
             self.reservations.insert(span.start, span);
         }
@@ -135,7 +146,8 @@ impl Registry {
     }
 
     pub fn forget_reservations(&mut self, span: Span) {
-        self.invalidate(span);
+        self.graphics.forget(span);
+        self.invalidate_allocations(span);
         self.reservations.retain(|_, reservation| !reservation.overlaps(span));
     }
 
@@ -184,6 +196,11 @@ impl Registry {
     /// Invalidate before the engine or layer is allowed to write through
     /// an unknown route, or before releasing/reusing underlying memory.
     pub fn invalidate(&mut self, span: Span) {
+        self.graphics.invalidate(span);
+        self.invalidate_allocations(span);
+    }
+
+    fn invalidate_allocations(&mut self, span: Span) {
         for key in self.overlapping(span) { self.make_legacy(key); }
     }
 

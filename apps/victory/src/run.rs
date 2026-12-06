@@ -481,6 +481,20 @@ pub fn run(
             Err(why) => tracing::warn!(%why, "semantic memory: lifecycle events inactive"),
         }
     }
+    #[cfg(windows)]
+    if execute && victory_loader::root_sizes::wanted() && victory_hle::semantic_observer::graphics_requested() {
+        use victory_hle::semantic_observer as events;
+        let sinks=victory_loader::heap_events::Sinks {
+            on:events::graphics_on, written:events::graphics_written,
+            cards_own:events::graphics_cards_own, regions:events::graphics_regions,
+            transient_pool:events::graphics_transient_pool, flipped:events::graphics_flipped,
+        };
+        // SAFETY: exact executable and all 17 sites are verified before title execution.
+        match unsafe { victory_loader::heap_events::install(hash.as_str(),image.base(),image.info().size_of_image as usize,sinks) } {
+            Ok(())=>events::graphics_hooked(),
+            Err(why)=>tracing::warn!(%why,"semantic graphics observation inactive"),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

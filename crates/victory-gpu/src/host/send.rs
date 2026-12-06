@@ -708,6 +708,17 @@ impl EventUpload {
         Self { batch, dest, excluded: excluded.to_vec() }
     }
 
+    /// Stage detached immutable event bytes into XMEM's existing pool;
+    /// no registry/event lock is held during host memory allocation.
+    pub(super) fn from_capture(host:&Host, captured:crate::semantic_heap::Captured, dest:ID3D12Resource) -> Option<Self> {
+        let proof=captured.proof;
+        let mut batch=EventBatch::new(proof.span.len(),&proof.excluded);
+        for write in captured.writes {
+            if !batch.capture(host,write.offset,&write.bytes) { return None; }
+        }
+        Some(Self::new(batch,dest,&proof.excluded))
+    }
+
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
 
     /// # Safety

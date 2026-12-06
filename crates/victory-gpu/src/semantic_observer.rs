@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
-pub(crate) fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
+pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
 fn with_registry(f: impl FnOnce(&mut Registry)) {
     if !active() { return; }
@@ -210,6 +210,55 @@ pub fn remapped(at: usize, len: usize) {
 
 pub fn freed(at: usize, len: usize) {
     with_registry(|r| r.free_memory(at, len));
+}
+
+// The graphics detours use the same registry. Diagnostic installation is
+// independent of enabling a replica; no legacy synchronization is bypassed.
+static GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn graphics_requested() -> bool {
+    cfg!(feature="diagnostics") && active()
+        && std::env::var("VICTORY_SEMANTIC_MEMORY_DIAGNOSTICS").as_deref()==Ok("1")
+}
+pub fn graphics_hooked() { GRAPHICS_ACTIVE.store(true,Ordering::Release); }
+pub fn graphics_on() -> bool { GRAPHICS_ACTIVE.load(Ordering::Acquire) }
+
+#[cfg(windows)]
+fn read_exact(at:usize, bytes:&mut[u8])->bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done=0usize;
+    // SAFETY: destination is owned, source is the title's announcement;
+    // failure is reported rather than silently filling unreadable bytes.
+    unsafe { ReadProcessMemory(GetCurrentProcess(),at as *const _,bytes.as_mut_ptr().cast(),
+        bytes.len(),&mut done)!=0 && done==bytes.len() }
+}
+#[cfg(not(windows))]
+fn read_exact(_:usize,_:&mut[u8])->bool { false }
+
+pub fn graphics_written(at:usize,len:usize,_event:u8) {
+    if !graphics_on() { return; }
+    if let Some(span)=Span::new(at,len) {
+        with_registry(|r| { r.graphics.announced(span,read_exact); });
+    } else if len!=0 {
+        with_registry(Registry::invalidate_all);
+    }
+}
+pub fn graphics_cards_own(ranges:&[(usize,usize)]) {
+    if graphics_on() { with_registry(|r| r.graphics.cards_own(ranges)); }
+}
+pub fn graphics_regions(_: &[(&'static str,usize,usize)]) {}
+pub fn graphics_transient_pool(_:usize,_:usize) {}
+pub fn graphics_flipped() {
+    if !graphics_on() { return; }
+    with_registry(|r| {
+        let g=&mut r.graphics;
+        g.flips=g.flips.saturating_add(1);
+        if g.flips.is_multiple_of(300) {
+            tracing::info!(flips=g.flips, statements=g.statements, bytes=g.announced_bytes,
+                "semantic graphics events observed (legacy binding retained)");
+        }
+    });
 }
 
 #[cfg(test)]

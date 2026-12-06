@@ -26,3 +26,6 @@ mod heap_events;
 
 #[path = "../../../crates/victory-gpu/src/semantic_ranges.rs"]
 mod semantic_ranges;
+
+#[path = "../../../crates/victory-gpu/src/semantic_heap.rs"]
+mod semantic_heap;
