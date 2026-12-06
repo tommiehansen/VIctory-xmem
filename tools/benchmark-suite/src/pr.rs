@@ -80,6 +80,13 @@ pub fn resolve_pr_with_base(
     };
     let base_oid = oid(base)?;
     let head_sha = oid(head)?;
+    for (name, actual) in [("BENCH_EXPECTED_PR_HEAD", &head_sha), ("BENCH_EXPECTED_PR_BASE_TIP", &base_oid)] {
+        if let Ok(expected) = std::env::var(name) {
+            if expected != *actual {
+                bail!("{name}: discovered revision {expected} differs from actual {actual}; rediscover before running");
+            }
+        }
+    }
     let head_ref = format!("refs/benchmark/pr/{repo}/{pr_number}/head");
     let base_ref = format!("refs/benchmark/pr/{repo}/{pr_number}/base");
 
