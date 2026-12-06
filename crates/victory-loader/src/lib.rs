@@ -28,6 +28,7 @@ mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+pub mod detour;
 pub mod detail;
 pub mod dualsense;
 pub mod frame_rate;
@@ -41,6 +42,7 @@ mod profile;
 pub(crate) mod publish;
 pub mod range_allocator;
 pub mod resolution;
+pub mod root_sizes;
 pub mod resolve;
 #[cfg(windows)]
 mod stacks;
