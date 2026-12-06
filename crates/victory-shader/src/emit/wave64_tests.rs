@@ -2280,3 +2280,43 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+#[test]
+fn prc_wave32_final_isa_export() {
+    let output=std::env::var("VICTORY_WAVE32_EXPORT").expect("export directory");
+    let output=std::path::Path::new(&output);
+    std::fs::create_dir_all(output).unwrap();
+    let validator=validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("strict DXIL validator");
+    let base=[
+        0x4A04_00FF,0x0000_4000,0x3602_009F,0x3402_0282,
+        0x4A02_02FF,0x0000_0103,0xDACC_000C,0x0300_0201,
+        0x340C_0082,0xE070_1000,0x8002_0306,
+    ];
+    for count in [1usize,2,4,8] {
+        let mut words=base.to_vec();
+        for _ in 1..count {words.splice(8..8,[0xDACC_000C,0x0300_0301]);}
+        let native=native_of(&words,true,64);
+        let ir=ir::build(&native.code,native.wave64,native.vgprs).expect("ir");
+        let mut baseline=Vec::new();
+        for mode in [0u8,2,1] {
+            let previous=lower::TEST_WAVE32_RELAX.replace(Some(mode));
+            let rdna=lower::TEST_RDNA.replace(Some(1));
+            let result=lowered_sized_details(&native,&ir,&HashSet::new(),64,false);
+            lower::TEST_RDNA.set(rdna);
+            lower::TEST_WAVE32_RELAX.set(previous);
+            let (wave,mut shader,lds)=result.expect("lower");
+            let expected=if mode==0 || mode==1 && count==1 {64} else {32};
+            assert_eq!(wave,Some(expected));
+            assert_eq!(lds,u32::from(mode==2));
+            if mode==0 {baseline=shader.dxil.clone();}
+            if mode==1 && count==1 {assert_eq!(baseline,shader.dxil);}
+            validator.validate(&mut shader.dxil).expect("strict DXIL");
+            let stem=output.join(format!("wave32-{count}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().max(1).to_string()).unwrap();
+            std::fs::write(stem.with_extension("wave"),expected.to_string()).unwrap();
+            println!("PRC_WAVE32_EXPORT count={count} mode={mode} required_wave={expected} lds={lds}");
+        }
+    }
+}
