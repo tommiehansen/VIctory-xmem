@@ -380,6 +380,9 @@ struct State {
     alias_quarantine_bytes: u64,
     /// No more regions can be made (the cap, or the card's room).
     full: bool,
+    // a known budget refusal is not permanent: other title pools may retire
+    budget_retry_frame:u64,
+    budget_deferrals:u64,
     live_bytes: u64,
 }
 
@@ -496,6 +499,21 @@ impl State {
         }
     }
 
+    // Only retry a pre-allocation budget refusal. A failed allocation may
+    // have reserved unusable memory; it must still latch the original stop.
+    fn region_budget_ready(&mut self,frame:u64,check:impl FnOnce()->Option<bool>)->bool {
+        if frame<self.budget_retry_frame{return false;}
+        match check(){
+            Some(true)=>{self.budget_retry_frame=0;true},
+            Some(false)=>{
+                self.budget_deferrals+=1;
+                self.budget_retry_frame=frame.saturating_add(4);
+                false
+            },
+            None=>{self.full=true;false},
+        }
+    }
+
     /// Space for `units`: (region, first unit), making a region if need be.
     fn room(&mut self, units: u32) -> Option<(u32, u32)> {
         for (i, r) in self.regions.iter_mut().enumerate() {
@@ -512,6 +530,9 @@ impl State {
                 mb = self.regions.len() * REGION >> 20,
                 "geometry on card: the copies' regions reached VICTORY_GEOMETRY_ON_CARD_MB; buffers that find no room stay read in place"
             );
+            return None;
+        }
+        if fence_retire()&&!self.region_budget_ready(crate::frame::current(),||crate::um::geometry_card_budget(REGION)){
             return None;
         }
         let Some(at) = crate::um::own_card(REGION) else {
@@ -611,6 +632,9 @@ unsafe fn created(buf: usize) {
         return;
     }
     let units = len.div_ceil(UNIT) as u32;
+    // Keep an epoch alive across the initial CPU write and GPU address
+    // publication so retirement cannot recycle the bytes during the copy.
+    let _publication=Recording::begin();
     let copy = {
         let mut guard = state();
         let s = guard.get_or_insert_with(State::default);
@@ -964,7 +988,12 @@ pub(crate) fn line() {
             )
         });
     let active_recordings=recordings().active.len();
-    let alias_quarantine_mb=state().as_ref().map_or(0,|s|s.alias_quarantine_bytes>>20);
+    let (alias_quarantine_mb,retired_bytes,budget_deferrals,budget_retry_frame)=state().as_ref()
+        .map_or((0,0,0,0),|s|(
+            s.alias_quarantine_bytes>>20,
+            s.resting.iter().map(|r|u64::from(r.units)*UNIT as u64).sum::<u64>(),
+            s.budget_deferrals,s.budget_retry_frame
+        ));
     let s = |i: usize| STATS[i].load(Relaxed);
     tracing::info!(
         target: "stats",
@@ -978,6 +1007,9 @@ pub(crate) fn line() {
         fence_retire = fence_retire(),
         active_recordings,
         alias_quarantine_mb,
+        retired_bytes,
+        budget_deferrals,
+        budget_retry_frame,
         free_mb = free_units * UNIT as u64 >> 20,
         largest_free_kb = u64::from(largest_units) * UNIT as u64 >> 10,
         refused_room = s(NO_ROOM),
@@ -993,6 +1025,20 @@ pub(crate) fn line() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_card_budget_recovers_without_retrying_allocation_failure(){
+        let mut s=State::default();
+        assert!(!s.region_budget_ready(10,||Some(false)));
+        assert!(!s.full);
+        assert!(!s.region_budget_ready(11,||panic!("backoff must not query")));
+        assert!(!s.region_budget_ready(13,||panic!("backoff must not query")));
+        assert!(s.region_budget_ready(14,||Some(true)));
+        assert_eq!(s.budget_deferrals,1);
+        assert_eq!(s.budget_retry_frame,0);
+        assert!(!s.region_budget_ready(15,||None));
+        assert!(s.full);
+    }
 
     #[test]
     fn retirement_requires_every_older_recording_not_just_elapsed_time() {

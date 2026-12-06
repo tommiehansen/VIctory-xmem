@@ -497,6 +497,12 @@ pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
 /// card reads like any title memory (`crate::geometry_card`): `None` where
 /// the card's room for title memory has not `bytes` left. Never given back. Memory the driver placed in RAM after all is
 /// kept unused (said) and `None` returned.
+pub(crate) fn geometry_card_budget(bytes:usize)->Option<bool>{
+    let (_,room)=get()?.vram?;
+    let bytes=bytes.next_multiple_of(CELL) as u64;
+    Some(LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes)<=room)
+}
+
 pub(crate) fn own_card(bytes: usize) -> Option<usize> {
     let um = get()?;
     let bytes = bytes.next_multiple_of(CELL);
