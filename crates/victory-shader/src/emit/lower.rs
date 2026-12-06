@@ -21429,7 +21429,7 @@ mod tests {
                     let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
                     views[0]=View::Buffer{data:&data,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
-                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes as usize);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes);
                     let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
                         views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
                     let expected: Vec<u32> = (0..lanes).map(|lane|
