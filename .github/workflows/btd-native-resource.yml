@@ -1,0 +1,22 @@
+name: Native resource ABI candidate
+on:
+  push:
+    branches: [btd/dr12-native-resource-20261206]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p victory-shader --lib native_fixed_raw_srvs_use_bounded_handles -- --nocapture
+      - run: cargo test -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check -p victory-gpu --all-targets
+      - run: cargo test -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture
