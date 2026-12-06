@@ -8,7 +8,7 @@ import json,sys,pathlib
 out=pathlib.Path(sys.argv[2])
 (out/'icd.json').write_text(json.dumps({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}}))
 for n in (4,96,192,320):
-    lines=['#version 460','#extension GL_KHR_shader_subgroup_basic : require',
+    lines=['#version 460','#extension GL_KHR_shader_subgroup_basic : require','#extension GL_KHR_shader_subgroup_ballot : require',
            'layout(local_size_x=64) in;',
            'layout(set=0,binding=0,std430) coherent volatile buffer Data { uint v[]; } d;',
            'layout(push_constant) uniform Root { uint base; } pc;',
