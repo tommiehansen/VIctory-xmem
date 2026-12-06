@@ -3011,6 +3011,11 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    #[cfg(test)]
+    pub(crate) fn test_host_copy(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::new(texture, state))
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
