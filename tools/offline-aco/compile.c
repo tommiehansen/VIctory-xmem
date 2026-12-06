@@ -10,6 +10,7 @@
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "requirement failed: %s\n", #x); exit(1); } } while (0)
 int main(int argc, char **argv)
 {
+    setvbuf(stdout,NULL,_IONBF,0);
     REQUIRE(argc == 5 || argc == 6);
     int mesh = argc == 6;
     unsigned words = strtoul(argv[2], NULL, 10), wave = strtoul(argv[3], NULL, 10);
@@ -74,12 +75,35 @@ int main(int argc, char **argv)
     VkDeviceCreateInfo dci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.pNext=&features,.queueCreateInfoCount=1,.pQueueCreateInfos=&q,.enabledExtensionCount=mesh ? 2 : 1,.ppEnabledExtensionNames=extensions};
     VkDevice device;
     CHECK(vkCreateDevice(physical,&dci,NULL,&device));
-    VkDescriptorSetLayoutBinding binding={.binding=0,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=16,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
-    VkDescriptorSetLayoutCreateInfo dlci={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=1,.pBindings=&binding};
-    VkDescriptorSetLayout set;
-    CHECK(vkCreateDescriptorSetLayout(device,&dlci,NULL,&set));
-    VkPushConstantRange pc={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.size=words*4};
-    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=mesh ? 0 : 1,.pSetLayouts=mesh ? NULL : &set,.pushConstantRangeCount=mesh ? 0 : 1,.pPushConstantRanges=mesh ? NULL : &pc};
+    VkDescriptorSetLayout sets[8] = {0};
+    VkDescriptorSetLayoutBinding bindings[8][64] = {0};
+    uint32_t counts[8] = {0}, set_count = 0;
+    VkPushConstantRange pc={.stageFlags=mesh ? VK_SHADER_STAGE_MESH_BIT_EXT|VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_COMPUTE_BIT,.size=words*4};
+    const char *manifest = getenv("ACO_LAYOUT");
+    if (manifest) {
+        FILE *mf=fopen(manifest,"r"); REQUIRE(mf);
+        unsigned set_id, binding_id, type, count, stages;
+        int nread;
+        while ((nread=fscanf(mf,"%u %u %u %u %u",&set_id,&binding_id,&type,&count,&stages))==5) {
+            REQUIRE(set_id<8 && counts[set_id]<64 && count>0);
+            bindings[set_id][counts[set_id]++]=(VkDescriptorSetLayoutBinding){
+                .binding=binding_id,.descriptorType=(VkDescriptorType)type,.descriptorCount=count,.stageFlags=stages};
+            if (set_count<=set_id) set_count=set_id+1;
+            fprintf(stderr,"ACO_LAYOUT set=%u binding=%u type=%u count=%u stages=0x%x\n",set_id,binding_id,type,count,stages);
+        }
+        REQUIRE(nread==EOF); fclose(mf);
+        const char *push=getenv("ACO_PUSH_BYTES");
+        if (push) pc.size=strtoul(push,NULL,10);
+    } else if (!mesh) {
+        bindings[0][0]=(VkDescriptorSetLayoutBinding){.binding=0,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=16,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
+        counts[0]=1; set_count=1;
+    }
+    for (uint32_t i=0;i<set_count;i++) {
+        VkDescriptorSetLayoutCreateInfo dlci={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=counts[i],.pBindings=bindings[i]};
+        CHECK(vkCreateDescriptorSetLayout(device,&dlci,NULL,&sets[i]));
+    }
+    REQUIRE(pc.size<=props.properties.limits.maxPushConstantsSize);
+    VkPipelineLayoutCreateInfo plci={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=set_count,.pSetLayouts=sets,.pushConstantRangeCount=pc.size ? 1 : 0,.pPushConstantRanges=pc.size ? &pc : NULL};
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(device,&plci,NULL,&layout));
     VkShaderModuleCreateInfo smci={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=(size_t)len,.pCode=code};
@@ -175,7 +199,7 @@ int main(int argc, char **argv)
     if (fragment) vkDestroyShaderModule(device,fragment,NULL);
     vkDestroyShaderModule(device,module,NULL);
     vkDestroyPipelineLayout(device,layout,NULL);
-    vkDestroyDescriptorSetLayout(device,set,NULL);
+    for (uint32_t i=0;i<set_count;i++) vkDestroyDescriptorSetLayout(device,sets[i],NULL);
     vkDestroyDevice(device,NULL);
     vkDestroyInstance(instance,NULL);
     puts("ACO_COMPILE_ONLY_OK");
