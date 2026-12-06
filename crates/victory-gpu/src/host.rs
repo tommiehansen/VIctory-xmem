@@ -10545,3 +10545,47 @@ fn long_frame() {
         }
     }
 }
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "paired real CPU fallback copy timings"]
+fn prc_card_fill_runs_real_fallback_paired() {
+    let n = crate::pull::LEAST;
+    let input: Vec<u8> = (0..64*n).map(|i| (i.wrapping_mul(17) ^ (i >> 8)) as u8).collect();
+    for count in [1usize, 4, 32] {
+        for stride in [1usize, 2] {
+            let mut output = vec![0u8; count*n];
+            let fills: Vec<_> = (0..count).map(|i| (
+                unsafe { output.as_mut_ptr().add(i*n) } as usize,
+                unsafe { input.as_ptr().add(i*n*stride) } as usize,
+                n,
+            )).collect();
+            assert!(!crate::um::card_covers(fills[0].1, n));
+            let one = |d: usize, s: usize, len: usize| {
+                copy_mapped(d as *mut u8, s as *const u8, len, false);
+            };
+            let measure = |candidate: bool| {
+                let began = std::time::Instant::now();
+                for _ in 0..64 {
+                    if candidate {
+                        copy_fill_runs(&fills, try_card_fill_run, one);
+                    } else {
+                        for &(d,s,len) in &fills { one(d,s,len); }
+                    }
+                    std::hint::black_box(&fills);
+                }
+                began.elapsed().as_nanos()
+            };
+            let _ = (measure(false), measure(true));
+            for pair in 0..12 {
+                let (baseline,candidate) = if pair%2 == 0 { (measure(false),measure(true)) }
+                    else { let c=measure(true); (measure(false),c) };
+                println!("PRC_CARD_RUN count={count} stride={stride} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            for i in 0..count {
+                assert_eq!(&output[i*n..(i+1)*n], &input[i*n*stride..i*n*stride+n]);
+            }
+        }
+    }
+}
