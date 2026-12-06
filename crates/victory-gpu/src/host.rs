@@ -2415,6 +2415,7 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    upload_generations: std::collections::HashMap<usize, std::sync::Arc<crate::upload::Generation>>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -2505,11 +2506,18 @@ impl Deferred {
             .or_insert(shadow);
     }
 
+    fn pin_uploads(&mut self,address:usize,len:usize) {
+        for generation in crate::upload::pin(address,len) {
+            self.upload_generations.entry(std::sync::Arc::as_ptr(&generation) as usize).or_insert(generation);
+        }
+    }
+
     fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if !self.refreshed.insert(key) {
             return;
         }
+        self.pin_uploads(address,len);
         if shadow.in_place() {
             crate::um::lazy::want(address, len);
             crate::um::heat_from(address, len);
@@ -6008,9 +6016,9 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len));
+        let mut deferred = self.deferred();
+        deferred.pin_uploads(src as usize,len);
+        deferred.copies.push(Step::Fill(dst as usize, src as usize, len));
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title

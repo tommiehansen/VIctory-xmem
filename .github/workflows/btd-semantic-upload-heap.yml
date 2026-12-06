@@ -1,0 +1,19 @@
+name: BTD semantic upload heap generation
+on:
+  push:
+    branches: ['btd/phase13-upload-generations-20261206']
+jobs:
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_SEMANTIC_UPLOAD_HEAP: '1'
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib semantic_upload_generation_readback -- --ignored --nocapture --test-threads=1 | tee exact.log
+          grep -q 'SEMANTIC_UPLOAD_EXACT' exact.log
+      - run: cargo check --locked -p victory-gpu --all-targets

@@ -12,7 +12,13 @@
 //! of memory by address ([`crate::memory`]) keeps the copy it found at an
 //! address for good, so the same addresses must stay the same copy.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+use std::collections::BTreeMap;
+
+pub(crate) fn semantic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SEMANTIC_UPLOAD_HEAP").as_deref() == Ok("1"))
+}
 
 /// What blocks are cut on: a page of the directory of memory by address.
 const BLOCK: usize = 64 << 10;
@@ -25,13 +31,48 @@ struct Arena {
     taken: Vec<bool>,
     /// Per block whether a request's memory starts there.
     first: Vec<bool>,
+    generations: BTreeMap<usize, Weak<Generation>>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
 
 /// Upload memory of one request, zeroed, given back when dropped: its
 /// address and bytes.
-pub(crate) struct Upload(usize, usize);
+pub(crate) struct Upload(usize, usize, Option<Arc<Generation>>);
+
+/// One allocation identity. A reader recorded in another list can keep it
+/// alive after the allocating list has gone away.
+pub(crate) struct Generation {
+    at: usize,
+    len: usize,
+}
+impl Drop for Generation {
+    fn drop(&mut self) { release(self.at,self.len); }
+}
+
+/// Pin all live allocations touched by a recorded reader. The allocation
+/// identity stays distinct even when the arena address is recycled later.
+pub(crate) fn pin(address: usize, len: usize) -> Vec<Arc<Generation>> {
+    if !semantic() || len == 0 { return Vec::new(); }
+    let end = address.saturating_add(len);
+    let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for arena in arenas.iter().filter(|a| a.at < end && address < a.at + a.taken.len()*BLOCK) {
+        for (_, generation) in arena.generations.range(..end) {
+            if let Some(g) = generation.upgrade() {
+                if address < g.at.saturating_add(g.len.max(1)) {
+                    out.push(g);
+                } else {
+                    // Drop outside the arena lock: it may be the last owner.
+                    out.push(g);
+                }
+            }
+        }
+    }
+    drop(arenas);
+    out.retain(|g| address < g.at.saturating_add(g.len.max(1)) && g.at < end);
+    out
+}
 
 /// The first place of `n` free blocks side by side.
 fn gap(taken: &[bool], n: usize) -> Option<usize> {
@@ -91,7 +132,11 @@ impl Upload {
             None => {
                 let blocks = n.max(ARENA / BLOCK);
                 let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
+                if semantic() {
+                    crate::shadow::register_upload(at, at as u64, (blocks * BLOCK) as u64);
+                } else {
+                    crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
+                }
                 tracing::info!(
                     at = format_args!("{at:#x}"),
                     bytes = blocks * BLOCK,
@@ -101,6 +146,7 @@ impl Upload {
                     at,
                     taken: vec![false; blocks],
                     first: vec![false; blocks],
+                    generations: BTreeMap::new(),
                 });
                 (arenas.len() - 1, 0)
             }
@@ -112,7 +158,12 @@ impl Upload {
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
-        Some(Upload(at, len))
+        let generation = semantic().then(|| {
+            let g = Arc::new(Generation {at, len});
+            arena.generations.insert(at, Arc::downgrade(&g));
+            g
+        });
+        Some(Upload(at, len, generation))
     }
 
     pub(crate) fn start(&mut self) -> *mut u8 {
@@ -122,15 +173,15 @@ impl Upload {
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        let (at, len) = (self.0, self.1);
-        let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(arena) = arenas
-            .iter_mut()
-            .find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at))
-        {
-            let first = (at - arena.at) / BLOCK;
-            arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
-        }
+        if self.2.is_none() { release(self.0,self.1); }
+    }
+}
+fn release(at: usize,len:usize) {
+    let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at+a.taken.len()*BLOCK).contains(&at)) {
+        let first = (at-arena.at)/BLOCK;
+        arena.taken[first..first+len.max(1).div_ceil(BLOCK)].fill(false);
+        arena.generations.remove(&at);
     }
 }
 
@@ -190,4 +241,42 @@ mod tests {
         assert_eq!(gap(&[true, false, true, false, false, true], 2), Some(3));
         assert_eq!(gap(&[true, false, true, false, false, true], 3), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated D3D12 production allocation and GPU readback"]
+fn semantic_upload_generation_readback() {
+    assert!(semantic());
+    let host=crate::host::host().expect("selected D3D12 host");
+    let mut owner=Upload::new(BLOCK).expect("allocation");
+    let ptr=owner.start();
+    unsafe{ptr.write_bytes(0x43,BLOCK);}
+    let shadow=crate::shadow::find(ptr as u64,BLOCK as u64).expect("arena replica");
+    let offset=shadow.offset(ptr as u64);
+    let execute=|list:&crate::host::HostList, expected:&[u8]| {
+        let (dst,out)=host.shared_buffer(BLOCK as u64).expect("readback");
+        unsafe{list.list.CopyBufferRegion(&dst,0,&shadow.buffer,offset,BLOCK as u64);}
+        list.close();
+        host.execute(&[list]);
+        assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u8>(),BLOCK)},expected);
+    };
+    let list=host.new_list().expect("list");
+    list.defer_refresh(&shadow,ptr as usize,BLOCK);
+    execute(&list,&vec![0x43;BLOCK]);
+    drop(list);
+    unsafe{ptr.add(17).write(0x99);ptr.add(4097).write(0x22);}
+    let mut expected=vec![0x43;BLOCK];expected[17]=0x99;expected[4097]=0x22;
+    let list=host.new_list().expect("second reader");
+    list.defer_refresh(&shadow,ptr as usize,BLOCK);
+    drop(owner);
+    let mut other=Upload::new(BLOCK).expect("other allocation");
+    assert_ne!(other.start(),ptr,"recorded reader owns generation");
+    execute(&list,&expected);
+    drop(list);
+    drop(other);
+    let mut next=Upload::new(BLOCK).expect("recycled generation");
+    assert_eq!(next.start(),ptr);
+    assert_eq!(unsafe{std::slice::from_raw_parts(next.start(),BLOCK)},vec![0;BLOCK]);
+    println!("SEMANTIC_UPLOAD_EXACT readback={} generation_reused=true",2*BLOCK);
 }

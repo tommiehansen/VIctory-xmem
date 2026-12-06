@@ -69,6 +69,8 @@ pub(crate) struct Shadow {
     /// not the pages it wrote whole. What shaders stored on the card's side
     /// beside them stays ([`by_address`], [`Shadow::keep_stores`]).
     changes_only: std::sync::atomic::AtomicBool,
+    semantic_card: bool,
+    semantic_read_only: std::sync::atomic::AtomicBool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -656,6 +658,7 @@ impl Drop for Shadow {
         if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
             CARD_RESERVED.fetch_sub(card.size, Ordering::Relaxed);
+            if self.semantic_card { SEMANTIC_RESERVED.fetch_sub(card.size, Ordering::Relaxed); }
         }
     }
 }
@@ -1076,6 +1079,8 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            semantic_card: false,
+            semantic_read_only: Default::default(),
             place: None,
         }
     }
@@ -1093,6 +1098,7 @@ impl Shadow {
     /// What they store in an arena of memory by address ([`by_address`])
     /// stays on the card.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.semantic_read_only.store(false, Ordering::Release);
         if self.place.is_some() {
             let len = len.min(self.left(address));
             list.defer_placed_write(self, address as usize, len as usize);
@@ -1324,7 +1330,9 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        if !self.changes_only.load(Ordering::Relaxed) {
+        let gpu_owned = self.changes_only.load(Ordering::Relaxed);
+        let semantic = self.semantic_read_only.load(Ordering::Acquire) && !gpu_owned;
+        if !gpu_owned && !semantic {
             return self.copy(from, to);
         }
         let whole = !known;
@@ -1345,7 +1353,7 @@ impl Shadow {
                 let runs = if whole {
                     vec![(0, n)]
                 } else {
-                    dword_runs(at, held, title, 0)
+                    if semantic { changed_runs(title, held) } else { dword_runs(at, held, title, 0) }
                 };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
@@ -1380,6 +1388,7 @@ impl Shadow {
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up.
     pub(crate) fn keep_stores(&self) {
+        self.semantic_read_only.store(false, Ordering::Release);
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
@@ -1452,6 +1461,7 @@ impl Shadow {
 
 struct Entry {
     end: u64,
+    upload: bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -1529,9 +1539,15 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
         (start, resource),
         Entry {
             end: start + len,
+            upload: false,
             shadow: None,
         },
     );
+}
+
+/// Arena allocated by the actual command-list upload allocator.
+pub(crate) fn register_upload(resource: usize, start: u64, len: u64) {
+    buffers().insert((start,resource), Entry{end:start+len,upload:true,shadow:None});
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -1675,7 +1691,7 @@ fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
             len,
             "a buffer outside unified memory: a copy with two sides"
         );
-        entry.shadow = Some(two_sided(key.0, len, false)?);
+        entry.shadow = Some(two_sided_kind(key.0, len, false, entry.upload)?);
     }
     entry.shadow.clone()
 }
@@ -1805,7 +1821,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// while that has room. `by_address`: memory the programs that find it by
 /// address read ([`by_address`]); else a buffer's (the lists' upload memory,
 /// `crate::upload`), of which the pages written go up whole.
+static SEMANTIC_RESERVED: AtomicU64 = AtomicU64::new(0);
+const SEMANTIC_BUDGET: u64 = 256 << 20;
 fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
+    two_sided_kind(start,len,by_address,false)
+}
+fn two_sided_kind(start: u64, len: u64, by_address: bool, semantic: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
     // that the side shaders see is in the PC's memory.
@@ -1816,7 +1837,12 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(size)?;
     let on_card = if room {
-        reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
+        if semantic {
+            reserve_card(&SEMANTIC_RESERVED,size,SEMANTIC_BUDGET, ||
+                reserve_card(&CARD_RESERVED,size,most,||host.uav_buffer(size)))
+        } else {
+            reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
+        }
     } else {
         None
     };
@@ -1839,6 +1865,8 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = by_address;
     shadow.changes_only = by_address.into();
+    shadow.semantic_card = semantic && on_card;
+    shadow.semantic_read_only = (semantic && on_card).into();
     shadow.card = Some(Card {
         staging,
         dirty: Mutex::default(),
