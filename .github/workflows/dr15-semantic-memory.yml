@@ -111,6 +111,19 @@ jobs:
           $status = $LASTEXITCODE
           if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           exit $status
+      - name: Separate queue timestamps and CPU fence wait (diagnostic ABBA)
+        if: always()
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_TIMESTAMPS = '1'
+          $blocks = @('baseline','semantic','semantic','baseline')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-timing-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path $log -Pattern 'DR15_GPU_SAMPLE mode=').Count -ne 256) { exit 1 }
+          }
       - name: Retain native replay evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -118,5 +131,6 @@ jobs:
           name: dr15-native-replay
           path: |
             dr15-replay-*.log
+            dr15-timing-*.log
             dr15-replay-assessment.md
           if-no-files-found: warn

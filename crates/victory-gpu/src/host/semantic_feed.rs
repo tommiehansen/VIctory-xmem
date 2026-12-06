@@ -332,6 +332,9 @@ fn dr15_submission_replay_exact() {
     // Keep runner stdout out of the replay loop; CI log backpressure can
     // perturb the following submission even outside its timed interval.
     let mut trace=Vec::with_capacity(FRAMES);
+    let timed=std::env::var("DR15_REPLAY_TIMESTAMPS").as_deref()==Ok("1");
+    if timed {super::stamps::replay_enable();}
+    let mut gpu_trace=Vec::with_capacity(FRAMES);
     for frame in 0..WARM+FRAMES {
         let kind=frame%4;
         let ranges:Vec<(usize,usize)>=match kind {
@@ -349,6 +352,7 @@ fn dr15_submission_replay_exact() {
         super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
         super::DR15_EMPTY_PREP_SKIPPED.store(0,Ordering::Relaxed);
         super::DR15_EMPTY_DEFERRED_SKIPPED.store(0,Ordering::Relaxed);
+        let stamp_start=if timed {super::stamps::replay_begin()}else{0};
         let begin=std::time::Instant::now();
         for (at,len) in ranges {
             let value=(frame+64) as u8;
@@ -376,6 +380,10 @@ fn dr15_submission_replay_exact() {
         // CardPlan/event preparation, queue execution and consumer fence.
         host.execute(&[&list]);
         let wall_ns=begin.elapsed().as_nanos() as u64;
+        if timed {
+            let (upload,consumer,gap,wait)=super::stamps::replay_end(stamp_start);
+            if frame>=WARM {gpu_trace.push((frame,kind,upload,consumer,gap,wait));}
+        }
         assert_eq!(super::DR15_EMPTY_PREP_SKIPPED.swap(0,Ordering::Relaxed),u64::from(semantic),
             "only native-only semantic submissions omit the empty watch/refresh plan");
         assert_eq!(super::DR15_EMPTY_DEFERRED_SKIPPED.swap(0,Ordering::Relaxed),u64::from(semantic),
@@ -409,6 +417,9 @@ fn dr15_submission_replay_exact() {
             trace.push((kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us));
         }
         list.reset();
+    }
+    for (frame,kind,upload,consumer,gap,wait) in gpu_trace {
+        println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait}");
     }
     for (kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us) in trace {
         println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us}");

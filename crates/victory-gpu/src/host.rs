@@ -4223,6 +4223,12 @@ impl Host {
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                 }
                 list.Close()?;
+                #[cfg(all(test,feature="diagnostics"))]
+                if stamps::replay_on(){
+                    let (ahead,behind)=stamps::lists(stamps::take().expect("upload stamp")).unwrap();
+                    self.queue.ExecuteCommandLists(&[Some(ahead),Some(list.cast()?),Some(behind)]);
+                }else{self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);}
+                #[cfg(not(all(test,feature="diagnostics")))]
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 Ok(())
             })()
@@ -4946,7 +4952,11 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
+                    #[cfg(all(test,feature="diagnostics"))]
+                    let wait_start=stamps::replay_on().then(std::time::Instant::now);
                     WaitForSingleObject(self.event, INFINITE);
+                    #[cfg(all(test,feature="diagnostics"))]
+                    if let Some(start)=wait_start{stamps::replay_wait(start.elapsed().as_nanos() as u64);}
                     stood(sent_at);
                     working(true);
                 }
