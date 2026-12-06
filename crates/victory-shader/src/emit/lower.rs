@@ -42,6 +42,20 @@ fn stays_on_guest_page(bits: u32, residue: u32, offset: i32) -> bool {
     (0..i64::from(span)).contains(&(i64::from(within) + i64::from(offset)))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LATE_FIXED_DESCRIPTOR_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn late_fixed_descriptor_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LATE_FIXED_DESCRIPTOR_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_LATE_FIXED_DESCRIPTOR").is_some_and(|v| v == "1"))
+}
+
 struct GuestAddress {
     effective: (V, V),
     directory: (V, V),
@@ -112,6 +126,8 @@ pub(crate) struct Lowered {
     /// of ranges, and by what their records carry.
     #[cfg(test)]
     pub record_ranges: (u32, u32),
+    #[cfg(test)]
+    pub late_fixed_counts: (u32, u32),
 }
 
 pub(crate) struct Parts<'a> {
@@ -650,6 +666,8 @@ struct Lower<'a> {
     record_ranges_tabled: u32,
     #[cfg(test)]
     record_ranges_carried: u32,
+    #[cfg(test)]
+    late_fixed_counts: (u32, u32),
     root_views: HashMap<(usize, u8, bool), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -2707,6 +2725,8 @@ impl<'a> Lower<'a> {
             record_ranges_tabled: 0,
             #[cfg(test)]
             record_ranges_carried: 0,
+            #[cfg(test)]
+            late_fixed_counts: (0, 0),
             root_views: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -3541,6 +3561,8 @@ impl<'a> Lower<'a> {
             record_places: (self.record_places_hashed, self.record_places_carried),
             #[cfg(test)]
             record_ranges: (self.record_ranges_tabled, self.record_ranges_carried),
+            #[cfg(test)]
+            late_fixed_counts: self.late_fixed_counts,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -10542,6 +10564,24 @@ impl<'a> Lower<'a> {
     /// its output image's size from the second), for the second one too where its dwords
     /// are read as numbers: its own dwords from its own view (#30).
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        // A direct descriptor-only load has no numerical guest consumers.
+        // Do not synthesize dimensions/stride/range in its producer block
+        // when the same proven late path will construct the view at its use.
+        if late_fixed_descriptor_on() {
+            let at = self.x.res.descriptors.iter().find_map(|d| {
+                matches!(&d.source, Source::Loaded { load, first: 0 } if *load == site)
+                    .then_some(d.site)
+            });
+            if at.is_some_and(|at| self.late_fixed_descriptor(at, site, 0, false, (11, 0))) {
+                for &(_, v) in &inst.writes {
+                    self.stale.insert(v);
+                    self.vals.insert(v, Val::Missing("a descriptor's address or format read as data"));
+                }
+                #[cfg(test)]
+                { self.late_fixed_counts.0 += 1; }
+                return Ok(());
+            }
+        }
         let x = self.x;
         let mut firsts: Vec<u8> = x
             .res
@@ -12131,19 +12171,34 @@ impl<'a> Lower<'a> {
     /// with a large descriptor working set. Keep the compact locator in the
     /// entry and materialize the full view at its actual use.
     fn late_fixed_descriptor(&self, site: Site, load: Site, first: u8, sampler: bool, props: (u32, u32)) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_LATE_FIXED_DESCRIPTOR").is_some_and(|v| v == "1"))
+        if !late_fixed_descriptor_on()
             || super::shader::records() == 0
-            || sampler || props.0 != 11 || self.cur == self.s.entry
+            || sampler || props != (11, 0) || first != 0
+            || site.0 == load.0 || self.rpo[site.0] == 0 || self.block[site.0].is_none()
+            || self.x.res.waterfall.loads.contains(&load)
             || self.writes_uavs || self.x.native.stage != HwStage::Ps
             || self.x.native.used.iter().any(|u| !matches!(u.kind, ResourceType::Srv | ResourceType::Cbv))
+        {
+            return false;
+        }
+        let producer = &self.x.p.blocks[load.0].insts[load.1];
+        let consumer = &self.x.p.blocks[site.0].insts[site.1];
+        if producer.name() != "s_load_dwordx4"
+            || !matches!(&producer.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
+            || !matches!(&consumer.fields, Fields::Buffer { idxen: false, format: None, .. })
+            || !consumer.name().starts_with("buffer_load_dword")
+            || producer.writes.iter().any(|&(_, v)| {
+                self.idx.phi_uses.contains_key(&v)
+                    || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|&u| u != site))
+                    || !self.descriptor_only(v)
+            })
         {
             return false;
         }
         let Some(a) = self.scalar.get(&load) else { return false; };
         let Some(root) = self.x.native.layout.get(a.param) else { return false; };
         if root.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some()
-            || a.offset % 4 != 0
+            || a.offset % 32 != 0
             || !self.x.native.used.iter().any(|u| u.kind == ResourceType::Srv
                 && u.root == RootType::Table && u.slot == root.slot && u.user_data == root.user_data
                 && u.dwords == 4 && u.table_offset_dwords == a.offset / 4 + u32::from(first))
@@ -12194,6 +12249,8 @@ impl<'a> Lower<'a> {
                     let h = self.view_handle(src, locator, sampler, false, props);
                     self.cur = here;
                     let h = h?;
+                    #[cfg(test)]
+                    if late { self.late_fixed_counts.1 += 1; }
                     self.handles
                         .insert((placement, *load, *first, sampler, props), h);
                     return Ok(h);
@@ -21101,6 +21158,62 @@ mod tests {
         CARRY_PLACES_HERE.set(None);
         CARRY_RANGES_HERE.set(None);
         l.expect("translates")
+    }
+
+    /// Eight fixed SRVs declared in the entry, consumed after a uniform
+    /// branch. All eight results survive until the two render-target exports.
+    #[test]
+    fn late_fixed_descriptor_eight_raw_srvs() {
+        use super::super::{container::SigElement, shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE}};
+        let mut words = vec![0xBE82_0300u32, 0xBE83_0380];
+        for i in 0..8u32 {
+            words.extend([0xF408_0201 + (i << 8), 0xFA00_0000 + i * 32]);
+        }
+        words.extend([0xBF8C_C07F, 0x7E00_0280, 0xBF06_8001, 0xBF85_0001, 0x7E00_0284]);
+        for i in 0..8u32 {
+            words.extend([0xE030_1000, 0x8002_0200 + (i << 16) + (i << 8)]);
+        }
+        words.extend([0xF800_000F, 0x0504_0302, 0xF800_181F, 0x0908_0706, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)],
+            used: (0..8u32).map(|i| UsedResource {
+                kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: i * 8,
+                lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0,
+            }).collect(),
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![], formats: None },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(res.descriptors.len(), 8);
+        let outputs = (0..2).map(|n| SigElement {
+            name: "SV_Target".into(), index: n, kind: 16, comp: 9, interp: 0,
+            row: Some(n), col: 0, cols: 4, usage: 15, half: false,
+        }).collect::<Vec<_>>();
+        let parts = Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs, prims: vec![], mesh_stride: 0 };
+        RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+        for ranges in [false, true] {
+            CARRY_RANGES_HERE.set(Some(ranges));
+            let arms = [false, true].map(|on| {
+                super::LATE_FIXED_DESCRIPTOR_HERE.set(Some(on));
+                let l = lower(&parts);
+                super::LATE_FIXED_DESCRIPTOR_HERE.set(None);
+                l.unwrap()
+            });
+            assert_eq!(arms[0].late_fixed_counts, (0,0));
+            assert_eq!(arms[1].late_fixed_counts, (8,8));
+            assert_eq!(arms[0].user_data, arms[1].user_data);
+            assert_ne!(arms[0].dxil, arms[1].dxil);
+            println!("DR11_DESCRIPTOR_ACTIVATION ranges={ranges} early_skipped=8 late_views=8");
+        }
+        CARRY_RANGES_HERE.set(None);
+        RECORDS_HERE.set(None);
     }
 
     /// A raw buffer read through its record finds its range in the host's table; with
