@@ -2033,9 +2033,17 @@ impl State {
                 let bytes = u64::from(max) * 4 + 32;
                 let n = u64::from(max / 8 + 1);
                 if u64::from(heap.index(table)?) + n > u64::from(heap.count()) { return None; }
-                if table.checked_sub(u64::from(RECORDS_SPACE))
+                // The baseline snapshots CPU-only reservations even inside
+                // the direct address window. Match its decision exactly.
+                let cpu_only = crate::um::cpu_ask(table, bytes, "record table");
+                if !cpu_only && table.checked_sub(u64::from(RECORDS_SPACE))
                     .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
-                { return None; }
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(crate::records::native_profile_start(),
+                        "reject_direct_mutable_table",1,false);
+                    return None;
+                }
                 let address = table.checked_add(u64::from(u.dword) * 4)?;
                 if positions.contains(&(u.slot, u.dword)) { continue; }
                 let kind = t.used.iter().find(|v| v.root == RootType::Table

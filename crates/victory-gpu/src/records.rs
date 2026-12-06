@@ -579,7 +579,11 @@ pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceTyp
         }
         _ => return None,
     };
-    let (buffer, offset) = crate::um::mirror_at(start, u64::from(len))?;
+    let Some((buffer, offset)) = crate::um::mirror_at(start, u64::from(len)) else {
+        #[cfg(feature = "diagnostics")]
+        native_profile_end(native_profile_start(), "reject_uncovered_or_unmirrored_resource",1,false);
+        return None;
+    };
     if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
         || read_native_record(handle)? != words
     { return None; }
