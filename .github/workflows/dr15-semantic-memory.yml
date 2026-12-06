@@ -77,10 +77,21 @@ jobs:
             if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=256 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
             if (@(Select-String -Path $log -Pattern 'DR15_REPLAY mode=.* exact=1').Count -ne 4) { exit 1 }
           }
+      - name: Assess paired replay regression evidence
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python validation/dr15-replay-assess.py
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
       - name: Retain native replay evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: dr15-native-replay
-          path: dr15-replay-*.log
+          path: |
+            dr15-replay-*.log
+            dr15-replay-assessment.md
           if-no-files-found: warn
