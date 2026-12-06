@@ -5112,6 +5112,43 @@ mod tests {
     /// build).
     #[cfg(windows)]
     #[test]
+    fn exact_twin_write_publication() {
+        let host = crate::host::host().expect("D3D12 host");
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 6, ..texture(4, 4, 55, 1) };
+        let mut depth = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x10,
+            null.cast(), &RESOURCE_IIDS[0], &mut depth), S_OK);
+        assert!(twin_resource(depth).is_some(), "real depth twin required");
+        let list = host.new_list().expect("recording");
+        for _ in 0..128 { list.twins_written(); }
+        assert_eq!(list.test_twin_publications(), (false, 0, vec![]));
+        assert!(list.twin_use(depth, true, false));
+        for _ in 0..128 { list.twins_written(); }
+        assert_eq!(list.test_twin_publications(), (false, 0, vec![(false, [None, Some(false)])]));
+        assert!(list.twin_use(depth, true, true));
+        assert!(list.twin_use(depth, true, true));
+        assert_eq!(list.test_twin_publications(), (true, 0, vec![(true, [None, Some(false)])]));
+        list.twins_written();
+        for _ in 0..128 { list.twins_written(); }
+        assert_eq!(list.test_twin_publications(), (false, 1, vec![(false, [Some(true), Some(false)])]));
+        assert!(list.twin_use(depth, true, true));
+        list.twins_written();
+        assert_eq!(list.test_twin_publications(), (false, 2, vec![(false, [Some(true), Some(false)])]));
+        // A pending write from an aborted preparation is retained until
+        // the next publication, or discarded at the list reset boundary.
+        assert!(list.twin_use(depth, true, true));
+        assert!(list.test_twin_publications().0);
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        list.twins_written();
+        assert_eq!(list.test_twin_publications(), (false, 2, vec![]));
+        println!("DR14_TWIN_PUBLICATION idle_calls=384 idle_scans=0 writer_calls=2 writer_scans=2 reset=exact");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_depth_texture_and_its_twin_copy_into_each_other() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};

@@ -1298,6 +1298,11 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    // True iff a recorded twin write needs publication. Set and cleared
+    // under the twins lock; the false read is the no-work linearization.
+    twins_pending: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    twin_publications: std::sync::atomic::AtomicU32,
     /// Depth planes used, since the last draw or dispatch was prepared,
     /// before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
@@ -4055,6 +4060,9 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twins_pending: Default::default(),
+                #[cfg(test)]
+                twin_publications: Default::default(),
                 plane_late: Mutex::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -5243,7 +5251,11 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.clear();
+            self.twins_pending.store(false, Ordering::Release);
+        }
         self.plane_late
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5443,7 +5455,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twins_pending.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -5629,12 +5644,30 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        // Most draws and dispatches don't write a depth twin. Avoid both
+        // the mutex and the entire accumulated map scan in that case.
+        if !self.twins_pending.load(Ordering::Acquire) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.twin_publications.fetch_add(1, Ordering::Relaxed);
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
         }
+        self.twins_pending.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_twin_publications(&self) -> (bool, u32, Vec<(bool, [Option<bool>; 2])>) {
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            self.twins_pending.load(Ordering::Acquire),
+            self.twin_publications.load(Ordering::Relaxed),
+            twins.values().map(|u| (u.writing, u.behind)).collect(),
+        )
     }
 
     /// At submission: the list that moves each texture this list uses from
