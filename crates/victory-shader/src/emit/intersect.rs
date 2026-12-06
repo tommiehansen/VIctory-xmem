@@ -621,8 +621,46 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = shared.clone().unwrap_or_else(|| self.bvh_node_words(at, None, 16, 12));
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        // Both children in the tail may be absent even when the first two
+        // are live. They always select NONE / infinity below, so avoid the
+        // second page lookup and payload reads in that case.
+        let (tail, second_mapped) = if fast {
+            let from = self.cur;
+            let bits = self.s.m.bin(from, Bin::And, children[2], children[3]);
+            let absent = self.s.m.cmp(from, pred::EQ, bits, none);
+            let load = self.s.m.new_block();
+            let merge = self.s.m.new_block();
+            self.s.m.terminate(from, Term::CondBr(absent, merge, load));
+            self.cur = load;
+            let second = self.bvh_second_half(at);
+            let payload = self.bvh_node_words(second, None, 0, 12);
+            let loaded = self.cur;
+            self.s.m.terminate(loaded, Term::Br(merge));
+            self.cur = merge;
+            let zero = self.s.m.i32(0);
+            let tail: Vec<V> = payload.into_iter().map(|word| {
+                let phi = self.s.m.phi(merge, self.s.t.i32);
+                self.s.m.set_phi(phi, vec![(zero, from), (word, loaded)]);
+                phi
+            }).collect();
+            let mapped = if let NodeAt::Memory { mapped, .. } = second {
+                let missing = self.s.m.bool(false);
+                let i1t = self.s.m.type_of(mapped);
+                let phi = self.s.m.phi(merge, i1t);
+                self.s.m.set_phi(phi, vec![(missing, from), (mapped, loaded)]);
+                Some(phi)
+            } else { None };
+            (tail, mapped)
+        } else {
+            let second = self.bvh_second_half(at);
+            let payload = self.bvh_node_words(second, None, 0, 12);
+            let mapped = match second {
+                NodeAt::Memory { mapped, .. } => Some(mapped),
+                _ => None,
+            };
+            (payload, mapped)
+        };
+        words.extend(tail);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -653,8 +691,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s

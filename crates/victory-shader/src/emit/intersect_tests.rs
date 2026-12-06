@@ -320,6 +320,10 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
         box_nodes.push((s.add(nodes::box32([bvh::NONE; 4], bounds), 32), 5));
         box_nodes.push((s.add(nodes::box16([bvh::NONE; 4], bounds), 16), 4));
     }
+    // Wide nodes with absent tail children, including NaN and finite bounds.
+    for bounds in [lined, around, [off; 4]] {
+        box_nodes.push((s.add(nodes::box32([ids[0], ids[1], bvh::NONE, bvh::NONE], bounds), 32), 5));
+    }
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
