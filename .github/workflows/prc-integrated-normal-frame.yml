@@ -19,6 +19,11 @@ jobs:
           cargo check --locked --workspace --all-targets
           cargo test --locked -p victory-shader --lib native_inline_bvh_empty_and_mixed_width_matches_reference -- --nocapture --test-threads=1 | tee bvh.log
           grep -q DR14_INLINE_BVH_EXACT bvh.log
+          cargo test --locked -p victory-gpu --lib native_stage_binding_preserves_independent_dynamic_proofs -- --nocapture
+          VICTORY_BVH_STREAM_BOXES=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-stream.log
+          grep -q '4 passed; 0 failed' bvh-stream.log
+          VICTORY_BVH_STREAM_BOXES=1 VICTORY_BVH_STREAM_VECTOR_LOADS=1 cargo test --locked -p victory-shader --lib matches_the_reference_on_the_card -- --nocapture --test-threads=1 | tee bvh-vector.log
+          grep -q '4 passed; 0 failed' bvh-vector.log
           cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay --no-run
           cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle --no-run
           cargo test --locked -p victory-gpu --lib geometry_card:: -- --test-threads=1
@@ -37,3 +42,5 @@ jobs:
             guest.log
             paired.log
             bvh.log
+            bvh-stream.log
+            bvh-vector.log

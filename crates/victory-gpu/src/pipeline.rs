@@ -553,6 +553,10 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
     if shader.stage != "compute" || shader.ambient.is_some() || shader.probe.is_some() {
         return None;
     }
+    static ASYNC:OnceLock<bool>=OnceLock::new();
+    if *ASYNC.get_or_init(||std::env::var("VICTORY_NATIVE_ASYNC_COMPUTE").as_deref()==Ok("1")){
+        return make::ready_native_compute(&p.host);
+    }
     shader.native_raw.get_or_init(|| {
         let alternate=native_resource_shader(shader)?;
         host::HostPipeline::new(&[alternate],None)
@@ -616,21 +620,31 @@ fn native_resource_shader(shader:&Arc<Shader>)->Option<Arc<Shader>> {
     }).clone()
 }
 
-// Specialize a single stage at a time: its native-word keys cannot collide
-// with another stage's dynamic CBV proof or texture interpretation.
+// Stage-local native bindings keep distinct root-indexed proofs separate.
+#[cfg(windows)]
+fn native_multistage()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var("VICTORY_NATIVE_GRAPHICS_MULTI").as_deref()==Ok("1"))
+}
+
+// Specialize every compatible stage in multi-stage mode.
 #[cfg(windows)]
 fn native_graphics_shaders(shaders:&[Arc<Shader>])->Option<Vec<Arc<Shader>>> {
     if shaders.iter().any(|s|s.ambient.is_some()||s.probe.is_some()
         ||s.bake||s.material_fields.is_some()){return None;}
-    for stage in ["mesh","pixel"] {
+    let multi=native_multistage();
+    let mut selected=shaders.to_vec();
+    let mut changed=false;
+    for stage in ["mesh","pixel","vertex"] {
+        if stage=="vertex"&&!multi {continue;}
         if let Some((index,shader))=shaders.iter().enumerate().find(|(_,s)|s.stage==stage)
             && let Some(candidate)=native_resource_shader(shader) {
-            let mut selected=shaders.to_vec();
             selected[index]=candidate;
-            return Some(selected);
+            changed=true;
+            if !multi {break;}
         }
     }
-    None
+    changed.then_some(selected)
 }
 
 #[cfg(windows)]

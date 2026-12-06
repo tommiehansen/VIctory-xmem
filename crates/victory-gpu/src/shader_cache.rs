@@ -123,6 +123,8 @@ fn build() -> [u8; 32] {
             "VICTORY_GLASS_DITHER_OFF",
             "VICTORY_GLASS_DIRT_OPACITY",
             "VICTORY_KILL_CONTINUE",
+            "VICTORY_BVH_STREAM_BOXES",
+            "VICTORY_BVH_STREAM_VECTOR_LOADS",
             "VICTORY_GUEST_WAVE32_FIRSTLANE",
         ] {
             bytes.extend_from_slice(name.as_bytes());

@@ -109,8 +109,14 @@ impl Pending {
                 let began = Instant::now();
                 let made = super::prepared::restoring(&self.key, || {
                     if self.native_resources{
-                        super::native_graphics_shaders(&self.shaders)
-                            .and_then(|shaders|HostPipeline::new(&shaders,self.graphics.as_deref()))
+                        if self.graphics.is_some(){
+                            super::native_graphics_shaders(&self.shaders)
+                                .and_then(|shaders|HostPipeline::new(&shaders,self.graphics.as_deref()))
+                        }else{
+                            let [shader]=self.shaders.as_slice() else{return None;};
+                            let alternate=super::native_resource_shader(shader)?;
+                            HostPipeline::new(&[alternate],None)
+                        }
                     }else{
                         HostPipeline::new(&self.shaders,self.graphics.as_deref())
                     }
@@ -427,17 +433,30 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(super) fn ready_native_graphics(p:&Arc<Pending>)->Option<&HostPipeline>{
     if p.native_resources || !p.made.get().is_some_and(|m|m.is_some())
         || !p.shaders.iter().any(|s|matches!(s.stage,"mesh"|"pixel")){return None;}
-    let graphics=p.graphics.as_ref()?;
+    p.graphics.as_ref()?;
+    ready_native_resource(p,false)
+}
+
+pub(super) fn ready_native_compute(p:&Arc<Pending>)->Option<&HostPipeline>{
+    if p.native_resources||p.graphics.is_some()||!p.made.get().is_some_and(|m|m.is_some())
+        ||!matches!(p.shaders.as_slice(),[shader] if shader.stage=="compute"){return None;}
+    ready_native_resource(p,true)
+}
+
+fn ready_native_resource(p:&Arc<Pending>,compute:bool)->Option<&HostPipeline>{
     if p.native_candidate.get().is_none() {
         if p.native_draws.fetch_add(1,Ordering::Relaxed)<15 || !workers(){return None;}
     }
     let candidate=p.native_candidate.get_or_init(||{
         static COUNT:AtomicUsize=AtomicUsize::new(0);
         COUNT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|(n<128).then_some(n+1)).ok()?;
-        let mut candidate=Pending::new(p.shaders.clone(),Some(Box::new(graphics.copy_for_native()?)));
+        let graphics=if compute{None}else{Some(Box::new(p.graphics.as_ref()?.copy_for_native()?))};
+        let mut candidate=Pending::new(p.shaders.clone(),graphics);
         candidate.native_resources=true;
         let mut key=blake3::Hasher::new();
-        key.update(b"native-graphics-abi-v1");
+        let kind:&[u8]=if compute{b"native-compute-abi-v1"}
+            else if super::native_multistage(){b"native-graphics-abi-v2"}else{b"native-graphics-abi-v1"};
+        key.update(kind);
         key.update(p.key.as_bytes());
         candidate.key=key.finalize().to_hex()[..32].to_owned();
         let candidate=Arc::new(candidate);
