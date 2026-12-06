@@ -243,6 +243,8 @@ fn wide_smem_guest_directory_semantic_exact() {
         for word in 0..count {
             words.extend([0x7E02_0200 | (12+word),0xE070_1000 | (word*128),0x8002_0102]);
         }
+        // Separate sentinel proves output descriptor/store execution even on a fault.
+        words.extend([0x7E02_02FF,0x1234_5678,0xE070_1000|(count*128),0x8002_0102]);
         words.push(0xBF81_0000);
         let native=NativeProgram{
             stage:HwStage::Cs,wave64:false,vgprs:16,
@@ -275,6 +277,7 @@ fn wide_smem_guest_directory_semantic_exact() {
             };
             expected.extend(std::iter::repeat_n(value,32));
         }
+        expected.extend(std::iter::repeat_n(0x1234_5678,32));
         for enabled in [false,true] {
             TEST_UNIFORM_GUEST_LOADS.set(Some(enabled && shift!=0));
             TEST_CLUSTER_GUEST_LOADS.set(Some(enabled && shift==0));
@@ -314,9 +317,16 @@ fn wide_smem_guest_directory_semantic_exact() {
                 };
                 roots.push((i as u32+1,arg));
             }
+            println!("SMEM_BINDINGS case={name} enabled={enabled} user={:?} srv={:?} uav={:?}",shader.user_data,shader.root_srvs,shader.root_uavs);
+            let mut dxil=shader.dxil.clone();
+            if let Ok(mut validator)=validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                validator.validate(&mut dxil).expect("DXIL validation");
+            }
             let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
-            let out=host.dispatch(&root,&pso,&Dispatch{roots,views:&[View::RawUav(count*32),View::Buffer{data:&zero,stride:Stride::Raw},View::Buffer{data:&a,stride:Stride::Raw},View::Buffer{data:&b,stride:Stride::Raw}],samplers:&[],groups:[1,1,1]}).expect("dispatch");
+            let out=host.dispatch(&root,&pso,&Dispatch{roots,views:&[View::RawUav((count+1)*32),View::Buffer{data:&zero,stride:Stride::Raw},View::Buffer{data:&a,stride:Stride::Raw},View::Buffer{data:&b,stride:Stride::Raw}],samplers:&[],groups:[1,1,1]}).expect("dispatch");
             assert_eq!(out.len(),2);
+            println!("SMEM_ORACLE case={name} enabled={enabled} sentinel={:?} actual_words={:?} fault_pages={:?}",&out[0][(count*32) as usize..],out[0].chunks(32).map(|w|w[0]).collect::<Vec<_>>(),out[1].iter().copied().filter(|&x|x!=0).collect::<Vec<_>>());
+            assert!(out[0][(count*32) as usize..].iter().all(|&x|x==0x1234_5678),"output binding or store failed");
             assert_eq!(out[0],expected,"{name} output enabled={enabled}");
             assert_eq!(out[1],faults,"{name} fault output enabled={enabled}");
             println!("SMEM_SEMANTIC_EXACT case={name} enabled={enabled} words={} faults={} oracle=exact",expected.len(),faults.iter().filter(|&&x|x!=0).count());
