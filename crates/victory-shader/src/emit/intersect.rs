@@ -245,6 +245,16 @@ impl<'a> Lower<'a> {
             Test::Inline(at, span) => {
                 let pair = self.s.m.bin(head, Bin::And, pointer, k6);
                 let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+                // A pointer outside the descriptor cannot hit, regardless of
+                // its payload. Keep diagnostic probe behaviour unchanged.
+                let early_span=super::native_fixed_active() && !self.ray_probe && !self.loop_probe;
+                let early_inside=if early_span {
+                    span.map(|(number,last)|self.s.m.cmp(head,pred::IULE,number,last))
+                } else {None};
+                let (is_box,is_triangle)=if let Some(inside)=early_inside {
+                    (self.s.m.bin(head,Bin::And,is_box,inside),
+                     self.s.m.bin(head,Bin::And,is_triangle,inside))
+                } else {(is_box,is_triangle)};
                 let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
                 let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
                 self.s
@@ -269,7 +279,9 @@ impl<'a> Lower<'a> {
                 // A node past what the descriptor spans is no node, of any
                 // kind.
                 let inside =
-                    span.map(|(number, last)| self.s.m.cmp(join, pred::IULE, number, last));
+                    if early_span {None} else {
+                        span.map(|(number,last)|self.s.m.cmp(join,pred::IULE,number,last))
+                    };
                 let i32t = self.s.t.i32;
                 for k in 0..4 {
                     let phi = self.s.m.phi(join, i32t);
