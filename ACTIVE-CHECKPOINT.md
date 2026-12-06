@@ -36,9 +36,9 @@ Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact
 - Delivery 10%: #710/#712 Ready/mergeable; 110 author PRs checked opening headings/separator, zero deviations. Follow PR-FORMAT.md; no repeat audit. Publish independent qualified mechanisms. PRC resume 8ad216d. DR XV/#313/HWRT exclusive.
 
 ## BTD 50/35/15 — next
-- d276074: prior handoffs complete. Streamed roots 0734079 CI47708125878 and direct readback e04a849 CI47708489950 PASS; hand off. 80/15/5; unused shader to ABI. No HWRT/DR XV/#313 edits.
-- ABI: eliminate high-frequency dispatch/draw prep beyond streamed roots; keep exact memory::ready and mutation/lifetime checks. No extra caches.
-- Ownership: expand transfer/readback elimination only with proven exact physical ownership, pitch/alias/lifetime/fallback. No unsafe watched bypass or same-buffer copies.
+- 63af226: prior handoffs complete. Color targets 8c9e7e5 CI47709769142 and adjacent upload 68824cb CI47710115793 PASS, actual targeted tests verified; hand off. 80/15/5 not timed; unused shader to ABI. HWRT/DR XV/#313 excluded.
+- ABI: extend beyond repeated color target prep to high-frequency render/dispatch work with exact live identities and mutation boundaries. Historical 25662 binds/frame other fork, actual eligibility unknown. Preserve cold/mixed fallback; no new caches.
+- Ownership: eliminate entire transfers, staging and GPU waits with proven ownership/dirty/lifetime. Adjacent reuse exact same recording/fill; never extend across writers or unknown aliases. No unsafe watched bypass or same-buffer copies.
 - Shader: credible new non-HWRT evidence only.
 
 ## Outstanding follow-up evidence (not hardware-only promotion blockers)
