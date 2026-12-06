@@ -13,7 +13,7 @@ pub(crate) fn fence_complete(required:u64,completed:u64)->bool {
     required!=0 && completed!=u64::MAX && completed>=required
 }
 
-const MAX_PENDING: usize = 512 << 20;
+pub(crate) const MAX_PENDING: usize = 512 << 20;
 const MAX_EVENTS: usize = 262_144;
 const AUDIT_BYTES:usize=64<<20;
 const AUDIT_EVENTS:usize=65_536;
@@ -384,6 +384,21 @@ impl Graphics {
         self.epoch=epoch;
         self.admission_revision=self.revision;
         Some(proof)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn begin_staged(
+        &mut self,span:Span,gpu_initialized:bool,diagnostic:bool,
+        arena:Option<crate::host::send::EventStaging>,
+        read:impl FnMut(usize,&mut[u8])->bool,
+    )->Option<HeapProof> {
+        if self.proof.is_some() || self.staging.is_some() {return None;}
+        // Install before initial capture, under the same registry lock as
+        // admission. Diagnostic models must remain independently readable.
+        if !diagnostic {self.staging=arena;}
+        let result=self.begin(span,gpu_initialized,diagnostic,read);
+        if result.is_none() {self.staging=None;}
+        result
     }
 
     #[cfg(windows)]

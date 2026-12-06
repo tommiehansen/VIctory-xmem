@@ -51,14 +51,10 @@ pub(crate) unsafe fn admit(
         return None;
     }
     let identity=buffer.cast::<IUnknown>().ok()?.as_raw() as usize;
-    let proof=crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic)?;
-    if !diagnostic {
-        if let Some(host)=super::host() {
-            if let Some(arena)=send::EventStaging::reserve(host) {
-                crate::semantic_observer::install_graphics_staging(&proof,arena);
-            }
-        }
-    }
+    let arena=if diagnostic {None}else{
+        super::host().and_then(|host|send::EventStaging::reserve_initial(host,span.len()))
+    };
+    let proof=crate::semantic_observer::begin_graphics(span,gpu_initialized,diagnostic,arena)?;
     assert!(REPLICA.set(Replica{shadow:Arc::new(Shadow::semantic_replica(buffer,span)),identity,proof,diagnostic}).is_ok(),"semantic replica published twice");
     REPLICA.get()
 }
@@ -384,9 +380,9 @@ fn dr15_submission_replay_exact() {
         if semantic && frame==3 {
             assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
         }
-        if semantic && frame>0 {
+        if semantic {
             assert_eq!(send::STAGED_BYTES.swap(0,Ordering::Relaxed),bytes,
-                "every announced byte in this bounded replay must use event-time upload memory");
+                "initial fill and every announced byte in this bounded replay must use event-time upload memory");
         }
         unsafe {
             assert!(host.device.GetDeviceRemovedReason().is_ok());

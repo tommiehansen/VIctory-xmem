@@ -300,10 +300,11 @@ pub fn graphics_transient_pool(from:usize,to:usize) {
 /// Single-registry admission; called only after the backend has established
 /// the resource's identity and initial GPU-owned content.
 #[cfg(windows)]
-pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool) -> Option<crate::semantic_heap::HeapProof> {
+pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool,
+    arena:Option<crate::host::send::EventStaging>) -> Option<crate::semantic_heap::HeapProof> {
     if !graphics_on() { return None; }
     let mut result=None;
-    with_registry(|r| { result=r.graphics.begin(span,gpu_initialized,diagnostic,read_exact); });
+    with_registry(|r| { result=r.graphics.begin_staged(span,gpu_initialized,diagnostic,arena,read_exact); });
     result
 }
 

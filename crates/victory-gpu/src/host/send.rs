@@ -618,8 +618,18 @@ impl StagedCapture {
 
 impl EventStaging {
     pub(super) fn reserve(host:&Host)->Option<Self> {
-        // Bounded initial arena; the existing pool supplies and retires it.
-        Some(Self{memory:std::sync::Arc::new(memory(host,1<<20)?),used:0})
+        Self::reserve_size(host,1<<20)
+    }
+
+    pub(super) fn reserve_initial(host:&Host,len:usize)->Option<Self> {
+        // Initial fill should not take a second CPU snapshot. The registry
+        // has the same 512 MiB admission bound; allocate outside its lock.
+        if len>crate::semantic_heap::MAX_PENDING {return None;}
+        Self::reserve_size(host,(len as u64).max(1<<20))
+    }
+
+    fn reserve_size(host:&Host,size:u64)->Option<Self> {
+        Some(Self{memory:std::sync::Arc::new(memory(host,size)?),used:0})
     }
 
     pub(crate) fn owns(&self,capture:&StagedCapture)->bool {
