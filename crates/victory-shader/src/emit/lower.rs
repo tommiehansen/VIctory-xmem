@@ -10294,6 +10294,10 @@ impl<'a> Lower<'a> {
         &mut self, src: Source, addr: V, offset: u32, count: u32,
     ) -> Option<Vec<V>> {
         use super::{BOUNDED_CONSTANT_COUNT, BOUNDED_CONSTANT_KEYS};
+        #[cfg(not(test))]
+        let (key_base,key_count)=(BOUNDED_CONSTANT_KEYS,BOUNDED_CONSTANT_COUNT);
+        #[cfg(test)]
+        let (key_base,key_count)=super::TEST_BOUNDED_SLOTS.get().unwrap_or((BOUNDED_CONSTANT_KEYS,BOUNDED_CONSTANT_COUNT));
         use super::shader::{RECORD_SLOTS, RECORD_TAG};
         if !super::bounded_constant_abi() || super::shader::records()==0
             || count<2 || offset%4!=0 || offset.checked_add(count*4).is_none()
@@ -10305,15 +10309,15 @@ impl<'a> Lower<'a> {
         let k=|s:&mut Self,v:u32|s.s.m.i32(v);
         let mask=k(self,RECORD_SLOTS);
         let slot=self.s.m.bin(c,Bin::And,word,mask);
-        let first_slot=k(self,BOUNDED_CONSTANT_KEYS+1);
+        let first_slot=k(self,key_base+1);
         let n=self.s.m.bin(c,Bin::Sub,slot,first_slot);
-        let limit=k(self,BOUNDED_CONSTANT_COUNT);
+        let limit=k(self,key_count);
         let in_slots=self.s.m.cmp(c,pred::IULT,n,limit);
         let zero=k(self,0);
         let safe=self.s.m.select(c,in_slots,n,zero);
         let shift=k(self,4);
         let key_at=self.s.m.bin(c,Bin::Shl,safe,shift);
-        let key_slot=k(self,BOUNDED_CONSTANT_KEYS);
+        let key_slot=k(self,key_base);
         let key_h=self.s.heap_handle_at(c,key_slot,false,false,(11,0),true);
         let [key_first,key_second,len,valid]=self.raw_words(key_h,key_at);
         let record_tag=k(self,RECORD_TAG);
@@ -21191,6 +21195,101 @@ mod tests {
             lowered_with_records(WORDS, used(), 0, true).record_ranges,
             (0, 2)
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict bounded record ABI WARP execution"]
+    fn bounded_constant_record_exact() {
+        use super::super::{HostShader,TEST_BOUNDED_CONSTANT_ABI,TEST_BOUNDED_SLOTS};
+        use super::super::shader::{RECORDS_HERE,CARRY_RANGES_HERE,RECORD_TAG,RECORDS_SPACE,record_range_words};
+        use super::super::host::{Host,Root,Dispatch,View,Stride};
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).expect("DXIL validator");
+        let export=std::env::var_os("VICTORY_BOUNDED_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&export {std::fs::create_dir_all(dir).unwrap();}
+        const REC:u32=8;
+        const KEYS:u32=4;
+        const SLOT:u32=5;
+        let values=[0x12345678,0x76543210,0x7f123456,0x81abcdef,0x11111111,0x22222222,0x33333333,0x44444444];
+        let mut rows=0;
+        for wave64 in [false,true] {
+            for offset in [0u32,8,16,24,32] {
+                let mut words=vec![
+                    0xBE820300,0xBE830380,
+                    0xF4080201,0xFA000000,
+                    0xF4080401,0xFA000040,
+                    0xBF8CC07F,
+                    0xF4280504,0xFA000000|offset,
+                    0xBF8CC07F,
+                ];
+                for i in 0..4 {
+                    words.extend([0x7E040214+i,0xE0700000+4*i,0x80040200]);
+                }
+                words.push(0xBF810000);
+                let mut shaders=Vec::new();
+                for on in [false,true] {
+                    let (layout,mut used)=texture_and_uav_tables();
+                    used[0].kind=ResourceType::Cbv;
+                    used[0].dwords=4;
+                    used.remove(1);
+                    RECORDS_HERE.set(Some(REC));
+                    CARRY_RANGES_HERE.set(Some(true));
+                    TEST_BOUNDED_CONSTANT_ABI.set(Some(on));
+                    TEST_BOUNDED_SLOTS.set(Some((KEYS,2)));
+                    let l=lower_wave(&words,layout,used,wave64).unwrap();
+                    RECORDS_HERE.set(None);CARRY_RANGES_HERE.set(None);
+                    TEST_BOUNDED_CONSTANT_ABI.set(None);TEST_BOUNDED_SLOTS.set(None);
+                    let mut shader=HostShader{
+                        stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+                        static_samplers:Vec::new(),root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
+                        root_uavs:l.root_uavs,root_indexed_views:Vec::new(),half_views:l.half_views,
+                    };
+                    validator.validate(&mut shader.dxil).unwrap();
+                    if let Some(dir)=&export {std::fs::write(dir.join(format!("w{}-off{offset}-{}.dxil",if wave64{64}else{32},u8::from(on))),&shader.dxil).unwrap();}
+                    shaders.push(shader);
+                }
+                assert_ne!(shaders[0].dxil,shaders[1].dxil);
+                let pipelines=shaders.iter().map(|s|host.compute_pipeline(s).unwrap()).collect::<Vec<_>>();
+                for len in [4u32,16,24,32] {
+                    for shape in 0..4 {
+                        let first=RECORDS_SPACE+128;
+                        let second=(1<<30)|(len<<15);
+                        let mut memory=vec![0u32;64];
+                        memory[..4].copy_from_slice(&[RECORD_TAG,first,second,if shape==1{0}else{SLOT}]);
+                        // Output is a carried record in the second 2GiB chunk.
+                        let (tail,high)=record_range_words(7,1,u64::from(RECORDS_SPACE)+(1u64<<31),16);
+                        memory[16..20].copy_from_slice(&[RECORD_TAG,7,1,high]);
+                        memory[20..24].copy_from_slice(&tail);
+                        memory[32..40].copy_from_slice(&values);
+                        let metadata=[if shape==2{first+16}else{first},if shape==3{second^0x8000}else{second},len,1,0,0,0,0];
+                        let views:Vec<_>=(0..REC+64+2).map(|i|match i{
+                            KEYS=>View::Buffer{data:&metadata,stride:Stride::Raw},
+                            SLOT=>View::Buffer{data:&values[..len as usize/4],stride:Stride::Raw},
+                            REC=>View::Buffer{data:&memory,stride:Stride::Raw},
+                            i if i==REC+64+1=>View::RawUav(4),
+                            _=>View::NullTexture,
+                        }).collect();
+                        let expected:Vec<_>=(0..4).map(|i| {
+                            let at=offset+4*i;
+                            if at+4<=len{values[at as usize/4]}else{0}
+                        }).collect();
+                        for (mode,shader) in shaders.iter().enumerate() {
+                            let (root,pso)=&pipelines[mode];
+                            let ud=vec![0;shader.user_data_dwords().max(1) as usize];
+                            let start=std::time::Instant::now();
+                            let got=host.dispatch(root,pso,&Dispatch{roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                            assert_eq!(got[0],expected,"wave64={wave64} offset={offset} len={len} shape={shape} mode={mode}");
+                            println!("BOUNDED_CONSTANT_EXACT wave64={wave64} offset={offset} len={len} shape={shape} mode={mode} ns={}",start.elapsed().as_nanos());
+                            rows+=1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows,320);
     }
 
     /// A typed buffer hashes its key's places at any `VICTORY_RECORD_PLACES` level with
