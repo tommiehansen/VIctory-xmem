@@ -2,6 +2,7 @@ name: BTD direct bounded root GPU VA
 on:
   push:
     branches: ['btd/phase13-direct-root-va-20261206']
+  workflow_dispatch:
 jobs:
   exact:
     strategy:
@@ -20,7 +21,26 @@ jobs:
         shell: bash
         env:
           VICTORY_ROOT_CHUNK_WARP: '1'
+          VICTORY_DIRECT_ROOT_VA_BENCH: '1'
         run: |
           set -o pipefail
           cargo test --locked -p victory-shader --lib direct_root_va_exact -- --ignored --nocapture --test-threads=1 | tee direct.log
           test "$(grep -c DIRECT_ROOT_VA_EXACT direct.log)" = 36
+
+          test "$(grep -c 'DIRECT_ROOT_VA_BENCH block=' direct.log)" = 768
+          echo "block,order,arm,slot,chunk,offset,elapsed_ns,exact" > direct.csv
+          grep 'DIRECT_ROOT_VA_BENCH block=' direct.log | sed -E 's/.*DIRECT_ROOT_VA_BENCH block=([0-9]+) order=([0-9]+) arm=([0-9]+) slot=([0-9]+) chunk=([0-9]+) offset=([0-9]+) elapsed_ns=([0-9]+) exact=true.*/\1,\2,\3,\4,\5,\6,\7,true/' >> direct.csv
+          test "$(wc -l < direct.csv)" = 769
+      - if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib direct_root_va_binder_fallback -- --ignored --nocapture --test-threads=1 | tee binder.log
+          grep -q 'DIRECT_ROOT_VA_BINDER_FALLBACK_EXACT rejected=5 shared_dummy=true' binder.log
+      - if: runner.os == 'Windows' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-root-va-paired
+          path: direct.csv
