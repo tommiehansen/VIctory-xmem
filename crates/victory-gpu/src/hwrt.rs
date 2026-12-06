@@ -4328,14 +4328,21 @@ impl<T: Clone> Ledger<T> {
     }
 
     fn free_spans(&mut self, seq: u64, spans: freed::Spans) {
-        let at = self.frees.partition_point(|f| f.0 < seq);
-        self.frees.insert(at, (seq, spans));
+        if self.frees.last().is_none_or(|f| f.0 < seq) {
+            self.frees.push((seq, spans));
+        } else {
+            let at = self.frees.partition_point(|f| f.0 < seq);
+            self.frees.insert(at, (seq, spans));
+        }
     }
 
     /// The frees made before call `seq`, applied; the events after are
     /// call `seq`'s.
     fn catch_up(&mut self, seq: u64) {
         self.at = seq;
+        if self.frees.first().is_none_or(|f| f.0 >= seq) {
+            return;
+        }
         let n = self.frees.partition_point(|f| f.0 < seq);
         for (_, spans) in self.frees.drain(..n) {
             let mut blas = false;
@@ -4423,19 +4430,19 @@ impl<T: Clone> Ledger<T> {
     fn put(&mut self, va: u64, mut placed: Placed<T>) {
         self.writes += 1;
         placed.generation = self.writes;
-        let changed = match self.map.get(&va) {
+        let (serial, blas) = (placed.serial, placed.blas);
+        let changed = match self.map.insert(va, placed) {
             Some(old) => {
-                if old.serial > placed.serial {
+                if old.serial > serial {
                     self.out_of_order += 1;
                 }
-                (old.blas || placed.blas) && (old.serial != placed.serial || old.blas != placed.blas)
+                (old.blas || blas) && (old.serial != serial || old.blas != blas)
             }
-            None => placed.blas,
+            None => blas,
         };
         if changed {
             self.version += 1;
         }
-        self.map.insert(va, placed);
     }
 
     /// The BLAS the title's write `wrote` made at `va` goes, if it still
@@ -10883,7 +10890,18 @@ mod tests {
         let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1")).expect("remap compiler");
         let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code).unwrap() };
         let pso = root_pipeline(device, &code, &root).unwrap();
-        let sig = remap_command_signature(device, &root).unwrap();
+        let physical = std::env::var("VICTORY_D3D12_WARP").as_deref() != Ok("1");
+        let adapter = h.adapter_id();
+        let vendor = u32::from_le_bytes(adapter[..4].try_into().unwrap());
+        if physical {
+            assert_eq!(vendor, 0x1002, "physical AMD adapter required");
+            assert!(raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0, "DXR 1.1 required");
+        }
+        // Direct recording is a separately labelled software proxy, not a
+        // successful execution of the production indirect signature.
+        let sig = physical.then(|| remap_command_signature(device, &root).expect("physical indirect signature"));
+        let mode = if physical { "indirect" } else { "direct_proxy" };
+        println!("HWRT_REMAP_ADAPTER mode={mode} vendor={vendor:#x} adapter={adapter:?} driver={} tier={}",h.driver(),raytracing_tier(device).0);
         let n = 256usize;
         let bytes = (n * 64) as u64;
         let (source, source_ptr) = h.upload_buffer(bytes).unwrap();
@@ -10895,8 +10913,6 @@ mod tests {
             D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
         let read = h.read_back_buffer(bytes).unwrap();
         let counters = h.read_back_buffer(256).unwrap();
-        let physical = std::env::var("VICTORY_D3D12_WARP").as_deref() != Ok("1");
-        println!("HWRT_REMAP_ADAPTER requested_physical={physical} tier={}", raytracing_tier(device).0);
         for block in 0..8 {
             let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
             for (pos,reuse) in order.into_iter().enumerate() {
@@ -10907,6 +10923,7 @@ mod tests {
                 let mut run = remap::RemapRun::default();
                 let (args, args_ptr) = h.upload_buffer(REMAP_ARGS).unwrap();
                 unsafe { args_ptr.add(12).cast::<[u32;3]>().write_unaligned([4,1,1]); }
+                let record = |va: u64, mask: u32| {
                 let list = h.new_list().unwrap();
                 let l = list4(&list).expect("command list4");
                 unsafe {
@@ -10918,7 +10935,13 @@ mod tests {
                     l.SetComputeRootShaderResourceView(1,source.GetGPUVirtualAddress());
                     l.SetComputeRootUnorderedAccessView(3,dst.GetGPUVirtualAddress());
                     l.SetComputeRootUnorderedAccessView(4,stats.GetGPUVirtualAddress());
-                    l.ExecuteIndirect(&sig,1,&args,0,None::<&ID3D12Resource>,0);
+                    if let Some(sig) = &sig {
+                        l.ExecuteIndirect(sig,1,&args,0,None::<&ID3D12Resource>,0);
+                    } else {
+                        l.SetComputeRoot32BitConstant(0,mask,1);
+                        l.SetComputeRootShaderResourceView(2,va);
+                        l.Dispatch(4,1,1);
+                    }
                     l.ResourceBarrier(&[
                         crate::host::transition(&dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
                         crate::host::transition(&stats,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -10931,8 +10954,13 @@ mod tests {
                     ]);
                 }
                 list.close();
+                list
+                };
+                let indirect_list = physical.then(|| record(0,0));
                 let mut prepare_ns=0u128;
                 let mut submit_ns=0u128;
+                let mut record_ns=0u128;
+                let mut retire_ns=0u128;
                 for generation in 1..=16u64 {
                     let started=std::time::Instant::now();
                     if generation==1 {
@@ -10993,8 +11021,20 @@ mod tests {
                     assert!(!bound.prior_in_flight && !bound.same_sub_conflict);
                     prepare_ns+=started.elapsed().as_nanos();
                     let started=std::time::Instant::now();
-                    h.execute(&[&list]);
+                    let direct_list = if physical { None } else {
+                        // Read the same bound arguments that production ExecuteIndirect consumes.
+                        let va = unsafe { args_ptr.cast::<u64>().read_unaligned() };
+                        let mask = unsafe { args_ptr.add(8).cast::<u32>().read_unaligned() };
+                        Some(record(va,mask))
+                    };
+                    let list = indirect_list.as_ref().or(direct_list.as_ref()).unwrap();
+                    record_ns+=started.elapsed().as_nanos();
+                    let started=std::time::Instant::now();
+                    h.execute(&[list]);
                     submit_ns+=started.elapsed().as_nanos();
+                    let started=std::time::Instant::now();
+                    drop(direct_list);
+                    retire_ns+=started.elapsed().as_nanos();
                     unsafe {
                         let mut ptr=std::ptr::null_mut();
                         read.Map(0,None,Some(&mut ptr)).unwrap();
@@ -11009,10 +11049,10 @@ mod tests {
                 }
                 let stats=cache.stats;
                 let t=std::time::Instant::now();
-                drop(run);drop(cache);drop(list);drop(args);
-                let retire_ns=t.elapsed().as_nanos();
+                drop(run);drop(cache);drop(indirect_list);drop(args);
+                retire_ns+=t.elapsed().as_nanos();
                 assert_eq!(stats.snapshot_hits,if reuse {11}else{0});
-                println!("HWRT_REMAP_LIFECYCLE block={block} pos={pos} reuse={} submissions=16 words={} hits={} allocations={} copied_bytes={} prepare_ns={prepare_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",u32::from(reuse),16*n*16,stats.snapshot_hits,stats.upload_allocs,stats.copied_bytes);
+                println!("HWRT_REMAP_LIFECYCLE mode={mode} block={block} pos={pos} reuse={} submissions=16 words={} hits={} allocations={} copied_bytes={} prepare_ns={prepare_ns} record_ns={record_ns} submit_ns={submit_ns} retire_ns={retire_ns} oracle=exact",u32::from(reuse),16*n*16,stats.snapshot_hits,stats.upload_allocs,stats.copied_bytes);
             }
         }
     }
