@@ -25,9 +25,10 @@ jobs:
           cargo test --locked -p victory-gpu --lib shadow:: -- --test-threads=1
           PRC_REPLAY_THIN=1 VICTORY_D3D12_WARP=1 cargo test --locked --release -p victory-gpu --lib prc_guest_geometry_stream_replay -- --ignored --nocapture --test-threads=1 | tee guest.log
           test "$(grep -c 'PRC_GUEST_REPLAY backend=warp mode=thin.*oracle=exact' guest.log)" = 20
-          PRC_HWRT_PAIRED=1 PRC_HWRT_SUSTAINED=1 VICTORY_D3D12_WARP=1 VICTORY_GEOMETRY_ON_CARD=1 VICTORY_GEOMETRY_FENCE_RETIRE=1 cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle -- --ignored --nocapture --test-threads=1 | tee paired.log
-          test "$(grep -c 'PRC_HWRT_PAIRED .*depth=1 slots=4 max_pending=1 .*oracle=exact' paired.log)" = 48
-          test "$(grep -c 'PRC_HWRT_PAIRED .*depth=4 slots=4 max_pending=4 .*oracle=exact' paired.log)" = 48
+          PRC_HWRT_ADAPTIVE=1 PRC_HWRT_SUSTAINED=1 VICTORY_D3D12_WARP=1 VICTORY_GEOMETRY_ON_CARD=1 VICTORY_GEOMETRY_FENCE_RETIRE=1 cargo test --locked --release -p victory-gpu --lib prc_hwrt_remap_indirect_lifecycle -- --ignored --nocapture --test-threads=1 | tee paired.log
+          for depth in 0 1 2 4; do
+            test "$(grep -c "PRC_HWRT_ADAPTIVE .*depth=$depth slots=4 .*oracle=exact" paired.log)" = 16
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
