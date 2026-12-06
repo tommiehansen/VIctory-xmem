@@ -19,6 +19,7 @@ jobs:
         env:
           VICTORY_D3D12_WARP: '1'
           VICTORY_NATIVE_ABI_CACHE: '1'
+          VICTORY_RECORD_RANGES: '1'
         run: |
           set -o pipefail
           cargo test --locked -p victory-gpu --lib native_recording_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee cache.log
