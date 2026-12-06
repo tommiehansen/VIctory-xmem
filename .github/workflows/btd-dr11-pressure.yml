@@ -1,0 +1,67 @@
+name: BTD DR XI scalar pressure
+on:
+  push:
+    branches: ['btd/dr11-aco-pressure-20261206']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [stock, candidate]
+    steps:
+      - run: dnf install -y zstd diffutils coreutils findutils grep git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build exact Mesa and ACO
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa-src
+          test "$(git -C mesa-src rev-parse HEAD)" = fec8830e9c94b1d67f3d8469467d5529fb2978cd
+          mkdir -p pressure-export
+          python3 tools/offline-aco/derive-gfx1200.py mesa-src/src/amd/common/amdgpu_devices.c
+          if [ "${{ matrix.arm }}" = candidate ]; then
+            sed -n '/^diff --git a\/src\/amd\/compiler\/aco_interface.cpp /,$p' patches/mesa.patch > pressure-export/aco.patch
+            test -s pressure-export/aco.patch
+            git -C mesa-src apply --check "$PWD/pressure-export/aco.patch"
+            git -C mesa-src apply "$PWD/pressure-export/aco.patch"
+          fi
+          git -C mesa-src diff > pressure-export/source.diff
+          meson setup mesa-build mesa-src --buildtype debugoptimized -Db_ndebug=false -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=enabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers= -Dtools=drm-shim
+          ninja -C mesa-build -j 2 src/amd/vulkan/libvulkan_radeon.so src/amd/drm-shim/libamdgpu_noop_drm_shim.so
+      - name: Compile pressure workloads
+        shell: bash
+        run: bash tools/offline-aco/run-pressure.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr11-pressure-${{ matrix.arm }}
+          path: pressure-export/
+  compare:
+    runs-on: ubuntu-24.04
+    needs: compile
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dr11-pressure-*
+      - name: Require actual spilling and paired results
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          a=json.loads(pathlib.Path('dr11-pressure-stock/stats.json').read_text())
+          b=json.loads(pathlib.Path('dr11-pressure-candidate/stats.json').read_text())
+          assert a.keys()==b.keys()
+          assert any(int(x['stats']['Spilled SGPRs'])>0 for x in a.values()), 'no spill-positive stock case'
+          assert any(int(x['stats']['Spilled SGPRs'])==0 for x in a.values()), 'no zero-spill stock control'
+          for k in a:
+              assert a[k]['sha256']==b[k]['sha256']
+              print(k, a[k]['stats'], b[k]['stats'], b[k]['placement'])
+          assert any('accepted=1' in x['placement'] for x in b.values()), 'no accepted placement'
+          PY
