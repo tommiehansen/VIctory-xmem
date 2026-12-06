@@ -573,6 +573,31 @@ fn native_texture_recording_retains_one_lease() {
     assert_eq!(c.refs[slot as usize].load(Acquire), refs);
     assert_eq!(native_texture_binding(alias, &mut retained, false), Some(slot));
     assert_eq!(c.refs[slot as usize].load(Acquire), refs);
+    // compare the same recording-local lifetime under cold, mixed and warm loads
+    for workload in 0..3 {
+        for pair in 0..8 {
+            let mut timings = [0.0f64; 2];
+            for mode in [pair % 2, 1 - pair % 2] {
+                let mut local = HashMap::new();
+                let reuse = mode == 1;
+                for _ in 0..32 {
+                    assert_eq!(native_texture_binding(alias, &mut local, reuse), Some(slot));
+                }
+                let started = std::time::Instant::now();
+                for i in 0..2048 {
+                    if workload == 0 || (workload == 1 && i % 4 == 0) {
+                        local.clear();
+                    }
+                    assert_eq!(std::hint::black_box(native_texture_binding(alias, &mut local, reuse)), Some(slot));
+                }
+                timings[mode] = started.elapsed().as_nanos() as f64 / 2048.0;
+                assert_eq!(local.len(), 1);
+                drop(local);
+                assert_eq!(c.refs[slot as usize].load(Acquire), refs);
+            }
+            println!("PRC_TEXTURE_LEASE workload={workload} pair={pair} baseline_ns={:.2} candidate_ns={:.2}", timings[0], timings[1]);
+        }
+    }
     let words = read_native_record(alias).unwrap();
     let mut changed = words;
     changed[3] |= BUFFER;
