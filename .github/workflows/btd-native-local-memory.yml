@@ -1,0 +1,15 @@
+name: GPU-local CPU-only SRV versions
+on:
+  push:
+    branches: [btd/dr12-local-memory-20261206]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --lib native_local_dirty_spans_are_exact_and_coalesced -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib native_snapshot_requires_exact_full_record -- --nocapture

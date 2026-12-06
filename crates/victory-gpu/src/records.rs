@@ -459,6 +459,13 @@ pub(crate) struct NativeRawPrepared {
     buffer: ID3D12Resource,
     offset: u64,
     len: u32,
+    local: Option<std::sync::Arc<crate::shadow::NativeLocal>>,
+}
+
+impl NativeRawPrepared {
+    pub(crate) fn schedule(&self, list: &crate::host::HostList) {
+        if let Some(local) = &self.local { local.schedule(list); }
+    }
 }
 
 fn read_native_record(handle: u64) -> Option<[u32; 8]> {
@@ -502,12 +509,21 @@ pub(crate) fn native_raw_snapshot(handle: u64) -> Option<NativeRawPrepared> {
     let view = crate::descriptor::view_of(words[1], words[2])?;
     if !matches!(&view, View::Placed(false, resource, _) if resource[0] == 1) { return None; }
     let (start, len) = crate::descriptor::host::buffer_range(&view)?;
-    let (start, len) = native_record_range(words, start, len)?;
-    let (buffer, offset) = crate::um::mirror_at(start, u64::from(len))?;
+    let uncovered = words[3] & UNCOVERED != 0;
+    let mut range_words = words;
+    range_words[3] &= !UNCOVERED;
+    let (start, len) = native_record_range(range_words, start, len)?;
+    let (buffer, offset, local) = if uncovered {
+        let local = crate::shadow::native_local(start,u64::from(len))?;
+        (local.shadow.buffer.clone(), 0, Some(local))
+    } else {
+        let (buffer,offset) = crate::um::mirror_at(start,u64::from(len))?;
+        (buffer,offset,None)
+    };
     if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
         || read_native_record(handle)? != words
     { return None; }
-    Some(NativeRawPrepared { handle, words, view, buffer, offset, len })
+    Some(NativeRawPrepared { handle, words, view, buffer, offset, len, local })
 }
 
 #[cfg(test)]

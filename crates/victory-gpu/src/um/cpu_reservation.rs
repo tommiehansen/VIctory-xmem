@@ -58,6 +58,16 @@ pub(crate) fn cpu_ask(at: u64, len: u64, site: &'static str) -> bool {
     found
 }
 
+/// Entire range, not merely an overlap with a CPU-only reservation.
+pub(crate) fn cpu_only_span(at: u64, len: u64) -> bool {
+    let Some(end) = at.checked_add(len) else { return false; };
+    if len == 0 || at < SPACE.0 as u64 || end > SPACE.1 as u64 { return false; }
+    let Some(um) = get() else { return false; };
+    let state = um.state();
+    state.cpu_spans.range(..=at as usize).next_back().is_some_and(|(&base,&size)|
+        base.saturating_add(size) as u64 >= end)
+}
+
 pub(crate) fn cpu_pointer(at: u64, len: u64, site: &'static str) {
     if !cpu_ask(at, len, site) {
         return;

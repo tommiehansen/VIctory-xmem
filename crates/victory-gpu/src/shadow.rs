@@ -1854,6 +1854,109 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// Private, read-only resource versions for CPU-only copied descriptors.
+    /// Each recording owns its own version; aliased guest addresses never
+    /// share a mutable device-local allocation across recordings.
+pub(crate) struct NativeLocal {
+    pub(crate) shadow: Arc<Shadow>,
+    scratch: Mutex<(bool, Vec<u8>)>,
+    reserved: u64,
+}
+
+static NATIVE_LOCAL_RESERVED: AtomicU64 = AtomicU64::new(0);
+static NATIVE_LOCAL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+impl Drop for NativeLocal {
+    fn drop(&mut self) {
+        NATIVE_LOCAL_RESERVED.fetch_sub(self.reserved, Ordering::Relaxed);
+    }
+}
+
+/// A comparison uses exact bytes, not a possibly incomplete alias journal.
+/// Upload only changed 256-byte spans, coalescing adjacent spans.
+fn native_local_dirty(now: &[u8], old: &[u8], initialized: bool) -> Vec<(usize, usize)> {
+    assert_eq!(now.len(), old.len());
+    let mut runs: Vec<(usize,usize)> = Vec::new();
+    for at in (0..now.len()).step_by(256) {
+        let end = (at+256).min(now.len());
+        if initialized && now[at..end] == old[at..end] { continue; }
+        if let Some(last) = runs.last_mut().filter(|last| last.1 == at) {
+            last.1 = end;
+        } else { runs.push((at,end)); }
+    }
+    runs
+}
+
+impl NativeLocal {
+    pub(crate) fn schedule(self: &Arc<Self>, list: &HostList) {
+        let own = self.clone();
+        let (start,len) = own.shadow.span();
+        // Preserve the baseline copied-record read's place in deferred
+        // CPU preparation, rather than hoisting it into refresh_front.
+        list.defer_host_read(start as usize, len as usize, move || {
+            let mut state = own.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let (initialized, bytes) = &mut *state;
+            crate::host::read_there(start as *const u8, bytes);
+            // The CPU side is private to this recording/version. card_before
+            // captures changed bytes into submission-owned send storage.
+            let old = unsafe { std::slice::from_raw_parts_mut(own.shadow.data, bytes.len()) };
+            let runs = native_local_dirty(bytes, old, *initialized);
+            let mut sent = 0u64;
+            for &(a,b) in &runs {
+                old[a..b].copy_from_slice(&bytes[a..b]);
+                own.shadow.card_changed(a,b);
+                sent += (b-a) as u64;
+            }
+            *initialized = true;
+            NATIVE_LOCAL_STATS[1].fetch_add(len, Ordering::Relaxed);
+            NATIVE_LOCAL_STATS[2].fetch_add(sent, Ordering::Relaxed);
+            NATIVE_LOCAL_STATS[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        });
+    }
+}
+
+/// Strict first family: the ordinary path would copy a CPU-only SRV into
+/// the aside ring. No direct GPU-visible title memory, UAVs, or unbounded
+/// views. Use the existing budgeted device-local allocator and send path.
+pub(crate) fn native_local(start: u64, len: u64) -> Option<Arc<NativeLocal>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_LOCAL_SRV").as_deref()==Ok("1"))
+        || len == 0 || len > 64<<10 || len % 4 != 0
+        || (len >= 16<<10 && len % 256 != 0)
+        || !crate::um::cpu_only_span(start,len) || crate::um::covers(start,len)
+    { return None; }
+    let size = len.next_multiple_of(64<<10);
+    // Hard cap on this experiment, in addition to the existing global
+    // two-sided allocation and live adapter budget checks.
+    reserve_card(&NATIVE_LOCAL_RESERVED,size,64<<20,|| {
+        let [budget,used,..] = host()?.video_memory()?;
+        if used.checked_add(size)? >= budget/100*95 { return None; }
+        let shadow = two_sided(start,len,false)?;
+        if !shadow.card.as_ref().is_some_and(|c| c.on_card) { return None; }
+        // Initialize mapped memory before comparing even the first version.
+        unsafe { std::ptr::write_bytes(shadow.data,0,len as usize); }
+        NATIVE_LOCAL_STATS[0].fetch_add(1,Ordering::Relaxed);
+        Some(Arc::new(NativeLocal {shadow,scratch:Mutex::new((false,vec![0;len as usize])),reserved:size}))
+    })
+}
+
+#[cfg(test)]
+mod native_local_tests {
+    use super::*;
+    #[test]
+    fn native_local_dirty_spans_are_exact_and_coalesced() {
+        let old = vec![0u8; 1028];
+        let mut now = old.clone();
+        assert_eq!(native_local_dirty(&now,&old,false),[(0,1028)]);
+        assert!(native_local_dirty(&now,&old,true).is_empty());
+        now[255]=1; now[256]=2; now[1027]=3;
+        assert_eq!(native_local_dirty(&now,&old,true),[(0,512),(1024,1028)]);
+        let mut copied=old.clone();
+        for (a,b) in native_local_dirty(&now,&old,true) { copied[a..b].copy_from_slice(&now[a..b]); }
+        assert_eq!(copied,now);
+    }
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> =
     std::sync::RwLock::new(BTreeMap::new());

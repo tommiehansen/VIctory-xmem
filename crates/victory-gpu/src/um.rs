@@ -13,7 +13,7 @@ mod cpu_reservation;
 pub mod lazy;
 pub(crate) mod residency;
 pub use residency::window_on_card;
-pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
+pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer, cpu_only_span};
 
 const K64: usize = 64 << 10;
 
