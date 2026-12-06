@@ -14,8 +14,8 @@ type Key = (u64, u32, bool);
 
 struct Entry<T> {
     value: T,
-    charge: u64,
-    group: Option<NonZeroU64>,
+    // Low bit distinguishes a shared block identity from a dedicated charge.
+    allocation: u64,
     used: AtomicU64,
     serial: u64,
 }
@@ -50,21 +50,19 @@ impl Groups {
     }
 
     #[inline]
-    fn release(&mut self,id:u64,charge:u64)->u64 {
+    fn release(&mut self,id:u64)->u64 {
         if let Some((key,old,count))=&mut self.last {
             if *key==id {
-                debug_assert_eq!(*old,charge);
                 *count-=1;
-                if *count==0 {self.last=None;return charge;}
+                if *count==0 {let charge=*old;self.last=None;return charge;}
                 return 0;
             }
         }
         use std::collections::hash_map::Entry;
         let Entry::Occupied(mut e)=self.rest.entry(id) else {panic!("owned block")};
         let (old,count)=e.get_mut();
-        debug_assert_eq!(*old,charge);
         *count-=1;
-        if *count==0 {e.remove();charge}else{0}
+        if *count==0 {let charge=*old;e.remove();charge}else{0}
     }
 
     #[cfg(test)]
@@ -91,6 +89,31 @@ impl Probation {
             *slot=Some((key,serial)); false
         }
     }
+}
+
+// Most removals are a single replacement or pressure bypass. Preserve
+// drop-outside-lock semantics without allocating a temporary Vec for one.
+pub(super) struct Removed<T> {
+    first:Option<T>,
+    rest:Vec<T>,
+}
+impl<T> Removed<T> {
+    fn new()->Self {Self {first:None,rest:Vec::new()}}
+    fn push(&mut self,value:T) {
+        if self.first.is_none() {self.first=Some(value);} else {self.rest.push(value);}
+    }
+    #[cfg(test)]
+    fn is_empty(&self)->bool {self.first.is_none()}
+}
+#[cfg(test)]
+impl<T:std::fmt::Debug> std::fmt::Debug for Removed<T> {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_list().entries(self.first.iter().chain(&self.rest)).finish()
+    }
+}
+#[cfg(test)]
+impl<T:PartialEq> PartialEq<Vec<T>> for Removed<T> {
+    fn eq(&self,other:&Vec<T>)->bool {self.first.iter().chain(&self.rest).eq(other.iter())}
 }
 
 pub(super) struct Stats {
@@ -188,16 +211,17 @@ impl<T> MeshletCache<T> {
         }
     }
 
-    pub(super) fn insert_packed(&mut self, key: Key, value: T, group: Option<u64>, charge: u64) -> Vec<T> {
+    pub(super) fn insert_packed(&mut self, key: Key, value: T, group: Option<u64>, charge: u64) -> Removed<T> {
         let group = group.map(|g| NonZeroU64::new(g).expect("nonzero committed GPU address"));
         self.insert_inner(key, value, group, charge, (self.misses >> self.epoch_shift) + 1)
     }
 
     fn release_charge(groups: &mut Groups, bytes: &mut u64, entry: &Entry<T>) {
-        *bytes-=if let Some(group)=entry.group {groups.release(group.get(),entry.charge)} else {entry.charge};
+        let allocation=entry.allocation;
+        *bytes-=if allocation&1!=0 {groups.release(allocation>>1)} else {allocation>>1};
     }
 
-    fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
+    fn remove(&mut self, key: &Key, dropped: &mut Removed<T>) -> bool {
         let Some(entry) = self.map.remove_inline(key) else { return false };
         let entry = *entry;
         self.entries -= 1;
@@ -209,11 +233,11 @@ impl<T> MeshletCache<T> {
     // Evict the least recently used entries in a batch rather than sorting
     // on every miss once the budget fills. Never invalidate a list's lease.
     #[cfg(test)]
-    pub(super) fn insert(&mut self, key: Key, value: T, charge: u64, now: u64) -> Vec<T> {
+    pub(super) fn insert(&mut self, key: Key, value: T, charge: u64, now: u64) -> Removed<T> {
         self.insert_inner(key, value, None, charge, now)
     }
 
-    pub(super) fn insert_shared(&mut self, key: Key, value: T, group: u64, charge: u64, now: u64) -> Vec<T> {
+    pub(super) fn insert_shared(&mut self, key: Key, value: T, group: u64, charge: u64, now: u64) -> Removed<T> {
         self.insert_inner(key, value, Some(NonZeroU64::new(group).expect("nonzero committed GPU address")), charge, now)
     }
 
@@ -231,7 +255,7 @@ impl<T> MeshletCache<T> {
     }
 
     #[cold]
-    fn evict_packed(&mut self, target: u64, dropped: &mut Vec<T>) {
+    fn evict_packed(&mut self, target: u64, dropped: &mut Removed<T>) {
         if self.eviction.is_none() { self.rebuild_eviction(); }
         let mut queue = self.eviction.take().expect("pressure queue");
         let epoch = (self.misses >> self.epoch_shift) + 1;
@@ -258,9 +282,9 @@ impl<T> MeshletCache<T> {
         self.eviction=Some(queue);
     }
 
-    fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Vec<T> {
+    fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Removed<T> {
         self.misses += 1;
-        let mut dropped = Vec::new();
+        let mut dropped = Removed::new();
         if charge == 0 || charge > self.budget {
             self.remove(&key, &mut dropped);
             self.oversized += 1;
@@ -333,7 +357,8 @@ impl<T> MeshletCache<T> {
         debug_assert!(self.bytes <= self.budget - added);
         self.bytes += added;
         let serial = self.misses;
-        if let Some(old) = self.map.insert_inline(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now), serial })) {
+        let allocation=if let Some(group)=group {group.get().checked_mul(2).expect("block identity")|1} else {charge.checked_mul(2).expect("budget charge")};
+        if let Some(old) = self.map.insert_inline(key, Box::new(Entry { value, allocation, used: AtomicU64::new(now), serial })) {
             let old = *old;
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
             dropped.push(old.value);
@@ -364,13 +389,13 @@ impl<T> MeshletCache<T> {
         }
     }
 
-    pub(super) fn trim_idle(&mut self, now: u64) -> Vec<T> {
-        if now.saturating_sub(self.last_sweep) < SWEEP_MS { return Vec::new(); }
+    pub(super) fn trim_idle(&mut self, now: u64) -> Removed<T> {
+        if now.saturating_sub(self.last_sweep) < SWEEP_MS { return Removed::new(); }
         self.last_sweep = now;
         let keys: Vec<_> = self.map.iter().filter_map(|(key, entry)| {
             (now.saturating_sub(entry.used.load(Ordering::Relaxed)) >= IDLE_MS).then_some(*key)
         }).collect();
-        let mut dropped = Vec::new();
+        let mut dropped = Removed::new();
         for key in keys {
             if self.remove(&key, &mut dropped) { self.expired += 1; }
         }

@@ -20,6 +20,7 @@ pub(super) fn stats() -> Stats {
 }
 
 pub(super) struct MeshletBlock {
+    id: u64,
     pub buffer: ID3D12Resource,
     pub gpu_va: u64,
     pub charge: u64,
@@ -58,10 +59,11 @@ impl Writer {
             return Err(windows::core::Error::empty());
         }
         let charge = capacity.next_multiple_of(BLOCK);
-        MADE.fetch_add(1, Ordering::Relaxed);
+        let id=MADE.fetch_add(1, Ordering::Relaxed)+1;
+        assert!(id<=u64::MAX>>1,"meshlet block identity exhausted");
         LIVE.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(charge, Ordering::Relaxed);
-        Ok(Self { block: Arc::new(MeshletBlock { buffer, gpu_va, charge }), ptr: ptr as usize, capacity, used: 0 })
+        Ok(Self { block: Arc::new(MeshletBlock { id, buffer, gpu_va, charge }), ptr: ptr as usize, capacity, used: 0 })
     }
 
     fn append(&mut self, bytes: &[u8], width: u64) -> Option<(Arc<MeshletBlock>, u64)> {
@@ -110,7 +112,7 @@ impl MeshletUpload {
     }
 
     pub(super) fn cache_charge(&self)->(Option<u64>,u64) {
-        (self.block.as_ref().map(|b|b.gpu_va),self.charge)
+        (self.block.as_ref().map(|b|b.id),self.charge)
     }
 
     #[cfg(test)]
