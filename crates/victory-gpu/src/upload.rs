@@ -60,12 +60,8 @@ pub(crate) fn pin(address: usize, len: usize) -> Vec<Arc<Generation>> {
     for arena in arenas.iter().filter(|a| a.at < end && address < a.at + a.taken.len()*BLOCK) {
         for (_, generation) in arena.generations.range(..end) {
             if let Some(g) = generation.upgrade() {
-                if address < g.at.saturating_add(g.len.max(1)) {
-                    out.push(g);
-                } else {
-                    // Drop outside the arena lock: it may be the last owner.
-                    out.push(g);
-                }
+                // Drop outside the arena lock: it may be the last owner.
+                out.push(g);
             }
         }
     }
@@ -253,6 +249,7 @@ fn semantic_upload_generation_readback() {
     let ptr=owner.start();
     unsafe{ptr.write_bytes(0x43,BLOCK);}
     let shadow=crate::shadow::find(ptr as u64,BLOCK as u64).expect("arena replica");
+    assert!(shadow.semantic_replica(), "actual GPU-local semantic replica required");
     let offset=shadow.offset(ptr as u64);
     let execute=|list:&crate::host::HostList, expected:&[u8]| {
         let (dst,out)=host.shared_buffer(BLOCK as u64).expect("readback");
@@ -265,6 +262,7 @@ fn semantic_upload_generation_readback() {
     list.defer_refresh(&shadow,ptr as usize,BLOCK);
     execute(&list,&vec![0x43;BLOCK]);
     drop(list);
+    let _=crate::shadow::card_stats();
     unsafe{ptr.add(17).write(0x99);ptr.add(4097).write(0x22);}
     let mut expected=vec![0x43;BLOCK];expected[17]=0x99;expected[4097]=0x22;
     let list=host.new_list().expect("second reader");
@@ -273,10 +271,13 @@ fn semantic_upload_generation_readback() {
     let mut other=Upload::new(BLOCK).expect("other allocation");
     assert_ne!(other.start(),ptr,"recorded reader owns generation");
     execute(&list,&expected);
+    let [bytes,ranges,..]=crate::shadow::card_stats();
+    assert_eq!(bytes,2,"only changed bytes should be uploaded");
+    assert_eq!(ranges,2);
     drop(list);
     drop(other);
     let mut next=Upload::new(BLOCK).expect("recycled generation");
     assert_eq!(next.start(),ptr);
     assert_eq!(unsafe{std::slice::from_raw_parts(next.start(),BLOCK)},vec![0;BLOCK]);
-    println!("SEMANTIC_UPLOAD_EXACT readback={} generation_reused=true",2*BLOCK);
+    println!("SEMANTIC_UPLOAD_EXACT readback={} generation_reused=true delta_bytes={bytes} delta_ranges={ranges}",2*BLOCK);
 }

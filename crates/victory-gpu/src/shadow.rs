@@ -1392,6 +1392,11 @@ impl Shadow {
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn semantic_replica(&self) -> bool {
+        self.semantic_card && self.semantic_read_only.load(Ordering::Acquire)
+    }
+
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);

@@ -5995,6 +5995,8 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        deferred.pin_uploads(src as usize, len);
+        deferred.pin_uploads(dst as usize, len);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -6491,9 +6493,9 @@ impl HostList {
         len: usize,
         work: impl Fn() + Send + 'static,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::Host(Box::new(work), (from, from + len)));
+        let mut deferred = self.deferred();
+        deferred.pin_uploads(from, len);
+        deferred.copies.push(Step::Host(Box::new(work), (from, from + len)));
     }
 
     /// A copy or resolve this list records writes subresource `sub` (`None`:
