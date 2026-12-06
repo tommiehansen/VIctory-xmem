@@ -4,7 +4,8 @@
 use super::freed::{AddressMap, Spans};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) const BUDGET: u64 = 512 << 20;
+// Diagnostic control: preserve the original unbounded cache policy.
+pub(super) const BUDGET: u64 = u64::MAX;
 const IDLE_MS: u64 = 30_000;
 const SWEEP_MS: u64 = 5_000;
 type Key = (u64, u32, bool);
@@ -108,7 +109,7 @@ impl<T> MeshletCache<T> {
     }
 
     pub(super) fn trim_idle(&mut self, now: u64) -> Vec<T> {
-        if now.saturating_sub(self.last_sweep) < SWEEP_MS { return Vec::new(); }
+        if self.budget == u64::MAX || now.saturating_sub(self.last_sweep) < SWEEP_MS { return Vec::new(); }
         self.last_sweep = now;
         let keys: Vec<_> = self.map.iter().filter_map(|(key, entry)| {
             (now.saturating_sub(entry.used.load(Ordering::Relaxed)) >= IDLE_MS).then_some(*key)
