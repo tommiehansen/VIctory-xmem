@@ -964,3 +964,9 @@ Dedicated HWRT developer now owns the entire HWRT stack, not just #658: all rela
 
 ## Dedicated HWRT owner — upstream #713/#714
 See [HWRT-ISSUE-658.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md) for all detailed evidence. Seven original author HWRT PRs plus #713/#714 now solely owned by dedicated HWRT developer. #713 draft, cache replay CI47709696769 showed modeled peak 1536→347.5MiB but streaming bookkeeping +76.29%, extra misses +15.38%; Windows integrated and telemetry control passed. #714 lean explicit free metadata correction draft CI47709635857 pending. Reporter notified in #658. TL read-only coordination; PRC/BTD no HWRT work.
+
+
+## DR XIV — TL 4224917, PRC 50/40/10
+- Exclusive HWRT ownership honored; no HWRT, DR XV, #313, #710/#712 changes or requalification. PR-FORMAT.md read; no audit repetition.
+- Upload singleton candidate 3c6fd35844983977470dc5cc598c9819327263bd moves first-upload state into existing Deferred guard, removes separate atomics; still requires singleton/batch timing and lifetime gate. Root command 0fa1effaa0484324d54c3b5e968bbefda3efebfa checks next opcode first and uses two contiguous opcode intervals. CI [[[47710044046,"in_progress",null]],[[47710048708,"in_progress",null]]]. Neither regression is claimed eliminated before measured qualification.
+- Snapshot fragmented-copy correction was blocked by connector safety-status check; no verified commit. Direct texture/readback source hunks do not match upstream without placement prerequisites. Direct Shadow Fill and Card Span need test/context reconciliation; no implicit import of BTD/AMD UM stack. Remaining ABI candidates not yet isolated. No upstream merges/force push.
