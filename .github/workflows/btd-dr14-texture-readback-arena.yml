@@ -1,0 +1,31 @@
+name: DR XIV shared texture readback arena
+on:
+  push:
+    branches: ['btd/dr14-texture-readback-arena-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Exact readback resource identity and offsets
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib texture_readback_arena_exact_offsets -- --ignored --nocapture --test-threads=1 | tee arena.log
+          grep -q DR14_TEXTURE_READBACK_ARENA_EXACT arena.log
+      - name: Production guest upload and interleaved readbacks
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_TEXTURE_FULL_OVERWRITE: '0'
+          VICTORY_TEXTURE_DIRECT_DEST: '0'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib texture_readback_arena_production_exact -- --nocapture --test-threads=1 | tee production.log
+          grep -q DR14_TEXTURE_READBACK_PRODUCTION_EXACT production.log
+      - run: cargo test --locked -p victory-gpu --lib direct_readback_ -- --nocapture --test-threads=1

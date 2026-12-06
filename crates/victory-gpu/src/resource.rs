@@ -4459,23 +4459,29 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn buffer_data_reaches_the_host_texture() {
-        texture_copy_chain_exact(false, false);
+        texture_copy_chain_exact(false, false, false);
     }
 
     #[cfg(windows)]
     #[test]
     fn full_texture_overwrite_chain_exact() {
-        texture_copy_chain_exact(true, false);
+        texture_copy_chain_exact(true, false, false);
     }
 
     #[cfg(windows)]
     #[test]
     fn texture_upload_arena_production_exact() {
-        texture_copy_chain_exact(false, true);
+        texture_copy_chain_exact(false, true, false);
     }
 
     #[cfg(windows)]
-    fn texture_copy_chain_exact(chain: bool, repeat: bool) {
+    #[test]
+    fn texture_readback_arena_production_exact() {
+        texture_copy_chain_exact(false, true, true);
+    }
+
+    #[cfg(windows)]
+    fn texture_copy_chain_exact(chain: bool, repeat: bool, land: bool) {
         use windows::Win32::Graphics::Direct3D12::*;
         let enabled = std::env::var("VICTORY_TEXTURE_FULL_OVERWRITE").as_deref() == Ok("1");
         let Some(host) = crate::host::host() else {
@@ -4487,6 +4493,7 @@ mod tests {
         let iid = &RESOURCE_IIDS[0];
         const COPY_DEST: u32 = 0x400;
         let (mut image, mut source, mut final_image) = (null, null, null);
+        let mut guest_back = null;
         let rgba = texture(4, 4, 28, 1);
         assert_eq!(
             create_committed(
@@ -4514,6 +4521,12 @@ mod tests {
             ),
             S_OK
         );
+        if land {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &buffer(2048),
+                0, null.cast(), iid, &mut guest_back), S_OK);
+            let (at, _) = buffer_bytes(guest_back).unwrap();
+            unsafe { std::ptr::write_bytes(at, 0xcd, 2048) };
+        }
         if chain {
             assert_eq!(create_committed(null, &PROPERTIES, 0, &rgba,
                 COPY_DEST, null.cast(), iid, &mut final_image), S_OK);
@@ -4585,10 +4598,19 @@ mod tests {
         type Copy =
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+        if land {
+            let out = Location { resource: guest_back, kind: 1, footprint: rows };
+            slot::<Copy>(list, 0x80)(list, &out, 0, 0, 0, &to, null.cast());
+        }
         if repeat {
             let from_again = Location { resource: source, kind: 1,
                 footprint: PlacedFootprint { offset: 1024, ..rows } };
             slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_again, null.cast());
+            if land {
+                let out = Location { resource: guest_back, kind: 1,
+                    footprint: PlacedFootprint { offset: 1024, ..rows } };
+                slot::<Copy>(list, 0x80)(list, &out, 0, 0, 0, &to, null.cast());
+            }
         }
         if chain {
             let target = Location { resource: final_image, kind: 0, footprint: to.footprint };
@@ -4608,6 +4630,16 @@ mod tests {
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
         // Observe the state after the queued guest submission, not before it.
         crate::queue::before_sync();
+        if land {
+            let (at, _) = buffer_bytes(guest_back).unwrap();
+            let landed = unsafe { std::slice::from_raw_parts(at, 2048) };
+            for i in 0..8 {
+                let start = i * 256;
+                assert_eq!(&landed[start..start+16], &bytes[start..start+16], "landed row {i}");
+                assert!(landed[start+16..start+256].iter().all(|&b| b==0xcd), "pitch padding {i}");
+            }
+            println!("DR14_TEXTURE_READBACK_PRODUCTION_EXACT readbacks=2 rows=8");
+        }
 
         let image = if chain { final_image } else { image };
         // Read the host texture back into a readback buffer.

@@ -1418,13 +1418,13 @@ fn read_back(
     if source_box.is_null()&&list.texture_to_placed(data as usize,bytes,texture,src_sub,&dst.footprint){
         return Ok(());
     }
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let (buffer, offset) = list.texture_readback(host, size).ok_or("no read-back buffer")?;
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     from.footprint.offset = u64::from(src_sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
-    to.footprint = footprint;
+    to.footprint = crate::resource::PlacedFootprint { offset, ..footprint };
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
@@ -1446,7 +1446,7 @@ fn read_back(
             host_box,
         )
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, offset as usize, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
 
