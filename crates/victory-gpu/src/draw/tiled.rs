@@ -88,7 +88,7 @@ impl State {
         }
         let roots = self.roots_ref(compute);
         let rooted = |slot: u8| match roots.get(usize::from(slot)) {
-            Some(&Root::View(address)) => Some(address),
+            Some(&Root::View(address, _)) => Some(address),
             _ => None,
         };
         for stage in &p.stages {

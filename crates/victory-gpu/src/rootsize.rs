@@ -105,7 +105,7 @@ pub(crate) fn bound(compute: bool, address: u64) -> u64 {
     size
 }
 
-/// The bytes to bring up to date for a root view with the engine's `size`
+/// Retain legacy refresh and count the potential narrowed extent for a root view with `size`
 /// (0: none) where `left` bytes of its copy lie from its address on.
 pub(crate) fn refresh_len(size: u64, left: u64) -> u64 {
     // An address match is not a resource-generation or slot identity proof.
@@ -225,7 +225,7 @@ mod tests {
     fn the_line_gives_per_frame_counts() {
         let text = line(300, 3000, 2700, 300, 300 * 2_000_000, 300 * 40_000_000);
         assert!(text.contains("10 setter calls, 9 root view binds with a size, 1 without"), "{text}");
-        assert!(text.contains("2.0 MB brought up to date by size where all to the copy's end would be 40.0 MB"), "{text}");
+        assert!(text.contains("2.0 MB proposed by size where all to the copy's end would be 40.0 MB"), "{text}");
         assert!(line(0, 0, 0, 0, 0, 0).contains("0 setter calls"));
     }
 }

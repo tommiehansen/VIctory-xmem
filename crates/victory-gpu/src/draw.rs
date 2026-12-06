@@ -3111,8 +3111,8 @@ impl State {
                 (index, shadow)
             }
         };
-        // Only use a size carried by an exact engine SRV bind; otherwise
-        // refresh the entire original range. Keep the descriptor extent unchanged.
+        // Record engine size hints without shrinking refresh until their
+        // context and generation are proved. Keep the descriptor extent unchanged.
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, crate::rootsize::refresh_len(size, s.left(*a)));
         }

@@ -178,10 +178,12 @@ impl Registry {
     pub fn lock_close(&mut self, lock: usize, object: usize, span: Span) {
         let Some(window) = self.locks.remove(&lock) else {
             self.invalidate(span);
+            if let Some(key) = self.key(object) { self.make_legacy(key); }
             return;
         };
         let Some(key) = self.key(window.object) else {
             self.invalidate(span);
+            if let Some(key) = self.key(object) { self.make_legacy(key); }
             return;
         };
         let a = self.allocations[&key];
@@ -191,6 +193,7 @@ impl Registry {
             || !a.eligible || a.open_writes != 1 {
             self.make_legacy(key);
             self.invalidate(span);
+            if let Some(other) = self.key(object) { self.make_legacy(other); }
             return;
         }
         let generation = self.next();
@@ -333,6 +336,15 @@ mod tests {
         let fresh = r.allocate(1, first.span, true, true).unwrap();
         r.lock_close(5, 1, first.span);
         assert!(!r.current(fresh));
+        assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+    }
+
+    #[test]
+    fn unknown_unlock_with_wrong_span_invalidates_named_object() {
+        let mut r = Registry::default();
+        let old = r.allocate(1, s(100, 100), true, true).unwrap();
+        r.lock_close(77, 1, s(900, 10));
+        assert!(!r.current(old));
         assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
     }
 
