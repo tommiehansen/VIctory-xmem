@@ -324,6 +324,13 @@ impl Graphics {
 
     // Reference heap_buffer selection, conservatively restricted to the
     // exact contiguous reservation and known, page-aligned GPU ownership.
+    pub(crate) fn initial_outer(&self,span:Span)->Option<Span>{
+        let (a,b)=intersection(&self.parts,span.start(),span.end())?;
+        if a>span.start() || b<span.end(){return None;}
+        let outer=Span::new(a,b-a)?;
+        self.initial_candidate(outer).then_some(outer)
+    }
+
     pub(crate) fn initial_candidate(&self,span:Span)->bool {
         self.proof.is_none() && !self.poisoned && span.len()<=MAX_PENDING
             && self.parts.iter().any(|&(a,b)|a==span.start() && b==span.end())

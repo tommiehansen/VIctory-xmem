@@ -254,6 +254,20 @@ pub(crate) fn piece_view(address:u64,len:usize)->Option<crate::semantic_pieces::
 }
 
 #[cfg(windows)]
+pub(crate) fn piece_tail(address:u64)->Option<crate::semantic_pieces::native::View>{
+    if !piece_overlaps(address,1){return None;}
+    read_registry(|r|r.piece_tail(address)).flatten()
+}
+
+/// The CPU must never dereference a reserved synthetic GPU address.
+/// Only a current immutable piece provides an exact system range.
+#[cfg(windows)]
+pub(crate) fn piece_readable(address:u64,len:usize)->Option<u64>{
+    if !piece_overlaps(address,len.max(1)){return Some(address);}
+    Some(piece_view(address,len.max(1))?.system as u64)
+}
+
+#[cfg(windows)]
 pub(crate) fn maintain_pieces(host:&crate::host::Host){
     if PIECES_OPEN.load(Ordering::Acquire){with_registry(|r|r.maintain_pieces(host));}
 }
@@ -334,6 +348,11 @@ pub(crate) fn graphics_production()->bool{GRAPHICS_PRODUCTION.load(Ordering::Acq
 #[cfg(windows)]
 pub(crate) fn graphics_candidate(span:Span)->bool{
     graphics_production() && read_registry(|r|r.graphics.initial_candidate(span)).unwrap_or(false)
+}
+#[cfg(windows)]
+pub(crate) fn graphics_outer(span:Span)->Option<Span>{
+    if !graphics_production(){return None;}
+    read_registry(|r|r.graphics.initial_outer(span)).flatten()
 }
 #[cfg(windows)]
 pub(crate) fn graphics_legacy(span:Span)->bool{

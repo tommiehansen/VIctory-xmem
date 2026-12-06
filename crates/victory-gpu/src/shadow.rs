@@ -1655,6 +1655,15 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 // and admitted reads do not take this lock.
 static FEED_CREATION:Mutex<()>=Mutex::new(());
 
+fn first_feed(address:u64,len:u64)->Option<Arc<Shadow>>{
+    let ask=crate::semantic_memory::Span::new(address as usize,usize::try_from(len.max(1)).ok()?)?;
+    let span=crate::semantic_observer::graphics_outer(ask)?;
+    let start=span.start() as u64;let end=span.end() as u64;
+    let registered=buffers_read().range((start,0)..=(start,usize::MAX)).any(|(_,e)|e.end==end && e.shadow.is_none());
+    if !registered{return None;}
+    crate::host::semantic_feed::try_admit(span)
+}
+
 fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if crate::semantic_observer::piece_overlaps(address,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
     if let Some(replica)=crate::host::semantic_feed::lookup(address,len) { return Some(replica); }
@@ -1666,16 +1675,7 @@ fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
         .then(||FEED_CREATION.lock().unwrap_or_else(|e|e.into_inner()));
     if _feed.is_some(){
         if let Some(replica)=crate::host::semantic_feed::lookup(address,len){return Some(replica);}
-        let candidate={
-            let map=buffers_read();
-            // reference heap_buffer: largest enclosing registered buffer
-            map.range(..=(address,usize::MAX)).filter(|(_,e)|e.end>=end)
-                .filter_map(|(k,e)|crate::semantic_memory::Span::new(k.0 as usize,(e.end-k.0) as usize))
-                .find(|&span|crate::semantic_observer::graphics_candidate(span))
-        };
-        if let Some(span)=candidate {
-            if let Some(replica)=crate::host::semantic_feed::try_admit(span){return Some(replica);}
-        }
+        if let Some(replica)=first_feed(address,len){return Some(replica);}
     }
     {
         let map = buffers_read();
@@ -1856,7 +1856,10 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(replica)=crate::host::semantic_feed::lookup(start,len) { return Some(replica); }
     let _feed=(crate::semantic_observer::graphics_production() && !crate::host::semantic_feed::admitted())
         .then(||FEED_CREATION.lock().unwrap_or_else(|e|e.into_inner()));
-    if _feed.is_some(){if let Some(replica)=crate::host::semantic_feed::lookup(start,len){return Some(replica);}}
+    if _feed.is_some(){
+        if let Some(replica)=crate::host::semantic_feed::lookup(start,len){return Some(replica);}
+        if let Some(replica)=first_feed(start,len){return Some(replica);}
+    }
     two_sided(start, len, true)
 }
 

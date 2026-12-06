@@ -435,6 +435,11 @@ pub(crate) mod native {
         pub(crate) fn revoke_object(&mut self,object:usize)->usize {self.book.revoke_object(object)}
         pub(crate) fn holds(&self,address:u64,len:usize)->bool {self.book.holds(address,len)}
         pub(crate) fn overlaps(&self,address:u64,len:usize)->bool {self.book.overlaps(address,len)}
+        pub(crate) fn tail(&self,registry:&Registry,address:u64)->Option<View>{
+            let piece=self.book.lookup_ref(registry,address,1)?;
+            let relative=usize::try_from(address.checked_sub(piece.address)?).ok()?;
+            self.view(registry,address,piece.version.span.len().checked_sub(relative)?)
+        }
         pub(crate) fn view(&self,registry:&Registry,address:u64,len:usize)->Option<View> {
             let piece=self.book.lookup_ref(registry,address,len)?;
             let offset=piece.offset(address,len)?;

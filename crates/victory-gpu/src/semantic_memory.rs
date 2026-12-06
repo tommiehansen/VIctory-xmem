@@ -359,6 +359,11 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn piece_tail(&self,address:u64)->Option<crate::semantic_pieces::native::View>{
+        self.pieces.as_ref()?.tail(self,address)
+    }
+
+    #[cfg(windows)]
     pub(crate) unsafe fn make_mapped_piece(&mut self,host:&crate::host::Host,object:usize)->Option<u64> {
         let version=self.version(object)?;
         // the single registry lock protects the proof and publication;
