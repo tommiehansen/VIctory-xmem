@@ -465,7 +465,19 @@ impl Module {
     /// wave size. Only literals and data from this shader's user buffer
     /// may enter the proof. A bounded walk rejects large expression trees.
     pub(crate) fn uniform_user_address(&self, v: V, user: Option<V>) -> bool {
-        fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize) -> bool {
+        self.uniform_user_value(v, user, false)
+    }
+
+    /// A descriptor index proven identical for all invocations, including
+    /// helper lanes and distinct host waves. No first-lane broadcast is
+    /// introduced; joins with distinct operands or unfinished/loop phis
+    /// are conservatively unknown even if each incoming value is uniform.
+    pub(crate) fn uniform_descriptor_index(&self, v: V, user: Option<V>) -> bool {
+        self.uniform_user_value(v, user, true)
+    }
+
+    fn uniform_user_value(&self, v: V, user: Option<V>, descriptor: bool) -> bool {
+        fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize, descriptor: bool) -> bool {
             if *left == 0 {
                 return false;
             }
@@ -474,13 +486,24 @@ impl Module {
                 V::Const(i) => matches!(m.consts[i as usize].1, Const::Int(_)),
                 V::Inst(i) => match &m.insts[i as usize].op {
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, a, b)
-                    | Op::Cmp(_, a, b) => uniform(m, *a, user, left) && uniform(m, *b, user, left),
+                    | Op::Cmp(_, a, b) => uniform(m, *a, user, left, descriptor) && uniform(m, *b, user, left, descriptor),
+                    Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, a, b) if descriptor =>
+                        uniform(m, *a, user, left, descriptor) && uniform(m, *b, user, left, descriptor),
                     Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, v) => {
-                        uniform(m, *v, user, left)
+                        uniform(m, *v, user, left, descriptor)
                     }
                     Op::Select(c, a, b) => {
-                        uniform(m, *c, user, left) && uniform(m, *a, user, left)
-                            && uniform(m, *b, user, left)
+                        // Identical arms need no proof about EXEC/condition.
+                        (descriptor && a == b || uniform(m, *c, user, left, descriptor))
+                            && uniform(m, *a, user, left, descriptor)
+                            && uniform(m, *b, user, left, descriptor)
+                    }
+                    Op::Phi(incoming) if descriptor => {
+                        let Some(&(first, _)) = incoming.first() else { return false; };
+                        // Never infer uniformity from independently uniform
+                        // but different incoming values. Reject cyclic phis.
+                        incoming.iter().all(|(value, _)| *value == first)
+                            && first != v && uniform(m, first, user, left, descriptor)
                     }
                     Op::Extract(V::Inst(source), _) => {
                         let Op::Call(func, args) = &m.insts[*source as usize].op else {
@@ -495,51 +518,91 @@ impl Module {
                 _ => false,
             }
         }
-        uniform(self, v, user, &mut 32)
+        uniform(self, v, user, &mut if descriptor { 64 } else { 32 }, descriptor)
+    }
+
+    /// Known bit mask and known bit values for the low 32 bits of `v`:
+    /// `(mask, value)` maintains `value & !mask == 0`.
+    fn known_bits(&self, v: V, depth: u8) -> (u32, u32) {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(value) => (u32::MAX, value as u32),
+                _ => (0, 0),
+            },
+            V::Inst(i) if depth > 0 => match self.insts[i as usize].op {
+                Op::Bin(op, a, b) => {
+                    let (ma, va) = self.known_bits(a, depth - 1);
+                    let (mb, vb) = self.known_bits(b, depth - 1);
+                    match op {
+                        Bin::And => {
+                            let zero = (ma & !va) | (mb & !vb);
+                            let one = (ma & va) & (mb & vb);
+                            (zero | one, one)
+                        }
+                        Bin::Or => {
+                            let one = (ma & va) | (mb & vb);
+                            let zero = (ma & !va) & (mb & !vb);
+                            (zero | one, one)
+                        }
+                        Bin::Xor => {
+                            let m = ma & mb;
+                            (m, (va ^ vb) & m)
+                        }
+                        Bin::Shl if mb == u32::MAX && vb < 32 => {
+                            let low_zeros = if vb == 0 { 0 } else { (1u32 << vb) - 1 };
+                            ((ma << vb) | low_zeros, va << vb)
+                        }
+                        Bin::LShr if mb == u32::MAX && vb < 32 => {
+                            let high_zeros = if vb == 0 { 0 } else { !0u32 << (32 - vb) };
+                            ((ma >> vb) | high_zeros, va >> vb)
+                        }
+                        Bin::Add | Bin::Sub => {
+                            let l = (!ma).trailing_zeros().min((!mb).trailing_zeros());
+                            if l == 0 {
+                                (0, 0)
+                            } else {
+                                let m = if l == 32 { u32::MAX } else { (1u32 << l) - 1 };
+                                let v = if op == Bin::Add {
+                                    va.wrapping_add(vb)
+                                } else {
+                                    va.wrapping_sub(vb)
+                                };
+                                (m, v & m)
+                            }
+                        }
+                        Bin::Mul => {
+                            let la = (!ma).trailing_zeros();
+                            let lb = (!mb).trailing_zeros();
+                            let za = (!ma | va).trailing_zeros();
+                            let zb = (!mb | vb).trailing_zeros();
+                            let l = (la + zb).min(lb + za).min(32);
+                            if l == 0 {
+                                (0, 0)
+                            } else {
+                                let m = if l == 32 { u32::MAX } else { (1u32 << l) - 1 };
+                                (m, va.wrapping_mul(vb) & m)
+                            }
+                        }
+                        _ => (0, 0),
+                    }
+                }
+                _ => (0, 0),
+            },
+            _ => (0, 0),
+        }
     }
 
     /// The count and residue of low bits fixed by this i32 expression.
     /// Unknown operations are left unconstrained.
     pub(crate) fn low_bits_of(&self, v: V, depth: u8) -> (u32, u32) {
-        let integer = |v| match v {
-            V::Const(i) => match self.consts[i as usize].1 {
-                Const::Int(value) => Some(value as u32),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(value) = integer(v) {
-            return (32, value);
-        }
-        let V::Inst(i) = v else { return (0, 0) };
-        if depth == 0 {
-            return (0, 0);
-        }
-        let Op::Bin(op, a, b) = self.insts[i as usize].op else {
-            return (0, 0);
-        };
-        let k = if let Some(k) = integer(b) {
-            k
-        } else if op == Bin::Shl {
-            // The console lowering masks a shift count before shifting.
-            // An inline shift is still constant before folding that mask.
-            let (bits, k) = self.low_bits_of(b, depth - 1);
-            if bits != 32 {
-                return (0, 0);
-            }
-            k
+        let (m, val) = self.known_bits(v, depth);
+        let bits = (!m).trailing_zeros();
+        let mask = if bits == 32 {
+            u32::MAX
         } else {
-            return (0, 0);
+            (1u32 << bits) - 1
         };
-        let (bits, low) = self.low_bits_of(a, depth - 1);
-        match op {
-            Bin::And => (bits.max(k.trailing_zeros()), low & k),
-            Bin::Or => (bits.max((!k).trailing_zeros()), low | k),
-            Bin::Add => (bits, low.wrapping_add(k)),
-            Bin::Sub => (bits, low.wrapping_sub(k)),
-            Bin::Shl if k < 32 => ((bits + k).min(32), low << k),
-            _ => (0, 0),
-        }
+        (bits, val & mask)
     }
 
     pub(crate) fn type_of(&self, v: V) -> Ty {
@@ -788,6 +851,34 @@ impl Module {
             });
         }
         live
+    }
+
+    /// Drop unused scalar computations and explicitly identified immutable
+    /// user-data reads. All other calls and memory operations remain roots.
+    pub(crate) fn prune_user_reads(&mut self, reads: &[V]) -> Vec<bool> {
+        let read_ids: std::collections::HashSet<_> = reads.iter().filter_map(|v|
+            if let V::Inst(i) = *v { Some(i) } else { None }).collect();
+        let mut live = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        let root = |i: u32| !read_ids.contains(&i) && !matches!(&self.insts[i as usize].op,
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..));
+        for b in &self.blocks {
+            work.extend(b.body.iter().copied().filter(|&i| root(i)));
+            if let Some(Term::CondBr(V::Inst(i), ..)) = b.term { work.push(i); }
+        }
+        while let Some(i) = work.pop() {
+            if std::mem::replace(&mut live[i as usize], true) { continue; }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(i) = v { work.push(i); }
+            });
+        }
+        for b in &mut self.blocks {
+            b.body.retain(|&i| live[i as usize]);
+            b.phis.retain(|&i| live[i as usize]);
+        }
+        reads.iter().map(|v| match *v {
+            V::Inst(i) => live[i as usize], _ => true,
+        }).collect()
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -1577,6 +1668,35 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_uniformity_requires_identical_join_or_uniform_selection() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let join = m.new_block();
+        let ty = m.int(32);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let lane = m.undef(ty);
+        let bit = m.int(1);
+        let divergent = m.undef(bit);
+        let shifted = m.bin(b, Bin::Shl, one, two);
+        let same = m.select(b, divergent, shifted, shifted);
+        let mixed = m.select(b, divergent, one, two);
+        let phi = m.phi(join, ty);
+        let unequal = m.phi(join, ty);
+        let pending = m.phi(join, ty);
+        let cycle = m.phi(join, ty);
+        m.set_phi(phi, vec![(shifted,b),(shifted,join)]);
+        m.set_phi(unequal, vec![(one,b),(two,join)]);
+        m.set_phi(cycle, vec![(cycle,b),(cycle,join)]);
+        for value in [shifted, same, phi] {
+            assert!(m.uniform_descriptor_index(value,None));
+        }
+        for value in [lane,mixed,unequal,pending,cycle] {
+            assert!(!m.uniform_descriptor_index(value,None));
+        }
+    }
+
+    #[test]
     fn guest_address_congruence_tracks_mask_shift_and_wrapping_offsets() {
         let mut m = Module::default();
         let b = m.new_block();
@@ -1594,6 +1714,65 @@ mod tests {
         let before = m.bin(b, Bin::Sub, aligned, four);
         let (bits, residue) = m.low_bits_of(before, 8);
         assert_eq!((bits, residue & 63), (6, 60));
+    }
+
+    #[test]
+    fn known_bits_tracks_masked_shifts_lshr_xor_mul_and_sums() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let x = m.undef(word);
+        let y = m.undef(word);
+        let k31 = m.i32(31);
+        let k4 = m.i32(4);
+        let k16 = m.i32(16);
+        let k64 = m.i32(64);
+        let mask63 = m.i32(!63);
+        let or4 = m.i32(4);
+
+        // Pattern produced by GFX10 v_lshlrev_b32: sh = And(Const(4), 31)
+        let m31_4 = m.bin(b, Bin::And, k4, k31);
+        let shl_m31 = m.bin(b, Bin::Shl, x, m31_4);
+        assert_eq!(m.low_bits_of(shl_m31, 8), (4, 0));
+
+        // Nested sum of aligned base + shifted index + constant residue
+        let aligned_base = m.bin(b, Bin::And, y, mask63);
+        let sum_with_shift = m.bin(b, Bin::Add, aligned_base, shl_m31);
+        let sum_with_off = m.bin(b, Bin::Add, sum_with_shift, k4);
+        assert_eq!(m.low_bits_of(sum_with_off, 8), (4, 4));
+
+        // Strided multiply (x * 16) + 4
+        let mul16 = m.bin(b, Bin::Mul, x, k16);
+        let mul16_plus4 = m.bin(b, Bin::Add, mul16, k4);
+        assert_eq!(m.low_bits_of(mul16_plus4, 8), (4, 4));
+
+        // ((x & !63) | 4) >> 2 => low 4 bits are 0001 (=1)
+        let base_or4 = m.bin(b, Bin::Or, aligned_base, or4);
+        let k2 = m.i32(2);
+        let lshr2 = m.bin(b, Bin::LShr, base_or4, k2);
+        assert_eq!(m.low_bits_of(lshr2, 8), (4, 1));
+
+        // ((x << 4) ^ k4) + 64 => low 4 bits are 4
+        let xored = m.bin(b, Bin::Xor, shl_m31, k4);
+        let xor_sum = m.bin(b, Bin::Add, xored, k64);
+        assert_eq!(m.low_bits_of(xor_sum, 8), (4, 4));
+
+        // Brute-force soundness check across representative inputs
+        for sx in [0u32, 1, 3, 7, 15, 0x1234_5678, u32::MAX] {
+            for sy in [0u32, 4, 63, 64, 0x8000_003F, u32::MAX] {
+                let eval = [
+                    (sum_with_off, (sy & !63).wrapping_add(sx << 4).wrapping_add(4)),
+                    (mul16_plus4, sx.wrapping_mul(16).wrapping_add(4)),
+                    (lshr2, ((sy & !63) | 4) >> 2),
+                    (xor_sum, ((sx << 4) ^ 4).wrapping_add(64)),
+                ];
+                for (expr, concrete) in eval {
+                    let (bits, res) = m.low_bits_of(expr, 8);
+                    let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+                    assert_eq!(concrete & mask, res, "soundness mismatch");
+                }
+            }
+        }
     }
 
     #[test]

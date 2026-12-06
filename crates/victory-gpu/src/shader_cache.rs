@@ -123,6 +123,7 @@ fn build() -> [u8; 32] {
             "VICTORY_GLASS_DITHER_OFF",
             "VICTORY_GLASS_DIRT_OPACITY",
             "VICTORY_KILL_CONTINUE",
+            "VICTORY_GUEST_WAVE32_FIRSTLANE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -144,13 +145,16 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::records_carry_ranges() {
             bytes.extend_from_slice(b"record ranges carried\0");
         }
+        if std::env::var_os("VICTORY_LATE_FIXED_DESCRIPTOR").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"late fixed raw SRV descriptor placement v3\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"bounded guest global load clusters v3");
+            bytes.extend_from_slice(b"bounded guest global load clusters v6 vector smem-wide-only");
         }
         if victory_shader::emit::reuse_guest_pages() {
             bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");

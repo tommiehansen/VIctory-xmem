@@ -304,9 +304,18 @@ pub(crate) fn builder_bounds() -> bool {
 /// Select uniform guest descriptors only when the scalar address is proven
 /// dispatch-uniform. The host translation cache keys on this experiment.
 pub fn uniform_guest_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNIFORM_GUEST_LOADS.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
-    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_UNIFORM_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
@@ -617,6 +626,20 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
     c[4..12].copy_from_slice(&h.to_le_bytes());
     c[12..20].copy_from_slice(&(!h).to_le_bytes());
     Ok(c)
+}
+
+pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
+/// A pinned canonical texture slot, retaining the ordinary texture refresh path.
+pub const USER_NATIVE_TEXTURE_SRV: u32 = 0x10C;
+/// dword is an index into the exact translated root_indexed_views proof.
+pub const USER_NATIVE_DYNAMIC_CBV: u32 = 0x10D;
+
+/// Explicit variant request. The caller must bind every native word to a
+/// generation-validated, retained raw SRV before selecting this pipeline.
+pub fn translate_native_resource(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
+    let host = lower::with_native_fixed(|| translate(container))?;
+    Ok(host.user_data.iter().any(|u| matches!(u.root,
+        RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV))).then_some(host))
 }
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
