@@ -88,6 +88,7 @@ impl Drop for Writer {
 #[derive(Default)]
 pub(super) struct MeshletUploads {
     current: Option<Writer>,
+    seen_small: bool,
 }
 
 // The hot lookup reads a direct COM handle, just like the original
@@ -144,6 +145,13 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<Meshle
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK { return dedicated(device, bytes, width); }
     let mut uploads = uploads.lock().unwrap_or_else(|e| e.into_inner());
+    // A lone small upload cannot amortize a shared mapped block.
+    // Keep the first request on the original path; pack from the second.
+    if !uploads.seen_small {
+        uploads.seen_small = true;
+        drop(uploads);
+        return dedicated(device, bytes, width);
+    }
     if let Some((block, gpu_va)) = uploads.current.as_mut().and_then(|w| w.append(bytes, width)) {
         return Ok(MeshletUpload::packed(block,gpu_va));
     }
