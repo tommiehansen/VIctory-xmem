@@ -613,7 +613,8 @@ impl EventBatch {
     pub(super) fn new(width: usize, excluded: &[(usize,usize)]) -> Self {
         Self {
             width, excluded: join_events(excluded), buffers: Vec::new(),
-            used: 0, copies: EventCopies::default(), failed: false,
+            used: 0, copies: EventCopies::default(),
+            failed: excluded.iter().any(|&(a,b)| a >= b || b > width),
         }
     }
 
@@ -621,6 +622,10 @@ impl EventBatch {
     /// Allocation/read failure permanently poisons this batch. The consumer
     /// must stop rather than fall back to a stale replica.
     pub(super) fn capture(&mut self, host: &Host, at: usize, bytes: &[u8]) -> bool {
+        self.capture_with(at, bytes, |size| memory(host, size))
+    }
+
+    fn capture_with(&mut self, at: usize, bytes: &[u8], mut allocate: impl FnMut(u64) -> Option<Memory>) -> bool {
         let Some(end) = at.checked_add(bytes.len()).filter(|&end| end <= self.width) else {
             self.failed = true;
             return false;
@@ -634,7 +639,7 @@ impl EventBatch {
             let offset=if fits { aligned.expect("checked alignment") } else {
                 // Reuse the existing bounded SPARE pool. Never reuse
                 // a buffer still held by another batch or flight.
-                let Some(m)=memory(host,len as u64) else {
+                let Some(m)=allocate(len as u64) else {
                     self.failed=true;
                     return false;
                 };
@@ -668,7 +673,8 @@ impl EventBatch {
         &self, list: &ID3D12GraphicsCommandList, dest: &ID3D12Resource,
         excluded: &[(usize,usize)],
     ) -> bool {
-        if self.failed || self.excluded != join_events(excluded)
+        if self.failed || excluded.iter().any(|&(a,b)| a >= b || b > self.width)
+            || self.excluded != join_events(excluded)
             || unsafe { dest.GetDesc() }.Width < self.width as u64 {
             return false;
         }
@@ -716,6 +722,11 @@ fn dr15_event_upload_warp_exact() {
     title.fill(0xff);
     let mut bad=EventBatch::new(N,&own);
     assert!(!bad.capture(host,N,&[1]));
+    let mut allocation_failure=EventBatch::new(N,&own);
+    assert!(!allocation_failure.capture_with(0,&[1;64], |_| None));
+    assert!(!allocation_failure.capture(host,0,&[1;64]));
+    let mut invalid_exclusion=EventBatch::new(N,&[(N,N+1)]);
+    assert!(!invalid_exclusion.capture(host,0,&[1;64]));
     let (a,l)=host.make_prelude().expect("initial list");
     let (b,m)=host.make_prelude().expect("update list");
     let (c,n)=host.make_prelude().expect("consumer list");
@@ -725,6 +736,8 @@ fn dr15_event_upload_warp_exact() {
         assert!(initial.record(&l,&card,&[])); l.Close().unwrap();
         b.Reset().unwrap(); m.Reset(&b,None).unwrap();
         assert!(!bad.record(&m,&card,&own));
+        assert!(!allocation_failure.record(&m,&card,&own));
+        assert!(!invalid_exclusion.record(&m,&card,&[(N,N+1)]));
         assert!(!update.record(&m,&card,&[]));
         assert!(update.record(&m,&card,&own)); m.Close().unwrap();
         c.Reset().unwrap(); n.Reset(&c,None).unwrap();
@@ -747,6 +760,7 @@ fn dr15_event_upload_warp_exact() {
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
         initial.finished(); update.finished(); bad.finished();
+        allocation_failure.finished(); invalid_exclusion.finished();
     }
     println!("DR15_EVENT_UPLOAD_WARP_EXACT bytes={N} excluded=1024");
 }

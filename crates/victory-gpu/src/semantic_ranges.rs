@@ -61,7 +61,7 @@ impl Copies {
             }
             if old.end > next.end {
                 self.0.insert(next.end, CopyRange {
-                    at: next.end, offset: old.offset + next.end-old.at, ..old
+                    at: next.end, offset: old.offset + (next.end-old.at), ..old
                 });
             }
         }
@@ -104,6 +104,14 @@ mod tests {
             }
             assert_eq!(actual,oracle);
         }
+    }
+    #[test]
+    fn split_at_high_address_uses_relative_offset_without_overflow() {
+        let mut copies=Copies::default();
+        let at=usize::MAX-100;
+        assert!(copies.insert(CopyRange{at,end:at+50,source:0,offset:1024}));
+        assert!(copies.insert(CopyRange{at:at+10,end:at+20,source:1,offset:0}));
+        assert_eq!(copies.iter().last().unwrap().offset,1044);
     }
     #[test]
     fn invalid_copy_does_not_change_previous_ranges() {
