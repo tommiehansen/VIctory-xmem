@@ -1134,7 +1134,8 @@ extern "system" fn copy_texture_region(
             // no preparation writes between source admission and the copy.
             // Retain the old staging snapshot for every uncertain case.
             let direct = if list.direct_texture_source_enabled() && source_box.is_null() && x == 0 && y == 0 && z == 0
-                && (!crate::texture::title_written(to) || skip_zero)
+                && direct_texture_target_ready(crate::texture::title_written(to),skip_zero,||
+                    list.used(dst.resource as usize) && crate::texture::host_wrote(dst.resource as usize))
                 && crate::resource::twin(dst.resource).is_none()
             {
                 crate::resource::texture_copy_span(dst.resource).and_then(|span|
@@ -1306,6 +1307,23 @@ extern "system" fn copy_texture_region(
 #[cfg(windows)]
 pub(crate) static FULL_OVERWRITE_SKIPS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+// A target already used by this recording and marked host-written cannot
+// enter the legacy initialization branch. This does not infer ownership
+// for a newly seen target from another recording's marker alone.
+#[cfg(windows)]
+fn direct_texture_target_ready(title_written:bool,overwrite:bool,owned:impl FnOnce()->bool)->bool{
+    !title_written || overwrite || owned()
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_texture_target_ready_preserves_initialization_fallback(){
+    assert!(direct_texture_target_ready(false,false,||panic!("unneeded ownership query")));
+    assert!(direct_texture_target_ready(true,true,||panic!("unneeded ownership query")));
+    assert!(direct_texture_target_ready(true,false,||true));
+    assert!(!direct_texture_target_ready(true,false,||false));
+}
 
 #[cfg(windows)]
 fn full_overwrite_enabled() -> bool {
