@@ -2245,3 +2245,7 @@ Stream/vector inverse throughput estimates +15 to +34; triangle -2 to +3; slab i
 ### BTD immediate handoff — DR XIV direct texture placement and GPU indirect chain (2026-12-06)
 - bceedc15d32667a6519a63bce537a1e69ab54678 CI47682002706 now completed success. Hand off this exact pin to PRC immediately for actual placed producer->GPU consumer->CPU fence visibility, alias/remap, mixed legacy landings and CPU writes, positive production activation and absolute introduced wait/split costs, as specified by prior BTD checkpoint. Initial correctness only, no measured frame-time or physical bus reduction.
 - Single indirect branch advanced to 65b63e3d89ab9715dd63e0864d7597235d53f013: real compute-generated arguments -> GPU clamp -> ExecuteIndirect -> worker, six records per arm with scratch/source reuse and no intermediate submit/readback; final hits and budget oracle plus production HostList bound regression. CI47683001440 in progress, previous 47682804075 in progress. No measured latency or full clamp elimination. #313/DR XV untouched.
+
+
+### BTD immediate handoff — DR XIV single indirect initial gate
+- 28bfef59ea64beb1c59c42c334e60212709103ff CI47682804075 completed success, hand off exact initial pin to PRC now; 65b63e3 CI47683001440 still pending the extra GPU producer/consumer gate. PRC must establish real single-record nonbatched activation/fallback, paired elapsed versus generic and final compiler evidence; no assumption of substantial frame savings or physical wave reduction. #313/DR XV untouched.
