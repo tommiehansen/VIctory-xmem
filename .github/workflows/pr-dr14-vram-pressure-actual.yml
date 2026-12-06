@@ -1,0 +1,16 @@
+name: PR actual VRAM pressure telemetry
+on:
+  push:
+    branches: ['prc/dr14-vram-pressure-actual-20261207']
+permissions:
+  contents: read
+jobs:
+  residency:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib production_residency_telemetry_controls -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib pressure_budget
+      - run: cargo test --locked -p victory-gpu --lib prc_actual_vram_pressure_telemetry -- --ignored --nocapture --test-threads=1

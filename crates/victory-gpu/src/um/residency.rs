@@ -708,13 +708,34 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
     };
     let pass = ticks.is_multiple_of(wave());
     let live = LIVE_VRAM.load(Ordering::Relaxed);
+    let enabled = pressure_budget_on();
+    let physical = um.usage();
+    let process = || crate::host::made_host().and_then(|host| host.video_memory())
+        .map(|[budget, usage, ..]| (budget, usage));
+    #[cfg(feature = "diagnostics")]
+    let sample = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        (*ON.get_or_init(|| crate::switch::on("VICTORY_PRESSURE_CENSUS")) && pass)
+            .then(|| (process(), std::time::Instant::now()))
+    };
     let Some((room, free)) = residency_pressure_tick(
-        pressure, pressure_budget_on(), pass, baseline_room, live, um.usage(),
-        || crate::host::made_host().and_then(|host| host.video_memory())
-            .map(|[budget, usage, ..]| (budget, usage)),
+        pressure, enabled, pass, baseline_room, live, physical,
+        || {
+            #[cfg(feature = "diagnostics")]
+            if let Some((value, _)) = sample { return value; }
+            process()
+        },
     ) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    if let Some((process, started)) = sample {
+        let (total, used) = physical.unwrap_or_default();
+        let (process_budget, process_usage) = process.unwrap_or_default();
+        tracing::info!(ticks, enabled, total, used, process_budget, process_usage,
+            baseline_room, live, room, free, controller_ns=started.elapsed().as_nanos() as u64,
+            "actual VRAM pressure census");
+    }
     COUNTS[FREE_MB].store(free >> 20, Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
     let mut reached: Vec<Move> = Vec::new();
@@ -1352,4 +1373,49 @@ pub(super) fn behind_line(textures: &[(usize, usize)]) -> Option<String> {
         all[1] * K64 >> 20,
         all[2] * K64 >> 20,
     ))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires actual physical RADV and DXGI memory telemetry"]
+fn prc_actual_vram_pressure_telemetry() {
+    let strict=std::env::var_os("VICTORY_PRC_REQUIRE_PRESSURE").is_some();
+    let _=crate::host::host();
+    let Some(um)=get() else {
+        assert!(!strict,"unified physical telemetry unavailable");
+        println!("PRC_PRESSURE_ACTUAL SKIP unavailable UM");
+        return;
+    };
+    let Some((_,baseline))=um.vram else {
+        assert!(!strict,"physical VRAM unavailable");
+        println!("PRC_PRESSURE_ACTUAL SKIP no physical VRAM");
+        return;
+    };
+    let mut controller=PressureController::default();
+    let mut observed=0;
+    let mut pressured=0;
+    for tick in 0..16 {
+        let physical=um.usage();
+        let process=crate::host::made_host().and_then(|host| host.video_memory())
+            .map(|[budget,usage,..]|(budget,usage));
+        if let (Some((total,used)),Some((budget,usage)))=(physical,process) {
+            if total>0 && budget>0 {
+                let live=LIVE_VRAM.load(Ordering::Relaxed);
+                let actual=total.saturating_sub(used).min(budget.saturating_sub(usage));
+                let base=residency_pressure_tick(&mut PressureController::default(),false,true,
+                    baseline,live,physical,||process).unwrap();
+                let next=residency_pressure_tick(&mut controller,true,true,baseline,live,physical,||process).unwrap();
+                assert_eq!(base,(baseline,total.saturating_sub(used)));
+                assert_eq!(next.1,actual);
+                assert!(next.0<=baseline);
+                observed+=1;
+                pressured+=usize::from(actual<super::pressure_budget::CUT_ROOM || live>next.0);
+                println!("PRC_PRESSURE_ACTUAL tick={tick} physical_total={total} physical_used={used} process_budget={budget} process_usage={usage} live={live} baseline_room={baseline} candidate_room={} effective_free={actual}",next.0);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(!strict || observed==16 && pressured>0,"actual pressure not exercised");
+    if observed==0 {println!("PRC_PRESSURE_ACTUAL SKIP no valid telemetry");}
+    else {println!("PRC_PRESSURE_ACTUAL observed={observed} pressured={pressured}");}
 }
