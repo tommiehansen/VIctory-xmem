@@ -10,7 +10,7 @@ from collections import defaultdict
 UPSTREAM = "lobomfz/VIctory-xmem"
 FORK = "tommiehansen/VIctory-xmem"
 BRANCH = "prc/continuous-benchmark-coverage-20261206"
-PARKED = {402, 584, 585, 595, 618, 650, 652}
+PARKED = {402, 584, 585, 595, 618, 648, 650, 652}
 NATIVE = {651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
@@ -24,6 +24,14 @@ LEGACY_VERIFIED = [
 	(222, "268c1737520d004154d46241c22218f7ebd6c79e", "b581f7e0a8086158953a64068ba29305d5450d68", "cpu"),
 	(651, "62e9f08e59edda437335b8bb58d818ad7bae8218", "8c4e6633098326b94873f86140974306824b0cce", "cpu"),
 	(651, "62e9f08e59edda437335b8bb58d818ad7bae8218", "8c4e6633098326b94873f86140974306824b0cce", "native"),
+]
+# Run 47593100884: both routes for each PR passed the comparison and
+# post-run revision checks. Raw artifact names identify the exact mode.
+LEGACY_SECOND = [
+	(655, "dcbc7c9a6b104f146ad86969774caf9530a88b80", "8c4e6633098326b94873f86140974306824b0cce", "cpu"),
+	(655, "dcbc7c9a6b104f146ad86969774caf9530a88b80", "8c4e6633098326b94873f86140974306824b0cce", "native"),
+	(656, "5917d4af18b73e1954f88cbfebfe6bdb7bbe1348", "8c4e6633098326b94873f86140974306824b0cce", "software"),
+	(656, "5917d4af18b73e1954f88cbfebfe6bdb7bbe1348", "8c4e6633098326b94873f86140974306824b0cce", "native"),
 ]
 
 
@@ -109,13 +117,15 @@ def main():
 	history = defaultdict(list)
 	for n, head, base, mode in LEGACY_VERIFIED:
 		history[(n, mode, route_key(n, head, base, mode))].append((47590692671, "success"))
+	for n, head, base, mode in LEGACY_SECOND:
+		history[(n, mode, route_key(n, head, base, mode))].append((47593100884, "success"))
 	pages = api(f"repos/{FORK}/actions/workflows/prc-paired-coverage.yml/runs?branch={BRANCH}&status=completed&per_page=100")
 	runs = [r for page in pages for r in page["workflow_runs"]]
 	for run in runs:
 		for page in api(f"repos/{FORK}/actions/runs/{run['id']}/jobs?per_page=100"):
 			for job in page["jobs"]:
 				if key := job_identity(job["name"]):
-					history[key].append((run["id"], job["conclusion"]))
+					history[key].append((run["id"], "attempted" if job["conclusion"] == "success" else job["conclusion"]))
 		# A qualified marker is uploaded only after the actual comparison
 		# and its final author/head/base validation have succeeded. Unlike
 		# matrix job display names, this identity is not truncated.
