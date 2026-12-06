@@ -1629,7 +1629,43 @@ impl Host {
                 }
             }
             let [x, y, z] = d.groups;
-            list.Dispatch(x, y, z);
+            let repeats: u32 = std::env::var("PRC_TIMED_DISPATCHES").ok()
+                .map(|v| v.parse().expect("dispatch count")).unwrap_or(1);
+            assert!((1..=256).contains(&repeats));
+            let timing = if repeats > 1 {
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+                }, &mut heap).map_err(err)?;
+                let heap = heap.expect("timestamp heap");
+                let back = make(D3D12_HEAP_TYPE_READBACK,
+                    &buffer(16, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                assert!(frequency > 0);
+                // one identical warm dispatch and an ordering barrier before timing
+                list.Dispatch(x,y,z);
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                list.ResourceBarrier(std::slice::from_ref(&barrier));
+                list.EndQuery(&heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
+                for i in 0..repeats {
+                    if i != 0 { list.ResourceBarrier(std::slice::from_ref(&barrier)); }
+                    list.Dispatch(x,y,z);
+                }
+                list.EndQuery(&heap,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                list.ResolveQueryData(&heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&back,0);
+                Some((heap,back,frequency))
+            } else {
+                list.Dispatch(x,y,z);
+                None
+            };
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1658,6 +1694,16 @@ impl Host {
                     return Err(format!("device removed: {}", err(e)));
                 }
                 std::thread::yield_now();
+            }
+            if let Some((_heap,back,frequency)) = timing {
+                let mut ptr = std::ptr::null_mut();
+                back.Map(0,None,Some(&mut ptr)).map_err(err)?;
+                let ticks = std::slice::from_raw_parts(ptr.cast::<u64>(),2);
+                let elapsed = ticks[1].checked_sub(ticks[0]).expect("ordered GPU timestamps");
+                back.Unmap(0,None);
+                assert!(elapsed > 0, "timestamp resolution insufficient");
+                let ns = u128::from(elapsed) * 1_000_000_000 / u128::from(frequency);
+                println!("SHADER_FAMILY_GPU_TIME repeats={repeats} ticks={elapsed} frequency={frequency} elapsed_ns={ns}");
             }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {

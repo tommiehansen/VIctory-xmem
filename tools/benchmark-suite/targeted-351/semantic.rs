@@ -9,8 +9,12 @@ fn mixed_vector_scalar_directory_exact() {
     let enabled=arm!="off";
     let dir=std::env::var_os("PRC_EXPORT").map(std::path::PathBuf::from);
     if let Some(dir)=&dir{std::fs::create_dir_all(dir).unwrap();}
-    let host=if dir.is_none(){Some(Host::new(true).expect("WARP host"))}else{None};
-    if let Some(h)=&host {println!("SHADER_FAMILY_ADAPTER {:?}",h.adapter_name());}
+    let physical = std::env::var("PRC_SHADER_AMD").as_deref()==Ok("1");
+    let host=if dir.is_none(){Some(Host::new(!physical).expect("requested host"))}else{None};
+    if let Some(h)=&host {
+        if physical {assert!(h.translation_caps().is_some_and(|(_,amd)|amd) && h.runs_wave32(),"physical RDNA required");}
+        println!("SHADER_FAMILY_ADAPTER physical={physical} name={:?}",h.adapter_name());
+    }
     let page=0x40000usize;
     let a:Vec<u32>=(0..16388u32).map(|i|0xa1000000^i.wrapping_mul(37)).collect();
     let b:Vec<u32>=(0..16392u32).map(|i|0xb2000000^i.wrapping_mul(73)).collect();
@@ -18,7 +22,7 @@ fn mixed_vector_scalar_directory_exact() {
     let mut directory=vec![0u32;MEMORY_PAGES as usize*2];
     directory[page*2]=1|MEMORY_READ_ONLY;directory[page*2+1]=16;
     directory[(page+1)*2]=2|MEMORY_READ_ONLY;directory[(page+1)*2+1]=32;
-    for (name,base,scalar_base) in [("aligned",0x1000u32,0x1000u32),("cross",65532,65520),("missing",0x20000,0x20000)] {
+    for (name,base,scalar_base) in [("aligned",0x1000u32,0x1000u32),("cross",65532,65520),("missing",0x20000,0x20000),("end_page",65024,65504),("second_page",0x11000,0x11000),("cross_missing",131068,131056)] {
         let mut words=vec![0xBE85_0380u32,0xF408_0202,0xFA00_0000];
         words.extend([0x3404_0084,0x7E08_02FF,base,0x7E06_0284,0x4A04_0504]);
         for k in 0..4u32 {
@@ -77,9 +81,11 @@ fn mixed_vector_scalar_directory_exact() {
         let mut dxil=shader.dxil.clone();
         if let Ok(mut v)=validator::Validator::load(validator::Validator::default_path().as_deref()){v.validate(&mut dxil).expect("DXIL validation");}
         let (root,pso)=h.compute_pipeline(&shader).expect("pipeline");
+        let began = std::time::Instant::now();
         let out=h.dispatch(&root,&pso,&Dispatch{roots,views:&[View::RawUav(416),View::RawUavData(&zero),View::RawUavData(&a),View::RawUavData(&b)],samplers:&[],groups:[1,1,1]}).expect("dispatch");
+        let host_ns = began.elapsed().as_nanos();
         assert_eq!(out.len(),5);
         assert_eq!(out[0],expected,"{name}/{arm}");assert_eq!(out[1],zero);assert_eq!(out[2],a);assert_eq!(out[3],b);assert_eq!(out[4],faults);
-        println!("SHADER_FAMILY_EXACT case={name} arm={arm} words={} handles={handles} oracle=exact",expected.len());
+        println!("SHADER_FAMILY_EXACT case={name} arm={arm} words={} handles={handles} host_ns={host_ns} physical={physical} block={} pos={} oracle=exact",expected.len(),std::env::var("PRC_BLOCK").unwrap_or_default(),std::env::var("PRC_POS").unwrap_or_default());
     }
 }
