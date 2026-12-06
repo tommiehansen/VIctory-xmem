@@ -2415,6 +2415,36 @@ struct TextureUploadCursor {
     capacity: u64,
 }
 
+// Only the immediately preceding fill in the active upload arena can
+// be shared. No lookup table or extension of its mutation lifetime.
+fn adjacent_texture_fill(cursor: &TextureUploadCursor, last: Option<&Step>,
+    src: usize, len: usize) -> Option<u64> {
+    let &Step::Fill(dst, previous, bytes) = last? else { return None; };
+    if len == 0 || src != previous || len != bytes || cursor.used > cursor.capacity {
+        return None;
+    }
+    let at = cursor.used.checked_sub(len as u64)?;
+    if !at.is_multiple_of(512) || cursor.data.checked_add(usize::try_from(at).ok()?) != Some(dst) {
+        return None;
+    }
+    Some(at)
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_texture_fill_requires_exact_active_snapshot() {
+    let cursor = TextureUploadCursor { index: 3, data: 0x10000, used: 0x600, capacity: 0x10000 };
+    let fill = Step::Fill(0x10400, 0x20000, 0x200);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&fill),0x20000,0x200),Some(0x400));
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&fill),0x20001,0x200),None);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&fill),0x20000,0x100),None);
+    assert_eq!(adjacent_texture_fill(&cursor,None,0x20000,0x200),None);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&Step::Copy(0x10400,0x20000,0x200)),0x20000,0x200),None);
+    assert_eq!(adjacent_texture_fill(&cursor,Some(&Step::Fill(0x10200,0x20000,0x200)),0x20000,0x200),None);
+    let unaligned = TextureUploadCursor { used: 0x601, ..cursor };
+    assert_eq!(adjacent_texture_fill(&unaligned,Some(&fill),0x20000,0x200),None);
+}
+
 fn texture_upload_offset(used: u64, capacity: u64, size: u64) -> Option<u64> {
     let at = used.checked_add(511)? & !511;
     (size != 0 && at.checked_add(size)? <= capacity).then_some(at)
@@ -6219,6 +6249,70 @@ impl HostList {
     }
 
     fn texture_upload_inner(&self, host: &Host, size: u64, source: Option<*const u8>)
+        -> Option<(ID3D12Resource, u64, *mut u8)> {
+        const MAX: u64 = 4 << 20;
+        let len = usize::try_from(size).ok()?;
+        let fill = |d: &mut Deferred, data: *mut u8| {
+            if let Some(src) = source {
+                d.copies.push(Step::Fill(data as usize, src as usize, len));
+            }
+        };
+        let dedicated = || {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            let mut d = self.deferred();
+            d.hold_upload(buffer.clone(), size);
+            fill(&mut d, data);
+            Some((buffer, 0, data))
+        };
+        if size == 0 || size > MAX {
+            return dedicated();
+        }
+        let mut d = self.deferred();
+        if !d.texture_upload_seen {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            d.hold_upload(buffer.clone(), size);
+            fill(&mut d, data);
+            d.texture_upload_seen = true;
+            return Some((buffer, 0, data));
+        }
+        // Only a fill in the active recording can share bytes. Preserve
+        // all CPU landing boundaries; direct-region readback must add its
+        // own admission guard if integrated later.
+        if let Some(src) = source
+            && let Some(cursor) = &d.texture_upload_cursor
+            && let Some(at) = adjacent_texture_fill(cursor, d.copies.last(), src as usize, len)
+            && d.backs.is_empty() && d.texture_backs.is_empty() && d.back_wanted.is_empty()
+            && d.writes.is_empty() && d.after_gpu.is_empty()
+            && let Some(buffer) = d.uploads.get(cursor.index) {
+            return Some((buffer.clone(), at, (cursor.data as *mut u8).wrapping_add(at as usize)));
+        }
+        if let Some(cursor) = d.texture_upload_cursor.as_mut() {
+            if let Some(at) = texture_upload_offset(cursor.used, cursor.capacity, size) {
+                cursor.used = at + size;
+                let (index, data) = (cursor.index, cursor.data);
+                let buffer = d.uploads.get(index)?.clone();
+                let dst = (data as *mut u8).wrapping_add(at as usize);
+                fill(&mut d, dst);
+                return Some((buffer, at, dst));
+            }
+        }
+        let capacity = size.next_multiple_of(64 << 10);
+        let Some((buffer, data)) = host.shared_buffer(capacity) else {
+            drop(d);
+            return dedicated();
+        };
+        name(&buffer, || format!("list upload {capacity:#x}"));
+        let index = d.uploads.len();
+        d.hold_upload(buffer.clone(), capacity);
+        d.texture_upload_cursor = Some(TextureUploadCursor { index, data: data as usize, used: size, capacity });
+        fill(&mut d, data);
+        Some((buffer, 0, data))
+    }
+
+    #[cfg(test)]
+    fn prc_baseline_texture_upload_inner(&self, host: &Host, size: u64, source: Option<*const u8>)
         -> Option<(ID3D12Resource, u64, *mut u8)> {
         const MAX: u64 = 4 << 20;
         let len = usize::try_from(size).ok()?;
@@ -10633,6 +10727,63 @@ fn long_frame() {
                 texture_mb = crate::two(d[5] as f64 / 1e6),
                 "long frame"
             );
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn prc_adjacent_upload_real_paired() {
+    let host = host().expect("D3D12 host");
+    let list = host.new_list().expect("recording");
+    let source = [0x35u8; 1024];
+    let (a, x) = list.texture_upload_fill(host, source.as_ptr(), 1024).unwrap();
+    let (b, y) = list.texture_upload_fill(host, source.as_ptr(), 1024).unwrap();
+    let (c, z) = list.texture_upload_fill(host, source.as_ptr(), 1024).unwrap();
+    assert_ne!(a.as_raw(), b.as_raw());
+    assert_eq!((x,y,z), (0,0,0));
+    assert_eq!(b.as_raw(), c.as_raw());
+    assert_eq!(list.deferred().copies.len(), 2);
+    list.defer(|| {});
+    let (d, w) = list.texture_upload_fill(host, source.as_ptr(), 1024).unwrap();
+    assert_eq!(b.as_raw(), d.as_raw());
+    assert_ne!(w,z);
+    assert_eq!(list.deferred().copies.len(), 4);
+    for requests in [1usize,2,4,32] {
+        for repeat in [false,true] {
+            let sources: Vec<Vec<u8>> = (0..requests).map(|i| vec![i as u8; 1024]).collect();
+            for pair in 0..12 {
+                let mut times=[0u128;2];
+                let mut counts=[0usize;2];
+                for mode in [pair%2,1-pair%2] {
+                    let recording=host.new_list().expect("recording");
+                    let mut slices=Vec::with_capacity(requests);
+                    let began=std::time::Instant::now();
+                    for i in 0..requests {
+                        let src=sources[if repeat {0} else {i}].as_ptr();
+                        let result=if mode==0 {
+                            recording.prc_baseline_texture_upload_inner(host,1024,Some(src))
+                        } else {
+                            recording.texture_upload_inner(host,1024,Some(src))
+                        }.expect("upload");
+                        slices.push(result);
+                    }
+                    let deferred=recording.deferred();
+                    counts[mode]=deferred.copies.len();
+                    for step in &deferred.copies {
+                        let &Step::Fill(dst,src,n)=step else {panic!("unexpected step");};
+                        copy_mapped(dst as *mut u8,src as *const u8,n,false);
+                    }
+                    times[mode]=began.elapsed().as_nanos();
+                    for (i,(_,_,ptr)) in slices.iter().enumerate() {
+                        assert_eq!(unsafe {std::slice::from_raw_parts(*ptr,1024)},sources[if repeat {0} else {i}].as_slice());
+                    }
+                    assert_eq!(counts[mode],if repeat && mode==1 {requests.min(2)} else {requests});
+                }
+                println!("PRC_ADJ_UPLOAD requests={requests} repeat={} pair={pair} baseline_ns={} candidate_ns={} baseline_fills={} candidate_fills={}",usize::from(repeat),times[0],times[1],counts[0],counts[1]);
+            }
         }
     }
 }
