@@ -1100,6 +1100,7 @@ extern "system" fn copy_texture_region(
             return;
         };
         let full_base = to.base == 0;
+        let private_target = to.private_copy_target();
         let to = &to.texture;
         if unlike(dst.resource, src.resource) {
             return;
@@ -1130,16 +1131,23 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            // A full overwrite of a GPU-writable target without a twin has
-            // no preparation writes between source admission and the copy.
-            // Retain the old staging snapshot for every uncertain case.
-            let direct = if list.direct_texture_source_enabled() && source_box.is_null() && x == 0 && y == 0 && z == 0
+            // No initialization, twin upload or other GPU write may occur
+            // between direct source admission and the actual copy. A private
+            // committed target also permits smaller exact color footprints.
+            let direct = if list.direct_texture_source_enabled()
                 && direct_texture_target_ready(crate::texture::title_written(to),skip_zero,||
                     list.used(dst.resource as usize) && crate::texture::host_wrote(dst.resource as usize))
                 && crate::resource::twin(dst.resource).is_none()
             {
-                crate::resource::texture_copy_span(dst.resource).and_then(|span|
-                    list.direct_texture_source(data as u64, bytes, to, dst_sub, &src.footprint, span))
+                let whole=source_box.is_null()&&(x,y,z)==(0,0,0);
+                let region=if private_target {
+                    src.footprint.direct_region_desc(&unsafe {to.GetDesc()},dst_sub,[x,y,z],
+                        unsafe {source_box.as_ref()}.copied())
+                } else {None};
+                if whole||region.is_some() {
+                    crate::resource::texture_copy_span(dst.resource).and_then(|span|
+                        list.direct_texture_source(data as u64, bytes, to, dst_sub, &src.footprint, span,region))
+                } else {None}
             } else { None };
             let (buffer, offset) = if let Some((buffer, offset)) = direct {
                 direct_source_bytes = Some(bytes);

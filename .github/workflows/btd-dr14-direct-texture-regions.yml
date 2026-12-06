@@ -1,0 +1,25 @@
+name: DR XIV direct placed texture regions
+on:
+  push:
+    branches: ['btd/dr14-direct-texture-regions-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib direct_color_region_bounds_and_blocks -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib direct_texture_source_requires_disjoint_exact_span -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib direct_pitched_source_preserves_exact_native_extent -- --nocapture
+      - name: Production partial region preserves surrounding texels
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_TEXTURE_DIRECT_SOURCE: '1'
+          VICTORY_TEXTURE_FULL_OVERWRITE: '0'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib texture_region_copy_production_exact -- --nocapture --test-threads=1 | tee region.log
+          grep -q DR14_TEXTURE_REGION_PRODUCTION_EXACT region.log

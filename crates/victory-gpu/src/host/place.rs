@@ -396,11 +396,12 @@ impl HostList {
     }
 
     /// Use a retained placed buffer directly as a texture-copy source.
-    /// The caller admits only a full copy into an already GPU-writable
-    /// texture without a twin, so no intervening uploads or writes occur.
+    /// The caller admits a whole copy or an exact color region of a
+    /// private committed target, with no intervening uploads or writes.
     pub(crate) fn direct_texture_source(
         &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
         guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
+        region:Option<D3D12_RESOURCE_DESC>,
     ) -> Option<(ID3D12Resource, u64)> {
         if !self.direct_texture_source_enabled() { return None; }
         let host = host()?;
@@ -413,8 +414,9 @@ impl HostList {
         let mut rows = 0;
         let mut row = 0;
         let mut total = 0;
+        let (source_desc,source_sub)=region.map_or((desc,sub),|source|(source,0));
         unsafe {
-            host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut footprint),
+            host.device.GetCopyableFootprints(&source_desc, source_sub, 1, 0, Some(&mut footprint),
                 Some(&mut rows), Some(&mut row), Some(&mut total));
         }
         if !guest.exact_host_copy(&footprint.Footprint)

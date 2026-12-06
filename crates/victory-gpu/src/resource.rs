@@ -685,6 +685,44 @@ impl PlacedFootprint {
             &&self.row_pitch==native.RowPitch
     }
 
+    /// Describe a linear source footprint for a copy into an existing
+    /// private 2D color target. For block formats require complete blocks;
+    /// edge, typeless, depth and planar cases keep the original snapshot.
+    #[cfg(windows)]
+    pub(crate) fn direct_region_desc(&self, target:&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+        sub:u32, dst:[u32;3], source_box:Option<[u32;6]>)
+        -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let block=match self.format {
+            2|10|11|28|29|87|91=>1,
+            71|72|74|75|77|78|80|81|83|84|95|96|98|99=>4,
+            _=>return None,
+        };
+        let [x,y,z]=dst;
+        let [left,top,front,right,bottom,back]=source_box.unwrap_or([0,0,0,self.width,self.height,1]);
+        if target.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            ||target.SampleDesc.Count!=1||target.Format.0 as u32!=self.format
+            ||target.MipLevels==0||sub>=u32::from(target.MipLevels)*u32::from(target.DepthOrArraySize)
+            ||self.depth!=1||z!=0||front!=0||back!=1||left>=right||top>=bottom
+            ||right>self.width||bottom>self.height
+            ||[self.width,self.height,left,top,right,bottom,x,y].iter().any(|v|v%block!=0)
+        {return None;}
+        let mip=sub%u32::from(target.MipLevels);
+        let width=target.Width.checked_shr(mip).unwrap_or(0).max(1);
+        let height=target.Height.checked_shr(mip).unwrap_or(0).max(1);
+        if u64::from(x.checked_add(right-left)?)>width||y.checked_add(bottom-top)?>height{return None;}
+        let mut source=*target;
+        source.Width=u64::from(self.width);
+        source.Height=self.height;
+        source.DepthOrArraySize=1;
+        source.MipLevels=1;
+        source.Alignment=0;
+        source.Flags=D3D12_RESOURCE_FLAG_NONE;
+        source.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        Some(source)
+    }
+
     /// A full, single-plane color subresource replacement. Restrict the
     /// proof to uncompressed formats with known element size and PC layout.
     #[cfg(windows)]
@@ -2853,6 +2891,13 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    // The host copy is created by host_texture_in (reserved=false) or a
+    // committed twin constructor. Exclude block-pool pieces: this path
+    // admits only private committed textures, not guest/imported heaps.
+    pub(crate) fn private_copy_target(&self) -> bool {
+        self.piece.is_none()
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -4459,29 +4504,59 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn buffer_data_reaches_the_host_texture() {
-        texture_copy_chain_exact(false, false, false);
+        texture_copy_chain_exact(false, false, false, false);
     }
 
     #[cfg(windows)]
     #[test]
     fn full_texture_overwrite_chain_exact() {
-        texture_copy_chain_exact(true, false, false);
+        texture_copy_chain_exact(true, false, false, false);
     }
 
     #[cfg(windows)]
     #[test]
     fn texture_upload_arena_production_exact() {
-        texture_copy_chain_exact(false, true, false);
+        texture_copy_chain_exact(false, true, false, false);
     }
 
     #[cfg(windows)]
     #[test]
     fn texture_readback_arena_production_exact() {
-        texture_copy_chain_exact(false, true, true);
+        texture_copy_chain_exact(false, true, true, false);
     }
 
     #[cfg(windows)]
-    fn texture_copy_chain_exact(chain: bool, repeat: bool, land: bool) {
+    #[test]
+    fn texture_region_copy_production_exact() {
+        texture_copy_chain_exact(false,true,false,true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_color_region_bounds_and_blocks() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT,DXGI_SAMPLE_DESC};
+        let target=D3D12_RESOURCE_DESC { Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width:2048,Height:2048,DepthOrArraySize:1,MipLevels:2,Format:DXGI_FORMAT(28),
+            SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},..Default::default() };
+        let src=PlacedFootprint {offset:512,format:28,width:256,height:256,depth:1,row_pitch:1024};
+        let desc=src.direct_region_desc(&target,0,[1024,1024,0],None).unwrap();
+        assert_eq!((desc.Width,desc.Height,desc.MipLevels),(256,256,1));
+        assert!(src.direct_region_desc(&target,1,[1024,0,0],None).is_none());
+        assert!(src.direct_region_desc(&target,0,[2040,0,0],None).is_none());
+        assert!(src.direct_region_desc(&target,0,[2040,0,0],Some([0,0,0,8,16,1])).is_some());
+        assert!(src.direct_region_desc(&target,0,[0,0,0],Some([0,0,0,257,16,1])).is_none());
+        assert!(src.direct_region_desc(&target,0,[0,0,1],None).is_none());
+        let target=D3D12_RESOURCE_DESC {Format:DXGI_FORMAT(77),..target};
+        let bc=PlacedFootprint {format:77,..src};
+        assert!(bc.direct_region_desc(&target,0,[4,4,0],None).is_some());
+        assert!(bc.direct_region_desc(&target,0,[2,4,0],None).is_none());
+        assert!(bc.direct_region_desc(&target,0,[4,4,0],Some([0,0,0,7,8,1])).is_none());
+        assert!(src.direct_region_desc(&target,0,[0,0,0],None).is_none());
+    }
+
+    #[cfg(windows)]
+    fn texture_copy_chain_exact(chain: bool, repeat: bool, land: bool, region:bool) {
         use windows::Win32::Graphics::Direct3D12::*;
         let enabled = std::env::var("VICTORY_TEXTURE_FULL_OVERWRITE").as_deref() == Ok("1");
         let Some(host) = crate::host::host() else {
@@ -4603,9 +4678,11 @@ mod tests {
             slot::<Copy>(list, 0x80)(list, &out, 0, 0, 0, &to, null.cast());
         }
         if repeat {
-            let from_again = Location { resource: source, kind: 1,
-                footprint: PlacedFootprint { offset: 1024, ..rows } };
-            slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_again, null.cast());
+            let footprint=if region {PlacedFootprint {offset:1024,width:2,height:2,..rows}}
+                else {PlacedFootprint {offset:1024,..rows}};
+            let from_again = Location { resource: source, kind: 1, footprint };
+            let xy=u32::from(region);
+            slot::<Copy>(list, 0x80)(list, &to, xy, xy, 0, &from_again, null.cast());
             if land {
                 let out = Location { resource: guest_back, kind: 1,
                     footprint: PlacedFootprint { offset: 1024, ..rows } };
@@ -4734,10 +4811,20 @@ mod tests {
         };
         for row in 0..4 {
             let at = row * 256;
-            let src = at + if repeat { 1024 } else { 0 };
-            assert_eq!(read[at..at + 16], bytes[src..src + 16], "row {row}");
+            if region {
+                let mut expected=bytes[at..at+16].to_vec();
+                if (1..=2).contains(&row) {
+                    let source=1024+(row-1)*256;
+                    expected[4..12].copy_from_slice(&bytes[source..source+8]);
+                }
+                assert_eq!(&read[at..at+16],expected.as_slice(),"partial row {row}");
+            } else {
+                let src = at + if repeat { 1024 } else { 0 };
+                assert_eq!(read[at..at + 16], bytes[src..src + 16], "row {row}");
+            }
         }
-        if repeat { println!("DR14_TEXTURE_UPLOAD_PRODUCTION_EXACT uploads=2 rows=4"); }
+        if region {println!("DR14_TEXTURE_REGION_PRODUCTION_EXACT rows=4 partial=2x2");}
+        else if repeat { println!("DR14_TEXTURE_UPLOAD_PRODUCTION_EXACT uploads=2 rows=4"); }
         if enabled {
             let after = crate::list::FULL_OVERWRITE_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
             assert_eq!(after - before_skips, if chain { 2 } else { 1 }, "production full-overwrite activation");
