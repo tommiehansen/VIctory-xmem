@@ -1,0 +1,130 @@
+name: 313 adversarial full queue regression oracle
+on:
+  push:
+    branches: [dev/313-regression-oracle-20261206]
+permissions:
+  contents: read
+jobs:
+  oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          git fetch --no-tags https://github.com/tommiehansen/VIctory-xmem.git b581f7e0a8086158953a64068ba29305d5450d68
+          git show b581f7e0a8086158953a64068ba29305d5450d68:crates/victory-gpu/src/descriptor/host.rs > /tmp/base-host.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          def extract(path, mod, call):
+              s=Path(path).read_text()
+              start=s.index("#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Waiting")
+              end=s.index("/// Whether `view` is of a texture the title may fill itself:",start)
+              s=s[start:end]
+              a=s.index("pub(crate) struct TextureLease")
+              b=s.index("impl TextureQueue {",a)
+              s=s[:a]+s[b:]
+              return "mod "+mod+" {\n"+s+"""
+          pub fn build(entries: &[(u32,u64,u64,u8)]) -> TextureQueue {
+              let mut q=TextureQueue::default();
+              for &(slot,frame,due,kind) in entries {
+                  q.written(slot,frame,due,false);
+                  let w=q.writes;
+                  match kind {
+                      1=>q.partly(slot,w,due,4096),
+                      2=>q.recheck(slot,w,due,(4096,4096),17,1,frame,None),
+                      3=>q.later(slot,w,due,1),
+                      4=>q.hold(slot,w),
+                      _=>{},
+                  }
+              }
+              q
+          }
+          pub fn run(q:&TextureQueue,frame:u64,max:usize)->(Vec<(u32,u64)>,[u64;7]){
+              let (due,census)=q.scan(frame,max!=0);
+              (TextureQueue::CALL(due,max,frame),census)
+          }
+          }
+          """.replace("CALL",call)
+          p=Path("/tmp/queue.rs")
+          p.write_text("mod host { pub fn now_ms()->u64 { 1 } }\n"+extract("/tmp/base-host.rs","base","in_order")+extract("crates/victory-gpu/src/descriptor/host.rs","candidate","ordered_due"))
+          PY
+          cat >> /tmp/queue.rs <<'RS'
+          #[test]
+          fn adversarial_full_production_queue() {
+              use std::{hint::black_box,time::Instant};
+              let mut seed=0x5a17u64;
+              let mut rand=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed>>32};
+              let mut rows=0;
+              for (n,ready,max) in [(0usize,0usize,4096usize),(64,64,4096),(4096,64,4096),(27000,150,4096),(27000,1024,4096),(1024,1024,4096),(4096,4096,4096),(27000,22000,4096),(27000,27000,4096),(27000,27000,65536),(27000,27000,0),(27000,27000,512)] {
+                  for pattern in 0..5 {
+                      for mix in 0..2 {
+                          let mut order:Vec<u32>=(0..n as u32).collect();
+                          match pattern {
+                              1=>order.reverse(),
+                              2=>{for _ in 0..n/100 {let a=rand() as usize%n;let b=rand() as usize%n;order.swap(a,b);}},
+                              3=>{for i in (1..n).rev(){order.swap(i,rand() as usize%(i+1));}},
+                              4=>{for chunk in order.chunks_mut(128){chunk.reverse();}},
+                              _=>{},
+                          }
+                          let entries:Vec<_>=order.iter().enumerate().map(|(i,&slot)|{
+                              let due=if i<ready{1+(i%7) as u64}else{1000};
+                              let kind=if mix==0{0}else{(i%9).min(4) as u8};
+                              (slot,1,due,kind)
+                          }).collect();
+                          let b=base::build(&entries);
+                          let c=candidate::build(&entries);
+                          for f in [10,11,12,13,1001,u64::MAX] {
+                              assert_eq!(base::run(&b,f,max),candidate::run(&c,f,max),"n={n} ready={ready} max={max} pattern={pattern} mix={mix} frame={f}");
+                          }
+                          let loops=if n<1024{128}else if ready<1024{64}else{8};
+                          let run=|fast:bool|{
+                              let start=Instant::now();
+                              for f in 0..loops {
+                                  if fast{black_box(candidate::run(black_box(&c),10+f%4,max));}
+                                  else{black_box(base::run(black_box(&b),10+f%4,max));}
+                              }
+                              start.elapsed().as_nanos() as f64/loops as f64
+                          };
+                          run(false);run(true);
+                          for block in 0..8 {
+                              let mut b=Vec::new();let mut c=Vec::new();
+                              let seq=if block%2==0{[false,true,true,false]}else{[true,false,false,true]};
+                              for mode in seq{let t=run(mode);if mode{c.push(t);}else{b.push(t);}}
+                              println!("DEV313_FULL n={n} ready={ready} max={max} pattern={pattern} mix={mix} block={block} base_ns={:.1} candidate_ns={:.1}",(b[0]+b[1])/2.,(c[0]+c[1])/2.);
+                              rows+=1;
+                          }
+                      }
+                  }
+              }
+              assert_eq!(rows,960);
+          }
+          RS
+          rustc --edition 2024 --test -O -Awarnings /tmp/queue.rs -o /tmp/queue
+          /tmp/queue --nocapture --test-threads=1 | tee evidence.txt
+          python3 - <<'PY'
+          import re,collections,statistics
+          by=collections.defaultdict(list)
+          for line in open("evidence.txt"):
+              m=re.search(r"DEV313_FULL n=(\d+) ready=(\d+) max=(\d+) pattern=(\d+) mix=(\d+) block=(\d+) base_ns=([\d.]+) candidate_ns=([\d.]+)",line)
+              if m:
+                  *case,block,b,c=m.groups()
+                  by[tuple(case)].append((float(b),float(c)))
+          assert len(by)==120
+          failed=[]
+          for case,rows in by.items():
+              assert len(rows)==8
+              ratios=[100*(c/max(b,1)-1) for b,c in rows]
+              delta=statistics.median(c-b for b,c in rows)
+              pct=statistics.median(ratios)
+              wins=sum(c<b for b,c in rows)
+              print("DEV313_GATE",*case,f"delta_ns={delta:.1f} pct={pct:.2f} wins={wins}/8")
+              if pct>5 and delta>2000 and wins<=1: failed.append((case,pct,delta))
+          assert not failed,failed
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: adversarial-queue-evidence
+          path: evidence.txt
