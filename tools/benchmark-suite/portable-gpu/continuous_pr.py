@@ -11,10 +11,20 @@ UPSTREAM = "lobomfz/VIctory-xmem"
 FORK = "tommiehansen/VIctory-xmem"
 BRANCH = "prc/continuous-benchmark-coverage-20261206"
 PARKED = {402, 584, 585, 595, 618, 650, 652}
-NATIVE = {651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 652: "windows-latest"}
+NATIVE = {651: "windows-latest", 653: "ubuntu-24.04", 655: "windows-latest", 656: "windows-latest", 657: "windows-latest", 659: "windows-latest", 660: "windows-latest"}
 SHA = re.compile(r"[0-9a-f]{40}")
 JOB = re.compile(r"compare #(\d+) (cpu|software|native) ([0-9a-f]{40})")
 LEGACY = re.compile(r"compare #(\d+) ([0-9a-f]{40}) ([0-9a-f]{40}) (cpu|software|native)")
+PROOF = re.compile(r"qualified-route-(\d+)-(cpu|software|native)-([0-9a-f]{40})")
+# Verified successful historical routes from run 47590692671. These jobs
+# had truncated matrix names, so their identities were checked against
+# the discovery matrix, successful jobs and raw artifact names.
+LEGACY_VERIFIED = [
+	(217, "52b3ad4f443dd3030b7a9a2cc7346ad7ec3b85d4", "b581f7e0a8086158953a64068ba29305d5450d68", "cpu"),
+	(222, "268c1737520d004154d46241c22218f7ebd6c79e", "b581f7e0a8086158953a64068ba29305d5450d68", "cpu"),
+	(651, "62e9f08e59edda437335b8bb58d818ad7bae8218", "8c4e6633098326b94873f86140974306824b0cce", "cpu"),
+	(651, "62e9f08e59edda437335b8bb58d818ad7bae8218", "8c4e6633098326b94873f86140974306824b0cce", "native"),
+]
 
 
 def api(path):
@@ -36,7 +46,7 @@ def routes(p):
 	# the private Vulkan path already failed software timing; native here
 	# means the targeted capability/exactness fixture, not physical AMD.
 	if n != 653:
-		mode = "software" if "shader" in title or n == 656 else "cpu"
+		mode = "software" if "shader" in title or n in (656, 660) else "cpu"
 		os_name = "ubuntu-24.04" if mode == "software" else "windows-latest"
 		yield mode, os_name
 	if n in NATIVE:
@@ -54,6 +64,13 @@ def job_identity(name):
 	if m := LEGACY.fullmatch(name):
 		n, head, base, mode = m.groups()
 		return int(n), mode, route_key(int(n), head, base, mode)
+	return None
+
+
+def proof_identity(name):
+	if m := PROOF.fullmatch(name):
+		n, mode, key = m.groups()
+		return int(n), mode, key
 	return None
 
 
@@ -76,7 +93,7 @@ def plan(prs, history, limit):
 			# order by last attempt of the PR/route, even after a new head.
 			# otherwise rapidly changing branches can starve stable PRs.
 			last = last_pr_route.get((n, mode), 0)
-			rows.append((last, 0 if n in (655, 656) else 1, n, mode,
+			rows.append((last, 0 if n in (655, 656, 657, 659, 660) else 1, n, mode,
 				{"pr": n, "head": head, "base": base, "mode": mode, "os": os_name, "key": key}))
 	rows.sort(key=lambda x: x[:4])
 	return [r[-1] for r in rows[:limit]], len(rows)
@@ -90,6 +107,8 @@ def main():
 		p.error("limit must be 1..20")
 	prs = [x for page in api(f"repos/{UPSTREAM}/pulls?state=open&per_page=100") for x in page]
 	history = defaultdict(list)
+	for n, head, base, mode in LEGACY_VERIFIED:
+		history[(n, mode, route_key(n, head, base, mode))].append((47590692671, "success"))
 	pages = api(f"repos/{FORK}/actions/workflows/prc-paired-coverage.yml/runs?branch={BRANCH}&status=completed&per_page=100")
 	runs = [r for page in pages for r in page["workflow_runs"]]
 	for run in runs:
@@ -97,6 +116,13 @@ def main():
 			for job in page["jobs"]:
 				if key := job_identity(job["name"]):
 					history[key].append((run["id"], job["conclusion"]))
+		# A qualified marker is uploaded only after the actual comparison
+		# and its final author/head/base validation have succeeded. Unlike
+		# matrix job display names, this identity is not truncated.
+		for page in api(f"repos/{FORK}/actions/runs/{run['id']}/artifacts?per_page=100"):
+			for artifact in page["artifacts"]:
+				if key := proof_identity(artifact["name"]):
+					history[key].append((run["id"], "success"))
 	rows, pending = plan(prs, history, a.limit)
 	matrix = json.dumps({"include": rows}, separators=(",", ":"))
 	print(f"eligible pending routes: {pending}; selected: {len(rows)}")
