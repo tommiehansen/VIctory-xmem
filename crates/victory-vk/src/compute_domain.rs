@@ -70,23 +70,22 @@ pub struct ComputeDomain {
     buffers: BTreeMap<BufferId, LocalBuffer>,
     pipelines: BTreeMap<PipelineId, ComputePipeline>,
     allocated: u64,
-    next: u64,
     context: Context,
 }
 
 impl ComputeDomain {
     pub fn new() -> Result<Self> {
-        Ok(Self {buffers:BTreeMap::new(),pipelines:BTreeMap::new(),allocated:0,next:1,context:Context::new()?})
+        Ok(Self {buffers:BTreeMap::new(),pipelines:BTreeMap::new(),allocated:0,context:Context::new()?})
     }
 
     fn next_id(&mut self) -> Result<u64> {
-        let id=self.next;
-        self.next=self.next.checked_add(1).ok_or(vk::Result::ERROR_TOO_MANY_OBJECTS)?;
-        Ok(id)
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|id| id.checked_add(1))
+            .map_err(|_|vk::Result::ERROR_TOO_MANY_OBJECTS)
     }
 
     pub fn allocate(&mut self, bytes: u64) -> Result<BufferId> {
-        if bytes==0 || bytes>super::MAX_BYTES as u64 {return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);}
+        if bytes==0 || bytes%4!=0 || bytes>super::MAX_BYTES as u64 {return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);}
         let id=BufferId(self.next_id()?);
         let d=self.context.device.as_ref().unwrap();
         let mut b=LocalBuffer{device:d.clone(),buffer:vk::Buffer::null(),memory:vk::DeviceMemory::null(),bytes,allocation:0};
@@ -118,7 +117,11 @@ impl ComputeDomain {
 
     /// Cache exact SPIR-V and resource ABI, not a caller-supplied hash.
     /// No arbitrary shader reflection or descriptor arrays are assumed.
-    pub fn pipeline(&mut self, words:&[u32], bindings:usize, push_bytes:usize) -> Result<PipelineId> {
+    ///
+    /// # Safety
+    /// SPIR-V must be valid for the selected Vulkan device and the exact
+    /// fixed storage-buffer/push-constant ABI, with no other resource access.
+    pub unsafe fn pipeline(&mut self, words:&[u32], bindings:usize, push_bytes:usize) -> Result<PipelineId> {
         if words.first()!=Some(&0x07230203) || words.len()>1<<20
             || !(1..=MAX_BINDINGS).contains(&bindings) || push_bytes>MAX_PUSH_BYTES || push_bytes%4!=0
         {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
@@ -192,7 +195,11 @@ impl ComputeDomain {
     /// Validate the complete batch before recording or submitting anything.
     /// Conservative full compute dependency preserves producer/consumer
     /// visibility, including repeated buffer bindings and read/write aliases.
-    pub fn dispatch(&mut self, batch:&[Dispatch<'_>]) -> Result<()> {
+    ///
+    /// # Safety
+    /// The caller must prove that every invocation stays within the bound
+    /// resources, respects shader alias restrictions and has valid root data.
+    pub unsafe fn dispatch(&mut self, batch:&[Dispatch<'_>]) -> Result<()> {
         if batch.is_empty() || batch.len()>MAX_DISPATCHES {return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
         let mut descriptors=0;
         for op in batch {
