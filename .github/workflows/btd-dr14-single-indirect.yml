@@ -1,0 +1,20 @@
+name: DR XIV single indirect GPU clamp
+on:
+  push:
+    branches: ['btd/dr14-single-indirect-20261206']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Exact GPU argument and budget oracle
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib warp_single_record_clamp_exact -- --nocapture --test-threads=1 | tee single.log
+          grep -q 'DR14_SINGLE_INDIRECT_EXACT cases=384' single.log
+      - run: cargo test --locked -p victory-gpu --lib warp_budget_saturates_without_wraparound_and_preserves_draw_fields -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib warp_batch_clamps_as_the_clamp_of_one_does -- --nocapture --test-threads=1
