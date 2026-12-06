@@ -12392,6 +12392,15 @@ impl<'a> Lower<'a> {
     // The opt-in sample family preserves the original resource properties.
     fn native_texture_read(name:&str)->bool{
         if name=="image_load"{return true;}
+        // Meshlet culling queries and reads the depth pyramid with explicit
+        // levels. Only the handle changes; the original gather ordering,
+        // edge clamping and mip math stay untouched.
+        static QUERIES:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        if *QUERIES.get_or_init(||std::env::var("VICTORY_NATIVE_TEXTURE_QUERIES").as_deref()==Ok("1"))
+            && matches!(name,"image_get_resinfo"|"image_gather4_l"|"image_gather4_l_o"|
+                "image_gather4_lz"|"image_gather4_lz_o"|"image_get_lod"|
+                "image_sample_c_lz"|"image_sample_c"|"image_sample_c_cl")
+        {return true;}
         static SAMPLES:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         *SAMPLES.get_or_init(||std::env::var("VICTORY_NATIVE_TEXTURE_SAMPLES").as_deref()==Ok("1"))
             && matches!(name,"image_load_mip"|"image_sample"|"image_sample_l"|
@@ -21883,6 +21892,16 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    #[ignore = "native explicit-mip gather for depth-pyramid workloads"]
+    fn native_texture_sample_gather_exact(){native_texture_compute_fixture(true,0x44);}
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "native explicit-mip resource dimension query"]
+    fn native_texture_sample_resinfo_exact(){native_texture_compute_fixture(true,0x0e);}
+
+    #[test]
+    #[cfg(windows)]
     #[ignore = "translated fixed texel-offset SRV execution"]
     fn native_texture_sample_offset_exact(){native_texture_compute_fixture(true,0x37);}
 
@@ -21915,7 +21934,9 @@ mod tests {
                     0xBF8CC07F,
                 ];
                 let x=[0.25f32,0.5,0.75][(offset/4) as usize].to_bits();
-                if sample_opcode==0x37{
+                if sample_opcode==0x0e{
+                    words.extend([0x7E0002FF,if offset==0{0}else{1}]);
+                }else if sample_opcode==0x37{
                     // Offset +1 texel in X, followed by normalized coordinates.
                     words.extend([0x7E0002FF,1,0x7E0202FF,x,0x7E0402FF,0.5f32.to_bits()]);
                 }else if sample_opcode==0x22{
@@ -21928,9 +21949,12 @@ mod tests {
                     if sample_opcode==0x24{
                         let lod=[0.0f32,0.5,1.0][(offset/4) as usize];
                         words.extend([0x7E0402FF,lod.to_bits()]);
+                    }else if sample_opcode==0x44{
+                        words.extend([0x7E0402FF,1.0f32.to_bits()]);
                     }
                 }
-                words.extend([0xF0000108|(sample_opcode<<18),0x00A20200,
+                let operands=if sample_opcode==0x0e{0x00020200}else{0x00A20200};
+                words.extend([0xF0000108|(sample_opcode<<18),operands,
                     0xBF8C3F70,0xE0700000,0x80040200,S_ENDPGM]);
                 words
             }else{vec![
@@ -22005,12 +22029,13 @@ mod tests {
                         roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers,groups:[1,1,1]}).unwrap();
                     let expected=if sampled{
                         let level0=match offset {0=>pixels[0][0],4=>(pixels[0][0]+pixels[1][0])*0.5,_=>pixels[1][0]};
-                        match sample_opcode{
+                        if sample_opcode==0x0e{if offset==0{2}else{1}}
+                        else{match sample_opcode{
                             0x37=>pixels[1][0],
-                            0x22=>mip1,
+                            0x22|0x44=>mip1,
                             0x24=>match offset{0=>level0,4=>(level0+mip1)*0.5,_=>mip1},
                             _=>level0,
-                        }.to_bits()
+                        }.to_bits()}
                     }else{pixels.get((offset/4) as usize).map_or(0,|p|p[0].to_bits())};
                     assert_eq!(got,vec![vec![expected]],"texture offset={offset} mode={mode}");
                 }
