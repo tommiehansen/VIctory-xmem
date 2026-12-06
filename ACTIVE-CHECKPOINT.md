@@ -14,8 +14,9 @@ Supersedes ALL earlier physical-hardware promotion blocks. Physical AMD/gameplay
 ## Mandatory benchmark presentation
 Comparative PR/report/handoff results: Markdown tables (metric, baseline, candidate, absolute/% change, units); single metric may use structured list. Separate counts/bytes, timings, compiler stats, FPS; label paired vs pooled, show regressions/scope. Link CI/commits/limits, fence commands. BTD authors readable handoffs; PRC reformats open PRs, #633 first; preserve evidence, no formatting-only reruns. Full standard: ledger c701dda6.
 
-## Mandatory PR title format
-Use established English `Perf: GPU - <description>` or `Perf: Shader - <description>` (appropriate subsystem/type for other changes). PRC/BTD must verify title format before publication; TL checks compliance. #703/#704/#705 corrected by TL; metadata only.
+## Mandatory public PR format
+Before creation/update/Ready, enforce PR-FORMAT.md (tracking/phases-8-10): exact four headings, current benchmark table, merge rationale, then separator/details. Titles Type: Scope - Description, uppercase acronyms. PRC must audit/fix all author PR bodies now, metadata only, verify after writes; no format-only CI.
+
 
 ## Context discipline (all roles)
 - Filter ledgers/logs inside Code Mode; emit parsed summaries (routine output <= 2 KiB), exact relevant excerpts/errors only; never dump raw logs, full ledgers or diffs. Fetch full content internally for SHA-guarded appends; read historical evidence on demand.
