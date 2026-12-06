@@ -1,7 +1,7 @@
-name: PRC final-head mesh lane-count ACO
+name: PRC older compute exact ACO
 on:
   push:
-    branches: ['prc/mesh-lane-aco-final-20261206']
+    branches: ['prc/older-compute-aco-20261206']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -23,26 +23,43 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: isolated-mesh-lane-evidence
+          name: descriptor-opt-63
           repository: tommiehansen/VIctory-xmem
-          run-id: 47592893535
+          run-id: 47599287372
           github-token: ${{ github.token }}
-          path: final-head-input
-      - name: Preflight offline compiler dependencies
+          path: compute-input/descriptor0
+      - uses: actions/download-artifact@v4
+        with:
+          name: descriptor-opt-575
+          repository: tommiehansen/VIctory-xmem
+          run-id: 47599287372
+          github-token: ${{ github.token }}
+          path: compute-input/descriptor1
+      - uses: actions/download-artifact@v4
+        with:
+          name: licm-native
+          repository: tommiehansen/VIctory-xmem
+          run-id: 47599537235
+          github-token: ${{ github.token }}
+          path: compute-input/licm
+      - uses: actions/download-artifact@v4
+        with:
+          name: fp16-scale-exact
+          repository: tommiehansen/VIctory-xmem
+          run-id: 47599472392
+          github-token: ${{ github.token }}
+          path: compute-input/fp16
+      - name: Verify exact fixture exports
+        shell: bash
         run: |
-          set -eu
-          for tool in bash cmp cc python3 git cmake meson ninja spirv-val spirv-dis timeout tee grep; do
-            command -v "$tool"
-          done
+          set -euxo pipefail
           mkdir -p offline-export
-          find final-head-input -name '*.dxil' -exec cp {} offline-export/ \;
-          test "$(find offline-export -name '*.dxil' | wc -l)" = 15
-          for name in plain edge cull constant-add lane-add masked-exec two-guest-waves; do
-            test -s "offline-export/$name-0.dxil"
-            test -s "offline-export/$name-1.dxil"
+          for arm in 0 1; do
+            cp "$(find compute-input/descriptor$arm -name descriptor-pressure.dxil -print -quit)" "offline-export/descriptor-$arm.dxil"
+            cp "$(find compute-input/licm -name pressure-licm-$arm.dxil -print -quit)" "offline-export/licm-$arm.dxil"
+            cp "$(find compute-input/fp16 -name scale-chain-$arm.dxil -print -quit)" "offline-export/fp16-$arm.dxil"
           done
-          test -s offline-export/pixel.dxil
-          printf '%s\n' '5917d4af18b73e1954f88cbfebfe6bdb7bbe1348' '47592893535' > offline-export/production-revision.txt
+          printf '%s\n' '606 2d2f3eda476aca1aa0407244a9cca153ef4afea4 47599287372' '598 d92b12a84af1188020920c12404e5dc55c1dcf8d 47599537235' '586 e5dc5b1d912427f3e69afce7b97334877a956501 47599472392' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
@@ -109,12 +126,11 @@ jobs:
             test -s "$binary"
             sha256sum "$binary" >> offline-export/compiler-sha256.txt
           done
-      - name: Compile matched production mesh lane-count variants through SPIR-V and ACO
+      - name: Compile matched compute variants through SPIR-V and ACO
         run: |
-          bash tools/offline-aco/run-ngg.sh
-          cat offline-export/mesh-lane-pairs.md >> "$GITHUB_STEP_SUMMARY"
+          bash tools/offline-aco/run-compute-pairs.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mesh-lane-count-aco-evidence
+          name: older-compute-aco-evidence
           path: offline-export/
