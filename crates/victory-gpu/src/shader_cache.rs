@@ -114,6 +114,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_TRIANGLE_EARLY",
             "VICTORY_BVH_SLAB_PRUNE",
             "VICTORY_BVH_EMPTY_CHILD_PRUNE",
+            "VICTORY_BVH_EMPTY_GROUP_PRUNE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

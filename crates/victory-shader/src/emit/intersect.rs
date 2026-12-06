@@ -837,27 +837,45 @@ impl<'a> Lower<'a> {
         static EMPTY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         let empty_prune=*EMPTY.get_or_init(||std::env::var("VICTORY_BVH_EMPTY_CHILD_PRUNE").as_deref()==Ok("1"))
             && !self.ray_probe && !self.loop_probe;
+        static GROUP:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let group_prune=*GROUP.get_or_init(||std::env::var("VICTORY_BVH_EMPTY_GROUP_PRUNE").as_deref()==Ok("1"))
+            && !self.ray_probe && !self.loop_probe;
         let mut results=[([none;4],[infinity;4]);2];
         let mut ends=[wb,hb];
         for (arm,block) in [wb,hb].into_iter().enumerate(){
             self.cur=block;
-            let mut half=at;
-            let mut there=first;
-            // Keep the original three dwordx4 loads per 48-byte payload.
-            // Decode/test the children sequentially, not all coordinates
-            // across the width join. The second page is loaded only later.
-            let mut block_words=if vector_loads{
-                self.bvh_node_words(at,None,16,12)
-            }else{Vec::new()};
-            for n in 0..4 {
-                if arm==0 && n==2 {
-                    half=self.bvh_second_half(at);
-                    there=match (first,mapped(half)){
+            let group_size=if arm==0{2}else{4};
+            for start in (0..4).step_by(group_size){
+                let end=start+group_size;
+                // Empty groups need neither the 48-byte vector payload nor
+                // the second page's address translation. Preserve the
+                // first-page mapping gate for both halves of a wide node.
+                let group_skip=if group_prune{
+                    let head=self.cur;
+                    let mut any=self.s.m.bool(false);
+                    for &child in &children[start..end]{
+                        let valid=self.s.m.cmp(head,pred::NE,child,none);
+                        any=self.s.m.bin(head,Bin::Or,any,valid);
+                    }
+                    if let Some(mapped)=first{any=self.s.m.bin(head,Bin::And,any,mapped);}
+                    let work=self.s.m.new_block();
+                    let join=self.s.m.new_block();
+                    self.s.m.terminate(head,Term::CondBr(any,work,join));
+                    self.cur=work;
+                    Some((head,join))
+                }else{None};
+                let (half,there,offset)=if start==2{
+                    let half=self.bvh_second_half(at);
+                    let there=match (first,mapped(half)){
                         (Some(a),Some(b))=>Some(self.s.m.bin(self.cur,Bin::And,a,b)),
                         _=>None,
                     };
-                    if vector_loads{block_words=self.bvh_node_words(half,None,0,12);}
-                }
+                    (half,there,0)
+                }else{(at,first,16)};
+                let block_words=if vector_loads{
+                    self.bvh_node_words(half,None,offset,12)
+                }else{Vec::new()};
+                for n in start..end {
                 // The original slab result is unconditionally NONE when
                 // the child is absent or either required page is unmapped.
                 // Skip its coordinate loads (non-vector path), decoding
@@ -910,6 +928,20 @@ impl<'a> Lower<'a> {
                 }else{(id,dist)};
                 results[arm].0[n]=id;
                 results[arm].1[n]=dist;
+                }
+                if let Some((head,join))=group_skip{
+                    let tail=self.cur;
+                    self.s.m.terminate(tail,Term::Br(join));
+                    self.cur=join;
+                    for n in start..end{
+                        let id=self.s.m.phi(join,self.s.t.i32);
+                        self.s.m.set_phi(id,vec![(none,head),(results[arm].0[n],tail)]);
+                        let dist=self.s.m.phi(join,self.s.t.f32);
+                        self.s.m.set_phi(dist,vec![(infinity,head),(results[arm].1[n],tail)]);
+                        results[arm].0[n]=id;
+                        results[arm].1[n]=dist;
+                    }
+                }
             }
             ends[arm]=self.cur;
             self.s.m.terminate(self.cur,Term::Br(join));
