@@ -16,9 +16,9 @@ jobs:
       matrix:
         include:
           - name: integrated
-            head: 20af69d478ed5af040c0234689342d6ae396a53c
+            head: 080612c77af40775bd26d74b6e6297e424bc4b6f
             tests: 'hwrt::'
-            benchmark: ''
+            benchmark: 'prc_hwrt_remap_indirect_lifecycle'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,9 +43,12 @@ jobs:
         shell: bash
         env:
           FILTER: ${{ matrix.benchmark }}
+          VICTORY_D3D12_WARP: '1'
         run: |
           set -euo pipefail
-          cargo test --locked --release -p victory-gpu --lib "$FILTER" -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a native.txt
+          cargo test --locked --release -p victory-gpu --lib "$FILTER" -- --ignored --test-threads=1 --nocapture 2>&1 | tee remap-lifecycle.txt
+          test "$(grep -c HWRT_REMAP_LIFECYCLE remap-lifecycle.txt)" = 32
+          cat remap-lifecycle.txt >> native.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -60,23 +63,11 @@ jobs:
       max-parallel: 4
       matrix:
         include:
-          - name: combined-off-on
+          - name: streaming-preparation-increment
             base: 20af69d478ed5af040c0234689342d6ae396a53c
-            head: 20af69d478ed5af040c0234689342d6ae396a53c
+            head: 080612c77af40775bd26d74b6e6297e424bc4b6f
             suite: raytracing
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
-          - name: index-increment
-            base: 20af69d478ed5af040c0234689342d6ae396a53c
-            head: 20af69d478ed5af040c0234689342d6ae396a53c
-            suite: raytracing
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=0 VICTORY_HW_RT_FREED_INDEX=0 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
-            cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
-          - name: snapshot-increment
-            base: 20af69d478ed5af040c0234689342d6ae396a53c
-            head: 20af69d478ed5af040c0234689342d6ae396a53c
-            suite: raytracing
-            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=0
+            base_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
             cand_flags: VICTORY_HW_RT_FREED_GATHERED=1 VICTORY_HW_RT_FREED_INDEX=1 VICTORY_HW_RT_REMAP_SNAPSHOTS=1
     env:
       BASE_SHA: ${{ matrix.base }}
@@ -124,7 +115,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 20af69d478ed5af040c0234689342d6ae396a53c
+          ref: 080612c77af40775bd26d74b6e6297e424bc4b6f
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Foundation shader correctness
