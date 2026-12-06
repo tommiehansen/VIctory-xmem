@@ -40,7 +40,7 @@ checkout() {
 }
 : > "$out/revisions.txt"
 if gate_enabled binder; then
-checkout binder b5db9b272751b26d436352d4b762f3b5f5752863
+checkout binder 46be60aed76cec8b64a1503f64b587f1951a0a20
 (
   cd "$tmp/binder"
   export VICTORY_RECORD_PLACES=1
@@ -160,20 +160,23 @@ checkout sanitize d7bd1ba4f650b0000509c563627d63f551a2603b
 )
 fi
 if gate_enabled detile; then
-checkout detile 38d688c46edf632f1a2266520c27446b68c9622e
+checkout detile a539786ed564a3344d42099292d68b98ffe7437f
 (
   cd "$tmp/detile"
   export VICTORY_GPU_DETILE=1 VICTORY_GPU_DETILE_TEST_AMD=1
   cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired --no-run
   # Each process contains eight exact CPU/GPU paired blocks.
   # Alternate the allocation reuse policy between fresh processes.
+  for shape in 2m 8m 16m; do
+  case "$shape" in 2m) payload=2097152;; 8m) payload=8388608;; 16m) payload=16777216;; esac
   for ((outer=0;outer<blocks;outer++)); do
     if ((outer%2==0)); then order=(0 1 1 0); else order=(1 0 0 1); fi
     for pos in 0 1 2 3; do
       reuse="${order[$pos]}"
-      log="$out/604-$outer-$pos-$reuse.log"
-      VICTORY_GPU_DETILE_REUSE="$reuse" cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
+      log="$out/604-$shape-$outer-$pos-$reuse.log"
+      VICTORY_GPU_DETILE_TEST_SHAPE="$shape" VICTORY_GPU_DETILE_REUSE="$reuse" cargo test --locked --release -p victory-gpu --features diagnostics --lib gpudetile_production_prepared_copy_exact_and_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
       test "$(grep -c 'GPU_DETILE_ADAPTER id=.*physical=true' "$log")" -eq 1
+      test "$(grep -c "GPU_DETILE_SHAPE .*payload=$payload$" "$log")" -eq 1
       test "$(grep -c 'GPU_DETILE_PRODUCTION block=.*oracle=exact physical=true' "$log")" -eq 8
       if [[ "$reuse" == 1 ]]; then
         test "$(grep -c 'GPU_DETILE_REUSE_SUMMARY enabled=true hits=16 physical=true' "$log")" -eq 1
@@ -186,13 +189,14 @@ checkout detile 38d688c46edf632f1a2266520c27446b68c9622e
       grep -q 'test result: ok. 1 passed' "$log"
     done
   done
+  done
   # Report CPU fallback, fresh GPU allocation and warm GPU reuse separately.
   python3 - "$out" "$blocks" <<'PY'
 import pathlib, re, statistics, sys
 root=pathlib.Path(sys.argv[1]); outer=int(sys.argv[2]); data={}
 pattern=r'GPU_DETILE_PRODUCTION block=(\d+) order=\[([^]]+)\] prep_ns=\[([^]]+)\] total_ns=\[([^]]+)\] oracle=exact physical=true'
-for log in root.glob('604-*-*-*.log'):
-    _,b,pos,reuse=log.stem.split('-')
+for log in root.glob('604-*-*-*-*.log'):
+    _,shape,b,pos,reuse=log.stem.split('-')
     rows=re.findall(pattern,log.read_text(errors='replace'))
     assert len(rows)==8
     for block,order,prep,total in rows:
@@ -201,20 +205,21 @@ for log in root.glob('604-*-*-*.log'):
         for metric,values in [('prep',prep),('total',total)]:
             times=[int(v) for v in values.split(',')]
             for m,t in zip(mode,times):
-                data.setdefault((int(b),int(reuse),m,metric),[]).append(t)
+                data.setdefault((shape,int(b),int(reuse),m,metric),[]).append(t)
 with (root/'604-summary.md').open('w') as f:
-    f.write('| Metric | CPU fresh (us) | GPU fresh (us) | CPU reuse process (us) | GPU reuse (us) | Paired GPU reuse change | Wins |\n|---|---:|---:|---:|---:|---:|---:|\n')
-    for metric in ['prep','total']:
-        vals={}
-        for b in range(outer):
-            for reuse in [0,1]:
-                for mode in [0,2]:
-                    samples=data[b,reuse,mode,metric]
-                    assert len(samples)==32
-                    vals[b,reuse,mode]=statistics.median(samples)
-        med=[statistics.median(vals[b,reuse,mode] for b in range(outer))/1000 for reuse,mode in [(0,0),(0,2),(1,0),(1,2)]]
-        changes=[100*(vals[b,1,2]/vals[b,0,2]-1) for b in range(outer)]
-        f.write(f'| {metric} | '+ ' | '.join(f'{v:.3f}' for v in med)+f' | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/{outer} |\n')
+    f.write('| Shape | Metric | CPU fresh (us) | GPU fresh (us) | CPU reuse process (us) | GPU reuse (us) | Paired GPU reuse change | Wins |\n|---|---|---:|---:|---:|---:|---:|---:|\n')
+    for shape in ['2m','8m','16m']:
+        for metric in ['prep','total']:
+            vals={}
+            for b in range(outer):
+                for reuse in [0,1]:
+                    for mode in [0,2]:
+                        samples=data[shape,b,reuse,mode,metric]
+                        assert len(samples)==32
+                        vals[b,reuse,mode]=statistics.median(samples)
+            med=[statistics.median(vals[b,reuse,mode] for b in range(outer))/1000 for reuse,mode in [(0,0),(0,2),(1,0),(1,2)]]
+            changes=[100*(vals[b,1,2]/vals[b,0,2]-1) for b in range(outer)]
+            f.write(f'| {shape} | {metric} | '+ ' | '.join(f'{v:.3f}' for v in med)+f' | {statistics.median(changes):+.2f}% | {sum(c<0 for c in changes)}/{outer} |\n')
 PY
 )
 fi
