@@ -19,11 +19,11 @@ fn width(i:u64,large:bool)->u64 { if large {[4096,32768,65536,98304][i as usize%
 #[derive(Default)]
 struct ModelUploads { next:u64, current:u64, used:u64, allocations:u64 }
 impl ModelUploads {
-    fn alloc(&mut self,width:u64)->(u64,u64) {
-        if width>=BLOCK {self.next+=1;self.allocations+=1;return (self.next,width.next_multiple_of(BLOCK));}
+    fn alloc(&mut self,width:u64)->(Option<u64>,u64) {
+        if width>=BLOCK {self.next+=1;self.allocations+=1;return (None,width.next_multiple_of(BLOCK));}
         if self.current==0||self.used+width>BLOCK {self.next+=1;self.allocations+=1;self.current=self.next;self.used=0;}
         self.used+=width;
-        (self.current,BLOCK)
+        (Some(self.current),BLOCK)
     }
 }
 
@@ -70,12 +70,12 @@ fn run(ops:&[Step],arm:u8)->Row {
                         }
                     }
                 } else {
-                    match cache.get(&k,now).copied() {
+                    match (if arm==2 {cache.get_packed(&k)} else {cache.get(&k,now)}).copied() {
                         Some(v)=>v,
                         None=>{
                             let v=value(i);misses+=1;
                             if arm==1 {cache.insert(k,v,width.next_multiple_of(BLOCK),now);allocations+=1;}
-                            else {let (group,charge)=uploads.alloc(width);cache.insert_shared(k,v,group,charge,now);}
+                            else {let (group,charge)=uploads.alloc(width);cache.insert_packed(k,v,group,charge);}
                             v
                         }
                     }

@@ -1,7 +1,8 @@
 //! Bounded ownership of decoded meshlet upload buffers. Recorded lists and
 //! retained build inputs own independent resource references; eviction only
 //! drops the cache's reference, using the existing fence retirement path.
-use super::freed::{AddressMap, Spans};
+use super::freed::{AddressKey, AddressMap, DirectHashBuilder, Spans};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -10,6 +11,23 @@ pub(super) const BUDGET: u64 = 512 << 20;
 const IDLE_MS: u64 = 30_000;
 const SWEEP_MS: u64 = 5_000;
 type Key = (u64, u32, bool);
+
+// Preserve all key fields for equality and address invalidation, but hash
+// them together in one integer operation instead of three hasher calls.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MeshletKey(Key);
+impl Hash for MeshletKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (va, count, flip) = self.0;
+        let shape = (u64::from(count) << 1) | u64::from(flip);
+        state.write_u64(va.rotate_left(17) ^ shape.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+}
+impl AddressKey for MeshletKey {
+    fn address(self) -> u64 { self.0.0 }
+}
+
 
 struct Entry<T> {
     value: T,
@@ -32,11 +50,11 @@ pub(super) struct Stats {
 
 pub(super) struct MeshletCache<T> {
     // One pointer per map slot, as in the original Arc<DecodedIb> table.
-    map: AddressMap<Key, Box<Entry<T>>>,
+    map: AddressMap<MeshletKey, Box<Entry<T>>>,
     budget: u64,
     track_at: u64,
     // committed block address -> (charge, number of cache entries)
-    groups: HashMap<u64, (u64, usize)>,
+    groups: HashMap<u64, (u64, usize), DirectHashBuilder>,
     bytes: u64,
     peak: u64,
     hits: AtomicU64,
@@ -51,7 +69,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, groups: HashMap::new(), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, groups: HashMap::with_hasher(DirectHashBuilder::seeded()), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
@@ -72,7 +90,7 @@ impl<T> MeshletCache<T> {
     // recency only as ownership approaches the budget, before eviction.
     #[inline]
     pub(super) fn get_lazy(&self, key: &Key, clock: impl FnOnce() -> u64) -> Option<&T> {
-        let entry = self.map.get(key)?;
+        let entry = self.map.get(&MeshletKey(*key))?;
         if self.bytes >= self.track_at {
             let now = clock();
             if now > entry.used.load(Ordering::Relaxed) {
@@ -83,7 +101,27 @@ impl<T> MeshletCache<T> {
         Some(&entry.value)
     }
 
-    fn release_charge(groups: &mut HashMap<u64, (u64, usize)>, bytes: &mut u64, entry: &Entry<T>) {
+    // Admission epochs are sufficient for pressure ordering. No wall
+    // clock on misses or hits, and at most one recency write per epoch.
+    #[inline]
+    pub(super) fn get_packed(&self, key: &Key) -> Option<&T> {
+        let entry = self.map.get(&MeshletKey(*key))?;
+        if self.bytes >= self.track_at {
+            let epoch = (self.misses >> 6) + 1;
+            if epoch > entry.used.load(Ordering::Relaxed) {
+                entry.used.fetch_max(epoch, Ordering::Relaxed);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Some(&entry.value)
+    }
+
+    pub(super) fn insert_packed(&mut self, key: Key, value: T, group: Option<u64>, charge: u64) -> Vec<T> {
+        let group = group.map(|g| NonZeroU64::new(g).expect("nonzero committed GPU address"));
+        self.insert_inner(key, value, group, charge, (self.misses >> 6) + 1)
+    }
+
+    fn release_charge(groups: &mut HashMap<u64, (u64, usize), DirectHashBuilder>, bytes: &mut u64, entry: &Entry<T>) {
         if let Some(group) = entry.group {
             let group = group.get();
             let (charge, count) = groups.get_mut(&group).expect("owned block");
@@ -99,7 +137,7 @@ impl<T> MeshletCache<T> {
     }
 
     fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
-        let Some(entry) = self.map.remove(key) else { return false };
+        let Some(entry) = self.map.remove(&MeshletKey(*key)) else { return false };
         let entry = *entry;
         Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
         dropped.push(entry.value);
@@ -155,19 +193,30 @@ impl<T> MeshletCache<T> {
             if self.bytes > room {
                 let target = room.min(self.budget - self.budget / 4);
                 let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
-                    (entry.used.load(Ordering::Relaxed), *key)
+                    (entry.used.load(Ordering::Relaxed), key.0)
                 }).collect();
-                candidates.sort_unstable();
-                for (_, key) in candidates {
-                    if self.bytes <= target { break; }
-                    if self.remove(&key, &mut dropped) { self.evicted += 1; }
+                // Partition into oldest quarters rather than sorting the
+                // entire registry. Sort only the next eviction chunk to
+                // preserve exact age/tie ordering and avoid over-eviction.
+                let chunk = (candidates.len() / 4).max(1);
+                let mut rest = candidates.as_mut_slice();
+                while self.bytes > target && !rest.is_empty() {
+                    let n = chunk.min(rest.len());
+                    if n < rest.len() { rest.select_nth_unstable(n); }
+                    let (oldest, tail) = rest.split_at_mut(n);
+                    oldest.sort_unstable();
+                    for &mut (_, key) in oldest {
+                        if self.bytes <= target { break; }
+                        if self.remove(&key, &mut dropped) { self.evicted += 1; }
+                    }
+                    rest = tail;
                 }
             }
             self.add_charge(group, charge)
         };
         debug_assert!(self.bytes <= self.budget - added);
         self.bytes += added;
-        if let Some(old) = self.map.insert(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now) })) {
+        if let Some(old) = self.map.insert(MeshletKey(key), Box::new(Entry { value, charge, group, used: AtomicU64::new(now) })) {
             let old = *old;
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
             dropped.push(old.value);
@@ -187,7 +236,7 @@ impl<T> MeshletCache<T> {
         if now.saturating_sub(self.last_sweep) < SWEEP_MS { return Vec::new(); }
         self.last_sweep = now;
         let keys: Vec<_> = self.map.iter().filter_map(|(key, entry)| {
-            (now.saturating_sub(entry.used.load(Ordering::Relaxed)) >= IDLE_MS).then_some(*key)
+            (now.saturating_sub(entry.used.load(Ordering::Relaxed)) >= IDLE_MS).then_some(key.0)
         }).collect();
         let mut dropped = Vec::new();
         for key in keys {
@@ -209,6 +258,38 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_epoch_and_dedicated_charge() {
+        let mut c = MeshletCache::new_packed(true, 1024);
+        for i in 1..=8u64 { c.insert_packed((i*256, 3, false), i, None, 64); }
+        assert!(c.groups.is_empty());
+        assert_eq!(c.stats().bytes, 512);
+        for i in 0..128u64 {
+            c.insert_packed((256, 3, false), i, None, 64);
+            assert_eq!(c.stats().bytes, 512);
+        }
+        assert_eq!(c.get_packed(&(512, 3, false)), Some(&2));
+        for i in 9..=64u64 {
+            c.insert_packed((i*256, 3, false), i, None, 64);
+            assert!(c.stats().bytes <= 1024);
+        }
+        assert!(c.groups.is_empty());
+        c.invalidate(&Spans::One((0,u64::MAX)));
+        assert_eq!(c.stats().bytes,0);
+    }
+
+    #[test]
+    fn hwrt_meshlet_cache_key_shape_and_range_identity() {
+        let mut c=MeshletCache::new_packed(true, 1024);
+        for (i,key) in [(0x1000,3,false),(0x1000,3,true),(0x1000,4,false),(0x2000,3,false)].into_iter().enumerate() {
+            c.insert_packed(key,i,None,64);
+            assert_eq!(c.get_packed(&key),Some(&i));
+        }
+        c.invalidate(&Spans::One((0x1000,0x2000)));
+        assert_eq!(c.stats().entries,1);
+        assert_eq!(c.get_packed(&(0x2000,3,false)),Some(&3));
+    }
 
     #[test]
     fn hwrt_meshlet_cache_packed_hot_hits_do_not_read_clock() {

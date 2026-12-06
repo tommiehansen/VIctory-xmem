@@ -102,6 +102,13 @@ impl MeshletUpload {
         match self { Self::Dedicated { gpu_va, .. } | Self::Packed { gpu_va, .. } => *gpu_va }
     }
 
+    pub(super) fn cache_charge(&self) -> (Option<u64>, u64) {
+        match self {
+            Self::Dedicated { charge, .. } => (None, *charge),
+            Self::Packed { block, .. } => (Some(block.gpu_va), block.charge),
+        }
+    }
+
     pub(super) fn allocation(&self) -> (u64, u64) {
         match self {
             Self::Dedicated { gpu_va, charge, .. } => (*gpu_va, *charge),
@@ -292,15 +299,15 @@ mod tests {
             ->(ID3D12Resource,u64) {
             let k=key(i);
             if packed {
-                if let Some(e)=self.packed.read().unwrap().get_lazy(&k,now_ms) {
+                if let Some(e)=self.packed.read().unwrap().get_packed(&k) {
                     list.keep(e.buffer());
                     return (e.buffer().clone(),e.gpu_va());
                 }
                 let e=upload(&h.device,bytes,&self.uploads).unwrap();
-                let (group,charge)=e.allocation();
+                let (group,charge)=e.cache_charge();
                 list.keep(e.buffer());
                 let ret=(e.buffer().clone(),e.gpu_va());
-                self.packed.write().unwrap().insert_shared(k,e,group,charge,now_ms());
+                self.packed.write().unwrap().insert_packed(k,e,group,charge);
                 self.misses+=1;
                 ret
             } else {
