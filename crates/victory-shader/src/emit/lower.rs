@@ -21252,7 +21252,7 @@ mod tests {
                     shaders.push(shader);
                 }
                 assert_ne!(shaders[0].dxil,shaders[1].dxil);
-                let pipelines=shaders.iter().map(|s|host.compute_pipeline(s).unwrap()).collect::<Vec<_>>();
+                let pipelines=shaders.iter().enumerate().map(|(mode,s)|host.compute_pipeline(s).unwrap_or_else(|e|panic!("mode={mode} wave64={wave64} offset={offset} user_data={:?} cbvs={:?} srvs={:?} uavs={:?}: {e}",s.user_data_dwords(),s.root_cbvs,s.root_srvs,s.root_uavs))).collect::<Vec<_>>();
                 for len in [4u32,16,24,32] {
                     for shape in 0..4 {
                         let first=RECORDS_SPACE+128;
