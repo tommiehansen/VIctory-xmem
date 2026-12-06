@@ -224,6 +224,19 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
     }
 
+/// One overflow-safe full-span proof for wide scalar buffer loads.
+pub fn full_span_smem() -> bool {
+    #[cfg(test)]
+    if let Some(on)=TEST_FULL_SPAN_SMEM.get(){return on;}
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||crate::envs::var_os("VICTORY_FULL_SPAN_SMEM").is_some_and(|v|v=="1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FULL_SPAN_SMEM:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
