@@ -18,12 +18,14 @@ jobs:
           set -euxo pipefail
           cat tools/benchmark-suite/targeted-351/abi-factorial.rs >> crates/victory-shader/src/emit/raw_load_tests.rs
           cargo test --locked --release -p victory-shader --lib prc_same_shader_abi_factorial_exact --no-run
-          for arm in base abi shader both; do
-            PRC_ARM="$arm" cargo test --locked --release -p victory-shader --lib prc_same_shader_abi_factorial_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee -a factorial.log
+          for selected in 0 1; do
+            for arm in base abi shader both; do
+              PRC_CBV_INDEX="$selected" PRC_ARM="$arm" cargo test --locked --release -p victory-shader --lib prc_same_shader_abi_factorial_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee -a factorial.log
+            done
           done
-          test "$(grep -c 'PRC_ABI_FACTORIAL_EXACT .*oracle=exact' factorial.log)" = 12
+          test "$(grep -c 'PRC_ABI_FACTORIAL_EXACT .*dynamic=1 .*oracle=exact' factorial.log)" = 24
           for arm in base abi shader both; do
-            test "$(grep -c "PRC_ABI_FACTORIAL_EXACT .*arm=$arm " factorial.log)" = 3
+            test "$(grep -c "PRC_ABI_FACTORIAL_EXACT .*arm=$arm " factorial.log)" = 6
           done
       - uses: actions/upload-artifact@v4
         if: always()
