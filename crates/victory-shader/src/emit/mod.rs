@@ -2994,9 +2994,12 @@ mod tests {
             eprintln!("{label}: edge-flagged triangles drew");
             ran += 1;
         }
-        if ran == 0 {
+        if std::env::var("PRC_REQUIRE_MESH").as_deref()==Ok("1") {
+            assert!(ran>0,"no mesh execution: correctness gate not satisfied");
+        } else if ran == 0 {
             eprintln!("no device with mesh shaders; skipped");
         }
+        println!("PRC_MESH_EXACT devices={ran} arms={} texels={}",ran*36,ran*36*256);
     }
 
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE

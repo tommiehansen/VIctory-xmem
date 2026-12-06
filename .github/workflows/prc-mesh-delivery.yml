@@ -1,0 +1,29 @@
+name: PRC mesh delivery exactness
+on:
+  push:
+    branches: [prc/469-mesh-exact-delivery-20261206]
+permissions:
+  contents: read
+jobs:
+  mesh:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          cargo test --locked --release -p victory-shader --lib mesh_metadata -- --nocapture
+          cargo test --locked --release -p victory-shader --lib mesh_skips_initial_indices_only_when_every_primitive_is_written -- --nocapture
+          PRC_REQUIRE_MESH=1 cargo test --locked --release -p victory-shader --lib edge_flagged_triangles_draw_as_unflagged_ones -- --nocapture --test-threads=1 2>&1 | tee mesh.log
+          grep -E 'PRC_MESH_EXACT devices=[1-9][0-9]* arms=' mesh.log
+          cargo test --locked --release -p victory-shader --lib mesh_translation_variants -- --ignored --nocapture --test-threads=1 | tee benchmark.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-execution-and-benchmark
+          path: |
+            mesh.log
+            benchmark.log
