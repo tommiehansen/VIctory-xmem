@@ -480,6 +480,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    destination_hold: crate::stream_dest::Hold,
 }
 
 // SAFETY: as for `Lane`.
@@ -767,14 +768,15 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let (seq, read) = lane.reads.front()?;
+        let (seq, request, note) = (*seq, read.request, read.note);
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (_,read)=lane.reads.pop_front().expect("selected read");
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -788,10 +790,12 @@ impl Lanes {
             request,
             note,
             staging,
+            destination_hold:read.destination_hold,
         })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        job.destination_hold.finish();
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -969,10 +973,10 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    destination_hold: crate::stream_dest::Hold,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1217,7 +1221,10 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    let destination_hold=if request.options & PAGE_DESTINATION==0 {
+        crate::stream_dest::Hold::new(request.destination as usize,request.destination_size as usize)
+    }else{crate::stream_dest::Hold::default()};
+    queue(this, Command::Read(Read { request, note, destination_hold }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2186,7 +2193,7 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted
-            .push(Command::Read(Read { request: r, note }));
+            .push(Command::Read(Read { request: r, note, destination_hold:Default::default() }));
     }
 
     #[test]
