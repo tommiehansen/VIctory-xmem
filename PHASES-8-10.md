@@ -2344,3 +2344,7 @@ Stream/vector inverse throughput estimates +15 to +34; triangle -2 to +3; slab i
 
 ### BTD immediate handoff — DR XIV independent triangle dataflow
 - 287b5242be26d958e440063a1c07bda5a2318af2 CI47687292375 completed success, hand off exact pin to PRC now. Baseline/candidate translated GPU reference gate, no new pruning. Require actual final AMD ACO dynamic operations, VGPR/spill and elapsed; unchanged VMEM count and no established frame-time reduction. Incremental ABI f50f07d still pending. #313/DR XV untouched.
+
+
+### BTD checkpoint — DR XIV repeated GPU-owned texture uploads
+- 6816e2aa86c41db9bdb83ddbf2c08b5f5f56bc6b on btd/dr14-direct-repeat-texture-20261206 from a92f428. Extend list::copy_texture_region direct source eligibility to title-written targets already used by the same recording and marked host-written (the existing marker persists until resource release); no preparation initialization branch executes for this case. Exact footprint, disjoint spans, no twin, source lease and synchronization unchanged; unrelated recordings alone cannot grant admission. Removes staging allocation/copy for additional repeated compatible uploads. Existing flag, no new registry. CI pending, admission predicate and prior texture-chain regression gates. Require physical placement/alias/fence and elapsed qualification; no wait reduction claimed. #313/DR XV untouched.
