@@ -4674,18 +4674,29 @@ impl State {
         let probed = self.probe_before(list, p, [x, y, z],flags);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
-        #[cfg(feature = "diagnostics")]
-        let stamp = crate::host::rtstamps::before(&list.list);
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        #[cfg(feature = "diagnostics")]
+        let stamp = crate::host::rtstamps::before(&list.list);
         #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
         let direct=self.direct_vk_dispatch(list,p,[x,y,z],flags).unwrap_or(false);
         #[cfg(not(all(feature="direct-vulkan",target_pointer_width="64")))]
         let direct=false;
         if !direct { unsafe { list.list.Dispatch(x, y, z) }; }
+        #[cfg(feature = "diagnostics")]
+        if stamp.is_some() {
+            #[cfg(all(feature="direct-vulkan",target_pointer_width="64"))]
+            let route = if crate::probe::vk_census_enabled() {
+                p.stages.first().map(|stage| (stage.shader.hash.as_str(), direct))
+            } else { None };
+            #[cfg(not(all(feature="direct-vulkan",target_pointer_width="64")))]
+            let route = None;
+            crate::host::rtstamps::after_direct(&list.list, stamp, self.stamp_kind(p),
+                p.pso.as_raw() as usize, &p.name, route);
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4694,16 +4705,6 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "after");
-        #[cfg(feature = "diagnostics")]
-        if stamp.is_some() {
-            crate::host::rtstamps::after(
-                &list.list,
-                stamp,
-                self.stamp_kind(p),
-                p.pso.as_raw() as usize,
-                &p.name,
-            );
-        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);

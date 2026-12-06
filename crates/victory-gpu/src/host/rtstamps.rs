@@ -68,6 +68,7 @@ struct Pending {
     pso: usize,
     frame: u64,
     weight: u64,
+    route: Option<(String, bool)>,
 }
 
 #[derive(Default)]
@@ -80,6 +81,8 @@ struct Sums {
     pipelines: HashMap<usize, (Kind, u64, u64)>,
     /// Pairs never written (their list did not run).
     lost: u64,
+    routes: HashMap<(String, bool), (u64, u64)>,
+    route_overflow: u64,
 }
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
@@ -161,6 +164,7 @@ impl Drop for Scope<'_> {
                 label.as_ptr() as usize,
                 label,
                 weight,
+                None,
             );
         }
     }
@@ -210,7 +214,16 @@ pub(crate) fn after(
     pso: usize,
     name: &str,
 ) {
-    after_weighted(list, pair, kind, pso, name, 1);
+    after_weighted(list, pair, kind, pso, name, 1, None);
+}
+
+/// The selected path is attached to the existing timestamp pair, not a second query.
+pub(crate) fn after_direct(
+    list: &ID3D12GraphicsCommandList, pair: Option<usize>, kind: Kind,
+    pso: usize, name: &str, route: Option<(&str, bool)>,
+) {
+    after_weighted(list, pair, kind, pso, name, 1,
+        route.map(|(hash, direct)| (hash.to_owned(), direct)));
 }
 
 fn after_weighted(
@@ -220,6 +233,7 @@ fn after_weighted(
     pso: usize,
     name: &str,
     weight: u64,
+    route: Option<(String, bool)>,
 ) {
     let (Some(pair), Some(ring)) = (pair, RING.get().and_then(Option::as_ref)) else {
         return;
@@ -245,6 +259,7 @@ fn after_weighted(
     sums.pending.push(Pending {
         pair,
         weight,
+        route,
         kind,
         pso,
         frame: crate::frame::current(),
@@ -282,6 +297,15 @@ fn read(ring: &Ring, sums: &mut Sums, now: u64) {
             at.add(1).write_volatile(0);
         }
         let took = end.saturating_sub(start).saturating_mul(p.weight);
+        if let Some(key) = p.route {
+            if end < start || (sums.routes.len() >= 4096 && !sums.routes.contains_key(&key)) {
+                sums.route_overflow += 1;
+            } else {
+                let row = sums.routes.entry(key).or_default();
+                row.0 += 1;
+                row.1 = row.1.saturating_add(took);
+            }
+        }
         let k = sums.kinds.entry(p.kind).or_default();
         *k = (k.0 + p.weight, k.1 + took);
         let e = sums.pipelines.entry(p.pso).or_insert((p.kind, 0, 0));
@@ -325,6 +349,14 @@ pub(crate) fn line(frames: f64) {
             n as f64 / frames,
             kind.name()
         );
+    }
+    for ((hash, direct), (count, ticks)) in sums.routes.drain() {
+        tracing::info!(shader=%hash, route=if direct {"vulkan"} else {"d3d12"}, count,
+            gpu_span_ms=ticks as f64 / ring.ticks_per_ms, "DIRECT_VK_EXECUTION_SPAN");
+    }
+    if sums.route_overflow != 0 {
+        tracing::info!(count=sums.route_overflow, "DIRECT_VK_EXECUTION_REJECTED");
+        sums.route_overflow = 0;
     }
     sums.kinds.clear();
     sums.lost = 0;
