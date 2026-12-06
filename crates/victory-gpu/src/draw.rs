@@ -1370,6 +1370,30 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+fn same_target_keys(previous: Option<&(Vec<TargetKey>, Option<TargetKey>)>,
+    colors: &[TargetKey], depth: Option<TargetKey>) -> bool {
+    previous.is_some_and(|(old_colors, old_depth)| old_colors.as_slice() == colors && *old_depth == depth)
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_color_target_preparation_uses_exact_live_keys() {
+    let a = (10, (20, [1; 7]));
+    let b = (11, (21, [2; 7]));
+    let null = (0, (0, [3; 7]));
+    let previous = (vec![a, null, b], None);
+    assert!(same_target_keys(Some(&previous), &[a, null, b], None));
+    assert!(!same_target_keys(None, &[a, null, b], None));
+    assert!(!same_target_keys(Some(&previous), &[a, b], None));
+    assert!(!same_target_keys(Some(&previous), &[b, null, a], None));
+    assert!(!same_target_keys(Some(&previous), &[(12,a.1),null,b], None));
+    assert!(!same_target_keys(Some(&previous), &[(a.0,(20,[4;7])),null,b], None));
+    assert!(!same_target_keys(Some(&previous), &[a,null,b], Some(a)));
+    let mut keys = Few::<TargetKey, 8>::default();
+    for _ in 0..10 { keys.push(a); }
+    assert_eq!(&*keys, &[a;10]);
+}
+
 /// The host address of a root view: its buffer's host copy, or for a constant
 /// buffer not 256-byte aligned there (the console needs 16) a copy in upload
 /// memory. shortcut: a root view has no size; constant buffers are taken as 64
@@ -1809,10 +1833,11 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
-        self.settled = (u64::MAX, 0, 0);
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        // D3D12 has at most eight render targets. Keep the existing
+        // overflow behavior for title input outside that limit.
+        let mut views = Few::<(Option<&ID3D12Resource>, Option<crate::descriptor::RtvRecord>), 8>::default();
+        let mut keys = Few::<TargetKey, 8>::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -1831,8 +1856,8 @@ impl State {
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    views.push((None, Some(desc)));
+                if null.is_some() {
+                    views.push((None, Some(record)));
                     keys.push((0, record.key()));
                 }
                 continue;
@@ -1845,7 +1870,7 @@ impl State {
             list.render_target_written(record.resource);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            views.push((Some(texture), record.desc()));
+            views.push((Some(texture), Some(record)));
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
@@ -1861,14 +1886,20 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (
-            keys,
-            dsv.as_ref()
-                .map(|(texture, record)| (texture.as_raw() as usize, record.key())),
-        );
-        if self.host_targets.as_ref() == Some(&now) {
+        let depth_key = dsv.as_ref()
+            .map(|(texture, record)| (texture.as_raw() as usize, record.key()));
+        if same_target_keys(self.host_targets.as_ref(), &keys, depth_key) {
+            // The color targets were resolved live above, including the
+            // write declarations. A repeated color-only binding cannot
+            // invalidate their already settled state. Keep the existing
+            // epoch test at draw time; depth/twin paths stay conservative.
+            if self.depth != 0 {
+                self.settled = (u64::MAX, 0, 0);
+            }
             return;
         }
+        self.settled = (u64::MAX, 0, 0);
+        let now = (keys.to_vec(), depth_key);
         // Tests can construct a native pipeline directly through the device entry point.
         if crate::device::native_graphics_on() || cfg!(test) {
             let mut samples = None;
@@ -1887,7 +1918,7 @@ impl State {
             self.native_targets.targets.clear();
             self.native_targets
                 .targets
-                .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format))));
+                .extend(views.iter().map(|(r, v)| format(*r, v.and_then(|d| d.desc()).map(|d| d.Format))));
             self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v)| {
                 format(Some(r), v.depth_desc().map(|d| d.Format))
             });
@@ -1896,7 +1927,7 @@ impl State {
         self.host_targets = Some(now);
         let rtvs: Vec<_> = views
             .iter()
-            .map(|(texture, desc)| host.rtv(*texture, desc.as_ref()))
+            .map(|(texture, record)| host.rtv(*texture, record.and_then(|r| r.desc()).as_ref()))
             .collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
