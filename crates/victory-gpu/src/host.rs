@@ -2455,21 +2455,29 @@ fn texture_upload_arena_exact_offsets() {
             let mut timings = [0u128; 2];
             for mode in [pair % 2, 1 - pair % 2] {
                 let recording = host.new_list().expect("paired recording");
+                let sources: Vec<Vec<u8>> = (0..requests).map(|i| vec![i as u8; if i%2==0 {777} else {513}]).collect();
                 let started = std::time::Instant::now();
                 let mut slices = Vec::new();
                 for i in 0..requests {
                     let size = if i % 2 == 0 { 777 } else { 513 };
                     let (buffer, offset, data) = if mode == 0 {
-                        recording.upload(host, size).map(|(b, p)| (b, 0, p))
+                        recording.upload(host, size).map(|(b, p)| {
+                            recording.defer_fill(p, sources[i].as_ptr(), size as usize);
+                            (b, 0, p)
+                        })
                     } else {
-                        recording.texture_upload(host, size)
+                        recording.texture_upload_inner(host, size, Some(sources[i].as_ptr()))
                     }.expect("paired upload");
                     unsafe { data.write_bytes(i as u8, size as usize); }
                     slices.push((buffer, offset, data, size));
                 }
                 timings[mode] = started.elapsed().as_nanos();
                 assert_eq!(recording.deferred().uploads.len(), if mode == 0 { requests } else { requests.min(2) });
+                let d=recording.deferred();
+                assert_eq!(d.copies.len(),requests);
                 for (i, (_, offset, data, size)) in slices.iter().enumerate() {
+                    assert!(matches!(d.copies[i], Step::Fill(dst,src,len)
+                        if dst == *data as usize && src == sources[i].as_ptr() as usize && len == *size as usize));
                     assert_eq!(offset % 512, 0);
                     assert!(unsafe { std::slice::from_raw_parts(*data, *size as usize) }.iter().all(|&b| b == i as u8));
                 }
@@ -6200,16 +6208,42 @@ impl HostList {
     /// them into the already retained shared upload allocations, with the
     /// D3D12 placed-footprint alignment and no reuse before list retirement.
     /// Keep the original write-back L0 heap, and at most one active cursor.
-    pub(crate) fn texture_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    #[cfg(test)]
+    fn texture_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.texture_upload_inner(host, size, None)
+    }
+
+    pub(crate) fn texture_upload_fill(&self, host: &Host, source: *const u8, size: u64)
+        -> Option<(ID3D12Resource, u64)> {
+        self.texture_upload_inner(host, size, Some(source)).map(|(buffer, offset, _)| (buffer, offset))
+    }
+
+    fn texture_upload_inner(&self, host: &Host, size: u64, source: Option<*const u8>)
+        -> Option<(ID3D12Resource, u64, *mut u8)> {
         const MAX: u64 = 4 << 20;
+        let len = usize::try_from(size).ok()?;
+        let fill = |d: &mut Deferred, data: *mut u8| {
+            if let Some(src) = source {
+                d.copies.push(Step::Fill(data as usize, src as usize, len));
+            }
+        };
+        let dedicated = || {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            let mut d = self.deferred();
+            d.hold_upload(buffer.clone(), size);
+            fill(&mut d, data);
+            Some((buffer, 0, data))
+        };
         if size == 0 || size > MAX {
-            return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
+            return dedicated();
         }
         let mut d = self.deferred();
         if !d.texture_upload_seen {
             let (buffer, data) = host.shared_buffer(size)?;
             name(&buffer, || format!("list upload {size:#x}"));
             d.hold_upload(buffer.clone(), size);
+            fill(&mut d, data);
             d.texture_upload_seen = true;
             return Some((buffer, 0, data));
         }
@@ -6218,22 +6252,21 @@ impl HostList {
                 cursor.used = at + size;
                 let (index, data) = (cursor.index, cursor.data);
                 let buffer = d.uploads.get(index)?.clone();
-                return Some((buffer, at, (data as *mut u8).wrapping_add(at as usize)));
+                let dst = (data as *mut u8).wrapping_add(at as usize);
+                fill(&mut d, dst);
+                return Some((buffer, at, dst));
             }
         }
-        // Committed buffers are allocation-granular at 64 KiB. Reuse
-        // their tail instead of allocating a new resource for every copy.
         let capacity = size.next_multiple_of(64 << 10);
-        // Creation/mapping never accesses this recording. Keep its guard
-        // through publication rather than lock it twice on every cold upload.
         let Some((buffer, data)) = host.shared_buffer(capacity) else {
             drop(d);
-            return self.upload(host, size).map(|(buffer, data)| (buffer, 0, data));
+            return dedicated();
         };
         name(&buffer, || format!("list upload {capacity:#x}"));
         let index = d.uploads.len();
         d.hold_upload(buffer.clone(), capacity);
         d.texture_upload_cursor = Some(TextureUploadCursor { index, data: data as usize, used: size, capacity });
+        fill(&mut d, data);
         Some((buffer, 0, data))
     }
 

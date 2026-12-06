@@ -12,12 +12,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
-      - name: Arena exact and paired allocation timings
+      - name: Arena exact and paired production allocation plus fill publication timings
         shell: bash
         env:
           VICTORY_D3D12_WARP: '1'
         run: |
-          set -o pipefail
+          set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib texture_upload_arena_exact_offsets -- --ignored --nocapture --test-threads=1 | tee arena.log
           grep -q DR14_TEXTURE_UPLOAD_ARENA_EXACT arena.log
           test "$(grep -c PRC_TEXTURE_ARENA arena.log)" -eq 96

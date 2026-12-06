@@ -1146,11 +1146,9 @@ extern "system" fn copy_texture_region(
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => (buffer, 0),
                 None => {
-                    let Some((buffer, offset, staging)) = list.texture_upload(host, bytes) else {
+                    let Some((buffer, offset)) = list.texture_upload_fill(host, data, bytes) else {
                         return;
                     };
-                    // Same mapped write-back memory, with an aligned suballocation.
-                    list.defer_fill(staging, data, bytes as usize);
                     (buffer, offset)
                 }
             };
