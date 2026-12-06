@@ -653,10 +653,10 @@ impl Work for Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order,_) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals,_) => {
-                (1 + parts.len(), (&*lists, &*order), &signals[..])
+        let (count, lists, signals,current_boundary) = match self {
+            Job::Run(_, lists, order,b) => (1, (&*lists, &*order), &[][..],*b),
+            Job::Joined(_, lists, order, parts, signals,b) => {
+                (1 + parts.len(), (&*lists, &*order), &signals[..],*b)
             }
             _ => return Err(next),
         };
@@ -683,11 +683,7 @@ impl Work for Job {
                 // One prelude cannot satisfy different versions. Keep
                 // distinct title boundaries separate only when admitted.
                 if crate::host::semantic_feed::admitted() {
-                    let current=match self {
-                        Job::Run(_,_,_,b)|Job::Joined(_,_,_,_,_,b)=>*b,
-                        _=>unreachable!(),
-                    };
-                    if current!=*next_boundary {return Err(next);}
+                    if current_boundary!=*next_boundary {return Err(next);}
                 }
                 let runs: Vec<&crate::host::HostList> =
                     order.iter().map(|&i| more[i].host()).collect();

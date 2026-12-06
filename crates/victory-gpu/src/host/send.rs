@@ -428,17 +428,29 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
     ) {
-        let source = &self.memory.buffer;
+        unsafe {record_copies(host,list,&self.memory.buffer,dirty.iter().zip(&self.copies).map(|((shadow,_),copy)|(&shadow.buffer,copy)));}
+    }
+
+    /// The memory, to be kept until the submission has run.
+    pub(super) fn memory(self) -> Memory {
+        self.memory
+    }
+}
+
+/// Common native copy/scatter recording, shared by ordinary shadow sends
+/// and semantic event uploads. Destinations start in COMMON.
+unsafe fn record_copies<'a>(host:&Host,list:&ID3D12GraphicsCommandList,source:&ID3D12Resource,
+    destinations:impl Iterator<Item=(&'a ID3D12Resource,&'a Copy)>+Clone) {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let mut first = Vec::new();
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (dest_buffer, copy) in destinations.clone() {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                unsafe { list.CopyBufferRegion(dest_buffer, a as u64, source, from, n as u64) };
             }
             if copy.pairs.1 > 0 && !copy.runs.is_empty() {
-                first.push(transition(&shadow.buffer, dest, write));
+                first.push(transition(dest_buffer, dest, write));
             }
         }
         // SAFETY: the caller's; live objects.
@@ -447,17 +459,14 @@ impl Own {
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+                && destinations.clone().any(|(_,c)| c.pairs.1 > 0)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty
-                    .iter()
-                    .zip(&self.copies)
-                    .filter(|(_, c)| c.pairs.1 > 0)
+                for (dest_buffer, copy) in destinations.filter(|(_,c)|c.pairs.1>0)
                 {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, dest_buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;
@@ -471,12 +480,6 @@ impl Own {
                 }
             }
         }
-    }
-
-    /// The memory, to be kept until the submission has run.
-    pub(super) fn memory(self) -> Memory {
-        self.memory
-    }
 }
 
 #[cfg(test)]
@@ -697,8 +700,10 @@ impl EventBatch {
 
 /// A detached batch plus the exact persistent destination and exclusion
 /// snapshot. No title pointers or mutable staging survive detachment.
+enum EventData { Direct(EventBatch), Packed(Own,(u64,u64)) }
+
 pub(super) struct EventUpload {
-    batch: EventBatch,
+    data: EventData,
     dest: ID3D12Resource,
     excluded: Vec<(usize,usize)>,
     proof: Option<crate::semantic_heap::HeapProof>,
@@ -706,41 +711,89 @@ pub(super) struct EventUpload {
 
 impl EventUpload {
     pub(super) fn new(batch: EventBatch, dest: ID3D12Resource, excluded: &[(usize,usize)]) -> Self {
-        Self { batch, dest, excluded: excluded.to_vec(), proof: None }
+        Self { data:EventData::Direct(batch), dest, excluded: excluded.to_vec(), proof: None }
     }
 
     /// Stage detached immutable event bytes into XMEM's existing pool;
     /// no registry/event lock is held during host memory allocation.
     pub(super) fn from_capture(host:&Host, captured:crate::semantic_heap::Captured, dest:ID3D12Resource) -> Option<Self> {
         let proof=captured.proof;
-        let mut batch=EventBatch::new(proof.span.len(),&proof.excluded);
-        for write in captured.writes {
-            if !batch.capture(host,write.offset,&write.bytes) { return None; }
+        // Overlay before staging: overwritten bytes are never packed or
+        // copied to upload memory. Use the existing native Copy/Own layout.
+        let mut final_ranges=EventCopies::default();
+        for (i,w) in captured.writes.iter().enumerate() {
+            let end=w.offset.checked_add(w.bytes.len())?;
+            if end>proof.span.len() || proof.excluded.iter().any(|&(a,b)|a<end && w.offset<b) {return None;}
+            if !final_ranges.insert(EventRange{at:w.offset,end,source:i,offset:0}) {return None;}
         }
-        let mut upload=Self::new(batch,dest,&proof.excluded);
-        upload.proof=Some(proof);
-        Some(upload)
+        let scatter=final_ranges.iter().any(|r|short(r.at,r.end-r.at)) && pass(host).is_some();
+        let short_run=|r:&EventRange|scatter && short(r.at,r.end-r.at);
+        let mut at=0u64;let mut runs=Vec::new();let mut words=0u32;
+        let mut logical=0u64;let mut ranges=0u64;
+        for r in final_ranges.iter() {
+            let len=r.end-r.at;logical+=len as u64;ranges+=1;
+            if short_run(r) {words=words.checked_add(u32::try_from(len/4).ok()?)?;}
+            else {runs.push((r.at,at,len));at=at.checked_add((len as u64).next_multiple_of(16))?;}
+        }
+        let pairs=(at,words);
+        let size=at.checked_add((u64::from(words)*8).next_multiple_of(16))?;
+        if size==0 || size>u32::MAX as u64 {return None;}
+        let memory=memory(host,size)?;
+        let mut raw=runs.iter();let mut pair_at=at as usize;
+        for r in final_ranges.iter() {
+            let len=r.end-r.at;
+            let source=&captured.writes[r.source].bytes[r.offset..r.offset+len];
+            if short_run(r) {
+                for (i,word) in source.chunks_exact(4).enumerate() {
+                    let value=u32::from_le_bytes(word.try_into().ok()?);
+                    // SAFETY: the exclusively owned staging region is
+                    // aligned and sized for all pairs.
+                    unsafe {((memory.data+pair_at) as *mut [u32;2]).write([(r.at+i*4) as u32,value]);}
+                    pair_at+=8;
+                }
+            }else{
+                let &(_,offset,n)=raw.next()?;
+                assert_eq!(n,len);
+                // SAFETY: allocated offsets and immutable source are disjoint.
+                unsafe {std::ptr::copy_nonoverlapping(source.as_ptr(),(memory.data+offset as usize) as *mut u8,len);}
+            }
+        }
+        let excluded=proof.excluded.clone();
+        let own=Own{memory,copies:vec![Copy{runs,pairs}]};
+        Some(Self{data:EventData::Packed(own,(logical,ranges)),dest,excluded,proof:Some(proof)})
     }
 
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
 
     /// Logical destination bytes and disjoint copy ranges, after overlay.
     pub(super) fn counts(&self)->(u64,u64) {
-        self.batch.copies.iter().fold((0,0),|(bytes,runs),r|(bytes+(r.end-r.at) as u64,runs+1))
+        match &self.data {
+            EventData::Direct(batch)=>batch.copies.iter().fold((0,0),|(bytes,runs),r|(bytes+(r.end-r.at) as u64,runs+1)),
+            EventData::Packed(_,counts)=>*counts,
+        }
     }
 
     /// # Safety
     /// The caller orders this prelude before consumers and keeps this upload
     /// alive until their fence completes.
-    pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) -> bool {
+    pub(super) unsafe fn record(&self, host:&Host,list: &ID3D12GraphicsCommandList) -> bool {
         if self.proof.as_ref().is_some_and(|p| !crate::semantic_observer::graphics_current(p)) { return false; }
-        unsafe { self.batch.record(list, &self.dest, &self.excluded) }
+        match &self.data {
+            EventData::Direct(batch)=>unsafe {batch.record(list,&self.dest,&self.excluded)},
+            EventData::Packed(own,_)=>{
+                unsafe {record_copies(host,list,&own.memory.buffer,std::iter::once((&self.dest,&own.copies[0])));}
+                true
+            }
+        }
     }
 
     /// # Safety
     /// The submission that consumed this upload has completed.
     pub(super) unsafe fn finished(self) {
-        unsafe { self.batch.finished() };
+        match self.data {
+            EventData::Direct(batch)=>unsafe{batch.finished()},
+            EventData::Packed(own,_)=>give_back(own.memory()),
+        }
     }
 }
 

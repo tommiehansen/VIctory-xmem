@@ -4180,7 +4180,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 if let Some(events) = &events {
-                    if !events.record(list) {
+                    if !events.record(self,list) {
                         fail(format_args!("semantic event upload refused before consumer submission"));
                     }
                     let (bytes,ranges)=events.counts();

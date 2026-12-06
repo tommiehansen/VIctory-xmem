@@ -74,6 +74,7 @@ pub struct Registry {
     allocations: BTreeMap<(usize, usize), Allocation>,
     by_object: BTreeMap<usize, usize>,
     locks: BTreeMap<usize, WriteWindow>,
+    lock_tracking_lost:bool,
     max_len: usize,
     next_generation: u64,
     // Reservation provenance, not another ownership authority.
@@ -178,7 +179,7 @@ impl Registry {
         if object == 0 { return None; }
         self.release(object);
         let overlap = self.overlapping(span);
-        let eligible = eligible && overlap.is_empty();
+        let eligible = eligible && overlap.is_empty() && !self.lock_tracking_lost;
         for key in overlap { self.make_legacy(key); }
         let lifetime = self.next();
         let owner = if !eligible { Ownership::Legacy }
@@ -207,7 +208,8 @@ impl Registry {
     pub fn release(&mut self, object: usize) {
         if let Some(start) = self.by_object.remove(&object) {
             self.allocations.remove(&(start, object));
-            self.locks.retain(|_, lock| lock.object != object);
+            // Keep unresolved lock records until their actual close. An old
+            // close must never match a fresh object at the same address.
         }
     }
 
@@ -215,10 +217,12 @@ impl Registry {
     /// immutable generation on close. Partial, read, discard, overlapping
     /// or ambiguous locks remain legacy until their semantics are proved.
     pub fn lock_open(&mut self, lock: usize, object: usize, span: Span, mode: u8) {
-        if lock == 0 { self.invalidate(span); return; }
+        if lock == 0 || self.lock_tracking_lost {
+            self.invalidate(span); self.invalidate_object(object); return;
+        }
         if let Some(old) = self.locks.remove(&lock) {
             if let Some(key) = self.key(old.object) { self.make_legacy(key); }
-            self.invalidate(span);
+            self.invalidate(span); self.invalidate_object(object);
             return;
         }
         let Some(key) = self.key(object) else { self.invalidate(span); return; };
@@ -228,6 +232,15 @@ impl Registry {
             || a.open_writes != 0 || overlapping.as_slice() != [key] {
             self.invalidate(span);
             self.make_legacy(key);
+            return;
+        }
+        // Bound abandoned lock records. If the event stream is incomplete,
+        // refuse further immutable admission rather than recycle a token.
+        if self.locks.len()>=65_536 {
+            self.lock_tracking_lost=true;
+            self.locks.clear();
+            let keys:Vec<_>=self.allocations.keys().copied().collect();
+            for k in keys {self.make_legacy(k);}
             return;
         }
         let generation = self.next();
@@ -402,6 +415,21 @@ mod tests {
         r.lock_close(5, 1, first.span);
         assert!(!r.current(fresh));
         assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
+    }
+
+    #[test]
+    fn unresolved_lock_pointer_reuse_never_certifies_new_lifetime() {
+        let mut r=Registry::default();
+        r.allocate(1,s(100,100),true,true);
+        r.lock_open(5,1,s(100,100),2);
+        r.release(1);
+        r.allocate(1,s(100,100),true,true);
+        r.lock_open(5,1,s(100,100),2);
+        r.lock_close(5,1,s(100,100));
+        assert_eq!(r.version(1).unwrap().owner,Ownership::Legacy);
+        r.allocate(2,s(300,100),true,true);
+        r.lock_open(0,2,s(900,10),2);
+        assert_eq!(r.version(2).unwrap().owner,Ownership::Legacy);
     }
 
     #[test]
