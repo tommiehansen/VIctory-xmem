@@ -12644,6 +12644,9 @@ impl<'a> Lower<'a> {
         // Only clear NonUniform when the actual SSA expression proves
         // dispatch-uniformity. An unproven EXEC/phi/wave source retains
         // the original lane-local descriptor selection.
+        let index=if NATIVE_FIXED.get(){
+            self.s.m.collapse_uniform_descriptor_select(index,self.s.user_handle())
+        }else{index};
         let nonuniform = nonuniform && !(NATIVE_FIXED.get()
             && self.s.m.uniform_descriptor_index(index, self.s.user_handle()));
         if super::shader::records() != 0 && !sampler {

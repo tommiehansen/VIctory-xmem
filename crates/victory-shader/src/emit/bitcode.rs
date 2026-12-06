@@ -476,34 +476,49 @@ impl Module {
         self.uniform_user_value(v, user, true)
     }
 
-    fn uniform_user_value(&self, v: V, user: Option<V>, descriptor: bool) -> bool {
-        // Structural equality of a small pure integer/root-data expression.
-        // This is only used after proving the representative value uniform.
-        // Distinct control flow, mutable loads, undef and wave operations
-        // never establish equality here.
-        fn same_expr(m:&Module,a:V,b:V,left:&mut usize)->bool {
-            if a==b {return true;}
-            if *left==0 {return false;}
-            *left-=1;
-            let (V::Inst(a),V::Inst(b))=(a,b) else{return false;};
-            let (a,b)=(&m.insts[a as usize],&m.insts[b as usize]);
-            if a.ty!=b.ty{return false;}
-            match (&a.op,&b.op) {
-                (Op::Bin(x,a,b),Op::Bin(y,c,d)) if x==y =>
-                    same_expr(m,*a,*c,left)&&same_expr(m,*b,*d,left),
-                (Op::Cast(x,a),Op::Cast(y,b)) if x==y =>same_expr(m,*a,*b,left),
-                (Op::Cmp(x,a,b),Op::Cmp(y,c,d)) if x==y =>
-                    same_expr(m,*a,*c,left)&&same_expr(m,*b,*d,left),
-                (Op::Extract(V::Inst(a),i),Op::Extract(V::Inst(b),j)) if i==j=>{
-                    match (&m.insts[*a as usize].op,&m.insts[*b as usize].op) {
-                        (Op::Call(f,a),Op::Call(g,b)) =>
-                            f==g&&m.funcs[*f as usize].name=="dx.op.cbufferLoadLegacy.i32"&&a==b,
-                        _=>false,
-                    }
+    // Structural equality of a small pure integer/root-data expression.
+    // This is only used after proving the representative value uniform.
+    // Distinct control flow, mutable loads, undef and wave operations
+    // never establish equality here.
+    fn same_expr(m:&Module,a:V,b:V,left:&mut usize)->bool {
+        if a==b {return true;}
+        if *left==0 {return false;}
+        *left-=1;
+        let (V::Inst(a),V::Inst(b))=(a,b) else{return false;};
+        let (a,b)=(&m.insts[a as usize],&m.insts[b as usize]);
+        if a.ty!=b.ty{return false;}
+        match (&a.op,&b.op) {
+            (Op::Bin(x,a,b),Op::Bin(y,c,d)) if x==y =>
+                Module::same_expr(m,*a,*c,left)&&Module::same_expr(m,*b,*d,left),
+            (Op::Cast(x,a),Op::Cast(y,b)) if x==y =>Module::same_expr(m,*a,*b,left),
+            (Op::Cmp(x,a,b),Op::Cmp(y,c,d)) if x==y =>
+                Module::same_expr(m,*a,*c,left)&&Module::same_expr(m,*b,*d,left),
+            (Op::Extract(V::Inst(a),i),Op::Extract(V::Inst(b),j)) if i==j=>{
+                match (&m.insts[*a as usize].op,&m.insts[*b as usize].op) {
+                    (Op::Call(f,a),Op::Call(g,b)) =>
+                        f==g&&m.funcs[*f as usize].name=="dx.op.cbufferLoadLegacy.i32"&&a==b,
+                    _=>false,
                 }
-                _=>false,
             }
+            _=>false,
         }
+    }
+
+    /// The chosen operand of an equivalent pure select dominates the select
+    /// itself and therefore its uses. Do not select a predecessor's phi
+    /// value: its dominance at the join is not established by equality.
+    pub(crate) fn collapse_uniform_descriptor_select(&self,mut v:V,user:Option<V>)->V {
+        for _ in 0..8 {
+            let V::Inst(i)=v else{break;};
+            let Op::Select(_,a,b)=self.insts[i as usize].op else{break;};
+            let mut budget=32;
+            if !Self::same_expr(self,a,b,&mut budget)||!self.uniform_descriptor_index(a,user){break;}
+            v=a;
+        }
+        v
+    }
+
+    fn uniform_user_value(&self, v: V, user: Option<V>, descriptor: bool) -> bool {
         fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize, descriptor: bool) -> bool {
             if *left == 0 {
                 return false;
@@ -523,7 +538,7 @@ impl Module {
                         // Equal uniform expressions need no proof about EXEC/condition.
                         if descriptor {
                             let mut equality_budget=32;
-                            if same_expr(m,*a,*b,&mut equality_budget) {
+                            if Module::same_expr(m,*a,*b,&mut equality_budget) {
                                 return uniform(m,*a,user,left,descriptor);
                             }
                         }
@@ -538,7 +553,7 @@ impl Module {
                         let mut equality_budget=32;
                         first!=v && uniform(m,first,user,left,descriptor)
                             && incoming.iter().all(|(value,_)|
-                                *value!=v && same_expr(m,first,*value,&mut equality_budget))
+                                *value!=v && Module::same_expr(m,first,*value,&mut equality_budget))
                     }
                     Op::Extract(V::Inst(source), _) => {
                         let Op::Call(func, args) = &m.insts[*source as usize].op else {
@@ -1686,6 +1701,11 @@ mod tests {
         for value in [lane,mixed,unequal,pending,cycle,non_equivalent,unequal_tree] {
             assert!(!m.uniform_descriptor_index(value,None));
         }
+        let nested=m.select(b,divergent,equivalent,equivalent);
+        assert_eq!(m.collapse_uniform_descriptor_select(nested,None),shifted);
+        assert_eq!(m.collapse_uniform_descriptor_select(non_equivalent,None),non_equivalent);
+        assert_eq!(m.collapse_uniform_descriptor_select(equal_tree,None),equal_tree,
+            "equivalent phi operands do not establish predecessor dominance");
     }
 
     #[test]
