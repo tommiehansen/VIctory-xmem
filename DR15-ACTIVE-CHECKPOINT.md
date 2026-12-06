@@ -8,7 +8,7 @@ Owner: DR XV Dev (Semantic GPU Memory PR chat). Resume here first; reconcile liv
 - [Full technical implementation history and limitations](https://github.com/tommiehansen/VIctory-xmem/blob/dev/dr15-semantic-memory-20261206/docs/dr15-semantic-memory.md)
 - [Development branch](https://github.com/tommiehansen/VIctory-xmem/tree/dev/dr15-semantic-memory-20261206)
 - Base upstream main: 8c4e6633098326b94873f86140974306824b0cce.
-- Latest development commit: 35a5f36415bb9812f702bd408191b8de539883b4 (inline <=64-byte immutable event payloads, with exact length/revision and threshold tests). Prior 5cdc2bd buffered per-frame replay traces outside measured loop.
+- Latest development commit: 2e586be4665302eb2430d0f3d71bac1bee4c8fd4 (aside-only activation and direct-copy accounting tests). 9dbe843a routes asynchronous heap-view refreshes through the same semantic proof; 8cea566c removes single-event scatter dispatch and range allocation; 35a5f364 inlines <=64-byte captures.
 - Prior audited head: 504fe529071a184a55e9e113a95df99fbd2cca6a.
 
 ## Completed, with scope
@@ -20,24 +20,21 @@ Owner: DR XV Dev (Semantic GPU Memory PR chat). Resume here first; reconcile liv
 - One master opt-in VICTORY_SEMANTIC_MEMORY=1; diagnostics control separately. No normal live title replica admission yet.
 
 ## CI / benchmark evidence
-[Run 47691327232](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47691327232) at 504fe529: portable and native PASS; paired WARP exact readback PASS (2048 measured frames, 1 MiB per frame); strict performance gate FAIL (inconclusive).
-Pooled means (us), candidate vs baseline:
+Historical runs 47691327232 (504fe529) and 47693635762 (5cdc2bd) had exact replay, but failed strict performance gate (inconclusive). Full negative evidence and tables retained at tracking commit e1ec91bc. Never rerun unchanged candidates until lucky.
+[Run 47694009294](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694009294) at 35a5f364: native and portable PASS; replay exact evidence accepted, strict gate FAIL (regression). 2048 measured 1 MiB readbacks. Pooled means (us):
 | Scenario | CPU prep baseline | Candidate | Wall baseline | Candidate | Wall change |
 |---|---:|---:|---:|---:|---:|
-| clean | 11.828 | 8.434 | 499.873 | 477.188 | -4.54% |
-| sparse | 60.277 | 41.375 | 553.100 | 514.618 | -6.96% |
-| dense | 106.977 | 39.043 | 660.945 | 681.906 | +3.17% |
-| burst | 70.465 | 38.348 | 570.463 | 513.283 | -10.02% |
-Dense wall direction inconclusive; wait interval +96.676 us, causal attribution unproved. Clean p50 and sparse p95 inconclusive; sparse announcement +0.156 us and burst packing +0.199 us observed diagnostic regressions. Exact readback and native copy accounting are separate gates; retain negative evidence.
-[Run 47693635762](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47693635762) at 5cdc2bd: portable PASS; replay exact evidence accepted, strict gate FAIL (inconclusive); native still running when inspected. Pooled means in us:
-| Scenario | CPU prep baseline | Candidate | Wall baseline | Candidate | Wall change |
-|---|---:|---:|---:|---:|---:|
-| clean | 11.266 | 7.266 | 467.750 | 490.016 | +4.76% |
-| sparse | 58.520 | 46.879 | 627.814 | 522.046 | -16.85% |
-| dense | 120.016 | 49.457 | 633.429 | 575.801 | -9.10% |
-| burst | 74.875 | 49.109 | 540.425 | 527.213 | -2.44% |
-Dense p95 +20.15% inconclusive; clean and burst wall inconclusive, sparse and dense wall non-regressed by paired direction. Log buffering did not resolve wait variation. Do not treat either run as promotion.
-[Run 47694009294](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694009294) at 35a5f364: running; inline payload removes per-event heap allocation for <=64-byte capture, not queue vector allocation or process memory read. Larger payloads retain exact fallible heap path. Queue entries larger; MAX_EVENTS bounds metadata, measure memory cost and performance. No validated gain yet.
+| clean | 10.934 | 8.234 | 584.478 | 497.108 | -14.95% |
+| sparse | 59.965 | 46.996 | 512.973 | 512.857 | -0.02% |
+| dense | 118.828 | 48.863 | 634.408 | 563.541 | -11.17% |
+| burst | 73.914 | 47.414 | 538.908 | 521.486 | -3.23% |
+Sparse p95 777.7 -> 786.6 us (+1.14%, regression); other tail/mean metrics inconclusive (clean p50/p95, sparse wall, dense p95, burst wall/p95). Diagnostic regressions: clean announce +0.009 us (no events), sparse announce +0.085 us, dense pack +0.047 us. No promotion. Inline capture increases queue-entry size, bounded by MAX_EVENTS; no causal gain established vs prior revision.
+
+## Current candidates
+- 8cea566c: for one immutable range, no heap range plan/sort, one direct CopyBufferRegion even for a short aligned run instead of scatter dispatch (removes root/PSO/dispatch and halves pair staging bytes); multiple ranges retain overlap/scatter. Raw-only recording avoids compute pass lookup. Run [47694445504](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47694445504) portable PASS, native/replay pending at last inspection.
+- 9dbe843a: HostList::take_coming formerly bypassed Deferred::refresh and could omit the semantic consumer flag for a fed view found asynchronously; non-diagnostic fed views now validate and retain lifetime without queuing a legacy Step::Refresh, diagnostic steps keep original order. Disabled path retains legacy partition/splice.
+- 2e586be4: paired replay warm-up uses aside-only view discovery (no keep marker), exact readback and consumer-flag assertion. Sparse candidate asserts one raw copy per event, zero scatter words. Measured frame count and strict gate unchanged. Current-head CI not yet listed when inspected.
+- User directive: regressions not allowed; aim for substantial actual performance gains, not just lower prep or favorable means. Keep all adverse evidence, do not claim readiness until qualified. No actual title admission yet.
 
 ## Overlap audit delta
 - #611 geometry_card.rs patch: placed-buffer class and caller-provided stream address, count*stride copy, +0x38 redirection, 13 root loads, UAV aliases, stream chunk/map release. Existing reuse after 4 frames/500 ms is not consumer fence proof; tex_lock merely counts. Integrate exact identity and eligible placement semantics into unified generations only; do not copy second detour/allocator or rely on time retirement. Requires generation, alias, mutation, and actual in-flight consumer retirement contracts.
