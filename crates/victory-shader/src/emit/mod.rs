@@ -2755,6 +2755,29 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res)
     }
 
+    /// Export actual translated guest mesh programs with matching pixel IO
+    /// for the offline RADV graphics pipeline audit.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "offline mesh compiler export"]
+    fn export_ngg_production_mesh() {
+        let out = std::path::PathBuf::from(std::env::var_os("VICTORY_NGG_EXPORT").expect("export path"));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ).expect("strict DXIL validator");
+        let mut ps = constant_color();
+        validator.validate(&mut ps).expect("pixel DXIL");
+        std::fs::write(out.join("pixel.dxil"), &ps).unwrap();
+        for (name, prim) in [("lane-local", TRIANGLE), ("edge-flags", TRIANGLE | EDGE_FLAGS), ("culled", TRIANGLE | CULL)] {
+            let mut ms = triangle_mesh(prim).expect("production mesh translation");
+            assert!(ms.user_data.is_empty() && ms.root_cbvs.is_empty() && ms.root_srvs.is_empty() && ms.root_uavs.is_empty());
+            validator.validate(&mut ms.dxil).expect("mesh DXIL");
+            std::fs::write(out.join(format!("{name}.dxil")), &ms.dxil).unwrap();
+            println!("NGG_EXPORT name={name} bytes={} guest_wave=32", ms.dxil.len());
+        }
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
