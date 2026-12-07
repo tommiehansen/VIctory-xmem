@@ -21418,7 +21418,30 @@ mod tests {
             let native=super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
             assert!(native.record_ranges.1 < base.record_ranges.1);
             assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
-            for (mode, lowered) in [base,native].into_iter().enumerate() {
+            let variants = if width > 1 {
+                super::NATIVE_MINIMUM.set(false);
+                let prior = super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+                super::NATIVE_MINIMUM.set(true);
+                assert_eq!(prior.user_data.len(), native.user_data.len(), "no extra root word");
+                assert!(native.user_data.iter().any(|u| matches!(u.root,
+                    RootType::Other(k) if super::super::native_raw_minimum(k) == Some(offset + width * 4))));
+                if width == 2 && offset == 0 {
+                    let mut shared = words.clone();
+                    assert_eq!(shared.pop(), Some(S_ENDPGM));
+                    shared.extend([0xE0300000 | (width_opcode << 18) | 4, 0x80020200,
+                        0xBF8C0F70, 0xE0700000 | (width_opcode << 18) | 16, 0x80040200, S_ENDPGM]);
+                    super::NATIVE_MINIMUM.set(false);
+                    let shared_prior = super::with_native_fixed(|| lower_group_with_lds(&shared, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+                    super::NATIVE_MINIMUM.set(true);
+                    let shared_candidate = super::with_native_fixed(|| lower_group_with_lds(&shared, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+                    assert_eq!(shared_prior.dxil, shared_candidate.dxil, "shared descriptor must retain prior code");
+                    assert!(shared_candidate.user_data.iter().all(|u| !matches!(u.root,
+                        RootType::Other(k) if super::super::native_raw_minimum(k).is_some())));
+                    println!("DEV2_A5_SHARED_FALLBACK_EXACT");
+                }
+                vec![base, prior, native]
+            } else { vec![base, native] };
+            for (mode, lowered) in variants.into_iter().enumerate() {
                 assert_eq!(lowered.wave_size,None,"lane-independent fixture must not require a fixed wave");
                 let mut shader=HostShader {
                     stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
@@ -21441,7 +21464,7 @@ mod tests {
                     constants[u.index as usize]=match (u.root,u.slot) {
                         (RootType::Table,0)=>0,
                         (RootType::Table,1)=>32,
-                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_RAW_SRV=>0,
+                        (RootType::Other(k),0) if super::super::native_raw_root(RootType::Other(k))=>0,
                         _=>panic!("unexpected ABI root {u:?}"),
                     };
                 }
@@ -21458,7 +21481,13 @@ mod tests {
                     }
                     records[16..].copy_from_slice(data);
                     let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
-                    views[0]=View::Buffer{data,stride:Stride::Raw};
+                    let minimum = shader.user_data.iter().find_map(|u| match u.root {
+                        RootType::Other(k) => super::super::native_raw_minimum(k),
+                        _ => None,
+                    });
+                    views[0]=if minimum.is_some_and(|end| end > data.len() as u32 * 4) {
+                        View::NullRaw
+                    } else { View::Buffer{data,stride:Stride::Raw} };
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes*width);
                     let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
