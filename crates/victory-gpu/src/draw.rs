@@ -4527,6 +4527,8 @@ impl State {
             && p.stages.len() == 1 && p.stages[0].translated().native_copy
             && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
             && self.try_native_copy(list, x);
+        #[cfg(test)]
+        if native_copy {DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);}
         if native_copy {
             self.copied();
         } else {
@@ -6619,4 +6621,47 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR36_NATIVE_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
+#[test]
+fn dr36_native_copy_guest_activation() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_copy_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let dst=crate::shadow::dr36_placed_fixture(65536+256);
+    let src=crate::shadow::dr36_placed_fixture(65536+256);
+    unsafe {
+        for (i,v) in std::slice::from_raw_parts_mut(src.data.cast::<u32>(),16448).iter_mut().enumerate(){
+            *v=(i as u32).wrapping_mul(2654435761);
+        }
+    }
+    for groups in [256u32,1]{
+        let n=groups as usize*64;
+        unsafe{std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),16448).fill(0x5a5a5a5a);}
+        let list=host.new_list().unwrap();
+        let mut state=State::default();
+        state.set_pipeline(p);
+        state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+        state.set_view(true,0,src.address+64);
+        state.set_view(true,1,dst.address+128);
+        let before=DR36_NATIVE_ACTIVATIONS.get();
+        state.dispatch_now(&list,groups,1,1,0);
+        assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(groups==256));
+        list.close();host.execute(&[&list]);
+        unsafe{
+            let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),16448);
+            assert_eq!(&out[32..32+n],&std::slice::from_raw_parts(src.data.cast::<u32>(),16448)[16..16+n]);
+            assert!(out[..32].iter().chain(&out[32+n..]).all(|&x|x==0x5a5a5a5a));
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        list.reset();
+        println!("DR36_GUEST_COPY_EXACT groups={groups} native={}",groups==256);
+    }
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
 }
