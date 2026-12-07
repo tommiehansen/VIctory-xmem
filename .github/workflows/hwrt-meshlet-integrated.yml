@@ -2,7 +2,7 @@ name: HWRT native cold cache differential
 on:
   push:
     branches:
-      - hwrt/issue-658-specialized-meshlet-hash
+      - hwrt/issue-658-single-probe-eviction
 jobs:
   native:
     runs-on: ubuntu-latest
