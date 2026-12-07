@@ -5661,6 +5661,19 @@ impl HostList {
     }
 
     #[cfg(test)]
+    pub(crate) fn pr_baseline_twins_written(&self) {
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.twin_publications.fetch_add(1, Ordering::Relaxed);
+        for u in twins.values_mut().filter(|u| u.writing) {
+            u.writing = false;
+            u.behind[0] = Some(true);
+            self.changed_something();
+        }
+        self.twins_pending.store(false,Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_twin_publications(&self) -> (bool, u32, Vec<(bool, [Option<bool>; 2])>) {
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         (
