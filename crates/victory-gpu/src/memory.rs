@@ -132,6 +132,12 @@ const SWEEP: usize = 128;
 const STRETCH: u64 = 128 << 20;
 const STRETCHES: usize = 1 << 10;
 const STRETCH_TOP: usize = COPIES as usize - 1 - card::LIMIT;
+// One native piece slot covers at most 256 MiB, exactly as larp-amd.
+// Reserve a disjoint range below the existing UM stretches and card pages.
+const PIECE_SLOTS:usize=512;
+const PIECE_FIRST:usize=STRETCH_TOP+1-STRETCHES-PIECE_SLOTS;
+fn piece_number(index:u32)->Option<usize>{((index as usize)<PIECE_SLOTS).then_some(PIECE_FIRST+index as usize)}
+use crate::semantic_pieces::native::DirectorySlot;
 const CELL: u64 = crate::um::CELL as u64 / PAGE;
 const LOOKAHEAD_CELLS: usize = 4;
 
@@ -261,6 +267,8 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
+    piece_slots:std::collections::BTreeMap<u32,DirectorySlot>,
+    piece_revision:u64,
     card_pages: Vec<(u64, ID3D12Resource)>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
@@ -377,6 +385,8 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
+            piece_slots:Default::default(),
+            piece_revision:0,
             card_pages: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
@@ -430,7 +440,8 @@ impl Memory {
     fn possible(&mut self, page: u64) -> bool {
         // Not the last entry: addresses past the directory read it, and it
         // stays empty.
-        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page)
+            || crate::semantic_observer::piece_overlaps(page*PAGE,PAGE as usize) {
             return false;
         }
         let at = (page * PAGE) as usize;
@@ -454,6 +465,7 @@ impl Memory {
         } else {
             COPIES as usize - self.card_pages.len()
         };
+        let most=if crate::semantic_observer::pieces_open(){most.min(PIECE_FIRST)}else{most};
         if self.copies.len() >= most {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
@@ -501,6 +513,7 @@ impl Memory {
 
     fn direct(&self, page: u64) -> bool {
         let at = page * PAGE;
+        if crate::host::semantic_feed::overlaps(at,PAGE) || crate::semantic_observer::piece_overlaps(at,PAGE as usize) {return false;}
         static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         (page >= 0x1_0000
             || *LOW.get_or_init(|| std::env::var_os("VICTORY_LOW_MEMORY").is_none_or(|v| v != "0")))
@@ -586,6 +599,8 @@ impl Memory {
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        if crate::semantic_observer::piece_overlaps(page*PAGE,PAGE as usize){return self.copy_of(page).is_some();}
+        if self.semantic_page(page) {return true;}
         if self.copy_of(page).is_some() {
             return true;
         }
@@ -669,6 +684,110 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
+        true
+    }
+
+    /// Resolve an admitted directory page before every legacy path,
+    /// including fault-time arena allocation. Existing entries are verified,
+    /// never silently redirected away from an already exposed resource.
+    fn semantic_page(&mut self,page:u64)->bool {
+        if page>=u64::from(MEMORY_PAGES)-1 {return false;}
+        let Some((shadow,writable))=crate::host::semantic_feed::directory_page(page*PAGE,PAGE) else {return false;};
+        let offset=shadow.offset(page*PAGE);
+        if offset>u32::MAX as u64 {
+            crate::host::fail(format_args!("semantic directory offset exceeds its ABI"));
+        }
+        let entry=self.entry(page);
+        if let Some(n)=self.copy_of(page) {
+            // SAFETY: the directory is locked and page is inside its bounds.
+            let (flags,actual_offset)=unsafe {(entry.read(),entry.add(1).read())};
+            if !self.copies.get(n).is_some_and(|old|Arc::ptr_eq(old,&shadow))
+                || u64::from(actual_offset)!=offset || (flags & MEMORY_READ_ONLY==0)!=writable
+                || self.pages.contains_key(&page) {
+                crate::host::fail(format_args!("existing directory entry aliases semantic replica"));
+            }
+            return true;
+        }
+        let n=self.number(shadow).unwrap_or_else(||crate::host::fail(format_args!("no semantic directory slot")));
+        if writable {fill(entry,n,offset);} else {close(entry,n,offset);}
+        crate::watch::wrote(entry as usize,8);
+        true
+    }
+
+    /// Install larp-amd's slot-section mapping into the existing shader
+    /// directory. A default-heap piece uses one raw UAV, but its directory
+    /// entries are read-only for the current immutable placement contract.
+    /// No synthetic address is committed, scanned or copied by the CPU.
+    fn sync_piece_slots(&mut self,revision:u64,slots:Vec<DirectorySlot>){
+        let slots:std::collections::BTreeMap<_,_>=slots.into_iter().map(|s|(s.index,s)).collect();
+        let same_buffer=|a:&DirectorySlot,b:&DirectorySlot|a.buffer==b.buffer && a.start==b.start && a.bytes==b.bytes;
+        let mut changes=Vec::new();
+        for (&index,old) in &self.piece_slots{
+            let new=slots.get(&index);
+            if old.visible && new.is_none_or(|s|!s.visible || !same_buffer(old,s)){
+                let n=piece_number(index).expect("piece directory slot");
+                let first=old.start/PAGE;let count=old.bytes/PAGE;
+                for page in first..first+count{
+                    assert_eq!(self.copy_of(page),Some(n),"piece directory alias");
+                    unsafe{self.entry(page).write_volatile(0);}
+                }
+                crate::watch::wrote(self.entry(first) as usize,count as usize*8);
+            }
+            if new.is_none(){changes.push((index,None));}
+        }
+        for (&index,new) in &slots{
+            let n=piece_number(index).expect("piece directory slot");
+            let old=self.piece_slots.get(&index);
+            assert!(new.start.is_multiple_of(PAGE) && new.bytes.is_multiple_of(PAGE)
+                && new.bytes<=crate::semantic_pieces::LARGE && (new.start+new.bytes)/PAGE<u64::from(MEMORY_PAGES));
+            if new.visible && old.is_none_or(|s|!s.visible || !same_buffer(s,new)){
+                let first=new.start/PAGE;let count=new.bytes/PAGE;
+                for page in first..first+count{
+                    assert!(self.copy_of(page).is_none(),"synthetic aperture already mapped");
+                    close(self.entry(page),n,(page-first)*PAGE);
+                }
+                crate::watch::wrote(self.entry(first) as usize,count as usize*8);
+            }
+            if old.is_none_or(|s|!same_buffer(s,new)){changes.push((index,Some(new)));}
+        }
+        // Retiring slots remain in the descriptor snapshot until the
+        // reader epoch is clear. Only then is an existing descriptor
+        // changed or nulled, including in otherwise idle view heaps.
+        if !changes.is_empty(){crate::descriptor::live_host_view_heaps(|heap|{
+            let key=std::ptr::from_ref(heap) as usize;
+            if let Some(&(base,..))=self.heaps.get(&key){
+                for &(index,new) in &changes{
+                    let at=base+1+piece_number(index).unwrap() as u32;
+                    if let Some(s)=new{heap.raw_uav_at(at,&s.buffer,0,s.bytes);}else{heap.null_raw_uav_at(at);}
+                }
+            }
+        });}
+        self.piece_slots=slots;
+        self.piece_revision=revision;
+    }
+
+    // Open only the pages named by a declared native GPU writer. The
+    // slot is retained by the list's directory epoch and placement lease.
+    fn open_piece_pages(&mut self,at:u64,len:usize)->bool{
+        let Some(end)=at.checked_add(len as u64)else{return false;};
+        if len==0{return false;}
+        let first=at/PAGE;let last=end.div_ceil(PAGE);
+        for page in first..last{
+            let Some(n)=self.copy_of(page)else{return false;};
+            let Some(slot)=self.piece_slots.values().find(|s|piece_number(s.index)==Some(n) && s.visible)else{return false;};
+            let Some(offset)=(page*PAGE).checked_sub(slot.start)else{return false;};
+            if offset>=slot.bytes{return false;}
+        }
+        let mut changed=false;
+        for page in first..last{
+            let entry=self.entry(page);
+            let (flags,offset)=unsafe{(entry.read(),entry.add(1).read())};
+            if flags & MEMORY_READ_ONLY!=0{
+                fill(entry,self.copy_of(page).unwrap(),u64::from(offset));
+                changed=true;
+            }
+        }
+        if changed{crate::watch::wrote(self.entry(first) as usize,(last-first) as usize*8);}
         true
     }
 
@@ -874,6 +993,11 @@ impl Memory {
     /// A dispatch of the builder was given `address` to write: if it is in a
     /// title buffer's copy, stores by address reach that from here on.
     fn opens(&mut self, address: u64) {
+        if crate::semantic_observer::piece_overlaps(address,1){return;}
+        if self.semantic_page(address/PAGE) {
+            crate::host::semantic_feed::gpu_write(((address/PAGE)*PAGE) as usize,PAGE as usize);
+            return;
+        }
         let Some(n) = self
             .map(address / PAGE)
             .then(|| self.copy_of(address / PAGE))
@@ -1065,6 +1189,8 @@ impl Memory {
     /// submission: only one there is already (the list brings up the arenas
     /// it knew when it was recorded).
     fn place(&mut self, page: u64) -> bool {
+        if crate::semantic_observer::piece_overlaps(page*PAGE,PAGE as usize){return self.copy_of(page).is_some();}
+        if self.semantic_page(page) {return true;}
         if in_place() && self.put_in_place(page) {
             let first = page / CELL * CELL;
             crate::watch::wrote(self.entry(first) as usize, CELL as usize * 8);
@@ -1183,6 +1309,9 @@ impl Memory {
         let mut late: Vec<(u64, &'static str)> = Vec::new();
         for &page in &pages {
             let addr = page * PAGE;
+            // Faults in the reserved piece aperture never fall through to
+            // CPU memory discovery or legacy page allocation.
+            if crate::semantic_observer::piece_overlaps(addr,PAGE as usize){continue;}
             #[cfg(feature = "diagnostics")]
             if victory_shader::emit::loop_probe::enabled() || victory_shader::emit::loop_probe::tags() {
                 let kind = if page < 0x1_0000 {
@@ -1395,6 +1524,7 @@ impl Memory {
     /// A small title buffer whose results come back, if its pages are
     /// windows of title memory itself (or a copy of the buffer's own).
     fn small(&mut self, list: &HostList, start: u64, len: u64) {
+        if crate::semantic_observer::piece_overlaps(start,len as usize){return;}
         let mut at = start;
         while at < start + len {
             let page = at / PAGE;
@@ -1778,6 +1908,28 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    if crate::semantic_observer::pieces_open(){
+        // One reader lease per recorded list, and a slot snapshot only on
+        // topology changes. Unknown shader pointers need no per-piece walk.
+        let reader=!list.has_piece_directory_reader();
+        if reader || m.piece_revision!=crate::semantic_observer::piece_directory_revision(){
+            let (lease,revision,slots)=crate::semantic_observer::piece_directory(reader,m.piece_revision)?;
+            if let Some(lease)=lease{list.keep_piece_directory_reader(lease);}
+            if let Some(slots)=slots{m.sync_piece_slots(revision,slots);}
+        }
+        // Explicit GPU-only BVH destinations use the same writable native
+        // slot as their readers. CPU-visible build results still require
+        // the original readback handoff and are not admitted here.
+        for &at in written{
+            if !crate::semantic_observer::piece_overlaps(at,1){continue;}
+            if use_==(Use::Builds{back:true}){return None;}
+            let view=crate::semantic_observer::piece_tail(at)?;
+            if view.read_only || !m.map(at/PAGE){return None;}
+            let written=crate::semantic_observer::declare_piece_writer(list,at,view.len)?;
+            if !m.open_piece_pages(at,view.len){return None;}
+            written.binding.retain(list);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     WAITED.fetch_add(
         waiting.elapsed().as_nanos() as u64,
@@ -1896,6 +2048,14 @@ pub(crate) fn ready(
     }
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        if crate::semantic_observer::piece_overlaps(at,1){
+            let view=crate::semantic_observer::piece_tail(at)?;
+            if view.read_only || !m.map(at/PAGE){return None;}
+            view.binding.retain(list);
+            // The complete slot is already mapped. Never inspect a
+            // synthetic header or try to allocate legacy scratch pages.
+            continue;
+        }
         if list.first_use(usize::MAX - (3 << 26) - (at / PAGE) as usize) {
             m.walks(at, builds && written.contains(&at));
         }
@@ -1980,6 +2140,9 @@ pub(crate) fn ready(
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);
             }
+            for (&index,s) in &m.piece_slots{
+                heap.raw_uav_at(base+1+piece_number(index).unwrap() as u32,&s.buffer,0,s.bytes);
+            }
             (base, 0, 0, 0)
         }
     };
@@ -2017,6 +2180,9 @@ pub(crate) fn ready(
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
+    // Dynamic shader addresses can reach any admitted directory page,
+    // even when a particular root binding did not name the replica.
+    if crate::host::semantic_feed::admitted(){list.mark_semantic_use();}
     let first_read = list.first_use(READ);
     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);
@@ -2036,6 +2202,27 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+/// Check the shader ABI and existing directory before the synthetic
+/// aperture can escape. Lock order is Memory -> Registry, as in ready().
+pub(crate) fn admit_piece_aperture(base:u64,slots:u32,open:impl FnOnce()->bool)->bool{
+    let Some(end)=base.checked_add(u64::from(slots)*crate::semantic_pieces::LARGE)else{return false;};
+    if slots==0 || slots as usize>PIECE_SLOTS || base==0 || !base.is_multiple_of(PAGE)
+        || end/PAGE>=u64::from(MEMORY_PAGES){return false;}
+    let m=MEMORY.lock().unwrap_or_else(|e|e.into_inner());
+    if m.as_ref().is_some_and(|m|m.copies.len()>PIECE_FIRST || (base/PAGE..end/PAGE).any(|p|m.copy_of(p).is_some())){return false;}
+    open()
+}
+
+/// Descriptor-held native slots also retire when no later RT draw occurs.
+/// Never wait for recording threads from the host submission sweep.
+pub(crate) fn maintain_piece_directory(){
+    if !crate::semantic_observer::pieces_open(){return;}
+    let Ok(mut guard)=MEMORY.try_lock()else{return;};
+    let Some(m)=guard.as_mut()else{return;};
+    if m.piece_revision==crate::semantic_observer::piece_directory_revision(){return;}
+    if let Some((_,revision,Some(slots)))=crate::semantic_observer::piece_directory(false,m.piece_revision){m.sync_piece_slots(revision,slots);}
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2437,4 +2624,81 @@ mod tests {
         assert!(!is_size_slot(base, 0));
         assert!(!is_size_slot(base, 8192));
     }
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="requires WARP and an isolated process"]
+fn dr15_piece_directory_warp_exact(){
+    use crate::semantic_memory::{Registry,Span};
+    use crate::semantic_pieces::native::NativeBook;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=host().expect("WARP device");
+    let mut registry=Registry::default();
+    const N:usize=4096;
+    let version=registry.allocate(1,Span::new(0x10000,N).unwrap(),true,true).unwrap();
+    let mut book=NativeBook::new(1<<36,1).unwrap();
+    let pending=book.reserve(host,&registry,version).unwrap();
+    let (upload,data)=host.shared_buffer(N as u64).unwrap();
+    let expected=(0..N).map(|i|(i%251) as u8).collect::<Vec<_>>();
+    unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),data,N);}
+    let producer=host.new_list().unwrap();
+    let (buffer,offset)=pending.destination(&producer);
+    producer.keep(&upload);
+    unsafe{producer.list.CopyBufferRegion(buffer,offset,&upload,0,N as u64);}
+    producer.close();host.execute(&[&producer]);drop(producer);
+    let piece=unsafe{book.publish(&registry,pending)}.ok().unwrap();
+    let address=piece.address;let page=address/PAGE;
+    let mut m=Memory::new().expect("native directory");
+    let slots=book.directory_slots();assert_eq!(slots.len(),1);
+    let index=piece_number(slots[0].index).unwrap();
+    let start=slots[0].start;
+    m.sync_piece_slots(book.directory_revision(),slots);
+    let offset=(page*PAGE-start) as u32;
+    let expected_words=[(index as u32+1)|MEMORY_READ_ONLY,offset];
+    assert_eq!(m.copy_of(page),Some(index));
+    assert!(m.open_piece_pages(address,N));
+    assert_eq!(unsafe{m.entry(page).read()},index as u32+1);
+    // Restore the read-only test arm before recording its consumer.
+    close(m.entry(page),index,u64::from(offset));
+    crate::watch::wrote(m.entry(page) as usize,8);
+    let reader=book.directory_reader();
+    let back=host.read_back_buffer(8+N as u64).unwrap();
+    let consumer=host.new_list().unwrap();
+    consumer.keep_piece_directory_reader(reader.clone());
+    let directory=&m.directory.1;
+    let entry_address=directory.span().0+page*8;
+    directory.refresh(&consumer,entry_address,8);
+    let view=book.view(&registry,address,N).unwrap();view.binding.retain(&consumer);
+    consumer.keep(&back);
+    unsafe{
+        consumer.list.CopyBufferRegion(&back,0,&directory.buffer,directory.offset(entry_address),8);
+        consumer.list.CopyBufferRegion(&back,8,view.binding.buffer(),view.offset,N as u64);
+    }
+    consumer.close();
+    // The title ends the piece before this recorded indirect consumer
+    // is submitted. The reader and direct view protect the old bytes.
+    assert!(book.release(piece));
+    assert_eq!(book.trim(host),0);
+    host.execute(&[&consumer]);
+    unsafe{
+        let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+        let bytes=std::slice::from_raw_parts(data.cast::<u8>(),N+8);
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()),expected_words[0]);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()),expected_words[1]);
+        assert_eq!(&bytes[8..],expected.as_slice());back.Unmap(0,None);
+    }
+    drop(view);drop(consumer);drop(reader);
+    // A newer reader may already see the old slot section. Withdraw its
+    // pages, but keep the descriptor until that reader also leaves.
+    let newer=book.directory_reader();
+    assert_eq!(book.trim(host),0);
+    let slots=book.directory_slots();assert_eq!(slots.len(),1);assert!(!slots[0].visible);
+    m.sync_piece_slots(book.directory_revision(),slots);
+    assert_eq!(m.copy_of(page),None);assert_eq!(m.piece_slots.len(),1);
+    drop(newer);
+    assert!(book.trim(host)>0);
+    m.sync_piece_slots(book.directory_revision(),book.directory_slots());
+    assert!(m.piece_slots.is_empty());assert_eq!(m.copy_of(page),None);
+    println!("DR15_PIECE_DIRECTORY_WARP_EXACT bytes={N}");
 }
