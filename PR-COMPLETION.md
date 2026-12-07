@@ -1383,3 +1383,25 @@ Resume b092de41 / midpoint 596bd605. All 93 open author PRs individually checked
 - No new eligible qualified Dev/Dev2 handoff; #586/P1 and A5 owner boundaries retained, HWRT/DR XV/DR XIX untouched. No public new PR or FPS claim. Prior #732 Ready remains.
 
 Final CI observation: Buffer Sweep CI47739117002 exact but strict failure at 4096 dense +0.5810% and 16384 alternating +0.5648%; 16384 dense now -0.3759%. Root Table CI47739573168 exact 80 pairs, warm -68.6036%, mixed -62.9897%, epoch -62.1536%, null -67.2831%, mutation +0.1984% blocks promotion. Shadow IA corrected b968b772 CI47740794010 queued; #608 CI47740232594 running. No qualified publication this cycle.
+
+
+## PRC — resumed continuation and new owner handoff (2026-12-07)
+- Re-read live PR register and Lead ledger. Prior latest checkpoint 03:12 UTC supersedes b092de41. ACTIVE-CHECKPOINT.md not found on tracking/pr-completion (404); no guessed path or overwrite.
+- #608 in-place range candidate 992dafab [CI47740232594](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47740232594) all exact tests pass, strict timing failure one of 12 shapes. Paired elapsed medians:
+| Workload | Paired elapsed change |
+|---|---:|
+| Card stats 64 | -9.7508% |
+| Card stats 256 | -6.1091% |
+| Card stats 1024 | -4.1889% |
+| Upload 64/1 | -2.5170% |
+| Upload 64/16 | -1.3506% |
+| Upload 64/64 | -1.5620% |
+| Upload 256/1 | +3.0278% |
+| Upload 256/64 | -2.1434% |
+| Upload 256/256 | -1.5958% |
+| Upload 1024/1 | -7.5916% |
+| Upload 1024/256 | -2.6100% |
+| Upload 1024/1024 | -0.8927% |
+- New isolated branch prc/event-dirty-single-pending-20261207 head 980efd3513223c1bf26a9358a9e10391956b3bbb [CI47741455084](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47741455084) queued. Singleton drain pops exactly one weak owner while retaining allocation and skips ordering/dedup; empty queue retains allocation; multi-owner queue ordering/dedup, dense scan, generation locks and diagnostics semantics unchanged. New 256-cycle capacity/identity test with empty epochs plus all previous exact/concurrent and strict timing gates. Public #608 body updated with actual results and new CI, verified head 1ce55c1 unchanged/Draft. No physical-only blocker; still actual negative gameplay evidence and software positive median.
+- Accepted Dev Pipeline Device Facts handoff aef8b3d36344196a7dd350bdf3b0f278dacbd8da / ae1164fe3f521040aa1f04178d1669ad8d3d03ee. Confirmed CI47737640720 SUCCESS, actual WARP sampler exact, paired -1.59%, 16->0 Options19 queries per 16 PSOs. Isolated PR-owned qualification branch prc/dr18-pipeline-device-facts-qualification-20261207 test commit 0288613791ff28e4e20b055f0803da291ae7711f, workflow pin 47e22fb029db17ad5124c0f3fb8663ca16790345 [CI47741609958](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47741609958) queued. Reused only Dev's graphics/mesh test fixture, no borrowed-PSO-bytecode production changes. Expanded exact graphics/mesh pixel oracle, absent-PS/rectangles creation, mixed variant construction and original sampler test, 192 timed samples/96 paired comparisons across six workloads, each median must be nonpositive. Cold device startup, actual title workload, rectangle execution not covered. No promotion pending CI.
+- Shadow IA CI47740794010 in progress; Root Table +0.1984%, Buffer Sweep two positive shapes, A1/#731 prior strict failures remain unresolved. No new public PR, no upstream merges/force push or other-owner source edits.
