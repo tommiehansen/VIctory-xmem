@@ -166,11 +166,13 @@ pub(crate) unsafe fn record_selected(
 // Enhanced barriers permit disjoint self-copy of a buffer. Never use
 // this route with legacy-only support or different/unproven backing.
 // https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#self-resource-copy
+#[cfg(test)]
 pub(crate) fn doubling_enabled()->bool{
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     *ON.get_or_init(||std::env::var_os("VICTORY_REPLICATION_DOUBLING").is_some_and(|v|v=="1"))
 }
 
+#[cfg(test)]
 pub(crate) fn doubling_list(device:&ID3D12Device,list:&ID3D12GraphicsCommandList)->Option<ID3D12GraphicsCommandList7>{
     use windows::core::Interface;
     if !doubling_enabled(){return None;}
@@ -187,6 +189,7 @@ pub(crate) fn doubling_list(device:&ID3D12Device,list:&ID3D12GraphicsCommandList
 // The caller has already proved source/destination physical disjointness,
 // contiguous destination mapping, exact resource extent, leases, and waits.
 // Each doubling reads only the prefix produced by the preceding copy.
+#[cfg(test)]
 pub(crate) unsafe fn record_doubled(list:&ID3D12GraphicsCommandList7,key:Key,source:&View<'_>,destination:&View<'_>){
     let period=u64::from(key.period)*4;
     let bytes=u64::from(key.count)*4;
@@ -215,6 +218,97 @@ pub(crate) unsafe fn record_doubled(list:&ID3D12GraphicsCommandList7,key:Key,sou
     debug_assert_eq!(written,bytes);
 }
 
+// The exact recognized shader writes 64 dwords per guest group. Replace
+// four adjacent lanes with one vector, preserving group coverage and tails.
+const VECTOR_SOURCE:&str=r#"
+#define RS "RootConstants(num32BitConstants=1,b0), SRV(t0), UAV(u0)"
+cbuffer Params : register(b0) { uint vectors; }
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x < vectors) {
+        uint at = id.x * 16;
+        dst.Store4(at,src.Load4(at & 4095u));
+    }
+}
+"#;
+
+pub(crate) fn vector_enabled()->bool{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_REPLICATION_VECTOR").is_some_and(|v|v=="1"))
+}
+
+pub(crate) struct VectorKernel{
+    root:ID3D12RootSignature,
+    pso:ID3D12PipelineState,
+}
+
+// The host device is process-owned. The immutable PSO and root signature
+// live for every recorded/submitted list; no per-dispatch COM clone.
+pub(crate) fn vector_kernel(device:&ID3D12Device)->Option<&'static VectorKernel>{
+    use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile,ID3DBlob};
+    use windows::core::s;
+    static KERNEL:std::sync::OnceLock<Option<VectorKernel>>=std::sync::OnceLock::new();
+    KERNEL.get_or_init(||{
+        let mut code:Option<ID3DBlob>=None;
+        let mut errors:Option<ID3DBlob>=None;
+        unsafe{
+            D3DCompile(VECTOR_SOURCE.as_ptr().cast(),VECTOR_SOURCE.len(),s!("replication vector"),
+                None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,Some(&mut errors)).ok()?;
+            let code=code?;
+            let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+            let root:ID3D12RootSignature=device.CreateRootSignature(0,bytes).ok()?;
+            let pso=device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+                ..Default::default()
+            }).ok()?;
+            Some(VectorKernel{root,pso})
+        }
+    }).as_ref()
+}
+
+// Only after complete admission and the normal source/destination leases.
+// Exact range and 16-byte alignment make the unbounded root descriptors
+// safe: the shader can read only the 4KiB period and write the proved range.
+pub(crate) unsafe fn record_vector(list:&ID3D12GraphicsCommandList,kernel:&VectorKernel,
+    groups:u32,src_gpu:u64,dst_gpu:u64){
+    debug_assert!((256..=512).contains(&groups) && (src_gpu|dst_gpu)&15==0);
+    let vectors=groups*16;
+    unsafe{
+        list.SetComputeRootSignature(&kernel.root);
+        list.SetPipelineState(&kernel.pso);
+        list.SetComputeRoot32BitConstant(0,vectors,0);
+        list.SetComputeRootShaderResourceView(1,src_gpu);
+        list.SetComputeRootUnorderedAccessView(2,dst_gpu);
+        list.Dispatch(groups.div_ceil(4),1,1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr44_vector_index_exact(){
+    let mut exact=0u64;
+    for groups in 256..=512u32{
+        let count=groups*64;
+        let mut seen=vec![0u8;count as usize];
+        for thread in 0..groups.div_ceil(4)*64{
+            if thread>=groups*16{continue;}
+            for lane in 0..4{
+                let word=thread*4+lane;
+                let source=((thread*16)&4095)/4+lane;
+                assert_eq!(source,word%1024);
+                seen[word as usize]+=1;
+                exact+=1;
+            }
+        }
+        assert!(seen.iter().all(|&writes|writes==1));
+    }
+    println!("DR44_VECTOR_INDEX_EXACT words={exact}");
+}
+
 // A full-group, fixed-period kernel. Match every instruction and the
 // complete resource layout, not merely a hash or a store/load count.
 pub(crate) const PERIOD: u32 = 1024;
@@ -227,6 +321,7 @@ thread_local! {
     pub(crate) static STATE_TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static STATE_TEST_VECTOR_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_DOUBLING_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_REFUSAL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("not attempted") };
     pub(crate) static STATE_TEST_CANON: std::cell::Cell<Option<[(u64,u64,u64);2]>> = const { std::cell::Cell::new(None) };
