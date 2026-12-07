@@ -225,6 +225,23 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    // Shader-equivalent fill of an already owned range. The CPU never
+    // writes the destination early; descriptor heaps live through retirement.
+    pub(crate) fn native_fill_in_place(&self, dst: u64, len: u64, value: u32) -> bool {
+        if len < 64 << 10 || len > 8 << 20 || (dst | len) & 3 != 0
+            || dst.checked_add(len).is_none() || !crate::um::placeable(dst,len) { return false; }
+        let Some(to)=crate::shadow::peek(dst,len).filter(|s|s.in_place()) else { return false; };
+        if to.offset_in(dst).is_none() || to.left(dst)<len { return false; }
+        let Some(host)=host() else { return false; };
+        let Some(descriptors)=native_fill_descriptors(host,&to.buffer,to.offset(dst),len) else { return false; };
+        // All fallible preparation finished before command-list effects.
+        to.refresh(self,dst,len);
+        record_native_fill(host,self,&to.buffer,descriptors,value);
+        to.gpu_writes(self,dst,len);
+        self.changed_something();
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -348,6 +365,71 @@ impl HostList {
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
         Some(buffer)
+    }
+}
+
+fn native_fill_descriptors(host: &Host, dst: &ID3D12Resource, at: u64, len: u64)
+    -> Option<(ID3D12DescriptorHeap,ID3D12DescriptorHeap)> {
+    let desc=unsafe{dst.GetDesc()};
+    if len==0 || (at|len)&3!=0 || desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER
+        || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        || at.checked_add(len)? > desc.Width { return None; }
+    let elements=u32::try_from(len/4).ok()?;
+    let make=|flags| unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: flags, NodeMask: 0,
+    }).ok() };
+    let cpu=make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
+    let gpu=make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+    let view=D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV { FirstElement: at/4, NumElements: elements, ..Default::default() },
+        },
+    };
+    unsafe {
+        host.device.CreateUnorderedAccessView(dst,None::<&ID3D12Resource>,Some(&view),cpu.GetCPUDescriptorHandleForHeapStart());
+        host.device.CreateUnorderedAccessView(dst,None::<&ID3D12Resource>,Some(&view),gpu.GetCPUDescriptorHandleForHeapStart());
+    }
+    Some((cpu,gpu))
+}
+
+fn record_native_fill(host: &Host, list: &HostList, dst: &ID3D12Resource,
+    (cpu,gpu): (ID3D12DescriptorHeap,ID3D12DescriptorHeap), value: u32) {
+    list.keep(dst);list.keep(&cpu);list.keep(&gpu);
+    unsafe {
+        wait_for_all(host,&list.list);
+        list.list.SetDescriptorHeaps(&[Some(gpu.clone())]);
+        list.list.ClearUnorderedAccessViewUint(gpu.GetGPUDescriptorHandleForHeapStart(),
+            cpu.GetCPUDescriptorHandleForHeapStart(),dst,&[value;4],&[]);
+        wait_for_all(host,&list.list);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr32_native_fill_recording_exact() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    for len in [65536u64,262144,1048576] {
+        let (dst,b)=host.shared_buffer(len+256).unwrap();
+        let words=(len/4) as usize;
+        for value in [0u32,0x7fc00001] {
+            unsafe { std::slice::from_raw_parts_mut(b.cast::<u32>(),words+64).fill(0x5a5a5a5a); }
+            let list=host.new_list().unwrap();
+            assert!(native_fill_descriptors(host,&dst,1,len).is_none());
+            assert!(native_fill_descriptors(host,&dst,260,len).is_none());
+            let descriptors=native_fill_descriptors(host,&dst,128,len).expect("exact UAV range");
+            record_native_fill(host,&list,&dst,descriptors,value);
+            list.close();host.execute(&[&list]);
+            unsafe {
+                let out=std::slice::from_raw_parts(b.cast::<u32>(),words+64);
+                assert!(out[32..32+words].iter().all(|&v|v==value));
+                assert!(out[..32].iter().chain(&out[32+words..]).all(|&v|v==0x5a5a5a5a));
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+            }
+            println!("DR32_FILL_RECORD_EXACT bytes={len} value={value}");
+        }
     }
 }
 
