@@ -30,6 +30,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_INTEGER_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -15750,9 +15756,25 @@ impl<'a> Lower<'a> {
                 } else {
                     (pred::IULT, pred::IUGT)
                 };
+                let native = true;
+                #[cfg(all(test, windows))]
+                let native = TEST_INTEGER_ORDER.get();
+                // express the ordered integer operations directly so the host
+                // compiler can select native min3/max3/med3 instructions
                 let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                    if native {
+                        let opcode = match p {
+                            pred::SLT => 38,
+                            pred::SGT => 37,
+                            pred::IULT => 40,
+                            _ => 39,
+                        };
+                        let i32t = l.s.t.i32;
+                        l.s.op(c, "binary.i32", Attr::ReadNone, i32t, opcode, &[x, y])
+                    } else {
+                        let t = l.s.m.cmp(c, p, x, y);
+                        l.s.m.select(c, t, x, y)
+                    }
                 };
                 match &name[2..6] {
                     "min3" => {
