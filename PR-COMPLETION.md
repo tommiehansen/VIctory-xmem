@@ -12,10 +12,10 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 ## Immediate delivery
 - #769 Ready/mergeable c741a002, v27; CI47832040511 48/48 AMD, 2160 WARP; CI47834282577 wrap PASS. [Exact evidence](archive/2026-12-07/DR27-DEV2-SCALAR-CBV-HANDOFF.md).
 - Dev2 Kyty multi-draw: requesting coordination with PR/Dev before draw.rs/list.rs edits; census only, no overlapping production work yet.
-- #768 Sample Mask Ready/mergeable 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and budget. Combined #768 + v28 + lifetime v29 @99336124722493d8f3924642fc15085597b4734a on pr/dr27-sample-mask-integration-20261207; CI47838955416 FAIL effective-all +0.265298%, exact coverage passed. DR28 pr/dr28-sample-mask-hotpath-20261207 @2fc534ec05f07330fc49d79b76e19eb61813c0ae caches immutable light-probe presence, retains legacy control, exact variant metadata oracle; strict coverage CI47841887003 running. #742/#744/#745 draw review outstanding.
+- #768 Sample Mask Ready/mergeable 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and budget. Combined #768 + v28 + lifetime v29 @99336124722493d8f3924642fc15085597b4734a on pr/dr27-sample-mask-integration-20261207; CI47838955416 FAIL effective-all +0.265298%, exact coverage passed. DR28 pr/dr28-sample-mask-hotpath-20261207 @2fc534ec05f07330fc49d79b76e19eb61813c0ae caches immutable light-probe presence, retains legacy control, exact variant metadata oracle; strict coverage CI47841887003 running. Draw compatibility separately below.
 - #753 Ready/mergeable; prior evidence archived.
 - #754 Ready/mergeable CI47811977559; prior evidence archived.
-- #747 Ready/mergeable CI47820134511; external report and exact evidence archived.
+- #747 Ready; external evidence archived.
 - #757 Ready/mergeable CI47817880858; timeout evidence archived.
 
 - #755 Draft/hold b25d215b: physical six fixture gates improved, porch 25.60→25.82 FPS, lows 14.3→13.8, relay CPU 3.17→3.25 ms/frame. PR/reply7485357998. CI47815673084 archived.
@@ -32,7 +32,7 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 - #763–766 combined v26 @010f7879a291ec1dc2e3818a8d543deca0a9ace9 CI47835407077 all four PASS per Lead; 4002 WARP exact + identical isolated DXIL/words. #764 includes #763; independent #765/#766; then #769. Combined v28 pr/dr23-cbv-srv-integration-20261207 @a550e3deabbcaf9c5fa700f683c4bcc728713298 adds wide scalar batching, exact scalar/wrap fixtures and CI47837710375 4/5 PASS; canonical only case4 modes0/1 DXIL differ, WARP PASS. Intentional wide scalar overlap: pr/dr28-cbv-overlap-qualification-20261207 @798544e7d6c6e43ba2ec7d75a58e08d710727caa CI47842192693 running; all other byte identities, canonical toggle neutrality and strict six AMD pairs against isolated case4. Public heads unchanged; #763–766/#769 bodies document order and v26 pass.
 - #746/#748/#749/#752 combined v25 CI47816342764 PASS; exact evidence archived.
 - #743/#751 Ready; combined CI47817092512 PASS, exact root/PSO evidence archived.
-- #742 Shadow IA29dca71c CI47801995781, #744 Root Binding919a0a65 CI47789445849, #745 Root Table600b9116 CI47805209275 Ready; shared draw.rs combined qualification outstanding. #719–729/#730/#732 already delivered.
+- #742/#744/#745 Ready, prior exact pins archived. Combined pr/dr29-draw-compatibility-20261207 @fc1355f9490c5e4ab80927d54dacdbbf516955d8 reconciles IA, borrowed root bindings, epoch publication and UAV proof; all original strict suites, offset oracle isolates actual binding. CI pending.
 - #742/#750 physical evidence and reply archived; no causal FPS claim.
 
 ## Transfer
