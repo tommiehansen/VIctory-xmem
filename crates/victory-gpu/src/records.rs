@@ -688,9 +688,15 @@ pub(crate) struct NativeRawKey {
 }
 
 pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
+    native_raw_key_read(prepared,read_native_record)
+}
+
+// The mixed-table caller owns immutable captured bytes; ordinary guest
+// records continue to use the remap-safe read function.
+pub(crate) fn native_raw_key_read(prepared:&[NativeRawPrepared],read:impl Fn(u64)->Option<[u32;8]>) -> Option<Vec<NativeRawKey>> {
     if prepared.is_empty() || prepared.len() > 8 { return None; }
     prepared.iter().map(|p| {
-        if read_native_record(p.handle) != Some(p.words)
+        if read(p.handle) != Some(p.words)
             || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view)
         { return None; }
         Some(NativeRawKey { handle: p.handle, words: p.words,
@@ -772,8 +778,20 @@ pub(crate) fn native_raw_proof(handle: u64, kind: victory_shader::ResourceType) 
 pub(crate) fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
     mirror: impl FnOnce(u64, u64) -> Option<(usize, u64)>) -> Option<NativeRawKey>
 {
+    native_raw_proof_read(handle,kind,mirror,read_native_record)
+}
+
+pub(crate) fn native_raw_proof_captured(handle:u64,kind:victory_shader::ResourceType,words:[u32;8])->Option<NativeRawKey>{
+    native_raw_proof_captured_with(handle,kind,words,crate::um::mirror_identity_at)
+}
+pub(crate) fn native_raw_proof_captured_with(handle:u64,kind:victory_shader::ResourceType,words:[u32;8],
+    mirror:impl FnOnce(u64,u64)->Option<(usize,u64)>)->Option<NativeRawKey>{
+    native_raw_proof_read(handle,kind,mirror,|_|Some(words))
+}
+fn native_raw_proof_read(handle:u64,kind:victory_shader::ResourceType,
+    mirror:impl FnOnce(u64,u64)->Option<(usize,u64)>,read:impl Fn(u64)->Option<[u32;8]>)->Option<NativeRawKey>{
     if !victory_shader::emit::records_carry_ranges() { return None; }
-    let words = read_native_record(handle)?;
+    let words = read(handle)?;
     // Inline constants and append-only placed shapes cannot change identity
     // under identical record words. A hit can reuse the previously resolved
     // range without reconstructing the shape or acquiring the views lock.
@@ -795,7 +813,7 @@ pub(crate) fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceT
     };
     let (buffer, offset) = mirror(start, u64::from(len))?;
     if offset % 16 != 0 || offset.checked_add(u64::from(len)).is_none()
-        || read_native_record(handle)? != words
+        || read(handle)? != words
         || view.as_ref().is_some_and(|v|
             crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(v))
     { return None; }
@@ -833,8 +851,20 @@ pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceTyp
 // with a real D3D12 resource, but use the identical record/view proof.
 pub(crate) fn native_raw_snapshot_with(handle:u64,kind:victory_shader::ResourceType,
     mirror:impl FnOnce(u64,u64)->Option<(ID3D12Resource,u64)>)->Option<NativeRawPrepared> {
+    native_raw_snapshot_read(handle,kind,mirror,read_native_record)
+}
+
+pub(crate) fn native_raw_snapshot_captured(handle:u64,kind:victory_shader::ResourceType,words:[u32;8])->Option<NativeRawPrepared>{
+    native_raw_snapshot_captured_with(handle,kind,words,crate::um::mirror_at)
+}
+pub(crate) fn native_raw_snapshot_captured_with(handle:u64,kind:victory_shader::ResourceType,words:[u32;8],
+    mirror:impl FnOnce(u64,u64)->Option<(ID3D12Resource,u64)>)->Option<NativeRawPrepared>{
+    native_raw_snapshot_read(handle,kind,mirror,|_|Some(words))
+}
+fn native_raw_snapshot_read(handle:u64,kind:victory_shader::ResourceType,
+    mirror:impl FnOnce(u64,u64)->Option<(ID3D12Resource,u64)>,read:impl Fn(u64)->Option<[u32;8]>)->Option<NativeRawPrepared>{
     if !victory_shader::emit::records_carry_ranges() { return None; }
-    let words = read_native_record(handle)?;
+    let words = read(handle)?;
     let view = crate::descriptor::view_of(words[1], words[2])?;
     let (start, len) = native_raw_range(words, &view, kind)?;
     let Some((buffer, offset)) = mirror(start, u64::from(len)) else {
@@ -843,7 +873,7 @@ pub(crate) fn native_raw_snapshot_with(handle:u64,kind:victory_shader::ResourceT
         return None;
     };
     if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
-        || read_native_record(handle)? != words
+        || read(handle)? != words
     { return None; }
     Some(NativeRawPrepared { handle, words, view, buffer, offset, len })
 }
