@@ -152,11 +152,38 @@ fn skip_zero_admitted(supported: bool, below_pressure: bool, width: u64, len: us
     supported && below_pressure && width >= BLOCK && width == len as u64
 }
 
-// The first small committed allocation needs no capability dispatch or
-// cursor work. Declare that the CPU will only write, never read.
+// Only an entirely overwritten visible resource can omit initialization.
+// Preserve the zeroed allocation for padding, pressure and old devices.
+#[inline(always)]
+fn small_skip_zero_admitted(supported:bool,below_pressure:bool,width:u64,len:usize)->bool {
+    supported && below_pressure && width>=256 && width<BLOCK && width==len as u64
+}
+
 #[inline]
-fn dedicated_small(device:&ID3D12Device,bytes:&[u8],width:u64)->windows::core::Result<MeshletUpload> {
-    let buffer=create_cpu_buffer(device,D3D12_HEAP_TYPE_UPLOAD,width,D3D12_RESOURCE_STATE_GENERIC_READ)?;
+fn try_unzeroed_small(device:&ID3D12Device,width:u64)->Option<ID3D12Resource> {
+    let mut res:Option<ID3D12Resource>=None;
+    let created=unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type:D3D12_HEAP_TYPE_UPLOAD,..Default::default() },
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            &buffer_desc(width,D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_GENERIC_READ,None,&mut res,
+        )
+    };
+    match (created,res) {
+        (Ok(()),Some(buffer))=>Some(buffer),
+        _=>None,
+    }
+}
+
+// Declare write-only access; every visible byte of an unzeroed resource
+// is initialized before its address or ownership token is published.
+#[inline]
+fn dedicated_small(device:&ID3D12Device,bytes:&[u8],width:u64,skip_zero:bool)->windows::core::Result<MeshletUpload> {
+    let buffer=match if skip_zero {try_unzeroed_small(device,width)} else {None} {
+        Some(buffer)=>buffer,
+        None=>create_cpu_buffer(device,D3D12_HEAP_TYPE_UPLOAD,width,D3D12_RESOURCE_STATE_GENERIC_READ)?,
+    };
     let gpu_va=unsafe {
         let mut ptr=std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: 0 };
@@ -217,7 +244,9 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
     if width < BLOCK {
         // Keep the original first committed upload on the direct path.
         // Concurrent first misses still own independent allocations.
-        if !small_started { return dedicated_small(device, bytes, width); }
+        if !small_started {
+            return dedicated_small(device,bytes,width,small_skip_zero_admitted(uploads.skip_zero,!medium_pressure,width,bytes.len()));
+        }
         return upload_small_packed(device, bytes, width, uploads);
     }
     if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width, uploads, !medium_pressure); }
@@ -241,7 +270,7 @@ fn upload_small_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads:
         }
         Err(_) => {
             drop(current);
-            dedicated_small(device, bytes, width)
+            dedicated_small(device, bytes, width, false)
         }
     }
 }
@@ -355,6 +384,37 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn small_initialization_requires_full_visible_width() {
+        for len in 0..=2*BLOCK as usize {
+            let width=(len as u64).max(256).next_multiple_of(256);
+            for supported in [false,true] {
+                for below_pressure in [false,true] {
+                    assert_eq!(small_skip_zero_admitted(supported,below_pressure,width,len),
+                        supported && below_pressure && len>=256 && len<BLOCK as usize && len%256==0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_small_initialization_warp_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        let uploads=MeshletUploads::new(&h.device);
+        let accepted=uploads.skip_zero && try_unzeroed_small(&h.device,768).is_some();
+        println!("SMALL_INIT_FLAG supported={} accepted={accepted}",uploads.skip_zero);
+        for size in [1,254,256,257,512,766,768,4096,BLOCK as usize-256] {
+            let data:Vec<u8>=(0..size).map(|i|((i*73+11)&255) as u8).collect();
+            let original=arm(h,&[data.clone()],false);
+            let candidate=arm(h,&[data],true);
+            assert_eq!((original.1,original.2),(1,BLOCK));
+            assert_eq!((candidate.1,candidate.2),(1,BLOCK));
         }
     }
 
