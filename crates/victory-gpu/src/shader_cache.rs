@@ -133,7 +133,7 @@ fn build() -> [u8; 32] {
         // Keep the existing key unchanged when mesh experiments are disabled.
         let mesh = victory_shader::emit::mesh_optimization_mask();
         if mesh != 0 {
-            bytes.extend_from_slice(b"mesh output experiments v1\0");
+            bytes.extend_from_slice(b"mesh output experiments v2\0");
             bytes.extend_from_slice(&mesh.to_le_bytes());
         }
         if victory_shader::emit::uniform_guest_loads() {
