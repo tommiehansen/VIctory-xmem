@@ -159,8 +159,13 @@ struct Fixture {
 	Times run(uint32_t mode,uint32_t count,uint32_t period,uint32_t value,uint32_t arm,Plan* plan){
 		require(count>0 && count<=max_count && period>0 && period<=max_count && mode<3,"invalid args");
 		const VkDeviceSize bytes=VkDeviceSize(count+2*guard)*4,offset=guard*4;
-		require(arm<=7,"arm"); *plan={};
+		require(arm<=8,"arm"); *plan={};
 		const auto start=Clock::now();
+		// A miss never transfers ownership or allocates/populates a cache entry.
+		if(arm==8){
+			bool warm=mode==2 && retained_generation==source_generation && retained_count==count && retained_period==period && retained.memory!=dst.memory && retained.memory!=src.memory;
+			arm=warm?6:7;
+		}
 		// exact retained output identity, no mutable alias, already completed producer
 		if(arm==6 && (mode!=2 || retained_generation!=source_generation || retained_count!=count || retained_period!=period || retained.memory==dst.memory || retained.memory==src.memory)) arm=0;
 		// cold policy: avoid region-heavy tiny transfers; direct copy when period covers output
@@ -250,17 +255,17 @@ int main(int argc,char** argv){
 		require(f.adopt(count,period),"repopulate");
 		f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"repopulated hit");
 		std::printf("DR32_OWNER_EXACT block=%d count=%u period=%u readers=2 eviction_fallback=1 mutation_fallback=1 repopulation_hit=1\n",block,count,period);
-		// cold population cost, including ownership transfer and descriptor update; no free prime
+		// Cold bypass includes policy selection; no ownership transfer or descriptor update.
 		total.clear(); gpu.clear();
 		for(int j=0;j<24;++j){
-			auto cold=[&](){ auto start=Clock::now(); f.evict(); Times b=f.run(2,count,period,0,6,&p[1]); require(!f.last_hit && f.adopt(count,period),"cold adoption"); b.total=us(start,Clock::now()); return b; };
+			auto cold=[&](){ auto start=Clock::now(); f.evict(); Times b=f.run(2,count,period,0,8,&p[1]); require(!f.last_hit && f.retained_generation==0,"cold miss must not populate"); b.total=us(start,Clock::now()); return b; };
 			auto original=[&](){ auto start=Clock::now(); Times a=f.run(2,count,period,0,0,&p[0]); a.total=us(start,Clock::now()); return a; };
 			Times a{},b{}; if((j+block)%2){ b=cold(); a=original(); }else{ a=original(); b=cold(); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
-			std::printf("DR32_POP_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
+			std::printf("DR33_BYPASS_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
 		}
 		t=median(total); g=median(gpu); population_gate &= t<=0 && g<=0; ++populations;
-		std::printf("DR32_POP_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		std::printf("DR33_BYPASS_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
 		checks+=uint64_t(count+guard*2)*108; ++cases;
 	}
 	uint32_t cold_cases=0;
