@@ -2014,6 +2014,66 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore="requires isolated Windows write-watch journal"]
+    fn dr15_watched_dedup_exact(){
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+        use std::sync::atomic::Ordering;
+        assert!(std::is_x86_feature_detected!("avx2") && crate::safecopy::on());
+        const MEM_WRITE_WATCH:u32=0x20_0000;
+        let n=DEDUP_MIN;
+        let base=unsafe{VirtualAlloc(std::ptr::null(),n,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
+        assert_ne!(base,0);
+        let live=unsafe{std::slice::from_raw_parts_mut(base as *mut u8,n)};
+        live.fill(0x31);
+        let span=s(base,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.copy_from_slice(live);true}).unwrap();
+        g.take(&proof).unwrap();
+        let first=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native first capture")).unwrap();
+        assert_eq!(first.bytes.as_slice(),live);
+        assert!(g.publish_dedup(first));
+        let cut=g.last_sent.back().unwrap().watch_cut.expect("actual write-watch activation");
+        assert_ne!(cut,0);
+        g.take(&proof).unwrap();
+        let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+        let clean=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native watched capture")).unwrap();
+        assert!(clean.runs.is_empty());
+        assert_eq!(clean.bytes.as_slice(),live);
+        assert!(g.publish_dedup(clean));
+        assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,0);
+        g.take(&proof).unwrap();
+        // Another consumer resets the kernel bits between announcements.
+        // Its journal must preserve both actual changes and same-value stores.
+        unsafe{
+            live.as_mut_ptr().add(17).write_volatile(0x52);
+            live.as_mut_ptr().add(4096+17).write_volatile(0x31);
+        }
+        let _=crate::watch::writes(base,base+n,false).expect("intervening ordinary refresh");
+        unsafe{live.as_mut_ptr().add(64*4096+17).write_volatile(0x63);}
+        let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+        let changed=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native watched compare")).unwrap();
+        assert_eq!(changed.runs,[(0,4096),(64*4096,65*4096)]);
+        assert_eq!(changed.bytes.as_slice(),live);
+        assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,3*4096);
+        assert!(g.publish_dedup(changed));
+        let delta=g.take(&proof).unwrap();
+        assert_eq!(delta.writes.len(),2);
+        for w in &delta.writes{assert_eq!(w.cpu_bytes().unwrap(),&live[w.offset..w.offset+w.len()]);}
+        // The next clean announcement skips the actual comparison, not
+        // merely its resulting upload, and keeps the new exact snapshot.
+        let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+        let again=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native watched clean")).unwrap();
+        assert!(again.runs.is_empty());
+        assert_eq!(again.bytes.as_slice(),live);
+        assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,0);
+        assert!(g.publish_dedup(again));
+        println!("DR15_WATCHED_DEDUP_EXACT bytes={n} compared=12288 uploaded=8192 clean_compared=0 journal_reset=1");
+        drop(g);
+        assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn native_first_dedup_capture_overwrites_cold_snapshot(){
         if !crate::safecopy::on(){return;}
         let live:Vec<u8>=(0..DEDUP_MIN+65).map(|i|(i%251) as u8).collect();
