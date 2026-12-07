@@ -2015,7 +2015,7 @@ impl State {
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
     fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV, native_resource_root, native_raw_minimum};
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV, native_resource_root, native_raw_minimum, native_minimum_index, NATIVE_MINIMUM_OOB};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
         let mut has_minimum = false;
@@ -2048,7 +2048,7 @@ impl State {
                     return None;
                 }
                 let address = table.checked_add(u64::from(u.dword) * 4)?;
-                if positions.contains(&(u.slot, u.dword)) { continue; }
+                if positions.iter().any(|&(slot,word,_)| slot == u.slot && word == u.dword) { continue; }
                 let kind = t.used.iter().find(|v| v.root == RootType::Table
                     && v.slot == u.slot && v.table_offset_dwords == u.dword)?.kind;
                 if u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV) {
@@ -2057,20 +2057,16 @@ impl State {
                     bindings.push((u.slot,u.dword,lease.index()));
                     textures.push(lease);
                 } else {
-                    let mut prepared = crate::records::native_raw_snapshot(address, kind)?;
+                    let prepared = crate::records::native_raw_snapshot(address, kind)?;
+                    let mut flag = 0;
                     if let RootType::Other(root_kind) = u.root
                         && let Some(minimum) = native_raw_minimum(root_kind)
                     {
                         has_minimum = true;
-                        if prepared.require_minimum(minimum)
-                            && let Some(index) = crate::records::native_raw_null_index(&prepared)
-                        {
-                            bindings.push((u.slot,u.dword,index));
-                            continue;
-                        }
+                        flag = native_minimum_index(0, prepared.len(), minimum)?;
                     }
                     pending.push(prepared);
-                    positions.push((u.slot, u.dword));
+                    positions.push((u.slot, u.dword, flag));
                 }
             }
         }
@@ -2080,8 +2076,11 @@ impl State {
             } else {
                 list.prepare_native_raw(&pending)?
             };
-            bindings.extend(positions.into_iter().enumerate().map(|(i,(slot,word))|
-                (slot,word,first+i as u32)));
+            for (i,(slot,word,flag)) in positions.into_iter().enumerate() {
+                let index = first.checked_add(i as u32)?;
+                if index & NATIVE_MINIMUM_OOB != 0 { return None; }
+                bindings.push((slot,word,index|flag));
+            }
         }
         list.keep_native_textures(textures);
         Some(bindings)
@@ -6759,9 +6758,10 @@ fn dev2_minimum_lease_bind_paired() {
     assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
         &crate::object::IUNKNOWN,&mut heap),crate::object::S_OK);
     let make=|candidate:bool,offset:u32| {
-        let address=if candidate {offset.to_string()}else{
+        let address=if candidate {format!("((slot & 0x80000000u)!=0?0xfffffff0u:{offset}u)")}else{
             format!("({offset}+8<=length?{offset}:0xfffffff0)")
         };
+        let index=if candidate {"(slot & 0x7fffffffu)"}else{"slot"};
         let hlsl=format!(r#"
 #define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=1,b0), UAV(u0)"
 cbuffer C : register(b0) {{ uint slot; }};
@@ -6769,7 +6769,7 @@ RWByteAddressBuffer output : register(u0);
 [RootSignature(RS)]
 [numthreads(1,1,1)]
 void main() {{
-    ByteAddressBuffer input=ResourceDescriptorHeap[slot];
+    ByteAddressBuffer input=ResourceDescriptorHeap[{index}];
     uint length=0;
     {}
     uint at={address};
@@ -6819,17 +6819,16 @@ void main() {{
                 let len=if idx==0 {16}else{32};
                 let p=&pipelines[usize::from(candidate)][kind];
                 let begin=std::time::Instant::now();
-                let mut record=prepared[idx].clone();
-                let mut selected=None;
-                if let RootType::Other(kind)=p.stages[0].translated().host.user_data[0].root
-                    && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
-                    && record.require_minimum(minimum)
-                { selected=crate::records::native_raw_null_index(&record); }
-                let selected=selected.or_else(|| if candidate {
+                let record=prepared[idx].clone();
+                let selected=if candidate {
                     list.prepare_native_raw_minimum(std::slice::from_ref(&record))
                 } else {
                     list.prepare_native_raw(std::slice::from_ref(&record))
-                }).unwrap();
+                }.unwrap();
+                let selected=if let RootType::Other(kind)=p.stages[0].translated().host.user_data[0].root
+                    && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
+                { victory_shader::emit::native_minimum_index(selected,record.len(),minimum).unwrap() }
+                else { selected };
                 assert!(state.bind_native(&list,p,true,&[(2,0,selected)]));
                 let ns=begin.elapsed().as_nanos();
                 if i==0 {cold=ns;} else {elapsed+=ns;}
