@@ -205,17 +205,21 @@ pub(super) fn is_small(bytes: usize) -> bool {
     bytes <= (BLOCK - 256) as usize
 }
 
+#[inline]
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads, (small_started, medium_pressure): (bool, bool)) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
-    if width >= BLOCK {
-        if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width, uploads, !medium_pressure); }
-        return upload_medium(device, bytes, width, uploads);
+    if width < BLOCK {
+        // Keep the original first committed upload on the direct path.
+        // Concurrent first misses still own independent allocations.
+        if !small_started { return dedicated_small(device, bytes, width); }
+        return upload_small_packed(device, bytes, width, uploads);
     }
-    // A cold cache keeps the first small upload dedicated. Concurrent
-    // misses may each use that path; charge and lifetime remain exact.
-    if !small_started {
-        return dedicated_small(device, bytes, width);
-    }
+    if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width, uploads, !medium_pressure); }
+    upload_medium(device, bytes, width, uploads)
+}
+
+#[inline(never)]
+fn upload_small_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
         return Ok(MeshletUpload::packed(block,gpu_va));
