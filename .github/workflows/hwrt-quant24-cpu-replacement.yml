@@ -2,7 +2,7 @@ name: HWRT Quant24 pure CPU replacement
 on:
   push:
     branches:
-      - hwrt/quant24-current-main-qualification
+      - hwrt/quant24-vector-output
 jobs:
   native:
     runs-on: ubuntu-latest
@@ -26,4 +26,4 @@ jobs:
           cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
           cargo test --locked --release -p victory-gpu --lib quant24_cpu_auto_exact_original_geometry_and_classes -- --nocapture
           cargo check --locked -p victory-gpu --all-targets --features diagnostics
-          cargo test --locked -p victory-shader --lib -- --nocapture
+          # shader regression has an independent baseline isolation workflow
