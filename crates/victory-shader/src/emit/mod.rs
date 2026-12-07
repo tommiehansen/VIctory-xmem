@@ -540,6 +540,14 @@ pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
 // The one root word still carries the SRV index; its metadata identifies
 // a descriptor with exactly one fixed, whole-access minimum extent.
 const NATIVE_MINIMUM_BASE: u32 = 0x20_0000;
+/// Native heap indices are bounded by the host. This bit carries the
+/// whole-access out-of-bounds result without adding a root word.
+pub const NATIVE_MINIMUM_OOB: u32 = 1 << 31;
+
+pub fn native_minimum_index(index: u32, len: u32, end: u32) -> Option<u32> {
+    if index & NATIVE_MINIMUM_OOB != 0 { return None; }
+    Some(index | (u32::from(len < end) * NATIVE_MINIMUM_OOB))
+}
 
 pub fn native_minimum_kind(end: u32) -> Option<u32> {
     if end >= 8 && end <= 4108 && end.is_multiple_of(4) {
@@ -568,6 +576,11 @@ fn native_minimum_kind_roundtrip() {
     for end in 0..=4112 {
         assert_eq!(native_minimum_kind(end).and_then(native_raw_minimum),
             (end >= 8 && end <= 4108 && end.is_multiple_of(4)).then_some(end));
+    }
+    for end in [8,12,16,4108] {
+        assert_eq!(native_minimum_index(17,end,end),Some(17));
+        assert_eq!(native_minimum_index(17,end-1,end),Some(17|NATIVE_MINIMUM_OOB));
+        assert_eq!(native_minimum_index(NATIVE_MINIMUM_OOB,end,end),None);
     }
     assert!(native_raw_root(RootType::Other(USER_NATIVE_RAW_SRV)));
     assert!(native_resource_root(RootType::Other(USER_NATIVE_TEXTURE_SRV)));
