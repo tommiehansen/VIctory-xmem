@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         include:
           - pr: "429"
@@ -35,7 +35,7 @@ jobs:
     env:
       OLD_BASE: 8c4e6633098326b94873f86140974306824b0cce
       NEW_BASE: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
-      RESOLUTION: 9c23d4aa389f8dfcb5d8d28b430259340dcee190
+      RESOLUTION: b6d86cbe903f32c6bab04381eccf1471c92329ba
       RESOLUTION_OLD: 3420c344bb918a9fcd0411b4e1e047f5d10d1cac
       OLD_HEAD: ${{ matrix.ref }}
       PR_NUMBER: ${{ matrix.pr }}
@@ -46,6 +46,7 @@ jobs:
           ref: ${{ matrix.ref }}
           fetch-depth: 0
       - name: Reconcile exact feature delta
+        id: reconcile
         shell: bash
         run: |
           set -euo pipefail
@@ -82,7 +83,14 @@ jobs:
               continue
             fi
             git checkout "$RESOLUTION" -- "$file"
-            if ! git diff --quiet "$RESOLUTION_OLD" "$OLD_HEAD" -- "$file"; then
+            if [[ "$file" == crates/victory-shader/src/structure.rs ]] &&
+               [[ "$(git rev-parse "$OLD_HEAD:$file")" == 92eb2ef5560c15cc67fcc378f7b18d6da29caa56 ]] &&
+               [[ "$(git rev-parse "$RESOLUTION_OLD:$file")" == 541af9f4ae43acb1d1672aa617780017abb655d6 ]]; then
+              echo "VERIFIED TEST REORDER ONLY $file"
+              for name in sat_under_atoms_and_implies_atom_handle_deep_diamonds sat_with_substituted_joins_separates_then_and_else_lanes sat_with_within_any_rules_out_lanes_outside_every_edge sat_with_refuses_rather_than_guesses; do
+                grep -F "fn $name(" "$file"
+              done
+            elif ! git diff --quiet "$RESOLUTION_OLD" "$OLD_HEAD" -- "$file"; then
               echo "VARIANT $file"
               git diff --binary --full-index "$RESOLUTION_OLD" "$OLD_HEAD" -- "$file" > "$audit/variant.patch"
               git apply --3way --index "$audit/variant.patch"
@@ -105,7 +113,7 @@ jobs:
           git merge-base --is-ancestor "$NEW_BASE" HEAD
           test -z "$(git status --porcelain)"
           echo "CANDIDATE $candidate" | tee "$audit/candidate.txt"
-          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-b5ee9dfe-v3"
+          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-b5ee9dfe-v4"
       - uses: dtolnay/rust-toolchain@stable
       - name: Production compilation and exact tests
         shell: bash
@@ -119,7 +127,6 @@ jobs:
             grep -E 'test result: ok\. [1-9][0-9]* passed' "$log" >/dev/null
             rm "$log"
           }
-          tests -p victory-shader --lib -- --test-threads=1
           tests -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1
           tests -p victory-hle --lib xboxbvh -- --test-threads=1
           if [[ "$PR_NUMBER" == 595 || "$PR_NUMBER" == 714 ]]; then
@@ -128,9 +135,29 @@ jobs:
           if [[ "$PR_NUMBER" == 429 ]]; then
             tests -p victory-gpu --features diagnostics --lib freed -- --test-threads=1
           fi
+      - name: Full shader qualification
+        if: always() && steps.reconcile.outcome == 'success'
+        shell: bash
+        run: cargo test --locked --release -p victory-shader --lib -- --test-threads=1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: hwrt-reconcile-${{ matrix.pr }}
           path: ${{ runner.temp }}/hwrt/
           if-no-files-found: warn
+  baseline:
+    name: Current upstream WARP control
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Current-main full shader suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = b5ee9dfe45797078b6494f318ad55d2b1bafe21c
+          cargo test --locked --release -p victory-shader --lib -- --test-threads=1
