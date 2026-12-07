@@ -474,6 +474,40 @@ impl MeshBits {
     }
 }
 
+// SSA allocation proofs normally touch only a few scalar constants.
+// Keep those values inline; large prefixes retain the ordered-map fallback.
+struct MeshKnown<T: Copy + Default> {
+    inline: [(Value, T); 8],
+    len: usize,
+    spill: Option<std::collections::BTreeMap<Value, T>>,
+}
+
+impl<T: Copy + Default> MeshKnown<T> {
+    fn new() -> Self {
+        Self { inline: [(Value(0), T::default()); 8], len: 0, spill: None }
+    }
+
+    fn get(&self, value: &Value) -> Option<&T> {
+        if let Some(spill) = &self.spill { return spill.get(value); }
+        self.inline[..self.len].iter().rev()
+            .find_map(|(v, bits)| (v == value).then_some(bits))
+    }
+
+    fn insert(&mut self, value: Value, bits: T) {
+        if let Some(spill) = &mut self.spill {
+            spill.insert(value, bits);
+        } else if self.len < self.inline.len() {
+            self.inline[self.len] = (value, bits);
+            self.len += 1;
+        } else {
+            let mut spill: std::collections::BTreeMap<_, _> =
+                self.inline[..self.len].iter().copied().collect();
+            spill.insert(value, bits);
+            self.spill = Some(spill);
+        }
+    }
+}
+
 fn mesh_allocation_bits(p: &Program, threads: u32) -> Option<MeshBits> {
     let entry = p.blocks.first()?;
     if threads > if p.wave64 { 64 } else { 32 } || !entry.preds.is_empty() {
@@ -548,7 +582,7 @@ fn mesh_allocation_bits(p: &Program, threads: u32) -> Option<MeshBits> {
         != requests.len()
     { return None; }
 
-    let mut known = std::collections::BTreeMap::<Value, MeshBits>::new();
+    let mut known = MeshKnown::<MeshBits>::new();
     let mut result = None;
     for b in order.into_iter().rev() {
         let block = &p.blocks[b];
@@ -636,7 +670,7 @@ fn legacy_fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
     // Propagate only exact 32-bit scalar constants through the straight
     // entry prefix. SSA values make overwrites harmless; unknown input,
     // implicit carry and lane-dependent values are deliberately not folded.
-    let mut known = std::collections::BTreeMap::<Value, u32>::new();
+    let mut known = MeshKnown::<u32>::new();
     for inst in prefix {
         let Fields::Sop { src, imm, .. } = &inst.fields else { continue; };
         let op = |n: usize| match *src.get(n)? {
