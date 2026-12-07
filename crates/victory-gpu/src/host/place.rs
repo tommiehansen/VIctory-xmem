@@ -228,12 +228,94 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    // Reference copy_owned, adapted to the native placement lease rather
+    // than creating a parallel Shadow for a synthetic address.
+    fn piece_copy(&self,host:&Host,dst:usize,src:usize,len:usize)->bool{
+        use crate::semantic_observer as pieces;
+        let native_src=pieces::piece_overlaps(src as u64,len);
+        let native_dst=pieces::piece_overlaps(dst as u64,len);
+        if !(native_src||native_dst){return false;}
+        if len==0 || src==dst{return true;}
+        let (from,at)=if native_src{
+            let view=pieces::piece_view(src as u64,len).expect("exact native copy source");
+            view.binding.retain(self);
+            (view.binding.buffer().clone(),view.offset)
+        }else{
+            let from=crate::shadow::find(src as u64,len as u64).filter(|s|s.left(src as u64)>=len as u64)
+                .expect("exact ordinary source of native copy");
+            from.refresh(self,src as u64,len as u64);
+            self.keep(&from.buffer);
+            (from.buffer.clone(),from.offset(src as u64))
+        };
+        let (to,into)=if native_dst{
+            let view=pieces::declare_piece_writer(dst as u64,len).expect("exact native copy destination");
+            view.binding.retain(self);
+            (view.binding.buffer().clone(),view.offset)
+        }else{
+            // The original VIctory shadow only has coherent GPU writeback
+            // for in-place or fed memory. Do not silently leave a CPU
+            // destination stale when the source has no current CPU bytes.
+            let to=super::semantic_feed::lookup(dst as u64,len as u64)
+                .or_else(||crate::shadow::find(dst as u64,len as u64).filter(|s|s.in_place()))
+                .filter(|s|s.left(dst as u64)>=len as u64)
+                .expect("native copy needs a coherent ordinary destination");
+            to.gpu_writes(self,dst as u64,len as u64);
+            self.keep(&to.buffer);
+            (to.buffer.clone(),to.offset(dst as u64))
+        };
+        unsafe{
+            wait_for_all(host,&self.list);
+            if from.as_raw()==to.as_raw(){
+                if at!=into{
+                    let through=self.between(host,len as u64).expect("native overlapping copy scratch");
+                    self.list.CopyBufferRegion(&through,0,&from,at,len as u64);
+                    self.list.ResourceBarrier(&[transition(&through,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    wait_for_all(host,&self.list);
+                    self.list.CopyBufferRegion(&to,into,&through,0,len as u64);
+                }
+            }else{
+                self.list.CopyBufferRegion(&to,into,&from,at,len as u64);
+            }
+            wait_for_all(host,&self.list);
+        }
+        self.changed_something();
+        true
+    }
+
+    /// Texture-to-native-buffer readback. The texture copy has already
+    /// written a host-pitched temporary. Copy exact row payloads on the
+    /// GPU; destination padding and neighbouring Pieces are untouched.
+    pub(crate) fn piece_rows(&self,from:&ID3D12Resource,address:u64,row:u64,rows:u64,
+        source_pitch:u64,pitch:u64)->bool{
+        let Some(host)=host()else{return false;};
+        let Some(bytes)=rows.checked_sub(1).and_then(|n|n.checked_mul(pitch)).and_then(|n|n.checked_add(row))else{return false;};
+        let Ok(bytes)=usize::try_from(bytes)else{return false;};
+        if row==0 || source_pitch<row || pitch<row{return false;}
+        let Some(to)=crate::semantic_observer::declare_piece_writer(address,bytes)else{return false;};
+        self.keep(from);to.binding.retain(self);
+        unsafe{
+            self.list.ResourceBarrier(&[transition(from,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            wait_for_all(host,&self.list);
+            if row==source_pitch && row==pitch{
+                self.list.CopyBufferRegion(to.binding.buffer(),to.offset,from,0,bytes as u64);
+            }else{
+                for line in 0..rows{
+                    self.list.CopyBufferRegion(to.binding.buffer(),to.offset+line*pitch,from,line*source_pitch,row);
+                }
+            }
+            wait_for_all(host,&self.list);
+        }
+        self.changed_something();
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
         let Some(host) = host() else {
             return false;
         };
+        if crate::semantic_observer::pieces_open() && self.piece_copy(host,dst,src,len){return true;}
         let semantic=super::semantic_feed::lookup(dst as u64,len as u64);
         let source_gpu_only=super::semantic_feed::gpu_owned_source(src,len);
         let placed=if semantic.is_some(){semantic}else{
@@ -339,6 +421,18 @@ impl HostList {
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
         let host = host()?;
+        if crate::semantic_observer::piece_overlaps(src as u64,len){
+            let view=crate::semantic_observer::piece_view(src as u64,len).expect("exact native texture source");
+            let between=self.between(host,len as u64).expect("native texture source scratch");
+            view.binding.retain(self);
+            unsafe{
+                wait_for_all(host,&self.list);
+                self.list.CopyBufferRegion(&between,0,view.binding.buffer(),view.offset,len as u64);
+                self.list.ResourceBarrier(&[transition(&between,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                wait_for_all(host,&self.list);
+            }
+            return Some(between);
+        }
         let from = shaders_own(src, len)?;
         let between=match self.between(host,len as u64){
             Some(buffer)=>buffer,

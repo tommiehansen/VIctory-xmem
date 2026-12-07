@@ -848,7 +848,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             if !buf_uav
                 && b.kind != 1
                 && !b.first.is_null()
-                && crate::resource::buffer_bytes(b.first).is_some()
+                && crate::resource::buffer_gpu_extent(b.first).is_some()
             {
                 buf_uav = true;
             }
@@ -904,14 +904,15 @@ const COPY_SOURCE: u32 = 0x800;
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 #[cfg(windows)]
 fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
-    let (data, size) = crate::resource::buffer_bytes(buffer)?;
+    let (address, size) = crate::resource::buffer_gpu_extent(buffer)?;
     let end = offset.checked_add(len)?;
     if end > size {
         tracing::warn!(offset, len, size, "copy outside its buffer");
         return None;
     }
-    // SAFETY: inside the buffer, checked above.
-    Some(unsafe { data.add(offset as usize) })
+    // A native buffer's address is synthetic and must be routed through
+    // the GPU copy path, never dereferenced here.
+    Some(address.checked_add(offset)? as *mut u8)
 }
 
 /// A copy of title memory that `list` records: on the card at its place in
@@ -1032,10 +1033,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             crate::capture::trace(list, &[dst as usize], &[], "after-copy");
         } else if let (Some((to, a)), Some((from, b))) = (
-            crate::resource::buffer_bytes(dst),
-            crate::resource::buffer_bytes(src),
+            crate::resource::buffer_gpu_extent(dst),
+            crate::resource::buffer_gpu_extent(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            buffer_copy(this, list, to as *mut u8, from as *const u8, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]
@@ -1355,7 +1356,8 @@ fn read_back(
     let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
         .ok_or("no host texture subresource")?;
     let texture = &texture.texture;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let native=crate::semantic_observer::piece_overlaps(data as u64,usize::try_from(bytes).map_err(|_|"native extent")?);
+    let buffer=if native{host.uav_buffer(size)}else{host.read_back_buffer(size)}.ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1390,7 +1392,13 @@ fn read_back(
             host_box,
         )
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    if native{
+        if !list.piece_rows(&buffer,data as u64,row,rows,u64::from(footprint.row_pitch),pitch){
+            crate::host::fail(format_args!("native texture readback destination refused"));
+        }
+    }else{
+        list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    }
     Ok(())
 }
 
