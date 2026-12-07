@@ -2010,20 +2010,30 @@ void main(uint3 id : SV_DispatchThreadID) {
             init.close();
             host.execute(&[&init]);
             };
+            let profile=std::cell::Cell::new(false);
+            let phases=std::cell::Cell::new([0u128;4]);
             let run=|legacy:bool,split:bool| {
                 initialize();
                 crate::draw::DR24_TWIN_LEGACY.set(legacy);
                 let before=count_copies();
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
+                let mut stamp=profile.get().then(std::time::Instant::now);
+                let mut times=[0u128;4];
+                if let Some(t)=stamp { times[0]=t.duration_since(began).as_nanos(); }
                 let mut state=crate::draw::State::default();
                 state.set_targets(&list,&[],handle);
-                if legacy {
+                if legacy || writes_depth || writes_stencil {
+                    // Writable PSOs follow the normal State path, including
+                    // its epoch/target bookkeeping. No alternate write path.
                     state.settle_draw_targets(&list);
                 } else {
-                    // Keep the writable DSV and DEPTH_WRITE state; suppress
-                    // only invalidation when the actual PSO cannot write.
-                    list.bind_depth_target(resource,0x10,writes_depth||writes_stencil);
+                    list.bind_depth_target(resource,0x10,false);
+                }
+                if let Some(t)=stamp {
+                    let now=std::time::Instant::now();
+                    times[1]=now.duration_since(t).as_nanos();
+                    stamp=Some(now);
                 }
                 unsafe {
                     list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
@@ -2049,6 +2059,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                         list.settle(&t.colour,8);
                     }
                 };
+                if let Some(t)=stamp {
+                    let now=std::time::Instant::now();
+                    times[2]=now.duration_since(t).as_nanos();
+                    stamp=Some(now);
+                }
                 if split {
                     list.close();
                     host.execute(&[&list]);
@@ -2062,6 +2077,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                     host.execute(&[&list]);
                 }
                 let elapsed=began.elapsed().as_nanos();
+                if let Some(t)=stamp {
+                    times[3]=t.elapsed().as_nanos();
+                    let previous=phases.get();
+                    phases.set(std::array::from_fn(|i|previous[i]+times[i]));
+                }
                 assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
                 let mut ptr=std::ptr::null_mut();
                 unsafe {
@@ -2094,6 +2114,21 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!((base,candidate),(expected_base,expected_candidate));
                 println!("DR27_PSO_COPIES kind={kind} format={format} flags={flags} twin={twin_expected} split={split} baseline={base} candidate={candidate} exact");
                 let measure=|legacy| (0..8).map(|_|run(legacy,split).0).sum::<u128>();
+                // Profile separate paired blocks, never time instrumentation
+                // inside the original strict full-path gates.
+                if !readonly {
+                    profile.set(true);
+                    for pair in 0..4 {
+                        for legacy in if pair%2==0 {[true,false]}else{[false,true]} {
+                            phases.set([0;4]);
+                            let _=measure(legacy);
+                            let [create,bind,record,submit]=phases.get();
+                            println!("DR29_PHASE kind={kind} split={split} pair={pair} legacy={legacy} create_ns={create} bind_ns={bind} record_ns={record} submit_ns={submit}");
+                        }
+                    }
+                    profile.set(false);
+                    
+                }
                 let mut deltas=Vec::new();
                 for pair in 0..16 {
                     let (b,c)=if pair%2==0 {(measure(true),measure(false))}
