@@ -26,8 +26,37 @@ jobs:
           cargo test --locked -p victory-gpu --release --lib dr19_borrow_pso_code_identity -- --nocapture --test-threads=1 2>&1 | tee -a pso-code.log
           cargo test --locked -p victory-gpu --release --lib dr19_borrow_pso_code_graphics -- --nocapture --test-threads=1 2>&1 | tee -a pso-code.log
           test "$(grep -c 'DR19_PSO_CODE_IDENTITY exact' pso-code.log)" = 1
-          test "$(grep -c 'DR19_PSO_GRAPHICS_EXACT kind=' pso-code.log)" = 4
-          test "$(grep -c 'DR19_PSO_GRAPHICS kind=' pso-code.log)" = 128
+          test "$(grep -c 'DR19_PSO_GRAPHICS_EXACT kind=' pso-code.log)" = 5
+          test "$(grep -c 'DR19_PSO_GRAPHICS kind=' pso-code.log)" = 160
+      - name: Strict paired elapsed-time qualification
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups = defaultdict(list)
+          for line in open("pso-code.log", encoding="utf-8"):
+              match = re.search(r'DR19_PSO_CODE block=(\d+) baseline=(true|false) ns=(\d+)', line)
+              if match:
+                  groups["compute"].append((match[2] == "true", int(match[3])))
+              match = re.search(r'DR19_PSO_GRAPHICS kind=(\S+) block=(\d+) baseline=(true|false) ns=(\d+)', line)
+              if match:
+                  groups[match[1]].append((match[3] == "true", int(match[4])))
+          assert len(groups) == 6, groups.keys()
+          failed = []
+          for kind, samples in groups.items():
+              assert len(samples) == 32, (kind, len(samples))
+              deltas = []
+              for i in range(0,len(samples),2):
+                  a,b = samples[i:i+2]
+                  assert a[0] != b[0]
+                  base,candidate = (a[1],b[1]) if a[0] else (b[1],a[1])
+                  deltas.append(100*(candidate-base)/base)
+              median = statistics.median(deltas)
+              print(f"DR19_PSO_GATE {kind} paired_median_pct={median:+.4f}")
+              if median > 0: failed.append(kind)
+          assert not failed, failed
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
