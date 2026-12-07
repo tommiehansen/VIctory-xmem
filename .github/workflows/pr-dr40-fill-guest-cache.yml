@@ -1,7 +1,7 @@
 name: PR DR40 fill guest activation
 on:
   push:
-    branches: ['pr/dr44-fill-before-bind-20261207']
+    branches: ['pr/dr46-fill-exclusive-lease-20261207']
 permissions:
   contents: read
 jobs:
@@ -14,4 +14,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-gpu --release --lib dr36_native_fill_guest_activation -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr33_native_fill_lease_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr35_native_fill_preserves_bound_compute -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr43_native_fill_guest_paired -- --nocapture --test-threads=1

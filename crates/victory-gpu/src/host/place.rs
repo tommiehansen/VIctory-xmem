@@ -236,8 +236,7 @@ impl HostList {
         let Some(descriptors)=native_fill_descriptors(host,&to.buffer,to.offset(dst),len) else { return false; };
         // All fallible preparation finished before command-list effects.
         before();
-        to.refresh(self,dst,len);
-        record_native_fill(host,self,&to.buffer,descriptors,value,false);
+        record_native_fill_owned(host,self,&to.buffer,descriptors,value,false,Some((&to,dst)));
         to.gpu_writes(self,dst,len);
         self.changed_something();
         true
@@ -401,15 +400,29 @@ fn native_fill_descriptors(_host: &Host, dst: &ID3D12Resource, at: u64, len: u64
     Some(FillPrepared {slot:FillSlot {heap,index,_resource:dst.clone()},cpu,at,len})
 }
 
+#[cfg(test)]
 fn record_native_fill(host: &Host, list: &HostList, dst: &ID3D12Resource,
     prepared: FillPrepared, value: u32, bind_heap:bool) {
+    record_native_fill_owned(host,list,dst,prepared,value,bind_heap,None);
+}
+
+fn record_native_fill_owned(host: &Host, list: &HostList, dst: &ID3D12Resource,
+    prepared: FillPrepared, value: u32, bind_heap:bool,
+    placed: Option<(&std::sync::Arc<crate::shadow::Shadow>,u64)>) {
     let FillPrepared {slot,cpu,at,len}=prepared;
     let heap=slot.heap;
     let index=slot.index;
     // The slot itself owns the resource until recording retirement.
     // Retain the slot before recording. CPU staging is written immediately
     // before Clear, so intervening refreshes cannot alter the descriptor.
-    list.deferred().native_fill_slots.push(slot);
+    {
+        let mut deferred = list.deferred();
+        if let Some((shadow,address)) = placed {
+            // Complete placed extent already proved by the caller.
+            deferred.refresh(shadow,address as usize,len as usize);
+        }
+        deferred.native_fill_slots.push(slot);
+    }
     unsafe {
         wait_for_all(host,&list.list);
         if bind_heap { list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]); }

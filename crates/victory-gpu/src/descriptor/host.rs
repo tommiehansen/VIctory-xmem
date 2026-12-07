@@ -3440,6 +3440,8 @@ impl HostHeap {
     }
 
     /// Publish the same immutable typed descriptor to the reserved GPU slot.
+    /// The exclusive FillSlot owns the buffer until command-list reset,
+    /// and clears this descriptor before returning the slot.
     pub(crate) fn fill_slot(&self, index:u32, buffer:&ID3D12Resource,
         offset:u64, len:u64, cpu:D3D12_CPU_DESCRIPTOR_HANDLE) {
         let host=host().expect("live host heap");
@@ -3455,6 +3457,10 @@ impl HostHeap {
             host.device.CopyDescriptorsSimple(1,self.cpu(index),cpu,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
         self.clear_twin(index);
+        // No second COM owner or heap-wide ownership publication for this
+        // exclusively leased clear descriptor. Diagnostic builds retain
+        // the original heap tracking for their inspection paths.
+        #[cfg(feature = "diagnostics")]
         self.keep(index,Some(buffer.clone()));
     }
 
