@@ -1,7 +1,7 @@
 name: PR actual sampler texture output
 on:
   push:
-    branches: ['pr/dr-li-reconcile-732-20261208']
+    branches: ['pr/dr-li-reconcile-732-sampled-20261208']
 permissions:
   contents: read
 jobs:

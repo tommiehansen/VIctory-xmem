@@ -8069,3 +8069,157 @@ fn dr18_sampler_table_paired() {
     release(other);
     release(sampler);
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual sampled WARP texture after production sampler table recording"]
+fn pr_sampler_sampled_output() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT,DXGI_SAMPLE_DESC};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP required");
+    let canon=crate::records::canon();
+    let make_heap=|kind:u64,count:u64,visible:u64,at:u64,size:u64|{
+        let desc=[kind | (count<<32),visible,at,size];
+        let mut out=std::ptr::null();
+        assert_eq!(crate::descriptor::create_heap(std::ptr::null(),desc.as_ptr().cast(),
+            &crate::object::IUNKNOWN,&mut out),crate::object::S_OK);
+        out
+    };
+    let sampler=make_heap(1,64,1,0,0);
+    let heap=crate::descriptor::heap(sampler);
+    let start=heap.start;
+    let other=make_heap(0,4,0,0,0);
+    let overlap=make_heap(0,1,0,start+16,32);
+    let mirrored=heap.host().expect("actual sampler heap");
+    let words=|linear:bool|{
+        let d=D3D12_SAMPLER_DESC{
+            Filter:if linear{D3D12_FILTER_MIN_MAG_MIP_LINEAR}else{D3D12_FILTER_MIN_MAG_MIP_POINT},
+            AddressU:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc:D3D12_COMPARISON_FUNC_NEVER,
+            MaxAnisotropy:1,MaxLOD:f32::MAX,..Default::default()
+        };
+        unsafe{std::mem::transmute::<D3D12_SAMPLER_DESC,[u32;13]>(d)}
+    };
+    let texture=unsafe{
+        let mut made:Option<ID3D12Resource>=None;
+        host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{
+            Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()
+        },D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:2,Height:1,
+            DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R32_FLOAT,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+        },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut made).unwrap();
+        made.unwrap()
+    };
+    let (upload,ptr)=host.upload_buffer(256).expect("texture staging");
+    let srv:ID3D12DescriptorHeap=unsafe{
+        ptr.cast::<f32>().write(0.0);
+        ptr.cast::<f32>().add(1).write(4.0);
+        let from=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:std::mem::transmute_copy(&upload),
+            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{
+                    Format:DXGI_FORMAT_R32_FLOAT,Width:2,Height:1,Depth:1,RowPitch:256
+                }
+            }}
+        };
+        let to=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:std::mem::transmute_copy(&texture),
+            Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+        };
+        let list=host.new_list().unwrap();
+        list.list.CopyTextureRegion(&to,0,0,0,&from,None);
+        list.list.ResourceBarrier(&[crate::host::transition(&texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        list.close();host.execute(&[&list]);
+        let h:ID3D12DescriptorHeap=host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+            Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:1,
+            Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,NodeMask:0
+        }).unwrap();
+        host.device.CreateShaderResourceView(&texture,None,h.GetCPUDescriptorHandleForHeapStart());
+        h
+    };
+    const SOURCE:&str=r#"
+#define RS "DescriptorTable(SRV(t0)), DescriptorTable(Sampler(s0)), UAV(u0), RootConstants(num32BitConstants=1,b0)"
+Texture2D<float> tex:register(t0);
+SamplerState sam:register(s0);
+RWByteAddressBuffer output:register(u0);
+cbuffer C:register(b0){uint at;}
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(){output.Store(at*4,asuint(tex.SampleLevel(sam,float2(0.375,0.5),0)));}
+"#;
+    let (root,pso)=unsafe{
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(SOURCE.as_ptr().cast(),SOURCE.len(),s!("pr_sampler"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let (output,out)=host.shared_buffer(256).expect("sample readback");
+    let mut state=State::default();
+    let cases:[(&str,This,&[u32],&[u32],bool);4]=[
+        ("zero",other,&[0],&[0],true),
+        ("nonzero",other,&[1],&[1],false),
+        ("multi",other,&[0,1,2,3],&[0,1,2,3],true),
+        ("overlap",overlap,&[0,1,2,3],&[0,2,3],false),
+    ];
+    for (mode,resource,entries,sampled,hoisted) in cases {
+        let plan=TablePlan::new(&entries.iter().map(|&i|UsedResource{
+            kind:ResourceType::Sampler,root:RootType::Table,table_offset_dwords:i*4,
+            lower_bound:i,stride:0,dwords:4,user_data:0,slot:0
+        }).collect::<Vec<_>>(),&[]);
+        state.set_heaps(&[resource,sampler]);
+        state.compute=vec![Root::Table(start)];
+        for baseline in [true,false] {
+            for round in 0..2u32 {
+                for i in 0..4 {
+                    crate::descriptor::create_sampler(std::ptr::null(),&words((i+round)%2!=0),
+                        heap.handle(i).unwrap());
+                }
+                DR18_SAMPLER_BASELINE.set(baseline);
+                DR18_SAMPLER_HOISTED.set(false);
+                let list=host.new_list().unwrap();
+                assert!(state.record_tables(&list,canon,&plan,true).is_empty());
+                assert_eq!(DR18_SAMPLER_HOISTED.get(),!baseline&&hoisted);
+                unsafe{
+                    std::ptr::write_bytes(out,0xa5,256);
+                    list.list.SetDescriptorHeaps(&[Some(srv.clone()),Some(mirrored.heap.clone())]);
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    list.list.SetComputeRootDescriptorTable(0,srv.GetGPUDescriptorHandleForHeapStart());
+                    list.list.SetComputeRootUnorderedAccessView(2,output.GetGPUVirtualAddress());
+                    for &slot in sampled{
+                        list.list.SetComputeRootDescriptorTable(1,mirrored.gpu_handle(slot));
+                        list.list.SetComputeRoot32BitConstant(3,slot,0);
+                        list.list.Dispatch(1,1,1);
+                    }
+                }
+                list.close();host.execute(&[&list]);
+                for &slot in sampled{
+                    let expected=if (slot+round)%2!=0{1.0f32}else{0.0f32};
+                    assert_eq!(unsafe{out.cast::<u32>().add(slot as usize).read()},expected.to_bits(),"{mode} slot={slot}");
+                }
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                println!("PR_SAMPLER_SAMPLE mode={mode} baseline={baseline} round={round} exact={}",sampled.len());
+            }
+        }
+    }
+    DR18_SAMPLER_BASELINE.set(false);
+    drop(state);
+    let release=|h:This|crate::object::slot::<extern "system" fn(This)->u32>(h,0x10)(h);
+    release(overlap);release(other);release(sampler);
+}
