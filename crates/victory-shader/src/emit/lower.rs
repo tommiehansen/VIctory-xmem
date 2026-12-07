@@ -34,7 +34,7 @@ type Why = &'static str;
 thread_local! {
     pub(super) static TEST_CBV_ROW_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     pub(super) static TEST_CBV_ROW_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    pub(super) static TEST_CBV_ROW_SOURCE_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_CBV_ROW_BATCH_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -10339,7 +10339,6 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, x);
         }
         let mut row_residue = None;
-        let mut row_source = None;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             let fast = true;
@@ -10349,7 +10348,6 @@ impl<'a> Lower<'a> {
                 let (bits, low) = self.s.m.low_bits_of(so, 8);
                 if bits >= 4 {
                     row_residue = Some(low.wrapping_add(*offset as u32) & 15);
-                    row_source = self.s.m.shifted_row_source(so);
                 }
             }
             addr = self.s.m.bin(c, Bin::Add, addr, so);
@@ -10509,6 +10507,38 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A wide scalar load is a batch of independent immutable rows.
+        // Prepare the full byte-domain address set before issuing any loads;
+        // expose the interior contiguous pair before the outer rows.
+        if let Some(residue) = row_residue.filter(|_| constant.is_none()) {
+            let nrows = (residue + 4 * (count - 1)) / 16 + 1;
+            if nrows >= 4 {
+                let mut addresses = Vec::with_capacity(nrows as usize);
+                for row in 0..nrows {
+                    let k = if row == 0 { 0 } else { (16 * row - residue).div_ceil(4) };
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let four = self.s.m.i32(4);
+                    addresses.push(self.s.m.bin(c, Bin::LShr, a, four));
+                }
+                let mut batch = vec![None; nrows as usize];
+                for row in (1..nrows - 1).chain([0, nrows - 1]) {
+                    batch[row as usize] = Some(self.s.op(c, "cbufferLoadLegacy.i32",
+                        Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, addresses[row as usize]]));
+                }
+                #[cfg(all(test, windows))]
+                {
+                    TEST_CBV_ROW_BATCH_HITS.set(TEST_CBV_ROW_BATCH_HITS.get() + nrows);
+                    TEST_CBV_ROW_HITS.set(TEST_CBV_ROW_HITS.get() + count - nrows);
+                }
+                for k in 0..count {
+                    let byte = residue + 4 * k;
+                    let x = self.s.m.extract(c, batch[(byte >> 4) as usize].unwrap(), (byte >> 2) & 3);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
+        }
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
@@ -10541,25 +10571,11 @@ impl<'a> Lower<'a> {
                             r
                         }
                         None => {
-                            // Derive every row independently from the original index.
-                            // The constant byte offset wraps before conversion to rows.
-                            let ri = if let Some(source) = row_source {
-                                #[cfg(all(test, windows))]
-                                TEST_CBV_ROW_SOURCE_HITS.set(TEST_CBV_ROW_SOURCE_HITS.get() + 1);
-                                let delta = (*offset as u32).wrapping_add(4 * k) >> 4;
-                                let row = if delta == 0 { source } else {
-                                    let delta = self.s.m.i32(delta);
-                                    self.s.m.bin(c, Bin::Add, source, delta)
-                                };
-                                let mask = self.s.m.i32(0x0fff_ffff);
-                                self.s.m.bin(c, Bin::And, row, mask)
-                            } else {
-                                // Other residue proofs retain independent byte-domain addresses.
-                                let off = self.s.m.i32(4 * k);
-                                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                                let four = self.s.m.i32(4);
-                                self.s.m.bin(c, Bin::LShr, a, four)
-                            };
+                            // Preserve wrapping byte-domain row addresses.
+                            let off = self.s.m.i32(4 * k);
+                            let a = self.s.m.bin(c, Bin::Add, addr, off);
+                            let four = self.s.m.i32(4);
+                            let ri = self.s.m.bin(c, Bin::LShr, a, four);
                             let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly,
                                 self.s.t.cbuf_ret, 59, &[h, ri]);
                             rows.insert(byte >> 4, r);
