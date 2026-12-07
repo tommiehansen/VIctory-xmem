@@ -1,7 +1,7 @@
-name: DR XLV depth hot owner settlement
+name: DR XLVI depth specialized settlement
 on:
   push:
-    branches: ['btd/dr45-depth-hot-owner-20261207']
+    branches: ['btd/dr46-depth-specialized-settlement-20261207']
 jobs:
   full:
     runs-on: windows-latest
@@ -10,6 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib dr46_depth_legal_state_exact -- --nocapture --test-threads=1
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo test --locked -p victory-gpu --release --lib dr24_readonly_depth_twin_actual_draws -- --nocapture --test-threads=1
   independent:
