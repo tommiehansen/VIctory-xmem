@@ -1,0 +1,13 @@
+name: HWRT unused layout qualification
+on:
+  push:
+    branches:
+      - hwrt/refit-skip-unused-layout
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+      - run: cargo test --locked --release -p victory-gpu --lib nonupdatable_build_layout_exact_and_paired -- --nocapture --test-threads=1
