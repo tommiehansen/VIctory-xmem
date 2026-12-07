@@ -1,7 +1,7 @@
 name: PR twin publication elapsed
 on:
   push:
-    branches: ['prc/dr14-twin-publication-redesign-20261207']
+    branches: ['prc/dr14-twin-inline-first-20261207']
 permissions:
   contents: read
 jobs:
@@ -18,4 +18,4 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib pr_twin_publication_paired -- --ignored --nocapture --test-threads=1 | tee twin.log
-          test "$(grep -c 'PR_TWIN count=' twin.log)" = 96
+          test "$(grep -c 'PR_TWIN count=' twin.log)" = 112
