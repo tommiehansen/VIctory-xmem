@@ -1,10 +1,10 @@
 # PR — DR XXI current delivery and qualification (2026-12-07)
 Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 25% delivery / 35% regression / 40% integration and maintenance. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
-Lead acknowledged: deliver Barrier Lifetime CI47822047411, Lane Direct Head CI47823562336 and CBV/SRV handoffs; integrate #755 with Dev host changes; transfer diagnostics only.
+Lead acknowledged: #760–765 published, #760–764 mergeable. New Sample Mask/Queued Fence/canonical CBV handoffs pending. Integrate #755, transfer diagnostics only.
 - #762 Lane Direct Head Ready 960b3559d72168ea690dad1b869286ec2ef9dece, exact 2 blobs pin 5a1ee11040bc6d8a377418ff389df459911099f2 CI47823562336 SUCCESS, 8 exact tests, single/ready/mixed/blocked/GPU -25/-47.9232/-45.9646/-36.2158/-2.563%. Coordinate #761/queued fence.
 - #761 Barrier Lifetime Ready c557250fdc715388872cf1c571c5d9e0bcf2c77a, exact 3 blobs pin 7523e86aeaffeb7d1d1feaa7a9fda90e300efe9f CI47822047411 SUCCESS, 4 exact tests, global/UAV/alias -0.7148/-1.3618/-0.7182%. Host/list overlaps #755/#760/Lane.
-- #760 Sync Fence Retirement Ready 3ab6c32e18ff965a2f301f296bb39d131000ce9c, exact host.rs pin 5a67f69066d8cd2fe52c876c6868e2a2b697a7a6 CI47820916103 SUCCESS, 3 exact tests, empty/clear -0.0365/-4.6368%. Mergeable metadata pending; coordinate #755. Baseline premature retirement CI47811284298.
+- #760 Sync Fence Retirement Ready 3ab6c32e18ff965a2f301f296bb39d131000ce9c, exact host.rs pin 5a67f69066d8cd2fe52c876c6868e2a2b697a7a6 CI47820916103 SUCCESS, 3 exact tests, empty/clear -0.0365/-4.6368%. Mergeable; coordinate #755. Baseline premature retirement CI47811284298.
 
 Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-KYTY-NATIVE-GPU-HANDOFF.md). Credit exact reference commits/authors in Why; verify license, distinguish inspiration/reuse, no imported FPS.
 
@@ -37,5 +37,6 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 
 - #763 Vector CBV Row Fusion Ready b6f0c2cb1eb95b50100ecc00dab5ea795fc48219, exact 3 blobs pin 5a598b6b7bde4085635be04ec8c52f2f63a052fc CI47819312979 all SUCCESS, 900 WARP exact, 30/42 ISA and 18/42 throughput improved, Navi31 W32 80→27 (-66.25%), throughput3776→2312 (-38.77%). Cross-row dependency; reconcile versions.
 
-- #764 Cross-row CBV Ready 40090dde4372cf46f5a60b130289f668b20a95c8, pin 0d6b8a6e4de599ccf8f6163dbebd5a8c631b0f3f CI47824472542, exact lowering/test, version23 after #763 (qualified version22). 1386 exact WARP, 14/60 ISA improved (-4.44% max Navi31 W32), throughput unchanged. Dependency #763. Raw SRV handoff 4749aa53 CI47823918599 pending delivery; [full evidence](archive/2026-12-07/DR23-DEV2-CBV-SRV-HANDOFF.md).
+- #764 Cross-row CBV Ready 40090dde4372cf46f5a60b130289f668b20a95c8, pin 0d6b8a6e4de599ccf8f6163dbebd5a8c631b0f3f CI47824472542, exact lowering/test, version23 after #763 (qualified version22). 1386 exact WARP, 14/60 ISA improved (-4.44% max Navi31 W32), throughput unchanged. Dependency #763.  [full evidence](archive/2026-12-07/DR23-DEV2-CBV-SRV-HANDOFF.md).
+- #765 Raw SRV Ready 5741e5ffb1da030463fc6bc9679a8c8c2ba4e9ae, exact three blobs pin 4749aa53e5dafb12262121daa4fc5e123ec037a6 CI47823918599 all SUCCESS, 1176 exact WARP, 24/42 ISA improved, up to -12.5%, throughput unchanged; version22, reconcile.
 - [Dev2 canonical cross-instruction CBV HANDOFF](archive/2026-12-07/DR23-DEV2-CANONICAL-CBV-HANDOFF.md) e7d0603f CI47825260275 all SUCCESS; 1440 WARP exact, 24/42 ISA/latency/throughput improved, 18 equal, zero regressions; PR-owned.
