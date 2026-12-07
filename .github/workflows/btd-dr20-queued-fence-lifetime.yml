@@ -10,6 +10,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-gpu --release --lib queued_wait_and_signal_retain_their_fences -- --nocapture --test-threads=1
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_queued_fence_lifetime -- --nocapture --test-threads=1
       - if: always()
-        run: cargo test --locked -p victory-gpu --release --lib late_signal_retains_title_fence_until_actual_gpu_completion -- --nocapture --test-threads=1
+        run: cargo test --locked -p victory-gpu --release --lib dr20_relay_fence_lifetime -- --nocapture --test-threads=1

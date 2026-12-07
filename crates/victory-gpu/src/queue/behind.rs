@@ -224,10 +224,15 @@ impl<W: Work> Lane<W> {
     /// Adds `what` if `queue` has anything in the line or being done (or
     /// `always`); else does `now`, with nothing of the queue's able to come
     /// in between.
+    #[cfg(test)]
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
+        self.push_behind_lazy(queue,always,||what,now);
+    }
+
+    fn push_behind_lazy(&self,queue:usize,always:bool,what:impl FnOnce()->W,now:impl FnOnce()) {
         let mut state = self.lock();
         if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
-            Self::put(&mut state, queue, what, 0);
+            Self::put(&mut state, queue, what(), 0);
         } else {
             now();
         }
@@ -989,7 +994,7 @@ pub(super) fn map(
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
-    lane().push_behind(this as usize, false, Job::Signal(crate::fence::QueuedFence::new(fence as This), value), || {
+    lane().push_behind_lazy(this as usize, false, ||Job::Signal(crate::fence::QueuedFence::new(fence as This), value), || {
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }
@@ -1000,10 +1005,10 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let always = crate::fence::completed(fence) < value;
-    lane().push_behind(
+    lane().push_behind_lazy(
         this as usize,
         always,
-        Job::Wait(crate::fence::QueuedFence::new(fence), value),
+        ||Job::Wait(crate::fence::QueuedFence::new(fence), value),
         || {},
     );
 }
@@ -1494,6 +1499,41 @@ mod tests {
 mod dr20_queued_fence_lifetime {
     use super::*;
     use crate::object::{S_OK,slot};
+
+    #[test]
+    fn queued_signal_survives_title_release_and_sets_event() {
+        use windows_sys::Win32::Foundation::{CloseHandle,WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW,WaitForSingleObject};
+        let mut queue=std::ptr::null();
+        assert_eq!(super::super::create(std::ptr::null(),&super::super::QueueDesc {
+            kind:0,priority:0,flags:0,nodes:0,
+        },&super::super::QUEUE_IIDS[0],&mut queue),S_OK);
+        let create=|| {
+            let mut fence=std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+            fence
+        };
+        let gate=create();
+        let target=create();
+        let event=unsafe{CreateEventW(std::ptr::null(),0,0,std::ptr::null())};
+        assert!(!event.is_null());
+        let release=|object:This|slot::<extern "system" fn(This)->u32>(object,0x10)(object);
+        let register=slot::<extern "system" fn(This,u64,*mut std::ffi::c_void)->crate::object::HRESULT>(target,0x48);
+        assert_eq!(register(target,7,event),S_OK);
+        wait(queue,gate,1);
+        signal(queue,target,7);
+        assert!(unsafe{&*target}.owners()>=2);
+        // No subsequent access through the released title reference.
+        assert!(release(target)>=1);
+        assert_ne!(unsafe{WaitForSingleObject(event,0)},WAIT_OBJECT_0);
+        crate::fence::signal(gate,1);
+        drain();
+        assert_eq!(unsafe{WaitForSingleObject(event,5000)},WAIT_OBJECT_0);
+        unsafe{CloseHandle(event)};
+        assert_eq!(release(gate),0);
+        assert_eq!(release(queue),0);
+        println!("DR20_QUEUED_FENCE_RELEASE_EVENT exact");
+    }
 
     #[test]
     fn queued_wait_and_signal_retain_their_fences() {

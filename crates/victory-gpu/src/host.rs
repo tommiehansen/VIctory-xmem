@@ -10491,6 +10491,33 @@ mod dr20_relay_fence_lifetime {
     use crate::object::{This,S_OK,slot};
 
     #[test]
+    fn late_signal_survives_title_release_and_sets_event() {
+        use windows_sys::Win32::Foundation::{CloseHandle,WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW,WaitForSingleObject};
+        let host=host().expect("WARP host");
+        let list=host.new_list().unwrap();
+        list.close();
+        let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        let mut title:This=std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut title),S_OK);
+        let event=unsafe{CreateEventW(std::ptr::null(),0,0,std::ptr::null())};
+        assert!(!event.is_null());
+        let register=slot::<extern "system" fn(This,u64,*mut std::ffi::c_void)->crate::object::HRESULT>(title,0x48);
+        assert_eq!(register(title,7,event),S_OK);
+        unsafe{host.queue.Wait(&gate,1).unwrap();}
+        assert!(host.execute_own(&list)>0);
+        assert!(late_signal(title as usize,7));
+        assert!(unsafe{&*title}.owners()>=2);
+        assert!(slot::<extern "system" fn(This)->u32>(title,0x10)(title)>=1);
+        assert_ne!(unsafe{WaitForSingleObject(event,0)},WAIT_OBJECT_0);
+        unsafe{gate.Signal(1).unwrap();}
+        host.settle(WHY_SYNC);
+        assert_eq!(unsafe{WaitForSingleObject(event,5000)},WAIT_OBJECT_0);
+        unsafe{CloseHandle(event)};
+        println!("DR20_RELAY_FENCE_RELEASE_EVENT exact");
+    }
+
+    #[test]
     fn late_signal_retains_title_fence_until_actual_gpu_completion() {
         let host=host().expect("WARP host");
         let list=host.new_list().unwrap();
