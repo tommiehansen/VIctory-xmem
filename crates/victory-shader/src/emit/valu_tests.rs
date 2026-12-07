@@ -2882,8 +2882,8 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
 
 
 // count, static byte offset, mode (0: aligned dynamic, 1: unknown, 2: constant)
-const DR21_CBV_CASES: [(u32,u32,u32);7] = [
-    (4,0,0), (4,4,0), (4,12,0), (8,0,0), (16,0,0), (4,0,1), (4,4,2),
+const DR21_CBV_CASES: [(u32,u32,u32);8] = [
+    (4,0,0), (4,4,0), (4,12,0), (8,0,0), (16,0,0), (4,0,1), (4,4,2), (16,4,0),
 ];
 
 fn dr21_cbv_rows_shader(case: usize) -> HostShader {
@@ -2958,12 +2958,13 @@ fn dr21_cbv_rows_exact() {
         lower::TEST_CBV_ROW_REUSE.set(fast);
         for (case,&(count,offset,mode)) in DR21_CBV_CASES.iter().enumerate() {
             lower::TEST_CBV_ROW_HITS.set(0);
-            lower::TEST_CBV_ROW_SOURCE_HITS.set(0);
+            lower::TEST_CBV_ROW_BATCH_HITS.set(0);
             let shader=dr21_cbv_rows_shader(case);
             let expected_hits=if fast && mode==0 { count-((offset+4*(count-1))/16+1) } else {0};
             assert_eq!(lower::TEST_CBV_ROW_HITS.get(),expected_hits,"row activation case={case}");
-            let sources = if fast && mode==0 { count-expected_hits } else { 0 };
-            assert_eq!(lower::TEST_CBV_ROW_SOURCE_HITS.get(),sources,"independent source activation case={case}");
+            let rows = count-expected_hits;
+            let batch = if fast && mode==0 && rows>=4 {rows} else {0};
+            assert_eq!(lower::TEST_CBV_ROW_BATCH_HITS.get(),batch,"row batch activation case={case}");
             let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
             for input in (0..16u32).chain([0x10000000,0x10000001]) {
                 let value=if mode==1 {(input&15)*4} else {input};
@@ -2984,7 +2985,7 @@ fn dr21_cbv_rows_exact() {
         }
     }
     lower::TEST_CBV_ROW_REUSE.set(true);
-    assert_eq!(checked,1584);
+    assert_eq!(checked,2160);
     println!("DR21_CBV_ROWS_EXACT count={checked}");
 }
 
