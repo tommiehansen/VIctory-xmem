@@ -869,6 +869,30 @@ void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+// Same checked graph ABI; only the 32-bit index mode is specialized.
+const SANITIZE_U32_GRAPH_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=32, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Params : register(b0) { uint4 words[8]; };
+ByteAddressBuffer g_src : register(t0);
+RWByteAddressBuffer g_dst : register(u0);
+RWByteAddressBuffer g_counts : register(u1);
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void sanitize_u32_graph(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    uint4 a = words[gid.y];
+    uint t = gid.x * 64 + gi;
+    if (t >= a.z) return;
+    uint3 p = g_src.Load3(a.x + t * 12);
+    if (any(p >= a.w)) {
+        p = uint3(0, 0, 0);
+        uint was;
+        g_counts.InterlockedAdd(0, 1, was);
+    }
+    g_dst.Store3(a.y + t * 12, p);
+}
+"#;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SanitizeTask {
     src: u32,
@@ -967,6 +991,20 @@ fn sanitize_homogeneous_pipeline(device: &ID3D12Device) -> windows::core::Result
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code)? };
     let pso = root_pipeline(device, &code, &root)?;
     Ok((root, pso))
+}
+
+fn sanitize_u32_graph_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
+    let code = crate::host::compile(SANITIZE_U32_GRAPH_HLSL, s!("sanitize_u32_graph"), s!("cs_5_1"))?;
+    root_pipeline(device, &code, root)
+}
+
+fn select_sanitize_u32_graph<'a>(generic: &'a ID3D12PipelineState, u32_pso: Option<&'a ID3D12PipelineState>,
+    params: &[u32; 32]) -> &'a ID3D12PipelineState {
+    if params[28] == 0 && params[29] == 1 {
+        u32_pso.unwrap_or(generic)
+    } else {
+        generic
+    }
 }
 
 fn record_sanitize_homogeneous(l: &ID3D12GraphicsCommandList4, root: &ID3D12RootSignature, pso: &ID3D12PipelineState,
@@ -5552,6 +5590,7 @@ struct HwRtManager {
     clamp_ib_pso: ID3D12PipelineState,
     copy_vb_pso: ID3D12PipelineState,
     sanitize_homogeneous_pso: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    sanitize_u32_graph_pso: Option<ID3D12PipelineState>,
     /// Three NaN vertices (at 0) and a NaN box (at 64): what a null geometry
     /// of the title's (or one that cannot be given, a bug) is built as in
     /// its place, so the geometries after it keep their `GeometryIndex`.
@@ -6683,6 +6722,12 @@ impl HwRtManager {
                 Err(e) => { tracing::warn!(%e, "HWRT homogeneous graph unavailable"); None }
             }
         } else { None };
+        let sanitize_u32_graph_pso = sanitize_homogeneous_pso.as_ref().and_then(|(root, _)| {
+            match sanitize_u32_graph_pipeline(device, root) {
+                Ok(pso) => Some(pso),
+                Err(e) => { tracing::warn!(%e, "HWRT u32 index graph unavailable"); None }
+            }
+        });
         let empty_geometry =
             create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         // SAFETY: an upload buffer of 256 bytes, filled once.
@@ -6780,6 +6825,7 @@ impl HwRtManager {
             clamp_ib_pso,
             copy_vb_pso,
             sanitize_homogeneous_pso,
+            sanitize_u32_graph_pso,
             empty_geometry,
             leases: Mutex::new(LeasePool::aging(demote_on())),
             kept_leases: Mutex::new(LeasePool::aging(demote_on())),
@@ -7091,6 +7137,7 @@ impl HwRtManager {
                 list.keep(&pool.stats);
                 unsafe { pool.stats.GetGPUVirtualAddress() + SANITIZE_COUNTS_AT }
             };
+            let pso = select_sanitize_u32_graph(pso, self.sanitize_u32_graph_pso.as_ref(), &params);
             record_sanitize_homogeneous(&l, root, pso, graph.src_base, graph.dst_base, counts, &params, x, y);
             SANITIZE_GRAPH_ADMITTED.fetch_add(graph.tasks.len() as u64, Ordering::Relaxed);
             SANITIZE_GRAPH_SAVED.fetch_add((graph.tasks.len() - 1) as u64, Ordering::Relaxed);
@@ -10592,6 +10639,7 @@ mod tests {
     fn sanitize_graph_native_exact_paired() {
         let host = crate::host::host().expect("native D3D12 device");
         let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
+        let u32_pso = sanitize_u32_graph_pipeline(&host.device, &hroot).expect("u32 index specialization");
         let frequency = host.test_timestamp_frequency();
         assert!(frequency > 0);
         let mut stamps = None;
@@ -10607,8 +10655,8 @@ mod tests {
         let copy = root_pipeline(&host.device, &code, &base_root).unwrap();
 
         for n in 2..=7u32 {
-        for case in 0..12u32 {
-            let max_count = match case { 4 | 6 => 1024u32, 5 | 7 => 8192, 3 | 8 => 128, 11 => 64, _ => 65 };
+        for case in 0..16u32 {
+            let max_count = match case { 4 | 6 => 1024u32, 5 | 7 => 8192, 3 | 8 | 14 | 15 => 128, 11 | 13 => 64, 12 => 17, _ => 65 };
             let stride = u64::from(max_count).checked_mul(16).unwrap().next_multiple_of(256);
             let bytes = u64::from(n) * stride;
             let (src, src_ptr) = host.upload_buffer(bytes).unwrap();
@@ -10626,11 +10674,11 @@ mod tests {
             unsafe { std::ptr::write_bytes(src_ptr, 0, bytes as usize); std::ptr::write_bytes(init_ptr, 0xA5, bytes as usize); }
             for j in 0..n {
                 let base = u64::from(j) * stride;
-                let count = if matches!(case, 3 | 8) { [17,65,128,32,96,63,127][j as usize] } else { max_count };
-                let kind = match case { 1 | 6 | 8 | 9 | 11 => 0, 2 | 7 | 10 => 1, _ => j % 2 };
-                let mode = match case { 1 | 8 | 11 => 0, 6 | 9 => 1, 2 => 3, 7 | 10 => 2, _ => if kind == 0 { j % 2 } else { 2 + j % 2 } };
+                let count = if matches!(case, 3 | 8 | 15) { [17,65,128,32,96,63,127][j as usize] } else { max_count };
+                let kind = match case { 1 | 6 | 8 | 9 | 11 | 12..=15 => 0, 2 | 7 | 10 => 1, _ => j % 2 };
+                let mode = match case { 1 | 8 | 11 => 0, 6 | 9 | 12..=15 => 1, 2 => 3, 7 | 10 => 2, _ => if kind == 0 { j % 2 } else { 2 + j % 2 } };
                 let limit = if kind == 0 { 32 } else { mode * 4 };
-                let offset = if kind == 0 && mode == 0 { 2 } else { 0 };
+                let offset = if case >= 12 { (j % 4) as u64 * 4 } else if kind == 0 && mode == 0 { 2 } else { 0 };
                 let task = SanitizeTask::checked(base + offset, base, bytes, bytes, count, limit, mode, kind).unwrap();
                 tasks.push(task);
                 for i in 0..count {
@@ -10665,12 +10713,17 @@ mod tests {
             let compact = pack_homogeneous_graph(&tasks);
             let admitted = admit_sanitize_graph(&tasks);
             assert_eq!(admitted.is_some(), match case {
-                1 | 2 | 9 | 10 | 11 => n >= 5,
-                8 => n == 5,
+                1 | 2 | 9 | 10 | 11 | 12..=14 => n >= 5,
+                8 | 15 => n == 5,
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
-            let run = |graph: bool| {
+            if let Some((params, _, _)) = &admitted {
+                assert!(std::ptr::eq(select_sanitize_u32_graph(&homogeneous, None, params), &homogeneous));
+                assert!(std::ptr::eq(select_sanitize_u32_graph(&homogeneous, Some(&u32_pso), params),
+                    if params[28] == 0 && params[29] == 1 { &u32_pso } else { &homogeneous }));
+            }
+            let run = |arm: u32, repeats: u32| {
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
                 let l = list4(&list).unwrap();
@@ -10683,8 +10736,10 @@ mod tests {
                 }
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
-                if graph && let Some((params, x, y)) = &admitted {
-                    record_sanitize_homogeneous(&l, &hroot, &homogeneous, src_va, dst_va, counts_va, params, *x, *y);
+                for repeat in 0..repeats {
+                if arm != 0 && let Some((params, x, y)) = &admitted {
+                    let pso = if arm == 2 { select_sanitize_u32_graph(&homogeneous, Some(&u32_pso), params) } else { &homogeneous };
+                    record_sanitize_homogeneous(&l, &hroot, pso, src_va, dst_va, counts_va, params, *x, *y);
                 } else {
                     for t in &tasks {
                         let va = src_va + u64::from(t.src);
@@ -10701,6 +10756,10 @@ mod tests {
                         }
                     }
                 }
+                if repeat + 1 < repeats {
+                    unsafe { l.ResourceBarrier(&[uav_barrier()]); }
+                }
+                }
                 let record_ns = record_start.elapsed().as_nanos();
                 unsafe {
                     l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -10714,7 +10773,7 @@ mod tests {
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(host.log_messages(), None);
                 assert_eq!(unsafe { std::slice::from_raw_parts(rb_ptr, bytes as usize) }, expected.as_slice());
-                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts.map(|n| n * repeats));
                 let mut ptr = std::ptr::null_mut();
                 let gpu_ns = unsafe {
                     time_rb.Map(0, None, Some(&mut ptr)).unwrap();
@@ -10727,14 +10786,26 @@ mod tests {
                 list.reset();
                 (ns, gpu_ns, record_ns)
             };
-            run(false); run(true);
+            run(0, 1); run(1, 1); run(2, 1);
             for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let times = order.map(|arm| run(arm == 1));
+                let times = order.map(|arm| run(arm * 2, 1));
                 let ns = times.map(|t| t.0);
                 let gpu_ns = times.map(|t| t.1);
                 let record_ns = times.map(|t| t.2);
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
+            }
+            if admitted.is_some() {
+                for block in 0..24 {
+                    for aa in [true, false] {
+                        let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                        let times = order.map(|arm| run(if aa || arm == 0 { 1 } else { 2 }, 32));
+                        let ns = times.map(|t| t.0);
+                        let gpu_ns = times.map(|t| t.1);
+                        let record_ns = times.map(|t| t.2);
+                        println!("SANITIZE_U32_GRAPH tasks={n} case={case} aa={aa} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                    }
+                }
             }
         }
         }
