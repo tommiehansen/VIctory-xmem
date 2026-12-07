@@ -517,6 +517,7 @@ pub(crate) fn native_texture_snapshot(handle: u64) -> Option<NativeTextureLease>
     Some(lease)
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct NativeRawPrepared {
     handle: u64,
     words: [u32; 8],
@@ -533,6 +534,25 @@ impl NativeRawPrepared {
     pub(crate) fn require_minimum(&mut self, minimum: u32) {
         if self.len < minimum { self.len = 0; }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn dev2_minimum_prepared(buffer: &ID3D12Resource, slot: &mut [u64; 4],
+    len: u32) -> NativeRawPrepared
+{
+    let handle = slot.as_mut_ptr() as u64;
+    let resource: [u32; 14] = std::array::from_fn(|k| match k {
+        0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+    });
+    let start = 0x32_2100_0000u64;
+    let mut desc = [0u32; 16];
+    (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, len / 4, 1);
+    (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+    let words = read_native_record(handle).unwrap();
+    let view = crate::descriptor::view_of(words[1], words[2]).unwrap();
+    assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, u64::from(len))));
+    NativeRawPrepared {handle, words, view, buffer: buffer.clone(), offset: 0, len}
 }
 
 fn read_native_record(handle: u64) -> Option<[u32; 8]> {
