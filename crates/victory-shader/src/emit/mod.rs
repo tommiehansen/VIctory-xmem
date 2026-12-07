@@ -2364,17 +2364,23 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn dr19_translated_quad_coverage_exact() {
-        dr19_translated_coverage_form(false);
+        dr19_translated_coverage_form(false, 1);
     }
 
     #[test]
     #[cfg(windows)]
     fn dr19_translated_quad_coverage_exact_output() {
-        dr19_translated_coverage_form(true);
+        dr19_translated_coverage_form(true, 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dr19_translated_quad_coverage_exact_msaa() {
+        dr19_translated_coverage_form(true, 4);
     }
 
     #[cfg(windows)]
-    fn dr19_translated_coverage_form(multisample:bool) {
+    fn dr19_translated_coverage_form(multisample:bool, sample_count:u32) {
         use super::host::{Draw, Host, Root};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
@@ -2416,26 +2422,35 @@ mod tests {
         let root=host.root_signature_for(&[
             (&ms,D3D12_SHADER_VISIBILITY_MESH),(&masked,D3D12_SHADER_VISIBILITY_PIXEL)
         ]).expect("masked root signature");
-        let pso=host.mesh_pipeline_with(&root,&ms.dxil,&masked.dxil).expect("masked mesh PSO");
+        for sample in 0..sample_count {
+        let pso=host.mesh_pipeline_with_samples(&root,&ms.dxil,&masked.dxil,sample_count,1<<sample).expect("masked mesh PSO");
         for bits in 0..16u32 {
             let mut data=vec![0;masked.user_data_dwords() as usize];
             if multisample {
-                let raw=(0..4).fold(0u64,|m,i|m|((0xfffe|u64::from((bits>>i)&1))<<(i*16)));
+                let raw=(0..4).fold(0u64,|m,i|m|(((0xffffu64 ^ (1<<sample))| (u64::from((bits>>i)&1)<<sample))<<(i*16)));
                 data[index(0) as usize]=raw as u32;
                 data[index(1) as usize]=(raw>>32) as u32;
             } else {
                 data[index(0) as usize]=bits;
             }
-            let texels=host.draw(&root,&pso,&Draw {
+            let texels=host.draw_samples(&root,&pso,&Draw {
                 roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(data))],
                 textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1,
-            }).expect("actual masked draw");
+            },sample_count).expect("actual masked draw");
             assert_eq!(texels.len(),256);
             for (i,pixel) in texels.iter().enumerate() {
                 let lane=(i%2)+2*((i/16)%2);
                 assert_eq!(pixel[0]!=0.0,bits&(1<<lane)!=0,"mask={bits:#x} pixel={i}");
             }
-            println!("DR19_TRANSLATED_MASK bits={bits:#x} pixels={} output_coverage={multisample}",texels.len());
+            if sample_count > 1 {
+                for (i,pixel) in texels.iter().enumerate() {
+                    let lane=(i%2)+2*((i/16)%2);
+                    let expected=if bits&(1<<lane)!=0 {1.0/sample_count as f32} else {0.0};
+                    assert_eq!(pixel[0],expected,"sample={sample} mask={bits:#x} pixel={i}");
+                }
+            }
+            println!("DR19_TRANSLATED_MASK bits={bits:#x} pixels={} output_coverage={multisample} samples={sample_count} sample={sample}",texels.len());
+        }
         }
     }
 
