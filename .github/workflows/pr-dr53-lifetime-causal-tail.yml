@@ -1,0 +1,20 @@
+name: PR DR53 independent production tail qualification
+on:
+  push:
+    branches: ['pr/dr53-lifetime-causal-tail-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/dr53-lifetime-tail/compare.py
