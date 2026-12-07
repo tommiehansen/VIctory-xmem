@@ -225,6 +225,44 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    /// Record the verified full-group replication without allocating or
+    /// publishing retained output on a miss. All refusal checks precede GPU work.
+    pub(crate) fn native_replication_in_place(&self, src: u64, dst: u64, groups: u32) -> bool {
+        use crate::semantic_replication::{self as rep, Key, View, Route};
+        if !(256..=512).contains(&groups) || (src | dst) & 15 != 0 { return false; }
+        let count = groups * 64;
+        let src_len = u64::from(rep::PERIOD)*4;
+        let dst_len = u64::from(count)*4;
+        if !crate::um::placeable(src, src_len) || !crate::um::placeable(dst, dst_len)
+            || !crate::inplace::replication_disjoint(src,src_len,dst,dst_len) { return false; }
+        let Some(from) = crate::shadow::peek(src,src_len).filter(|s| s.in_place()) else { return false; };
+        let Some(to) = crate::shadow::peek(dst,dst_len).filter(|s| s.in_place()) else { return false; };
+        if from.offset_in(src).is_none() || to.offset_in(dst).is_none()
+            || from.left(src)<src_len || to.left(dst)<dst_len { return false; }
+        let source = View {resource:&from.buffer,allocation:from.source(),generation:from.id(),
+            offset:from.offset(src),bytes:src_len};
+        let destination = View {resource:&to.buffer,allocation:to.source(),generation:to.id(),
+            offset:to.offset(dst),bytes:dst_len};
+        let key = Key {allocation:source.allocation,generation:source.generation,
+            offset:source.offset,count,period:rep::PERIOD};
+        let route = rep::route(key,&source,&destination,None);
+        if !matches!(route,Route::Native(_)) { return false; }
+        let Some(host) = host() else { return false; };
+        // Same ordered placed-resource path as the renderer's existing copies.
+        from.refresh(self,src,src_len);
+        to.refresh(self,dst,dst_len);
+        unsafe {
+            wait_for_all(host,&self.list);
+            rep::record_selected(&self.list,key,&source,&destination,None,route);
+            wait_for_all(host,&self.list);
+        }
+        to.gpu_writes(self,dst,dst_len);
+        self.changed_something();
+        true
+    }
+}
+
+impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
