@@ -1302,6 +1302,11 @@ pub(crate) fn dr19_with_test_native_graphics<R>(
 }
 
 #[cfg(all(test,windows))]
+pub(crate) fn dr20_verify_coverage_fallback(this:This,mask:u64) {
+    make::dr20_verify_coverage_fallback(&pipeline(this).host,mask);
+}
+
+#[cfg(all(test,windows))]
 pub(crate) fn dr19_with_test_graphics<R>(
     pso:host::HostPipeline, graphics:host::GraphicsState, f:impl FnOnce(This)->R
 )->R {
