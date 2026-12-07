@@ -2052,8 +2052,8 @@ fn dr17_borrow_view_lifecycle() {
     }
     // Concurrent first publication: all threads must observe one generation.
     forget(owner);
+    let gate = std::sync::Barrier::new(4);
     let keys = std::thread::scope(|scope| {
-        let gate = std::sync::Barrier::new(4);
         let gate = &gate;
         let handles: Vec<_> = (0..4).map(|id| {
             let v = fallback(0);
