@@ -220,6 +220,9 @@ pub(crate) unsafe fn copy_event(dst:*mut u8,src:*const u8,len:usize)->bool {
 /// Capture and compare ordinary owned CPU memory in one traversal.
 /// None means the source faulted or this CPU/length is unsupported.
 /// The caller must discard partial bytes or overwrite the entire snapshot.
+#[cfg(test)]
+pub(crate) static FUSED_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>>{
     if dst.len()!=prior.len() || dst.is_empty() || dst.len()%4096!=0 ||
         src.checked_add(dst.len()).is_none() || !std::is_x86_feature_detected!("avx2") || !on(){
@@ -236,6 +239,8 @@ pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>
         if mask>>63!=0{return None;}
         masks.push(mask as u16);
     }
+    #[cfg(test)]
+    FUSED_EVENT_BYTES.fetch_add(dst.len() as u64,Ordering::Relaxed);
     Some(masks)
 }
 

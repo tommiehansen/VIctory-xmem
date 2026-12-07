@@ -672,6 +672,7 @@ fn dr15_heap_dedup_warp_exact(){
     assert_eq!(consume(&expected),N as u64);
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
+    crate::safecopy::FUSED_EVENT_BYTES.store(0,std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
     for frame in 0..16usize{
         let start=std::time::Instant::now();
@@ -689,12 +690,15 @@ fn dr15_heap_dedup_warp_exact(){
         assert_eq!(bytes,if enabled{if frame%4==0{0}else{3*4096}}else{N as u64});
         uploaded+=bytes;
     }
+    let fused=crate::safecopy::FUSED_EVENT_BYTES.swap(0,std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(fused,if enabled && std::is_x86_feature_detected!("avx2"){(16*N) as u64}else{0},
+        "the recurring announcement fixture must exercise the actual fused native path when available");
     expected[32]=0x9a;unsafe{(base as *mut u8).add(32).write(0x9a);}
     events::graphics_written(base+32,1,0);
     assert_eq!(consume(&expected),1);
     events::graphics_written(base,CHUNK,0);
     assert_eq!(consume(&expected),CHUNK as u64);
-    println!("DR15_HEAP_DEDUP_EXACT enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
+    println!("DR15_HEAP_DEDUP_EXACT enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall} fused_bytes={fused}",
         u8::from(enabled),16*N);
 }
 

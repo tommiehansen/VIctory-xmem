@@ -983,6 +983,16 @@ mod tests {
                 }
             }
             assert_eq!(dedup_changed_runs(&old,&now),expected,"pattern {pattern}");
+            #[cfg(windows)]
+            {
+                let mut masks=vec![0u16;now.len().div_ceil(64<<10)];
+                for page in 0..now.len().div_ceil(4096){
+                    let at=page*4096;
+                    let end=(at+4096).min(now.len());
+                    if old[at..end]!=now[at..end]{masks[page/16]|=1u16<<(page%16);}
+                }
+                assert_eq!(dedup_mask_runs(&masks,now.len()),expected,"fused mask pattern {pattern}");
+            }
         }
     }
 
