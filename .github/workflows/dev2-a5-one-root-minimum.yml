@@ -1,7 +1,7 @@
-name: Dev2 A5 packed index and original lease
+name: Dev2 A5 inline cold key and lease
 on:
   push:
-    branches: ['dev2/audit-a5-packed-index-20261207']
+    branches: ['dev2/audit-a5-inline-cold-20261207']
 permissions:
   contents: read
 jobs:
@@ -36,12 +36,12 @@ jobs:
           for line in open("timing.log"):
               m = re.search(r"DEV2_A5_MINIMUM_LEASE mode=(\d+) pair=(\d+) cold_base_ns=(\d+) cold_candidate_ns=(\d+) bind_base_ns=(\d+) bind_candidate_ns=(\d+) submit_base_ns=(\d+) submit_candidate_ns=(\d+)", line)
               if m: rows.append(tuple(map(int,m.groups())))
-          assert len(rows)==48 and len({(r[0],r[1]) for r in rows})==48
+          assert len(rows)==128 and len({(r[0],r[1]) for r in rows})==128
           regressions=[]
-          for mode in range(3):
+          for mode in range(4):
               p=[r for r in rows if r[0]==mode]
-              assert len(p)==16
-              for name,b,c in (("bind",lambda r:r[4],lambda r:r[5]),("total",lambda r:r[2]+r[4]+r[6],lambda r:r[3]+r[5]+r[7])):
+              assert len(p)==32
+              for name,b,c in (("cold",lambda r:r[2],lambda r:r[3]),("bind",lambda r:r[4],lambda r:r[5]),("submit",lambda r:r[6],lambda r:r[7]),("total",lambda r:r[2]+r[4]+r[6],lambda r:r[3]+r[5]+r[7])):
                   pct=statistics.median(100*(c(r)-b(r))/b(r) for r in p)
                   print(f"DEV2_A5_GATE mode={mode} metric={name} paired_pct={pct:.6f}")
                   if pct>0: regressions.append((mode,name,pct))
