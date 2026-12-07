@@ -34,6 +34,7 @@ jobs:
           grep 'DR44_VECTOR_INDEX_EXACT words=6316032' vector-index.log
           VICTORY_REPLICATION_VECTOR=1 cargo test --locked -p victory-gpu --release --lib dr39_replication_state_exact -- --ignored --nocapture --test-threads=1 | tee vector.log
           grep 'DR44_REPL_VECTOR_EXACT hits=82 words=10764288' vector.log
+          grep 'DR44_VECTOR_REBIND_EXACT words=49152' vector.log
           grep 'DR42_REPL_LOOSE_EXACT words=98304' vector.log
           test "$(grep -c 'DR39_REPL_STATE_GATE ' vector.log)" -eq 4
           # A successful executable is not a qualified performance gate.
