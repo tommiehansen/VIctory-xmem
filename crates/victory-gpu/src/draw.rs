@@ -2010,10 +2010,14 @@ impl State {
             // Twin creation requires both depth and unordered-access flags.
             // ensure_state below still obtains and retains the actual host copy.
             // No new binding owner or cached host pointer is needed.
-            if legacy || crate::resource::depth_and_unordered(resource) {
-                list.twin_use(resource,false,legacy || self.depth_state!=DEPTH_READ);
+            if legacy {
+                list.twin_use(resource,false,true);
+                crate::list::ensure_state(list,resource,state);
+            } else if crate::resource::depth_and_unordered(resource) {
+                list.settle_depth_draw(resource,state,self.depth_state!=DEPTH_READ);
+            } else {
+                crate::list::ensure_state(list,resource,state);
             }
-            crate::list::ensure_state(list,resource,state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
     }
