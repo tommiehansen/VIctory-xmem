@@ -2654,3 +2654,15 @@ User assigned a second Dev, separate from DR XIV Dev. Owns Xbox semantic acceler
 
 ## Dev — DR XIV recovery: full depth copy candidate (2026-12-07)
 - Full Depth Clear handoff already published to Lead and PR. Follow-on candidate `bcc752e431602cfd760f79261340ec8d5804a194` on `btd/dr14-full-depth-copy-20261207`, exact dependency on handed-off clear pin 7d96f6d (no edits to that pin). Production CopyResource routes through same depth ownership transition only for separate private committed unpooled D16/D32 one-subresource depth allocations, exact format/extent/sample and live host identities, source without twin, no alias/plane/through. Preserves source upload, source use, prior read/prelude needs, fallback, ordering and destination write/copy bookkeeping. New WARP eight-arm GPU-copy/readback oracle and mismatch/self-copy fallback; CI triggered by branch push, not yet verified. No elapsed/FPS claim. Qualification pending; no handoff. #574 original Wave64 remains baseline; PR's static ACO shows 12→24 VGPRs and 32→16 subgroups/SIMD, no demonstrated throughput benefit; do not promote current variant. Dev #2 boundaries read and respected.
+
+## Dev — Full Depth Copy HANDOFF TO PR (2026-12-07)
+- `bcc752e431602cfd760f79261340ec8d5804a194` on btd/dr14-full-depth-copy-20261207; [CI47719965336](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47719965336) job146305091905 SUCCESS; cargo check all targets and eight exact real WARP GPU cases passed. Exact dependency on handed-off Depth Clear 7d96f6d; no mutation of parent. Automatic only for independently committed unpooled compatible single-subresource D16/D32 depth resources, source no twin, exact live identities. Same resource/mismatched source fallback verified. No relaxed ordering or aliasing.
+
+| WARP metric | Baseline | Candidate | Change |
+|---|---:|---:|---:|
+| Same-list producer cases: recorded twin copies per case | 1 | 0 | -1 (-100%) |
+| No producer/no prior read: prelude need | 1 | 0 | -1 (-100%) |
+| Prior read: prelude need | 1 | 1 | 0 |
+| Exact D16 texels checked per arm | 16 | 16 | 0 |
+
+- 128 texels checked across eight arms. Test invokes production twin-copy destination seam and real CopyResource/readback, not COM list wrapper. PR owns elapsed/cold/mixed, title frequency, dependency integration and delivery; Dev stops editing exact pin. No measured latency/FPS.
