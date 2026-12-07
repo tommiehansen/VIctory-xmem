@@ -1967,6 +1967,12 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.index_set = direct.is_some().then_some(self.index_stamp);
         }
+        self.settle_draw_targets(list);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn settle_draw_targets(&mut self, list: &HostList) {
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
         // the depth read state, together with the shader read states
@@ -1987,18 +1993,24 @@ impl State {
         };
         let settled_state = state | 0;
         if self.settled == (list.epoch(), self.depth, settled_state) {
-            return true;
+            return;
         }
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            #[cfg(test)]
+            let legacy = DR24_TWIN_LEGACY.get();
+            #[cfg(not(test))]
+            let legacy = false;
+            // Only a DSV with every existing plane explicitly read-only
+            // proves that this draw cannot invalidate the colour twin.
+            // Still synchronize prior UAV writes and retain the same owner.
+            list.twin_use(self.depth as This, false, legacy || self.depth_state != DEPTH_READ);
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
-        true
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -6600,4 +6612,9 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DR24_TWIN_LEGACY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
