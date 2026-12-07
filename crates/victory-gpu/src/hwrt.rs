@@ -11632,6 +11632,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "paired refit flag and length rejection against prior production"]
+    fn compact_refit_rejection_paired() {
+        use std::{hint::black_box,time::Instant};
+        struct Reference {
+            base_flags: i32,
+            layout: Vec<OwnedGeometry>,
+        }
+        #[inline]
+        fn old_refits(made: &Reference, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
+            made.base_flags & FLAG_ALLOW_UPDATE != 0
+                && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
+                && made.layout.as_slice().len() == geometries.len()
+                && made.layout.as_slice().iter().zip(geometries).all(|(key,geometry)| *key == title_geometry(geometry))
+        }
+        for n in [0usize,1,8,64,256] {
+            let input: Vec<_> = (0..n).map(|i| OwnedGeometry::Triangles {
+                flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+                index_count: 12, vertex_count: 8, index_buffer: 0x2000+i as u64*4096,
+                vertex_buffer: 0x3000, vertex_stride: 16,
+            }).collect();
+            for scenario in 0..5 {
+                let mut changed=input.clone();
+                let mut base_flags=UPDATABLE;
+                let mut flags=blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE,true);
+                match scenario {
+                    0 => base_flags &= !FLAG_ALLOW_UPDATE,
+                    1 => flags ^= 0x10,
+                    2 => changed.push(OwnedGeometry::Null),
+                    3 if n>0 => {changed.pop();},
+                    4 => (),
+                    _ => continue,
+                }
+                let old=Reference {base_flags,layout:input.iter().map(title_geometry).collect()};
+                let new=TapMade {base_flags,layout:title_layout(&input)};
+                let expected=scenario==4;
+                assert_eq!(old_refits(&old,flags,&changed),expected);
+                assert_eq!(refits(&new,flags,&changed),expected);
+                let reps=if expected && n>=64 {8192} else {262144};
+                let run=|compact:bool| {
+                    let start=Instant::now();
+                    let mut accepted=0usize;
+                    for _ in 0..reps {
+                        let same=if compact {
+                            refits(black_box(&new),black_box(flags),black_box(changed.as_slice()))
+                        } else {
+                            old_refits(black_box(&old),black_box(flags),black_box(changed.as_slice()))
+                        };
+                        accepted+=usize::from(black_box(same));
+                    }
+                    assert_eq!(accepted,if expected {reps} else {0});
+                    start.elapsed().as_nanos()
+                };
+                run(false);run(true);
+                for block in 0..32 {
+                    for compact in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("compact_refit_reject,{n}_{scenario},{block},{compact},{}",run(compact));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_update_after_the_swap_is_not_a_refit() {
         let made = TapMade { base_flags: UPDATABLE, layout: TitleLayout::Empty };
         let refit_flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
