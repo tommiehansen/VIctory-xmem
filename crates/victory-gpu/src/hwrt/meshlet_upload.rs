@@ -391,8 +391,8 @@ mod tests {
                     let (mut block,_)=writer.append(&payload,size).unwrap();
                     drop(writer);
                     Arc::get_mut(&mut block).expect("last owner").reference_retirement=!transfer;
-                    list.keep_hwrt_resource(&block.buffer);
-                    unsafe {l.CopyBufferRegion(&back,i*size,&block.buffer,0,size);}
+                    list.keep_hwrt_resource(&*block.buffer);
+                    unsafe {l.CopyBufferRegion(&back,i*size,&*block.buffer,0,size);}
                     blocks.push(block);
                 }
                 list.keep(&back);
