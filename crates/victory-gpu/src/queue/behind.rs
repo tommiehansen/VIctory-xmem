@@ -925,6 +925,15 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`, by the names of their recordings
 /// ([`crate::list::thin`]: with a host every list of the title's is one): its
 /// parts are known when they are translated ([`Job::Lists`]).
+#[cfg(all(test,feature="diagnostics"))]
+pub(super) fn test_submit_translated(this:This,lists:&[This]){
+    let jobs=jobs_of(this,lists,crate::semantic_observer::submission_boundary());
+    let runs=jobs.iter().filter(|j|j.runs()).count() as u64;
+    assert!(runs!=0);
+    QUEUED.fetch_add(runs,Relaxed);
+    lane().push(this as usize,jobs);
+}
+
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
     let boundary=crate::semantic_observer::submission_boundary();

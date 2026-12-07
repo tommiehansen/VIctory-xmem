@@ -5100,12 +5100,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(split::SEND);
             for list in runs {
-                texture_back_ranges.extend(
-                    list.deferred()
-                        .texture_backs
-                        .iter()
-                        .map(crate::texback::Back::range),
-                );
+                let deferred=list.deferred();
+                texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+                texture_back_ranges.extend(deferred.native_cpu_copies.iter().map(|&(_,at,len)|(at,at+len)));
             }
             let writes = runs
                 .iter()

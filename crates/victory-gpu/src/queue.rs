@@ -184,7 +184,7 @@ pub(crate) fn test_native_submit(lists:&[This]){
     let mut q=null;
     let desc=QueueDesc{kind:0,priority:0,flags:0,nodes:1};
     assert_eq!(create(null,&desc,&QUEUE_IIDS[0],&mut q),S_OK);
-    execute(q,lists.len() as u32,lists.as_ptr());
+    behind::test_submit_translated(q,lists);
     before_sync();
     crate::host::host().unwrap().settle_native_cpu_boundary();
     let release=crate::object::slot::<extern "system" fn(This)->u32>(q,0x10);
