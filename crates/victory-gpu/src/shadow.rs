@@ -265,7 +265,12 @@ pub(crate) fn card_stats() -> [u64; 4] {
         });
         DIRTY_CARDED.registered.store(carded.len(), Ordering::Relaxed);
     } else {
-        for shadow in carded_copies() {
+        // Original snapshot path; do not check the experiment twice.
+        let copies: Vec<_> = {
+            let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+            carded.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for shadow in copies {
             out[2] += 1;
             out[3] += shadow.len;
         }
