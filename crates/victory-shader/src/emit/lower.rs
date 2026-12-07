@@ -2176,6 +2176,7 @@ pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 #[cfg(all(test, windows))]
 thread_local! {
     pub(super) static TEST_DPP_QUAD_PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_DPP_EXEC_FIX: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Override the detected wave width for the current translation worker.
@@ -13308,7 +13309,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -13322,7 +13323,7 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13411,10 +13412,27 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl, fi)
             }
         };
-        let safe_src = match inside {
+        let mut safe_src = match inside {
             Some(ok) => self.s.m.select(c, ok, src, lane),
             None => src,
         };
+        // A straight-line guest EXEC guard does not remove host wave lanes.
+        // FI=0 DPP16 quad sources must nevertheless respect that mask.
+        // Keep pixel helpers, mesh, split waves and unguarded paths unchanged.
+        let source_checked = !fi && quad && !self.x.native.wave64
+            && self.s.threads.is_some() && self.s.mesh.is_none() && !self.s.pixel
+            && guard.is_some();
+        #[cfg(all(test, windows))]
+        let source_checked = source_checked && TEST_DPP_EXEC_FIX.get();
+        if source_checked {
+            let active = self.active_guard(guard).expect("guarded DPP source");
+            let valid = self.lane_active(active, safe_src);
+            inside = Some(match inside {
+                Some(ok) => self.s.m.bin(c, Bin::And, ok, valid),
+                None => valid,
+            });
+            safe_src = self.s.m.select(c, inside.unwrap(), safe_src, lane);
+        }
         let mut r = if mesh_quad {
             self.quad_pick(x, src)
         } else if let Dpp::Row { ctrl, .. } = dpp
@@ -13424,7 +13442,7 @@ impl<'a> Lower<'a> {
         } else {
             self.read_lane(x, safe_src)
         };
-        if !fi && let Some(a) = self.partial_active {
+        if !source_checked && !fi && let Some(a) = self.partial_active {
             // Unlaunched tail lanes are EXEC-off on RDNA 2; with FI=0, reading
             // one acts like an out-of-bounds read (0 if bound_ctrl, else skip).
             let launched = self.lane_active(a, safe_src);
