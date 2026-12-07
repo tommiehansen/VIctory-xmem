@@ -2687,14 +2687,27 @@ pub(crate) fn dr19_record_mask_probe(
     setup:impl FnOnce(&crate::host::HostList,&mut crate::draw::State),
     finish:impl FnOnce(&crate::host::HostList)
 ) {
+    dr19_record_mask_probe_count(pipeline,mask,1,false,setup,finish);
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_record_mask_probe_count(
+    pipeline:This, mask:u64,count:u32,legacy:bool,
+    setup:impl FnOnce(&crate::host::HostList,&mut crate::draw::State),
+    finish:impl FnOnce(&crate::host::HostList)
+) {
     // Exercise the actual newer regular-list ABI, not a test-only setter.
     let list=boxed(0,pipeline,false);
     let this:This=std::ptr::from_ref(&*list).cast();
     with_state(this,setup);
     let mask_x:extern "system" fn(This,u64)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[142])};
     let draw:extern "system" fn(This,u32,u32,u32,u32)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[12])};
-    mask_x(this,mask);
-    draw(this,3,1,0,0);
+    crate::draw::DR19_LEGACY_DRAW.set(legacy);
+    if !legacy {mask_x(this,mask);}
+    let before=crate::draw::drawn();
+    for _ in 0..count {draw(this,3,1,0,0);}
+    crate::draw::DR19_LEGACY_DRAW.set(false);
+    assert_eq!(crate::draw::drawn()-before,u64::from(count));
     finish(host_list(this).expect("actual recording"));
 }
 

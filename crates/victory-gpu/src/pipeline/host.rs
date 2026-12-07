@@ -1857,8 +1857,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             for bits in [15u32,5,10,0,1,2,4,8,3,6,9,12,7,11,13,14] {
                 let mask=(0..4).fold(0u64,|m,i|m|(u64::from((bits>>i)&1)<<(16*i)));
                 let rtv=host.rtv(Some(&color),None);
-                let draw = |mask:u64,clear_depth:bool| {
-                crate::list::dr19_record_mask_probe(pipeline,mask,|list,state| {
+                let draw = |mask:u64,clear_depth:bool,count:u32,legacy:bool| {
+                crate::list::dr19_record_mask_probe_count(pipeline,mask,count,legacy,|list,state| {
                     let vp=D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0};
                     let rect=windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4};
                     state.set_topology(list,4);
@@ -1904,7 +1904,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 };
                 actual
                 };
-                let actual=draw(mask,true);
+                let actual=draw(mask,true,1,false);
                 let expected:[u32;16]=std::array::from_fn(|i| {
                     let lane=(i%2)+2*((i/4)%2);
                     if bits&(1<<lane)!=0 {u32::MAX}else{0}
@@ -1916,7 +1916,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     // Same depth and strict LESS: only samples that the
                     // masked draw did not write can pass the second draw.
                     let complement=expected.map(|p|!p);
-                    assert_eq!(draw(u64::MAX,false),complement,"masked depth writes bits={bits:#x}");
+                    assert_eq!(draw(u64::MAX,false,1,false),complement,"masked depth writes bits={bits:#x}");
                     println!("DR19_MASK_DEPTH_EXACT bits={bits:#x}");
                 }
                 let ordinary = crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
@@ -1926,6 +1926,36 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     u.root==victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK)),bits!=15);
                 let full = crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
                 assert!(std::ptr::eq(ordinary,full));
+                if !depth_on && bits==15 {
+                    // Same actual title regular-list recording, WARP execution
+                    // and readback. No mask-dependent shader in either arm.
+                    use std::time::Instant;
+                    for (kind,mask) in [("unmasked",u64::MAX),("effective_all",0x0001_0001_0001_0001)] {
+                        let measure=|legacy| {
+                            let began=Instant::now();
+                            let actual=draw(mask,true,512,legacy);
+                            let elapsed=began.elapsed().as_nanos();
+                            assert_eq!(actual,[u32::MAX;16]);
+                            elapsed
+                        };
+                        for baseline in [true,false] {measure(baseline);}
+                        let mut deltas=Vec::new();
+                        for pair in 0..16 {
+                            let (baseline,candidate)=if pair%2==0 {
+                                (measure(true),measure(false))
+                            } else {
+                                let candidate=measure(false);
+                                (measure(true),candidate)
+                            };
+                            deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                            println!("DR20_MASK_UNAFFECTED_PAIR kind={kind} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+                        }
+                        deltas.sort_by(f64::total_cmp);
+                        let median=(deltas[7]+deltas[8])/2.0;
+                        println!("DR20_MASK_UNAFFECTED_GATE kind={kind} paired_pct={median:+.6}");
+                        assert!(median<=0.0,"positive unaffected-path median {median}");
+                    }
+                }
             }
         });
     }

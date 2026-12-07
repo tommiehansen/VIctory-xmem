@@ -1874,6 +1874,10 @@ impl State {
     }
 
     fn draw_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        #[cfg(test)]
+        if DR19_LEGACY_DRAW.get() {
+            return crate::pipeline::host_pipeline_for_draw(self.pipeline as This,&self.native_targets);
+        }
         if let Some(mask) = self.sample_mask {
             return crate::pipeline::host_pipeline_for_draw_mask(
                 self.pipeline as This, &self.native_targets, mask);
@@ -6636,4 +6640,9 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DR19_LEGACY_DRAW: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
