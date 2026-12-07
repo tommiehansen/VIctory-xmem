@@ -2048,6 +2048,7 @@ mod state {
         _payload: u64,
     ) {
         super::count_draw();
+        if crate::query::guest::enabled() && let Some(list)=super::host_list(this) {list.guest_query_uncertain();}
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
@@ -2207,6 +2208,8 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_add(1, 0, 1);
+    #[cfg(windows)]
+    if crate::query::guest::enabled() && let Some(list)=host_list(this) {list.guest_query_uncertain();}
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2632,6 +2635,13 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
+#[cfg(all(test,windows))]
+pub(crate) fn dr46_direct_guest_list()->This {
+    let mut list=std::ptr::null();
+    assert_eq!(object::hand_out(LIST,boxed(0,std::ptr::null(),false),&LIST_IIDS[1],&LIST_IIDS,&mut list),S_OK);
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2690,7 +2700,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dr46_guest_binary_thin_retirement() {
-        assert!(crate::query::guest::enabled());
+        let enabled=crate::query::guest::enabled();
+        let hidden=u64::from(!enabled);
         let host=crate::host::host().expect("WARP host");
         let null=std::ptr::null();
         let heap=crate::query::guest::test_heap(4);
@@ -2725,7 +2736,7 @@ mod tests {
         resolve(list,heap,1,1,1,buffer,32); // later fallback overwrites
         resolve(list,heap,1,0,1,buffer,u64::MAX-7);
         run();
-        for (i,v) in [0u64,1,0,1].into_iter().enumerate() {
+        for (i,v) in [hidden,1,hidden,1].into_iter().enumerate() {
             assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
         }
         assert!(unsafe {std::slice::from_raw_parts(data.add(40),88)}.iter().all(|b|*b==0xa5));
@@ -2741,9 +2752,9 @@ mod tests {
         resolve(list,heap,1,2,1,buffer,8);
         assert_eq!(release(heap),0); // captured identity, not a dereferenced guest pointer
         run();
-        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},0);
+        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},hidden);
         for o in [buffer,list,allocator] {assert_eq!(release(o),0);}
-        println!("DR46_GUEST_BINARY thin retire, ordered overlap, generation and invalid fallback exact");
+        println!("DR46_GUEST_BINARY thin retire, ordered overlap, generation and invalid fallback exact enabled={enabled}");
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
