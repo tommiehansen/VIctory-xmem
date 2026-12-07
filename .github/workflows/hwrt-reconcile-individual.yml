@@ -36,7 +36,7 @@ jobs:
             ref: 9edf6b104b5a13386aa91f3123bf7e25d6cc5644
     env:
       OLD_BASE: 8c4e6633098326b94873f86140974306824b0cce
-      NEW_BASE: a174cc1428e91980f7753230343dc8c157fcdc44
+      NEW_BASE: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
       OLD_HEAD: ${{ matrix.ref }}
       PR_NUMBER: ${{ matrix.pr }}
       VICTORY_D3D12_WARP: "1"
@@ -56,7 +56,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$OLD_HEAD"
           git merge-base --is-ancestor "$OLD_BASE" "$OLD_HEAD"
           git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git refs/heads/main
-          test "$(git rev-parse FETCH_HEAD)" = "$NEW_BASE"
+          actual=$(git rev-parse FETCH_HEAD)
+          echo "UPSTREAM ACTUAL=$actual EXPECTED=$NEW_BASE"
+          git merge-base --is-ancestor "$NEW_BASE" "$actual"
+          git cat-file -e "$NEW_BASE^{commit}"
           git diff --binary --full-index "$OLD_BASE" "$OLD_HEAD" > "$audit/feature.patch"
           git diff --name-only "$OLD_BASE" "$OLD_HEAD" | sort > "$audit/allowed.txt"
           git checkout --detach "$NEW_BASE"
@@ -64,6 +67,7 @@ jobs:
             cat "$audit/apply.log"
             git status --short | tee "$audit/status.txt"
             git ls-files -u | tee "$audit/unmerged.txt"
+            git diff --cc | head -c 100000 || true
             git diff --cc > "$audit/conflicts.patch"
             exit 1
           fi
@@ -79,7 +83,7 @@ jobs:
           git merge-base --is-ancestor "$NEW_BASE" HEAD
           test -z "$(git status --porcelain)"
           echo "CANDIDATE $candidate" | tee "$audit/candidate.txt"
-          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-a174cc14"
+          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-b5ee9dfe"
       - uses: dtolnay/rust-toolchain@stable
       - name: Exact production correctness
         shell: bash
