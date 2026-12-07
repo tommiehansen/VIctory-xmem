@@ -5742,7 +5742,7 @@ impl State {
         if self.prepare(list, kind == 1) {
             // SAFETY: the same contiguous, already-clamped jobs and owner
             // as the original draws; no state commands between these calls.
-            unsafe { list.list.ExecuteIndirect(&signature, count, &bounded, at, None, 0) };
+            unsafe { crate::indirect::batch::execute_run(&list.list, &signature, &bounded, at, count) };
             for _ in 0..count {
                 self.drew(list, Some(p));
             }
