@@ -103,39 +103,27 @@ fn blue_filter() -> bool {
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
-    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    let has = |name: &[u8]| memchr::memmem::find(container, name).is_some();
     let variant = |name: &[u8]| {
-        container.windows(name.len() + 9).any(|w| {
-            w.starts_with(name)
-                && w[name.len()..name.len() + 8]
-                    .iter()
-                    .all(u8::is_ascii_hexdigit)
-                && w[name.len() + 8] == b'_'
+        memchr::memmem::find_iter(container, name).any(|at| {
+            container.get(at + name.len()..at + name.len() + 9)
+                .is_some_and(|tail| tail[..8].iter().all(u8::is_ascii_hexdigit)
+                    && tail[8] == b'_')
         })
     };
     if variant(b"CS_RayMiss_") {
         Some(Role::Miss)
     } else if variant(b"CS_ResolveScreenSpace_") {
         Some(Role::ScreenHits)
-    } else if let Some(at) = container.windows(b"CS_ScreenProbes_TemporalResolve".len())
-        .position(|w| w == b"CS_ScreenProbes_TemporalResolve")
+    } else if variant(b"CS_ScreenProbes_TemporalResolve_CB_")
+        || variant(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_")
     {
-        // The common unrelated shader path does only the original prefix search.
-        // On a match, scan its suffix for checkerboard names, preserving precedence.
-        let tail = &container[at..];
-        if tail.windows(b"CS_ScreenProbes_TemporalResolve_CB".len())
-            .any(|w| w == b"CS_ScreenProbes_TemporalResolve_CB")
-        {
-            if variant(b"CS_ScreenProbes_TemporalResolve_CB_")
-                || variant(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_")
-            {
-                Some(Role::ResolveCheckerboard)
-            } else {
-                None
-            }
-        } else {
-            Some(Role::Resolve)
-        }
+        Some(Role::ResolveCheckerboard)
+    } else if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        // An unknown checkerboard variant must not write the ordinary UAV.
+        None
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
+        Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
