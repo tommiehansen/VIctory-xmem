@@ -5154,7 +5154,7 @@ mod tests {
         let _host=crate::host::host().expect("WARP host");
         let null=std::ptr::null();
         for n in [4096u32,16384u32] {
-        let mut buffers=[null;2];
+        let mut buffers=[null;4];
         for b in &mut buffers{
             assert_eq!(create_committed(null,&PROPERTIES,0,&buffer(u64::from(n)*64),
                 0,null.cast(),&RESOURCE_IIDS[0],b),S_OK);
@@ -5166,7 +5166,7 @@ mod tests {
             crate::descriptor::create_srv(null,resource,&desc,heap.handle(slot).unwrap());
         };
         for heap in heaps {heap.host().expect("host heap");}
-        for mode in ["cold","idle","sparse","overlap","disjoint","dense","alternating"]{
+        for mode in ["cold","idle","sparse","overlap","disjoint","dense","alternating","alternating_four"]{
             let measure=|candidate:bool|{
                 let heap=heaps[usize::from(candidate)];
                 for slot in 0..n{put(heap,slot,buffers[0]);}
@@ -5177,19 +5177,21 @@ mod tests {
                 // Drain only these setup marks after verifying the complete reset;
                 // no concurrent publishers exist in this measured fixture.
                 heap.host().expect("host heap").buffer_changes();
-                let changed=|slot:u32|match mode{
-                    "sparse"=>slot%128==0,
-                    "overlap"=>slot%16==0,
-                    "disjoint"=>slot%16==1,
-                    "dense"=>true,
-                    "alternating"=>slot%2==1,
-                    _=>false,
+                let side_of=|slot:u32|match mode{
+                    "sparse"=>usize::from(slot%128==0),
+                    "overlap"=>usize::from(slot%16==0),
+                    "disjoint"=>usize::from(slot%16==1),
+                    "dense"=>1,
+                    "alternating"=>(slot%2) as usize,
+                    "alternating_four"=>(slot%4) as usize,
+                    _=>0,
                 };
-                for slot in 0..n{if changed(slot){put(heap,slot,buffers[1]);}}
+                let changed=|slot:u32|side_of(slot)!=0;
+                for slot in 0..n{if changed(slot){put(heap,slot,buffers[side_of(slot)]);}}
                 let (spans,visits,elapsed)=crate::draw::test_buffer_sweep(heap,!candidate,mode=="cold");
                 let mut expected=Vec::new();
-                for side in 0..2{
-                    let mut slots=(0..n).filter(|&s|usize::from(changed(s))==side);
+                for side in 0..buffers.len(){
+                    let mut slots=(0..n).filter(|&s|side_of(s)==side);
                     if let Some(first)=slots.next(){
                         let last=slots.last().unwrap_or(first);
                         expected.push((base[side]+u64::from(first)*64,base[side]+u64::from(last+1)*64));
