@@ -1,7 +1,7 @@
-name: Dev2 DR21 native64 quad source bit
+name: Dev2 DR21 native64 branch predicate quad
 on:
   push:
-    branches: ['dev2/dr21-native64-quad-source-bit-20261207']
+    branches: ['dev2/dr21-native64-branch-predicate-20261207']
   workflow_dispatch:
 permissions:
   contents: read
