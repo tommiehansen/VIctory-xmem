@@ -208,6 +208,58 @@ def aa_report(blocks):
 			lines.append(f"| {kind} | {name} (us) | {b/scale:.3f} | {c/scale:.3f} | {pct} | {status} |")
 	return "\n".join(lines)+"\n"
 
+DEDUP_SCENARIOS = ("sparse", "dense", "concurrent")
+
+def load_dedup(path, mode):
+	groups = {}
+	density_exact = 0
+	enabled = str(int(mode == "semantic"))
+	for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+		if "DR15_HEAP_DEDUP_DENSITY_EXACT enabled=" in line:
+			f = dict(re.findall(r"(\w+)=([\w.]+)", line))
+			if f != {"enabled": enabled, "bytes": "4194304"}:
+				raise ValueError(f"{path}: invalid density transition marker")
+			density_exact += 1
+			continue
+		sparse = "DR15_HEAP_DEDUP_EXACT enabled=" in line
+		if not sparse and "DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=" not in line:
+			continue
+		f = dict(re.findall(r"(\w+)=([\w.]+)", line))
+		kind = "sparse" if sparse else f.get("scenario")
+		if kind not in DEDUP_SCENARIOS or kind in groups or f.get("enabled") != enabled or f.get("frames") != "16":
+			raise ValueError(f"{path}: unexpected or repeated workload marker")
+		row = {k: int(f[k]) for k in ("announced", "uploaded", "announce_ns", "wall_ns")}
+		if row["announced"] != 16*12*(1<<20) or not 0 <= row["uploaded"] <= row["announced"] or not 0 < row["announce_ns"] <= row["wall_ns"]:
+			raise ValueError(f"{path}: invalid workload accounting")
+		if not int(enabled) and row["uploaded"] != row["announced"]:
+			raise ValueError(f"{path}: invalid baseline upload accounting")
+		groups[kind] = [row]
+	if density_exact != 1 or set(groups) != set(DEDUP_SCENARIOS):
+		raise ValueError(f"{path}: incomplete exact dedup evidence")
+	return groups
+
+def dedup_report(blocks):
+	lines = ["## HeapFeed deduplication: independent paired processes",
+	         "Eight ABBA/BAAB processes; 16 exact frames per workload per process.",
+	         "Wall includes native completion and full readback comparison.",
+	         "", "| Workload | Metric | Baseline | Candidate | Change | Assessment |",
+	         "|---|---|---:|---:|---:|---|"]
+	statuses = []
+	for kind in DEDUP_SCENARIOS:
+		rows = [b[kind] for b in blocks]
+		for name in ("announce_ns", "wall_ns", "uploaded"):
+			b, c, status = assess(rows, name)
+			statuses.append(status)
+			scale = 1 if name == "uploaded" else 1e6
+			unit = "bytes" if name == "uploaded" else "ms/16 frames"
+			pct = f"{(c/b-1)*100:+.2f}%" if b else ("0.00%" if c == 0 else "N/A")
+			lines.append(f"| {kind} | {name} ({unit}) | {b/scale:.3f} | {c/scale:.3f} | {pct} | {status} |")
+	decision = ("regression" if "regression" in statuses else
+	            "inconclusive" if "inconclusive" in statuses else "non-regressed")
+	lines.extend(["", f"**Measured dedup performance assessment: {decision}.**",
+	              "Inconclusive is not a pass. No timing is removed or normalized by A/A."])
+	return "\n".join(lines)+"\n", decision
+
 def main():
 	p = argparse.ArgumentParser()
 	p.add_argument("--self-test", action="store_true")
@@ -215,6 +267,7 @@ def main():
 	p.add_argument("--output", type=pathlib.Path, default=pathlib.Path("dr15-replay-assessment.md"))
 	p.add_argument("--require-no-regression", action="store_true")
 	p.add_argument("--aa-control", action="store_true")
+	p.add_argument("--dedup", action="store_true")
 	args = p.parse_args()
 	if args.self_test:
 		suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAssessment)
@@ -225,6 +278,12 @@ def main():
 		args.output.write_text(md, encoding="utf-8")
 		print(md)
 		return 0
+	if args.dedup:
+		blocks = [load_dedup(args.logs / f"dr15-dedup-{i}.log", mode) for i, mode in enumerate(ORDER)]
+		md, decision = dedup_report(blocks)
+		args.output.write_text(md, encoding="utf-8")
+		print(md)
+		return int(decision == "regression" or (args.require_no_regression and decision != "non-regressed"))
 	blocks = [load_block(args.logs / f"dr15-replay-{i}.log", mode) for i, mode in enumerate(ORDER)]
 	md, decision = report(blocks)
 	args.output.write_text(md, encoding="utf-8")
