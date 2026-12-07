@@ -1,7 +1,7 @@
 name: PR isolated retained root table qualification
 on:
   push:
-    branches: ['prc/dr14-root-table-isolated-20261207']
+    branches: ['prc/dr14-root-table-empty-proof-20261207']
 permissions:
   contents: read
 jobs:
@@ -17,6 +17,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_root_table_empty_proof -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_root_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee root.log
           test "$(grep -c 'PR_ROOT_TABLE case=' root.log)" = 80
           python - <<'PY'
