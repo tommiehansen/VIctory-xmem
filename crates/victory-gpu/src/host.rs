@@ -4822,7 +4822,13 @@ impl Host {
             let waited = self
                 .queue
                 .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                .and_then(|()| {
+                    #[cfg(test)]
+                    if dr20_fence_oracle::inject() {
+                        return Err(windows::core::Error::empty());
+                    }
+                    self.fence.SetEventOnCompletion(*submitted, self.event)
+                });
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -4837,6 +4843,10 @@ impl Host {
                 Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
             }
         }
+        // The oracle observes the actual fallthrough into completion,
+        // then safely releases the blocked queue before any retirement.
+        #[cfg(test)]
+        dr20_fence_oracle::before_retirement(self,*submitted);
         let _ = &firsts;
         preludes_sent(pooled, *submitted, unsafe {
             self.fence.GetCompletedValue()
@@ -10482,5 +10492,46 @@ fn long_frame() {
                 "long frame"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dr20_fence_oracle {
+    use super::*;
+    use std::cell::{Cell,RefCell};
+    thread_local! {
+        static BLOCK: RefCell<Option<ID3D12Fence>> = const {RefCell::new(None)};
+        static PREMATURE: Cell<bool> = const {Cell::new(false)};
+    }
+    pub(super) fn inject()->bool {BLOCK.with(|b|b.borrow().is_some())}
+    pub(super) fn before_retirement(host:&Host,target:u64) {
+        let Some(block)=BLOCK.with(|b|b.borrow_mut().take()) else {return;};
+        let completed=unsafe{host.fence.GetCompletedValue()};
+        PREMATURE.set(completed<target || completed==u64::MAX);
+        println!("DR20_FENCE_BEFORE_RETIRE completed={completed} target={target}");
+        // Release the test gate, then prove real completion before allowing
+        // existing resource retirement to run. No use-after-free induced.
+        unsafe {
+            block.Signal(1).unwrap();
+            host.fence.SetEventOnCompletion(target,host.event).unwrap();
+            assert_eq!(WaitForSingleObject(host.event,INFINITE).0,0);
+            let completed=host.fence.GetCompletedValue();
+            assert!(completed>=target && completed!=u64::MAX);
+        }
+    }
+
+    #[test]
+    fn failed_event_registration_must_not_reach_retirement() {
+        let host=host().expect("WARP host");
+        let list=host.new_list().expect("actual host list");
+        list.close();
+        let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        // Queue cannot reach the submission's fence until we open gate.
+        unsafe{host.queue.Wait(&gate,1).unwrap();}
+        BLOCK.with(|b|*b.borrow_mut()=Some(gate));
+        PREMATURE.set(false);
+        host.execute(&[&list]);
+        assert!(!inject(),"oracle reached retirement observation");
+        assert!(!PREMATURE.get(),"failed event registration fell through to retirement before GPU completion");
     }
 }

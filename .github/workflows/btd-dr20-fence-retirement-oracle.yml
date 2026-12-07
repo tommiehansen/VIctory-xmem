@@ -1,0 +1,13 @@
+name: DR XX fence retirement baseline oracle
+on:
+  push:
+    branches: ['btd/dr20-fence-retirement-oracle-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib failed_event_registration_must_not_reach_retirement -- --nocapture --test-threads=1
