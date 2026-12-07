@@ -1,0 +1,15 @@
+name: DR XIV lazy table snapshot
+on:
+  push:
+    branches: ['btd/dr14-lazy-table-snapshot-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr14_lazy_table_snapshot_real_recording -- --nocapture --test-threads=1
+        env:
+          VICTORY_D3D12_WARP: '1'
