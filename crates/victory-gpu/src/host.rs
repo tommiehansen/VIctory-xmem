@@ -1285,6 +1285,7 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    guest_queries: Mutex<Option<Box<crate::query::guest::State>>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4052,6 +4053,7 @@ impl Host {
                 allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
+                guest_queries: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -5162,6 +5164,9 @@ impl Host {
 impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        if crate::query::guest::enabled() {
+            if let Some(state)=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {state.finish(self);}
+        }
         // Planes noted late by a use no draw or dispatch followed: their
         // pass is `twins_to_depth`'s.
         self.plane_late
@@ -5239,6 +5244,9 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        if crate::query::guest::enabled() {
+            *self.guest_queries.lock().unwrap_or_else(|e|e.into_inner())=None;
+        }
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6112,6 +6120,17 @@ impl HostList {
         self.deferred()
             .backs
             .push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    pub(crate) fn guest_query_mark(&self,id:u64,count:u32,index:u32,begin:bool) {
+        let mut state=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner());
+        state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
+    }
+
+    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,dst:*mut u8)->bool {
+        if dst.is_null() {return false;}
+        self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut()
+            .is_some_and(|state|state.resolve(self,id,first,count,dst))
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
