@@ -2,7 +2,7 @@ name: HWRT meshlet public-parent isolated qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-final-delivery-verify
+      - hwrt/issue-658-move-block-retirement
 jobs:
   integration:
     runs-on: windows-latest
@@ -20,6 +20,7 @@ jobs:
           cargo test --locked --release -p victory-gpu --features diagnostics --lib zero_skip_admission_preserves_original_small_padded_and_pressure_routes -- --nocapture
           cargo test --locked --release -p victory-gpu --features diagnostics --lib small_initialization_requires_full_visible_width -- --nocapture
           cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib meshlet_block_retirement_transfer_exact -- --ignored --test-threads=1 --nocapture
   shader:
     runs-on: ubuntu-latest
     steps:
