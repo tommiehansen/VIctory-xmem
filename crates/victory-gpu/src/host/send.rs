@@ -754,6 +754,31 @@ struct MappedRun {
     source:Option<StagedCapture>,
 }
 
+// DR XVIII / LARP #936 (GPL-3.0-or-later): fuse only exactly adjacent
+// destination AND staging intervals. A live title gap may already contain
+// a later revision, so neither the ordered nor overlay path reads it.
+fn adjacent_copy(at:usize,len:usize,offset:u64,next_at:usize,next_offset:u64)->bool {
+    at.checked_add(len)==Some(next_at) && offset.checked_add(len as u64)==Some(next_offset)
+}
+
+fn ordered_copy_runs(writes:&[crate::semantic_heap::Capture])
+    ->impl Iterator<Item=(&StagedCapture,usize,usize)> {
+    let mut iter=writes.iter().peekable();
+    std::iter::from_fn(move||{
+        let first=iter.next()?;
+        let source=first.staged().expect("validated ordered source");
+        let mut len=source.len;
+        while let Some(next)=iter.peek(){
+            let s=next.staged().expect("validated ordered source");
+            if !std::sync::Arc::ptr_eq(&source.memory,&s.memory) ||
+                !adjacent_copy(first.offset,len,source.offset as u64,next.offset,s.offset as u64){break;}
+            len+=s.len;
+            iter.next();
+        }
+        Some((source,first.offset,len))
+    })
+}
+
 struct MappedUpload {
     runs:Vec<MappedRun>,
     fallback:Option<Memory>,
@@ -791,6 +816,18 @@ impl MappedUpload {
         }
         #[cfg(test)]
         STAGED_BYTES.fetch_add(runs.iter().filter(|r|r.source.is_some()).map(|r|r.len as u64).sum(),Ordering::Relaxed);
+        // Count/stage the individual exact slices before joining. The
+        // merged command still holds the same source arena through its fence.
+        runs.dedup_by(|next,prior|{
+            let same=match (&next.source,&prior.source){
+                (Some(a),Some(b))=>std::sync::Arc::ptr_eq(&a.memory,&b.memory),
+                (None,None)=>true,
+                _=>false,
+            };
+            if same && adjacent_copy(prior.at,prior.len,prior.offset,next.at,next.offset){
+                prior.len+=next.len;true
+            }else{false}
+        });
         Some(Self{runs,fallback,bytes})
     }
 
@@ -931,7 +968,7 @@ enum EventData {
     Mapped(MappedUpload),
     // Larp-style ordered native copies: the detached event records are
     // already the copy plan. Do not allocate a second set of range records.
-    Ordered(Vec<crate::semantic_heap::Capture>,u64),
+    Ordered(Vec<crate::semantic_heap::Capture>,u64,u64),
 }
 
 pub(super) struct EventUpload {
@@ -971,11 +1008,12 @@ impl EventUpload {
         });
         if ordered {
             STATS[0].fetch_add(logical,Ordering::Relaxed);
-            STATS[1].fetch_add(captured.writes.len() as u64,Ordering::Relaxed);
+            let runs=ordered_copy_runs(&captured.writes).count() as u64;
+            STATS[1].fetch_add(runs,Ordering::Relaxed);
             STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
             #[cfg(test)]
             STAGED_BYTES.fetch_add(logical,Ordering::Relaxed);
-            return Some(Self{data:EventData::Ordered(captured.writes,logical),dest,excluded:Vec::new(),proof:Some(proof)});
+            return Some(Self{data:EventData::Ordered(captured.writes,logical,runs),dest,excluded:Vec::new(),proof:Some(proof)});
         }
         // Overlay before staging: overwritten bytes are never packed or
         // copied to upload memory. Use the existing native Copy/Own layout.
@@ -1024,6 +1062,11 @@ impl EventUpload {
             let source=captured.writes[r.source].cpu_bytes()?.get(r.offset..r.offset+len)?;
             unsafe {std::ptr::copy_nonoverlapping(source.as_ptr(),(memory.data+offset as usize) as *mut u8,len);}
         }
+        runs.dedup_by(|next,prior|{
+            if adjacent_copy(prior.0,prior.2,prior.1,next.0,next.1){
+                prior.2+=next.2;true
+            }else{false}
+        });
         let ranges=runs.len() as u64;
         STATS[0].fetch_add(logical,Ordering::Relaxed);
         STATS[1].fetch_add(ranges,Ordering::Relaxed);
@@ -1045,7 +1088,7 @@ impl EventUpload {
             EventData::Direct(batch)=>batch.copies.iter().fold((0,0),|(bytes,runs),r|(bytes+(r.end-r.at) as u64,runs+1)),
             EventData::Packed(_,_,counts)=>*counts,
             EventData::Mapped(mapped)=>(mapped.bytes,mapped.runs.len() as u64),
-            EventData::Ordered(writes,bytes)=>(*bytes,writes.len() as u64),
+            EventData::Ordered(_,bytes,runs)=>(*bytes,*runs),
         }
     }
 
@@ -1061,12 +1104,11 @@ impl EventUpload {
                 true
             }
             EventData::Mapped(mapped)=>{unsafe {mapped.record(list,&self.dest);} true}
-            EventData::Ordered(writes,_)=>{
-                for w in writes {
-                    let s=w.staged().expect("validated mapped piece");
-                    // SAFETY: disjoint destinations, immutable mapped pieces
-                    // and the same consumer-fence lifetime as MappedUpload.
-                    unsafe {list.CopyBufferRegion(&self.dest,w.offset as u64,&s.memory.buffer,s.offset as u64,s.len as u64);}
+            EventData::Ordered(writes,..)=>{
+                for (s,at,len) in ordered_copy_runs(writes) {
+                    // SAFETY: joined ranges are contiguous in the same
+                    // retained upload arena and disjoint in the destination.
+                    unsafe {list.CopyBufferRegion(&self.dest,at as u64,&s.memory.buffer,s.offset as u64,len as u64);}
                 }
                 true
             }
@@ -1080,7 +1122,7 @@ impl EventUpload {
             EventData::Direct(batch)=>unsafe{batch.finished()},
             EventData::Packed(memory,_,_)=>give_back(memory),
             EventData::Mapped(mapped)=>unsafe{mapped.finished()},
-            EventData::Ordered(writes,_)=>{
+            EventData::Ordered(writes,..)=>{
                 for w in writes {
                     let s=w.into_staged().expect("validated mapped piece");
                     if let Ok(memory)=std::sync::Arc::try_unwrap(s.memory) {give_back(memory);}
