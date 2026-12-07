@@ -838,6 +838,8 @@ fn dr15_submission_replay_exact() {
             "only native-only semantic submissions omit the empty watch/refresh plan");
         assert_eq!(super::DR15_EMPTY_DEFERRED_SKIPPED.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only submission must not execute empty CPU deferred preparation");
+        assert_eq!(super::DR15_BLOCKING_WAITS.swap(0,Ordering::Relaxed),u64::from(semantic),
+            "native synchronous submissions must exercise the blocking D3D12 fence");
         assert_eq!(super::DR15_SHARED_CLOCK.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only synchronous consumers must reuse their real completion fence for the clock");
         if semantic {

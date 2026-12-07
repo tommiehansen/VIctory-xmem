@@ -5216,6 +5216,11 @@ impl Host {
         let sent_at = crate::clock::Instant::now();
         if semantic {semantic_feed::validate_consumer();}
         let shared_clock=skip_empty_prep && (semantic || piece_uses);
+        // D3D12 specifies that SetEventOnCompletion with a null HANDLE
+        // blocks until the target is reached. Only the synchronous native
+        // route uses this alternative; legacy and asynchronous paths keep
+        // their original event and notification handling.
+        let blocking_fence=shared_clock;
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
@@ -5229,7 +5234,10 @@ impl Host {
             let signal_start=stamps::replay_on().then(std::time::Instant::now);
             let signalled=self.queue.Signal(&self.fence,*submitted);
             let clock_value=signalled.as_ref().ok().map(|_|*submitted);
-            let waited=signalled.and_then(|()|self.fence.SetEventOnCompletion(*submitted,self.event));
+            let waited=signalled.and_then(|()|{
+                if blocking_fence {Ok(())}
+                else {self.fence.SetEventOnCompletion(*submitted,self.event)}
+            });
             #[cfg(all(test,feature="diagnostics"))]
             if let Some(start)=signal_start {stamps::replay_signal(start.elapsed().as_nanos() as u64);}
             if shared_clock {self.card_sent(clock_value);}
@@ -5242,7 +5250,15 @@ impl Host {
                     let _card = crate::timeline::card_wait(Some(*submitted));
                     #[cfg(all(test,feature="diagnostics"))]
                     let wait_start=stamps::replay_on().then(std::time::Instant::now);
-                    WaitForSingleObject(self.event, INFINITE);
+                    if blocking_fence{
+                        if let Err(e)=self.fence.SetEventOnCompletion(*submitted,HANDLE::default()){
+                            fail(format_args!("native blocking fence wait failed ({e})"));
+                        }
+                        #[cfg(test)]
+                        DR15_BLOCKING_WAITS.fetch_add(1,Ordering::Relaxed);
+                    }else{
+                        WaitForSingleObject(self.event, INFINITE);
+                    }
                     #[cfg(all(test,feature="diagnostics"))]
                     if let Some(start)=wait_start{stamps::replay_wait(start.elapsed().as_nanos() as u64);}
                     stood(sent_at);
@@ -7277,6 +7293,8 @@ static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::A
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_BLOCKING_WAITS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_CLOCK_WATCH_STARTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
