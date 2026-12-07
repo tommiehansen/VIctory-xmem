@@ -340,7 +340,7 @@ impl Registry {
         #[cfg(not(windows))]
         let preserve=false;
         let exact=if preserve{self.object_span(object).is_some_and(|own|own.contains(span))}else{a.version.span==span};
-        if !a.eligible || !(mode==2 || (preserve && mode==3)) || !exact
+        if !a.eligible || !(mode==2 || (preserve && matches!(mode,3..=5))) || !exact
             || a.open_writes!=0 || self.overlapping(span).as_slice()!=[key] {
             self.invalidate(span);
             self.make_legacy(key);
@@ -376,7 +376,7 @@ impl Registry {
         let key=self.key(window.object);
         let valid=key.is_some_and(|key| {
             let a=self.allocations[&key];
-            mode==window.mode && matches!(mode,1|2|3) && window.generation!=0 && window.object==object
+            mode==window.mode && matches!(mode,1..=5) && window.generation!=0 && window.object==object
                 && window.span==span && a.version.lifetime==window.lifetime
                 && a.version.generation==window.generation && a.eligible && a.open_writes==1
         });
@@ -399,13 +399,15 @@ impl Registry {
     }
 
     // Modes are pinned in the reference wcheap::Lock ABI: 1 read,
-    // 2 write, 3 read-write. Discard/no-overwrite require their own proof.
+    // 2 write, 3 read-write, 4 discard, 5 no-overwrite. The last two
+    // use exact full-object extent; no-overwrite keeps prior bytes.
     #[cfg(windows)]
     pub(crate) fn begin_native_lock(&mut self,lock:usize,object:usize,span:Span,mode:u8,version:Version)->bool{
-        if lock==0 || !matches!(mode,1|2|3) || self.lock_tracking_lost ||
+        if lock==0 || !matches!(mode,1..=5) || self.lock_tracking_lost ||
             self.locks.contains_key(&lock) || self.locks.len()>=65_536 ||
             !self.piece_readback_allowed(version) || self.version(object)!=Some(version) ||
             !self.object_span(object).is_some_and(|s|s.contains(span)){return false;}
+        if matches!(mode,4|5) && self.object_span(object)!=Some(span){return false;}
         let Some(key)=self.key(object)else{return false;};
         if self.overlapping(span).as_slice()!=[key] ||
             !self.pieces.as_ref().is_some_and(|b|b.existing_default(version).is_some()){return false;}
@@ -436,7 +438,7 @@ impl Registry {
         let span=span?;
         let w=self.locks.get(&lock)?;
         let a=self.allocations.get(&self.key(object)?)?;
-        if !matches!(mode,2|3) || w.mode!=mode || w.object!=object || w.span!=Some(span) || w.generation==0
+        if !matches!(mode,2..=5) || w.mode!=mode || w.object!=object || w.span!=Some(span) || w.generation==0
             || w.lifetime!=a.version.lifetime || w.generation!=a.version.generation
             || a.open_writes!=1 || !a.eligible || !a.version.span.contains(span)
             || a.version.owner!=Ownership::CpuMutable{return None;}

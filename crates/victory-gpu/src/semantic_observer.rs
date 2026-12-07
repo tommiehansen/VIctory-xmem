@@ -361,7 +361,7 @@ pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
 /// pointer, so the shared post-lock observer only confirms the ABI.
 #[cfg(windows)]
 pub unsafe fn prepare_piece_lock(lock:usize,object:usize,address:u64,len:usize,mode:u8)->Option<usize>{
-    if !matches!(mode,1|2|3){return None;}
+    if !matches!(mode,1..=5){return None;}
     unsafe{readback_piece_inner(address,len,Some((lock,object,mode)))}
 }
 
@@ -382,7 +382,7 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
             r.begin_native_lock(lock,object,span,mode,current.version)
         }else{true}
     };
-    if view.cpu_current || lock.is_some_and(|(_,_,mode)|mode==2){
+    if view.cpu_current || lock.is_some_and(|(_,_,mode)|matches!(mode,2|4)){
         let mut ok=false;
         with_registry(|r|{
             let Some(current)=r.piece_view(address,len)else{return;};
@@ -478,8 +478,10 @@ pub unsafe fn make_uploaded_piece(object:usize)->Option<u64>{
 /// Caller proves exact live initialized pager bytes, not merely an arena
 /// address. The creation wrapper is active and the title owns the object.
 #[cfg(windows)]
-pub unsafe fn prepare_streamed_piece(object:usize,at:usize,len:usize,bind:u16)->Option<u64>{
-    if !pieces_open() || bind&(0x80|0x100)!=0{return None;}
+pub unsafe fn prepare_streamed_piece(object:usize,at:usize,len:usize,_bind:u16)->Option<u64>{
+    // DEFAULT placements support native GPU writers as well as read-only
+    // consumers. Ownership changes on actual writer recording, not bind.
+    if !pieces_open(){return None;}
     let span=Span::new(at,len)?;
     let allowed=CREATING.with(|stack|stack.borrow().last().is_some_and(|c|
         c.object==object && !c.ring && c.streamed.is_none()));
@@ -1027,8 +1029,18 @@ fn dr15_gpu_written_piece_warp_exact(){
     assert!(unsafe{open_pieces(1<<36,1)});
     let mut system=vec![0x11u8;4096];
     let base=system.as_ptr() as usize;
-    with_registry(|r|{r.allocate(1,Span::new(base,system.len()).unwrap(),true,true).unwrap();});
-    let address=unsafe{make_uploaded_piece(1)}.expect("DEFAULT piece");
+    let mut original_record=[0u8;0x40];
+    let original_object=original_record.as_mut_ptr() as usize;
+    original_record[8..12].copy_from_slice(&1024u32.to_le_bytes());
+    original_record[0xc..0xe].copy_from_slice(&4u16.to_le_bytes());
+    original_record[0xe..0x10].copy_from_slice(&0x88u16.to_le_bytes());
+    let mut original_init=[0u8;0x28];
+    original_init[0x10..0x18].copy_from_slice(&(base as u64).to_le_bytes());
+    unsafe{create(original_object,original_init.as_ptr() as usize,None);}
+    let address=unsafe{prepare_streamed_piece(original_object,base,4096,0x88)}.expect("writable original DEFAULT piece");
+    original_record[0x18..0x20].copy_from_slice(&(base as u64).to_le_bytes());
+    original_record[0x38..0x40].copy_from_slice(&address.to_le_bytes());
+    unsafe{create(original_object,original_init.as_ptr() as usize,Some(true));}
     let original=piece_view(address,4096).unwrap();
     assert_eq!(piece_readable(address,4096),Some(base as u64));
     let writer=host.new_list().unwrap();
@@ -1053,7 +1065,7 @@ fn dr15_gpu_written_piece_warp_exact(){
     unsafe{create(object,init.as_ptr() as usize,Some(true));}
     assert_eq!(piece_alias_source(object,512),Some(address+256));
     assert_eq!(piece_alias_source(object,513),None);
-    with_registry(|r|r.release(1));
+    with_registry(|r|r.release(original_object));
     assert!(piece_view(address,4096).unwrap().same_view(&original));
     let (upload,into)=host.upload_buffer(512).unwrap();
     unsafe{into.write_bytes(0x9a,512);}
@@ -1123,6 +1135,24 @@ fn dr15_gpu_written_piece_warp_exact(){
     unsafe{unlocking(id);}
     assert_eq!(unsafe{readback_piece(alias_address,512)},Some(data));
     assert_eq!(&system[300..308],&[0xce;8]);
+    // No-overwrite snapshots the prior GPU bytes and changes only the
+    // requested CPU content, while discard avoids a GPU readback.
+    lock[0x3c]=5;
+    assert_eq!(unsafe{prepare_piece_lock(id,object,alias_address,512,5)},Some(data));
+    unsafe{locked(id);}
+    system[320..328].fill(0x17);
+    unsafe{unlocking(id);}
+    assert_eq!(unsafe{readback_piece(alias_address,512)},Some(data));
+    assert_eq!(&system[300..308],&[0xce;8]);
+    assert_eq!(&system[320..328],&[0x17;8]);
+    lock[0x3c]=4;
+    assert_eq!(unsafe{prepare_piece_lock(id,object,alias_address,512,4)},Some(data));
+    unsafe{locked(id);}
+    system[256..768].fill(0xd2);
+    unsafe{unlocking(id);}
+    assert_eq!(unsafe{readback_piece(address,4096)},Some(base));
+    assert_eq!(&system[256..768],&[0xd2;512]);
+    assert_eq!(&system[768..1024],&[0x9a;256]);
     unsafe{buffer_releasing(object);}
     assert!(piece_view(address,1).is_none());
     println!("DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096");

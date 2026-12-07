@@ -81,7 +81,7 @@ pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
         let native_alias=victory_gpu::semantic_observer::holds_piece(memory,1);
         let fallback=||if native_alias{0}else{original(buf,init,c,d)};
         let Some(size)=get::<u32>(object+8).checked_mul(u32::from(get::<u16>(object+0xc)&0xfff))else{return fallback();};
-        if size==0 || memory==0 || flags&0x1f80==0x980
+        if size==0 || memory==0 || flags&0x1f80==0x980 || flags&0x2040!=0
             || (bind&3!=0 && !size.is_multiple_of(16))
             // Constant records retain the title's 16-byte size. The
             // native allocation owns its separately zeroed 256-byte tail.
@@ -92,9 +92,8 @@ pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
             let Some(system)=victory_gpu::semantic_observer::prepare_piece_alias(object,memory,size as usize)else{return 0;};
             (memory,system as u64)
         }else{
-            // Writable original allocations require the complete CPU
-            // handoff and all direct copy consumers before admission.
-            if bind&(0x80|0x100)!=0{return fallback();}
+            // Exact initialized streamed originals can use DEFAULT
+            // placements for both read-only and writable bind classes.
             let piece=crate::pager_front::with_streamed(memory as usize,size as usize,||
                 victory_gpu::semantic_observer::prepare_streamed_piece(object,memory as usize,size as usize,bind)).flatten();
             let Some(gpu)=piece else{return fallback();};
@@ -160,7 +159,7 @@ pub fn lock(original:Four,record:u64,b:u64,c:u64,d:u64)->u64{
         if !victory_gpu::semantic_observer::holds_piece(gpu,1){return original(record,b,c,d);}
         let mode=get::<u8>(record as usize+0x3c);
         let flags=get::<u16>(resource+0x10);
-        if flags&0x2040!=0 || !matches!(mode,1|2|3){return 0;}
+        if flags&0x2040!=0 || !matches!(mode,1..=5){return 0;}
         let Some(bytes)=get::<u32>(resource+8).checked_mul(u32::from(get::<u16>(resource+0xc)&0xfff))else{return 0;};
         let Some(address)=victory_gpu::semantic_observer::piece_alias_source(resource,bytes as usize)else{return 0;};
         if address!=gpu || bytes==0{return 0;}
