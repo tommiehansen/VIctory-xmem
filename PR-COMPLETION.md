@@ -1181,3 +1181,16 @@ A3 audit 3fa94ed CI47723077012 PASS Linux/Windows (256 exact pixels, rows 3→2,
 | Latency 2/4/8 (all targets) | 404/450/542 | 381/381/381 | -5.69/-15.33/-29.70% |
 | Allocated VGPRs / subgroups per SIMD | 12 / 32 | 12 / 32 | unchanged |
 - Actual equivalent 64-thread workgroup execution test-only branch `4193955ef389b18481c32493edb07da36e8cb19d`, [CI47724437582](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47724437582) job146319317868 compiled and executed capability check: WARP min=max=4, explicit DR14_ROTATE_SKIP, zero actual Wave64 dispatches. Do not equate SKIP with validation. Test covers 6 rotations x 4 chain lengths x 2 modes (3072 exact words) on Wave64-capable adapter. No repeated unavailable hardware run. Equivalent workgroup size fixed at 64; actual elapsed/title frequency unmeasured. PR owns integration on #574, removal of negative Wave32 preference, physical/corpus execution and final delivery; no claim of actual game FPS. Dev stops editing exact production pin. Half Broadcast and original Wave32 vote remain parked.
+
+## Dev — Buffer Sweep Union HANDOFF TO PR (2026-12-07)
+- Superseding pin `d70db2d3fc5c5103284fe878d16d149932112736`, btd/dr14-buffer-sweep-union-20261207; [CI47724085808](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47724085808) job146318193271 SUCCESS. Normal/diagnostic compile, 96 churn rounds, four concurrent publishers 32768 exact publication checks, real canonical descriptor heaps and two committed buffer resources, exact two spans after remapping. Dirty snapshot before membership, original active-then-dirty order, no new flag/cache. Removed dirty slots preserved.
+| Sweep metric (24 adjacent AB/BA pairs each) | Baseline pooled median µs | Candidate pooled median µs | Paired median Δ µs | Paired median % | Wins |
+|---|---:|---:|---:|---:|---:|
+| Cold bitmap | 82.65 | 77.65 | -4.85 | -5.94% | 17/24 |
+| Idle bitmap | 37.85 | 33.70 | -3.40 | -8.83% | 20/24 |
+| Sparse bitmap | 39.35 | 39.15 | -0.10 | -0.46% | 12/24 |
+| Streaming bitmap | 53.60 | 55.15 | +0.75 | +1.46% | 11/24 |
+| Dense bitmap | 291.00 | 251.45 | -39.60 | -13.60% | 23/24 |
+| Actual heap_buffer_pass resource preparation (debug build) | 1027.05 | 1009.80 | -9.25 | -0.90% | 14/24 |
+| Actual resource visits (per mixed pass) | 32 | 16 | -16 | -50% | exact |
+- Initial idle regression +20.03% corrected. Real pass timing near-neutral; streaming helper +1.46%, inconclusive, not claim systematic gain. Structural resource lookup elimination verified. PR qualification: release actual pass large/realistic descriptor distribution, cold/idle/mixed and concurrent descriptor publication under real recording, investigate streaming overhead if reproducible, preserve exact GPU consumer/retention. No promotion or native FPS claim. Dev stops editing exact pin; PR owns next qualification.
