@@ -1168,6 +1168,13 @@ pub enum Stride {
     Format(DXGI_FORMAT, u32),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DR33_BATCH: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    // recording, ExecuteCommandLists, signal+fence wait, close-to-fence
+    pub(crate) static DR33_SUBMIT_TIMES: std::cell::Cell<[f64;4]> = const { std::cell::Cell::new([0.0;4]) };
+}
+
 /// Bindings for [`Host::dispatch`]: root arguments, the view heap in order,
 /// the sampler heap, and the group counts.
 #[cfg(test)]
@@ -1587,8 +1594,19 @@ impl Host {
                     }
                 }
             }
+            let started = std::time::Instant::now();
             let [x, y, z] = d.groups;
-            list.Dispatch(x, y, z);
+            let batch = DR33_BATCH.get();
+            assert!(batch > 0);
+            for i in 0..batch {
+                if i != 0 {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }]);
+                }
+                list.Dispatch(x, y, z);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1608,9 +1626,14 @@ impl Host {
                     None => list.CopyBufferRegion(rb, 0, r, 0, u64::from(*n) * 4),
                 }
             }
-            list.Close().map_err(err)?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            list.Close().map_err(err)?;
+            let recorded = started.elapsed().as_secs_f64()*1e6;
+            let command: ID3D12CommandList = list.cast().map_err(err)?;
+            let submitting = std::time::Instant::now();
+            queue.ExecuteCommandLists(&[Some(command)]);
+            let submit = submitting.elapsed().as_secs_f64()*1e6;
+            let waiting = std::time::Instant::now();
             queue.Signal(&fence, 1).map_err(err)?;
             while fence.GetCompletedValue() < 1 {
                 if let Err(e) = dev.GetDeviceRemovedReason() {
@@ -1618,6 +1641,8 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            DR33_SUBMIT_TIMES.set([recorded, submit, waiting.elapsed().as_secs_f64()*1e6,
+                submitting.elapsed().as_secs_f64()*1e6]);
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
