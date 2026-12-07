@@ -1,7 +1,7 @@
-name: Dev2 DR50 prefix and borrowed dispatch signature qualification
+name: Dev2 DR53 compact packed run metadata qualification
 on:
   push:
-    branches: ['dev2/dr50-clamp-prefix-leases-20261207']
+    branches: ['dev2/dr53-compact-run-metadata-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,6 +15,10 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          export VICTORY_CLAMP_COMPACT_RUN=1
+          cargo test --locked -p victory-gpu --release --lib dr53_compact -- --nocapture --test-threads=1 | tee compact.log
+          grep 'DR53_COMPACT_TABLE_EXACT operations=' compact.log
+          grep 'DR53_COMPACT_RUN_EXACT cases=' compact.log
           cargo test --locked -p victory-gpu --release --lib dr49_chunk_prefix_oracle -- --nocapture --test-threads=1 | tee oracle.log
           grep 'DR49_CHUNK_PREFIX_ORACLE_EXACT words=1064960' oracle.log
           cargo test --locked -p victory-gpu --release --lib dr40_deferred_prefix_budget -- --ignored --nocapture --test-threads=1 | tee exact.log
@@ -41,6 +45,7 @@ jobs:
         with:
           name: dr49-chunk
           path: |
+            compact.log
             oracle.log
             exact.log
             timing.log

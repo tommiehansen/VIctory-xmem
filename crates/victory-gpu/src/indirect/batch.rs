@@ -11,6 +11,8 @@
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{Around, Clamp, uav_barrier};
+mod compact;
+use compact::CompactRun;
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -462,6 +464,8 @@ pub(crate) struct Table {
     /// The job index (low 8 bits) and its backward offset from the reserved SLOT.
     /// Keep the offset in CPU metadata, never read write-combined upload memory.
     known: std::collections::HashMap<(u32, u32, u32), u32>,
+    compact: Option<CompactRun>,
+    compact_enabled: bool,
     pub(crate) single_lookup: bool,
 }
 
@@ -496,6 +500,8 @@ impl Table {
         table.at = at as usize;
         table.base = base;
         table.sources = sources;
+        static COMPACT:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        table.compact_enabled=*COMPACT.get_or_init(||std::env::var_os("VICTORY_CLAMP_COMPACT_RUN").is_some_and(|v|v=="1"));
         table
     }
 
@@ -509,6 +515,7 @@ impl Table {
         let source = self.sources.iter().position(|&s| s == id && s != 0)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(stride.checked_mul(count)?)?;
+        if self.compact.is_some_and(|r|r.overlaps(source,offset,kind,stride,count)){return None;}
         // For a sparse table inspect the occupied keys once, not every
         // proposed slot. Large tables keep the bounded per-record probes.
         if self.known.capacity() <= count as usize {
@@ -547,7 +554,14 @@ impl Table {
         let initial = self.times.len() as u32;
         let pitch = if packed { stride } else { SLOT };
         self.times.reserve(count as usize);
-        self.known.reserve(count as usize);
+        // One immutable arithmetic run replaces 8–32 hash insertions.
+        // Subsequent runs use the original map; saturated repeats override it.
+        let compact=packed && self.compact_enabled && self.compact.is_none();
+        if compact {
+            self.compact=Some(CompactRun{source,offset,kind,stride,count,first:initial});
+        }else{
+            self.known.reserve(count as usize);
+        }
         let table = self.at as *mut u32;
         // Preflight excludes repeated keys, overflow and insufficient space.
         // Publish the same jobs, but publish the header once for the whole run.
@@ -557,7 +571,7 @@ impl Table {
             self.times.push(1);
             // JOBS is 256; the packed offset delta is at most 31 * SLOT.
             let delta = i * (SLOT - pitch);
-            self.known.insert((source, source_at, kind), index | (delta << 8));
+            if !compact {self.known.insert((source, source_at, kind), index | (delta << 8));}
             // SAFETY: preflight checked the complete table extent. The list
             // cannot be submitted until recording and table publication end.
             unsafe {
@@ -585,6 +599,16 @@ impl Table {
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
         let key = (source, offset, kind);
+        if let Some(entry)=self.compact.and_then(|r|r.entry(key))
+            && !self.known.contains_key(&key)
+            && self.times[(entry&255) as usize]<TIMES
+        {
+            let i=entry&255;
+            self.times[i as usize]+=1;
+            // Same repeat word and packed destination as the ordinary map.
+            unsafe{(self.at as *mut u32).add(4+4*i as usize).write_volatile(job(source,kind,self.times[i as usize]));}
+            return Some(u64::from(self.base+i*SLOT)-u64::from(entry>>8));
+        }
         if self.single_lookup {return self.place_entry(key);}
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
@@ -829,6 +853,47 @@ mod dr33_tests {
         assert_eq!(old.times,new.times);assert_eq!(old.known,new.known);
         println!("DR41_SINGLE_LOOKUP_EXACT operations={checked} words={}",checked*a.len());
     }
+    #[test]
+    fn dr53_compact_table_exact(){
+        let mut cases=0u64;
+        for kind in [0u32,1]{
+            let stride=words(kind).unwrap()*4;
+            for count in 8..=32{
+                for single_lookup in [false,true]{
+                    let mut a=vec![0xfeedfaceu32;TABLE as usize/4];
+                    let mut b=a.clone();
+                    let mut old=unsafe{Table::new(a.as_mut_ptr().cast(),4096,[7,9,0,0])};
+                    let mut new=unsafe{Table::new(b.as_mut_ptr().cast(),4096,[7,9,0,0])};
+                    old.compact_enabled=false;
+                    new.compact_enabled=true;
+                    old.single_lookup=single_lookup;
+                    new.single_lookup=single_lookup;
+                    assert_eq!(old.place(9,0,kind),new.place(9,0,kind));
+                    assert_eq!(old.place_run(7,64,kind,stride,count),new.place_run(7,64,kind,stride,count));
+                    assert_eq!(a,b);
+                    assert_eq!(old.known.len()-new.known.len(),count as usize);
+                    assert!(new.compact.is_some());
+                    for shift in [0,4,stride,count*stride]{
+                        assert_eq!(old.run_place(7,u64::from(64+shift),kind,stride,count),new.run_place(7,u64::from(64+shift),kind,stride,count));
+                    }
+                    assert_eq!(old.place_run(7,4096,kind,stride,count),new.place_run(7,4096,kind,stride,count));
+                    assert_eq!(a,b);
+                    for _ in 0..TIMES+2{
+                        for i in 0..count{
+                            for (id,offset,k) in [(7,64+i*stride,kind),(7,4096+i*stride,kind),(9,64+i*stride,kind),(7,68+i*stride,kind)]{
+                                assert_eq!(old.place(id,u64::from(offset),k),new.place(id,u64::from(offset),k));
+                                assert_eq!(a,b);
+                                assert_eq!(old.times,new.times);
+                                cases+=1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("DR53_COMPACT_TABLE_EXACT operations={cases}");
+    }
+
     #[test]
     fn dr33_run_table_matches_singletons() {
         for kind in [0u32, 1] {
