@@ -23,20 +23,26 @@ def run(arm,pair):
             results[k,phase,"median"]=statistics.median(v)
             results[k,phase,"p99"]=v[math.ceil(len(v)*.99)-1]
     return results
+arms=("baseline","lane","relay","combined")
 deltas={}
 for pair in range(16):
-    order=("baseline","candidate") if pair%2==0 else ("candidate","baseline")
+    # Rotate and reverse four arms across the same sixteen paired blocks.
+    start=(pair//2)%len(arms)
+    order=arms[start:]+arms[:start]
+    if pair%2:order=tuple(reversed(order))
     a={arm:run(arm,pair) for arm in order}
     for key,b in a["baseline"].items():
-        c=a["candidate"][key]
         assert b>0
-        pct=(c/b-1)*100
-        print("DR59_PAIR",*key,pair,b,c,f"{pct:+.6f}",flush=True)
-        deltas.setdefault(key,[]).append(pct)
+        for arm in arms[1:]:
+            c=a[arm][key]
+            pct=(c/b-1)*100
+            print("DR60_PAIR",arm,*key,pair,b,c,f"{pct:+.6f}",flush=True)
+            deltas.setdefault((arm,*key),[]).append(pct)
 failed=[]
 for key,values in deltas.items():
     p=statistics.median(values)
-    print("DR59_GATE",*key,f"{p:+.6f}","PASS" if p<=0 else "FAIL",flush=True)
+    print("DR60_GATE",*key,f"{p:+.6f}","PASS" if p<=0 else "FAIL",flush=True)
     if p>0:failed.append(key)
-assert len(deltas)==34
+assert len(deltas)==102
+assert all(len(x)==16 for x in deltas.values())
 assert not failed,failed

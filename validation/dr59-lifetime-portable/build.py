@@ -11,7 +11,9 @@ out=pathlib.Path(sys.argv[2])
 out.mkdir(parents=True,exist_ok=True)
 pins={
     "baseline":("8c4e6633098326b94873f86140974306824b0cce","1900b9ad3f0355ea70734a825a0b4cb78fbdf606"),
-    "candidate":("bc40dc4cdf18a5037eddab58dd161c6af5f44887","cb10132e120c15c9f0c653621ed99045bc428be5"),
+    "lane":("53b9fba234b53a909a4e57082bc7048be268e3b1","1900b9ad3f0355ea70734a825a0b4cb78fbdf606"),
+    "relay":("8c4e6633098326b94873f86140974306824b0cce","cb10132e120c15c9f0c653621ed99045bc428be5"),
+    "combined":("53b9fba234b53a909a4e57082bc7048be268e3b1","cb10132e120c15c9f0c653621ed99045bc428be5"),
 }
 def source(pin,path):
     actual=subprocess.check_output(["git","-C",str(repo),"rev-parse",pin],text=True).strip()
