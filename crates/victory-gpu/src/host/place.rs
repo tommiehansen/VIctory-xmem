@@ -242,12 +242,16 @@ impl HostList {
     fn native_replication_bound(&self, src:u64,dst:u64,groups:u32,src_id:Option<u64>,dst_id:u64,
         vector:Option<&crate::semantic_replication::VectorKernel>)->bool{
         use crate::semantic_replication::{self as rep, Key, View, Route};
+        #[cfg(test)]
+        let mut profile=rep::profile_timer();
         if !(256..=512).contains(&groups) || (src | dst) & 15 != 0 { return rep::refuse("shape"); }
         let count = groups * 64;
         let src_len = u64::from(rep::PERIOD)*4;
         let dst_len = u64::from(count)*4;
         if !rep::placement_available(src,src_len,dst,dst_len){return rep::refuse("placement");}
         if !crate::inplace::replication_disjoint(src,src_len,dst,dst_len){return rep::refuse("physical overlap or unknown mapping");}
+        #[cfg(test)]
+        profile.mark(1);
         let existing=|address,len|{
             if src_id.is_none(){crate::shadow::peek_replication(address,len)}
             else{crate::shadow::peek(address,len).filter(|s|s.in_place())}
@@ -256,12 +260,16 @@ impl HostList {
         let Some(to)=existing(dst,dst_len) else{return rep::refuse("destination shadow");};
         if src_id.is_some_and(|id|from.id()!=id) || to.id() != dst_id || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
             || from.left(src)<src_len || to.left(dst)<dst_len { return rep::refuse("shadow identity or extent"); }
+        #[cfg(test)]
+        profile.mark(2);
         // Canonical records bind the UM mirror itself, not a root table.
         // Match both real descriptor slots, GPU addresses and exact ranges.
         if src_id.is_none() {
             if !rep::canonical_view(src,src_len,&from){return rep::refuse("source canonical mirror");}
             if !rep::canonical_view(dst,dst_len,&to){return rep::refuse("destination canonical mirror");}
         }
+        #[cfg(test)]
+        profile.mark(3);
         let source = View {resource:&from.buffer,allocation:from.source(),generation:from.id(),
             offset:from.offset(src),bytes:src_len};
         let destination = View {resource:&to.buffer,allocation:to.source(),generation:to.id(),
@@ -276,6 +284,8 @@ impl HostList {
         let Some(host) = host() else { return false; };
         // Root descriptor alignment is independent of the title address.
         if vector.is_some() && (from.gpu(src)|to.gpu(dst))&15!=0{return rep::refuse("vector GPU alignment");}
+        #[cfg(test)]
+        profile.mark(4);
         // Direct root tables already hold both shadows. Canonical binding
         // registered the destination write but did not retain the root views.
         // Acquire the ordinary list-owned leases only after all refusal checks.
@@ -283,12 +293,16 @@ impl HostList {
             from.refresh(self,src,src_len);
             to.refresh(self,dst,dst_len);
         }
+        #[cfg(test)]
+        profile.mark(5);
         // Keep both waits and every admission/lease check. The opt-in
         // enhanced route changes only recording after complete admission.
         #[cfg(test)]
         let doubled=if src_id.is_none() && vector.is_none(){rep::doubling_list(&host.device,&self.list)}else{None};
         unsafe {
             wait_for_all(host,&self.list);
+            #[cfg(test)]
+            profile.mark(6);
             if let Some(kernel)=vector{
                 rep::record_vector(&self.list,kernel,groups,from.gpu(src),to.gpu(dst));
                 #[cfg(test)]
@@ -305,6 +319,8 @@ impl HostList {
             }
             wait_for_all(host,&self.list);
         }
+        #[cfg(test)]
+        profile.mark(7);
         self.changed_something();
         #[cfg(test)]
         rep::STATE_TEST_HITS.set(rep::STATE_TEST_HITS.get()+1);
