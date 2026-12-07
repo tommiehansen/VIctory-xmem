@@ -9576,10 +9576,22 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 // Only depth-read/write and shader-resource states are eligible.
 #[inline]
 fn legal_depth_for(flags:u32,wanted:u32)->u32 {
-    if wanted & !0xf0 !=0 {return legal_for(flags,wanted);}
-    let depth=if flags&2!=0 {0x30}else{0};
-    let read=if flags&8==0 {0xc0}else{0};
-    wanted & (depth|read)
+    // All four legality predicates depend only on the low flag nibble.
+    // Precompute the complete masks; no depth-only branch or generic
+    // fallback, and no truncation of unrelated state bits.
+    const MASKS:[u32;16]={
+        let mut masks=[u32::MAX;16];
+        let mut f=0usize;
+        while f<16 {
+            if f&1==0 {masks[f]&=!0x4;}
+            if f&4==0 {masks[f]&=!0x8;}
+            if f&2==0 {masks[f]&=!0x30;}
+            if f&8!=0 {masks[f]&=!0xc0;}
+            f+=1;
+        }
+        masks
+    };
+    wanted & MASKS[(flags&15) as usize]
 }
 
 #[cfg(test)]
@@ -9589,6 +9601,18 @@ fn dr46_depth_legal_state_exact() {
         for wanted in 0..512 {assert_eq!(legal_depth_for(flags,wanted),legal_for(flags,wanted));}
     }
     println!("DR46_DEPTH_LEGAL 131072 exact");
+    // Every higher flag bit is irrelevant. Every possible state bit is
+    // independently preserved or masked exactly as in the reference.
+    for flags in 0..16u32 {
+        for high in [0,0x10,0x10000,0xfffffff0] {
+            for bit in 0..32 {
+                let state=1u32<<bit;
+                assert_eq!(legal_depth_for(flags|high,state),legal_for(flags|high,state));
+                assert_eq!(legal_depth_for(flags|high,!state),legal_for(flags|high,!state));
+            }
+        }
+    }
+    println!("DR55_DEPTH_MASK 4096 extended exact");
 }
 
 /// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice
