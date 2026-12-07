@@ -6450,16 +6450,17 @@ impl HostList {
         // The native ABI admits at most eight resources. Validate into a
         // bounded stack array; do not allocate an owned key on a cache hit.
         if prepared.is_empty() || prepared.len() > 8 { return None; }
-        let mut keys = [crate::records::NativeRawKey::default(); 8];
+        let mut keys = [std::mem::MaybeUninit::<crate::records::NativeRawKey>::uninit(); 8];
         for (k, p) in keys.iter_mut().zip(prepared) {
             let Some(key) = crate::records::native_raw_key_one(p) else {
                 #[cfg(feature = "diagnostics")]
                 crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),false);
                 return None;
             };
-            *k = key;
+            k.write(key);
         }
-        let key = &keys[..prepared.len()];
+        // SAFETY: the loop initialized exactly prepared.len() entries; the key is Copy.
+        let key = unsafe { std::slice::from_raw_parts(keys.as_ptr().cast::<crate::records::NativeRawKey>(), prepared.len()) };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),true);
         #[cfg(feature = "diagnostics")]
@@ -6487,7 +6488,7 @@ impl HostList {
     pub(crate) fn dev2_prepare_native_raw_legacy(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
-        let key = crate::records::native_raw_key(prepared);
+        let key = crate::records::dev2_native_raw_key_legacy(prepared);
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
         let key = key?;
