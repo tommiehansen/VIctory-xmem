@@ -1,7 +1,7 @@
 name: PR isolated retained root table qualification
 on:
   push:
-    branches: ['prc/dr14-root-uav-slot-proof-20261207']
+    branches: ['prc/dr14-root-graphics-mesh-20261207']
 permissions:
   contents: read
 jobs:
@@ -21,6 +21,21 @@ jobs:
           cargo test --locked --release -p victory-gpu --lib pr_root_table_empty_proof -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_root_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee root.log
           test "$(grep -c 'PR_ROOT_TABLE case=' root.log)" = 80
+          cargo test --locked --release -p victory-gpu --lib pr_root_graphics_mesh_paired -- --nocapture --test-threads=1 2>&1 | tee graphics.log
+          test "$(grep -c 'PR_ROOT_GRAPHICS kind=' graphics.log)" = 160
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_ROOT_GRAPHICS kind=(\w+) case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('graphics.log').read())
+          bad=[]
+          for kind in ('graphics','mesh'):
+              for case in ('warm','mixed','mutation','epoch','null'):
+                  p=[(int(b),int(c)) for k,v,_,b,c in rows if (k,v)==(kind,case)]
+                  assert len(p)==16
+                  pct=statistics.median(100*(c-b)/b for b,c in p)
+                  print(f'PR_ROOT_GRAPHICS_GATE kind={kind} case={case} pct={pct:.4f}')
+                  if pct>0: bad.append((kind,case,pct))
+          assert not bad,bad
+          PY
           cargo test --locked --release -p victory-gpu --lib pr_root_uav_publication_paired -- --ignored --nocapture --test-threads=1 | tee uav.log
           test "$(grep -c 'PR_ROOT_UAV case=' uav.log)" = 96
           python - <<'PY'
