@@ -22090,3 +22090,42 @@ fn exact_native_scale_exponent(input: u8, scale: u16) -> Option<u8> {
     let output = i32::from(input) + exponent - 15;
     (1..=30).contains(&output).then_some(output as u8)
 }
+
+#[cfg(test)]
+#[test]
+fn static_packed_fp16_exponent_oracle() {
+    let widen = |bits: u16| -> f64 {
+        let exponent = i32::from((bits >> 10) & 31);
+        let fraction = u32::from(bits & 1023);
+        let value = if exponent == 0 { f64::from(fraction) * 2f64.powi(-24) }
+            else if exponent == 31 { if fraction == 0 { f64::INFINITY } else { f64::NAN } }
+            else { f64::from(1024 + fraction) * 2f64.powi(exponent - 25) };
+        if bits & 0x8000 != 0 { -value } else { value }
+    };
+    let mut admitted = 0u64;
+    let mut rejected = 0u64;
+    for scale_exponent in 1u16..=30 {
+        for scale_sign in [0u16, 0x8000] {
+            let scale = scale_sign | (scale_exponent << 10);
+            for bits in 0u16..=u16::MAX {
+                let input_exp = ((bits >> 10) & 31) as u8;
+                let output_exp = i32::from(input_exp) + i32::from(scale_exponent) - 15;
+                let expected = (1..=30).contains(&input_exp) && (1..=30).contains(&output_exp);
+                let proof = exact_native_scale_exponent(input_exp, scale);
+                assert_eq!(proof.is_some(), expected);
+                if let Some(exp) = proof {
+                    let result = ((bits ^ scale_sign) & 0x83ff) | (u16::from(exp) << 10);
+                    assert_eq!(widen(result).to_bits(), (widen(bits) * widen(scale)).to_bits());
+                    admitted += 1;
+                } else { rejected += 1; }
+            }
+        }
+    }
+    for input in 0..=31 {
+        for scale in [0, 1, 0x8000, 0x7c00, 0xfc00, 0x7e00, 0x3c01] {
+            assert!(exact_native_scale_exponent(input, scale).is_none());
+        }
+    }
+    assert_eq!(admitted + rejected, 60 * 65536);
+    println!("STATIC_FP16_ORACLE admitted={admitted} rejected={rejected}");
+}

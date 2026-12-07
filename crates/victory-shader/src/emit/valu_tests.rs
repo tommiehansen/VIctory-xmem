@@ -2879,3 +2879,69 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+#[test]
+fn static_packed_fp16_exact_and_fallback() {
+    // Force both exponents to 15 while leaving arbitrary signs/mantissas.
+    let prefix = [vop2(0x1b, 1, 255, 1), 0x83ff_83ff,
+                  vop2(0x1c, 1, 255, 1), 0x3c00_3c00];
+    // Broadcast the inline scale's low half; preserve independent input lanes.
+    let scale = |src: u32, literal: u32| [0xcc104000, (0x12020501 & !0x3ffff) | (src << 9) | literal];
+    let mut body = prefix.to_vec();
+    body.extend(scale(257, 244)); // *2
+    body.extend(scale(256, 240)); // *0.5
+    let build = |body: &[u32], enabled, capable| {
+        let old = super::TEST_NATIVE_FP16.replace(Some(enabled));
+        let cap = super::TEST_NATIVE_FP16_CAPABLE.replace(Some(capable));
+        let rdna = lower::TEST_RDNA.replace(Some(1));
+        let shader = build_valu_cs(body);
+        lower::TEST_RDNA.set(rdna);
+        super::TEST_NATIVE_FP16_CAPABLE.set(cap);
+        super::TEST_NATIVE_FP16.set(old);
+        shader
+    };
+    let base = build(&body, false, true);
+    let native = build(&body, true, true);
+    assert_ne!(base.dxil, native.dxil, "proven exact native scale must activate");
+    assert_eq!(base.dxil, build(&body, true, false).dxil);
+    let mut cases = Vec::new();
+    for lo in [0, 1, 511, 512, 1023, 0x8000, 0x8001, 0x81ff, 0x83ff] {
+        for hi in [0, 1, 1023, 0x8000, 0x83ff] {
+            cases.push([lo | (hi << 16), 0, 0, 0]);
+        }
+    }
+    for (arm, shader) in [&base, &native].into_iter().enumerate() {
+        let mut executed = 0;
+        run_cases_on(shader, &cases, &[("warp", true)], |_, _, input, got| {
+            assert_eq!(got, (input[0] & 0x83ff_83ff) | 0x3c00_3c00);
+            executed += 1;
+        });
+        assert_eq!(executed, cases.len(), "missing actual WARP execution");
+        if let Some(dir) = std::env::var_os("VICTORY_FP16_EXPORT") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("static-scale-chain-{arm}.dxil")), &shader.dxil).unwrap();
+        }
+        println!("STATIC_FP16_EXACT arm={arm} cases={executed}");
+    }
+
+    // Unknown, exceptional, overflowing, and non-power-of-two inputs must
+    // use exactly the original shader, not a numerically weaker fallback.
+    let unknown = scale(257, 244).to_vec();
+    let add = vec![0xcc0f4000, 0x1a020501];
+    let arbitrary = vec![0xcc104000, 0x1a020501];
+    let mut overflow = prefix.to_vec();
+    overflow[3] = 0x7800_7800;
+    overflow.extend(scale(257, 244));
+    let mut subnormal = prefix.to_vec();
+    subnormal[3] = 0;
+    subnormal.extend(scale(257, 244));
+    let mut nonpower = prefix.to_vec();
+    nonpower.extend([0xcc104000, (0x12020501 & !0x3ffff) | (257 << 9) | 255, 0x3c01]);
+    for (name, body) in [("unknown", unknown), ("add", add), ("arbitrary", arbitrary),
+        ("overflow", overflow), ("subnormal", subnormal), ("nonpower", nonpower)] {
+        assert_eq!(build(&body, false, true).dxil, build(&body, true, true).dxil,
+            "{name}: unproved shader must be byte-identical");
+        println!("STATIC_FP16_FALLBACK name={name}");
+    }
+}

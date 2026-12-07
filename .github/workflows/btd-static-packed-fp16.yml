@@ -1,0 +1,30 @@
+name: BTD static packed FP16 validation
+on:
+  push:
+    branches: ['btd/dr18-fp16-static-proof-20261207']
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked --release -p victory-shader --lib static_packed_fp16_exponent_oracle -- --nocapture
+      - name: Exact production translation and WARP execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_FP16_EXPORT="$(cygpath -w "$PWD/fp16-export")"
+          cargo test --locked --release -p victory-shader --lib static_packed_fp16_exact_and_fallback -- --nocapture --test-threads=1 2>&1 | tee fp16.log
+          test "$(grep -c 'STATIC_FP16_EXACT arm=' fp16.log)" = 2
+          test "$(grep -c 'STATIC_FP16_FALLBACK name=' fp16.log)" = 6
+          test -s fp16-export/static-scale-chain-0.dxil
+          test -s fp16-export/static-scale-chain-1.dxil
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: static-fp16-validation
+          path: |
+            fp16-export/
+            fp16.log
