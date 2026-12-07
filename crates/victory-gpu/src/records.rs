@@ -526,6 +526,15 @@ pub(crate) struct NativeRawPrepared {
     len: u32,
 }
 
+impl NativeRawPrepared {
+    // The original record and resource identity are retained in the key.
+    // Zero length is otherwise rejected by the snapshot, so it uniquely
+    // names a null raw descriptor rather than the original view.
+    pub(crate) fn require_minimum(&mut self, minimum: u32) {
+        if self.len < minimum { self.len = 0; }
+    }
+}
+
 fn read_native_record(handle: u64) -> Option<[u32; 8]> {
     let mut bytes = [0u8; 32];
     crate::host::read_into(handle as *const u8, &mut bytes).then(||
@@ -568,7 +577,11 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
     #[cfg(feature = "diagnostics")]
     let started = native_profile_start();
     for (i,p) in prepared.iter().enumerate() {
-        heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
+        if p.len == 0 {
+            heap.null_raw_at(slot+i as u32);
+        } else {
+            heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
+        }
     }
     let lease = NativeRawLease { heap, slot, count,
         _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() };
