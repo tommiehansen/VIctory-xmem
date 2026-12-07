@@ -208,6 +208,15 @@ pub(crate) struct Captured {
     pub(crate) replenish: bool,
 }
 
+// Only outstanding large captures are tracked. They already own a
+// position in pending, and do not form another ownership registry.
+#[cfg(windows)]
+struct UnlockedEvent {
+    span:Span,
+    revision:u64,
+    ready:std::sync::Arc<std::sync::OnceLock<bool>>,
+}
+
 #[derive(Default)]
 pub(crate) struct Graphics {
     // Successful XMem reservations/commits with the reference's flags.
@@ -225,6 +234,8 @@ pub(crate) struct Graphics {
     pending: VecDeque<Capture>,
     #[cfg(windows)]
     staging: Option<crate::host::send::EventStaging>,
+    #[cfg(windows)]
+    unlocked:Vec<UnlockedEvent>,
     admission_revision:u64,
     submitted_revision:u64,
     pending_bytes: usize,
@@ -502,21 +513,85 @@ impl Graphics {
         self.capture(span,read)
     }
 
+    // LARP #1309: a waiter holds the registry lock, so a new reservation
+    // cannot cross its boundary. Completion itself never takes that lock.
+    // Wait only for overlapping announcements or revisions the consumer
+    // actually drains; a later disjoint producer cannot delay an old cut.
     #[cfg(windows)]
-    pub(crate) fn announced_staged(&mut self,span:Span,arena:Option<crate::host::send::EventStaging>,read:impl FnMut(usize,&mut[u8])->bool)->bool {
+    fn wait_unlocked(&mut self,span:Option<Span>,through:Option<u64>)->bool {
+        if self.unlocked.is_empty(){return !self.poisoned;}
+        let mut ok=true;
+        self.unlocked.retain(|event|{
+            let wait=span.is_some_and(|s|s.overlaps(event.span)) ||
+                through.is_some_and(|r|event.revision<=r);
+            let ready=if wait{Some(*event.ready.wait())}else{event.ready.get().copied()};
+            match ready {
+                Some(done)=>{ok &= done;false},
+                None=>true,
+            }
+        });
+        if !ok{self.poisoned=true;}
+        !self.poisoned
+    }
+
+    // Large, completely CPU-owned spans may copy into their reserved WC
+    // range with the registry unlocked. Initial, small, clipped, diagnostic,
+    // or capacity-limited captures keep the original synchronous path.
+    // The title producer must keep its announced bytes stable until this
+    // callback returns, as for the original event-time capture.
+    #[cfg(windows)]
+    fn reserve_unlocked(&mut self,span:Span,dedicated:Option<&mut crate::host::send::EventStaging>)
+        ->Option<crate::host::send::DeferredEventCopy>{
+        const MIN_UNLOCKED:usize=64<<10;
+        let proof=self.proof.as_ref()?;
+        let n=span.len();
+        if self.poisoned || self.model.is_some() || n<MIN_UNLOCKED || !proof.span.contains(span){
+            return None;
+        }
+        let offset=span.start()-proof.span.start();
+        if intersection(&proof.excluded,offset,offset+n).is_some() ||
+            self.pending_bytes.checked_add(n).is_none_or(|v|v>MAX_PENDING) ||
+            self.pending.len()>=MAX_EVENTS || self.pending.try_reserve(1).is_err() ||
+            self.unlocked.try_reserve(1).is_err(){return None;}
+        let idle=self.pending.is_empty();
+        let arena=dedicated.or(self.staging.as_mut())?;
+        if idle{arena.rewind_if_idle();}
+        let (staged,copy)=arena.reserve_deferred(span.start(),n)?;
+        // Fix the original event revision before exposing the unfinished
+        // copy. Later overlapping events cannot overtake its capture.
+        self.changed();
+        self.statements=self.statements.saturating_add(1);
+        self.announced_bytes=self.announced_bytes.saturating_add(n as u64);
+        self.pending.push_back(Capture{revision:self.revision,initial_full:false,offset,
+            payload:Payload::Staged(staged)});
+        self.pending_bytes+=n;
+        self.unlocked.push(UnlockedEvent{span,revision:self.revision,ready:copy.completion()});
+        Some(copy)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn announced_staged(&mut self,span:Span,mut arena:Option<crate::host::send::EventStaging>,read:impl FnMut(usize,&mut[u8])->bool)
+        ->Option<crate::host::send::DeferredEventCopy>{
+        if !self.wait_unlocked(Some(span),None){return None;}
+        if let Some(copy)=self.reserve_unlocked(span,arena.as_mut()){return Some(copy);}
         // A dedicated upload was made with the registry unlocked. Recheck
         // current admission, then capture at this announcement boundary.
-        if self.proof.is_none() || self.model.is_some() || arena.is_none(){return self.announced(span,read);}
+        if self.proof.is_none() || self.model.is_some() || arena.is_none(){
+            self.announced(span,read);
+            return None;
+        }
         let regular=std::mem::replace(&mut self.staging,arena);
-        let result=self.announced(span,read);
+        self.announced(span,read);
         self.staging=regular;
-        result
+        None
     }
 
     fn capture(&mut self,span:Span,read:impl FnMut(usize,&mut[u8])->bool)->bool{self.capture_impl(span,false,read)}
 
     fn capture_impl(&mut self, span: Span, initial_full:bool, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
         if self.poisoned { return false; }
+        #[cfg(windows)]
+        if !self.wait_unlocked(Some(span),None){return false;}
         let Some(proof)=&self.proof else { return true; };
         let base=proof.span.start();
         let from=span.start().max(base);
@@ -602,6 +677,9 @@ impl Graphics {
         if target<self.admission_revision || target<self.submitted_revision || target>self.revision {
             return Err(());
         }
+        // A consumer cannot detach a partially written staging slice.
+        #[cfg(windows)]
+        if !self.wait_unlocked(None,Some(target)){return Err(());}
         // A clean submission does not allocate or clone ownership exclusions.
         if self.pending.front().is_none_or(|w|w.revision>target) {
             self.submitted_revision=target;
