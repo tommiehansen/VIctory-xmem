@@ -922,17 +922,6 @@ impl EventStaging {
 
     // Ok(None) means no room: use the existing immutable CPU capture.
     // Err means incomplete read: poison the proof, never publish bytes.
-    // The CPU queue record is exclusive and unpublished. Use precisely
-    // the same fault-safe source read and whole-range kernel fallback as
-    // mapped staging, without reserving or retaining another GPU slice.
-    pub(crate) fn capture_inline(&self,src:usize,bytes:&mut[u8])->bool{
-        if bytes.is_empty() || bytes.len()>64{return false;}
-        if !read_event_bytes(self.direct_read,src,bytes.as_mut_ptr() as usize,bytes.len()){return false;}
-        #[cfg(test)]
-        INLINE_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
-        true
-    }
-
     pub(crate) fn capture(&mut self,src:usize,len:usize)->Result<Option<StagedCapture>,()> {
         self.capture_padded(src,len,len)
     }
@@ -967,12 +956,6 @@ pub(super) static DIRECT_CAPTURE_BYTES:std::sync::atomic::AtomicU64=std::sync::a
 
 #[cfg(test)]
 pub(super) static STAGED_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(test)]
-pub(super) static INLINE_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(test)]
-pub(super) static PACKED_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static PARALLEL_SNAPSHOT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
@@ -1048,10 +1031,7 @@ impl MappedUpload {
             }
         }
         #[cfg(test)]
-        {
-            STAGED_BYTES.fetch_add(runs.iter().filter(|r|r.source.is_some()).map(|r|r.len as u64).sum(),Ordering::Relaxed);
-            PACKED_EVENT_BYTES.fetch_add(runs.iter().filter(|r|r.source.is_none()).map(|r|r.len as u64).sum(),Ordering::Relaxed);
-        }
+        STAGED_BYTES.fetch_add(runs.iter().filter(|r|r.source.is_some()).map(|r|r.len as u64).sum(),Ordering::Relaxed);
         // Count/stage the individual exact slices before joining. The
         // merged command still holds the same source arena through its fence.
         runs.dedup_by(|next,prior|{
@@ -1343,8 +1323,6 @@ impl EventUpload {
             }else{false}
         });
         let ranges=runs.len() as u64;
-        #[cfg(test)]
-        PACKED_EVENT_BYTES.fetch_add(logical,Ordering::Relaxed);
         STATS[0].fetch_add(logical,Ordering::Relaxed);
         STATS[1].fetch_add(ranges,Ordering::Relaxed);
         STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
@@ -1430,15 +1408,9 @@ fn dr15_event_upload_warp_exact() {
     // A cross-page partial read must not publish or advance the arena.
     assert!(arena.capture(hole as usize,8192).is_err());
     assert_eq!(arena.used,before);
-    let mut tiny=[0u8;64];
-    let inline_before=INLINE_EVENT_BYTES.load(Ordering::Relaxed);
-    assert!(!arena.capture_inline(hole as usize+4096-32,&mut tiny));
-    assert_eq!(INLINE_EVENT_BYTES.load(Ordering::Relaxed),inline_before);
-    assert_eq!(arena.used,before,"failed inline capture must not reserve a GPU slice");
-    assert!(arena.capture_inline(hole as usize,&mut tiny));
-    assert_eq!(tiny,[0x71;64]);
-    assert_eq!(INLINE_EVENT_BYTES.load(Ordering::Relaxed)-inline_before,64);
-    assert_eq!(arena.used,before,"successful inline capture needs no GPU slice");
+    // A tiny cross-page capture must also fail without publishing a slice.
+    assert!(arena.capture(hole as usize+4096-32,64).is_err());
+    assert_eq!(arena.used,before);
     let direct_before=DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed);
     let exact=arena.capture(hole as usize,4096).unwrap().unwrap();
     assert_eq!(DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed)-direct_before,4096);
