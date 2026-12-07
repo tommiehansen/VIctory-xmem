@@ -5432,6 +5432,13 @@ impl HostList {
     /// The DSV has one depth backing and its optional twin. Resolve once,
     /// retain that exact pair, and reuse the copy for its state transition.
     pub(crate) fn bind_depth_target(&self, resource: crate::object::This, wanted: u32, write: bool) {
+        // A twin is only created for immutable depth+unordered flags.
+        // Ordinary DSVs keep the original transition path, with no
+        // redundant twin lookup or pair cloning.
+        if !crate::resource::depth_and_unordered(resource) {
+            crate::list::ensure_state(self, resource, wanted);
+            return;
+        }
         let Some((depth, twin)) = crate::resource::depth_pair(resource) else { return; };
         if let Some(twin) = &twin {
             self.twin_use_pair(&depth, twin, false, write);

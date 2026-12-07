@@ -1717,6 +1717,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                 }
                 println!("DR26_HIDDEN_BINDLESS_READ 4096 exact");
             };
+            let profile=std::cell::Cell::new(false);
+            let phases=std::cell::Cell::new([0u128;4]);
             let run=|legacy:bool,split:bool,mode:&str| {
                 if mode=="uav" {
                     let (root,pso,heap)=uav.as_ref().unwrap();
@@ -1736,6 +1738,9 @@ void main(uint3 id : SV_DispatchThreadID) {
                 let before=count_copies();
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
+                let mut stamp=profile.get().then(std::time::Instant::now);
+                let mut times=[0u128;4];
+                if let Some(t)=stamp { times[0]=t.duration_since(began).as_nanos(); }
                 let mut state=crate::draw::State::default();
                 if mode=="replay" {
                     let first=host.new_list().unwrap();
@@ -1746,6 +1751,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                     state.set_targets(&list,&[],handle);
                 }
                 state.settle_draw_targets(&list);
+                if let Some(t)=stamp {
+                    let now=std::time::Instant::now();
+                    times[1]=now.duration_since(t).as_nanos();
+                    stamp=Some(now);
+                }
                 unsafe {
                     list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
                     list.list.OMSetRenderTargets(1,Some(&rtv),false,Some(&dsv));
@@ -1777,6 +1787,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                         list.settle(&t.colour,8);
                     }
                 };
+                if let Some(t)=stamp {
+                    let now=std::time::Instant::now();
+                    times[2]=now.duration_since(t).as_nanos();
+                    stamp=Some(now);
+                }
                 if split {
                     list.close();
                     host.execute(&[&list]);
@@ -1790,6 +1805,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                     host.execute(&[&list]);
                 }
                 let elapsed=began.elapsed().as_nanos();
+                if let Some(t)=stamp {
+                    times[3]=t.elapsed().as_nanos();
+                    let previous=phases.get();
+                    phases.set(std::array::from_fn(|i|previous[i]+times[i]));
+                }
                 assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
                 let mut ptr=std::ptr::null_mut();
                 unsafe {
@@ -1856,6 +1876,21 @@ void main(uint3 id : SV_DispatchThreadID) {
                         }
                         println!("DR26_TWIN_SETTLE format={format} flags={flags} twin={twin_expected} legacy={legacy} total_ns={elapsed}");
                     }
+                    initialize();
+                }
+                // Profile separate paired blocks, never time instrumentation
+                // inside the original strict full-path gates.
+                if !readonly || !twin_expected {
+                    profile.set(true);
+                    for pair in 0..4 {
+                        for legacy in if pair%2==0 {[true,false]}else{[false,true]} {
+                            phases.set([0;4]);
+                            let _=measure(legacy);
+                            let [create,bind,record,submit]=phases.get();
+                            println!("DR29_PHASE format={format} flags={flags} twin={twin_expected} split={split} pair={pair} legacy={legacy} create_ns={create} bind_ns={bind} record_ns={record} submit_ns={submit}");
+                        }
+                    }
+                    profile.set(false);
                     initialize();
                 }
                 let mut deltas=Vec::new();
