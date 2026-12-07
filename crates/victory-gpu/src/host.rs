@@ -6122,6 +6122,12 @@ impl HostList {
             .push((buffer, dst as usize, [row, rows, pitch]));
     }
 
+    pub(crate) fn guest_query_uncertain(&self) {
+        if let Some(state)=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
+            state.uncertain(self);
+        }
+    }
+
     pub(crate) fn guest_query_mark(&self,id:u64,count:u32,index:u32,begin:bool) {
         let mut state=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner());
         state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
