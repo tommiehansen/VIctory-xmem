@@ -6726,7 +6726,7 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
             for (off,biased,missing_src,missing_dst) in [
                 (0,true,false,false),(4,true,false,false),(12,true,false,false),
                 (256,false,false,false),(4,false,false,false),(12,false,false,false),
-                (16,true,true,false),(16,true,false,true),(len-16,true,false,false)
+                (16,true,true,false),(16,true,false,true),(2,false,false,false),(len-16,true,false,false)
             ] {
                 let list=host.new_list().unwrap();
                 let mut state=State::default();
@@ -6741,19 +6741,33 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                     }
                 }
                 let _ = crate::descriptor::host::dr17_take_null_views();
+                crate::descriptor::host::dr17_begin_raw_views();
                 let constants=bind(&mut state,&list,(!missing_src).then_some(sa+off),
                     (!missing_dst).then_some(da+off),biased);
-                let null_srv=missing_src || (!biased && (bias+off)%16!=0);
+                let offset=bias+off;
+                let null_srv=missing_src || (!biased && offset%crate::descriptor::host::RAW_ALIGN!=0);
                 let null_slots=crate::descriptor::host::dr17_take_null_views();
                 let expected_srv=null_srv.then(||state.root_srv_slots.values().next().unwrap().0);
                 let expected_uav=missing_dst.then(||state.root_uav_slots.values().next().unwrap().0);
                 assert_eq!(null_slots,(expected_srv,expected_uav));
-                // The original null-SRV dispatch invalidates WARP's device.
-                // Verify actual null descriptor publication, not opaque handle bytes.
-                if null_srv || missing_dst {
+                let raw_views=crate::descriptor::host::dr17_take_raw_views();
+                let expected_raw_srv=(!null_srv).then(||{
+                    let align_bias=if biased {offset&15}else{0};
+                    (state.root_srv_slots.values().next().unwrap().0,offset-align_bias,len-off+align_bias)
+                });
+                let expected_raw_uav=(!missing_dst).then(||{
+                    let align_bias=offset&15;
+                    (state.root_uav_slots.values().next().unwrap().0,offset-align_bias,len-off+align_bias)
+                });
+                assert_eq!(raw_views,[expected_raw_srv,expected_raw_uav]);
+                // XMEM accepts four-byte unbiassed raw views, but WARP
+                // invalidates its device on dispatch through those not 16-aligned.
+                // Preserve and test that exact creation path without dispatch.
+                let warp_unaligned=!biased && offset%16!=0;
+                if null_srv || missing_dst || warp_unaligned {
                     unsafe { list.list.Close().unwrap(); }
                     fallback_cases+=1;
-                    println!("DR17_ROOT_FALLBACK exact null publication placed={placed} candidate={candidate} offset={off}");
+                    println!("DR17_ROOT_FALLBACK exact descriptor publication placed={placed} candidate={candidate} offset={off} null_srv={null_srv} null_uav={missing_dst} warp_unaligned={warp_unaligned}");
                     continue;
                 }
                 unsafe {
@@ -6819,6 +6833,6 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
         assert!(device.GetDeviceRemovedReason().is_ok());
     }
     assert_eq!(oracle_cases,20);
-    assert_eq!(fallback_cases,16);
+    assert_eq!(fallback_cases,20);
     println!("DR17_ROOT_EXACT cases={oracle_cases} fallback={fallback_cases}");
 }
