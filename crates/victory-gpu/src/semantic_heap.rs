@@ -163,25 +163,96 @@ impl std::ops::Deref for CaptureBytes {
 #[derive(Clone,Copy)]
 struct SnapshotLine([u8;64]);
 
-#[derive(Clone,Debug,Default)]
+#[derive(Default)]
 struct SnapshotBytes {
     lines:Vec<std::mem::MaybeUninit<SnapshotLine>>,
     len:usize,
+    // Optional explicit WRITE_BACK mapping is also the immutable GPU
+    // copy source. It never uses the ordinary write-combined upload pool.
+    #[cfg(windows)]
+    mapped:Option<crate::host::send::StagedCapture>,
+}
+
+impl Clone for SnapshotBytes{
+    fn clone(&self)->Self{
+        // A historical reader may still own the mapping. Clones are
+        // independent ordinary CPU storage, never writable mapped aliases.
+        let mut bytes=Self::new();
+        bytes.extend_from_slice(self.as_slice());
+        bytes
+    }
+}
+impl std::fmt::Debug for SnapshotBytes{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("SnapshotBytes").field("len",&self.len).field("capacity",&self.capacity()).finish()
+    }
 }
 
 impl SnapshotBytes {
     fn new()->Self{Self::default()}
     fn len(&self)->usize{self.len}
-    fn capacity(&self)->usize{self.lines.capacity()*64}
+    fn capacity(&self)->usize{
+        #[cfg(windows)]
+        if let Some(mapped)=&self.mapped{return mapped.len();}
+        self.lines.capacity()*64
+    }
     fn is_empty(&self)->bool{self.len==0}
+
+    #[cfg(windows)]
+    fn mapped(len:usize)->Option<Self>{
+        Some(Self{lines:Vec::new(),len:0,mapped:Some(crate::host::send::cached_snapshot(len)?)})
+    }
+    #[cfg(windows)]
+    fn is_mapped(&self)->bool{self.mapped.is_some()}
+    #[cfg(windows)]
+    fn writable(&self)->bool{self.mapped.as_ref().is_none_or(|m|m.cached_unique())}
+    #[cfg(windows)]
+    fn demote(&mut self,need:usize)->Result<(),std::collections::TryReserveError>{
+        let mut bytes=Self::new();
+        bytes.try_reserve_exact(need.max(self.len))?;
+        bytes.extend_from_slice(self.as_slice());
+        *self=bytes;
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn mapped_source(&self,from:usize,to:usize)->Option<crate::host::send::StagedCapture>{
+        if to>self.len{return None;}
+        self.mapped.as_ref()?.cached_slice(from,to)
+    }
+
+    fn ptr(&self)->*const u8{
+        #[cfg(windows)]
+        if let Some(mapped)=&self.mapped{return mapped.cached_ptr();}
+        self.lines.as_ptr().cast()
+    }
+    fn mut_ptr(&mut self)->*mut u8{
+        #[cfg(windows)]
+        if let Some(mapped)=&self.mapped{
+            assert!(mapped.cached_unique(),"cached snapshot still has a GPU reader");
+            return mapped.cached_ptr();
+        }
+        self.lines.as_mut_ptr().cast()
+    }
+
     fn try_reserve_exact(&mut self,additional:usize)->Result<(),std::collections::TryReserveError>{
-        let need=self.len.saturating_add(additional).div_ceil(64);
+        let bytes=self.len.saturating_add(additional);
+        #[cfg(windows)]
+        if self.mapped.is_some(){
+            if bytes<=self.capacity() && self.writable(){return Ok(());}
+            return self.demote(bytes);
+        }
+        let need=bytes.div_ceil(64);
         self.lines.try_reserve_exact(need.saturating_sub(self.lines.len()))
     }
 
     // Only the logical byte prefix is initialized; padding is never
     // exposed, compared, uploaded or counted as a logical write.
     fn storage_len(&mut self,len:usize){
+        #[cfg(windows)]
+        if self.mapped.is_some(){
+            if len<=self.capacity() && self.writable(){return;}
+            self.demote(len).expect("snapshot storage allocation");
+        }
         let need=len.div_ceil(64);
         if need>self.lines.len(){
             self.lines.reserve_exact(need-self.lines.len());
@@ -195,7 +266,7 @@ impl SnapshotBytes {
     fn resize(&mut self,len:usize,value:u8){
         self.storage_len(len);
         if len>self.len{
-            unsafe{self.lines.as_mut_ptr().cast::<u8>().add(self.len).write_bytes(value,len-self.len);}
+            unsafe{self.mut_ptr().add(self.len).write_bytes(value,len-self.len);}
         }
         self.len=len;
     }
@@ -209,7 +280,7 @@ impl SnapshotBytes {
         if self.try_reserve_exact(len.saturating_sub(self.len)).is_err(){return false;}
         self.len=0;
         self.storage_len(len);
-        if !write(self.lines.as_mut_ptr().cast(),len){return false;}
+        if !write(self.mut_ptr(),len){return false;}
         self.len=len;
         true
     }
@@ -221,13 +292,13 @@ impl SnapshotBytes {
         self.storage_len(len);
         // SAFETY: source cannot alias a mutable snapshot. All appended
         // bytes fit in the reserved, correctly aligned allocation.
-        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),self.lines.as_mut_ptr().cast::<u8>().add(self.len),bytes.len());}
+        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),self.mut_ptr().add(self.len),bytes.len());}
         self.len=len;
     }
 
     fn as_slice(&self)->&[u8]{
         // SAFETY: every byte in the logical prefix is initialized.
-        unsafe{std::slice::from_raw_parts(self.lines.as_ptr().cast(),self.len)}
+        unsafe{std::slice::from_raw_parts(self.ptr(),self.len)}
     }
 
     #[cfg(test)]
@@ -243,7 +314,8 @@ impl std::ops::Deref for SnapshotBytes{
 impl std::ops::DerefMut for SnapshotBytes{
     fn deref_mut(&mut self)->&mut[u8]{
         // SAFETY: exclusive borrow and initialized logical prefix.
-        unsafe{std::slice::from_raw_parts_mut(self.lines.as_mut_ptr().cast(),self.len)}
+        self.storage_len(self.len);
+        unsafe{std::slice::from_raw_parts_mut(self.mut_ptr(),self.len)}
     }
 }
 
@@ -299,6 +371,8 @@ impl Capture {
     fn retained_bytes(&self)->usize{
         match &self.payload{
             Payload::Shared{bytes,..}=>bytes.capacity(),
+            #[cfg(windows)]
+            Payload::Staged(s)=>s.retained_bytes(),
             _=>self.len(),
         }
     }
@@ -406,6 +480,8 @@ pub(crate) struct DedupTicket {
     cached_revision:Option<u64>,
     scratch:SnapshotBytes,
     detached:bool,
+    #[cfg(windows)]
+    mapped_candidate:bool,
 }
 
 pub(crate) struct DedupCapture {
@@ -479,6 +555,14 @@ impl DedupTicket {
             // kernel/direct fallback, never publish a partial compact delta.
         }
         let mut bytes=std::mem::take(&mut self.scratch);
+        #[cfg(windows)]
+        if _native && self.last.is_none() && self.mapped_candidate
+            && bytes.capacity()<self.span.len(){
+            // Cold first capture only. Allocation and capability check
+            // are outside the registry; the original CPU path remains
+            // the fallback on unsupported/budget-limited devices.
+            if let Some(mapped)=SnapshotBytes::mapped(self.span.len()){bytes=mapped;}
+        }
         #[cfg(windows)]
         if _native && self.last.is_none() && bytes.len()<self.span.len() && crate::safecopy::on(){
             let len=self.span.len();
@@ -977,6 +1061,9 @@ impl Graphics {
     }
 
     fn recycle_dedup_scratch(&mut self,bytes:SnapshotBytes){
+        // The existing CPU spare pool never keeps GPU-visible mappings.
+        #[cfg(windows)]
+        if bytes.is_mapped(){return;}
         let size=bytes.capacity();
         if size==0 || size>DEDUP_MAX{return;}
         let [a,b]=self.dedup_scratch.each_ref().map(SnapshotBytes::capacity);
@@ -1010,7 +1097,8 @@ impl Graphics {
         let cached_revision=entry.map(|entry|entry.revision);
         let epoch=proof.epoch;
         let scratch=self.take_dedup_scratch(span.len());
-        Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false})
+        Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false,
+            #[cfg(windows)] mapped_candidate:self.staging.is_some()})
     }
 
     #[cfg(any(windows,test))]
@@ -1020,6 +1108,13 @@ impl Graphics {
         // detachment. Keep an exact Arc identity marker at the same revision.
         let Some(last)=ticket.last.take()else{return ticket;};
         if Arc::strong_count(&last)!=2{
+            ticket.last=Some(last);
+            return ticket;
+        }
+        #[cfg(windows)]
+        if !last.writable(){
+            // A GPU source lease can outlive the snapshot's CPU Arc.
+            // Never mutate it until the real consumer fence retires it.
             ticket.last=Some(last);
             return ticket;
         }
@@ -1081,9 +1176,16 @@ impl Graphics {
         debug_assert!(!compact || (sparse && total==bytes.len()));
         // Only a fully materialized, dense, single-run capture is shared.
         // Sparse deltas retain their compact staged/CPU payload path.
-        let share=ticket.last.is_some() && !sparse && runs.len()==1 && total>=bytes.len()/2
+        #[cfg(windows)]
+        let direct=!compact && !sparse && runs.len()==1 && total>=bytes.len()/2
+            && bytes.is_mapped() && bytes.capacity()<=DEDUP_MAX;
+        #[cfg(not(windows))]
+        let direct=false;
+        let share=!direct && ticket.last.is_some() && !sparse && runs.len()==1 && total>=bytes.len()/2
             && bytes.capacity()<=DEDUP_MAX;
-        let retained=if share{bytes.capacity()}else{total};
+        // A mapped source retains its whole allocation just like a
+        // shared CPU snapshot. Charge the real capacity on partial drains.
+        let retained=if direct || share{bytes.capacity()}else{total};
         if self.pending_bytes.checked_add(retained).is_none_or(|v|v>MAX_PENDING) ||
             self.pending.len().checked_add(runs.len()).is_none_or(|v|v>MAX_EVENTS) ||
             self.pending.try_reserve(runs.len()).is_err(){return false;}
@@ -1122,7 +1224,7 @@ impl Graphics {
             return true;
         }
         #[cfg(windows)]
-        if self.pending.is_empty(){
+        if !direct && self.pending.is_empty(){
             if let Some(arena)=&mut self.staging{arena.rewind_if_idle();}
         }
         let mut compact_at=0;
@@ -1134,7 +1236,12 @@ impl Graphics {
                 slice
             }else{&bytes[from..to]};
             #[cfg(windows)]
-            let staged=self.staging.as_mut().and_then(|arena|arena.capture_snapshot(payload_bytes));
+            let staged=if direct{
+                let source=bytes.mapped_source(from,to).expect("validated cached snapshot slice");
+                #[cfg(test)]
+                crate::host::send::CACHED_SNAPSHOT_BYTES.fetch_add((to-from) as u64,std::sync::atomic::Ordering::Relaxed);
+                Some(source)
+            }else{self.staging.as_mut().and_then(|arena|arena.capture_snapshot(payload_bytes))};
             // Charge the exact retained payload, not the entire snapshot.
             let cpu=||{
                 let mut payload=CaptureBytes::new(to-from)?;
@@ -1149,7 +1256,7 @@ impl Graphics {
             self.pending.push_back(Capture{revision:self.revision,initial_full:false,
                 offset:ticket.span.start()-base+from,payload});
         }
-        self.pending_bytes+=total;
+        self.pending_bytes+=retained;
         if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
         if sparse{
             // The old entry was removed above. Reuse its allocation only
