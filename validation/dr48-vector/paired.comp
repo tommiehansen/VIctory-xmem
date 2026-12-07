@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uvec4 src[]; };
+layout(set=0,binding=1,std430) writeonly buffer Target { uvec4 dst[]; };
+layout(push_constant) uniform Params { uint count; uint period; uint value; } p;
+void main(){
+	uint j=gl_GlobalInvocationID.x&255u;
+	uint at=(gl_GlobalInvocationID.x>>8)*512u+j;
+	uint vectors=p.count/4u;
+	if(at>=vectors) return;
+	uvec4 value=src[j];
+	dst[2u+at]=value;
+	if(at+256u<vectors) dst[2u+at+256u]=value;
+}
