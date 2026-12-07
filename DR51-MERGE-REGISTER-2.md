@@ -4,7 +4,7 @@ All author-owned open upstream PRs, base `a174cc1428e91980f7753230343dc8c157fcdc
 |PR|State|Merge|Group|Head SHA|
 |--:|--|--|--|--|
 |697|Ready|C|descriptor-ABI|fe2d41ab89d52cd09f1fc3073b53e54583d0b67a|
-|703|Ready|C|texture-memory|a604e846fc9e4c232b941a5c08ff2dcdaed51f76|
+|703|Ready|M|texture-memory|60def30d248898f3c98131cbf3533eaa5612836a|
 |704|Ready|C|descriptor-ABI|df75766a732b8ae0e0e8e695b585aad8235be7a7|
 |705|Ready|C|descriptor-ABI|0f9d2f80211cdb0688b2a95c18320a1e486e67dd|
 |707|Ready|C|descriptor-ABI|f68cad7680e4edb6e9e6242d5b7f88e2a341e932|
@@ -13,8 +13,8 @@ All author-owned open upstream PRs, base `a174cc1428e91980f7753230343dc8c157fcdc
 |712|Ready|C|descriptor-ABI|06b988d67d95523c2f99cf27e848e479e71555cb|
 |713|Ready|C|HWRT|5df6b4afa7390a3387a633bf236d9036b884c5e7|
 |714|Ready|C|HWRT|75104b9d601963c3576554dc4291ec433b9439f3|
-|715|Ready|C|texture-memory|93180d7ad1f6cd03dd152dd2be11b6ea521fcbb0|
-|716|Ready|C|texture-memory|ac58230429de0e24ab4e6d87f2bc05811c48bbde|
+|715|Ready|M|texture-memory|f73e2606eea8558c5e7f66bd2b9c5a434454e7a4|
+|716|Ready|M|texture-memory|89b161dbccf902d9f115be892ec2f8a5c8434452|
 |717|Ready|C|descriptor-ABI|643b50ea4305b89559bc6c3d06c2d34480f6cddf|
 |719|Ready|C|texture-memory|c2d24030c558112b8e039a66f6579090621f4166|
 |720|Ready|C|texture-memory|2e342648365f4098a78b99f731f7adf3a33ae740|
