@@ -35,3 +35,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXXI diagnostic checkpoint](2026-12-07/PHASES-8-10-3aa9f99d.md) — byte-identical blob `3aa9f99d7e637574141f2a4bbe66d12673d23e39`, pin `b4ae0cc7c1ca4ba78dc496b47557f4b3deba351e`; previous phase and negative data.
 
 - [DR XXXII prior register](2026-12-07/PHASES-8-10-700d11b1.md) — byte-identical blob `700d11b161a8157bb99a35e414cf3a0ec27b88e7`, pin `d165a6c30b9d2650899bb95cde16874528abbe86`; previous causal, independent and regression evidence.
+
+- [HWRT completed singleton WARP qualification](2026-12-07/HWRT-ISSUE-658-8a9272f4.md) — exact blob `8a9272f4a7855c1b4d19cf4f607af91e39cc235e`.
