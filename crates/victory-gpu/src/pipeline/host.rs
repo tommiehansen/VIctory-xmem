@@ -1498,6 +1498,13 @@ mod tests {
         let (root,_)=root_signature(device,&[],&[],false).unwrap();
         let count_copies=||crate::resource::TWINS[3].load(Ordering::Relaxed);
         let mut failures=Vec::new();
+        // One fresh process per arm; do not time the other arm in this process.
+        let independent = match std::env::var("VICTORY_DR34_DEPTH_ARM").ok().as_deref() {
+            Some("baseline") => Some(true),
+            Some("candidate") => Some(false),
+            None => None,
+            Some(other) => panic!("invalid independent arm {other}"),
+        };
         // DSV flags: 1=read-only depth, 2=read-only stencil.
         // Partial flags are controls: neither plane may be assumed writable
         // or read-only based on the other one.
@@ -1642,7 +1649,7 @@ mod tests {
             host.execute(&[&init]);
             };
             initialize();
-            if !twin_expected {
+            if !twin_expected && independent.is_none() {
                 // Both arms now use the original list-owned depth transition.
                 // Keep the real owner-lifetime check after abandoning the
                 // unsuccessful cached-binding experiment.
@@ -1889,6 +1896,22 @@ void main(uint3 id : SV_DispatchThreadID) {
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {
+                if let Some(legacy) = independent {
+                    let expected = u64::from(twin_expected && (legacy || !readonly));
+                    let (_, copies) = run(legacy, split, "ordinary");
+                    assert_eq!(copies, expected);
+                    for _ in 0..8 {
+                        assert_eq!(run(legacy, split, "ordinary").1, expected);
+                    }
+                    let mut elapsed = 0u128;
+                    for _ in 0..8 {
+                        let (ns, copies) = run(legacy, split, "ordinary");
+                        assert_eq!(copies, expected);
+                        elapsed += ns;
+                    }
+                    println!("DR34_PROCESS format={format} flags={flags} twin={twin_expected} placed={placed} split={split} legacy={legacy} ns={elapsed} copies={expected}");
+                    continue;
+                }
                 let (_,base)=run(true,split,"ordinary");
                 let (_,candidate)=run(false,split,"ordinary");
                 let expected_base=u64::from(twin_expected);
@@ -1956,7 +1979,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 println!("DR24_TWIN_GATE format={format} flags={flags} twin={twin_expected} split={split} pct={median:+.6}");
                 if median>0.0 {failures.push((format,flags,twin_expected,split,median));}
             }
-            if extra {
+            if extra && independent.is_none() {
                 for mode in ["replay","alias","partial","uav"] {
                     for split in [false,true] {
                         initialize();

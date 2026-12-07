@@ -1,0 +1,16 @@
+name: DR XXXIV Depth Twin independent process qualification
+on:
+  push:
+    branches: ['btd/dr34-depth-independent-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/dr34_depth_independent.py
