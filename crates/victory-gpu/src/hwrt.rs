@@ -1005,16 +1005,21 @@ uint index_at(uint at, uint mode) {
 [numthreads(64, 1, 1)]
 void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint4 a = words[gid.y];
-    #ifdef SANITIZE_GRAPH_U16
-    const uint4 b = uint4(0, 0, 0, 0);
-    #else
-    uint4 b = words[7];
-    #endif
     uint t = gid.x * 64 + gi;
     if (t >= a.z) return;
         uint3 p;
-        uint cls = 0;
         uint was;
+#ifdef SANITIZE_GRAPH_U16
+        // Mode is proven by graph admission, so no format or vertex branch.
+        uint at = a.x + t * 6u;
+        p = uint3(index_at(at, 0), index_at(at + 2u, 0), index_at(at + 4u, 0));
+        if (p.x >= a.w || p.y >= a.w || p.z >= a.w) {
+            p = uint3(0, 0, 0);
+            g_counts.InterlockedAdd(0, 1, was);
+        }
+#else
+        uint4 b = words[7];
+        uint cls = 0;
         if (b.x == 0) {
             uint step = b.y == 1 ? 4 : 2;
             uint at = a.x + t * 3 * step;
@@ -1034,6 +1039,7 @@ void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             if (cls != 0) g_counts.InterlockedAdd(cls * 4, 1, was);
             if (cls == 1 || cls == 2) p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
         }
+#endif
         g_dst.Store3(a.y + t * 12, p);
 }
 "#;
@@ -11114,7 +11120,7 @@ mod tests {
         let stamps: ID3D12QueryHeap = stamps.unwrap();
         let time_rb = host.read_back_buffer(16).unwrap();
         let blocks = std::env::var("VICTORY_GRAPH_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap();
-        assert!(blocks == 4 || blocks == 8);
+        assert!(matches!(blocks, 4 | 8 | 24));
         let code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1")).unwrap();
         let base_root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code).unwrap() };
         let clamp = root_pipeline(&host.device, &code, &base_root).unwrap();
@@ -11200,7 +11206,7 @@ mod tests {
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
                 if graph && let Some((params, x, y)) = &admitted {
-                    let pso = select_sanitize_homogeneous(&homogeneous, (arm == 2).then_some(&u16_pso), params);
+                    let pso = if arm == 2 { select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params) } else { &homogeneous };
                     record_sanitize_homogeneous(&l, &hroot, pso, src_va, dst_va, counts_va, params, *x, *y);
                 } else {
                     for t in &tasks {
@@ -11253,12 +11259,12 @@ mod tests {
                 let record_ns = times.map(|t| t.2);
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
-            // Only affected admitted graphs need an incremental generic-vs-specialized comparison.
-            if let Some((params, _, _)) = &admitted
-                && params[28] == 0 && params[29] == 0
-            {
+            // Compare all admitted shapes, including unaffected modes, against the old generic pipeline.
+            if let Some((params, _, _)) = &admitted {
+                let specialized = params[28] == 0 && params[29] == 0;
                 assert!(std::ptr::eq(select_sanitize_homogeneous(&homogeneous, None, params), &homogeneous));
-                assert!(std::ptr::eq(select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params), &u16_pso));
+                assert!(std::ptr::eq(select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params),
+                    if specialized { &u16_pso } else { &homogeneous }));
                 run(1); run(2);
                 for block in 0..24 {
                     for control in [true, false] {
@@ -11267,7 +11273,7 @@ mod tests {
                         let ns = times.map(|t| t.0);
                         let gpu_ns = times.map(|t| t.1);
                         let record_ns = times.map(|t| t.2);
-                        println!("SANITIZE_U16_SPECIALIZED tasks={n} case={case} aa={control} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                        println!("SANITIZE_U16_SPECIALIZED tasks={n} case={case} specialized={specialized} aa={control} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
                     }
                 }
             }
