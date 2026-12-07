@@ -53,3 +53,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXXI reuse job 146724179218](2026-12-07/DR31-reuse-146724179218.md) — exact controls and timing evidence.
 - [DR XXXI reuse job 146724179567](2026-12-07/DR31-reuse-146724179567.md) — exact controls and timing evidence.
 - [DR XXXI canonical job 146720545498](2026-12-07/DR31-canonical-146720545498.md) — exact controls and timing evidence.
+
+- [DR XXXI checkpoint 332606e8](2026-12-07/DEV2-CHECKPOINT-DR31-332606e8.md) — prior complete register.
