@@ -376,8 +376,8 @@ impl<W: Work> Lane<W> {
     /// the original snapshot, eligibility, forced-present and limit rules.
     fn take_ready(&self, limit: u64) -> Option<(Entry<W>, bool, Option<u64>)> {
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        let mut inline_head = None;
-        let mut inline_second = None;
+        let mut inline: [Option<(u64, usize, Option<W::Ask>, bool)>; 4] = std::array::from_fn(|_| None);
+        let mut inline_len = 0;
         let mut folded = false;
         #[cfg(test)]
         let legacy = DR23_LANE_LEGACY.get();
@@ -399,14 +399,18 @@ impl<W: Work> Lane<W> {
             let vector_first=legacy || DR49_LANE_VECTOR_FIRST.get();
             #[cfg(not(test))]
             let vector_first=false;
-            if vector_first {heads.push(head);} else {inline_head=Some(head);}
+            if vector_first { heads.push(head); } else { inline[0] = Some(head); inline_len = 1; }
             folded |= first.what.folded();
             for e in state.items.iter().skip(1).take_while(|e| e.number < limit) {
-                if !inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).any(|h| h.1 == e.queue) {
+                if !inline[..inline_len].iter().flatten().chain(heads.iter()).any(|h| h.1 == e.queue) {
                     let head = (e.number, e.queue, e.what.ask(), e.what.shows());
-                    if !vector_first && inline_second.is_none() {
-                        inline_second = Some(head);
+                    if !vector_first && inline_len < inline.len() {
+                        inline[inline_len] = Some(head);
+                        inline_len += 1;
                     } else {
+                        if !vector_first && heads.is_empty() {
+                            heads.reserve(state.items.len().saturating_sub(inline_len).min(16));
+                        }
                         heads.push(head);
                     }
                     folded |= e.what.folded();
@@ -414,10 +418,10 @@ impl<W: Work> Lane<W> {
             }
         }
 
-        let Some(&(first, ..)) = inline_head.as_ref().or_else(||heads.first()) else {
+        let Some(&(first, ..)) = inline[0].as_ref().or_else(||heads.first()) else {
             return None;
         };
-        let ready = inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
+        let ready = inline[..inline_len].iter().flatten().chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first,
