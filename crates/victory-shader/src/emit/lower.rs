@@ -17359,6 +17359,11 @@ impl<'a> Lower<'a> {
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                        // Only the explicit 2D SRV gather expansion is marked.
+                        // Other size queries retain the RDNA4 compiler workaround.
+                        if kind == 2 && !uav {
+                            self.s.m.mark_gather_dimensions(d);
+                        }
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
