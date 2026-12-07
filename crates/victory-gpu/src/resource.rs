@@ -3483,6 +3483,9 @@ impl Drop for Resource {
     fn drop(&mut self) {
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
+        if self.desc.dimension == BUFFER && crate::query::guest::enabled() {
+            crate::texback::released(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
@@ -4218,6 +4221,24 @@ pub(crate) fn dr47_query_target(format:u32,flags:u32,state:u32)->This {
     assert_eq!(create_committed(std::ptr::null(),&heap,0,&desc,state,std::ptr::null(),
         &RESOURCE_IIDS[0],&mut out),S_OK);
     out
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr52_query_heap()->This {
+    let mut heap=std::ptr::null();
+    let properties=HeapProperties {kind:1,cpu_pages:0,pool:0,creation_nodes:0,visible_nodes:0};
+    assert_eq!(create_heap(std::ptr::null(),&HeapDesc {size:KIB_64,properties,alignment:KIB_64,flags:0},
+        &HEAP_IIDS[0],&mut heap),S_OK);
+    heap
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr52_query_buffer(heap:This)->This {
+    let desc=ResourceDesc {dimension:BUFFER,alignment:0,width:64,height:1,depth_or_array_size:1,
+        mip_levels:1,format:0,sample_count:1,sample_quality:0,layout:1,flags:0};
+    let mut buffer=std::ptr::null();
+    assert_eq!(create_placed(std::ptr::null(),heap,0,&desc,0,std::ptr::null(),&RESOURCE_IIDS[0],&mut buffer),S_OK);
+    buffer
 }
 
 #[cfg(test)]

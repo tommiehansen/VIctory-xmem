@@ -932,6 +932,52 @@ mod tests {
         println!("DR51_GUEST_SPLIT_REPLAY three exact native wait/overlap executions");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dr52_guest_binary_destination_generation() {
+        if !crate::query::guest::enabled() {return;}
+        let host=crate::host::host().expect("WARP host");
+        let query=crate::query::guest::test_heap(4);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        for late in [false,true] {
+            let heap=crate::resource::dr52_query_heap();
+            let buffer=crate::resource::dr52_query_buffer(heap);
+            let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+            let (list,allocator)=if late {crate::list::dr46_thin_guest_list()}
+                else {(crate::list::dr46_direct_guest_list(),std::ptr::null())};
+            let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+            let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+            let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+            begin(list,query,1,0);end(list,query,1,0);
+            resolve(list,query,1,0,1,buffer,8);
+            resolve(list,query,1,2,1,buffer,16); // conservative fallback
+            assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+            let execute=|| {
+                if late {dr50_submit_wait(list);}
+                else {host.execute(&[crate::list::host_list(list).unwrap()]);}
+            };
+            unsafe {data.write_bytes(0xa5,64);}
+            execute();
+            assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},0);
+            assert_eq!(unsafe {data.add(16).cast::<u64>().read_unaligned()},1);
+            // Keep the backing heap alive, but replace the title allocation
+            // with a new object at exactly the same address.
+            assert_eq!(release(buffer),0);
+            let replacement=crate::resource::dr52_query_buffer(heap);
+            let (new_data,_)=crate::resource::buffer_bytes(replacement).unwrap();
+            assert_eq!(new_data,data);
+            unsafe {new_data.write_bytes(0x5a,64);}
+            execute();
+            assert!(unsafe {std::slice::from_raw_parts(new_data,64)}.iter().all(|&b|b==0x5a));
+            assert_eq!(release(list),0);
+            if late {assert_eq!(release(allocator),0);}
+            assert_eq!(release(replacement),0);
+            assert_eq!(release(heap),0);
+        }
+        assert_eq!(release(query),0);
+        println!("DR52_DESTINATION_GENERATION sync/late exact native+fallback, released allocation never overwritten");
+    }
+
     #[test]
     fn timestamps_and_values_are_written() {
         let mut at = [0u64; 2];

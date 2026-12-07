@@ -1771,11 +1771,19 @@ fn guest_query_mark(this:This,id:u64,count:u32,index:u32,begin:bool) {
 }
 #[cfg(windows)]
 fn guest_query_resolve(this:This,id:u64,first:u32,count:u32,buffer:This,offset:u64) {
-    if id!=0 && list_type(this)==0 && let Some(list)=host_list(this)
-        && let Some((data,size))=crate::resource::buffer_bytes(buffer)
-        && offset.checked_add(u64::from(count)*8).is_some_and(|end|end<=size)
-        && list.guest_query_resolve(id,first,count,unsafe {data.add(offset as usize)})
-    {return;}
+    if id!=0 && list_type(this)==0 && let Some(list)=host_list(this) {
+        let Some((data,size))=crate::resource::buffer_bytes(buffer) else {return;};
+        let bytes=u64::from(count)*8;
+        if count==0 || data.is_null() || !offset.checked_add(bytes).is_some_and(|end|end<=size) {return;}
+        let Some(at)=(data as usize).checked_add(offset as usize) else {return;};
+        let Some(end)=at.checked_add(bytes as usize) else {return;};
+        let ticket=crate::texback::track(buffer as usize,at,end);
+        if !list.guest_query_resolve(id,first,count,at as *mut u8,&ticket) {
+            // Even the conservative fallback belongs to this allocation.
+            list.defer_guarded_query_values(at as *mut u8,count,ticket);
+        }
+        return;
+    }
     resolve_queries_legacy(this,std::ptr::null(),1,first,count,buffer,offset);
 }
 

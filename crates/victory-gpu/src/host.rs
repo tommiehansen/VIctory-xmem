@@ -2463,6 +2463,7 @@ struct Deferred {
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    query_guards: Vec<QueryGuard>,
     /// Textures read back (texture to buffer copies), done once the list
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
@@ -2727,6 +2728,15 @@ fn placed_landed(finished: u64) {
     waiting.drain(..n);
 }
 
+// A recording-local interval of ordered query writes and its allocation
+// identity. The same ticket is retained by every submitted occurrence.
+type QueryGuard=(std::ops::Range<usize>,std::sync::Arc<crate::texback::Ticket>);
+
+fn query_guard_at(guards:&[QueryGuard],index:usize)->Option<&std::sync::Arc<crate::texback::Ticket>> {
+    let i=guards.partition_point(|(range,_)|range.end<=index);
+    guards.get(i).filter(|(range,_)|range.contains(&index)).map(|(_,ticket)|ticket)
+}
+
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
@@ -2738,6 +2748,7 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    query_guards: Vec<QueryGuard>,
 }
 
 /// A submission on the card that has not been waited for: its host lists,
@@ -2805,8 +2816,21 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
+    GuardedWrite(usize,crate::queue::Written,usize,std::sync::Arc<crate::texback::Ticket>),
     /// A fence (its address) signalled behind the flights before it.
     Signal(usize, u64),
+}
+
+fn append_late_writes(items:&mut Vec<Late>,writes:Vec<(usize,crate::queue::Written,usize)>,guards:&[QueryGuard]) {
+    if guards.is_empty() {
+        items.extend(writes.into_iter().map(|(at,what,bytes)|Late::Write(at,what,bytes)));
+    } else {
+        items.extend(writes.into_iter().enumerate().map(|(i,(at,what,bytes))|{
+            if let Some(ticket)=query_guard_at(guards,i) {
+                Late::GuardedWrite(at,what,bytes,ticket.clone())
+            } else {Late::Write(at,what,bytes)}
+        }));
+    }
 }
 
 struct Line {
@@ -3362,9 +3386,12 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
     let last = deferred
         .writes
         .iter()
+        .enumerate()
         .rev()
-        .find(|(at, _, n)| *at < address + bytes && address < *at + *n);
-    matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
+        .find(|(_, (at, _, n))| *at < address + bytes && address < *at + *n);
+    matches!(last, Some((i,(at, crate::queue::Written::Value(v), n)))
+        if query_guard_at(&deferred.query_guards,i).is_none()
+            && *at == address && *n >= bytes && wait.holds_for(*v))
 }
 
 /// A fence signal on a queue ([`Flight`]): goes behind the flights in the
@@ -3431,6 +3458,7 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
             .map(|(at, what, n)| (at, what, n))
             .chain(line.line.iter().filter_map(|item| match item {
                 Late::Write(at, what, n) => Some((at, what, n)),
+                Late::GuardedWrite(at,_,n,_)=>Some((at,&crate::queue::Written::NativeBinary(0),n)),
                 _ => None,
             }));
         for (at, what, n) in writes {
@@ -3605,6 +3633,7 @@ fn relay_worker() {
                     .iter()
                     .filter_map(|l| match l {
                         Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
+                        Late::GuardedWrite(at,_,bytes,_)=>Some((*at,crate::queue::Written::NativeBinary(0),*bytes)),
                         _ => None,
                     })
                     .collect();
@@ -4294,6 +4323,10 @@ impl Host {
                     what.write(at as *mut u8, bytes);
                     relay_spent(5, telling)
                 }
+                Late::GuardedWrite(at,what,bytes,ticket)=>{
+                    ticket.publish(at,bytes,||what.write(at as *mut u8,bytes));
+                    relay_spent(5,telling)
+                }
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value);
                     relay_spent(5, telling)
@@ -4412,11 +4445,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
                 native_queries: sent.native_queries,
             }));
-            items.extend(
-                sent.writes
-                    .into_iter()
-                    .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
-            );
+            append_late_writes(items,sent.writes,&sent.query_guards);
             let backlog = landed.len() > (BURY_LAG as usize) * 4;
             (*flying >= LATE_MOST, backlog)
         };
@@ -4465,11 +4494,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
                 native_queries: sent.native_queries,
             }));
-            items.extend(
-                sent.writes
-                    .into_iter()
-                    .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
-            );
+            append_late_writes(items,sent.writes,&sent.query_guards);
         }
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -4860,12 +4885,18 @@ impl Host {
                         .map(crate::texback::Back::range),
                 );
             }
+            let mut query_guards=Vec::new();
             let writes = if query_enabled {
-                runs.iter().zip(&native_queries).flat_map(|(list,snapshot)| {
-                    list.deferred().writes.clone().into_iter().map(move |(at,what,bytes)| {
-                        (at,crate::query::guest::Submission::rebind(what,snapshot.as_ref()),bytes)
-                    })
-                }).collect()
+                let mut writes=Vec::new();
+                for (list,snapshot) in runs.iter().zip(&native_queries) {
+                    let deferred=list.deferred();
+                    let base=writes.len();
+                    query_guards.extend(deferred.query_guards.iter().map(|(range,ticket)|
+                        (base+range.start..base+range.end,ticket.clone())));
+                    writes.extend(deferred.writes.iter().map(|&(at,what,bytes)|
+                        (at,crate::query::guest::Submission::rebind(what,snapshot.as_ref()),bytes)));
+                }
+                writes
             } else {
                 runs.iter().flat_map(|l| l.deferred().writes.clone()).collect()
             };
@@ -4882,6 +4913,7 @@ impl Host {
                 card,
                 texture_back_ranges,
                 writes,
+                query_guards,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -4988,8 +5020,17 @@ impl Host {
             for (list,snapshot) in runs.iter().zip(&native_queries) {
                 let deferred=read_backs(list);
                 if let Some(snapshot)=snapshot {snapshot.land(query_completed);}
-                for &(at,what,bytes) in &deferred.writes {
-                    crate::query::guest::Submission::resolve_written(what,snapshot.as_ref()).write(at as *mut u8,bytes);
+                if deferred.query_guards.is_empty() {
+                    for &(at,what,bytes) in &deferred.writes {
+                        crate::query::guest::Submission::resolve_written(what,snapshot.as_ref()).write(at as *mut u8,bytes);
+                    }
+                } else {
+                    for (i,&(at,what,bytes)) in deferred.writes.iter().enumerate() {
+                        let what=crate::query::guest::Submission::resolve_written(what,snapshot.as_ref());
+                        if let Some(ticket)=query_guard_at(&deferred.query_guards,i) {
+                            ticket.publish(at,bytes,||what.write(at as *mut u8,bytes));
+                        } else {what.write(at as *mut u8,bytes);}
+                    }
                 }
             }
         } else {
@@ -6218,10 +6259,22 @@ impl HostList {
     }
 
     // Native query writes remain individual and in the original order.
-    pub(crate) fn defer_native_query_words(&self,dst:*mut u8,first:u64,count:u32) {
+    pub(crate) fn defer_native_query_words(&self,dst:*mut u8,first:u64,count:u32,ticket:std::sync::Arc<crate::texback::Ticket>) {
         let mut deferred=self.deferred();
+        let start=deferred.writes.len();
         deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,
             crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
+        let end=deferred.writes.len();
+        deferred.query_guards.push((start..end,ticket));
+    }
+
+    pub(crate) fn defer_guarded_query_values(&self,dst:*mut u8,count:u32,ticket:std::sync::Arc<crate::texback::Ticket>) {
+        self.guest_query_present.store(true,Ordering::Release);
+        let mut deferred=self.deferred();
+        let start=deferred.writes.len();
+        Self::append_query_values(&mut deferred.writes,dst,crate::queue::Written::Value(1),count);
+        let end=deferred.writes.len();
+        deferred.query_guards.push((start..end,ticket));
     }
 
     pub(crate) fn has_native_query(&self)->bool {
@@ -6244,10 +6297,10 @@ impl HostList {
         state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
     }
 
-    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,dst:*mut u8)->bool {
+    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,dst:*mut u8,ticket:&std::sync::Arc<crate::texback::Ticket>)->bool {
         if dst.is_null() {return false;}
         self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut()
-            .is_some_and(|state|state.resolve(self,id,first,count,dst))
+            .is_some_and(|state|state.resolve(self,id,first,count,dst,ticket))
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

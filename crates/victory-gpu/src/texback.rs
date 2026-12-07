@@ -69,12 +69,23 @@ pub(crate) fn render_target_wanted(resource: This) -> bool {
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
-struct Ticket {
+pub(crate) struct Ticket {
     owner: usize,
     at: usize,
     end: usize,
     valid: AtomicBool,
     busy: Mutex<()>,
+}
+
+impl Ticket {
+    // The allocation cannot be released or remapped during publication.
+    pub(crate) fn publish(&self,at:usize,bytes:usize,write:impl FnOnce()) {
+        let _busy=self.busy.lock().unwrap_or_else(|e|e.into_inner());
+        if self.valid.load(Ordering::Acquire) && at>=self.at
+            && at.checked_add(bytes).is_some_and(|end|end<=self.end) {
+            write();
+        }
+    }
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
@@ -125,7 +136,7 @@ pub(crate) fn recycle(size: u64, buffer: ID3D12Resource) {
 static WAITING: Mutex<Vec<Back>> = Mutex::new(Vec::new());
 static WAITS: AtomicBool = AtomicBool::new(false);
 
-fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
+pub(crate) fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket {
         owner,
         at,
