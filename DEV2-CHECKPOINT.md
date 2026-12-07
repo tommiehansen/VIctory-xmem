@@ -55,3 +55,6 @@ A2 **superseding** 1e63bf77555f45224c3b36bf593081a570dc9e18 on dev2/audit-a2-no-
 
 ## Current continuation — DR XVIII and regression gates
 A1 superseding e1c2873d CI47727291969 PASS, all three mixed paired medians improve -0.65/-2.33/-1.15%; PR handoff 552fcaf6. A5 8a4e36e5 correctness PASS, performance gate FAIL (mixed/alternating bind +23.61/+24.76%), rejected. A5 one-root test-only oracle c8e35237 CI47728970404 queued. DR XVIII coordination verified, no new scheduler/DR XVII/DR XV/HWRT ownership. Independent bounded sampler-table hoist 6850b8f8 CI47728807017 running; actual exact/fallback and 128 paired workload blocks, no positive median allowed. See audit for details. Keep all other owners' production branches unchanged.
+
+## Latest continuation (2026-12-07)
+No new owner-routed assignments. Sampler CI47728807017 correctness PASS/timing FAIL: singleton paired +1.67/+0.63%, larger tables -10.08 to -16.26%. Repair 99bcc1baa2f8902e8355ca3e47c3281a2197ea69 (zero-offset already-resolved heap reuse), CI47729537661 queued; no handoff until strict gate accepted. A5 CI47728970404 still running; null substitution test-only, synthetic metadata/manual descriptor table, actual translated descriptor consumer equivalence unproven. See audit. A1/A2 superseding handoffs remain PR-owned; A3/A6 PR qualification; A4 #722 untouched.
