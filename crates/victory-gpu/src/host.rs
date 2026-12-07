@@ -4949,7 +4949,7 @@ impl Host {
         #[cfg(not(test))]
         let legacy=false;
         // SAFETY: closed lists; the fence and event are ours.
-        unsafe {
+        let completed = unsafe {
             image_fence::sending(*submitted);
             self.queue.ExecuteCommandLists(&lists);
             self.card_sent();
@@ -4962,16 +4962,18 @@ impl Host {
             let injected=dr20_fence_oracle::inject();
             #[cfg(not(test))]
             let injected=false;
-            // A null event handle is the D3D12 blocking fence wait.
-            // Keep the original diagnostic, legacy and injected error paths.
-            if !legacy && !injected && !cfg!(feature="diagnostics") {
-                working(false);
-                let result = self.fence.SetEventOnCompletion(*submitted,HANDLE::default());
+            // If the queue has already reached its signal, the completion
+            // value itself proves retirement. Avoid registering or waiting
+            // on an event in this case. Pending and injected paths still
+            // register the original event and verify completion afterwards.
+            let observed = if !legacy && !injected && !cfg!(feature="diagnostics") {
+                self.fence.GetCompletedValue()
+            } else { 0 };
+            if !legacy && !injected && !cfg!(feature="diagnostics")
+                && valid_completion(observed,*submitted)
+            {
                 stood(sent_at);
-                working(true);
-                if let Err(e) = result {
-                    tracing::warn!(error = %e, "host synchronous fence wait failed; verifying fence");
-                }
+                observed
             } else {
                 let waited = if injected {
                     Err(windows::core::Error::empty())
@@ -4994,11 +4996,9 @@ impl Host {
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission event registration failed; verifying fence"),
                 }
+                self.fence.GetCompletedValue()
             }
-        }
-        // Query completion exactly once; a successful wait alone is not
-        // proof of device health or allocator retirement.
-        let completed=unsafe{self.fence.GetCompletedValue()};
+        };
         let completed=if !legacy && !valid_completion(completed,*submitted) {
             self.recover_sync_completion(completed,*submitted,runs)
         } else {completed};
