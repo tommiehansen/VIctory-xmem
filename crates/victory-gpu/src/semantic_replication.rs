@@ -283,6 +283,12 @@ pub(crate) fn vector_kernel(device:&ID3D12Device)->Option<&'static VectorKernel>
 // Only after complete admission and the normal source/destination leases.
 // Exact range and 16-byte alignment make the unbounded root descriptors
 // safe: the shader can read only the 4KiB period and write the proved range.
+// A partial first period needs all of its lanes, even before a second
+// period exists. Derive dispatch extent from whole pairs plus that tail.
+fn paired_dispatch_groups(groups:u32)->u32{
+    (groups/32)*4+(groups%32).min(16).div_ceil(4)
+}
+
 pub(crate) unsafe fn record_vector(list:&ID3D12GraphicsCommandList,kernel:&VectorKernel,
     groups:u32,src_gpu:u64,dst_gpu:u64){
     debug_assert!((256..=512).contains(&groups) && (src_gpu|dst_gpu)&15==0);
@@ -293,7 +299,7 @@ pub(crate) unsafe fn record_vector(list:&ID3D12GraphicsCommandList,kernel:&Vecto
         list.SetComputeRoot32BitConstant(0,vectors,0);
         list.SetComputeRootShaderResourceView(1,src_gpu);
         list.SetComputeRootUnorderedAccessView(2,dst_gpu);
-        list.Dispatch(groups.div_ceil(8),1,1);
+        list.Dispatch(paired_dispatch_groups(groups),1,1);
     }
 }
 
@@ -327,7 +333,7 @@ fn dr53_paired_period_exact(){
     for groups in 256..=512u32 {
         let vectors=groups*16;
         let mut seen=vec![0u8;vectors as usize];
-        for id in 0..groups.div_ceil(8)*64 {
+        for id in 0..paired_dispatch_groups(groups)*64 {
             let lane=id&255;
             let first=(id>>8)*512+lane;
             if first>=vectors{continue;}
@@ -341,7 +347,7 @@ fn dr53_paired_period_exact(){
         }
         assert!(seen.iter().all(|&writes|writes==1));
     }
-    assert!(loads*4<exact);
+    assert_eq!(loads,805888);
     println!("DR53_PAIRED_PERIOD_EXACT words={exact} loads={loads}");
 }
 

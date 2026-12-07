@@ -31,6 +31,10 @@ static VkPipeline make_vector(Fixture& f,const char* path){
 	return pipeline;
 }
 
+static uint32_t paired_dispatch_groups(uint32_t groups){
+	return (groups/32)*4+(std::min(groups%32,16u)+3)/4;
+}
+
 static Times run_vector(Fixture& f,VkPipeline vector,VkPipeline paired,uint32_t groups,int arm,uint64_t& exact){
 	const bool active=arm!=0 && groups>=256 && groups<=512;
 	const uint32_t count=groups*64;
@@ -46,7 +50,7 @@ static Times run_vector(Fixture& f,VkPipeline vector,VkPipeline paired,uint32_t 
 	vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,active?(arm==2?paired:vector):f.pipeline[2]);
 	vkCmdBindDescriptorSets(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,f.layout,0,1,&f.set,0,nullptr);
 	vkCmdPushConstants(f.cmd,f.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);
-	vkCmdDispatch(f.cmd,active?(arm==2?(groups+7)/8:(groups+3)/4):groups,1,1);
+	vkCmdDispatch(f.cmd,active?(arm==2?paired_dispatch_groups(groups):(groups+3)/4):groups,1,1);
 	vkCmdWriteTimestamp(f.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,f.queries,1);
 	f.barrier(f.dst.buffer,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
@@ -82,7 +86,7 @@ int main(int argc,char** argv){
 	const auto paired=make_vector(f,argv[3]);
 	uint64_t exact=0;
 	uint32_t passed=0;
-	for(uint32_t groups:{255u,256u,257u,512u}){
+	for(uint32_t groups:{255u,256u,257u,260u,264u,272u,273u,288u,511u,512u}){
 		for(int j=0;j<3;++j){
 			run_vector(f,pipeline,paired,groups,baseline,exact);
 			run_vector(f,pipeline,paired,groups,2,exact);
@@ -109,11 +113,11 @@ int main(int argc,char** argv){
 		const bool pass=r<=0 && t<=0 && g<=0;
 		passed+=pass;
 		std::printf("DR48_VECTOR_GATE block=%d groups=%u active=%d dispatch_groups=%u record_pct=%.6f total_pct=%.6f gpu_delta_us=%.6f strict=%s\n",
-			block,groups,groups>=256,groups>=256?(groups+7)/8:groups,r,t,g,pass?"PASS":"FAIL");
+			block,groups,groups>=256,groups>=256?paired_dispatch_groups(groups):groups,r,t,g,pass?"PASS":"FAIL");
 	}
 	vkDestroyPipeline(f.device,pipeline,nullptr);
 	vkDestroyPipeline(f.device,paired,nullptr);
-	std::printf("DR48_VECTOR_EXACT block=%d words=%llu cases=4 passed=%u physical_amd=%s\n",
+	std::printf("DR48_VECTOR_EXACT block=%d words=%llu cases=10 passed=%u physical_amd=%s\n",
 		block,(unsigned long long)exact,passed,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
 	return 0; // the caller retains all blocks and separately enforces strict gates
 }
