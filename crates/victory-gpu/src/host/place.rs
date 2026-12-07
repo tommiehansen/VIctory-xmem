@@ -243,7 +243,9 @@ impl HostList {
         // owners, not just COM pointers, through the list's retirement.
         from.refresh(self, src, len);
         to.refresh(self, dst, len);
-        record_native_copy(host, self, &to.buffer, to_at, &from.buffer, from_at, len);
+        // refresh() retains both placed Shadow owners (and their heap and
+        // buffer COM objects) until reset, so no duplicate COM pair is needed.
+        record_native_copy_commands(host,self,&to.buffer,to_at,&from.buffer,from_at,len);
         to.gpu_writes(self, dst, len);
         self.changed_something();
         true
@@ -386,6 +388,11 @@ fn native_copy_bounds(src: &ID3D12Resource, src_at: u64, dst: &ID3D12Resource, d
 fn record_native_copy(host: &Host, list: &HostList, dst: &ID3D12Resource, dst_at: u64,
     src: &ID3D12Resource, src_at: u64, len: u64) {
     list.deferred().native_copy_owners.push([src.clone(),dst.clone()]);
+    record_native_copy_commands(host,list,dst,dst_at,src,src_at,len);
+}
+
+fn record_native_copy_commands(host:&Host,list:&HostList,dst:&ID3D12Resource,dst_at:u64,
+    src:&ID3D12Resource,src_at:u64,len:u64){
     unsafe {
         wait_for_all(host, &list.list);
         list.list.CopyBufferRegion(dst,dst_at,src,src_at,len);
