@@ -554,12 +554,20 @@ impl HostPipeline {
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         #[cfg(test)]
         if TEST_QUERY_OPTIONS19.get() {
-            return Self::new_inner::<true>(shaders, g);
+            return Self::new_inner::<true, true>(shaders, g);
         }
-        Self::new_inner::<false>(shaders, g)
+        #[cfg(test)]
+        if TEST_COPY_PSO_CODE.get() {
+            return Self::new_inner::<false, true>(shaders, g);
+        }
+        // Keep the published rectangle construction/retry path intact.
+        if g.is_some_and(|g| g.topology.0 == RECTANGLES) {
+            return Self::new_inner::<false, true>(shaders, g);
+        }
+        Self::new_inner::<false, false>(shaders, g)
     }
 
-    fn new_inner<const BASELINE: bool>(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+    fn new_inner<const BASELINE: bool, const COPY_CODE: bool>(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         let shader_label = if BASELINE {
@@ -790,7 +798,12 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = if COPY_CODE {
+                super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "")
+            } else {
+                // SAFETY: the live shader owns the descriptor's immutable bytes.
+                super::library::name("compute", &root_blob, &[unsafe { code_slice(&desc.CS) }], "")
+            };
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -855,17 +868,25 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
+            let ms_code = code(0);
+            let ps_code = code(1);
+            let name = if COPY_CODE {
+                super::library::name(
+                    "mesh triangles", &root_blob,
+                    &[&code_bytes(&code(0)), &code_bytes(&code(1))], &state,
+                )
+            } else {
+                // SAFETY: stages own the immutable bytecode through PSO construction.
+                super::library::name(
+                    "mesh triangles", &root_blob,
+                    &[unsafe { code_slice(&ms_code) }, unsafe { code_slice(&ps_code) }], &state,
+                )
+            };
             let pso = match mesh_pipeline(
                 &host.device,
                 &root,
-                code(0),
-                code(1),
+                ms_code,
+                ps_code,
                 g,
                 depth_bounds,
                 &name,
@@ -944,19 +965,21 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&Vec<u8>>, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC| match gs {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
-            None => super::library::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
+            None => if COPY_CODE {
+                super::library::name("graphics", &root_blob,
+                    &[&code_bytes(&code(0)), &code_bytes(&code(1))], &state)
+            } else {
+                // SAFETY: descriptors borrow the immutable stages kept alive here.
+                super::library::name("graphics", &root_blob,
+                    &[unsafe { code_slice(&d.VS) }, unsafe { code_slice(&d.PS) }], &state)
+            },
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -976,7 +999,7 @@ impl HostPipeline {
                 },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_ref(), &desc));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(
@@ -986,7 +1009,7 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            made = make(&desc, &name(None, &desc));
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -1307,14 +1330,21 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
+/// Borrow exactly the descriptor bytes while the owning translation lives.
+/// SAFETY: caller keeps the descriptor's immutable allocation alive.
+unsafe fn code_slice(code: &D3D12_SHADER_BYTECODE) -> &[u8] {
+    if code.pShaderBytecode.is_null() || code.BytecodeLength == 0 {
+        return &[];
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
-        .to_vec()
+}
+
+/// The published owned-bytecode path.
+fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+    let bytes = unsafe { code_slice(code) };
+    #[cfg(test)]
+    TEST_PSO_CODE_BYTES.set(TEST_PSO_CODE_BYTES.get() + bytes.len());
+    bytes.to_vec()
 }
 
 fn root_signature(
@@ -2086,6 +2116,303 @@ void main() {
         }
     }
 
+    #[test]
+    fn dr19_borrow_pso_code_identity() {
+        let data = [1u8, 2, 3, 4];
+        for bytes in [None, Some(&data[..0]), Some(&data[..])] {
+            let original = bytes.map_or(D3D12_SHADER_BYTECODE::default(), code);
+            let candidate = unsafe { code_slice(&original) };
+            assert_eq!(candidate, bytes.unwrap_or(&[]));
+            let copied = code_bytes(&original);
+            assert_eq!(&copied[..], bytes.unwrap_or(&[]));
+            for kind in ["compute", "mesh triangles", "graphics", "graphics rectangles"] {
+                let old = super::super::library::name(kind, &data, &[&copied, &data], "state");
+                let new = super::super::library::name(kind, &data, &[bytes.unwrap_or(&[]), &data], "state");
+                assert_eq!(old, new);
+            }
+        }
+        println!("DR19_PSO_CODE_IDENTITY exact");
+    }
+
+    #[test]
+    fn dr19_borrow_pso_code_graphics() {
+        use std::{hint::black_box,time::Instant};
+        use victory_shader::emit::HostShader;
+        use victory_shader::HwStage;
+        use windows::core::Interface;
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let stage = |stage, hw_stage, dxil| Arc::new(Shader {
+            stage, hash: format!("dr19-borrow-{stage}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(Translated {
+                host: HostShader {
+                    stage:hw_stage, dxil, user_data:Vec::new(), samplers:Vec::new(),
+                    static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false,
+            })),
+        });
+        let vs = stage("vertex",HwStage::Vs,compile(&dxc,dir.path(),VS,"vs_6_6"));
+        let ps = stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),PS,"ps_6_6"));
+        let ms = stage("mesh",HwStage::Ms,compile(&dxc,dir.path(),MS,"ms_6_6"));
+        // Larger nonconstant arithmetic body, with real output compared.
+        let mut large = String::from("float4 main(float4 p : SV_Position) : SV_Target { float x=p.x+p.y;");
+        for i in 0..256 {
+            use std::fmt::Write;
+            write!(large,"x=frac(x*{}+{});",1.01+i as f64/100.0,0.11+i as f64/1000.0).unwrap();
+        }
+        large.push_str("return float4(x,x,x,1); }");
+        let large_ps=stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),&large,"ps_6_6"));
+        assert!(large_ps.translated().unwrap().host.dxil.len()>ps.translated().unwrap().host.dxil.len());
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut depth = GraphicsState::default();
+        depth.depth_format = DXGI_FORMAT_D32_FLOAT;
+        depth.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut rects = GraphicsState::default();
+        rects.depth.DepthEnable = false.into();
+        rects.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        rects.targets.NumRenderTargets = 1;
+        rects.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rects.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        let mut color: Option<ID3D12Resource> = None;
+        let mut readback: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                    MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:g.samples,
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,
+                    DepthOrArraySize:1,MipLevels:1,SampleDesc:g.samples,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let color = color.unwrap();
+        let readback = readback.unwrap();
+        let draw = |p:&HostPipeline| {
+            let l=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&color),None);
+            unsafe {
+                l.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                l.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                l.list.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                l.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                l.list.SetGraphicsRootSignature(&p.root);
+                l.list.SetPipelineState(&p.pso);
+                if p.mesh {
+                    l.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1);
+                } else {
+                    l.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    l.list.DrawInstanced(3,1,0,0);
+                }
+                l.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let dst=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                        Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}
+                    }}
+                };
+                let src=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&color),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                };
+                l.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                l.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
+            l.close();
+            host.execute(&[&l]);
+            unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                let mut ptr=std::ptr::null_mut();
+                readback.Map(0,None,Some(&mut ptr)).unwrap();
+                let pixels:[u32;16]=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                readback.Unmap(0,None);
+                pixels
+            }
+        };
+        assert!(host.mesh_shaders(),"mesh qualification requires actual support");
+        for (kind,shaders,state,execute) in [
+            ("graphics",vec![vs.clone(),ps.clone()],&g,true),
+            ("large_graphics",vec![vs.clone(),large_ps],&g,true),
+            ("mesh",vec![ms,ps.clone()],&g,true),
+            ("absent_ps",vec![vs.clone()],&depth,false),
+            ("rectangles",vec![vs,ps],&rects,false),
+        ] {
+            let make=|baseline:bool| {
+                TEST_COPY_PSO_CODE.set(baseline);
+                let result=HostPipeline::new(&shaders,Some(state));
+                TEST_COPY_PSO_CODE.set(false);
+                result.expect("actual graphics PSO")
+            };
+            let old=make(true);
+            let new=make(false);
+            assert_eq!(old.rects,new.rects);
+            assert_eq!(old.mesh,new.mesh);
+            assert_eq!(old.stages.len(),new.stages.len());
+            if execute {
+                let expected=draw(&old);
+                assert!(expected.iter().any(|&v|v!=0),"nonempty GPU output");
+                assert_eq!(draw(&new),expected);
+            }
+            println!("DR19_PSO_GRAPHICS_EXACT kind={kind} execute={execute} rects={}",new.rects);
+            if kind=="rectangles" {println!("DR19_PSO_RECTANGLE_LEGACY exact");}
+            for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
+            for block in 0..8 {
+                for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
+                    TEST_PSO_CODE_BYTES.set(0);
+                    let start=Instant::now();
+                    for _ in 0..16 {black_box(make(baseline));}
+                    let ns=start.elapsed().as_nanos();
+                    let copied=TEST_PSO_CODE_BYTES.get();
+                    if baseline || kind=="rectangles" { assert!(copied>0); }
+                    else { assert_eq!(copied,0); }
+                    println!("DR19_PSO_GRAPHICS kind={kind} block={block} baseline={baseline} ns={ns} copied_bytes={copied}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dr19_borrow_pso_code_actual() {
+        use std::{hint::black_box,time::Instant};
+        use victory_shader::emit::{HostShader, StaticSampler};
+        use victory_shader::HwStage;
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let dxil = compile(&dxc,dir.path(),r#"
+Texture2D<float4> input_tex : register(t0, space1);
+SamplerState fixed_sampler : register(s0);
+RWByteAddressBuffer output_data : register(u1, space1);
+[numthreads(1,1,1)]
+void main() {
+    output_data.Store4(0,asuint(input_tex.SampleLevel(fixed_sampler,float2(.5,.5),0)));
+}
+"#,"cs_6_6");
+        let shader_len = dxil.len();
+        let mut sampler = StaticSampler::from_words([0,0,0,0]);
+        // WARP reports OPTIONS19=true but its v1.1 serializer rejects 0x54.
+        // The separate sampler compatibility fix is PR-owned. The original
+        // per-pipeline capability query also runs for this supported filter;
+        // compare complete builds without changing either filter mapping.
+        sampler.filter = 0x55;
+        sampler.address = [3;3];
+        sampler.max_anisotropy = 4;
+        sampler.comparison = 8;
+        sampler.min_lod = 0.0;
+        sampler.max_lod = 0.0;
+        let translated = Translated {
+            host: HostShader {
+                stage: HwStage::Cs, dxil,
+                user_data: Vec::new(), samplers: Vec::new(), static_samplers: vec![sampler],
+                root_cbvs: Vec::new(), root_srvs: vec![0], root_uavs: vec![1],
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            threads: Some([1,1,1]), used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[],&[]),
+            stores: true, stores_by_address: false,
+        };
+        let shader = Arc::new(Shader {
+            stage: "compute", hash: "dr18-sampler-test".to_owned(), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(translated)),
+        });
+        let shaders = [shader];
+        let make = |baseline:bool| {
+            TEST_COPY_PSO_CODE.set(baseline);
+            let result = HostPipeline::new(&shaders,None).expect("actual sampler pipeline");
+            TEST_COPY_PSO_CODE.set(false);
+            result
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width:4, Height:4,
+            DepthOrArraySize:1, MipLevels:1, Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut tex).unwrap();
+        }
+        let tex=tex.unwrap();
+        let (output,data)=host.shared_buffer(65536).expect("shared output");
+        let heap:ID3D12DescriptorHeap=unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:2,
+                Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,..Default::default()
+            }).unwrap()
+        };
+        let size=unsafe{device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)};
+        let cpu=unsafe{heap.GetCPUDescriptorHandleForHeapStart()};
+        let gpu=unsafe{heap.GetGPUDescriptorHandleForHeapStart()};
+        unsafe {
+            device.CreateShaderResourceView(&tex,None,cpu);
+            let uav=D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer:D3D12_BUFFER_UAV{FirstElement:0,NumElements:16384,
+                        Flags:D3D12_BUFFER_UAV_FLAG_RAW,..Default::default()}
+                },
+            };
+            device.CreateUnorderedAccessView(&output,None::<&ID3D12Resource>,Some(&uav),
+                D3D12_CPU_DESCRIPTOR_HANDLE{ptr:cpu.ptr+size as usize});
+        }
+        for baseline in [true,false] {
+            let p=make(baseline);
+            let l=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&tex),None);
+            unsafe {
+                std::ptr::write_bytes(data,0,16);
+                l.list.ClearRenderTargetView(rtv,&[1.0,0.0,1.0,1.0],None);
+                l.list.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                l.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.list.SetComputeRootSignature(&p.root);
+                l.list.SetPipelineState(&p.pso);
+                l.list.SetComputeRootDescriptorTable(p.stages[0].root_srvs[0].1,gpu);
+                l.list.SetComputeRootDescriptorTable(p.stages[0].root_uavs[0].1,D3D12_GPU_DESCRIPTOR_HANDLE{ptr:gpu.ptr+u64::from(size)});
+                l.list.Dispatch(1,1,1);
+                l.list.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
+            l.close();
+            host.execute(&[&l]);
+            unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u32>(),4),
+                    &[1.0f32.to_bits(),0,1.0f32.to_bits(),1.0f32.to_bits()]);
+            }
+            println!("DR19_PSO_CODE_EXACT baseline={baseline}");
+        }
+        for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
+        for block in 0..8 {
+            for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
+                TEST_PSO_CODE_BYTES.set(0);
+                let start=Instant::now();
+                for _ in 0..16 { black_box(make(baseline)); }
+                let ns=start.elapsed().as_nanos();
+                let copied=TEST_PSO_CODE_BYTES.get();
+                assert_eq!(copied,if baseline {16*shader_len}else{0});
+                println!("DR19_PSO_CODE block={block} baseline={baseline} ns={ns} copied_bytes={copied}");
+            }
+        }
+    }
+
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
@@ -2148,6 +2475,8 @@ void main() {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_COPY_PSO_CODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_PSO_CODE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_QUERY_OPTIONS19: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_OPTIONS19_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
