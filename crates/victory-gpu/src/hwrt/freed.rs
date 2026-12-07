@@ -343,11 +343,8 @@ impl<K: AddressKey, V> Overflow<K, V> {
                 false,
             ),
             Self::Learning(shard) => {
-                let dispersed = shard
-                    .map
-                    .keys()
-                    .next()
-                    .is_some_and(|first| first.address() >> BAND_SHIFT != band);
+                // learning contains a single band until the first dispersed insertion
+                let dispersed = !shard.map.is_empty() && shard.first >> BAND_SHIFT != band;
                 let old = shard.insert(key, value);
                 if dispersed {
                     *self = Self::Flat(std::mem::replace(shard, Shard::new()));
@@ -841,6 +838,60 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflow_learning_band_exact_and_paired() {
+        use std::{hint::black_box,time::Instant};
+        fn original<K: AddressKey,V>(overflow: &mut Overflow<K,V>,key: K,value: V) -> (Option<V>,bool) {
+            let band=key.address()>>BAND_SHIFT;
+            match overflow {
+                Overflow::Flat(shard)=>(shard.insert(key,value),false),
+                Overflow::Bands(bands)=>(bands.entry(band).or_insert_with(Shard::new).insert(key,value),false),
+                Overflow::Learning(shard)=>{
+                    let dispersed=shard.map.keys().next().is_some_and(|first|first.address()>>BAND_SHIFT!=band);
+                    let old=shard.insert(key,value);
+                    if dispersed {
+                        *overflow=Overflow::Flat(std::mem::replace(shard,Shard::new()));
+                    } else if shard.map.len()>=LEARN_KEYS {
+                        *overflow=Overflow::Bands(HashMap::from([(band,std::mem::replace(shard,Shard::new()))]));
+                    }
+                    (old,dispersed)
+                }
+            }
+        }
+        let band=1u64<<BAND_SHIFT;
+        for (scenario,keys) in [
+            ("same",vec![band+256,band+512,band+768]),
+            ("dispersed",vec![band+256,band+512,2*band+256]),
+            ("promote",(0..16).map(|i|band+i*256).collect()),
+            ("duplicate",vec![band+256;16]),
+        ] {
+            let mut a=Overflow::new();let mut b=Overflow::new();
+            for (i,&k) in keys.iter().enumerate() {
+                assert_eq!(a.insert(k,i),original(&mut b,k,i));
+                assert_eq!(std::mem::discriminant(&a),std::mem::discriminant(&b));
+            }
+            for &k in &keys {
+                assert_eq!(a.remove(&k),b.remove(&k));
+            }
+            assert_eq!(a.insert(3*band,42),original(&mut b,3*band,42));
+            assert_eq!(std::mem::discriminant(&a),std::mem::discriminant(&b));
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let start=Instant::now();
+                    for _ in 0..4096 {
+                        let mut overflow=Overflow::new();
+                        for &key in black_box(&keys) {
+                            if new {black_box(overflow.insert(key,key));}
+                            else {black_box(original(&mut overflow,key,key));}
+                        }
+                        black_box(overflow);
+                    }
+                    println!("learning_band,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+    }
 
     #[test]
     fn hot_index_paths_match_flat_after_churn_and_eviction() {
