@@ -16,6 +16,7 @@ jobs:
           VICTORY_D3D12_WARP: '1'
         run: |
           set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr17_root_offset_heap_identity -- --nocapture --test-threads=1
           cargo test --locked -p victory-gpu --release --lib dr17_root_offset_actual_binding -- --nocapture --test-threads=1 2>&1 | tee root-offset.log
           python - <<'PY'
           import re, statistics
