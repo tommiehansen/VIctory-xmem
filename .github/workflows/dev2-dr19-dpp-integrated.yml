@@ -1,7 +1,7 @@
-name: Dev2 DR19 cheaper exact source validity
+name: Dev2 DR19 direct scalar source bit
 on:
   push:
-    branches: ['dev2/dr19-dpp-source-fast-20261207']
+    branches: ['dev2/dr19-dpp-scalar-mask-20261207']
   workflow_dispatch:
 permissions:
   contents: read
