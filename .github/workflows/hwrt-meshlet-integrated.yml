@@ -2,7 +2,7 @@ name: HWRT qualified components integration audit
 on:
   push:
     branches:
-      - hwrt/issue-658-compact-upload-owner
+      - hwrt/issue-658-exact-initialized-upload
 jobs:
   integration:
     runs-on: windows-latest
