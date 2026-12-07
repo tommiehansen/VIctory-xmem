@@ -47,6 +47,16 @@ jobs:
           cargo test --locked -p victory-gpu --release --lib dr40_deferred_prefix_budget -- --ignored --nocapture --test-threads=1 | tee prefix-budget.log
           grep 'DR40_PREFIX_BUDGET_EXACT words=3312' prefix-budget.log
           grep 'DR42_FIXED_BUDGET_EXACT words=3312' prefix-budget.log
+          grep 'DR46_SINGLE_BUDGET_EXACT words=3312' prefix-budget.log
+          cargo test --locked -p victory-gpu --release --lib dr46_single_source_clamp -- --ignored --nocapture --test-threads=1 | tee single-clamp.log
+          grep 'DR38_CLAMP_EXACT words=354456' single-clamp.log
+          test "$(grep -c 'DR38_CLAMP_GATE ' single-clamp.log)" -eq 16
+          cargo test --locked -p victory-gpu --release --lib dr46_state_single_source_exact -- --ignored --nocapture --test-threads=1 | tee single-source-state.log
+          grep 'DR46_STATE_SINGLE_SOURCE_EXACT' single-source-state.log
+          grep 'DR34_STATE_EXACT pixels=276480' single-source-state.log
+          test "$(grep -c 'DR34_STATE_GATE ' single-source-state.log)" -eq 5
+          cargo test --locked -p victory-gpu --release --lib host_list_batches -- --nocapture --test-threads=1 | tee multi-source-fallback.log
+          grep 'DR46_MULTI_SOURCE_FALLBACK_EXACT batches=24' multi-source-fallback.log
           cargo test --locked -p victory-gpu --release --lib dr41_single_lookup_table_exact -- --nocapture --test-threads=1 | tee single-table.log
           grep 'DR41_SINGLE_LOOKUP_EXACT' single-table.log
           cargo test --locked -p victory-gpu --release --lib dr41_state_single_lookup_exact -- --ignored --nocapture --test-threads=1 | tee single-state.log
@@ -63,6 +73,8 @@ jobs:
           test "$(grep -c 'DR37_GROUPED_GATE .*strict=PASS' draw.log)" -eq 8
           test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' grouped.log)" -eq 5
           test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' single-state.log)" -eq 5
+          test "$(grep -c 'DR38_CLAMP_GATE .*strict=PASS' single-clamp.log)" -eq 16
+          test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' single-source-state.log)" -eq 5
           # Rejected route is not a production candidate.
       - uses: actions/upload-artifact@v4
         if: always()
@@ -77,6 +89,10 @@ jobs:
             prefix-budget.log
             single-table.log
             single-state.log
+            sparse-run.log
+            single-clamp.log
+            single-source-state.log
+            multi-source-fallback.log
             # fixed-clamp and fixed-state evidence is retained in DR42 CI.
   linux:
     runs-on: ubuntu-latest

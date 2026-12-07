@@ -702,6 +702,30 @@ fn batch_small_instance_source() -> String {
     format!("#define SMALL_INSTANCE_CLAMP 1\n{}", batch::SOURCE)
 }
 
+fn batch_single_source()->String{
+    format!("#define SINGLE_SOURCE 1\n{}",batch::SOURCE)
+}
+
+#[cfg(test)]
+thread_local!{
+    pub(crate) static DR46_SINGLE_SOURCE:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+    pub(crate) static DR46_SINGLE_SOURCE_HITS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
+
+fn single_source_enabled()->bool{
+    #[cfg(test)]
+    if let Some(on)=DR46_SINGLE_SOURCE.get(){return on;}
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_CLAMP_SINGLE_SOURCE").is_some_and(|v|v=="1"))
+}
+
+fn single_source_clamp(ids:&[u64;batch::SOURCES])->Option<&'static Clamp>{
+    // Only the final immutable source set may select this specialization.
+    if ids[0]==0 || ids[1..].iter().any(|&id|id!=0) || !single_source_enabled(){return None;}
+    static SINGLE:std::sync::OnceLock<Option<Clamp>>=std::sync::OnceLock::new();
+    SINGLE.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_single_source()).ok())).as_ref()
+}
+
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
@@ -796,6 +820,11 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
+    let c=if let Some(single)=single_source_clamp(&ids){
+        #[cfg(test)]
+        DR46_SINGLE_SOURCE_HITS.set(DR46_SINGLE_SOURCE_HITS.get()+1);
+        single
+    }else{c};
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record_sized(
@@ -3911,6 +3940,12 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
     }
 
     #[test]
+    #[ignore = "single-source clamp GPU exactness and separate timestamps"]
+    fn dr46_single_source_clamp(){
+        dr39_clamp_pair(&batch_single_source(),true);
+    }
+
+    #[test]
     #[ignore = "matched real clamp shader exactness and separate GPU timestamps"]
     fn dr38_small_instance_clamp() {
         dr39_clamp_pair(&batch_small_instance_source(),false);
@@ -3941,6 +3976,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let a=make_from(&warp.device,batch::SOURCE).unwrap();
         let b=make_from(&warp.device,&batch_deferred_prefix_source()).unwrap();
         let fixed=make_from(&warp.device,&batch_fixed_skip_empty_source()).unwrap();
+        let single=make_from(&warp.device,&batch_single_source()).unwrap();
         let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
         let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
         let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
@@ -3980,12 +4016,14 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     let x=run(&a);let y=run(&b);let z=run(&fixed);
                     assert_eq!(x,y,"seed={seed} count={count} expensive={expensive}");
                     assert_eq!(x,z,"fixed empty groups seed={seed} count={count} expensive={expensive}");
+                    assert_eq!(x,run(&single),"single source seed={seed} count={count} expensive={expensive}");
                     exact+=x.len();
                 }
             }
         }
         println!("DR40_PREFIX_BUDGET_EXACT words={exact}");
         println!("DR42_FIXED_BUDGET_EXACT words={exact}");
+        println!("DR46_SINGLE_BUDGET_EXACT words={exact}");
     }
 
     #[test]
@@ -4150,6 +4188,8 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         };
         // SAFETY: a live buffer.
         let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        DR46_SINGLE_SOURCE.set(Some(true));
+        DR46_SINGLE_SOURCE_HITS.set(0);
         for _ in 0..2 {
             // SAFETY: the mapping holds 256 bytes; nothing runs.
             unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
@@ -4187,6 +4227,9 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every execution runs what it asked for");
         }
+        assert_eq!(DR46_SINGLE_SOURCE_HITS.get(),0,"two-source batches must keep the original clamp");
+        DR46_SINGLE_SOURCE.set(None);
+        println!("DR46_MULTI_SOURCE_FALLBACK_EXACT batches=24");
     }
 
     /// What clamps of a frame cost on the card one by one and in batches

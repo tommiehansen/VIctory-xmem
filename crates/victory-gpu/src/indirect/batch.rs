@@ -50,10 +50,14 @@ groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
+#if SINGLE_SOURCE
+    return src0.Load(at);
+#else
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
     if (source == 2) return src2.Load(at);
     return src3.Load(at);
+#endif
 }
 #if VECTOR_ARGUMENT_CLAMP
 uint4 load_record(uint source, uint at, uint words) {
