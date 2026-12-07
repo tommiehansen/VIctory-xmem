@@ -2627,7 +2627,7 @@ mod tests {
 
     #[test]
     fn dr39_fused_pair_runtime() {
-        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair};
+        use crate::query::fused::{Certificate,Recording,RetiredGroups,record_admitted_pair};
         let host = host().expect("WARP host");
         let device = &host.device;
         let frequency = host.dr35_timestamp_frequency();
@@ -2727,7 +2727,7 @@ mod tests {
             let cert=Certificate {generation:1,conservative:true,side_effect_free:true};
             let previous=Certificate {generation:if same_state {1}else{2},..cert};
             let consumer_cert=Certificate {generation:if stale_consumer {2}else{1},..cert};
-            let plan=Plan::admit(enabled,cert,previous,count,width,instances,retired);
+            let prepared=Recording::prepare(device,enabled,cert,previous,consumer_cert,count,width,instances,retired);
             let hidden_at = |i: u32| match pattern {
                 0 => i < hidden,
                 1 => (i*17)%count < hidden,
@@ -2766,7 +2766,16 @@ mod tests {
                 consumer.list.OMSetStencilRef(if hidden_at(index) {38}else{37});
                 consumer.list.DrawInstanced(3,instances,0,0);
             };
-            let resolved=unsafe {record_pair(device,&producer,&consumer,plan,count,consumer_cert,produce,between,consume)};
+            // The caller's ordinary draw path is not inside the native
+            // recorder. Rejection/allocation failure executes it directly.
+            let resolved=if let Some(prepared)=prepared {
+                Some(unsafe {record_admitted_pair(prepared,&producer,&consumer,produce,between,consume)})
+            } else {
+                for index in 0..count {produce(index);}
+                between();
+                for index in 0..count {consume(index);}
+                None
+            };
             let native=resolved.is_some();
             let queries=resolved.as_ref().map_or(0,|r|r.groups());
             unsafe {
