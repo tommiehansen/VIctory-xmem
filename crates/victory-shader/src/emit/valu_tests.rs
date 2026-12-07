@@ -2879,3 +2879,86 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+#[test]
+#[ignore = "native integer ordering paired exact oracle"]
+fn dr21_integer_order_exact() {
+    let edge = [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    let mut inputs = Vec::new();
+    for a in edge {
+        for b in edge {
+            for c in edge {
+                inputs.push([a,b,c,0]);
+            }
+        }
+    }
+    inputs.extend((0..256u32).map(|i| [
+        0x9e37_79b9u32.wrapping_mul(i+1),
+        0x85eb_ca6bu32.wrapping_mul(i+7).rotate_left(i&31),
+        0xc2b2_ae35u32.wrapping_mul(i+13).rotate_right(i&31),0]));
+    let mut ran = 0;
+    for native in [false,true] {
+        lower::TEST_INTEGER_ORDER.set(native);
+        for opcode in [0x152,0x153,0x155,0x156,0x158,0x159] {
+            let shader = build_valu_cs(&vop3(opcode,0,vgpr(1),vgpr(2),vgpr(3)));
+            run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+                let mut values = [inp[0],inp[1],inp[2]];
+                if matches!(opcode,0x152|0x155|0x158) {
+                    values.sort_by_key(|&x| x as i32);
+                } else {
+                    values.sort_unstable();
+                }
+                let index = match opcode { 0x152|0x153 => 0, 0x155|0x156 => 2, _ => 1 };
+                assert_eq!(got,values[index],"opcode={opcode:x} native={native} {inp:?}");
+                ran += 1;
+            });
+        }
+        let mut chain = vop3(0x158,5,vgpr(1),vgpr(2),vgpr(3)).to_vec();
+        chain.extend(vop3(0x155,6,vgpr(5),vgpr(2),vgpr(1)));
+        chain.extend(vop3(0x152,0,vgpr(6),vgpr(3),vgpr(5)));
+        let shader = build_valu_cs(&chain);
+        run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+            let (a,b,c) = (inp[0] as i32,inp[1] as i32,inp[2] as i32);
+            let mut values=[a,b,c];
+            values.sort_unstable();
+            let med=values[1];
+            let want=med.max(b).max(a).min(c).min(med) as u32;
+            assert_eq!(got,want);
+            ran+=1;
+        });
+    }
+    lower::TEST_INTEGER_ORDER.set(true);
+    assert_eq!(ran,5334);
+    println!("DR21_INTEGER_ORDER_EXACT count={ran}");
+}
+
+#[test]
+#[ignore = "paired native integer order export"]
+fn dr21_integer_order_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut chain=vop3(0x158,5,vgpr(1),vgpr(2),vgpr(3)).to_vec();
+    chain.extend(vop3(0x155,6,vgpr(5),vgpr(2),vgpr(1)));
+    chain.extend(vop3(0x152,0,vgpr(6),vgpr(3),vgpr(5)));
+    let bodies=[
+        vop3(0x152,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x153,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x155,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x158,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x159,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        chain,
+        vop3(0x14a,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+    ];
+    for (case,body) in bodies.iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_INTEGER_ORDER.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR21_INTEGER_ORDER_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_INTEGER_ORDER.set(true);
+}
