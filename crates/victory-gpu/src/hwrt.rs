@@ -8190,26 +8190,29 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
-        let medium_pressure = {
+        let admission = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get_packed(&key) {
                 list.keep(entry.upload.buffer());
                 return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.upload.buffer().clone()));
             }
-            cache.medium_pressure()
+            cache.upload_admission()
         };
         let mut bytes = Vec::new();
         let decoded = decode_title_meshlet_ib(ib_va, icount, flip_winding, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         const NO_MEMORY: &str = "meshlet indices: no upload memory for them";
-        let upload = meshlet_upload::upload(&self.device, &bytes, &self.meshlet_uploads, medium_pressure).map_err(|_| NO_MEMORY)?;
+        let upload = meshlet_upload::upload(&self.device, &bytes, &self.meshlet_uploads, admission).map_err(|_| NO_MEMORY)?;
         let gpu_va = upload.gpu_va();
         let (group, charge) = upload.cache_charge();
         let entry = DecodedIb { upload, gpu_va, icount: decoded.icount, max_index: decoded.max_index };
         list.keep(entry.upload.buffer());
         let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.upload.buffer().clone());
-        let evicted = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner())
-            .insert_packed(key, entry, group, charge);
+        let evicted = {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            cache.note_small_upload(meshlet_upload::is_small(bytes.len()));
+            cache.insert_packed(key, entry, group, charge)
+        };
         drop(evicted);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Ok(ret)
