@@ -489,23 +489,54 @@ struct RootTablePublication {
 }
 
 impl RootTablePublication {
-    fn clear(&mut self) { self.tables = 0; self.writes = 0; }
+    // No write proof is visible until its table bit is published again.
+    fn clear(&mut self) { self.tables = 0; }
 
-    fn prepared(&self, epoch: u64, param: u32, writes: bool) -> bool {
-        self.epoch == epoch && 1u64.checked_shl(param).is_some_and(|bit|
-            self.tables & bit != 0 && (!writes || self.writes & bit != 0))
+    fn prepared(&self, epoch: impl FnOnce() -> u64, param: u32, writes: bool) -> bool {
+        let Some(bit) = 1u64.checked_shl(param) else { return false };
+        self.tables & bit != 0 && (!writes || self.writes & bit != 0) && self.epoch == epoch()
     }
 
     fn publish(&mut self, epoch: u64, param: u32, writes: bool) {
-        if self.epoch != epoch {
-            self.clear();
+        if self.tables == 0 || self.epoch != epoch {
             self.epoch = epoch;
-        }
-        if let Some(bit) = 1u64.checked_shl(param) {
+            let bit = 1u64.checked_shl(param).unwrap_or(0);
+            self.tables = bit;
+            self.writes = if writes { bit } else { 0 };
+        } else if let Some(bit) = 1u64.checked_shl(param) {
             self.tables |= bit;
             if writes { self.writes |= bit; }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pr_root_table_empty_proof() {
+    let mut p = RootTablePublication::default();
+    assert!(!p.prepared(|| panic!("empty proof read epoch"),0,false));
+    p.publish(1,0,true);
+    p.publish(1,63,false);
+    assert!(p.prepared(|| 1,0,true));
+    assert!(p.prepared(|| 1,63,false));
+    assert!(!p.prepared(|| panic!("missing write proof read epoch"),63,true));
+    assert!(!p.prepared(|| 2,0,false));
+    assert!(!p.prepared(|| panic!("invalid param read epoch"),64,false));
+    p.clear();
+    assert!(!p.prepared(|| panic!("cleared proof read epoch"),0,true));
+    p.publish(1,0,false);
+    assert!(p.prepared(|| 1,0,false));
+    assert!(!p.prepared(|| 1,0,true));
+    assert!(!p.prepared(|| 1,63,false));
+    p.publish(1,0,true);
+    assert!(p.prepared(|| 1,0,true));
+    p.publish(2,63,true);
+    assert!(!p.prepared(|| 2,0,false));
+    assert!(p.prepared(|| 2,63,true));
+    p.publish(3,64,true);
+    assert!(!p.prepared(|| 3,63,true));
+    p.publish(3,0,false);
+    assert!(!p.prepared(|| 3,0,true));
 }
 
 #[cfg(test)]
@@ -3023,7 +3054,7 @@ impl State {
         writes: bool,
     ) -> bool {
         let reuse = root_table_reuse();
-        if reuse && self.root_publication[usize::from(compute)].prepared(list.epoch(), param, writes) {
+        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, writes) {
             return true;
         }
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
@@ -3117,7 +3148,7 @@ impl State {
         biased: bool,
     ) -> bool {
         let reuse = root_table_reuse();
-        if reuse && self.root_publication[usize::from(compute)].prepared(list.epoch(), param, false) {
+        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, false) {
             return true;
         }
         let heap = match self.heaps[0] {
