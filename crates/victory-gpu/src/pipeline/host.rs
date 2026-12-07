@@ -2906,6 +2906,7 @@ mod tests {
                 let mut total_delta=Vec::new();
                 let mut gpu_delta=Vec::new();
                 let mut aa_delta=Vec::new();
+                let mut aa_gpu_delta=Vec::new();
                 for pair in 0..16 {
                     let (a,b)=if pair%2==0 {
                         (record(false,count,instances,hidden,pattern,&prior,&retired,same,false),
@@ -2922,6 +2923,7 @@ mod tests {
                         let aa=record(false,count,instances,hidden,pattern,&prior,&retired,same,false);
                         let ab=record(false,count,instances,hidden,pattern,&prior,&retired,same,false);
                         aa_delta.push((ab.0 as f64/aa.0 as f64-1.0)*100.0);
+                        aa_gpu_delta.push((ab.1+ab.2) as i128-(aa.1+aa.2) as i128);
                     }
                     total_delta.push((b.0 as f64/a.0 as f64-1.0)*100.0);
                     gpu_delta.push((b.1+b.2) as i128-(a.1+a.2) as i128);
@@ -2933,6 +2935,9 @@ mod tests {
                 let gpu=(gpu_delta[7]+gpu_delta[8])/2;
                 aa_delta.sort_by(f64::total_cmp);
                 let aa=(aa_delta[1]+aa_delta[2])/2.0;
+                aa_gpu_delta.sort();
+                let aa_gpu=(aa_gpu_delta[1]+aa_gpu_delta[2])/2;
+                println!("DR41_AA_GPU count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} gpu_delta_ns={aa_gpu} samples={aa_gpu_delta:?}");
                 println!("DR39_GATE count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} total_pct={total:+.6} gpu_delta_ns={gpu} aa_pct={aa:+.6} exact");
                 if total>0.0||gpu>0 {regressions.push((count,prev,hidden,pattern,same,total,gpu));}
             }
