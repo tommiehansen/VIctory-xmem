@@ -1,0 +1,34 @@
+name: PR shadow IA actual indexed draw qualification
+on:
+  push:
+    branches: ['prc/dr14-shadow-ia-compact-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib exact_shadow_ia_bindings -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib pr_shadow_ia_indexed_draw_paired -- --ignored --nocapture --test-threads=1 | tee ia.log
+          test "$(grep -c 'PR_SHADOW_IA case=' ia.log)" = 64
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_SHADOW_IA case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('ia.log').read())
+          bad=[]
+          for case in ('warm','mixed','mutation','reset_state'):
+              p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_SHADOW_IA_GATE case={case} pct={pct:.4f}')
+              if pct>0: bad.append((case,pct))
+          assert not bad,bad
+          PY
