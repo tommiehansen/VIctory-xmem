@@ -4099,7 +4099,7 @@ impl State {
             // uses it, and its slots then: `descriptor::make_waiting`).
             if let Some(View::Shader(object, _)) =
                 heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
+                && !crate::resource::is_buffer_resource(object as This)
                 && !crate::resource::title_fills(object as This)
             {
                 host.texture_slot_done(index, write, None);
