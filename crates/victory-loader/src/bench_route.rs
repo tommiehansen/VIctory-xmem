@@ -1523,8 +1523,14 @@ mod tests {
     #[test]
     fn a_fault_in_a_guarded_call_is_caught() {
         unsafe extern "system" fn fault(_: usize, _: usize) -> u64 {
-            // SAFETY: deliberately unmapped; the guard is what is tested.
-            unsafe { std::ptr::read_volatile(1 as *const u64) }
+            // Deliberate native access violation, not a Rust pointer precondition panic.
+            let value: u64;
+            unsafe {
+                std::arch::asm!("mov {value}, qword ptr [{address}]",
+                    address = in(reg) 0usize, value = lateout(reg) value,
+                    options(nostack, readonly));
+            }
+            value
         }
         // SAFETY: deliberately faults; the guard catches it.
         let caught = unsafe { guarded(fault as *const () as usize, 0, 0) };
