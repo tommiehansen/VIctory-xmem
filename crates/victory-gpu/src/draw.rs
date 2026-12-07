@@ -6834,6 +6834,18 @@ fn dr39_replication_state_exact() {
     }
     assert!(rep::canonical_view(src,4096,&crate::shadow::peek(src,4096).unwrap()));
     assert!(rep::canonical_view(dst+32,128*1024,&crate::shadow::peek(dst+32,128*1024).unwrap()));
+    let pair_ids=|a,alen,b,blen|crate::shadow::peek_replication_pair(a,alen,b,blen).map(|(x,y)|(x.id(),y.id()));
+    let oracle_ids=|a,alen,b,blen|crate::shadow::peek_replication(a,alen).zip(crate::shadow::peek_replication(b,blen)).map(|(x,y)|(x.id(),y.id()));
+    let mut pair_cases=0;
+    for (a,alen,b,blen) in [
+        (src,4096,dst+32,128*1024),(dst+32,128*1024,src,4096),
+        (src+16,4096,dst+32,65536),(src,0,dst+32,65536),
+        (src,4096,dst+32,0),(u64::MAX-4,16,dst+32,65536),
+        (src,4096,dst+32,DST_BYTES),(src+SOURCE_BYTES,4096,dst+32,65536)
+    ]{
+        assert_eq!(pair_ids(a,alen,b,blen),oracle_ids(a,alen,b,blen));
+        pair_cases+=1;
+    }
     assert!(crate::inplace::replication_disjoint(src,4096,dst+32,128*1024));
     let (initial,initial_ptr)=host.shared_buffer(PAGE+DST_BYTES).unwrap();
     let (back,back_ptr)=host.shared_buffer(DST_BYTES).unwrap();
@@ -6949,8 +6961,16 @@ fn dr39_replication_state_exact() {
     });
     assert!(crate::shadow::peek(src,4096).is_none());
     assert!(rep::canonical_view(src,4096,&crate::shadow::peek_replication(src,4096).unwrap()));
+    for (a,alen,b,blen) in [(src,4096,dst+32,65536),(dst+32,65536,src,4096),(src,4096,src+16,4096)]{
+        assert_eq!(pair_ids(a,alen,b,blen),oracle_ids(a,alen,b,blen));
+        pair_cases+=1;
+    }
     crate::shadow::register(src as usize,src,SOURCE_BYTES);
     assert!(crate::shadow::peek_replication(src,4096).is_none(),"unmade named buffer must not select a loose window");
+    assert!(pair_ids(src,4096,dst+32,65536).is_none());
+    assert!(pair_ids(dst+32,65536,src,4096).is_none());
+    pair_cases+=2;
+    println!("DR47_SHADOW_PAIR_EXACT cases={pair_cases}");
     crate::shadow::unregister(src as usize,src);
     crate::pipeline::with_replication_fixture(&native,|pipeline|{
         run(pipeline,256,false,false,1024);run(pipeline,256,true,true,1024);

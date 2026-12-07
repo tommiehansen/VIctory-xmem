@@ -259,12 +259,14 @@ impl HostList {
         let dst_len = u64::from(count)*4;
         if !rep::placement_available(src,src_len,dst,dst_len){return rep::refuse("placement");}
         if !crate::inplace::replication_disjoint(src,src_len,dst,dst_len){return rep::refuse("physical overlap or unknown mapping");}
-        let existing=|address,len|{
-            if src_id.is_none(){crate::shadow::peek_replication(address,len)}
-            else{crate::shadow::peek(address,len).filter(|s|s.in_place())}
+        let (from,to)=if src_id.is_none(){
+            let Some(pair)=crate::shadow::peek_replication_pair(src,src_len,dst,dst_len) else{return rep::refuse("canonical shadow pair");};
+            pair
+        }else{
+            let Some(from)=crate::shadow::peek(src,src_len).filter(|s|s.in_place()) else{return rep::refuse("source shadow");};
+            let Some(to)=crate::shadow::peek(dst,dst_len).filter(|s|s.in_place()) else{return rep::refuse("destination shadow");};
+            (from,to)
         };
-        let Some(from)=existing(src,src_len) else{return rep::refuse("source shadow");};
-        let Some(to)=existing(dst,dst_len) else{return rep::refuse("destination shadow");};
         if src_id.is_some_and(|id|from.id()!=id) || to.id() != dst_id || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
             || from.left(src)<src_len || to.left(dst)<dst_len { return rep::refuse("shadow identity or extent"); }
         // Canonical records bind the UM mirror itself, not a root table.
@@ -286,7 +288,8 @@ impl HostList {
         if !matches!(route,Route::Native(_)) { return rep::refuse("native route identity/extent"); }
         let Some(host) = host() else { return false; };
         // Root descriptor alignment is independent of the title address.
-        if vector.is_some() && (from.gpu(src)|to.gpu(dst))&15!=0{return rep::refuse("vector GPU alignment");}
+        let vector_addresses=vector.map(|_|(from.gpu(src),to.gpu(dst)));
+        if vector_addresses.is_some_and(|(a,b)|(a|b)&15!=0){return rep::refuse("vector GPU alignment");}
         // Direct root tables already hold both shadows. Canonical binding
         // registered the destination write but did not retain the root views.
         // Acquire the ordinary list-owned leases only after all refusal checks.
@@ -307,8 +310,8 @@ impl HostList {
         let enhanced = enhanced_wait_list(host, &self.list);
         unsafe {
             record_full_wait(&self.list, enhanced.as_ref());
-            if let Some(kernel)=vector{
-                rep::record_vector(&self.list,kernel,groups,from.gpu(src),to.gpu(dst));
+            if let (Some(kernel),Some((a,b)))=(vector,vector_addresses){
+                rep::record_vector(&self.list,kernel,groups,a,b);
                 #[cfg(test)]
                 rep::STATE_TEST_VECTOR_HITS.set(rep::STATE_TEST_VECTOR_HITS.get()+1);
             }else{

@@ -1649,6 +1649,39 @@ pub(crate) fn peek_replication(address:u64,len:u64)->Option<Arc<Shadow>>{
     Some(shadow)
 }
 
+// Resolve both canonical operands against the same named-map snapshot.
+// An unmade named entry still blocks a loose lookup. Never nest the maps'
+// locks; retained Arcs keep the selected identities alive for later proof.
+pub(crate) fn peek_replication_pair(src:u64,src_len:u64,dst:u64,dst_len:u64)->Option<(Arc<Shadow>,Arc<Shadow>)>{
+    if src_len==0 || dst_len==0{return None;}
+    let src_end=src.checked_add(src_len)?;
+    let dst_end=dst.checked_add(dst_len)?;
+    let (a,b)={
+        let map=buffers_read();
+        let named=|address,end|map.range(..=(address,usize::MAX)).rev().take(64)
+            .find(|(_,entry)|entry.end>=end).map(|(_,entry)|entry.shadow.clone());
+        (named(src,src_end),named(dst,dst_end))
+    };
+    let (from,to)=if a.is_none() || b.is_none(){
+        let loose=LOOSE.read().unwrap_or_else(|e|e.into_inner());
+        let resolve=|named:Option<Option<Arc<Shadow>>>,address:u64,end:u64|{
+            match named {
+                Some(shadow)=>shadow,
+                None=>{
+                    end.checked_add(WINDOW-1)?;
+                    loose.get(&window_of(address,end,WINDOW)).cloned()
+                }
+            }
+        };
+        (resolve(a,src,src_end)?,resolve(b,dst,dst_end)?)
+    }else{
+        (a??,b??)
+    };
+    let valid=|s:&Shadow,address,len|s.in_place() && s.offset_in(address).is_some() && s.left(address)>=len;
+    if !valid(&from,src,src_len) || !valid(&to,dst,dst_len){return None;}
+    Some((from,to))
+}
+
 #[cfg(test)]
 pub(crate) fn register_replication_window_fixture(start:u64,len:u64,placed:crate::inplace::Placed){
     assert_eq!(window_of(start,start+len,WINDOW),(start,len));

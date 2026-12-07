@@ -38,6 +38,7 @@ jobs:
           grep 'DR44_VECTOR_REBIND_EXACT words=49152' vector.log
           grep 'DR46_DEFERRED_FALLBACK_EXACT words=49152' vector.log
           grep 'DR42_REPL_LOOSE_EXACT words=98304' vector.log
+          grep 'DR47_SHADOW_PAIR_EXACT cases=13' vector.log
           grep 'DR44_CAPTURE_BYPASS_EXACT calls=137' vector.log
           test "$(grep -c 'DR39_REPL_STATE_GATE ' vector.log)" -eq 4
           # A successful executable is not a qualified performance gate.
