@@ -1635,6 +1635,7 @@ mod tests {
             let phases=std::cell::Cell::new([0u128;5]);
             let run=|legacy:bool,split:bool| {
                 initialize();
+                crate::draw::DR42_PSO_LEGACY.set(legacy);
                 let before=count_copies();
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
