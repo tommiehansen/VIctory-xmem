@@ -1540,7 +1540,13 @@ impl Shadow {
     /// span, use the existing batched pull instead of waiting per page.
     /// No freshness is published until take_all returns under copied's lock.
     fn take_first(&self, from: usize, to: usize,
-        mut bulk: impl FnMut(*mut u8, *const u8, usize) -> bool) -> usize {
+        bulk: impl FnMut(*mut u8, *const u8, usize) -> bool) -> usize {
+        self.take_first_resolved(from,to,bulk,|dst,src,n|crate::host::copy_mapped(dst,src,n,false))
+    }
+
+    fn take_first_resolved(&self,from:usize,to:usize,
+        mut bulk:impl FnMut(*mut u8,*const u8,usize)->bool,
+        mut single:impl FnMut(*mut u8,*const u8,usize))->usize {
         let n = to - from;
         let start = self.start as usize;
         if n > PAGE && from >= start && to <= (self.start + self.len) as usize {
@@ -1562,7 +1568,7 @@ impl Shadow {
         let mut at = from;
         while at < to {
             let n = (PAGE - at % PAGE).min(to - at);
-            self.copy(at, at + n);
+            self.copy_resolved(at,at+n,&mut single);
             SEND[0].fetch_add(n as u64, Ordering::Relaxed);
             SEND[2].fetch_add(n as u64, Ordering::Relaxed);
             SEND[3].fetch_add(1, Ordering::Relaxed);
@@ -1573,11 +1579,16 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.copy_resolved(from,to,|dst,src,n|crate::host::copy_mapped(dst,src,n,false))
+    }
+
+    fn copy_resolved(&self,from:usize,to:usize,
+        mut read:impl FnMut(*mut u8,*const u8,usize))->usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        read(at,from as *const u8,to-from);
         self.card_changed(from - start, to - start);
         to - from
     }
@@ -2388,4 +2399,51 @@ fn prc_card_shadow_span_actual_activation() {
         println!("PRC_CARD_SPAN_ACTIVATION PASS pair={pair} baseline_ns={} candidate_ns={}",samples[0],samples[1]);
     }
     std::mem::forget(held);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore="actual D3D12 copy queue, synthetic mirror resolver"]
+fn pr_card_span_resolved_copy_queue_paired() {
+    // Exact aligned logical guest spans; no physical card allocation claimed.
+    let start=0x2000000000usize;
+    for pages in [4usize,16,32] {
+        let size=pages*PAGE;
+        let src:Vec<u8>=(0..size).map(|i|(i.wrapping_mul(31)+i/4099) as u8).collect();
+        let reader=crate::pull::PrResolvedReader::new(start,&src);
+        let mut held=vec![0xcdu8;size];
+        let shadow=Shadow::unbacked(start as u64,held.as_mut_ptr(),size as u64);
+        shadow.keep_stores();
+        let single=|dst,src:*const u8,n|{assert!(reader.read(dst,src as usize,n));};
+        // A bulk attempt that copied a prefix but failed must still retry all bytes.
+        let before=reader.submitted();
+        assert_eq!(shadow.take_first_resolved(start,start+size,|dst,src,_|{
+            assert!(reader.read(dst,src as usize,PAGE)); false
+        },single),size);
+        assert_eq!(reader.submitted()-before,(pages+1) as u64);
+        assert_eq!(held,src);
+        assert_eq!(&*shadow.card.as_ref().unwrap().dirty.lock().unwrap(),&[(0,size)]);
+        let mut measure=|candidate:bool|{
+            shadow.card.as_ref().unwrap().dirty.lock().unwrap().clear();
+            held.fill(0xcd);
+            let before=reader.submitted();
+            let begin=std::time::Instant::now();
+            let got=shadow.take_first_resolved(start,start+size,|dst,src,n|{
+                candidate && reader.read(dst,src as usize,n)
+            },single);
+            let elapsed=begin.elapsed().as_nanos();
+            let copies=reader.submitted()-before;
+            assert_eq!(got,size);
+            assert_eq!(held,src);
+            assert_eq!(&*shadow.card.as_ref().unwrap().dirty.lock().unwrap(),&[(0,size)]);
+            assert_eq!(copies,if candidate{size.div_ceil(4<<20) as u64}else{pages as u64});
+            (elapsed,copies)
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..16 {
+            let (base,cand)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+            println!("PR_CARD_SPAN_RESOLVED pages={pages} pair={pair} baseline_ns={} candidate_ns={} base_copies={} candidate_copies={}",base.0,cand.0,base.1,cand.1);
+        }
+        std::mem::forget(held);
+    }
 }
