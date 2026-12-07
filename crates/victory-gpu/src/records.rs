@@ -640,6 +640,25 @@ pub(crate) fn native_raw_publish_one(prepared: NativeRawPrepared) -> Option<Nati
     Some(lease)
 }
 
+// The non-packed singleton fallback retains the caller's snapshot.
+// Avoid the generic slice loop and key array on this proven one-view path.
+pub(crate) fn native_raw_publish_borrowed_one(prepared: &NativeRawPrepared) -> Option<NativeRawLease> {
+    let heap = canon().host;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    let slot = heap.dynamic(1);
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"slot_allocation",1,slot.is_some());
+    let slot = slot?;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    heap.raw_at(slot, &prepared.buffer, prepared.offset, u64::from(prepared.len));
+    let lease = NativeRawLease { heap, slot, count: 1, _buffers: vec![prepared.buffer.clone()] };
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"descriptor_publication",1,true);
+    Some(lease)
+}
+
 /// Validate the complete carried record, not just its tag or slot hint.
 /// Only exact read-only placed buffer views are admitted initially.
 fn native_record_range(words: [u32; 8], start: u64, len: u64) -> Option<(u64, u32)> {
