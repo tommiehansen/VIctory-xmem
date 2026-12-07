@@ -18482,12 +18482,14 @@ impl<'a> Lower<'a> {
                             let (slot, word) = self.native_fixed_descriptor(*load).unwrap();
                             let kind = super::native_minimum_kind(end).unwrap();
                             let index = self.host_word(RootType::Other(kind), slot, word);
-                            let bit = self.s.m.i32(super::NATIVE_MINIMUM_OOB);
-                            let bit = self.s.m.bin(c, Bin::And, index, bit);
-                            let zero = self.s.m.i32(0);
-                            let outside = self.s.m.cmp(c, pred::NE, bit, zero);
-                            let sentinel = self.s.m.i32(0xffff_fff0);
-                            self.s.m.select(c, outside, sentinel, off)
+                            // A flagged descriptor is shorter than end <= 4108.
+                            // The injected bit selects an aligned offset >= 8192;
+                            // unflagged addresses and whole-access zeros are exact.
+                            let shift = self.s.m.i32(18);
+                            let bit = self.s.m.bin(c, Bin::LShr, index, shift);
+                            let mask = self.s.m.i32(super::NATIVE_MINIMUM_SENTINEL_BIT);
+                            let bit = self.s.m.bin(c, Bin::And, bit, mask);
+                            self.s.m.bin(c, Bin::Or, off, bit)
                         } else {
                             self.native_wide_at(h, off, 4 * count)
                         }
