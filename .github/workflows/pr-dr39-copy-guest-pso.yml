@@ -1,0 +1,16 @@
+name: PR DR39 copy guest PSO diagnosis
+on:
+  push:
+    branches: ['pr/dr39-copy-guest-pso-diagnostic-20261207']
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_NATIVE_SEMANTIC_COPY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib dr36_native_copy_guest_activation -- --nocapture --test-threads=1
