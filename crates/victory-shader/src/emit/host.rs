@@ -1134,6 +1134,8 @@ fn transition(
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
+    /// A 2D RGBA32F SRV with explicit mip chain in subresource order.
+    TextureMips(u32, u32, u16, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1328,9 +1330,10 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(None, Some(&desc), at);
                     }
-                    View::Texture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::TextureMips(..) | View::Cube(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
+                            View::TextureMips(w, h, mips, t) => (w, h, t, 1, mips),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips),
                             _ => unreachable!(),
                         };
@@ -1392,9 +1395,20 @@ impl Host {
                                 },
                             },
                         };
+                        let two_d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MipLevels: u32::from(mips),
+                                    ..Default::default()
+                                },
+                            },
+                        };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            Some(if faces == 6 { &cube as *const _ } else { &two_d as *const _ }),
                             at,
                         );
                         keep.push(tex);
