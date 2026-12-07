@@ -359,22 +359,25 @@ pub(crate) mod fused {
     /// Caller proves the producer/consumer coverage and side-effect contract,
     /// no nested predication, and ordered submission with no intervening reset.
     /// The intermediate callback records only the ordinary pass boundary.
+    #[inline]
     pub(crate) unsafe fn record_pair(device:&ID3D12Device,producer:&HostList,consumer:&HostList,
         plan:Option<Plan>,count:u32,consumer_certificate:Certificate,
         mut producer_draw:impl FnMut(u32),between:impl FnOnce()->Certificate,mut consumer_draw:impl FnMut(u32))
         ->Option<Resolved> {
+        // Reject before constructing native objects or entering either
+        // predication loop. Keep the ordinary path as one linear block.
         let recording=plan.filter(|p|p.count==count && p.certificate==consumer_certificate)
             .and_then(|p|Recording::new(device,p));
-        let resolved=match recording {
-            Some(r)=>Some(unsafe {r.produce(producer,&mut producer_draw)}),
-            None=>{for i in 0..count {producer_draw(i);}None}
+        let Some(recording)=recording else {
+            for i in 0..count {producer_draw(i);}
+            between();
+            for i in 0..count {consumer_draw(i);}
+            return None;
         };
+        let resolved=unsafe {recording.produce(producer,producer_draw)};
         let observed=between();
-        match &resolved {
-            Some(r)=>unsafe {r.consume(consumer,observed,&mut consumer_draw)},
-            None=>{for i in 0..count {consumer_draw(i);}}
-        }
-        resolved
+        unsafe {resolved.consume(consumer,observed,consumer_draw)};
+        Some(resolved)
     }
 
     impl Resolved {
