@@ -242,6 +242,9 @@ struct Block {
 struct Small {
     gpu: bool,
     used: u16,
+    // One bit at the start of each live hand-out, even when two
+    // allocations touch. A native Piece may not cross that boundary.
+    starts: u16,
     // Released slots still written by an outstanding storage read.
     resting: u16,
 }
@@ -408,7 +411,10 @@ impl State {
         if end>base+PAGE{return false;}
         let from=(at-base)/SLOT;let to=(end-base).div_ceil(SLOT);
         let mask=(((1u32<<(to-from))-1)<<from) as u16;
-        small.used&mask==mask && small.resting&mask==0
+        // A subview of one allocation is valid; a span crossing the
+        // next allocation's first slot is not, even if both are live.
+        let interior=mask & !(1u16<<from);
+        small.used&mask==mask && small.resting&mask==0 && small.starts&interior==0
     }
 
     /// Whether a storage read still writes the block of 2^`order` pages at
@@ -537,6 +543,8 @@ impl State {
     }
 
     fn set_small(&mut self, page: u32, s: Small) {
+        debug_assert_eq!(s.starts & !s.used,0);
+        debug_assert_eq!((s.used & !(s.used<<1)) & !s.starts,0);
         if let Some(old) = self.small.insert(page, s) {
             self.index(page, old, false);
         }
@@ -577,6 +585,7 @@ impl State {
                 let mut s = self.small[&page];
                 let slot = first_fit(s.used | s.resting, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
+                s.starts |= 1u16 << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
             }
@@ -596,7 +605,7 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, resting: 0 });
+        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, starts: 1, resting: 0 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -620,7 +629,7 @@ impl State {
                 Some(b) if trim_block && b.order == 0 && b.committed == 1 && (b.kind == Kind::Gpu)==gpu => {
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX, resting: 0 });
+                    self.set_small(page, Small { gpu, used: u16::MAX, starts: 1, resting: 0 });
                     add(MADE_SMALL, 1);
                 }
                 _ => {
@@ -642,6 +651,13 @@ impl State {
             return;
         }
         s.used &= !mask;
+        s.starts &= !mask;
+        // A partial release may split one hand-out. The surviving tail
+        // begins a new live range and cannot be merged with a later reuse.
+        let end=slot+n;
+        if end<16 && s.used & (1u16<<end)!=0 {
+            s.starts |= 1u16<<end;
+        }
         self.sys.given_back(address, (n as usize) << 12);
         if s.used != 0 {
             if self.sys.written(address, (n as usize) * SLOT) { s.resting |= mask; }
@@ -1165,6 +1181,36 @@ mod tests {
     }
 
     #[test]
+    fn native_admission_never_crosses_adjacent_small_handouts() {
+        let (mut st, _log)=arena(2);
+        let t=Title::with_budget((2*PAGE) as u64);
+        let a=st.slots(&t,4,false).unwrap();
+        let b=st.slots(&t,2,false).unwrap();
+        assert_eq!(b,a+4*SLOT);
+        assert!(st.live_range(a,4*SLOT));
+        assert!(st.live_range(a+SLOT+17,3*SLOT-17));
+        assert!(st.live_range(b,2*SLOT));
+        assert!(!st.live_range(b-1,2));
+        assert!(!st.live_range(a,6*SLOT));
+        // Release the middle of a hand-out, then reuse the hole.
+        st.unslot(&t,a+SLOT,2,false,false,"test split");
+        assert!(st.live_range(a,SLOT));
+        assert!(st.live_range(a+3*SLOT,SLOT));
+        assert!(!st.live_range(a,4*SLOT));
+        let c=st.slots(&t,2,false).unwrap();
+        assert_eq!(c,a+SLOT);
+        assert!(st.live_range(c,2*SLOT));
+        assert!(!st.live_range(c-1,2));
+        assert!(!st.live_range(c+2*SLOT-1,2));
+        assert!(!st.live_range(a,6*SLOT));
+        st.unslot(&t,a,1,false,false,"test prefix");
+        st.unslot(&t,c,2,false,false,"test reused");
+        st.unslot(&t,a+3*SLOT,1,false,false,"test tail");
+        st.unslot(&t,b,2,false,false,"test adjacent");
+        assert_eq!(t.used(),0);
+    }
+
+    #[test]
     fn a_map_over_the_budget_is_refused_and_the_title_told() {
         let (mut st, log) = arena(64);
         let t = Title::with_budget(4 * PAGE as u64);
@@ -1236,7 +1282,9 @@ mod tests {
         // with its first three slots handed out, still counted.
         assert_eq!(t.used(), PAGE as u64);
         let page = st.page_of(at[1]).unwrap();
-        assert_eq!(st.small.get(&page).map(|s| s.used), Some(0b111));
+        assert_eq!(st.small.get(&page).map(|s| (s.used,s.starts)), Some((0b111,1)));
+        assert!(st.live_range(at[1],3*SLOT));
+        assert!(!st.live_range(at[1],3*SLOT+1));
         assert!(log.lock().unwrap().committed.contains(&at[1]));
         // The kept slots given back empty the page.
         st.unslot(&t, at[1], 3, false, false, "test");
