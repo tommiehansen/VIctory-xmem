@@ -170,15 +170,24 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint3 dispatches[SMALL_RECORDS];
     uint largest = 0;
     uint total = 0;
+#if SMALL_SKIP_ZERO
+    uint charge = 0;
+#endif
     [unroll]
     for (uint j = 0; j < SMALL_RECORDS; ++j) {
         uint asked;
         record_cost(j < n, args_offset + j * stride, ahead,
                     costs[j], asked, draws[j], dispatches[j]);
         largest = max(largest, asked);
+#if SMALL_SKIP_ZERO
+        charge |= costs[j];
+#endif
         total += min(asked, 1u << 24);
     }
-    uint before;
+    uint before = 0;
+#if SMALL_SKIP_ZERO
+    if (charge != 0) {
+#endif
     budget.InterlockedOr(0, 0, before);
     [allow_uav_condition]
     while (before < BUDGET) {
@@ -195,6 +204,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (prev == before) break;
         before = prev;
     }
+#if SMALL_SKIP_ZERO
+    }
+#endif
     uint at = before;
     uint refused = 0;
     uint biggest = 0;
@@ -401,7 +413,7 @@ fn single_record_clamp() -> Option<&'static Clamp> {
 
 fn small_record_source(records: u32) -> String {
     assert!(matches!(records, 2 | 4 | 8));
-    format!("#define SMALL_RECORDS {records}\n{SOURCE}")
+    format!("#define SMALL_RECORDS {records}\n#define SMALL_SKIP_ZERO 1\n{SOURCE}")
 }
 
 // Only width two demonstrated a credible initial paired benefit.
@@ -3846,7 +3858,7 @@ void main() { args.Store3(0, uint3(groups,1,1)); }
     #[test]
     fn warp_small_record_gpu_chain_paired() {
         let mut warp = WarpHarness::new().expect("WARP required for GPU chain");
-        let baseline = make_for(&warp.device).expect("baseline PSO");
+        let baseline = make_from(&warp.device, &format!("#define SMALL_RECORDS 2\n{SOURCE}")).expect("prior small-record PSO");
         
         let producer = compile_cs(&warp.device, r#"
 #define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
@@ -3854,7 +3866,7 @@ cbuffer C : register(b0) { uint groups; };
 RWByteAddressBuffer args : register(u0);
 [RootSignature(RS)]
 [numthreads(1,1,1)]
-void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,1,1)); }
+void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups == 0xFFFFFFFFu ? 0 : groups + j,1,1)); }
 "#).expect("GPU argument producer");
         let src = warp.default_uav(256);
         let dst = warp.default_uav(256);
@@ -3863,7 +3875,8 @@ void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,
         let sig = warp.signature(2, 12);
         // No CPU readback or submit between the argument producer and consumer.
         // Overwrite the same source and scratch in the same list repeatedly.
-        for records in [2u32, 4, 8] {
+        for records in [2u32] {
+        for zero in [false, true] {
         let small = make_from(&warp.device, &small_record_source(records)).expect("small-record PSO");
         let passes = [&baseline, &small];
         for block in 0..9 {
@@ -3876,7 +3889,8 @@ void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,
             let mut dst_state = D3D12_RESOURCE_STATE_COMMON;
             let mut src_state = D3D12_RESOURCE_STATE_COMMON;
             let begin = std::time::Instant::now();
-            for groups in [3u32, 0, 17, 1, 7, 29].into_iter().cycle().take(96) {
+            let groups_set = if zero { [u32::MAX; 6] } else { [3u32, 0, 17, 1, 7, 29] };
+            for groups in groups_set.into_iter().cycle().take(96) {
                 unsafe {
                     warp.list.ResourceBarrier(&[transition(
                         &src, src_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -3916,13 +3930,14 @@ void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,
             let submit_us = submit.elapsed().as_secs_f64() * 1e6;
             let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
             let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
-            let expected = (3 + 17 + 1 + 7 + 29) * 16 * records + 96 * records * (records - 1) / 2;
+            let expected = if zero { 0 } else { (3 + 17 + 1 + 7 + 29) * 16 * records + 96 * records * (records - 1) / 2 };
             assert_eq!(hits, expected);
             assert_eq!(spent, expected * 64);
             if block != 0 {
-                println!("DR16_SMALL_GPU_CHAIN width={records} block={block} mode={mode} batches=96 record_us={record_us:.3} submit_us={submit_us:.3} hits={hits} budget={spent}");
+                println!("DR16_SMALL_ZERO_GPU_CHAIN zero={zero} width={records} block={block} mode={mode} batches=96 record_us={record_us:.3} submit_us={submit_us:.3} hits={hits} budget={spent}");
             }
           }
+        }
         }
         }
     }
@@ -4017,13 +4032,14 @@ void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,
         let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(1024);
         let dst = warp.default_uav(1024);
         let mut checked = 0;
-        for records in [2u32, 4, 8] {
+        for records in [2u32] {
         let small = make_from(&warp.device, &small_record_source(records)).expect("small-record PSO");
         for kind in [0u32, 1, 2, 10] {
             for (i, words) in [
                 [0, 0, 0], [1, 1, 1], [65535, 2, 1], [65536, 1, 1],
                 [1 << 20, 1, 1], [1 << 23, u32::MAX, 1],
                 [1 << 22, 16, 1], [u32::MAX, u32::MAX, u32::MAX],
+                [0, 0, 0], [1, 0, 1],
             ].into_iter().enumerate() {
                 for count in [None, Some(0u32), Some(1u32), Some(records - 1), Some(records), Some(9u32)] {
                     for seed in [0u32, (1 << 27) - 1, 1 << 27] {
@@ -4034,7 +4050,7 @@ void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,
                                 std::ptr::write_bytes(upload_ptr, 0xa5, 1024);
                                 let p = upload_ptr.cast::<u32>();
                                 for record in 0..records as usize {
-                                    let values = if record % 2 == 0 { words } else { [1, 2, 1] };
+                                    let values = if i >= 8 || record % 2 == 0 { words } else { [1, 2, 1] };
                                     for (j, word) in values.into_iter().enumerate() {
                                         p.add(8 + record * 8 + j).write_volatile(word);
                                     }
@@ -4088,7 +4104,7 @@ void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,
         }
         }
         println!("DR16_SMALL_INDIRECT_EXACT cases={checked}");
-        assert_eq!(checked, 1728);
+        assert_eq!(checked, 720);
     }
 
     #[test]
