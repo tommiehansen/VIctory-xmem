@@ -83,6 +83,11 @@ fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || crate::host::late_met(wait)
 }
 
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) fn test_native_wait_probe(address:u64,reference:u64)->bool{
+    behind::test_native_wait_probe(crate::list::ValueWait::test_native(address,reference))
+}
+
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
     unsafe { &*this.cast::<Queue>() }
