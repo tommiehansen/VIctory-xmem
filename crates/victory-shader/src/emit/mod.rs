@@ -2676,6 +2676,16 @@ mod tests {
         reach: f32,
         prefix: &[u32],
     ) -> Result<HostShader, ShaderError> {
+        triangle_mesh_with_prefix_limits(prim, reach, prefix, 32, 32)
+    }
+
+    fn triangle_mesh_with_prefix_limits(
+        prim: u32,
+        reach: f32,
+        prefix: &[u32],
+        max_vertices: u32,
+        max_primitives: u32,
+    ) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2711,8 +2721,8 @@ mod tests {
                 outputs: vec![],
                 clip_cntl: 0,
                 threads: 32,
-                max_vertices: 32,
-                max_primitives: 32,
+                max_vertices,
+                max_primitives,
                 topology: 2,
                 lds_bytes: 0,
             }),
@@ -2748,11 +2758,28 @@ mod tests {
     fn mesh_metadata_uses_proven_allocation_and_preserves_fallback_limits() {
         for (prefix, expected) in [
             (&[0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+            // Copy a proved constant through an SGPR; compute another using exact addition.
+            (&[0xBE80_03FF, 0x1003, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+            (&[0xBE80_03FF, 0x1002, 0x8000_8100, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+            // A later unknown value must not inherit the earlier SGPR proof.
+            (&[0xBE80_03FF, 0x1003, 0xBE80_0301, 0xBEFC_0300, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_03FF, 0x1003, 0xBF90_0009, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_03FF, 0x1021, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_0383, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_0300, 0xBF90_0009][..], (32, 32)),
             (&[0xBF82_0000, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
+            // SCC diamond: both paths compute the same M0, joined by SSA.
+            (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
+            // Different incoming packed counts must remain on the old path.
+            (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                0xBF82_0002, 0xBEFC_03FF, 0x2003, 0xBF90_0009][..], (32, 32)),
+            // Mutually exclusive requests with identical counts.
+            (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0004, 0xBEFC_03FF, 0x1003,
+                0xBF90_0009, 0xBF82_0003, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
+            // Unknown group input masked to 3 bits, OR supplies nonzero
+            // vertex minimum and exact primitive bits: vertex maximum 15.
+            (&[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009][..], (32, 32)),
             (&[][..], (32, 32)),
         ] {
             let shader = super::lower::with_mesh_optimizations(true, true, || {
@@ -2942,6 +2969,13 @@ mod tests {
             for (prefix, expected_counts) in [
                 (&FIXED_MESH_ALLOCATION[..], (3, 1)),
                 (&[0xBEFC_03FF, 0x2003, 0xBF90_0009][..], (3, 2)),
+                (&[0xBE80_03FF, 0x1003, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+                (&[0xBE80_03FF, 0x1002, 0x8000_8100, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+                (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                    0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
+                (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0004, 0xBEFC_03FF, 0x1003,
+                    0xBF90_0009, 0xBF82_0003, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
+                (&[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009][..], (32, 32)),
                 (&[][..], (32, 32)),
             ] {
                 for ((prim, culled), (counts, init)) in [
@@ -2996,6 +3030,112 @@ mod tests {
         }
         if ran == 0 {
             eprintln!("no device with mesh shaders; skipped");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dr16_mesh_allocation_paired_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP required");
+        let ps = constant_color();
+        let out = std::env::var_os("VICTORY_MESH_SSA_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("allocation-pixel.dxil"), &ps).unwrap();
+        }
+        let cases: [(&str, &[u32], (u16, u16), (u16, u16)); 3] = [
+            ("conditional", &[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009], (32, 32), (32, 32)),
+            ("dynamic", &[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009], (32, 32), (32, 32)),
+            ("whole_pass", &[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x20020,
+                0xBF82_0002, 0xBEFC_03FF, 0x20020, 0xBF90_0009], (32, 64), (32, 32)),
+        ];
+        for (name, prefix, before, expected) in cases {
+            let mut original_dxil = None;
+            let mut results = Vec::new();
+            for enable in [false, true] {
+                let ms = super::lower::with_mesh_optimizations(enable, false, || {
+                    triangle_mesh_with_prefix_limits(TRIANGLE, 4.0, prefix, u32::from(before.0), u32::from(before.1)).unwrap()
+                });
+                let c = Container::parse(&ms.dxil).unwrap();
+                let psv = c.part(FourCC::PSV0).unwrap().data;
+                let read = |offset| u16::from_le_bytes([psv[offset], psv[offset + 1]]);
+                assert_eq!((read(16), read(18)), if enable { expected } else { before });
+                if !enable { original_dxil = Some(ms.dxil.clone()); }
+                else if before == expected { assert_eq!(original_dxil.as_ref().unwrap(), &ms.dxil); }
+                if let Some(dir) = &out {
+                    std::fs::write(dir.join(format!("allocation-{name}-{}.dxil", u32::from(enable))), &ms.dxil).unwrap();
+                }
+                let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps).unwrap();
+                let texels = host.draw(&root, &pso, &Draw {
+                    roots: vec![(0, Root::Constants(vec![0]))],
+                    textures: &[], samplers: &[], vertices: &[], stride: 0,
+                    size: (16, 16), mesh_groups: 1,
+                }).unwrap();
+                assert!(texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]));
+                results.push(texels);
+            }
+            assert_eq!(results[0], results[1]);
+            println!("DR16_MESH_SSA_EXACT {name} counts={},{}->{},{} pixels=256", before.0, before.1, expected.0, expected.1);
+        }
+    }
+
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore="actual mesh pipeline creation and repeated WARP dispatch"]
+    fn pr_mesh_whole_pass_elapsed(){
+        use super::host::{Draw,Host,Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP required");
+        let ps=constant_color();
+        let cases:[(&[u32],(u32,u32),(u16,u16));3]=[
+            (&[0xBE80_0380,0xBF06_8000,0xBF84_0003,0xBEFC_03FF,0x1003,
+                0xBF82_0002,0xBEFC_03FF,0x1003,0xBF90_0009],(32,32),(32,32)),
+            (&[0x8700_8700,0x887C_FF00,0x1008,0xBF90_0009],(32,32),(32,32)),
+            (&[0xBE80_0380,0xBF06_8000,0xBF84_0003,0xBEFC_03FF,0x20020,
+                0xBF82_0002,0xBEFC_03FF,0x20020,0xBF90_0009],(32,64),(32,32)),
+        ];
+        for mode in [0,1,2]{
+            let measure=|candidate:bool|{
+                let started=std::time::Instant::now();
+                let mut pipes=Vec::new();
+                for &(prefix,before,after) in &cases{
+                    let ms=super::lower::with_mesh_optimizations(candidate,false,||
+                        triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
+                    let c=Container::parse(&ms.dxil).unwrap();
+                    let psv=c.part(FourCC::PSV0).unwrap().data;
+                    let read=|at|u16::from_le_bytes([psv[at],psv[at+1]]);
+                    assert_eq!((read(16),read(18)),if candidate{after}else{(before.0 as u16,before.1 as u16)});
+                    let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                    let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                    pipes.push((root,pso));
+                }
+                let cold=started.elapsed().as_nanos();
+                let started=std::time::Instant::now();
+                for i in 0..8{
+                    let case=match mode{0=>2,1=>i%2,_=>i%3};
+                    let (root,pso)=&pipes[case];
+                    let texels=host.draw(root,pso,&Draw{
+                        roots:vec![(0,Root::Constants(vec![0]))],
+                        textures:&[],samplers:&[],vertices:&[],stride:0,
+                        size:(16,16),mesh_groups:256,
+                    }).unwrap();
+                    assert_eq!(texels.len(),256);
+                    assert!(texels.iter().all(|t|*t==[1.0,0.5,0.25,1.0]));
+                }
+                (cold,started.elapsed().as_nanos())
+            };
+            let _=(measure(false),measure(true));
+            for pair in 0..16{
+                let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+                println!("PR_MESH_PASS mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} draw_base_ns={} draw_candidate_ns={}",b.0,c.0,b.1,c.1);
+            }
         }
     }
 
