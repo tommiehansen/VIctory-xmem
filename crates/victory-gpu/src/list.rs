@@ -882,6 +882,18 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+#[cfg(windows)]
+fn record_host_barriers(list: &crate::host::HostList, host: &[Barrier]) {
+    if host.is_empty() { return; }
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+    // SAFETY: identical layout, borrowed pointers to live resources.
+    let host = unsafe {
+        std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len())
+    };
+    unsafe { list.list.barriers(host) };
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -893,6 +905,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        #[cfg(test)]
+        let legacy = DR20_BARRIER_LEGACY.get();
+        #[cfg(not(test))]
+        let legacy = false;
+        // A batch consisting exclusively of global UAV barriers has no
+        // translated resource, buffer fallback or owner to collect.
+        // Preserve the complete original byte sequence and order.
+        if !legacy && barriers.iter().all(|b| b.kind == 2 && b.first.is_null()) {
+            record_host_barriers(list, barriers);
+            return 0;
+        }
         let mut stack = [UAV_BARRIER; 16];
         let mut overflow = Vec::new();
         let mut len = 0usize;
@@ -902,6 +925,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 len += 1;
             } else {
                 if overflow.is_empty() {
+                    if !legacy { overflow.reserve_exact(barriers.len().saturating_add(1)); }
                     overflow.extend_from_slice(&stack[..len]);
                 }
                 overflow.push(b);
@@ -934,20 +958,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         } else {
             &overflow
         };
-        if !host.is_empty() {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.barriers(host) };
-        }
+        record_host_barriers(list, host);
     }
     0
 }

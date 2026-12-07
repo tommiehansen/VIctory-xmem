@@ -1637,12 +1637,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 
 #[cfg(windows)]
 fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>) -> Option<Made> {
-    hosted_select(this, make, fit, |made| made.clone())
-}
-
-#[cfg(windows)]
-fn hosted_select<T>(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>,
-    select: impl FnOnce(&Made) -> T) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1763,7 +1757,7 @@ fn hosted_select<T>(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<b
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
-    made.as_ref().map(select)
+    made.clone()
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -3124,10 +3118,26 @@ pub(crate) fn is_resource(this: This) -> bool {
 pub(crate) fn barrier_copy<T>(this: This, uav: bool,
     select: impl FnOnce(&std::sync::Arc<HostTexture>) -> T) -> Option<T> {
     if this.is_null() {return None;}
-    hosted_select(this, true, None, |(host, twin)| {
-        let copy = if uav { twin.as_ref().map_or(host, |t| &t.colour) } else { host };
-        select(copy)
-    })
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    // Published backing: use the same lock and touch as hosted(), without
+    // entering its large allocation/creation path or cloning a Made pair.
+    {
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((host, twin)) = made.as_ref() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            let copy = if uav { twin.as_ref().map_or(host, |t| &t.colour) } else { host };
+            return Some(select(copy));
+        }
+    }
+    // Cold publication remains entirely in the original implementation.
+    let (host, twin) = hosted(this, true)?;
+    let copy = if uav { twin.as_ref().map_or(&host, |t| &t.colour) } else { &host };
+    Some(select(copy))
 }
 
 /// The exact owner of the resource's host copy.
