@@ -11,3 +11,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [Dev/Lead register snapshot before second compaction](2026-12-07/PHASES-8-10-1a61611c.md) — byte-identical blob `1a61611cf7fcae75d57ea04d69359f2d5bd18e9e`, pin `d190affdfce36a3f591390c640ba115f8bb01b1a`; full intermediate regressions, handoffs and external maintenance routing retained.
 
 - [DR XXIII before Barrier Lifetime delivery](2026-12-07/PHASES-8-10-fed9e436.md) — byte-identical blob `fed9e436d9fb5da627dc4dffed826c4edd7a8c25`, pin `1e097516ffbfdc23807b7679618bd78589c17c98`; prior handoffs and exact negative timing evidence.
+
+- [DR XXIV before Lane Direct Head delivery](2026-12-07/PHASES-8-10-cecbee83.md) — byte-identical blob `cecbee83ffbeb8f6a52e98ffbf33e71c6cabd4ad`, pin `ceddfede633e9ffdb1c5452c882dd4d86154e587`; full prior handoffs and exact negative timing evidence.
