@@ -6011,9 +6011,9 @@ impl HostList {
             taken.list.Close()
         })()};
         if let Err(e)=result{fail(format_args!("direct readback postlude failed: {e}"));}
-        let out=taken.list.cast().ok();
+        let out=taken.list.cast().unwrap_or_else(|e|fail(format_args!("direct readback list cast failed: {e}")));
         pooled.push(taken);
-        out
+        Some(out)
     }
 
     /// At submission: the list that moves each texture this list uses from

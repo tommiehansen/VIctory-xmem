@@ -126,6 +126,7 @@ pub fn direct_texture_buffer(resource:usize)->Option<usize>{
     if !resource::is_resource(this) || resource::title_fills(this){return None;}
     let (layout,_,size)=resource::title_texture(this)?;
     let copy=resource::host_copy(this)?;
+    if !resource::direct_readback_source(this,&copy){return None;}
     let direct=copy.direct_readback.get_or_init(||DirectTexture::new(&copy,&layout,size)).as_ref()?;
     DIRECT_ACTIVE.store(true,Ordering::Release);
     // Initial request after an earlier submitted writer must see it.

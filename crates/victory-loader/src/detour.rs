@@ -354,11 +354,12 @@ impl Patch {
 /// restore earlier entrypoints in reverse order, before title execution.
 pub(crate) struct Transaction {
     placed: Vec<(usize, Vec<u8>, Vec<u8>, Option<&'static AtomicUsize>)>,
+    call_relays:Vec<usize>,
 }
 
 impl Transaction {
     pub(crate) fn new(count:usize)->Self {
-        Self {placed:Vec::with_capacity(count)}
+        Self {placed:Vec::with_capacity(count),call_relays:Vec::new()}
     }
 
     /// # Safety
@@ -419,7 +420,9 @@ impl Transaction {
         let target=unsafe{call_target(base,size,site)?};
         let bytes=unsafe{displaced(base,size,site)?};
         let at=base+site.at;
+        self.call_relays.try_reserve(1).map_err(|_|Error::NoRoom)?;
         let relay=crate::tls::near(at,0).map_err(|_|Error::NoRoom)? as usize;
+        self.call_relays.push(relay);
         let entry=call_entry(at,relay)?;
         let mut code=JUMP.to_vec();
         code.extend_from_slice(&(handler as u64).to_le_bytes());
@@ -438,6 +441,7 @@ impl Transaction {
 
     pub(crate) fn commit(mut self) {
         self.placed.clear();
+        self.call_relays.clear();
     }
 }
 
@@ -457,6 +461,10 @@ impl Drop for Transaction {
                     }
                 }
                 if let Some(original)=original {original.store(0,Ordering::Release);}
+            }
+            use windows_sys::Win32::System::Memory::{VirtualFree,MEM_RELEASE};
+            for relay in self.call_relays.drain(..){
+                if unsafe{VirtualFree(relay as *mut _,0,MEM_RELEASE)}==0{std::process::abort();}
             }
         }
         #[cfg(not(windows))]
@@ -552,6 +560,61 @@ mod tests {
 
     fn leak_hash(bytes: &[u8]) -> &'static str {
         Box::leak(blake3::hash(bytes).to_hex().to_string().into_boxed_str())
+    }
+
+    #[test]
+    fn direct_call_retarget_keeps_return_address_and_original_destination(){
+        #[repr(align(4096))]
+        struct Image([u8;64]);
+        let mut image=Image([0u8;64]);
+        let base=image.0.as_ptr() as usize;
+        let entry=call_entry(base+8,base+40).unwrap();
+        assert_eq!(entry[0],0xe8);
+        image.0[8..13].copy_from_slice(&entry);
+        let site=Site{at:8,len:5,hash:leak_hash(&entry),rip_relative:&[]};
+        assert_eq!(unsafe{call_target(base,64,&site)},Ok(base+40));
+        assert_eq!(unsafe{call_target(base,32,&site)},Err(Error::Outside));
+        let bad=entry_code(base+8,5,base+40).unwrap();
+        image.0[8..13].copy_from_slice(&bad);
+        let site=Site{hash:leak_hash(&bad),..site};
+        assert_eq!(unsafe{call_target(base,64,&site)},Err(Error::Differs));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn call_transaction_restores_original_call_and_clears_publication(){
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualProtect,VirtualFree,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE,PAGE_EXECUTE_READ};
+        static ORIGINAL:AtomicUsize=AtomicUsize::new(0);
+        extern "system" fn replacement()->u64{73}
+        unsafe{
+            let page=VirtualAlloc(std::ptr::null(),4096,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            // Win64 shadow space and stack alignment at the call.
+            let prefix=[0x48,0x83,0xec,0x28];
+            let suffix=[0x48,0x83,0xc4,0x28,0xc3];
+            let base=page as usize;
+            let bytes=call_entry(base+4,base+32).unwrap();
+            std::ptr::copy_nonoverlapping(prefix.as_ptr(),page,prefix.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(),page.add(4),5);
+            std::ptr::copy_nonoverlapping(suffix.as_ptr(),page.add(9),suffix.len());
+            let callee=[0xb8,19,0,0,0,0xc3];
+            std::ptr::copy_nonoverlapping(callee.as_ptr(),page.add(32),callee.len());
+            let mut old=0;
+            assert_ne!(VirtualProtect(page.cast(),4096,PAGE_EXECUTE_READ,&mut old),0);
+            let f:extern "system" fn()->u64=std::mem::transmute(page);
+            assert_eq!(f(),19);
+            let site=Site{at:4,len:5,hash:leak_hash(&bytes),rip_relative:&[]};
+            {
+                let mut tx=Transaction::new(1);
+                tx.call(base,4096,&site,replacement as *const () as usize,&ORIGINAL).unwrap();
+                assert_eq!(ORIGINAL.load(Ordering::Acquire),base+32);
+                assert_eq!(f(),73);
+            }
+            assert_eq!(ORIGINAL.load(Ordering::Acquire),0);
+            assert_eq!(f(),19);
+            assert_ne!(VirtualFree(page.cast(),0,MEM_RELEASE),0);
+        }
     }
 
     #[test]

@@ -1622,6 +1622,18 @@ fn fills(desc: &ResourceDesc) -> bool {
 
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
+pub(crate) fn direct_readback_source(this:This,copy:&HostTexture)->bool{
+    if this.is_null() || copy.filled || copy.piece.is_some() || copy.base!=0{return false;}
+    let r=resource(this);
+    // Exact format and shape; do not expose substituted layouts through
+    // a title pointer. Non-title-filled targets cannot be idle-evicted.
+    let d=unsafe{copy.texture.GetDesc()};
+    !fills(&r.desc) && r.desc.dimension==3 && r.desc.mip_levels==1
+        && r.desc.depth_or_array_size==1 && r.desc.sample_count==1
+        && d.Format.0 as u32==r.desc.format && d.Width==r.desc.width && d.Height==r.desc.height
+}
+
+#[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
