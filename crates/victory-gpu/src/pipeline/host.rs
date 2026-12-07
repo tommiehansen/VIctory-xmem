@@ -522,6 +522,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Whether any immutable stage has a light probe role.
+    pub(crate) has_light_probe: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -796,6 +798,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                has_light_probe: bound.iter().any(|s| s.shader.probe.is_some()),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -859,6 +862,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                has_light_probe: bound.iter().any(|s| s.shader.probe.is_some()),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -988,6 +992,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            has_light_probe: bound.iter().any(|s| s.shader.probe.is_some()),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
