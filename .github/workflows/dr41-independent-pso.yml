@@ -1,7 +1,7 @@
-name: DR XLI standalone PSO ownership
+name: DR XLII standalone PSO coherent snapshot
 on:
   push:
-    branches: ['btd/dr41-independent-pso-20261207']
+    branches: ['btd/dr42-pso-single-snapshot-20261207']
 jobs:
   host:
     runs-on: windows-latest
