@@ -1,0 +1,26 @@
+name: HWRT shader regression isolation
+on:
+  push:
+    branches:
+      - hwrt/quant24-shader-isolation
+jobs:
+  oracle:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: upstream
+            revision: 8c4e6633098326b94873f86140974306824b0cce
+          - variant: integrated
+            revision: fa3e2277603b375fe69e009d5c70fcf0762aba2c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked -p victory-shader --lib a_reused_descriptor_register_read_only_behind_its_flag -- --nocapture --test-threads=1
