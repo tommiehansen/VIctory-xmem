@@ -949,12 +949,29 @@ fn pack_homogeneous_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32
     Some((params, groups, tasks.len() as u32))
 }
 
+// Admission already limits every graph to seven checked tasks.
+struct SanitizeTasks {
+    slots: [SanitizeTask;7],
+    len: usize,
+}
+impl SanitizeTasks {
+    fn new(first:SanitizeTask)->Self {Self {slots:[first;7],len:1}}
+    fn push(&mut self,task:SanitizeTask) {
+        self.slots[self.len]=task;
+        self.len+=1;
+    }
+}
+impl std::ops::Deref for SanitizeTasks {
+    type Target=[SanitizeTask];
+    fn deref(&self)->&Self::Target {&self.slots[..self.len]}
+}
+
 struct SanitizeGraph {
     src: ID3D12Resource,
     dst: ID3D12Resource,
     src_base: u64,
     dst_base: u64,
-    tasks: Vec<SanitizeTask>,
+    tasks: SanitizeTasks,
 }
 
 fn sanitize_graph_requested() -> bool {
@@ -7073,7 +7090,7 @@ impl HwRtManager {
 
 
     fn flush_sanitize_graph(&self, list: &HostList, work: &mut Work) {
-        for graph in std::mem::take(&mut work.sanitize_graphs) {
+        for graph in work.sanitize_graphs.drain(..) {
             self.record_graph(list, graph);
         }
     }
@@ -7095,7 +7112,7 @@ impl HwRtManager {
             SANITIZE_GRAPH_SAVED.fetch_add((graph.tasks.len() - 1) as u64, Ordering::Relaxed);
             return;
         }
-        for t in graph.tasks {
+        for t in graph.tasks.iter().copied() {
             let pso = if t.kind == 0 { &self.clamp_ib_pso } else { &self.copy_vb_pso };
             self.sanitize(list, pso, graph.src_base + u64::from(t.src), graph.dst_base + u64::from(t.dst), t.count, t.limit, t.mode);
         }
@@ -7157,7 +7174,7 @@ impl HwRtManager {
             self.flush_sanitize_graph(list, work);
         }
         work.sanitize_graphs.push(SanitizeGraph { src: shadow.expect("validated shadow").buffer.clone(),
-            dst: work.piece.as_ref().expect("validated scratch").0.clone(), src_base, dst_base, tasks: vec![task] });
+            dst: work.piece.as_ref().expect("validated scratch").0.clone(), src_base, dst_base, tasks: SanitizeTasks::new(task) });
     }
 
     /// An empty geometry in the place of one of the title's (NaN vertices or
@@ -10736,6 +10753,76 @@ mod tests {
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
         }
+        }
+    }
+
+    #[test]
+    fn inline_sanitize_tasks_preserve_every_prefix_and_recording_order() {
+        for kind in [0,1] {
+            for mode in if kind==0 {[0,1]} else {[2,3]} {
+                let tasks:Vec<_>=(0..7).map(|i| SanitizeTask::checked(
+                    i*2048,i*2048,65536,65536,if i%2==0 {65}else{64},20,mode,kind).unwrap()).collect();
+                let mut inline=SanitizeTasks::new(tasks[0]);
+                for n in 1..=7 {
+                    assert_eq!(&*inline,&tasks[..n]);
+                    assert_eq!(pack_sanitize_graph(&inline),pack_sanitize_graph(&tasks[..n]));
+                    assert_eq!(admit_sanitize_graph(&inline),admit_sanitize_graph(&tasks[..n]));
+                    if n<7 {inline.push(tasks[n]);}
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired incremental sanitation storage benchmark"]
+    fn sanitize_inline_storage_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [1usize,2,5,7] {
+            for groups in [1usize,4,8] {
+                let tasks:Vec<_>=(0..n).map(|i| SanitizeTask::checked(
+                    i as u64*2048,i as u64*2048,65536,65536,65,20,0,0).unwrap()).collect();
+                let arm=|new:bool| {
+                    let mut old_groups:Vec<Vec<SanitizeTask>>=Vec::new();
+                    let mut new_groups:Vec<SanitizeTasks>=Vec::new();
+                    let mut digest=0u64;
+                    let start=Instant::now();
+                    for i in 0..16384u64 {
+                        for g in 0..groups {
+                            if new {
+                                let mut group=SanitizeTasks::new(black_box(tasks[0]));
+                                for &t in &tasks[1..] {group.push(black_box(t));}
+                                new_groups.push(group);
+                            } else {
+                                let mut group=vec![black_box(tasks[0])];
+                                for &t in &tasks[1..] {group.push(black_box(t));}
+                                old_groups.push(group);
+                            }
+                            black_box(g);
+                        }
+                        if new {
+                            for group in new_groups.drain(..) {
+                                for t in black_box(&*group) {digest=digest.wrapping_add(u64::from(t.dst)+i);}
+                                black_box(admit_sanitize_graph(&group));
+                            }
+                        } else {
+                            for group in std::mem::take(&mut old_groups) {
+                                for t in black_box(&group) {digest=digest.wrapping_add(u64::from(t.dst)+i);}
+                                black_box(admit_sanitize_graph(&group));
+                            }
+                        }
+                    }
+                    (start.elapsed().as_nanos(),digest)
+                };
+                let expected=arm(false).1;
+                assert_eq!(arm(true).1,expected);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let (ns,digest)=arm(new);
+                        assert_eq!(digest,expected);
+                        println!("sanitize_storage,{n}_{groups},{block},{new},{ns},{digest}");
+                    }
+                }
+            }
         }
     }
 
