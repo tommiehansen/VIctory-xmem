@@ -732,12 +732,23 @@ fn batch_fixed_skip_empty_source()->String{
     format!("#define SKIP_EMPTY_GROUPS 1\n{}",batch::SOURCE)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DR42_FIXED_CLAMP:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+    pub(crate) static DR42_FIXED_HITS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
+
+fn fixed_skip_enabled()->bool{
+    #[cfg(test)]
+    if let Some(on)=DR42_FIXED_CLAMP.get(){return on;}
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_CLAMP_SKIP_EMPTY").is_some_and(|v|v=="1"))
+}
+
 fn batch_fixed_skip_empty()->Option<&'static Clamp>{
+    if !fixed_skip_enabled(){return None;}
     static FIXED:std::sync::OnceLock<Option<Clamp>>=std::sync::OnceLock::new();
-    FIXED.get_or_init(||{
-        if !std::env::var_os("VICTORY_CLAMP_SKIP_EMPTY").is_some_and(|v|v=="1"){return None;}
-        host().and_then(|h|make_from(&h.device,&batch_fixed_skip_empty_source()).ok())
-    }).as_ref()
+    FIXED.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_fixed_skip_empty_source()).ok())).as_ref()
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
@@ -756,10 +767,16 @@ pub(crate) fn open_batch(
     let (upload, offset, at) = list.scratch_at(batch::TABLE)?;
     let jobs = unsafe { upload.GetGPUVirtualAddress() } + offset;
     let signature = crate::draw::host_signature(2, 12);
+    #[cfg(test)]
+    let signature=signature.filter(|_|DR42_FIXED_CLAMP.get().is_none());
     // Only the fixed dispatch variant has provably empty trailing groups.
     // Keep the sized shader unchanged and retain the original fixed fallback.
     let c=if signature.is_none(){
-        batch_fixed_skip_empty().unwrap_or(c)
+        if let Some(fixed)=batch_fixed_skip_empty(){
+            #[cfg(test)]
+            DR42_FIXED_HITS.set(DR42_FIXED_HITS.get()+1);
+            fixed
+        }else{c}
     }else{c};
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
@@ -3926,6 +3943,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let mut warp=WarpHarness::new().expect("WARP required");
         let a=make_from(&warp.device,batch::SOURCE).unwrap();
         let b=make_from(&warp.device,&batch_deferred_prefix_source()).unwrap();
+        let fixed=make_from(&warp.device,&batch_fixed_skip_empty_source()).unwrap();
         let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
         let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
         let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
@@ -3962,13 +3980,15 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         out.extend_from_slice(unsafe{std::slice::from_raw_parts(budget_ptr.cast::<u32>(),5)});
                         out
                     };
-                    let x=run(&a);let y=run(&b);
+                    let x=run(&a);let y=run(&b);let z=run(&fixed);
                     assert_eq!(x,y,"seed={seed} count={count} expensive={expensive}");
+                    assert_eq!(x,z,"fixed empty groups seed={seed} count={count} expensive={expensive}");
                     exact+=x.len();
                 }
             }
         }
         println!("DR40_PREFIX_BUDGET_EXACT words={exact}");
+        println!("DR42_FIXED_BUDGET_EXACT words={exact}");
     }
 
     #[test]
