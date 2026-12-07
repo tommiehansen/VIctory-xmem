@@ -2020,10 +2020,10 @@ impl State {
             let legacy=false;
             if legacy {
                 list.twin_use(self.depth as This,false,!PSO_READONLY);
+                crate::list::ensure_state(list,self.depth as This,state);
             } else {
-                list.twin_use_depth_snapshot(self.depth as This,!PSO_READONLY);
+                list.settle_pso_depth(self.depth as This,state,!PSO_READONLY);
             }
-            crate::list::ensure_state(list,self.depth as This,state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
     }
