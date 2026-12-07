@@ -493,6 +493,7 @@ fn dr18_unlocked_capture_warp_exact(){
     for (block,unlocked) in [false,true,true,false,true,false,false,true].into_iter().enumerate(){
         let start=Barrier::new(5);let end=Barrier::new(5);
         let mut announce=0u128;let mut wall=0u128;
+        let mut exact=true;
         std::thread::scope(|s|{
             for thread in 0..4usize{
                 let start=&start;let end=&end;
@@ -516,10 +517,11 @@ fn dr18_unlocked_capture_warp_exact(){
                 wall+=began.elapsed().as_nanos();
                 for thread in 0..4usize{
                     let value=(block*FRAMES+frame+thread+1) as u8;
-                    assert!(bytes[thread*PAGE..(thread+1)*PAGE].iter().all(|&b|b==value));
+                    exact &= bytes[thread*PAGE..(thread+1)*PAGE].iter().all(|&b|b==value);
                 }
             }
         });
+        assert!(exact,"four-producer readback mismatch");
         println!("DR18_UNLOCKED_AB mode={} block={block} frames={FRAMES} announce_ns={announce} wall_ns={wall}",
             if unlocked{"unlocked"}else{"locked"});
     }
