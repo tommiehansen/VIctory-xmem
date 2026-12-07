@@ -574,25 +574,26 @@ fn mesh_allocation_bits(p: &Program, threads: u32) -> Option<MeshBits> {
                 }
                 _ => MeshBits::default(),
             };
-            let (x, y) = (op(0), op(1));
+            // Do not look up SSA operands for unsupported instructions
+            // or unused operands of moves and immediate operations.
             let bits = match inst.name() {
-                "s_mov_b32" => x,
+                "s_mov_b32" => op(0),
                 "s_movk_i32" => MeshBits::exact((*imm)? as i16 as i32 as u32),
-                "s_add_u32" | "s_add_i32" => match (x.value(), y.value()) {
+                "s_add_u32" | "s_add_i32" => match (op(0).value(), op(1).value()) {
                     (Some(a), Some(b)) => MeshBits::exact(a.wrapping_add(b)),
                     _ => MeshBits::default(),
                 },
-                "s_sub_u32" | "s_sub_i32" => match (x.value(), y.value()) {
+                "s_sub_u32" | "s_sub_i32" => match (op(0).value(), op(1).value()) {
                     (Some(a), Some(b)) => MeshBits::exact(a.wrapping_sub(b)),
                     _ => MeshBits::default(),
                 },
-                "s_and_b32" => x.and(y),
-                "s_or_b32" => x.or(y),
-                "s_xor_b32" => x.xor(y),
-                "s_lshl_b32" => y.value().map_or_else(MeshBits::default, |n| x.shl(n)),
-                "s_lshr_b32" => y.value().map_or_else(MeshBits::default, |n| x.shr(n)),
-                "s_min_u32" => x.min(y),
-                "s_max_u32" => x.max(y),
+                "s_and_b32" => op(0).and(op(1)),
+                "s_or_b32" => op(0).or(op(1)),
+                "s_xor_b32" => op(0).xor(op(1)),
+                "s_lshl_b32" => op(1).value().map_or_else(MeshBits::default, |n| op(0).shl(n)),
+                "s_lshr_b32" => op(1).value().map_or_else(MeshBits::default, |n| op(0).shr(n)),
+                "s_min_u32" => op(0).min(op(1)),
+                "s_max_u32" => op(0).max(op(1)),
                 _ => continue,
             };
             let mut writes = inst.writes.iter().filter(|w| !matches!(w.0, Reg::Scc));
@@ -613,19 +614,17 @@ fn legacy_fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
         matches!(i.name(), "s_sendmsg" | "s_sendmsghalt")
             && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
     };
-    let mut requests = p
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter(|i| allocation(i));
-    let request = requests.next()?;
+    // The legacy proof cannot admit an allocation outside the entry.
+    // Reject that shape before walking any other blocks.
+    let mut requests = entry.insts.iter().enumerate().filter(|(_, i)| allocation(i));
+    let (at, request) = requests.next()?;
     if requests.next().is_some()
         || request.name() != "s_sendmsg"
         || request.fields != (Fields::Sopp { imm: GS_ALLOC_REQ })
+        || p.blocks.iter().skip(1).any(|b| b.insts.iter().any(&allocation))
     {
         return None;
     }
-    let at = entry.insts.iter().position(|i| std::ptr::eq(i, request))?;
     let prefix = &entry.insts[..at];
     if prefix.iter().any(|i| {
         i.name() == "exp" || i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some()
