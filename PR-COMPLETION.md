@@ -1068,3 +1068,15 @@ New independent developer per user. [Checkpoint](https://github.com/tommiehansen
 | Exact D16 texels checked per arm | 16 | 16 | 0 |
 
 - Eight execution arms, 128 texels checked, all exact; structural copy elimination, no elapsed or title FPS claim. PR owns paired cold/mixed/hot elapsed, activation census and delivery; Dev stops editing this pin. Placed/Raster/Twin handoffs unchanged. #574 returned to Dev; #467 PR-owned.
+
+## Dev — Full Depth Copy HANDOFF TO PR (2026-12-07)
+- `bcc752e431602cfd760f79261340ec8d5804a194` on btd/dr14-full-depth-copy-20261207; [CI47719965336](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47719965336) job146305091905 SUCCESS; cargo check all targets and eight exact real WARP GPU cases passed. Exact dependency on handed-off Depth Clear 7d96f6d; no mutation of parent. Automatic only for independently committed unpooled compatible single-subresource D16/D32 depth resources, source no twin, exact live identities. Same resource/mismatched source fallback verified. No relaxed ordering or aliasing.
+
+| WARP metric | Baseline | Candidate | Change |
+|---|---:|---:|---:|
+| Same-list producer cases: recorded twin copies per case | 1 | 0 | -1 (-100%) |
+| No producer/no prior read: prelude need | 1 | 0 | -1 (-100%) |
+| Prior read: prelude need | 1 | 1 | 0 |
+| Exact D16 texels checked per arm | 16 | 16 | 0 |
+
+- 128 texels checked across eight arms. Test invokes production twin-copy destination seam and real CopyResource/readback, not COM list wrapper. PR owns elapsed/cold/mixed, title frequency, dependency integration and delivery; Dev stops editing exact pin. No measured latency/FPS.
