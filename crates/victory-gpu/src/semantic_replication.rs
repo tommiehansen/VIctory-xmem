@@ -221,7 +221,7 @@ pub(crate) unsafe fn record_doubled(list:&ID3D12GraphicsCommandList7,key:Key,sou
 // The exact recognized shader writes 64 dwords per guest group. Replace
 // four adjacent lanes with one vector, preserving group coverage and tails.
 const VECTOR_SOURCE:&str=r#"
-#define RS "RootConstants(num32BitConstants=1,b0), SRV(t0), UAV(u0)"
+#define RS "SRV(t0), UAV(u0), RootConstants(num32BitConstants=1,b0)"
 cbuffer Params : register(b0) { uint vectors; }
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
@@ -262,17 +262,26 @@ fn packet_words(groups:u32,src:u64,dst:u64)->[u32;8]{
 fn make_vector_packet(device:&ID3D12Device,root:&ID3D12RootSignature)->Option<ID3D12CommandSignature>{
     let mut args=[D3D12_INDIRECT_ARGUMENT_DESC::default();4];
     args[0].Type=D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
-    args[0].Anonymous.ShaderResourceView=D3D12_INDIRECT_ARGUMENT_DESC_0_3{RootParameterIndex:1};
+    args[0].Anonymous.ShaderResourceView=D3D12_INDIRECT_ARGUMENT_DESC_0_3{RootParameterIndex:0};
     args[1].Type=D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
-    args[1].Anonymous.UnorderedAccessView=D3D12_INDIRECT_ARGUMENT_DESC_0_4{RootParameterIndex:2};
+    args[1].Anonymous.UnorderedAccessView=D3D12_INDIRECT_ARGUMENT_DESC_0_4{RootParameterIndex:1};
     args[2].Type=D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
     args[2].Anonymous.Constant=D3D12_INDIRECT_ARGUMENT_DESC_0_1{
-        RootParameterIndex:0,DestOffsetIn32BitValues:0,Num32BitValuesToSet:1};
+        RootParameterIndex:2,DestOffsetIn32BitValues:0,Num32BitValuesToSet:1};
     args[3].Type=D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
     let desc=D3D12_COMMAND_SIGNATURE_DESC{
         ByteStride:32,NumArgumentDescs:args.len() as u32,pArgumentDescs:args.as_ptr(),NodeMask:0};
     let mut sig=None;
-    unsafe{device.CreateCommandSignature(&desc,root,&mut sig).ok()?;}
+    // Indirect root parameters must appear in ascending root order.
+    // Keep the 64-bit addresses first and match the actual root layout.
+    if let Err(error)=unsafe{device.CreateCommandSignature(&desc,root,&mut sig)}{
+        tracing::warn!(%error,"replication indirect signature refused");
+        #[cfg(test)]
+        eprintln!("DR50_PACKET_SIGNATURE_ERROR {error}");
+        return None;
+    }
+    #[cfg(test)]
+    eprintln!("DR50_PACKET_SIGNATURE_CREATED {}",sig.is_some());
     sig
 }
 
@@ -334,7 +343,11 @@ pub(crate) unsafe fn record_vector(list:&crate::host::HostList,kernel:&VectorKer
     // and is unique per recorded dispatch (including replay). No CPU
     // writes to guest memory or reuse of a live argument packet.
     let packet=kernel.packet.as_ref().and_then(|signature|{
-        let (buffer,offset,at)=list.scratch_at(32)?;
+        let Some((buffer,offset,at))=list.scratch_at(32) else{
+            #[cfg(test)]
+            eprintln!("DR50_PACKET_SCRATCH_REFUSED");
+            return None;
+        };
         let words=packet_words(groups,src_gpu,dst_gpu);
         unsafe{std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(),at,32);}
         Some((signature,buffer,offset))
@@ -350,9 +363,9 @@ pub(crate) unsafe fn record_vector(list:&crate::host::HostList,kernel:&VectorKer
         }else{
             // Unsupported signature or exhausted scratch: same direct
             // vector route, not a partially recorded native command.
-            list.list.SetComputeRoot32BitConstant(0,vectors,0);
-            list.list.SetComputeRootShaderResourceView(1,src_gpu);
-            list.list.SetComputeRootUnorderedAccessView(2,dst_gpu);
+            list.list.SetComputeRoot32BitConstant(2,vectors,0);
+            list.list.SetComputeRootShaderResourceView(0,src_gpu);
+            list.list.SetComputeRootUnorderedAccessView(1,dst_gpu);
             list.list.Dispatch(groups.div_ceil(4),1,1);
         }
     }
