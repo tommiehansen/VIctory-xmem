@@ -88,8 +88,15 @@ impl Slots {
         if dirty.is_empty() { return self.part::<PARTS>(part); }
         let mask = (part..u64::BITS).step_by(PARTS as usize)
             .fold(0, |mask, bit| mask | (1 << bit));
+        // A large dirty snapshot already proves a lower bound on the
+        // final union size. Avoid repeated growth in dense sweeps; small
+        // snapshots keep the original inexpensive allocation path.
+        let mut out = if dirty.len() >= 128 {
+            Vec::with_capacity(dirty.iter().map(|&(_, bits)| bits.count_ones() as usize).sum())
+        } else {
+            Vec::new()
+        };
         let mut next = dirty.iter_mut().peekable();
-        let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
             let active = bits.load(Acquire) & mask;
             if let Some(&(word, _)) = next.peek().map(|x| &**x) && word == n {
