@@ -5420,11 +5420,21 @@ impl HostList {
         self.twin_use_owned(&depth,&twin,colour,write)
     }
 
-    /// The depth draw already knows its selected PSO; acquire a coherent
-    /// owner pair once instead of repeating hosted() for the same resource.
-    pub(crate) fn twin_use_depth_snapshot(&self,resource:crate::object::This,write:bool)->bool {
-        let Some((depth,Some(twin)))=crate::resource::depth_owners(resource) else {return false;};
-        self.twin_use_owned(&depth,&twin,false,write)
+    /// Settle the PSO-selected depth texture using a single owner snapshot.
+    /// Both the twin map and the state table retain the original owners.
+    pub(crate) fn settle_pso_depth(&self,resource:crate::object::This,wanted:u32,write:bool) {
+        let Some((depth,twin))=crate::resource::depth_owners(resource) else {return;};
+        if let Some(twin)=twin {
+            self.twin_use_owned(&depth,&twin,false,write);
+        }
+        let wanted=legal_for(depth.flags(),wanted);
+        // Same retention as transition(): move_copy takes the Arc and the
+        // list's states retain it through the barrier and submission.
+        let texture:&'static ID3D12Resource=unsafe {&*std::ptr::from_ref(&depth.texture)};
+        if let Some(before)=self.move_copy(depth,wanted) {
+            let barrier=transition(texture,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(wanted as i32));
+            unsafe {self.list.barriers(&[barrier]);}
+        }
     }
 
     fn twin_use_owned(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
