@@ -3101,6 +3101,16 @@ mod tests {
             (&[0xBE80_0380,0xBF06_8000,0xBF84_0003,0xBEFC_03FF,0x20020,
                 0xBF82_0002,0xBEFC_03FF,0x20020,0xBF90_0009],(32,64),(32,32)),
         ];
+        // Verify both nonadmitted shader paths are byte-identical before timing.
+        for &(prefix,before,after) in &cases {
+            if before == (u32::from(after.0),u32::from(after.1)) {
+                let b=super::lower::with_mesh_optimizations(false,false,||
+                    triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
+                let c=super::lower::with_mesh_optimizations(true,false,||
+                    triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
+                assert_eq!(b.dxil,c.dxil);
+            }
+        }
         for mode in [0,1,2]{
             let measure=|candidate:bool|{
                 let started=std::time::Instant::now();
@@ -3118,7 +3128,7 @@ mod tests {
                 }
                 let cold=started.elapsed().as_nanos();
                 let started=std::time::Instant::now();
-                for i in 0..8{
+                for i in 0..24{
                     let case=match mode{0=>2,1=>i%2,_=>i%3};
                     let (root,pso)=&pipes[case];
                     let texels=host.draw(root,pso,&Draw{
@@ -3132,7 +3142,7 @@ mod tests {
                 (cold,started.elapsed().as_nanos())
             };
             let _=(measure(false),measure(true));
-            for pair in 0..16{
+            for pair in 0..24{
                 let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
                 println!("PR_MESH_PASS mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} draw_base_ns={} draw_candidate_ns={}",b.0,c.0,b.1,c.1);
             }
