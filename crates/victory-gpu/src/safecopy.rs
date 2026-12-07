@@ -1197,7 +1197,20 @@ mod tests {
         let mut retry=prior;
         assert_eq!(compare_event_inplace_dense(&mut retry,src.0 as usize).unwrap(),[0xffff,7]);
         assert!(retry.iter().all(|&b|b==9));
-        println!("DR15_DENSE_TAIL_EXACT cases=4096 fault_retry=1");
+        // An unaligned source can fault inside the batched tail, after
+        // earlier bytes were already stored. Its whole snapshot is discarded.
+        let crossing=Pages::new(8192);
+        unsafe{
+            crossing.0.write_bytes(9,8192);
+            assert_ne!(VirtualProtect(crossing.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+            let mut failed=vec![7u8;4096];
+            assert!(compare_event_inplace_dense(&mut failed,crossing.0.add(256) as usize).is_none());
+            assert_ne!(VirtualProtect(crossing.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
+            let mut exact=vec![7u8;4096];
+            assert_eq!(compare_event_inplace_dense(&mut exact,crossing.0.add(256) as usize).unwrap(),[1]);
+            assert!(exact.iter().all(|&b|b==9));
+        }
+        println!("DR15_DENSE_TAIL_EXACT cases=4096 fault_retry=1 tail_fault=1");
     }
 
     #[test]
