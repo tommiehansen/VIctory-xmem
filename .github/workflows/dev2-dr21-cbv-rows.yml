@@ -1,7 +1,7 @@
-name: Dev2 DR22 independent scalar CBV row address exact and AMD ISA
+name: Dev2 DR23 scalar CBV batch scheduling exact and AMD ISA
 on:
   push:
-    branches: ['dev2/dr22-cbv-independent-row-address-20261207']
+    branches: ['dev2/dr23-cbv-row-batch-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,9 +24,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p victory-shader --lib dr21_cbv_rows_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
-          grep 'DR21_CBV_ROWS_EXACT count=1584' exact.log
+          grep 'DR21_CBV_ROWS_EXACT count=2160' exact.log
           cargo test --locked -p victory-shader --lib dr21_cbv_rows_export -- --ignored --nocapture --test-threads=1 | tee abi.log
-          test "$(grep -c DR21_CBV_ROWS_EXPORT abi.log)" = 14
+          test "$(grep -c DR21_CBV_ROWS_EXPORT abi.log)" = 16
           for i in 5 6; do cmp "abi/dpp-quad-$i-0.dxil" "abi/dpp-quad-$i-1.dxil"; done
       - uses: actions/upload-artifact@v4
         with:
@@ -120,8 +120,8 @@ jobs:
           path: dr16-inputs/ballot
       - name: Compile exact same-run exported physical Wave32 pairs
         run: |
-          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 14
-          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 14
+          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 16
+          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 16
           printf '{"ballot":{"status":"verified"}}' > offline-export/dr16-inputs.json
           bash tools/dr19-dpp-aco.sh
       - uses: actions/upload-artifact@v4
