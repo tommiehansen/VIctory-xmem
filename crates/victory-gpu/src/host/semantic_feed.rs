@@ -700,6 +700,22 @@ fn dr15_heap_dedup_warp_exact(){
     assert_eq!(consume(&expected),CHUNK as u64);
     println!("DR15_HEAP_DEDUP_EXACT enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall} fused_bytes={fused}",
         u8::from(enabled),16*N);
+    // Keep the measured recurring workload unchanged. Independently
+    // qualify actual native dense-to-sparse transitions, a coalesced gap,
+    // and a repeated event after the new cache was published.
+    expected[..CHUNK/2].fill(0x55);
+    unsafe{(base as *mut u8).write_bytes(0x55,CHUNK/2);}
+    events::graphics_written(base,CHUNK,0);
+    assert_eq!(consume(&expected),if enabled{(CHUNK/2) as u64}else{CHUNK as u64});
+    for at in [17usize,16*4096+17]{
+        expected[at]=0x96;
+        unsafe{(base as *mut u8).add(at).write(0x96);}
+    }
+    events::graphics_written(base,CHUNK,0);
+    assert_eq!(consume(&expected),if enabled{17*4096}else{CHUNK as u64});
+    events::graphics_written(base,CHUNK,0);
+    assert_eq!(consume(&expected),if enabled{0}else{CHUNK as u64});
+    println!("DR15_HEAP_DEDUP_DENSITY_EXACT enabled={} bytes={CHUNK}",u8::from(enabled));
 }
 
 /// Paired native replay. Separate processes run the baseline and candidate
