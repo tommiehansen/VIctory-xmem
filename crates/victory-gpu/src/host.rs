@@ -4488,7 +4488,10 @@ impl Host {
                 landed,
                 ..
             } = &mut *line;
-            join_ranges(written, sent.texture_back_ranges.iter().copied());
+            // No new ranges: the pending set is already normalized.
+            if !sent.texture_back_ranges.is_empty() {
+                join_ranges(written, sent.texture_back_ranges.iter().copied());
+            }
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -4890,9 +4893,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
-            preludes_sent(pooled, *submitted, unsafe {
-                self.fence.GetCompletedValue()
-            });
+            // No pool entry uses a completion snapshot if nothing was
+            // sent from the prelude pool.
+            if !pooled.is_empty() {
+                preludes_sent(pooled, *submitted, unsafe {
+                    self.fence.GetCompletedValue()
+                });
+            }
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!(
@@ -4950,29 +4957,42 @@ impl Host {
             let injected=dr20_fence_oracle::inject();
             #[cfg(not(test))]
             let injected=false;
-            let waited = if injected {
-                Err(windows::core::Error::empty())
-            } else {
-                self.fence.SetEventOnCompletion(*submitted,self.event)
-            };
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            match waited {
-                Ok(()) => {
-                    working(false);
-                    #[cfg(feature = "diagnostics")]
-                    let _card = crate::timeline::card_wait(Some(*submitted));
-                    let result=WaitForSingleObject(self.event, INFINITE);
-                    if result.0!=0 {
-                        tracing::warn!(status=result.0,"host submission event wait failed; verifying fence");
-                    }
-                    stood(sent_at);
-                    working(true);
+            // A null event handle is the D3D12 blocking fence wait.
+            // Keep the original diagnostic, legacy and injected error paths.
+            if !legacy && !injected && !cfg!(feature="diagnostics") {
+                working(false);
+                let result = self.fence.SetEventOnCompletion(*submitted,HANDLE::default());
+                stood(sent_at);
+                working(true);
+                if let Err(e) = result {
+                    tracing::warn!(error = %e, "host synchronous fence wait failed; verifying fence");
                 }
-                Err(e) => tracing::warn!(error = %e, "host submission event registration failed; verifying fence"),
+            } else {
+                let waited = if injected {
+                    Err(windows::core::Error::empty())
+                } else {
+                    self.fence.SetEventOnCompletion(*submitted,self.event)
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::timeline::sent(sending, *submitted, stamp);
+                match waited {
+                    Ok(()) => {
+                        working(false);
+                        #[cfg(feature = "diagnostics")]
+                        let _card = crate::timeline::card_wait(Some(*submitted));
+                        let result=WaitForSingleObject(self.event, INFINITE);
+                        if result.0!=0 {
+                            tracing::warn!(status=result.0,"host submission event wait failed; verifying fence");
+                        }
+                        stood(sent_at);
+                        working(true);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "host submission event registration failed; verifying fence"),
+                }
             }
         }
-        // Query completion exactly once on the normal event path.
+        // Query completion exactly once; a successful wait alone is not
+        // proof of device health or allocator retirement.
         let completed=unsafe{self.fence.GetCompletedValue()};
         let completed=if !legacy && !valid_completion(completed,*submitted) {
             self.recover_sync_completion(completed,*submitted,runs)
