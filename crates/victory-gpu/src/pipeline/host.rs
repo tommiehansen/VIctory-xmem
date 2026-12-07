@@ -1837,7 +1837,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                             println!("DR26_TWIN_AA format={format} flags={flags} twin={twin_expected} split={split} block={block} pair={pair} a_ns={a} b_ns={b}");
                         }
                         aa.sort_by(f64::total_cmp);
-                        println!("DR26_TWIN_AA_GATE block={block} pct={:+.6}",(aa[3]+aa[4])/2.0);
+                        println!("DR26_TWIN_AA_GATE format={format} flags={flags} twin={twin_expected} split={split} block={block} pct={:+.6}",(aa[3]+aa[4])/2.0);
                     }
                     // Measure only actual target preparation in a separate
                     // run, outside the complete-path gates. Still submit.

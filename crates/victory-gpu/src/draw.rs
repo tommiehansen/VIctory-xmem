@@ -1448,18 +1448,19 @@ impl State {
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let desc = record.depth_desc();
+            self.depth_state = depth_state(texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record))
+            Some((texture, record, desc))
         });
         let now = (
             keys,
             dsv.as_ref()
-                .map(|(texture, record)| (texture.as_raw() as usize, record.key())),
+                .map(|(texture, record, _)| (texture.as_raw() as usize, record.key())),
         );
         if self.host_targets.as_ref() == Some(&now) {
             return;
@@ -1483,8 +1484,13 @@ impl State {
             self.native_targets
                 .targets
                 .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format))));
-            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v)| {
-                format(Some(r), v.depth_desc().map(|d| d.Format))
+            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v, desc)| {
+                #[cfg(test)]
+                if DR24_TWIN_LEGACY.get() {
+                    return format(Some(r), v.depth_desc().map(|d| d.Format));
+                }
+                let _ = v;
+                format(Some(r), desc.map(|d| d.Format))
             });
             self.native_targets.samples = samples.unwrap_or(1);
         }
@@ -1493,7 +1499,14 @@ impl State {
             .iter()
             .map(|(texture, desc)| host.rtv(*texture, desc.as_ref()))
             .collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let dsv = dsv.map(|(texture, record, desc)| {
+            #[cfg(test)]
+            if DR24_TWIN_LEGACY.get() {
+                return host.dsv(texture, record.depth_desc().as_ref());
+            }
+            let _ = record;
+            host.dsv(texture, desc.as_ref())
+        });
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(

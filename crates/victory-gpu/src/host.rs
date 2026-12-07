@@ -5328,6 +5328,14 @@ impl HostList {
         wanted: u32,
     ) -> Option<u32> {
         let wanted = legal_for(copy.flags(), wanted);
+        self.move_normalized_copy(copy, wanted)
+    }
+
+    fn move_normalized_copy(
+        &self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<u32> {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -5431,7 +5439,7 @@ impl HostList {
         let wanted = legal_for(depth.flags(), wanted);
         // SAFETY: move_copy stores the exact Arc in the list's states.
         let texture = unsafe { &*std::ptr::from_ref(&depth.texture) };
-        if let Some(before) = self.move_copy(depth, wanted) {
+        if let Some(before) = self.move_normalized_copy(depth, wanted) {
             unsafe { self.list.ResourceBarrier(&[transition(texture,
                 D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(wanted as i32))]); }
         }

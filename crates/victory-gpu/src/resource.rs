@@ -1638,7 +1638,22 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 // A depth target and its twin must come from the same publication.
 #[cfg(windows)]
 pub(crate) fn depth_pair(this: This) -> Option<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> {
+    use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() { return None; }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    // A bound DSV almost always has its backing already published.
+    // Preserve the publication lock and touch, without entering creation.
+    {
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pair) = made.as_ref() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            return Some(pair.clone());
+        }
+    }
     hosted(this, true)
 }
 
