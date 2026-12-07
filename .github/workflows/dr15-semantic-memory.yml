@@ -100,6 +100,7 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_scoped_piece_map_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-map.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_NATIVE_WAIT_READBACK_ELISION_EXACT polls=65 readbacks=1 replay_invalidated=1 width_exact=1' -Quiet)) { exit 1 }
       - name: Direct linear texture readback at producer submission
         env:
           VICTORY_D3D12_WARP: '1'
