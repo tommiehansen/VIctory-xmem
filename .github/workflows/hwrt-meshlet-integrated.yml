@@ -1,33 +1,14 @@
-name: HWRT qualified components integration audit
+name: HWRT native cold cache differential
 on:
   push:
     branches:
-      - hwrt/issue-658-inline-first-admission
+      - hwrt/issue-658-native-cache-differential
 jobs:
-  integration:
-    runs-on: windows-latest
-    env:
-      VICTORY_D3D12_WARP: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
-          cargo test --locked -p victory-gpu --lib builder_lean -- --nocapture
-          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib compact_upload_charge_matches_aligned_width -- --nocapture
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture
-          # wave_graph_production_exact requires physical AMD; covered separately on hardware
-          cargo test --locked --release -p victory-gpu --lib quant24 -- --nocapture --test-threads=1
-          cargo test --locked --release -p victory-gpu --lib wave_unique_fast_path_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib sanitize_append_bench -- --ignored --test-threads=1 --nocapture
-  shader:
+  native:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-shader --lib
-      - run: cargo test --locked --release -p victory-shader --lib dominator_chain_bench -- --ignored --test-threads=1 --nocapture
+      - run: |
+          rustc --edition=2024 --test -O crates/victory-gpu/src/hwrt/native_cache_differential.rs -o /tmp/native_cache
+          /tmp/native_cache --nocapture --test-threads=1
