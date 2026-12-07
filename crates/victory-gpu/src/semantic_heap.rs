@@ -2074,6 +2074,76 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore="requires isolated Windows write-watch journal; optimized build"]
+    fn dr15_watched_dedup_timing(){
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+        use std::sync::atomic::Ordering;
+        assert!(std::is_x86_feature_detected!("avx2") && crate::safecopy::on());
+        const MEM_WRITE_WATCH:u32=0x20_0000;
+        const N:usize=4<<20;
+        const ORDER:[bool;8]=[false,true,true,false,true,false,false,true];
+        let mut qualified=true;
+        for scenario in ["clean","sparse","dense","mixed"]{
+            let mut timings=[0u128;8];
+            for (block,enabled) in ORDER.into_iter().enumerate(){
+                let base=unsafe{VirtualAlloc(std::ptr::null(),N,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
+                assert_ne!(base,0);
+                let live=unsafe{std::slice::from_raw_parts_mut(base as *mut u8,N)};
+                live.fill(0x31);
+                let mut prior=live.to_vec();
+                let span=s(base,N);
+                let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+                let proof=g.begin(span,false,false,|_,b|{b.copy_from_slice(live);true}).unwrap();
+                g.take(&proof).unwrap();
+                let first=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native first capture")).unwrap();
+                assert!(g.publish_dedup(first));
+                assert!(g.last_sent.back().unwrap().watch_cut.is_some());
+                if !enabled{g.last_sent.back_mut().unwrap().watch_cut=None;}
+                g.take(&proof).unwrap();
+                let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+                for frame in 0..24usize{
+                    let value=(0x60+frame) as u8;
+                    match scenario{
+                        "clean"=>{},
+                        "sparse"=>unsafe{
+                            live.as_mut_ptr().add(frame*4096+17).write_volatile(value);
+                            live.as_mut_ptr().add(128*4096+17).write_volatile(0x31);
+                        },
+                        "dense"=>live.fill(value),
+                        "mixed"=>if frame%2==0{live[..N/2].fill(value);}
+                            else{live[N/2+frame*4096+17]=value;},
+                        _=>unreachable!(),
+                    }
+                    let started=std::time::Instant::now();
+                    let captured=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native capture")).unwrap();
+                    let elapsed=started.elapsed().as_nanos();
+                    if frame>=8{timings[block]+=elapsed;}
+                    assert_eq!(captured.runs,dedup_changed_runs(&prior,live));
+                    assert_eq!(captured.bytes.as_slice(),&*live);
+                    assert!(g.publish_dedup(captured));
+                    g.take(&proof).unwrap();
+                    prior.copy_from_slice(live);
+                }
+                let compared=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before;
+                if !enabled{assert_eq!(compared,(24*N) as u64);}
+                else if scenario=="clean"{assert_eq!(compared,0);}
+                else if scenario=="sparse"{assert!(compared<(24*N/16) as u64);}
+                println!("DR15_WATCH_TIMING scenario={scenario} block={block} enabled={} frames=16 capture_ns={} compared={compared} exact=1",u8::from(enabled),timings[block]);
+                drop(g);
+                assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
+            }
+            // Preserve the same direction rule as the existing replay gate.
+            let (a,b)=(timings[0]+timings[3],timings[1]+timings[2]);
+            let (c,d)=(timings[5]+timings[6],timings[4]+timings[7]);
+            let pass=b<=a && d<=c && b+d<=a+c;
+            qualified&=pass;
+            println!("DR15_WATCH_TIMING_DECISION scenario={scenario} baseline_ns={} candidate_ns={} abba_pass={} baab_pass={} qualified={}",a+c,b+d,u8::from(b<=a),u8::from(d<=c),u8::from(pass));
+        }
+        assert!(qualified,"watched snapshot acceleration has a regression or inconclusive timing");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn native_first_dedup_capture_overwrites_cold_snapshot(){
         if !crate::safecopy::on(){return;}
         let live:Vec<u8>=(0..DEDUP_MIN+65).map(|i|(i%251) as u8).collect();
