@@ -6748,3 +6748,61 @@ fn dr14_lazy_table_snapshot_real_recording() {
         }
     }
 }
+
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn pr_table_admission_census_exact() {
+    let host = crate::host::host().expect("WARP host");
+    let canon = crate::records::canon();
+    let space = u64::from(victory_shader::emit::RECORDS_SPACE);
+    let heap = crate::descriptor::canon_heap(1024).expect("title descriptor heap");
+    let table = heap.start;
+    assert!(table.checked_sub(space).is_none_or(|at| at+32768>0xE000_0000));
+    let buffer = crate::resource::test_buffer(65536);
+    assert!(!buffer.is_null());
+    let desc = [42,1,5768,0,0,0,16,0,0,0];
+    for slot in [0,1023] {
+        crate::descriptor::create_srv(std::ptr::null(),buffer,&desc,heap.handle(slot).unwrap());
+    }
+    let bytes = 1024*32;
+    let mut arena = vec![0u64; bytes*16/8];
+    let ptr = arena.as_mut_ptr() as usize;
+    TEST_TABLE_ASIDE.with(|s|*s.borrow_mut()=Some((ptr,arena.len()*8,0,0)));
+    let entries = [0,1023*8].map(|offset| UsedResource {
+        kind:ResourceType::Srv,root:RootType::Table,table_offset_dwords:offset,
+        lower_bound:0,stride:8,dwords:8,user_data:0,slot:0,
+    });
+    let plan=TablePlan::new(&entries,&[]);
+    let mut write_plan=TablePlan::new(&entries,&[]);
+    write_plan.groups[0].uavs.push(0);
+    let list=host.new_list().unwrap();
+    let mut state=State::default();
+    state.heaps=[std::ptr::from_ref(heap) as usize,0];
+    state.set_table(true,0,table);
+    let mut offsets=Vec::new();
+    for n in 0..4 {
+        if n==2 { list.changed_something(); }
+        let made=state.record_tables(&list,canon,&plan,true);
+        assert_eq!(made.len(),1);
+        offsets.push(made.iter().next().unwrap().1);
+    }
+    assert_eq!(offsets[0],offsets[1]);
+    assert_ne!(offsets[1],offsets[2]);
+    assert_eq!(offsets[2],offsets[3]);
+    assert_eq!(state.table_census[8..14],[4,2,65536,0,1,1]);
+    for _ in 0..2 {
+        assert_eq!(state.record_tables(&list,canon,&write_plan,true).len(),1);
+    }
+    assert_eq!(state.table_census[7],2);
+    assert_eq!(state.table_census[0],6);
+    assert_eq!(state.table_census[3]+state.table_census[4],6);
+    assert_eq!(state.table_census[6],0);
+    let (_,_,used,copies)=TEST_TABLE_ASIDE.with(|s|s.borrow_mut().take().unwrap());
+    assert_eq!((used,copies),(bytes*4,4));
+    for i in 0..copies {
+        assert_eq!(unsafe{std::slice::from_raw_parts((ptr+i*bytes) as *const u8,bytes)},
+            unsafe{std::slice::from_raw_parts(table as *const u8,bytes)});
+    }
+    println!("PR_TABLE_CENSUS exact groups=6 copied_read=4 hit=2 avoided_bytes=65536 key_miss=1 epoch_miss=1 eager=2");
+}
