@@ -716,6 +716,68 @@ fn dr15_heap_dedup_warp_exact(){
     events::graphics_written(base,CHUNK,0);
     assert_eq!(consume(&expected),if enabled{0}else{CHUNK as u64});
     println!("DR15_HEAP_DEDUP_DENSITY_EXACT enabled={} bytes={CHUNK}",u8::from(enabled));
+
+    // Measure both high-density and changing-density announcements through
+    // the real callback. Keep the original sparse benchmark above intact.
+    let mut announce=0u128;
+    let mut wall=0u128;
+    let mut uploaded=0u64;
+    for frame in 0..16usize{
+        let value=0x60+frame as u8;
+        let len=if frame%2==0{CHUNK}else{CHUNK/2};
+        for chunk in 0..3{
+            let at=chunk*CHUNK;
+            expected[at..at+len].fill(value);
+            unsafe{(base as *mut u8).add(at).write_bytes(value,len);}
+        }
+        let start=std::time::Instant::now();
+        for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
+        announce+=start.elapsed().as_nanos();
+        let bytes=consume(&expected);
+        wall+=start.elapsed().as_nanos();
+        assert_eq!(bytes,if enabled{(3*len) as u64}else{N as u64});
+        uploaded+=bytes;
+    }
+    println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
+        u8::from(enabled),16*N);
+
+    // Independent producer threads own disjoint source ranges. A historical
+    // revision conflict may conservatively upload a full chunk, but cannot
+    // change the bytes consumed after all three announcements have returned.
+    let mut announce=0u128;
+    let mut wall=0u128;
+    let mut uploaded=0u64;
+    let barrier=std::sync::Barrier::new(4);
+    std::thread::scope(|scope|{
+        for chunk in 0..3{
+            let barrier=&barrier;
+            scope.spawn(move||{
+                for frame in 0..16usize{
+                    barrier.wait();
+                    let at=chunk*CHUNK+frame*4096+128;
+                    unsafe{(base as *mut u8).add(at).write(0xB0+frame as u8);}
+                    events::graphics_written(base+chunk*CHUNK,CHUNK,0);
+                    barrier.wait();
+                }
+            });
+        }
+        for frame in 0..16usize{
+            for chunk in 0..3{
+                expected[chunk*CHUNK+frame*4096+128]=0xB0+frame as u8;
+            }
+            let start=std::time::Instant::now();
+            barrier.wait();
+            barrier.wait();
+            announce+=start.elapsed().as_nanos();
+            let bytes=consume(&expected);
+            wall+=start.elapsed().as_nanos();
+            if enabled{assert!((3*4096..=N as u64).contains(&bytes));}
+            else{assert_eq!(bytes,N as u64);}
+            uploaded+=bytes;
+        }
+    });
+    println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=concurrent enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
+        u8::from(enabled),16*N);
 }
 
 /// Paired native replay. Separate processes run the baseline and candidate
