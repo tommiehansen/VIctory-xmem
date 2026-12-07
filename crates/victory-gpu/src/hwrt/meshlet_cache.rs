@@ -230,6 +230,13 @@ impl<T> MeshletCache<T> {
         Some(&entry.value)
     }
 
+    // Read under the existing cache lock on a miss only. This is a hint,
+    // never a reservation; actual block charge is checked on admission.
+    #[inline(always)]
+    pub(super) fn medium_pressure(&self) -> bool {
+        self.tracking
+    }
+
     #[cold]
     #[inline(never)]
     fn touch(&self,entry:&Entry<T>) {
