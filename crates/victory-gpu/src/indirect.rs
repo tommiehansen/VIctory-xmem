@@ -3469,9 +3469,13 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         unsafe{std::ptr::copy_nonoverlapping([0u16,1,2].as_ptr(),indices_ptr.cast(),3);}
         let pass=make_from(&warp.device,batch::SOURCE).expect("existing clamp");
         let (stamp_back,stamp_ptr,_)=warp.shared_buffer(16);
-        let stamps:ID3D12QueryHeap=unsafe{warp.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{
-            Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
-        }).unwrap()};
+        let stamps:ID3D12QueryHeap=unsafe{
+            let mut out=None;
+            warp.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{
+                Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+            },&mut out).unwrap();
+            out.unwrap()
+        };
         let frequency=unsafe{warp.queue.GetTimestampFrequency().unwrap()} as f64;
         let mut pixels=0u64;
         for kind in [0u32,1]{
