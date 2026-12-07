@@ -18,14 +18,10 @@ for track, info in manifest.items():
     if info["status"] != "verified":
         continue
     root = inputs / track
-    if track == "prune":
-        rows += [(track, "prune", root/"prune-pixel.dxil", root/f"prune-{m}.dxil", m) for m in (0,1)]
-    elif track == "allocation":
-        rows += [(track, case, root/"allocation-pixel.dxil", root/f"allocation-{case}-{m}.dxil", m) for case in ("conditional","dynamic") for m in (0,1)]
-    elif track == "phi":
-        rows += [(track, "phi", None, root/f"phi-{m}.dxil", m) for m in (0,1)]
-    elif track == "range":
-        rows += [(track, f"wide{width}-{off}", None, root/f"abi-wide{width}-{off}-{m+1}.dxil", m) for width in (2,3,4) for off in (0,12,16) for m in (0,1)]
+    if track == "fixed":
+        rows += [(track, f"fixed-{case}", None, root/f"fixed-handle-{case}-{m}.dxil", m) for case in (0,1) for m in (0,1)]
+    elif track == "ballot":
+        rows += [(track, f"ballot-{case}", None, root/f"wave32-ballot-{case}-{m}.dxil", m) for case in (0,1) for m in (0,1)]
 with (out/"cases.tsv").open("w") as f:
     for track,case,ps,shader,mode in rows:
         assert shader.is_file(), shader
@@ -69,7 +65,9 @@ PY
   spirv-as --target-env vulkan1.3 "$stem.spvasm.mapped" -o "$stem.mapped.spv"
   spirv-val --target-env vulkan1.3 "$stem.mapped.spv"
   for target in navi31 gfx1201 gfx1200; do
-    for wave in 32 64; do
+    waves=(32 64)
+    [[ "$track" != ballot ]] || waves=(32)
+    for wave in "${waves[@]}"; do
       log="$stem-$target-$wave.log"
       if ! env ACO_LAYOUT="$stem.layout" ACO_PUSH_BYTES="$push" LD_PRELOAD="$shim" AMDGPU_GPU_ID="$target" VK_DRIVER_FILES="$out/icd.json" MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats timeout 90 "$out/compile" "$stem.mapped.spv" "$words" "$wave" "${target^^}" "${args[@]}" 2>&1 | tee "$log"; then
         failed=1
@@ -85,10 +83,10 @@ from pathlib import Path
 import re,sys,json
 out=Path(sys.argv[1]); rows=[]; expected=0
 for line in (out/"cases.tsv").read_text().splitlines():
-    track,case,mode,*_=line.split("\t"); expected+=6
-    stage="0x20" if track in ("phi","range") else "0x80"
+    track,case,mode,*_=line.split("\t"); expected+=3 if track=="ballot" else 6
+    stage="0x20"
     for target in ("navi31","gfx1201","gfx1200"):
-        for wave in (32,64):
+        for wave in ((32,) if track=="ballot" else (32,64)):
             p=out/f"{track}-{case}-{mode}-{target}-{wave}.log"
             if not p.exists(): continue
             txt=p.read_text(errors="replace")
@@ -103,5 +101,18 @@ for line in (out/"cases.tsv").read_text().splitlines():
 (out/"dr16-stats.json").write_text(json.dumps(rows,indent=2))
 print(f"DR16_ACO_COMPILE_ONLY rows={len(rows)} expected={expected}")
 assert len(rows)==expected
+pairs = {}
+for r in rows:
+    pairs.setdefault((r["track"],r["case"],r["target"],r["wave"]),{})[r["mode"]]=r["stats"]
+regressions=[]
+for key,p in pairs.items():
+    assert set(p)=={"0","1"}
+    for metric in ("Instructions","Code size","Latency","Inverse Throughput","SGPRs","VGPRs","Spilled SGPRs","Spilled VGPRs","Scratch size","Subgroups per SIMD"):
+        b,c=map(int,(p["0"][metric],p["1"][metric]))
+        if (c>b and metric!="Subgroups per SIMD") or (c<b and metric=="Subgroups per SIMD"):
+            regressions.append((key,metric,b,c))
+    print("DR19_PAIR",key,p["0"]["Instructions"],p["1"]["Instructions"],p["0"]["Inverse Throughput"],p["1"]["Inverse Throughput"])
+print("DR19_REGRESSIONS",json.dumps(regressions))
+assert not regressions, regressions
 PY
 test "$failed" = 0
