@@ -3006,3 +3006,60 @@ fn dr21_cbv_rows_export() {
     }
     lower::TEST_CBV_ROW_REUSE.set(true);
 }
+
+
+// Exercise the actual exceptional row-address wrap, not merely an input
+// whose initial left shift wraps before the first row is addressed.
+#[test]
+#[ignore = "actual WARP wrapping scalar CBV fallback"]
+fn dr26_scalar_cbv_wrap_exact() {
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let mut valid=0;
+    let mut paired=0;
+    for case in [4usize,7] {
+        let (count,offset,mode)=DR21_CBV_CASES[case];
+        assert_eq!(mode,0);
+        lower::TEST_CBV_ROW_REUSE.set(false);
+        let baseline=dr21_cbv_rows_shader(case);
+        lower::TEST_CBV_ROW_REUSE.set(true);
+        let candidate=dr21_cbv_rows_shader(case);
+        let (r0,p0)=host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1)=host.compute_pipeline(&candidate).expect("candidate pipeline");
+        for input in [0x0fff_fffdu32,0x0fff_fffe,0x0fff_ffff] {
+            let byte=offset.wrapping_add(input.wrapping_mul(16));
+            let origin=byte>>4;
+            let nrows=((byte&15)+4*(count-1))/16+1;
+            assert!(origin>0x0fff_ffff-(nrows-1), "must take wrapping arm");
+            let mut reference=None;
+            for (shader,root,pso) in [(&baseline,&r0,&p0),(&candidate,&r1,&p1)] {
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=input;}
+                }
+                let out=host.dispatch(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))],
+                    views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                for k in 0..count {
+                    let at=(byte.wrapping_add(4*k)/4) as usize;
+                    if at<data.len() {
+                        assert_eq!(out[0][k as usize],data[at],"wrapped valid suffix case={case} input={input:#x} k={k}");
+                        valid+=1;
+                    }
+                }
+                if let Some(ref expected)=reference {
+                    assert_eq!(&out[0],expected,"WARP paired wrap/OOB result");
+                    paired+=count;
+                } else {
+                    reference=Some(out[0].clone());
+                }
+            }
+        }
+    }
+    assert_eq!(valid,102);
+    assert_eq!(paired,96);
+    println!("DR26_CBV_WRAP_EXACT valid={valid} paired={paired}");
+}
