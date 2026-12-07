@@ -1549,7 +1549,7 @@ mod tests {
         let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
         let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
         let pixel_read=host.read_back_buffer(16384).unwrap();
-        let mut stats=None;
+        let mut stats:Option<ID3D12QueryHeap>=None;
         unsafe {device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
             Type:D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,Count:1,NodeMask:0,
         },&mut stats).unwrap();}
