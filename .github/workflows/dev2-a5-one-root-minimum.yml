@@ -1,7 +1,7 @@
-name: Dev2 A5 permanent raw null
+name: Dev2 A5 borrowed key and actual indexed dispatch
 on:
   push:
-    branches: ['dev2/audit-a5-permanent-null-20261207']
+    branches: ['dev2/audit-a5-borrowed-key-20261207']
 permissions:
   contents: read
 jobs:
