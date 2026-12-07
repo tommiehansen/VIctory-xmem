@@ -1,35 +1,9 @@
-name: HWRT packed meshlet qualification
+name: HWRT cold production meshlet cache
 on:
   push:
     branches:
-      - hwrt/issue-658-compact-retirement
-  workflow_dispatch:
+      - hwrt/issue-658-cold-production
 jobs:
-  native-cache:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
-        run: |
-          set -euo pipefail
-          cd crates/victory-gpu/src/hwrt
-          printf '%s\n' '#[path = "freed.rs"] mod freed;' '#[path = "meshlet_cache.rs"] mod meshlet_cache;' > issue658_test.rs
-          rustc +stable --edition=2024 --test issue658_test.rs -o /tmp/issue658-debug
-          /tmp/issue658-debug --nocapture
-          rustc +stable --edition=2024 --test -O issue658_test.rs -o /tmp/issue658-release
-          /tmp/issue658-release --nocapture
-          rustc +stable --edition=2024 --test -O packed_cache_bench.rs -o /tmp/packed-cache-bench
-          /tmp/packed-cache-bench hwrt_packed_cache_replay --nocapture
-  windows-hwrt:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
   warp:
     runs-on: windows-latest
     env:
@@ -40,4 +14,6 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_cold_production_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee cold-meshlet.txt
+          test "$(grep -c '^cold_meshlet_cache,' cold-meshlet.txt)" -eq 256
+          grep -q 'test result: ok. 1 passed' cold-meshlet.txt

@@ -424,6 +424,32 @@ mod tests {
         (ns,misses,peak,if hot {made} else {unique.len() as u64})
     }
 
+    // The allocation-only fixture keeps an additional candidate COM
+    // reference; this independently times the actual cache read/miss,
+    // insertion and list retention paths for isolated requests.
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_cold_production_warp_exact() {
+        let h=host().expect("software D3D12 host");
+        let vendor=u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap());
+        assert_eq!(vendor,0x1414);
+        let ops=[CacheStep::Read(0)];
+        for (scenario,size) in [("single_small",768usize),("single_large",98304)] {
+            let payloads=vec![(0..size).map(|j|((j*31)&255) as u8).collect::<Vec<_>>()];
+            for packed in [false,true] {
+                actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,packed,false);
+            }
+            for block in 0..32 {
+                for packed in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let r=actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,packed,false);
+                    assert_eq!(r.1,1);
+                    assert_eq!(r.3,1);
+                    println!("cold_meshlet_cache,{scenario},{block},{},{},{},{},{}",if packed {"packed"} else {"original"},r.0,r.1,r.2,r.3);
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_cache_warp_exact() {
