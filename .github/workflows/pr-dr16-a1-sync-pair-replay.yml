@@ -1,4 +1,4 @@
-name: PR A1 adjacent pair replay regression repair
+name: PR A1 original fallback replay regression repair
 on:
   push:
     branches: ['prc/dr16-a1-sync-pair-replay-20261207']
@@ -7,29 +7,36 @@ permissions:
 jobs:
   host:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ['', '--features diagnostics']
     env:
       VICTORY_D3D12_WARP: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked -p victory-gpu --all-targets
-      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - shell: bash
+        env:
+          FEATURES: ${{ matrix.features }}
         run: |
           set -euo pipefail
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib cache_sync_exact_shapes -- --nocapture --test-threads=1
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib pr_cache_sync_mixed_elapsed -- --ignored --nocapture --test-threads=1 | tee mixed.log
-          test "$(grep -c 'PR_CACHE_SYNC_MIXED mode=' mixed.log)" = 48
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib pr_cache_sync_graphics_elapsed -- --ignored --nocapture --test-threads=1 | tee graphics.log
-          test "$(grep -c 'PR_A1_GRAPHICS mode=' graphics.log)" = 32
+          cargo check --locked -p victory-gpu $FEATURES --all-targets
+          cargo test --locked --release -p victory-gpu $FEATURES --lib cache_sync_exact_shapes -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu $FEATURES --lib pr_cache_sync_mixed_elapsed -- --ignored --nocapture --test-threads=1 | tee mixed.log
+          test "$(grep -c 'PR_CACHE_SYNC_MIXED mode=' mixed.log)" = 72
+          cargo test --locked --release -p victory-gpu $FEATURES --lib pr_cache_sync_graphics_elapsed -- --ignored --nocapture --test-threads=1 | tee graphics.log
+          test "$(grep -c 'PR_A1_GRAPHICS mode=' graphics.log)" = 48
           python - <<'PY'
           import re, statistics
+          bad=[]
           for file, prefix, modes in [('mixed.log','PR_CACHE_SYNC_MIXED',(2,3,4)),('graphics.log','PR_A1_GRAPHICS',(0,1))]:
               rows = re.findall(prefix+r' mode=(\d+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open(file).read())
               for mode in modes:
                   pairs = [(int(b),int(c)) for m,p,b,c in rows if int(m)==mode]
-                  assert len(pairs)==16
+                  assert len(pairs)==24
                   pct = statistics.median(100*(c-b)/b for b,c in pairs)
                   print(f'PR_A1_REPAIR_GATE {file} mode={mode} paired_pct={pct:.4f}')
-                  assert pct <= 0, (file,mode,pct)
+                  if pct>0: bad.append((file,mode,pct))
+          assert not bad,bad
           PY
