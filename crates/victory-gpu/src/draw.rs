@@ -1473,6 +1473,11 @@ impl State {
         self.quad_classed = None;
     }
 
+    /// A mark of builder skipping at its place in the list.
+    pub(crate) fn set_builder_skip(&mut self, on: bool) {
+        self.builder_skip = on;
+    }
+
     /// Console quad sample mask (slot 142, vt+0x470): 16 sample-enable bits
     /// per pixel of a 2x2 quad, active until the next pipeline set.
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
@@ -5294,7 +5299,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
-        let stamp = crate::host::rtstamps::before(&list.list, || self.stamp_kind(p));
+        let stamp = crate::host::rtstamps::before_kind(&list.list, || self.stamp_kind(p));
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
@@ -6582,7 +6587,7 @@ impl State {
         self.follow(list, kind == DISPATCH, "before");
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
-            crate::host::rtstamps::before(&list.list)
+            crate::host::rtstamps::before_kind(&list.list, || self.stamp_kind(p))
         } else {
             None
         };
