@@ -2418,14 +2418,9 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     #[cfg(windows)]
-    let native_lifetime={
-        let bytes=if wide{8}else{4};
-        if crate::semantic_observer::piece_overlaps(address,bytes){
-            crate::semantic_observer::piece_view(address,bytes)
-                .unwrap_or_else(||crate::host::fail(format_args!("native value wait has no exact placement")))
-                .version.lifetime
-        }else{0}
-    };
+    let (address,native_lifetime)=crate::semantic_observer::native_value_address(address,if wide{8}else{4})
+        .unwrap_or_else(|()|crate::host::fail(format_args!("native value wait has no exact placement")))
+        .unwrap_or((address,0));
     let wait = ValueWait {
         address,
         comparison,
@@ -2571,11 +2566,12 @@ fn value_written(this: This, address: u64, value: u64) {
 fn defer_write(this:This,address:u64,what:Written,bytes:usize)->bool{
     if address==0{return false;}
     #[cfg(windows)]
-    if crate::semantic_observer::piece_overlaps(address,bytes){
+    if let Some((gpu,lifetime))=crate::semantic_observer::native_value_address(address,bytes)
+        .unwrap_or_else(|()|crate::host::fail(format_args!("native value write has no exact placement"))){
         let Some(list)=host_list(this)else{
             crate::host::fail(format_args!("native value write has no host list"));
         };
-        if !list.defer_native_piece_value(address,what,bytes){
+        if !list.defer_native_piece_value(gpu,lifetime,what,bytes){
             crate::host::fail(format_args!("native value write has no exact writable placement"));
         }
         return true;
