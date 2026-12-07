@@ -1136,6 +1136,59 @@ fn dr15_queued_piece_upload_warp_exact(){
 
 #[cfg(all(test,windows,feature="diagnostics"))]
 #[test]
+#[ignore="requires WARP and an isolated process"]
+fn dr15_multi_piece_fill_warp_exact(){
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=crate::host::host().expect("WARP");
+    hooked();
+    assert!(unsafe{open_pieces(1<<36,1)});
+    const N:usize=8192;
+    let mut system=vec![0x31u8;N];
+    let base=system.as_ptr() as usize;
+    let a=unsafe{test_allocate_piece(1,&system[..4096])}.unwrap();
+    let b=unsafe{test_allocate_piece(2,&system[4096..])}.unwrap();
+    let old_a=piece_view(a,4096).unwrap();
+    let old_b=piece_view(b,4096).unwrap();
+    let span=Span::new(base+3840,512).unwrap();
+    let targets=read_registry(|r|r.native_cpu_copy_targets(span)).flatten().unwrap();
+    assert_eq!(targets.len(),2);
+    system[3840..4352].fill(0xa6);
+    // A stale second target must reject the entire batch before capture.
+    // No generation or queued fill may be partially published.
+    let mut invalid=targets.clone();
+    invalid[1].0.generation+=1;
+    let arena=crate::host::send::EventStaging::reserve_piece(host,512).unwrap();
+    with_registry(|r|assert!(!r.queue_piece_fill_batch(span,&invalid,arena)));
+    assert_eq!(piece_view(a,4096).unwrap().version,old_a.version);
+    assert_eq!(piece_view(b,4096).unwrap().version,old_b.version);
+    assert!(unsafe{fill_piece_memory(base+3840,512)});
+    let new_a=piece_view(a,4096).unwrap();
+    let new_b=piece_view(b,4096).unwrap();
+    assert!(new_a.same_view(&old_a) && new_b.same_view(&old_b));
+    assert_ne!(new_a.version.generation,old_a.version.generation);
+    assert_ne!(new_b.version.generation,old_b.version.generation);
+    let expected=system.clone();
+    system.fill(0x99);
+    let back=host.read_back_buffer(N as u64).unwrap();
+    let list=host.new_list().unwrap();
+    list.keep(&back);
+    for (i,v) in [new_a,new_b].iter().enumerate(){
+        v.binding.retain(&list);
+        unsafe{list.list.CopyBufferRegion(&back,(i*4096) as u64,v.binding.buffer(),v.offset,4096);}
+    }
+    list.close();
+    host.execute(&[&list]);
+    unsafe{
+        let mut p=std::ptr::null_mut();
+        back.Map(0,None,Some(&mut p)).unwrap();
+        assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),N),expected.as_slice());
+        back.Unmap(0,None);
+    }
+    println!("DR15_MULTI_PIECE_FILL_EXACT bytes=8192 filled=512 stale_batch_rejected=1");
+}
+
+#[cfg(all(test,windows,feature="diagnostics"))]
+#[test]
 #[ignore = "requires WARP"]
 fn dr15_gpu_written_piece_warp_exact(){
     assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
