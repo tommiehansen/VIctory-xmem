@@ -1,0 +1,278 @@
+name: HWRT cutover exact performance requalification
+on:
+  push:
+    branches:
+      - hwrt/cutover-perf-b2c61bcc
+permissions:
+  contents: read
+jobs:
+  qualify:
+    name: HWRT performance PR ${{ matrix.pr }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pr: "595"
+            ref: c511a0a87da044ff14dd4fac125a30b6e2a0c3f6
+          - pr: "602"
+            ref: 4a81cd84f3444c70828af9ea23a334df0b921a08
+          - pr: "633"
+            ref: 9736bcd5dc71edbd637067dda4ee1e5d889867cf
+          - pr: "713"
+            ref: 47a8af08a834df20f4656b24a2b5abc8ee5d55b0
+          - pr: "714"
+            ref: fc421cd859258e32adc9400c59ae684329f5daf2
+          - pr: "756"
+            ref: 8366dc639d0097da88f24f9dc1fce0603d56ef8c
+    env:
+      VICTORY_D3D12_WARP: "1"
+      HEAD_PIN: ${{ matrix.ref }}
+      BASE_PIN: b2c61bcc49fdd8c687300132c1274f8cd0d06b9e
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Integrate exact current upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_PIN"
+          git config user.name "HWRT qualification"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.autocrlf false
+          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git "$BASE_PIN"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_PIN"
+          git merge --no-ff --no-edit "$BASE_PIN"
+          git merge-base --is-ancestor "$BASE_PIN" HEAD
+          git diff "$BASE_PIN" HEAD --check
+          git rev-parse HEAD HEAD^{tree}
+          test -z "$(git status --porcelain)"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Original paired gates PR 595
+        if: matrix.pr == '595'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib lean_diagnostic_counts_paired_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee timing.log
+          grep -q 'test result: ok. 1 passed' timing.log
+      - name: Original paired gates PR 602
+        if: matrix.pr == '602'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib compact_title_layout_paired_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee timing.log
+          cargo test --locked --release -p victory-gpu --lib refit_layout_benchmark -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a timing.log
+          cargo test --locked --release -p victory-gpu --lib refit_layout_mixed_benchmark -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a timing.log
+          python - 602 <<'PY'
+          import re,sys
+          from collections import defaultdict
+          from statistics import median
+          specs={"602":{"compact_title_layout":(32,24),"REFIT_LAYOUT_BENCH":(8,8),"REFIT_LAYOUT_MIXED":(12,8)},"714":{"lean_plan_counts":(4,8)},"756":{"meshlet_dense":(10,16),"meshlet_small":(16,16)}}[sys.argv[1]]
+          data=defaultdict(lambda:defaultdict(lambda:defaultdict(lambda:[[],[]])))
+          for line in open("timing.log",encoding="utf-8",errors="replace"):
+              m=re.search(r"\b(compact_title_layout|lean_plan_counts|meshlet_dense|meshlet_small),([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  name,shape,block,arm,ns=m.groups()
+                  data[name][shape][int(block)][int(arm=="true")].append(int(ns))
+                  continue
+              m=re.search(r"\b(REFIT_LAYOUT_BENCH|REFIT_LAYOUT_MIXED) n=(\d+) (?:full_build|refit_pct)=(\w+) block=(\d+) order=\[([^\]]+)\] ns=\[([^\]]+)\]",line)
+              if m:
+                  name,n,shape,block,order,ns=m.groups()
+                  raw=[x.strip() for x in order.split(",")]
+                  assert all(x in ("0","1","false","true") for x in raw)
+                  arms=[int(x in ("1","true")) for x in raw]
+                  values=list(map(int,ns.split(",")))
+                  assert sorted(arms)==[0,0,1,1] and len(values)==4
+                  for arm,value in zip(arms,values):
+                      data[name][n+"_"+shape][int(block)][arm].append(value)
+          assert set(data)==set(specs),list(data)
+          fails=0
+          for name,(shapes,blocks) in specs.items():
+              assert len(data[name])==shapes,(name,len(data[name]),shapes)
+              for shape,rows in sorted(data[name].items()):
+                  assert set(rows)==set(range(blocks)),(name,shape)
+                  assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values()),(name,shape)
+                  delta=median([100*(median(b)/median(a)-1) for a,b in rows.values()])
+                  print("CUTOVER_GATE",name,shape,delta)
+                  fails+=delta>0
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - name: Original paired gates PR 633
+        if: matrix.pr == '633'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --test-threads=1
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib wave_postbuild_singleton_native_paired -- --ignored --test-threads=1 --nocapture 2>&1 | tee wave.log
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib wave_unique_fast_path_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a wave.log
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib wave_monotonic_plan_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a wave.log
+          python - <<'PY'
+          import re
+          from collections import defaultdict
+          from statistics import median
+          data = defaultdict(lambda: defaultdict(lambda: [[], []]))
+          for line in open("wave.log", encoding="utf-8", errors="replace"):
+              m = re.search(r"\b(WAVE_POSTBUILD_NATIVE|WAVE_CONTIGUOUS_NATIVE) n=(\d+) (?:gap=(true|false) aa=(true|false) )?block=(\d+) order=\[([^\]]+)\] ns=\[([^\]]+)\] oracle=exact", line)
+              if m:
+                  kind,n,gap,aa,block,order,raw = m.groups()
+                  key=(kind,int(n),gap or "false",aa or "false")
+                  order=list(map(int,order.split(",")))
+                  values=list(map(int,raw.split(",")))
+                  assert sorted(order)==[0,0,1,1] and len(values)==4 and min(values)>0
+                  for arm,v in zip(order,values):
+                      data[key][int(block)][arm].append(v)
+                  continue
+              m = re.search(r"\b(wave_unique|wave_monotonic),([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  kind,shape,block,arm,ns=m.groups()
+                  data[kind,shape,"false","false"][int(block)][int(arm=="true")].append(int(ns))
+          expected = {("WAVE_POSTBUILD_NATIVE",n,"false","false") for n in (1,5)}
+          expected |= {("WAVE_CONTIGUOUS_NATIVE",n,gap,aa) for n,gap in [(1,"false"),(2,"false"),(5,"false"),(8,"false"),(16,"false"),(17,"false"),(24,"false"),(30,"false"),(5,"true")] for aa in ("true","false")}
+          assert {k for k in data if k[0].startswith("WAVE_")} == expected
+          assert sum(k[0]=="wave_unique" for k in data)==6
+          assert sum(k[0]=="wave_monotonic" for k in data)==16
+          failed=0
+          for key,rows in sorted(data.items()):
+              blocks=8 if key[0]=="wave_unique" else 16 if key[0]=="wave_monotonic" else 32
+              assert set(rows)==set(range(blocks))
+              assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values())
+              delta=median([(median(b)/median(a)-1)*100 for a,b in rows.values()])
+              print("WAVE QUAL",key,delta)
+              if key[3]=="false": failed+=delta>0
+          print("Wave qualification failures:",failed)
+          assert failed==0
+          PY
+      - name: Original paired gates PR 713
+        if: matrix.pr == '713'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib upload_mapping_rejects_null_and_unmaps_exactly_once -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib compact_upload_charge_matches_aligned_width -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib zero_skip_admission_preserves_original_small_padded_and_pressure_routes -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib small_initialization_requires_full_visible_width -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture 2>&1 | tee meshlet.log
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib meshlet_block_retirement_transfer_exact -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a meshlet.log
+          python - <<'PY'
+          import re
+          from collections import defaultdict
+          from statistics import median
+          specs = {"actual_meshlet_cache": (3,8,1), "cold_cache": (5,16,2), "raw_blocked": (2,24,2), "packed_revisit": (3,16,2), "cold_blocked": (2,24,2), "meshlet_upload": (4,8,1), "block_retire": (2,24,2)}
+          data = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [[], []])))
+          for line in open("meshlet.log", encoding="utf-8", errors="replace"):
+              m = re.search(r"\b(" + "|".join(specs) + r"),([^,]+),(\d+),(false|true|original|packed),(\d+)", line)
+              if m:
+                  name, shape, block, variant, ns = m.groups()
+                  data[name][shape][int(block)][int(variant in ("true", "packed"))].append(int(ns))
+          failures = 0
+          for name, (shapes, blocks, samples) in specs.items():
+              assert len(data[name]) == shapes, (name, len(data[name]), shapes)
+              for shape, rows in sorted(data[name].items()):
+                  assert set(rows) == set(range(blocks)), (name,shape)
+                  assert all(len(a)==samples and len(b)==samples and min(a+b)>0 for a,b in rows.values()), (name,shape)
+                  delta = median([(median(b)/median(a)-1)*100 for a,b in rows.values()])
+                  print("CURSOR QUAL",name,shape,delta)
+                  if shape != "aa":
+                      failures += delta > 0
+          print("Map qualification failures:", failures)
+          assert failures == 0
+          PY
+      - name: Original paired gates PR 714
+        if: matrix.pr == '714'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib lean_plan_accounting_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee timing.log
+          python - 714 <<'PY'
+          import re,sys
+          from collections import defaultdict
+          from statistics import median
+          specs={"602":{"compact_title_layout":(32,24),"REFIT_LAYOUT_BENCH":(8,8),"REFIT_LAYOUT_MIXED":(12,8)},"714":{"lean_plan_counts":(4,8)},"756":{"meshlet_dense":(10,16),"meshlet_small":(16,16)}}[sys.argv[1]]
+          data=defaultdict(lambda:defaultdict(lambda:defaultdict(lambda:[[],[]])))
+          for line in open("timing.log",encoding="utf-8",errors="replace"):
+              m=re.search(r"\b(compact_title_layout|lean_plan_counts|meshlet_dense|meshlet_small),([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  name,shape,block,arm,ns=m.groups()
+                  data[name][shape][int(block)][int(arm=="true")].append(int(ns))
+                  continue
+              m=re.search(r"\b(REFIT_LAYOUT_BENCH|REFIT_LAYOUT_MIXED) n=(\d+) (?:full_build|refit_pct)=(\w+) block=(\d+) order=\[([^\]]+)\] ns=\[([^\]]+)\]",line)
+              if m:
+                  name,n,shape,block,order,ns=m.groups()
+                  raw=[x.strip() for x in order.split(",")]
+                  assert all(x in ("0","1","false","true") for x in raw)
+                  arms=[int(x in ("1","true")) for x in raw]
+                  values=list(map(int,ns.split(",")))
+                  assert sorted(arms)==[0,0,1,1] and len(values)==4
+                  for arm,value in zip(arms,values):
+                      data[name][n+"_"+shape][int(block)][arm].append(value)
+          assert set(data)==set(specs),list(data)
+          fails=0
+          for name,(shapes,blocks) in specs.items():
+              assert len(data[name])==shapes,(name,len(data[name]),shapes)
+              for shape,rows in sorted(data[name].items()):
+                  assert set(rows)==set(range(blocks)),(name,shape)
+                  assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values()),(name,shape)
+                  delta=median([100*(median(b)/median(a)-1) for a,b in rows.values()])
+                  print("CUTOVER_GATE",name,shape,delta)
+                  fails+=delta>0
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - name: Original paired gates PR 756
+        if: matrix.pr == '756'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib meshlet_dense_decode_differential -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib meshlet_dense_decode_paired_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee timing.log
+          cargo test --locked --release -p victory-gpu --lib meshlet_small_stack_paired_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a timing.log
+          python - 756 <<'PY'
+          import re,sys
+          from collections import defaultdict
+          from statistics import median
+          specs={"602":{"compact_title_layout":(32,24),"REFIT_LAYOUT_BENCH":(8,8),"REFIT_LAYOUT_MIXED":(12,8)},"714":{"lean_plan_counts":(4,8)},"756":{"meshlet_dense":(10,16),"meshlet_small":(16,16)}}[sys.argv[1]]
+          data=defaultdict(lambda:defaultdict(lambda:defaultdict(lambda:[[],[]])))
+          for line in open("timing.log",encoding="utf-8",errors="replace"):
+              m=re.search(r"\b(compact_title_layout|lean_plan_counts|meshlet_dense|meshlet_small),([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  name,shape,block,arm,ns=m.groups()
+                  data[name][shape][int(block)][int(arm=="true")].append(int(ns))
+                  continue
+              m=re.search(r"\b(REFIT_LAYOUT_BENCH|REFIT_LAYOUT_MIXED) n=(\d+) (?:full_build|refit_pct)=(\w+) block=(\d+) order=\[([^\]]+)\] ns=\[([^\]]+)\]",line)
+              if m:
+                  name,n,shape,block,order,ns=m.groups()
+                  raw=[x.strip() for x in order.split(",")]
+                  assert all(x in ("0","1","false","true") for x in raw)
+                  arms=[int(x in ("1","true")) for x in raw]
+                  values=list(map(int,ns.split(",")))
+                  assert sorted(arms)==[0,0,1,1] and len(values)==4
+                  for arm,value in zip(arms,values):
+                      data[name][n+"_"+shape][int(block)][arm].append(value)
+          assert set(data)==set(specs),list(data)
+          fails=0
+          for name,(shapes,blocks) in specs.items():
+              assert len(data[name])==shapes,(name,len(data[name]),shapes)
+              for shape,rows in sorted(data[name].items()):
+                  assert set(rows)==set(range(blocks)),(name,shape)
+                  assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values()),(name,shape)
+                  delta=median([100*(median(b)/median(a)-1) for a,b in rows.values()])
+                  print("CUTOVER_GATE",name,shape,delta)
+                  fails+=delta>0
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timing-${{ matrix.pr }}
+          path: |
+            timing.log
+            wave.log
+            meshlet.log
+          if-no-files-found: warn
