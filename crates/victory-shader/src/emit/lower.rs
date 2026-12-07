@@ -30,6 +30,11 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_PACKED_SAD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -15709,6 +15714,45 @@ impl<'a> Lower<'a> {
                 // bits. v_sad_hi_u8 adds the sum shifted to the high half;
                 // v_msad_u8 leaves out a byte whose mask byte (src1) is 0.
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let fast = true;
+                #[cfg(all(test, windows))]
+                let fast = TEST_PACKED_SAD.get();
+                if fast && matches!(name, "v_sad_u8" | "v_sad_hi_u8") {
+                    let bytes = k(self, 0x00ff_00ff);
+                    let bias = k(self, 0x0100_0100);
+                    let flags = k(self, 0x0001_0001);
+                    let eight = k(self, 8);
+                    let ff = k(self, 255);
+                    let mut sum = k(self, 0);
+                    for i in 0..2 {
+                        let (x, y) = if i == 0 { (a, b) } else {
+                            (self.s.m.bin(c, Bin::LShr, a, eight),
+                             self.s.m.bin(c, Bin::LShr, b, eight))
+                        };
+                        let x = self.s.m.bin(c, Bin::And, x, bytes);
+                        let y = self.s.m.bin(c, Bin::And, y, bytes);
+                        // Bias keeps both independent 16-bit subtractions nonnegative.
+                        let x = self.s.m.bin(c, Bin::Or, x, bias);
+                        let delta = self.s.m.bin(c, Bin::Sub, x, y);
+                        let neg = self.s.m.bin(c, Bin::Xor, delta, bias);
+                        let neg = self.s.m.bin(c, Bin::LShr, neg, eight);
+                        let neg = self.s.m.bin(c, Bin::And, neg, flags);
+                        let mask = self.s.m.bin(c, Bin::Mul, neg, ff);
+                        let abs = self.s.m.bin(c, Bin::Xor, delta, mask);
+                        let abs = self.s.m.bin(c, Bin::Add, abs, neg);
+                        let abs = self.s.m.bin(c, Bin::And, abs, bytes);
+                        sum = self.s.m.bin(c, Bin::Add, sum, abs);
+                    }
+                    let low = k(self, 0xffff);
+                    let sixteen = k(self, 16);
+                    let lo = self.s.m.bin(c, Bin::And, sum, low);
+                    let hi = self.s.m.bin(c, Bin::LShr, sum, sixteen);
+                    let sum = self.s.m.bin(c, Bin::Add, lo, hi);
+                    let sum = if name == "v_sad_hi_u8" {
+                        self.s.m.bin(c, Bin::Shl, sum, sixteen)
+                    } else { sum };
+                    return Ok(self.s.m.bin(c, Bin::Add, sum, d));
+                }
                 let (width, parts) = match name {
                     "v_sad_u16" => (16, 2),
                     "v_sad_u32" => (32, 1),
