@@ -1,0 +1,36 @@
+name: HWRT meshlet public-parent isolated qualification
+on:
+  push:
+    branches:
+      - hwrt/issue-658-final-delivery-verify
+jobs:
+  integration:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib compact_upload_charge_matches_aligned_width -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib zero_skip_admission_preserves_original_small_padded_and_pressure_routes -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib small_initialization_requires_full_visible_width -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          rustc --edition=2024 --test -O crates/victory-gpu/src/hwrt/native_cache_differential.rs -o /tmp/native_cache
+          /tmp/native_cache --nocapture --test-threads=1
