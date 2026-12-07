@@ -2009,6 +2009,12 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_with_replication(list,p,compute,None)
+    }
+
+    fn bind_with_replication(&mut self,list:&HostList,p:&HostPipeline,compute:bool,
+        mut replication:Option<&mut crate::semantic_replication::CanonicalBinding>)->bool {
+        if let Some(binding)=replication.as_deref_mut(){*binding=Default::default();}
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2235,6 +2241,9 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
+                if let Some(binding)=replication.as_deref_mut(){
+                    binding.capture(&t.host,values);
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -2359,7 +2368,7 @@ impl State {
                 }
             }
             if writes {
-                self.root_writes(list, t, compute);
+                self.root_writes(list, t, compute,replication.as_deref_mut());
             }
         }
         // Depth textures it writes through unordered access: their colour
@@ -2400,7 +2409,7 @@ impl State {
         if cpu && writable {
             crate::um::cpu_pointer(address, 1, "writable pointer in root constants");
         }
-        let address = if address == 0 || ((!cpu || writable) && crate::um::covers(address, 4)) {
+        let address = if address == 0 || ((!cpu || writable) && crate::semantic_replication::root_covered(address)) {
             crate::um::lazy::want_onward(address as usize);
             address
         } else {
@@ -2422,7 +2431,8 @@ impl State {
         }
     }
 
-    fn root_writes(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool) {
+    fn root_writes(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool,
+        mut replication:Option<&mut crate::semantic_replication::CanonicalBinding>) {
         for u in t
             .used
             .iter()
@@ -2437,6 +2447,11 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, shadow.left(address), self.pipeline);
                 shadow.gpu_writes(list, address, shadow.left(address));
+                if u.slot==1 && shadow.in_place()
+                    && let Some(binding)=replication.as_deref_mut()
+                    && binding.addresses.is_some_and(|a|a[1]==address) {
+                    binding.destination_id=Some(shadow.id());
+                }
             }
         }
     }
@@ -4464,7 +4479,19 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
-        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        let eligible = !cfg!(feature = "diagnostics") && flags==0 && y==1 && z==1
+            && (256..=512).contains(&x) && p.stages.len()==1
+            && p.stages[0].translated().native_replication
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && crate::semantic_replication::enabled();
+        let canonical=eligible && victory_shader::emit::records()!=0;
+        let mut binding=crate::semantic_replication::CanonicalBinding::default();
+        let bound=if canonical {
+            self.bind_with_replication(list,p,true,Some(&mut binding))
+                && (!self.planes_due(list) || self.bind_with_replication(list,p,true,Some(&mut binding)))
+        } else {
+            self.bind(list,p,true) && (!self.planes_due(list) || self.bind(list,p,true))
+        };
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
@@ -4523,11 +4550,9 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        let replaced = !cfg!(feature = "diagnostics") && flags == 0 && y == 1 && z == 1
-            && (256..=512).contains(&x) && p.stages.len() == 1
-            && p.stages[0].translated().native_replication
-            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
-            && self.try_native_replication(list, p, x);
+        let replaced=eligible && if canonical {
+            self.try_native_replication_canonical(list,p,x,&binding)
+        } else {self.try_native_replication(list,p,x)};
         if replaced {
             self.copied();
         } else {
@@ -4554,6 +4579,19 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    fn try_native_replication_canonical(&self,list:&HostList,p:&HostPipeline,groups:u32,
+        binding:&crate::semantic_replication::CanonicalBinding)->bool{
+        if victory_shader::emit::records()==0 || self.heaps[0]==0
+            || crate::pipeline::is_builder(self.pipeline as This)
+            || p.stages[0].page_param.is_some() || !p.stages[0].translated().stores {return false;}
+        let (Some([src,dst]),Some(dst_id))=(binding.addresses,binding.destination_id) else{return false;};
+        let roots=self.roots_ref(true);
+        if !matches!(roots.first(),Some(Root::View(a)) if *a==src)
+            || !matches!(roots.get(1),Some(Root::View(a)) if *a==dst)
+            || src==0 || dst==0 || (src|dst)&15!=0 {return false;}
+        list.native_replication_canonical(src,dst,groups,dst_id)
     }
 
     fn try_native_replication(&self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
@@ -6670,7 +6708,9 @@ fn dr39_replication_state_exact() {
     use crate::semantic_replication as rep;
     use crate::inplace::Placed;
     let host=crate::host::host().expect("renderer host");
-    assert_eq!(victory_shader::emit::records(),0,"fixture must run the same non-record root lowering");
+    let canon=crate::records::canon();
+    let records=victory_shader::emit::records();
+    assert_ne!(records,0,"actual canonical record lowering");
     const PAGE:u64=65536;
     const DST_BYTES:u64=3*PAGE;
     let mut placed_heap:Option<ID3D12Heap>=None;
@@ -6691,15 +6731,23 @@ fn dr39_replication_state_exact() {
         out.unwrap()
     };
     let source=placed(0,PAGE);let destination=placed(PAGE,DST_BYTES);
-    // CPU addresses are fixture-owned; the actual backing for the GPU is
-    // the two disjoint resources within the same heap above.
-    let layout=std::alloc::Layout::from_size_align((PAGE+DST_BYTES) as usize,PAGE as usize).unwrap();
-    let allocation=unsafe{std::alloc::alloc_zeroed(layout)};
-    assert!(!allocation.is_null());
-    let src=allocation as u64;let dst=src+PAGE;
+    // Two actual canonical chunks, backed by distinct placed resources
+    // in the same tracked physical section. WARP supplies no RADV UM map.
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+    let src=u64::from(victory_shader::emit::RECORDS_SPACE)+(2u64<<31);
+    let dst=u64::from(victory_shader::emit::RECORDS_SPACE)+(3u64<<31);
+    for (a,n) in [(src,PAGE),(dst,DST_BYTES)] {
+        let allocated=unsafe{VirtualAlloc(a as *const _,n as usize,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)};
+        assert_eq!(allocated as u64,a,"fixture canonical CPU address");
+    }
     let section=src as usize;
     crate::inplace::title_memory_section(section);
-    crate::inplace::title_memory_view(src as usize,(PAGE+DST_BYTES) as usize,section,0);
+    crate::inplace::title_memory_view(src as usize,PAGE as usize,section,0);
+    crate::inplace::title_memory_view(dst as usize,DST_BYTES as usize,section,PAGE);
+    canon.host.raw_at(records+2,&source,0,PAGE);
+    canon.host.raw_uav_at(records+victory_shader::emit::RECORDS_CHUNKS+3,&destination,0,DST_BYTES);
+    rep::STATE_TEST_CANON.set(Some([(src,PAGE,unsafe{source.GetGPUVirtualAddress()}),
+        (dst,DST_BYTES,unsafe{destination.GetGPUVirtualAddress()})]));
     for (a,len,resource) in [(src,PAGE,&source),(dst,DST_BYTES,&destination)] {
         crate::shadow::register_replication_fixture(a as usize,a,len,Placed {
             buffer:resource.clone(),heap:heap.clone(),gpu:unsafe{resource.GetGPUVirtualAddress()},bias:0,
@@ -6776,8 +6824,12 @@ fn dr39_replication_state_exact() {
     crate::pipeline::with_replication_fixture(&changed,|pipeline|{run(pipeline,256,true,false,512);});
     rep::STATE_TEST_ON.set(None);rep::STATE_TEST_PLACED.set(None);
     crate::shadow::unregister(src as usize,src);crate::shadow::unregister(dst as usize,dst);
-    crate::inplace::views_gone(src as usize,(PAGE+DST_BYTES) as usize);
+    rep::STATE_TEST_CANON.set(None);
+    canon.host.null_raw_at(records+2);
+    canon.host.null_raw_uav_at(records+victory_shader::emit::RECORDS_CHUNKS+3);
+    crate::inplace::views_gone(src as usize,PAGE as usize);
+    crate::inplace::views_gone(dst as usize,DST_BYTES as usize);
     crate::inplace::title_memory_section_gone(section);
-    unsafe{std::alloc::dealloc(allocation,layout);}
+    for a in [src,dst]{assert_ne!(unsafe{VirtualFree(a as *mut _,0,MEM_RELEASE)},0);}
     println!("DR39_REPL_STATE_EXACT words={exact}");
 }
