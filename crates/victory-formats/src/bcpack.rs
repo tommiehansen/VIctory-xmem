@@ -3104,7 +3104,16 @@ fn packed_bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
+    #[cfg(test)]
+    if PR_PACKED_REFS_BASELINE.get() {
+        return packed_bc7_refs::<false>(records,out,t);
+    }
     packed_bc7_refs::<true>(records, out, t)
+}
+
+#[cfg(all(test,target_arch="x86_64"))]
+thread_local! {
+    static PR_PACKED_REFS_BASELINE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3179,6 +3188,39 @@ mod tests {
                     let ns = order.map(&mut run);
                     println!("DEV2_BC7_REFS dictionary={dictionary} records={} block={block} order={order:?} ns={ns:?} exact=true", records.len());
                 }
+            }
+        }
+    }
+
+
+    #[cfg(target_arch="x86_64")]
+    #[test]
+    #[ignore="full production decode paired prior packed versus PDEP"]
+    fn pr_bc7_packed_full_decode_paired(){
+        use std::{hint::black_box,time::Instant};
+        assert!(accelerated() && std::arch::is_x86_feature_detected!("bmi2"));
+        let widths=&[3,3,7,7,7,7,7,6,6,4,5,7,7,7,7,4];
+        let t=Tables::parse(&tables()).unwrap();
+        for n in [300,4096,16384]{
+            let records=random_records(widths,2,n,true);
+            let input=stream(&t,widths,2,&records);
+            let mut expected=vec![0u8;n*16];
+            decode_with(7,&input,&mut expected,&t,false).unwrap();
+            let mut got=vec![0u8;n*16];
+            let mut run=|candidate:bool|{
+                PR_PACKED_REFS_BASELINE.set(!candidate);
+                let begin=Instant::now();
+                decode_with_packing(7,black_box(&input),black_box(&mut got),&t,true,true).unwrap();
+                let elapsed=begin.elapsed().as_nanos();
+                PR_PACKED_REFS_BASELINE.set(false);
+                assert_eq!(got,expected);
+                elapsed
+            };
+            run(false);run(true);
+            for block in 0..16{
+                let order=if block%2==0{[false,true,true,false]}else{[true,false,false,true]};
+                let ns=order.map(&mut run);
+                println!("PR_BC7_FULL count={n} block={block} order={order:?} ns={ns:?} exact=true");
             }
         }
     }
