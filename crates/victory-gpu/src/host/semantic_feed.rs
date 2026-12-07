@@ -644,6 +644,15 @@ fn dr15_heap_dedup_warp_exact(){
     const CHUNK:usize=4<<20;
     const N:usize=3*CHUNK;
     let enabled=std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1");
+    let profile=std::env::var("DR15_DEDUP_PROFILE").as_deref()==Ok("1");
+    events::dedup_profile::ON.store(profile,std::sync::atomic::Ordering::Relaxed);
+    let report_profile=|scenario:&str|{
+        let (ns,count)=events::dedup_profile::take();
+        if profile{
+            println!("DR15_DEDUP_PROFILE enabled={} scenario={scenario} ticket_ns={} capture_ns={} publish_ns={} legacy_reserve_ns={} legacy_copy_ns={} tickets={} captures={} publications={} legacy_reserves={} legacy_copies={}",
+                u8::from(enabled),ns[0],ns[1],ns[2],ns[3],ns[4],count[0],count[1],count[2],count[3],count[4]);
+        }
+    };
     let host=super::host().expect("WARP device");
     let base=unsafe{VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)} as usize;
     assert_ne!(base,0);
@@ -673,6 +682,7 @@ fn dr15_heap_dedup_warp_exact(){
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
     crate::safecopy::FUSED_EVENT_BYTES.store(0,std::sync::atomic::Ordering::Relaxed);
+    let _=events::dedup_profile::take();
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
     for frame in 0..16usize{
         let start=std::time::Instant::now();
@@ -690,6 +700,7 @@ fn dr15_heap_dedup_warp_exact(){
         assert_eq!(bytes,if enabled{if frame%4==0{0}else{3*4096}}else{N as u64});
         uploaded+=bytes;
     }
+    report_profile("sparse");
     let fused=crate::safecopy::FUSED_EVENT_BYTES.swap(0,std::sync::atomic::Ordering::Relaxed);
     assert_eq!(fused,if enabled && std::is_x86_feature_detected!("avx2"){(16*N) as u64}else{0},
         "the recurring announcement fixture must exercise the actual fused native path when available");
@@ -719,6 +730,7 @@ fn dr15_heap_dedup_warp_exact(){
 
     // Measure both high-density and changing-density announcements through
     // the real callback. Keep the original sparse benchmark above intact.
+    let _=events::dedup_profile::take();
     let mut announce=0u128;
     let mut wall=0u128;
     let mut uploaded=0u64;
@@ -738,6 +750,7 @@ fn dr15_heap_dedup_warp_exact(){
         assert_eq!(bytes,if enabled{(3*len) as u64}else{N as u64});
         uploaded+=bytes;
     }
+    report_profile("dense");
     println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
 
@@ -776,6 +789,7 @@ fn dr15_heap_dedup_warp_exact(){
             uploaded+=bytes;
         }
     });
+    report_profile("concurrent");
     println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=concurrent enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
 }
