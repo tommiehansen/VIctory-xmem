@@ -3455,7 +3455,10 @@ impl HostHeap {
             host.device.CopyDescriptorsSimple(1,self.cpu(index),cpu,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
         self.clear_twin(index);
-        self.keep(index,Some(buffer.clone()));
+        // Exclusive fill slots are pinned by FillSlot through retirement.
+        if cfg!(feature="diagnostics") || index < self.count || index-self.count >= self.dynamic {
+            self.keep(index,Some(buffer.clone()));
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
