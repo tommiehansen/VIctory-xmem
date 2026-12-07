@@ -1254,9 +1254,9 @@ mod tests {
                 list.list.SetDescriptorHeaps(&[Some(visible.clone())]);
                 for (i,image) in images.iter().enumerate() {
                     list.list.ClearUnorderedAccessViewUint(gpu(i as u32),cpu(&cpu_heap,i as u32),
-                        image,&[0xdead0000+i as u32;4],None);
+                        image,&[0xdead0000+i as u32;4],&[]);
                 }
-                list.list.ClearUnorderedAccessViewFloat(gpu(2),cpu(&cpu_heap,2),&depth,&[0.5;4],None);
+                list.list.ClearUnorderedAccessViewFloat(gpu(2),cpu(&cpu_heap,2),&depth,&[0.5;4],&[]);
                 list.list.ResourceBarrier(&[crate::host::transition(&depth,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
             }
