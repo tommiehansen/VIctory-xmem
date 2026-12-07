@@ -6813,7 +6813,8 @@ fn dr39_replication_state_exact() {
         doubled_hits+=actual_doubling;
         unsafe {
             list.list.ResourceBarrier(&[crate::host::transition(&destination,
-                if expected_hit {D3D12_RESOURCE_STATE_COPY_DEST}else{D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+                if actual_doubling!=0 {D3D12_RESOURCE_STATE_COMMON}
+                else if expected_hit {D3D12_RESOURCE_STATE_COPY_DEST}else{D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
                 D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
             list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
