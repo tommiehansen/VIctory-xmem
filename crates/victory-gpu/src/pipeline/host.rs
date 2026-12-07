@@ -2011,8 +2011,9 @@ mod tests {
                     static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),
                     root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new(),
                 },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
-                stores:false,stores_by_address:false,
+                stores:false,writes_uav:false,stores_by_address:false,
             })),
+            quad: std::sync::OnceLock::new(),
         });
         let vs = stage("vertex",HwStage::Vs,compile(&dxc,dir.path(),VS,"vs_6_6"));
         let ps = stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),PS,"ps_6_6"));
@@ -2112,7 +2113,7 @@ mod tests {
         ] {
             let make=|baseline:bool| {
                 TEST_ROOT_BLOB_BASELINE.set(baseline);
-                let result=HostPipeline::new(&shaders,Some(state));
+                let result=HostPipeline::new(&shaders,Some(state),false);
                 TEST_ROOT_BLOB_BASELINE.set(false);
                 result.expect("actual graphics PSO")
             };
@@ -2181,17 +2182,18 @@ void main() {
             },
             threads: Some([1,1,1]), used: Vec::new(),
             tables: crate::draw::TablePlan::new(&[],&[]),
-            stores: true, stores_by_address: false,
+            stores: true, writes_uav: true, stores_by_address: false,
         };
         let shader = Arc::new(Shader {
             stage: "compute", hash: "dr18-sampler-test".to_owned(), material_fields: None,
             container: Vec::new(), ambient: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(translated)),
+            quad: std::sync::OnceLock::new(),
         });
         let shaders = [shader];
         let make = |baseline:bool| {
             TEST_ROOT_BLOB_BASELINE.set(baseline);
-            let result = HostPipeline::new(&shaders,None).expect("actual sampler pipeline");
+            let result = HostPipeline::new(&shaders,None,false).expect("actual sampler pipeline");
             TEST_ROOT_BLOB_BASELINE.set(false);
             result
         };
