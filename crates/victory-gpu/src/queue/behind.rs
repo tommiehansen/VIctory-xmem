@@ -206,7 +206,28 @@ impl<W: Work> Lane<W> {
 
     /// Adds to the end of the line, and has it looked at.
     pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
-        let what: Vec<W> = what.into_iter().collect();
+        let mut what = what.into_iter();
+        // Queue calls commonly contain exactly one job. Consume it before
+        // locking just as the collected path did, without a heap allocation.
+        if what.size_hint() == (1, Some(1)) {
+            if let Some(first) = what.next() {
+                if let Some(second) = what.next() {
+                    self.push_many(queue, std::iter::once(first).chain(std::iter::once(second)).chain(what).collect());
+                } else {
+                    let mark = if first.runs() { W::mark_now() } else { 0 };
+                    let mut state = self.lock();
+                    Self::put(&mut state, queue, first, mark);
+                    state.asked += 1;
+                    drop(state);
+                    self.work.notify_one();
+                }
+                return;
+            }
+        }
+        self.push_many(queue, what.collect());
+    }
+
+    fn push_many(&self, queue: usize, what: Vec<W>) {
         let mark = if what.iter().any(W::runs) {
             W::mark_now()
         } else {
