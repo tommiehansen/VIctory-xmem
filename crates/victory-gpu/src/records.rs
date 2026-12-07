@@ -663,6 +663,7 @@ pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceTyp
 mod native_record_tests {
     use super::*;
     #[test]
+    #[ignore = "requires actual D3D12 native lease allocation"]
     fn native_minimum_null_lease_key_is_distinct() {
         let host = crate::host::host().expect("WARP required");
         let (buffer, _) = host.upload_buffer(32).unwrap();
