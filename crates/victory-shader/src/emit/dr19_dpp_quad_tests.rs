@@ -192,3 +192,25 @@ fn dr19_dpp_quad_branch_baseline() {
     println!("DR19_DPP_BRANCH_MODE fix={fix} mismatches={mismatches}");
     }
 }
+
+
+#[test]
+#[ignore = "export exact physical Wave32 branched DPP and swizzle pairs"]
+fn dr19_dpp_branch_aco_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").expect("export path"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (case,(fi,bc,swizzle)) in [(false,false,false),(false,true,false),(false,true,true)].into_iter().enumerate() {
+        let mut n=native(fi,bc,swizzle);
+        let StageIo::Cs(cs)=&mut n.io else { unreachable!() };
+        cs.threads=[32,1,1];
+        for mode in [0,1] {
+            lower::TEST_DPP_EXEC_FIX.set(mode==1);
+            let shader=lowered(&n,32).unwrap();
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR19_DPP_BRANCH_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_DPP_EXEC_FIX.set(true);
+}
