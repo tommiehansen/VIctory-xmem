@@ -1,7 +1,7 @@
-name: Dev2 DR52 certified direct replication binding
+name: Dev2 DR53 paired period replication
 on:
   push:
-    branches: ['dev2/dr52-replication-certified-binding-20261207']
+    branches: ['dev2/dr53-replication-paired-period-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,6 +33,8 @@ jobs:
           # Rejected DR43 doubling is test-only; do not repeat timing.
           cargo test --locked -p victory-gpu --release --lib dr44_vector_index_exact -- --nocapture --test-threads=1 | tee vector-index.log
           grep 'DR44_VECTOR_INDEX_EXACT words=6316032' vector-index.log
+          cargo test --locked -p victory-gpu --release --lib dr53_paired_period_exact -- --nocapture --test-threads=1 | tee paired-index.log
+          grep 'DR53_PAIRED_PERIOD_EXACT words=6316032' paired-index.log
           VICTORY_REPLICATION_VECTOR=1 cargo test --locked -p victory-gpu --release --lib dr39_replication_state_exact -- --ignored --nocapture --test-threads=1 | tee vector.log
           grep 'DR44_REPL_VECTOR_EXACT hits=82 words=10764288' vector.log
           grep 'DR44_VECTOR_REBIND_EXACT words=49152' vector.log
@@ -55,4 +57,5 @@ jobs:
             guest.log
             state.log
             vector-index.log
+            paired-index.log
             vector.log

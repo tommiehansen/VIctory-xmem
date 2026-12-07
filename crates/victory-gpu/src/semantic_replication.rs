@@ -228,9 +228,15 @@ RWByteAddressBuffer dst : register(u0);
 [RootSignature(RS)]
 [numthreads(64,1,1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x < vectors) {
-        uint at = id.x * 16;
-        dst.Store4(at,src.Load4(at & 4095u));
+    // One source vector feeds two disjoint destination periods.
+    // Preserve contiguous lane stores and mask the final partial period.
+    uint lane = id.x & 255u;
+    uint first = (id.x >> 8u) * 512u + lane;
+    if (first < vectors) {
+        uint4 value = src.Load4(lane * 16u);
+        dst.Store4(first * 16u, value);
+        uint second = first + 256u;
+        if (second < vectors) dst.Store4(second * 16u, value);
     }
 }
 "#;
@@ -287,7 +293,7 @@ pub(crate) unsafe fn record_vector(list:&ID3D12GraphicsCommandList,kernel:&Vecto
         list.SetComputeRoot32BitConstant(0,vectors,0);
         list.SetComputeRootShaderResourceView(1,src_gpu);
         list.SetComputeRootUnorderedAccessView(2,dst_gpu);
-        list.Dispatch(groups.div_ceil(4),1,1);
+        list.Dispatch(groups.div_ceil(8),1,1);
     }
 }
 
@@ -311,6 +317,32 @@ fn dr44_vector_index_exact(){
         assert!(seen.iter().all(|&writes|writes==1));
     }
     println!("DR44_VECTOR_INDEX_EXACT words={exact}");
+}
+
+#[cfg(test)]
+#[test]
+fn dr53_paired_period_exact(){
+    let mut exact=0u64;
+    let mut loads=0u64;
+    for groups in 256..=512u32 {
+        let vectors=groups*16;
+        let mut seen=vec![0u8;vectors as usize];
+        for id in 0..groups.div_ceil(8)*64 {
+            let lane=id&255;
+            let first=(id>>8)*512+lane;
+            if first>=vectors{continue;}
+            loads+=1;
+            for at in [first,first+256] {
+                if at>=vectors{continue;}
+                assert_eq!(at&255,lane);
+                seen[at as usize]+=1;
+                exact+=4;
+            }
+        }
+        assert!(seen.iter().all(|&writes|writes==1));
+    }
+    assert!(loads*4<exact);
+    println!("DR53_PAIRED_PERIOD_EXACT words={exact} loads={loads}");
 }
 
 // A full-group, fixed-period kernel. Match every instruction and the
