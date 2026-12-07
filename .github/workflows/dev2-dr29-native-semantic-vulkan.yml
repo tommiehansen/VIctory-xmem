@@ -2,6 +2,9 @@ name: Dev2 DR33 semantic cold bypass
 on:
   push:
     branches: ['dev2/dr33-replication-bypass-20261207']
+    paths:
+      - 'validation/dr29-native-semantic/**'
+      - '.github/workflows/dev2-dr29-native-semantic-vulkan.yml'
   workflow_dispatch:
 permissions:
   contents: read
