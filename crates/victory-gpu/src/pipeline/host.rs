@@ -1541,7 +1541,7 @@ mod tests {
                 }, state, None, &mut out).unwrap(); }
             out.unwrap()
         };
-        let depth = texture(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        let depth = texture(DXGI_FORMAT_D24_UNORM_S8_UINT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
             D3D12_RESOURCE_STATE_DEPTH_WRITE);
         let color = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1588,6 +1588,15 @@ mod tests {
         }, &mut stats_heap).unwrap(); }
         let stats_heap = stats_heap.unwrap();
         let readback = buffer(D3D12_HEAP_TYPE_READBACK);
+        let mut pixels: Option<ID3D12Resource> = None;
+        unsafe { device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 16384, Height: 1,
+                DepthOrArraySize: 1, MipLevels: 1, SampleDesc: g.samples,
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+            }, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut pixels).unwrap(); }
+        let pixels = pixels.unwrap();
         let mut previous: Option<&ID3D12Resource> = None;
         for (case, (name, stencil_ref, clear, expected)) in [
             ("stencil-visible", 37, 1.0, 4096u64),
@@ -1655,6 +1664,7 @@ mod tests {
             for native in [true, false] {
                 let consumer = host.new_list().unwrap();
                 unsafe {
+                    consumer.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                     consumer.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
                     consumer.list.OMSetStencilRef(stencil_ref);
                     consumer.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0,
@@ -1682,6 +1692,28 @@ mod tests {
                     consumer.list.CopyBufferRegion(&readback, 0, results, 0, 112);
                     consumer.list.ResourceBarrier(&[crate::host::transition(results,
                         D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PREDICATION)]);
+                    consumer.list.ResourceBarrier(&[crate::host::transition(&color,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&pixels),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 64, Height: 64,
+                                    Depth: 1, RowPitch: 256
+                                }
+                            }
+                        }
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&color),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 }
+                    };
+                    consumer.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    consumer.list.ResourceBarrier(&[crate::host::transition(&color,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                 }
                 consumer.close();
                 host.execute(&[&consumer]);
@@ -1694,6 +1726,11 @@ mod tests {
                     assert_eq!(actual[3], if native && expected == 0 { 0 } else { 3 }, "{name} native={native}");
                     println!("DR34_PREDICATE {name} native={native} samples={} ia_vertices={}", actual[2], actual[3]);
                     readback.Unmap(0, None);
+                    pixels.Map(0, None, Some(&mut ptr)).unwrap();
+                    let actual_pixels = std::slice::from_raw_parts(ptr.cast::<u32>(), 4096);
+                    let pixel = if expected == 0 { 0u32 } else { u32::MAX };
+                    assert!(actual_pixels.iter().all(|&p| p == pixel), "{name} native={native} pixels");
+                    pixels.Unmap(0, None);
                 }
             }
             let finish = host.new_list().unwrap();
