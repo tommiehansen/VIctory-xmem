@@ -2008,28 +2008,16 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        #[cfg(feature = "diagnostics")]
-        if crate::gpuvm::on() {
-            list.gpuvm
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .bind(self.pipeline, &p.name);
+    fn heap_textures_once(&self,list:&HostList,canon:&'static crate::records::Canon){
+        static FRAME:AtomicU64=AtomicU64::new(u64::MAX);
+        let frame=crate::frame::current();
+        if FRAME.swap(frame,Ordering::Relaxed)!=frame{
+            self.heap_textures(list,canon.heap(),canon.host);
         }
-        let l = &list.list;
-        // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, compute);
-        if crate::host::walls_trace() {
-            self.walls_census(p, compute);
-        }
-        let canon = crate::records::canon();
-        {
-            static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-            let frame = crate::frame::current();
-            if FRAME.swap(frame, Ordering::Relaxed) != frame {
-                self.heap_textures(list, canon.heap(), canon.host);
-            }
-        }
+    }
+
+    fn bind_heaps(&mut self,list:&HostList,canon:&'static crate::records::Canon){
+        let l=&list.list;
         // Heaps first: a root signature with directly indexed heaps must be set
         // after them, with both a view heap and a sampler heap bound.
         if self.host_heaps != self.heaps {
@@ -2058,6 +2046,25 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+    }
+
+    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if crate::gpuvm::on() {
+            list.gpuvm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bind(self.pipeline, &p.name);
+        }
+        let l = &list.list;
+        // Textures picked by index, before anything asks for them.
+        self.early_textures(list, p, compute);
+        if crate::host::walls_trace() {
+            self.walls_census(p, compute);
+        }
+        let canon = crate::records::canon();
+        self.heap_textures_once(list,canon);
+        self.bind_heaps(list,canon);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -4466,6 +4473,32 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        let eligible=!cfg!(feature="diagnostics") && flags==0 && y==1 && z==1
+            && (256..=32768).contains(&x) && p.stages.len()==1
+            && p.stages[0].translated().native_fill
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && Self::native_fill_enabled();
+        let early=eligible && !crate::host::walls_trace() && self.heaps[0]!=0
+            && p.stages[0].page_param.is_none()
+            && p.stages[0].translated().tables.groups.is_empty()
+            && !p.stages[0].translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+            && !p.stages[0].translated().host.user_data.iter().any(|u|u.root==RootType::Other(victory_shader::emit::USER_MEMORY_CARD))
+            && !list.has_plane_late();
+        if early {
+            self.heap_textures_once(list,crate::records::canon());
+            if self.try_native_fill_with(list,x,true){
+                #[cfg(test)]
+                {
+                    DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);
+                    DR44_EARLY_FILL.set(DR44_EARLY_FILL.get()+1);
+                }
+                self.copied();
+                self.buffers_written();
+                DISPATCHED.fetch_add(1,Ordering::Relaxed);
+                self.after_dispatch(list,p);
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
         let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
@@ -4527,10 +4560,7 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        let native_fill = !cfg!(feature = "diagnostics") && flags == 0 && y == 1 && z == 1
-            && p.stages.len() == 1 && p.stages[0].translated().native_fill
-            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
-            && self.try_native_fill(list, x);
+        let native_fill=eligible && !early && self.try_native_fill_with(list,x,false);
         #[cfg(test)]
         if native_fill {DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);}
         if native_fill {
@@ -4563,18 +4593,28 @@ impl State {
         self.after_dispatch(list, p);
     }
 
-    fn try_native_fill(&self, list: &HostList, groups: u32) -> bool {
+    fn native_fill_enabled()->bool{
         #[cfg(test)]
         if DR43_FORCE_TRANSFER_FALLBACK.get(){return false;}
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_FILL").is_some_and(|v| v == "1")) {
-            return false;
-        }
-        if self.host_heaps != self.heaps || self.host_roots[1] == 0 { return false; }
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ON.get_or_init(||std::env::var_os("VICTORY_NATIVE_SEMANTIC_FILL").is_some_and(|v|v=="1"))
+    }
+
+    fn try_native_fill_with(&mut self,list:&HostList,groups:u32,early:bool)->bool{
+        if !early && (self.host_heaps!=self.heaps || self.host_roots[1]==0){return false;}
         let roots=self.roots_ref(true);
-        let (Some(Root::View(dst)),Some(Root::Constants(values)))=(roots.first(),roots.get(1)) else { return false; };
-        let Some(&value)=values.first() else { return false; };
-        list.native_fill_in_place(*dst,u64::from(groups)*64*4,value)
+        let (Some(Root::View(dst)),Some(Root::Constants(values)))=(roots.first(),roots.get(1)) else{return false;};
+        let Some(&value)=values.first() else{return false;};
+        let dst=*dst;
+        list.native_fill_in_place(dst,u64::from(groups)*64*4,value,||{
+            if early{
+                self.bind_heaps(list,crate::records::canon());
+                TESTED_DEPTH.set((0,false));
+                STORES.set(true);
+                WRITE_PAGES.set(false);
+                list.twins_written();
+            }
+        })
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
@@ -6636,6 +6676,7 @@ fn builder_burst(nanos: u64) {
 thread_local! {
     static DR36_NATIVE_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static DR43_FORCE_TRANSFER_FALLBACK:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static DR44_EARLY_FILL:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
 }
 
 #[test]
@@ -6660,10 +6701,12 @@ fn dr43_native_fill_guest_paired(){
             state.set_view(true,0,dst.address+128);
             state.set_constants(true,1,&[value],0);
             let before=DR36_NATIVE_ACTIVATIONS.get();
+            let early_before=DR44_EARLY_FILL.get();
             let began=std::time::Instant::now();
             state.dispatch_now(&list,groups,1,1,0);
             let dispatch=began.elapsed().as_nanos();
             assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(native&&groups>=256));
+            assert_eq!(DR44_EARLY_FILL.get()-early_before,usize::from(native&&groups>=256));
             list.close();
             let record=began.elapsed().as_nanos();
             host.execute(&[&list]);
