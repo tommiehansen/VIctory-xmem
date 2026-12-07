@@ -1,7 +1,7 @@
-name: Dev2 DR19 physical wave32 ballot
+name: Dev2 DR19 portable low ballot oracle
 on:
   push:
-    branches: ['dev2/dr19-wave32-ballot-20261207']
+    branches: ['dev2/dr19-wave32-ballot-warp-oracle-20261207']
 permissions:
   contents: read
 jobs:
@@ -25,6 +25,8 @@ jobs:
           cargo test --locked -p victory-shader --lib dr19_wave32_ballot_export -- --ignored --nocapture --test-threads=1 | tee abi.log
           test "$(grep -c DR19_WAVE32_EXPORT abi.log)" = 4
           test "$(find abi -name '*.dxil' | wc -l)" = 4
+          cargo test --locked -p victory-shader --lib dr19_wave32_ballot_portable_exact -- --ignored --nocapture --test-threads=1 | tee portable.log
+          test "$(grep -c DR19_WAVE32_PORTABLE_EXACT portable.log)" = 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -32,3 +34,4 @@ jobs:
           path: |
             abi
             abi.log
+            portable.log
