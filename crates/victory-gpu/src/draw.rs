@@ -6715,25 +6715,32 @@ fn builder_burst(nanos: u64) {
 #[test]
 #[ignore = "actual State indirect admission, recording, and rendering"]
 fn dr34_state_multidraw_exact() {
-    dr37_state_indirect_group(true,false);
+    dr37_state_indirect_group(true,false,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
 #[test]
 #[ignore = "actual State coalesced recording with unchanged GPU calls"]
 fn dr37_state_coalesced_exact() {
-    dr37_state_indirect_group(false,false);
+    dr37_state_indirect_group(false,false,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
 #[test]
 #[ignore = "independent singleton recording with identical GPU commands"]
 fn dr41_state_single_lookup_exact(){
-    dr37_state_indirect_group(false,true);
+    dr37_state_indirect_group(false,true,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
-fn dr37_state_indirect_group(native:bool,single_lookup:bool) {
+#[test]
+#[ignore = "actual fixed clamp selection with missing indirect dispatch signature"]
+fn dr42_state_fixed_skip_empty_exact(){
+    dr37_state_indirect_group(false,false,true);
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+fn dr37_state_indirect_group(native:bool,single_lookup:bool,fixed_empty:bool) {
     use windows::core::s;
     use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -6795,6 +6802,10 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
             let minimum=if native{crate::indirect::batch::NATIVE_MIN}else{8};
             let mut run=|candidate:bool|{
                 if single_lookup{crate::indirect::batch::DR41_SINGLE_LOOKUP.set(Some(candidate));}
+                if fixed_empty{
+                    crate::indirect::DR42_FIXED_CLAMP.set(Some(candidate));
+                    crate::indirect::DR42_FIXED_HITS.set(0);
+                }
                 let list=host.new_list().unwrap();
                 let mut state=State::default();state.set_pipeline(pipeline);state.topology=3;
                 unsafe{
@@ -6807,8 +6818,9 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 assert!(state.execute_indirect(&list,(0,16,1),address,None));
                 let started=std::time::Instant::now();
                 if single_lookup{assert_eq!(state.batch.as_ref().unwrap().table.single_lookup,candidate);}
-                let ran=if candidate&&!single_lookup{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
-                if count<minimum||!candidate||single_lookup{assert_eq!(ran,None);}
+                if fixed_empty{assert_eq!(crate::indirect::DR42_FIXED_HITS.get(),u32::from(candidate));}
+                let ran=if candidate&&!single_lookup&&!fixed_empty{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
+                if count<minimum||!candidate||single_lookup||fixed_empty{assert_eq!(ran,None);}
                 else{assert_eq!(ran,Some(count),"real State activation");}
                 if ran.is_none(){
                     for i in 0..count{assert!(state.execute_indirect(&list,(0,16,1),address+16+u64::from(i)*16,None));}
@@ -6840,11 +6852,12 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
             }
             recording.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
             let r=(recording[11]+recording[12])*0.5;let t=(total[11]+total[12])*0.5;
-            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",!single_lookup&&count>=minimum,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
+            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",!single_lookup&&!fixed_empty&&count>=minimum,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
         }
         println!("DR34_STATE_EXACT pixels={exact}");
     });
     if single_lookup{crate::indirect::batch::DR41_SINGLE_LOOKUP.set(None);}
+    if fixed_empty{crate::indirect::DR42_FIXED_CLAMP.set(None);}
     crate::shadow::unregister(owner,address);
     drop(args);
 }
