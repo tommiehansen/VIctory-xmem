@@ -500,6 +500,28 @@ fn same_scissors(a: &[RECT], b: &[RECT]) -> bool {
     }
 }
 
+// Update the authoritative state in the same pass that detects mutation.
+#[inline(always)]
+fn replace_raster_words<T: Copy,const WORDS:usize>(old:&mut [T],new:&[T])->bool {
+    debug_assert_eq!(size_of::<T>(),WORDS*8);
+    debug_assert_eq!(old.len(),new.len());
+    let mut changed=0u64;
+    for (a,b) in old.iter_mut().zip(new) {
+        let a=(a as *mut T).cast::<u64>();
+        let b=(b as *const T).cast::<u64>();
+        // SAFETY: callers use padding-free 24-byte viewports or 16-byte rects.
+        // Unaligned word access stays within each element.
+        for word in 0..WORDS {
+            unsafe {
+                let v=b.add(word).read_unaligned();
+                changed |= a.add(word).read_unaligned() ^ v;
+                a.add(word).write_unaligned(v);
+            }
+        }
+    }
+    changed!=0
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -1540,8 +1562,7 @@ impl State {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
         if self.viewports.len()==viewports.len() && !viewports.is_empty() {
-            if same_viewports(&self.viewports,viewports) {return;}
-            self.viewports.copy_from_slice(viewports);
+            if !replace_raster_words::<_,3>(&mut self.viewports,viewports) {return;}
         } else {
             self.viewports.clear();
             self.viewports.extend_from_slice(viewports);
@@ -1553,8 +1574,7 @@ impl State {
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         if self.scissors.len()==rects.len() && !rects.is_empty() {
-            if same_scissors(&self.scissors,rects) {return;}
-            self.scissors.copy_from_slice(rects);
+            if !replace_raster_words::<_,2>(&mut self.scissors,rects) {return;}
         } else {
             self.scissors.clear();
             self.scissors.extend_from_slice(rects);
@@ -6708,6 +6728,7 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        self.raster_publications[0] += 1;
     }
 
 
@@ -6719,6 +6740,7 @@ impl State {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
+        self.raster_publications[1] += 1;
     }
 
 
@@ -6726,6 +6748,7 @@ impl State {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
+        self.raster_publications[2] += 1;
     }
 
 
@@ -6767,7 +6790,7 @@ fn prc_raster_actual_recording_paired() {
             if candidate {
                 let calls=match mode {0|3=>1,1=>2048,2=>256,_=>unreachable!()};
                 assert_eq!(state.raster_publications,[calls;3]);
-            }
+            } else { assert_eq!(state.raster_publications,[n as u32;3]); }
             unsafe {list.list.Close().unwrap();}
             elapsed
         };
