@@ -19,12 +19,13 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev critical native occlusion implementation and CI qualification; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR LVIII
-- [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md). Fused45%, Depth30%, PSO15%, Native delivery5%, #709 5%. Physical-first >=70% applicable benchmark effort.
-- Fused ad0e0edb16/21; prior state-command suppression native Vulkan REJECT21/96, GPU +5–6%; new certified scissor-run draw elimination pending, independent native mechanism only. Preserve original query/IA gates and exact state-command reduction; no general title draw merging.
-- Depth e4eadfda full15/16 independent12/16; preserve ~40% CPU legalizer win. No-twin physical regression remains; new mechanism candidate covers depth controls. No DSV metadata repeats.
-- PSO77494bed13/14; new5b047c5b CI47937089295 staging-buffer promotion with repeated same-list reuse verification, distinct PSO qualification, earlier Depth promotion rejected. No waiver.
-- Native FROZEN fe66fdf9 CI47934517922 16/16 per mode +16/16 paired timing, [PR handoff](DR57-OCCLUSION-CONSTANT-PUBLICATION-HANDOFF.md); preserve24e35158/#784 PR ownership, paired vs pooled caveat. Arena/callback excluded until replay contract. #774/#779 frozen; #709 capture handoff unchanged.
+## Dev — DR LIX
+- [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md). Certified draw elimination60%, Depth20%, PSO15%, remainder5%. Physical-first >=70% applicable benchmark effort.
+- Independent native Vulkan mechanism PASS96/96,1728 exact pairs,64 validation pairs; Occlusion GPU -54.17..-88.48%, Depth -70.99..-82.95%, max total -46.04%, 512->2 draws/state commands. Not guest/production equivalence.
+- New d8a0eb28 CI47938497118 actual Rust rectangle planner/native scoped recorder, exact identity/epoch/segment and statistics fallback, native activation fixture and all original gates; private exact-source planner bridge pending. No audited title call-site yet, generic merging unsafe. Fused ad0e0edb16/21 remains best prior Windows pin.
+- Depth e4eadfda full15/16 independent12/16; preserve ~40% CPU legalizer win. No new Depth production integration qualified.
+- PSO77494bed13/14; reject5b047c5b CI47937089295 10/14; depth-write +0.635520/+1.122450%, stencil-write +0.943736/+0.079923%. No equivalent retry.
+- Native fe66fdf9 frozen/PR-owned publication, prior24e35158 and #774/#779 untouched; arena/callback proof outstanding, #709 existing capture handoff unchanged.
 
 ## DR external routing
 - Dev P0 #271 [BO histories](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452755858) freed 16/32KiB 2.777/3.758s before SQC fault, no live mapping; [HWRT-off faults](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452658730). #281 [7900XTX](https://github.com/lobomfz/VIctory-xmem/issues/281#issuecomment-7471961622) SQC permission fault, no coredump. Investigate allocator/list reset, submission retirement, fences, retained GPU VA/upload lifetime; no assumption same cause. 8s list parking did not prevent fault.
