@@ -120,8 +120,10 @@ const SETTLE: Duration = Duration::from_secs(15);
 /// the experimental route, so normal traffic does not stop a run.
 const REACHED_M: f32 = 40.0;
 const LEG_LIMIT: Duration = Duration::from_secs(600);
-/// The longest the drive's start waits for the ground to stream in.
-const GROUND_WAIT: Duration = Duration::from_secs(60);
+/// The longest a route's start waits for the ground to stream in.
+fn ground_wait() -> Duration {
+    Duration::from_secs(bench::route_ground_wait_seconds())
+}
 
 /// Whether a drive leg has run past its limit without reaching its goal.
 fn leg_stalled(taken: Duration, dist: f32) -> bool {
@@ -903,10 +905,10 @@ impl Driver {
                         freeze(me, false)?;
                         Phase::FlySpawn(spawn_blista(x, y, z + 0.5, 0.0)?)
                     }
-                    None if since.elapsed() > GROUND_WAIT => {
+                    None if since.elapsed() > ground_wait() => {
                         return Err(RouteError::Failed(format!(
                             "the ground at the corner did not load in {} s",
-                            GROUND_WAIT.as_secs()
+                            ground_wait().as_secs()
                         )));
                     }
                     None => Phase::FlyGround(since),
@@ -942,10 +944,10 @@ impl Driver {
                         let heading = bench::heading((x, y), (nx, ny));
                         Phase::DriveSpawn(spawn_blista(x, y, z + 0.5, heading)?, z)
                     }
-                    None if since.elapsed() > GROUND_WAIT => {
+                    None if since.elapsed() > ground_wait() => {
                         return Err(RouteError::Failed(format!(
                             "the ground at the start did not load in {} s",
-                            GROUND_WAIT.as_secs()
+                            ground_wait().as_secs()
                         )));
                     }
                     None => Phase::DriveGround(since),
