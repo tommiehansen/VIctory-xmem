@@ -614,14 +614,10 @@ impl Registry {
     }
 
     #[cfg(windows)]
-    pub(crate) fn piece_fill_targets(&self,span:Span)->Vec<(Version,Span)>{
-        let Some(book)=self.pieces.as_ref()else{return Vec::new();};
-        self.overlapping(span).into_iter().filter_map(|key|{
-            let v=self.allocations[&key].version;
-            if !matches!(v.owner,Ownership::Immutable|Ownership::GpuMutable) || book.existing_default(v).is_none(){return None;}
-            let a=span.start().max(v.span.start());let b=span.end().min(v.span.end());
-            Some((v,Span::new(a,b-a)?))
-        }).collect()
+    pub(crate) fn has_published_piece_overlap(&self,span:Span)->bool{
+        let Some(book)=self.pieces.as_ref()else{return false;};
+        self.overlapping(span).into_iter().any(|key|
+            book.has_published_lifetime(self.allocations[&key].version.lifetime))
     }
 
     // Raw GPU readback landing may overlap an existing native Piece's
@@ -713,10 +709,8 @@ impl Registry {
     }
 
     #[cfg(windows)]
-    pub(crate) fn queue_piece_fill(&mut self,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
-        if !self.current(old) || !matches!(old.owner,Ownership::Immutable|Ownership::GpuMutable){return false;}
-        let key=(old.span.start,old.lifetime);
-        if self.allocations[&key].storage_write{return false;}
+    pub(crate) fn queue_piece_fill(&mut self,announced:Span,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
+        if self.native_cpu_copy_targets(announced).as_deref()!=Some(&[(old,span)][..]){return false;}
         self.queue_piece_fill_inner(old,span,arena)
     }
 
