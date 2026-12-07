@@ -113,6 +113,11 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// they were.
 pub(crate) static CARD_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCAN_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory and their
 /// bytes.
 pub(crate) fn card_stats() -> [u64; 4] {
@@ -120,9 +125,22 @@ pub(crate) fn card_stats() -> [u64; 4] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    for shadow in carded_copies() {
-        out[2] += 1;
-        out[3] += shadow.len;
+    #[cfg(test)]
+    if TEST_SCAN_BASELINE.get() {
+        for shadow in carded_copies() {
+            out[2] += 1;
+            out[3] += shadow.len;
+        }
+        return out;
+    }
+    // Count live copies without allocating a temporary owner vector.
+    // Do not change registry membership or dirty upload traversal.
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    for weak in carded.iter() {
+        if let Some(shadow) = weak.upgrade() {
+            out[2] += 1;
+            out[3] += shadow.len;
+        }
     }
     out
 }
@@ -2062,4 +2080,124 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod stats_only_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "production carded statistics with real D3D12 buffers"]
+    fn pr_event_card_stats_paired() {
+        use std::{hint::black_box,time::Instant};
+        let _host = host().expect("D3D12 device");
+        TEST_SCAN_BASELINE.set(false);
+        let initial = card_stats();
+        for n in [64usize,256,1024] {
+            let copies: Vec<_> = (0..n).map(|i| two_sided((0x2000000000usize + i*65536) as u64,256,false).expect("two sided copy")).collect();
+            let expected = [initial[2] + n as u64, initial[3] + (n*256) as u64];
+            let run = |event: bool| {
+                TEST_SCAN_BASELINE.set(!event);
+                let started = Instant::now();
+                for _ in 0..64 {
+                    let stats = black_box(card_stats());
+                    assert_eq!([stats[2],stats[3]], expected);
+                }
+                started.elapsed().as_nanos()
+            };
+            run(false); run(true);
+            for pair in 0..16 {
+                let (b,c) = if pair%2==0 { (run(false),run(true)) }
+                    else {let c=run(true); (run(false),c)};
+                println!("PR_EVENT_CARD_STATS n={n} pair={pair} baseline_ns={b} candidate_ns={c}");
+            }
+            TEST_SCAN_BASELINE.set(false);
+            drop(copies);
+            let final_stats = card_stats();
+            assert_eq!([final_stats[2],final_stats[3]],[initial[2],initial[3]]);
+        }
+        TEST_SCAN_BASELINE.set(false);
+    }
+
+    #[test]
+    #[ignore = "production upload path with mapped staging, prelude, queue and fence"]
+    fn adaptive_production_upload_paired() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = host().expect("D3D12 device");
+        for n in [64usize,256,1024] {
+            TEST_SCAN_BASELINE.set(false);
+            let copies: Vec<_> = (0..n).map(|i| two_sided((0x2000000000usize + i*65536) as u64,256,false).expect("two sided copy")).collect();
+            let back = host.read_back_buffer((n*256) as u64).unwrap();
+            let list = host.new_list().unwrap();
+            for active in [1,n/4,n] {
+                let run = |event: bool, seed: u8| {
+                    // Previous arm completed and verified.
+                    TEST_SCAN_BASELINE.set(false);
+                    assert!(card_dirty().is_empty());
+                    TEST_SCAN_BASELINE.set(!event);
+                    let mut expected = vec![0u8;n*256];
+                    // Seed all copies outside the measurement with known bytes.
+                    for sh in &copies {
+                        unsafe { std::ptr::write_bytes(sh.data,0,256); }
+                        sh.card_changed_runs(std::iter::once((0,256)));
+                    }
+                    list.close();
+                    host.execute(&[&list]);
+                    list.reset();
+                    // The initial full seed is not part of a measured
+                    // sparse epoch. Use four successive fenced submissions
+                    // to include dense prediction and steady-state costs.
+                    if event {
+                        assert!(card_dirty().is_empty());
+                    }
+                    let before = CARD_STATS[0].load(Ordering::Relaxed);
+                    let start = Instant::now();
+                    for turn in 0..4 {
+                        for i in 0..active {
+                            let at = (turn * active + i) % n;
+                            let value = seed.wrapping_add(at as u8).wrapping_add(turn as u8);
+                            unsafe { std::ptr::write_bytes(copies[at].data,value,256); }
+                            copies[at].card_changed_runs(std::iter::once((0,256)));
+                            expected[at*256..(at+1)*256].fill(value);
+                        }
+                        list.close();
+                        host.execute(&[&list]);
+                        list.reset();
+                    }
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(CARD_STATS[0].load(Ordering::Relaxed)-before,(4*active*256) as u64);
+                    // Read every destination independently after the timed
+                    // submission, including the clean copies.
+                    for (i,sh) in copies.iter().enumerate() {
+                        list.keep(&sh.buffer);
+                        unsafe { list.list.CopyBufferRegion(&back,(i*256) as u64,&sh.buffer,0,256); }
+                    }
+                    list.keep(&back);
+                    list.close();
+                    host.execute(&[&list]);
+                    let mut ptr = std::ptr::null_mut();
+                    unsafe { back.Map(0,None,Some(&mut ptr)).unwrap(); }
+                    assert!(!ptr.is_null());
+                    assert_eq!(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(),n*256) },expected.as_slice());
+                    unsafe { back.Unmap(0,None); }
+                    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+                    assert_eq!(host.log_messages(),None);
+                    list.reset();
+                    ns
+                };
+                run(false,1); run(true,2);
+                for block in 0..8 {
+                    for (arm,event) in (if block%2==0 {[false,true,true,false]} else {[true,false,false,true]}).into_iter().enumerate() {
+                        println!("ADAPTIVE_UPLOAD_EXACT n={n} active={active} block={block} event={event} ns={}",run(event,(block*4+arm+3) as u8));
+                    }
+                }
+            }
+            TEST_SCAN_BASELINE.set(false);
+            drop(copies);
+            let _ = carded_copies();
+            let _ = card_dirty();
+        }
+        TEST_SCAN_BASELINE.set(false);
+    }
 }
