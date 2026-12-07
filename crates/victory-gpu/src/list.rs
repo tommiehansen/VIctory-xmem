@@ -1560,7 +1560,7 @@ pub(crate) fn source_subresource(this: This, sub: u32) -> Option<(std::sync::Arc
     let (_, d) = crate::resource::texture_memory(this)?;
     let index = |copy: &crate::resource::HostTexture| {
         if copy.base == 0 { return Some(sub); }
-        let mips = u32::from(d.mip_levels);
+        let mips = d.shape()[3];
         if mips == 0 || copy.base >= mips { return None; }
         let mip = (sub % mips).checked_sub(copy.base)?;
         (sub / mips).checked_mul(mips - copy.base)?.checked_add(mip)
@@ -1634,7 +1634,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let (copy, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
+        .ok_or("no host texture subresource")?;
+    let texture = &copy.texture;
     let native=crate::semantic_observer::piece_overlaps(data as u64,usize::try_from(bytes).map_err(|_|"native extent")?);
     let buffer=if native{host.uav_buffer(size)}else{host.read_back_buffer(size)}.ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
@@ -1646,6 +1648,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(src_sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
