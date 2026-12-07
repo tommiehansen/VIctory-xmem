@@ -2,7 +2,7 @@ name: HWRT meshlet decode foundation qualification
 on:
   push:
     branches:
-      - hwrt/meshlet-skip-empty-diagnostics
+      - hwrt/meshlet-mid-dense-output
 jobs:
   integration:
     runs-on: windows-latest
