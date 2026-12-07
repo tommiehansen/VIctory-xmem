@@ -1,7 +1,7 @@
 name: PR actual raster recording qualification
 on:
   push:
-    branches: ['prc/dr14-raster-state-qualification-20261207']
+    branches: ['prc/dr14-raster-inline-state-20261207']
 permissions:
   contents: read
 jobs:
@@ -15,8 +15,9 @@ jobs:
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --lib exact_raster_state_publication -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib pr_raster_inline_overflow_exact -- --nocapture
       - shell: bash
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib prc_raster_actual_recording_paired -- --ignored --nocapture --test-threads=1 | tee raster.log
-          test "$(grep -c 'PR_RASTER mode=' raster.log)" = 112
+          test "$(grep -c 'PR_RASTER mode=' raster.log)" = 160
