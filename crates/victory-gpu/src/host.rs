@@ -6285,8 +6285,27 @@ impl HostList {
 
     pub(crate) fn replay_safe(&self)->bool {
         let d=self.deferred();
-        !self.arena_uses.load(Ordering::Acquire) && d.after_gpu.is_empty() && !d.external_query_destination
-            && !d.copies.iter().any(|s|matches!(s,Step::Run(_)|Step::Host(..)))
+        if self.arena_uses.load(Ordering::Acquire) || !d.after_gpu.is_empty() || d.external_query_destination {
+            return false;
+        }
+        // Raw checked copies are replayable only when both full ranges are
+        // backed by retained guest buffers. Unknown/external addresses
+        // retain the original one-shot admission policy.
+        let owns=|at:usize,len:usize| {
+            let Some(end)=at.checked_add(len) else {return false;};
+            d.query_destinations.iter().any(|owner| {
+                crate::resource::buffer_bytes(owner.this()).is_some_and(|(data,size)| {
+                    let start=data as usize;
+                    !data.is_null() && at>=start && usize::try_from(size).ok()
+                        .and_then(|n|start.checked_add(n)).is_some_and(|limit|end<=limit)
+                })
+            })
+        };
+        d.copies.iter().all(|step|match step {
+            Step::Run(_)|Step::Host(..)=>false,
+            &Step::CheckedCopy(dst,src,len)=>owns(dst,len)&&owns(src,len),
+            _=>true,
+        })
     }
 
     pub(crate) fn mark_reusable(&self) {
