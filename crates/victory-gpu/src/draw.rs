@@ -3073,6 +3073,35 @@ impl State {
         Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_init(&mut self, heap: usize, candidate: bool) {
+        self.heaps = [heap,0];
+        PR_ROOT_TABLE_BASELINE.set(!candidate);
+        PR_ROOT_TABLE_CALLS.set(0);
+        PR_ROOT_UAV_READY_CALLS.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_bind(&mut self, list: &HostList, src: Option<u64>, dst: Option<u64>,
+        srv: u32, uav: u32, change: bool) -> bool {
+        if change {
+            self.set_view(false,0,src.unwrap_or(0));
+            self.set_view(false,1,dst.unwrap_or(0));
+        }
+        self.root_srv_table(list,src,srv,false,false) && self.root_uav(list,dst,uav,false,true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_calls() -> usize {
+        PR_ROOT_TABLE_CALLS.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_finish(&mut self) {
+        PR_ROOT_TABLE_BASELINE.set(false);
+        self.tables_done();
+    }
+
     /// Binds a root UAV: a raw unordered access view of the title buffer's
     /// host copy from `address` on, as a one-view table (a null view
     /// without an address, without a host copy shaders can write, or at an
