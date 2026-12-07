@@ -132,6 +132,8 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    #[cfg(windows)]
+    cpu_boundary:bool,
     /// Of a list the title has: what it wrote down ([`thin`]; then there is
     /// no `host`).
     #[cfg(windows)]
@@ -143,6 +145,7 @@ struct List {
 #[cfg(windows)]
 struct Part {
     waits: Vec<ValueWait>,
+    cpu_boundary:bool,
     host: crate::host::HostList,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
@@ -378,7 +381,8 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        let cpu_boundary=std::mem::take(&mut list.cpu_boundary);
+        list.earlier.push(Part { waits, cpu_boundary, host: done });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -387,6 +391,20 @@ fn cut(this: This, wait: ValueWait) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
     }
+}
+
+/// End the producer part at its recorded copy. No CPU work or submission
+/// may run early merely because the title is still recording its list.
+#[cfg(windows)]
+fn cut_native_cpu_copy(this:This){
+    let list=unsafe{&mut *this.cast_mut().cast::<List>()};
+    let fresh=fresh_list().unwrap_or_else(||crate::host::fail(format_args!("native CPU copy needs a new list part")));
+    let done=list.host.replace(fresh).expect("recorded native CPU copy");
+    done.close();
+    let waits=std::mem::take(&mut list.gate);
+    let cpu_boundary=std::mem::replace(&mut list.cpu_boundary,true);
+    list.earlier.push(Part{waits,cpu_boundary,host:done});
+    list.state.lock().unwrap_or_else(|e|e.into_inner()).replay(list.host.as_ref().unwrap());
 }
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
@@ -406,7 +424,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
 #[cfg(windows)]
-pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
+pub(crate) type Parts = Vec<(Vec<ValueWait>, bool, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
@@ -420,7 +438,7 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    let mut parts: Parts = vec![(Vec::new(), false, Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
     let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
@@ -430,7 +448,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].3.push(place),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -448,14 +466,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
+        let cpu_boundary=std::mem::take(&mut list.cpu_boundary);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+        let single = earlier.is_empty() && gate.is_empty() && !cpu_boundary;
+        let mut pieces: Vec<(Vec<ValueWait>, bool, Detached)> = earlier
             .into_iter()
             .map(|part| {
                 (
                     part.waits,
+                    part.cpu_boundary,
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
@@ -466,6 +486,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             .collect();
         pieces.push((
             gate,
+            cpu_boundary,
             Detached {
                 host,
                 _uploads: uploads,
@@ -473,12 +494,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             },
         ));
         let mut last = None;
-        for (waits, detached) in pieces {
-            if !waits.is_empty() {
-                parts.push((waits, Vec::new(), Vec::new()));
+        for (waits, cpu_boundary, detached) in pieces {
+            if !waits.is_empty() || cpu_boundary {
+                parts.push((waits,cpu_boundary, Vec::new(), Vec::new()));
             }
             let entry = parts.len() - 1;
-            let (_, taken, order) = &mut parts[entry];
+            let (_, _, taken, order) = &mut parts[entry];
             let place = taken.len();
             order.push(place);
             taken.push(detached);
@@ -487,7 +508,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         seen.push((this, if single { last } else { None }));
     }
     // (The first entry is empty if the first list begins with a wait.)
-    parts.retain(|(_, taken, _)| !taken.is_empty());
+    parts.retain(|(_, _, taken, _)| !taken.is_empty());
     parts
 }
 
@@ -653,6 +674,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         gate: Vec::new(),
         #[cfg(windows)]
+        cpu_boundary:false,
+        #[cfg(windows)]
         thin: Default::default(),
     });
     #[cfg(not(windows))]
@@ -714,6 +737,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.cpu_boundary=false;
         if list.borrow_recording && list.host.is_none() {
             list.host = fresh_list();
             if list.host.is_none() {
@@ -923,7 +947,9 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
         return;
     }
     if list.place_copy(to as usize, from as usize, len) {
+        let boundary=list.needs_native_cpu_boundary();
         with_state(this, |_, state| state.copied());
+        if boundary{cut_native_cpu_copy(this);}
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1636,7 +1662,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     {
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
+            let boundary=list.needs_native_cpu_boundary();
             with_state(this, |_, state| state.copied());
+            if boundary{cut_native_cpu_copy(this);}
             return;
         }
         list.defer(move || {

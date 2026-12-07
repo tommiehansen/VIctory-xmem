@@ -255,10 +255,23 @@ impl HostList {
             // The original VIctory shadow only has coherent GPU writeback
             // for in-place or fed memory. Do not silently leave a CPU
             // destination stale when the source has no current CPU bytes.
-            let to=super::semantic_feed::lookup(dst as u64,len as u64)
+            let coherent=super::semantic_feed::lookup(dst as u64,len as u64)
                 .or_else(||crate::shadow::find(dst as u64,len as u64).filter(|s|s.in_place()))
-                .filter(|s|s.left(dst as u64)>=len as u64)
-                .expect("native copy needs a coherent ordinary destination");
+                .filter(|s|s.left(dst as u64)>=len as u64);
+            let Some(to)=coherent else{
+                // CPU-visible destination: land the actual GPU bytes at
+                // the recorded queue position. The title list is cut
+                // immediately after this copy, before any CPU refresh
+                // in the following part can observe the old contents.
+                let back=host.read_back_buffer(len as u64).expect("native CPU copy readback");
+                unsafe{
+                    wait_for_all(host,&self.list);
+                    self.list.CopyBufferRegion(&back,0,&from,at,len as u64);
+                }
+                self.defer_native_cpu_copy(back,dst,len);
+                self.changed_something();
+                return true;
+            };
             to.gpu_writes(self,dst as u64,len as u64);
             self.keep(&to.buffer);
             (to.buffer.clone(),to.offset(dst as u64))

@@ -2465,6 +2465,7 @@ struct Deferred {
     piece_leases:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::native::Binding>>>,
     piece_directory_reader:Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,
     piece_writers:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::PieceWriter>>>,
+    native_cpu_copies:Vec<(ID3D12Resource,usize,usize)>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -3405,6 +3406,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 (at, at + rows.saturating_sub(1) * pitch + row)
             }),
         );
+        written.extend(deferred.native_cpu_copies.iter().map(|&(_,at,len)|(at,at+len)));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -3934,6 +3936,33 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+    for (buffer,at,len) in &deferred.native_cpu_copies{
+        let mut data=std::ptr::null_mut();
+        unsafe{buffer.Map(0,None,Some(&mut data)).unwrap_or_else(|e|fail(format_args!("native CPU copy map: {e}")));}
+        if data.is_null(){fail(format_args!("native CPU copy has no mapping"));}
+        let copied=crate::watch::stable_mapping(||{
+            if !crate::texture::committed(*at as *const u8,*len) || crate::inplace::semantic_aliased(*at,*len){
+                return false;
+            }
+            // The destination is ordinary title memory; if it is also
+            // the system backing of a live Piece, its exact fill must
+            // be published rather than silently invalidating the address.
+            let native=crate::semantic_observer::has_piece_fill_targets(*at,*len);
+            let _guard=if native{Some(crate::watch::piece_readback_writing(*at,*len))}else{
+                crate::watch::writing(*at,*len);
+                None
+            };
+            unsafe{std::ptr::copy_nonoverlapping(data.cast::<u8>(),*at as *mut u8,*len);}
+            crate::watch::wrote(*at,*len);
+            true
+        }).unwrap_or(false);
+        unsafe{buffer.Unmap(0,None);}
+        if !copied{fail(format_args!("native CPU copy destination lifetime changed"));}
+        if crate::semantic_observer::has_piece_fill_targets(*at,*len) &&
+            !unsafe{crate::semantic_observer::fill_piece_memory(*at,*len)}{
+            fail(format_args!("native CPU copy could not republish exact Piece bytes"));
+        }
+    }
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -4687,6 +4716,8 @@ impl Host {
     fn settle(&self, why: usize) {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
+
+    pub(crate) fn settle_native_cpu_boundary(&self){self.settle(WHY_SYNC);}
 
     /// `lists` for one call to the queue, a closed list of ours that waits
     /// for everything before it in front of each place of `at`
@@ -6236,6 +6267,7 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
+                && deferred.native_cpu_copies.is_empty()
                 && deferred.texture_backs.is_empty())
             {
                 return false;
@@ -6426,6 +6458,13 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
+    pub(crate) fn defer_native_cpu_copy(&self,buffer:ID3D12Resource,dst:usize,len:usize){
+        assert!(len!=0 && dst.checked_add(len).is_some());
+        self.deferred().native_cpu_copies.push((buffer,dst,len));
+    }
+
+    pub(crate) fn needs_native_cpu_boundary(&self)->bool{!self.deferred().native_cpu_copies.is_empty()}
+
     pub(crate) fn defer_read_back(
         &self,
         buffer: ID3D12Resource,

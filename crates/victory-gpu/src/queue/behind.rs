@@ -534,6 +534,7 @@ enum Job {
     /// A signal of the queue's.
     Signal(usize, u64),
     Map(Box<dyn FnOnce() + Send>),
+    NativeCpuBoundary,
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -694,7 +695,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) | Job::NativeCpuBoundary => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals,mut boundary) = match taken {
@@ -731,6 +732,7 @@ impl Work for Job {
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
             Job::Map(..) => "the line: page mappings",
+            Job::NativeCpuBoundary => "the line: native CPU copy boundary",
             _ => "the line: a wait that is met",
         });
         if forced {
@@ -785,6 +787,7 @@ impl Work for Job {
                 }
             }
             Job::Map(apply) => apply(),
+            Job::NativeCpuBoundary=>{if let Some(host)=crate::host::host(){host.settle_native_cpu_boundary();}}
             Job::Present(texture, overlay, shown) => {
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
@@ -975,7 +978,8 @@ fn jobs_of(this: This, lists: &[This],boundary:Boundary) -> Vec<Job> {
         jobs.push(Job::Run(queue, taken, order,boundary));
     }
     if first < lists.len() {
-        for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+        for (waits,cpu_boundary,taken,order) in crate::list::detach_parts(&lists[first..]) {
+            if cpu_boundary{jobs.push(Job::NativeCpuBoundary);}
             jobs.extend(waits.into_iter().map(Job::Value));
             jobs.push(Job::Run(queue, taken, order,boundary));
         }
