@@ -7014,7 +7014,8 @@ impl<'a> Lower<'a> {
             _ => return None,
         };
         let word = match atom {
-            Atom::Opaque(lo, hi) if lo == hi && !self.dead_mask_leaf(lo, hi) => {
+            Atom::Opaque(lo, hi) if lo == hi && self.params.contains_key(&lo)
+                && !self.dead_mask_leaf(lo, hi) => {
                 let Val::I32(v) = self.get(lo).ok()? else { return None; };
                 v
             }
