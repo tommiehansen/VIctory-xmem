@@ -49,3 +49,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT queue reuse and singleton stage diagnostics](2026-12-07/HWRT-ISSUE-658-04b16424.md) — byte-identical blob `04b1642465a9d659b6903a28ba5e15ac75c75a39`.
 
 - [DR XXXVIII Dev checkpoint 5eb009e7](2026-12-07/DR-XXXVIII-DEV-CHECKPOINT-5eb009e7.md) — prior exact timing, production pins and constraints.
+
+- [DR XXXVIII continuation ff2dd417](2026-12-07/DR-XXXVIII-DEV-CHECKPOINT-ff2dd417.md) — byte-identical prior checkpoint.
