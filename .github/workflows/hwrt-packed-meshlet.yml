@@ -15,7 +15,5 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_cold_production_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee cold-meshlet.txt
-          test "$(grep -Ec '^(test [^ ]+ \.\.\. )?cold_meshlet_cache,(single_small|single_large),[0-9]+,(original|packed),[0-9]+,1,[0-9]+,1[[:space:]]?
-          grep -q 'test result: ok. 1 passed' cold-meshlet.txt
- cold-meshlet.txt)" -eq 256
+          test "$(grep -Ec '^(test [^ ]+ \.\.\. )?cold_meshlet_cache,(single_small|single_large),[0-9]+,(original|packed),[0-9]+,1,[0-9]+,1[[:space:]]?$' cold-meshlet.txt)" -eq 256
           grep -q 'test result: ok. 1 passed' cold-meshlet.txt
