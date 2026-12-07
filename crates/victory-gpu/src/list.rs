@@ -136,6 +136,8 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    #[cfg(windows)]
+    cpu_boundary:bool,
     /// Of a list the title has: what it wrote down ([`thin`]; then there is
     /// no `host`).
     #[cfg(windows)]
@@ -147,6 +149,7 @@ struct List {
 #[cfg(windows)]
 struct Part {
     waits: Vec<ValueWait>,
+    cpu_boundary:bool,
     host: crate::host::HostList,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
@@ -453,7 +456,8 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        let cpu_boundary=std::mem::take(&mut list.cpu_boundary);
+        list.earlier.push(Part { waits, cpu_boundary, host: done });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -463,6 +467,20 @@ fn cut(this: This, wait: ValueWait) {
             .replay(host);
         crate::query::take_over(host, open);
     }
+}
+
+/// End the producer part at its recorded copy. No CPU work or submission
+/// may run early merely because the title is still recording its list.
+#[cfg(windows)]
+fn cut_native_cpu_copy(this:This){
+    let list=unsafe{&mut *this.cast_mut().cast::<List>()};
+    let fresh=fresh_list().unwrap_or_else(||crate::host::fail(format_args!("native CPU copy needs a new list part")));
+    let done=list.host.replace(fresh).expect("recorded native CPU copy");
+    done.close();
+    let waits=std::mem::take(&mut list.gate);
+    let cpu_boundary=std::mem::replace(&mut list.cpu_boundary,true);
+    list.earlier.push(Part{waits,cpu_boundary,host:done});
+    list.state.lock().unwrap_or_else(|e|e.into_inner()).replay(list.host.as_ref().unwrap());
 }
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
@@ -482,7 +500,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
 #[cfg(windows)]
-pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
+pub(crate) type Parts = Vec<(Vec<ValueWait>, bool, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
@@ -496,7 +514,7 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    let mut parts: Parts = vec![(Vec::new(), false, Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
     let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
@@ -506,7 +524,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].3.push(place),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -524,17 +542,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
+        let cpu_boundary=std::mem::take(&mut list.cpu_boundary);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::replace(
             &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
             spare_state(),
         );
-        let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+        let single = earlier.is_empty() && gate.is_empty() && !cpu_boundary;
+        let mut pieces: Vec<(Vec<ValueWait>, bool, Detached)> = earlier
             .into_iter()
             .map(|part| {
                 (
                     part.waits,
+                    part.cpu_boundary,
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
@@ -545,6 +565,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             .collect();
         pieces.push((
             gate,
+            cpu_boundary,
             Detached {
                 host,
                 _uploads: uploads,
@@ -552,12 +573,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             },
         ));
         let mut last = None;
-        for (waits, detached) in pieces {
-            if !waits.is_empty() {
-                parts.push((waits, Vec::new(), Vec::new()));
+        for (waits, cpu_boundary, detached) in pieces {
+            if !waits.is_empty() || cpu_boundary {
+                parts.push((waits,cpu_boundary, Vec::new(), Vec::new()));
             }
             let entry = parts.len() - 1;
-            let (_, taken, order) = &mut parts[entry];
+            let (_, _, taken, order) = &mut parts[entry];
             let place = taken.len();
             order.push(place);
             taken.push(detached);
@@ -566,7 +587,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         seen.push((this, if single { last } else { None }));
     }
     // (The first entry is empty if the first list begins with a wait.)
-    parts.retain(|(_, taken, _)| !taken.is_empty());
+    parts.retain(|(_, _, taken, _)| !taken.is_empty());
     parts
 }
 
@@ -739,6 +760,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         gate: Vec::new(),
         #[cfg(windows)]
+        cpu_boundary:false,
+        #[cfg(windows)]
         thin: Default::default(),
     });
     #[cfg(not(windows))]
@@ -801,6 +824,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
         list.syncs = false;
+        list.cpu_boundary = false;
         if list.borrow_recording && list.host.is_none() {
             list.host = fresh_list(list.kind);
             if list.host.is_none() {
@@ -1016,7 +1040,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             barriers.iter().filter_map(|b| {
                 if b.kind != 1
                     && !b.first.is_null()
-                    && crate::resource::buffer_bytes(b.first).is_some()
+                    && crate::resource::is_buffer_resource(b.first)
                 {
                     buf_uav = true;
                     if b.kind == 0 {
@@ -1154,14 +1178,15 @@ const COPY_SOURCE: u32 = 0x800;
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 #[cfg(windows)]
 fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
-    let (data, size) = crate::resource::buffer_bytes(buffer)?;
+    let (address, size) = crate::resource::buffer_gpu_extent(buffer)?;
     let end = offset.checked_add(len)?;
     if end > size {
         tracing::warn!(offset, len, size, "copy outside its buffer");
         return None;
     }
-    // SAFETY: inside the buffer, checked above.
-    Some(unsafe { data.add(offset as usize) })
+    // A native buffer's address is synthetic and must be routed through
+    // the GPU copy path, never dereferenced here.
+    Some(address.checked_add(offset)? as *mut u8)
 }
 
 /// A copy of title memory that `list` records: on the card at its place in
@@ -1172,7 +1197,11 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
         return;
     }
     match list.place_copy(to as usize, from as usize, len) {
-        crate::host::PlaceCopy::Copy => with_state(this, |_, state| state.copied(false)),
+        crate::host::PlaceCopy::Copy => {
+            let boundary = list.needs_native_cpu_boundary();
+            with_state(this, |_, state| state.copied(false));
+            if boundary { cut_native_cpu_copy(this); }
+        },
         crate::host::PlaceCopy::Compute => with_state(this, |_, state| state.copied(true)),
         crate::host::PlaceCopy::Deferred => {
             if crate::memory::is_size_slot(from as u64, len as u64) {
@@ -1292,10 +1321,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             crate::capture::trace(list, &[dst as usize], &[], "after-copy");
         } else if let (Some((to, a)), Some((from, b))) = (
-            crate::resource::buffer_bytes(dst),
-            crate::resource::buffer_bytes(src),
+            crate::resource::buffer_gpu_extent(dst),
+            crate::resource::buffer_gpu_extent(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            buffer_copy(this, list, to as *mut u8, from as *const u8, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]
@@ -1526,6 +1555,24 @@ extern "system" fn copy_texture_region(
     let _ = (this, dst, x, y, z, src, source_box);
 }
 
+#[cfg(windows)]
+pub(crate) fn source_subresource(this: This, sub: u32) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
+    let (_, d) = crate::resource::texture_memory(this)?;
+    let index = |copy: &crate::resource::HostTexture| {
+        if copy.base == 0 { return Some(sub); }
+        let mips = u32::from(d.mip_levels);
+        if mips == 0 || copy.base >= mips { return None; }
+        let mip = (sub % mips).checked_sub(copy.base)?;
+        (sub / mips).checked_mul(mips - copy.base)?.checked_add(mip)
+    };
+    let copy = crate::resource::host_copy(this)?;
+    if let Some(i) = index(&copy) { return Some((copy,i)); }
+    crate::resource::want_level(this,0);
+    let copy = crate::resource::host_copy(this)?;
+    let i = index(&copy)?;
+    Some((copy,i))
+}
+
 /// After `list` copied into title texture `dst` (subresource `sub` of its
 /// host copy, or every one): the same goes into the textures of the views
 /// placed over it ([`crate::resource::placed_twins`],
@@ -1588,7 +1635,8 @@ fn read_back(
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let native=crate::semantic_observer::piece_overlaps(data as u64,usize::try_from(bytes).map_err(|_|"native extent")?);
+    let buffer=if native{host.uav_buffer(size)}else{host.read_back_buffer(size)}.ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1623,7 +1671,11 @@ fn read_back(
         )
     };
     list.ran(crate::waits::COPIES);
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    if native {
+        list.piece_rows(buffer, data, row as usize, rows as usize, row.max(1).next_multiple_of(256) as usize, pitch as usize);
+    } else {
+        list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    }
     Ok(())
 }
 
@@ -1841,7 +1893,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         let len = len as usize;
         match list.place_copy(dst as usize, src as usize, len) {
             crate::host::PlaceCopy::Copy => {
+                let boundary = list.needs_native_cpu_boundary();
                 with_state(this, |_, state| state.copied(false));
+                if boundary { cut_native_cpu_copy(this); }
                 return;
             }
             crate::host::PlaceCopy::Compute => {
@@ -1916,14 +1970,18 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, OLD, PIPELINE_STATISTICS, TIMESTAMP};
-    let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+    #[cfg(windows)]
+    let extent = crate::resource::buffer_gpu_extent(buffer);
+    #[cfg(not(windows))]
+    let extent = crate::resource::buffer_bytes(buffer).map(|(data,size)| (data as u64,size));
+    let Some((data, size)) = extent else {
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
         let Some(end) = offset.checked_add(at.len() as u64 * 8) else {
             return;
         };
-        if end > size {
+        if end > size || data.checked_add(end).is_none() {
             return;
         }
         #[cfg(windows)]
@@ -1932,11 +1990,15 @@ extern "system" fn resolve_queries(
         }
         #[cfg(not(windows))]
         let _ = answers;
+        let mut native = false;
         for (i, &from) in at.iter().enumerate() {
             // SAFETY: inside the buffer, checked above.
-            let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
-            defer_write(this, to as u64, Written::Answer(from), 8);
+            let to = data + offset + i as u64 * 8;
+            native |= defer_write(this, to, Written::Answer(from), 8);
         }
+        #[cfg(windows)]
+        if native { cut_native_cpu_copy(this); }
+        let _ = native;
         return;
     }
     let (what, bytes) = match kind {
@@ -1949,18 +2011,22 @@ extern "system" fn resolve_queries(
     let Some(end) = offset.checked_add(u64::from(count) * bytes) else {
         return;
     };
-    if end > size {
+    if end > size || data.checked_add(end).is_none() {
         return;
     }
+    let mut native = false;
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
             // SAFETY: inside the buffer, checked above.
-            let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
+            let at = data + offset + i * bytes + piece * 8;
             let what = if piece == 0 { what } else { Written::Value(0) };
-            defer_write(this, at as u64, what, 8);
+            native |= defer_write(this, at, what, 8);
         }
     }
+    #[cfg(windows)]
+    if native { cut_native_cpu_copy(this); }
+    let _ = native;
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -2198,11 +2264,29 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::rootsize::invalidate(true);
         with_binding(this, |s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::rootsize::invalidate(false);
         with_binding(this, |s| s.set_view(false, slot, address));
     }
+    #[cfg(feature = "diagnostics")]
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let _ = crate::rootsize::bound(true, address);
+        with_binding(this, |s| s.set_view(true, slot, address));
+    }
+    #[cfg(feature = "diagnostics")]
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let _ = crate::rootsize::bound(false, address);
+        with_binding(this, |s| s.set_view(false, slot, address));
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) use self::compute_view as compute_srv;
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) use self::graphics_view as graphics_srv;
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
         with_binding(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
@@ -2328,10 +2412,12 @@ mod state {
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
     pub(super) use super::ignored_state as compute_view;
+    pub(super) use super::ignored_state as compute_srv;
     pub(super) use super::ignored_state as graphics_constant;
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
     pub(super) use super::ignored_state as graphics_view;
+    pub(super) use super::ignored_state as graphics_srv;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -2456,7 +2542,20 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    #[cfg(windows)]
+    let address=crate::resource::buffer_gpu_extent(arguments).and_then(|(base,size)|{
+        if crate::semantic_observer::piece_overlaps(base,1) &&
+            offset.checked_add(u64::from(stride)*u64::from(max.max(1)))?>size{return None;}
+        base.checked_add(offset)
+    });
+    #[cfg(windows)]
+    let counter=crate::resource::buffer_gpu_extent(count).and_then(|(base,size)|{
+        if crate::semantic_observer::piece_overlaps(base,1) && count_offset.checked_add(4)?>size{return None;}
+        base.checked_add(count_offset)
+    });
+    #[cfg(not(windows))]
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    #[cfg(not(windows))]
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
     #[cfg(windows)]
@@ -2534,6 +2633,8 @@ pub(crate) struct ValueWait {
     comparison: u32,
     reference: u64,
     wide: bool,
+    #[cfg(windows)]
+    native_lifetime:u64,
 }
 
 impl ValueWait {
@@ -2571,12 +2672,37 @@ impl ValueWait {
         if self.address == 0 {
             return true;
         }
+        #[cfg(windows)]
+        if self.native_lifetime!=0{
+            return crate::semantic_observer::native_wait_value(self.address,bytes,self.native_lifetime,false)
+                .is_some_and(|value|self.holds_for(value));
+        }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_native(&self)->bool{self.native_lifetime!=0}
+
+    #[cfg(all(windows,test,feature="diagnostics"))]
+    pub(crate) fn test_native(address:u64,reference:u64)->Self{
+        let (address,native_lifetime)=crate::semantic_observer::native_value_address(address,8)
+            .expect("exact native wait address").expect("native placement");
+        Self{address,reference,comparison:3,wide:true,native_lifetime}
+    }
+
+    // Only the queue worker's readiness check may settle a GPU-owned
+    // native value. Never do so while recording or joining lists.
+    #[cfg(windows)]
+    pub(crate) fn native_met(&self)->Option<bool>{
+        if self.native_lifetime==0{return None;}
+        let bytes=if self.wide{8}else{4};
+        Some(crate::semantic_observer::native_queue_wait_value(self.address,bytes,self.native_lifetime)
+            .is_some_and(|value|self.holds_for(value)))
     }
 
     /// Where the value waited for is: address and bytes.
@@ -2676,11 +2802,16 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     count_value_wait(this, address);
+    let (address,native_lifetime)=crate::semantic_observer::native_value_address(address,if wide{8}else{4})
+        .unwrap_or_else(|()|crate::host::fail(format_args!("native value wait has no exact placement")))
+        .unwrap_or((address,0));
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        #[cfg(windows)]
+        native_lifetime,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2840,8 +2971,12 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+    let native=defer_write(this,address,Written::Value(u64::from(value)),4);
+    value_written(this,address,u64::from(value));
+    #[cfg(windows)]
+    if native{cut_native_cpu_copy(this);}
+    #[cfg(not(windows))]
+    let _=native;
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
@@ -2851,10 +2986,14 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
-    defer_write(this, address, what, 8);
-    if let Written::Value(value) = what {
-        value_written(this, address, value);
+    let native=defer_write(this,address,what,8);
+    if let Written::Value(value)=what {
+        value_written(this,address,value);
     }
+    #[cfg(windows)]
+    if native{cut_native_cpu_copy(this);}
+    #[cfg(not(windows))]
+    let _=native;
 }
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
@@ -2886,18 +3025,28 @@ fn value_written(this: This, address: u64, value: u64) {
     let _ = (this, address, value);
 }
 
-fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
-    if address == 0 {
-        return;
+fn defer_write(this:This,address:u64,what:Written,bytes:usize)->bool{
+    if address==0{return false;}
+    #[cfg(windows)]
+    if let Some((gpu,lifetime))=crate::semantic_observer::native_value_address(address,bytes)
+        .unwrap_or_else(|()|crate::host::fail(format_args!("native value write has no exact placement"))){
+        let Some(list)=host_list(this)else{
+            crate::host::fail(format_args!("native value write has no host list"));
+        };
+        if !what.native_scalar() || !list.defer_native_piece_value(gpu,lifetime,what,bytes){
+            crate::host::fail(format_args!("native value write has no exact writable placement"));
+        }
+        return true;
     }
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
-        list.defer_write(address as *mut u8, what, bytes);
-        return;
+    if let Some(list)=host_list(this){
+        list.defer_write(address as *mut u8,what,bytes);
+        return false;
     }
-    let _ = this;
+    let _=this;
     // Without a host GPU nothing runs later: write now.
-    what.write(address as *mut u8, bytes);
+    what.write(address as *mut u8,bytes);
+    false
 }
 
 /// The list methods by their slot in older titles' lists (the 2020-era
@@ -2936,8 +3085,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (40, state::graphics_constants as *const ()), // 0x140
     (41, state::compute_view as *const ()),       // 0x148 CBV
     (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
+    (43, state::compute_srv as *const ()),       // 0x158 SRV
+    (44, state::graphics_srv as *const ()),      // 0x160 SRV
     (45, state::compute_view as *const ()),       // 0x168 UAV
     (46, state::graphics_view as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178
@@ -3077,6 +3226,100 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="requires WARP and isolated process"]
+    fn dr15_native_cpu_copy_boundary_warp_exact(){
+        use crate::semantic_observer as pieces;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        pieces::hooked();
+        assert!(unsafe{pieces::open_pieces(1<<36,1)});
+        let initial=vec![0x31u8;4096];
+        let address=unsafe{pieces::test_allocate_piece(1,&initial)}.expect("native source");
+        let writer=host.new_list().unwrap();
+        let view=pieces::declare_piece_writer(&writer,address+128,512).unwrap();
+        let (upload,into)=host.upload_buffer(512).unwrap();
+        unsafe{into.write_bytes(0xb7,512);}
+        writer.keep(&upload);
+        unsafe{writer.list.CopyBufferRegion(view.binding.buffer(),view.offset,&upload,0,512);}
+        writer.close();host.execute(&[&writer]);
+        let mut dest=vec![0x42u8;4096];
+        let mut second=vec![0x55u8;4096];
+        let list=Box::into_raw(boxed(0,std::ptr::null(),false)) as This;
+        copy_memory(list,dest.as_mut_ptr() as u64+64,address+128,512,0);
+        assert!(cut_list(list));
+        assert_eq!(unsafe{(*list.cast::<List>()).earlier.len()},1);
+        assert!(unsafe{(*list.cast::<List>()).cpu_boundary});
+        // CPU consumer of the GPU result is prepared only after its
+        // producing part actually completes. No early title execution.
+        let from=dest.as_ptr() as usize+64;
+        let to=second.as_mut_ptr() as usize+128;
+        host_list(list).unwrap().defer(move||unsafe{
+            assert_eq!(std::slice::from_raw_parts(from as *const u8,512),&[0xb7;512]);
+            std::ptr::copy_nonoverlapping(from as *const u8,to as *mut u8,512);
+        });
+        assert_eq!(&dest[64..576],&[0x42;512]);
+        assert_eq!(close(list),S_OK);
+        crate::queue::test_native_submit(&[list]);
+        assert_eq!(&dest[..64],&[0x42;64]);
+        assert_eq!(&dest[64..576],&[0xb7;512]);
+        assert!(dest[576..].iter().all(|&b|b==0x42));
+        assert_eq!(&second[128..640],&[0xb7;512]);
+        assert_eq!(list_release(list),0);
+
+        // A raw CPU destination can be the backing of another native
+        // Piece. Its CPU bytes and native generation must advance together.
+        let mut target=vec![0x63u8;4096];
+        let target_address=unsafe{pieces::test_allocate_piece(2,&target)}.expect("native destination");
+        let prior=pieces::piece_view(target_address,4096).unwrap();
+        let copy=Box::into_raw(boxed(0,std::ptr::null(),false)) as This;
+        copy_memory(copy,target.as_mut_ptr() as u64+64,address+128,512,0);
+        assert_eq!(close(copy),S_OK);
+        crate::queue::test_native_submit(&[copy]);
+        assert_eq!(list_release(copy),0);
+        assert_eq!(&target[64..576],&[0xb7;512]);
+        assert!(target[..64].iter().chain(&target[576..]).all(|&b|b==0x63));
+        let current=pieces::piece_view(target_address,4096).unwrap();
+        assert!(current.same_view(&prior));
+        assert_ne!(current.version.generation,prior.version.generation);
+        let back=host.read_back_buffer(4096).unwrap();
+        let consumer=host.new_list().unwrap();
+        current.binding.retain(&consumer);consumer.keep(&back);
+        unsafe{consumer.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+        consumer.close();host.execute(&[&consumer]);
+        unsafe{
+            let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),4096),target.as_slice());
+            back.Unmap(0,None);
+        }
+
+        // Record another copy, replace its virtual destination before
+        // execution, then submit. The new allocation must not be touched.
+        use windows_sys::Win32::System::Memory::*;
+        let raw=unsafe{VirtualAlloc(std::ptr::null(),4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)} as usize;
+        assert_ne!(raw,0);
+        unsafe{std::ptr::write_bytes(raw as *mut u8,0x46,4096);}
+        let stale=Box::into_raw(boxed(0,std::ptr::null(),false)) as This;
+        copy_memory(stale,raw as u64+64,address+128,512,0);
+        assert_eq!(close(stale),S_OK);
+        {
+            let _changing=crate::watch::title_memory_remapping();
+            crate::watch::title_memory_unmapping(raw,4096);
+            unsafe{
+                assert_ne!(VirtualFree(raw as *mut _,4096,MEM_DECOMMIT),0);
+                assert_eq!(VirtualAlloc(raw as *const _,4096,MEM_COMMIT,PAGE_READWRITE) as usize,raw);
+                std::ptr::write_bytes(raw as *mut u8,0xe1,4096);
+            }
+            crate::watch::title_memory_remapped(raw,4096);
+        }
+        crate::queue::test_native_submit(&[stale]);
+        assert_eq!(list_release(stale),0);
+        assert!(unsafe{std::slice::from_raw_parts(raw as *const u8,4096)}.iter().all(|&b|b==0xe1));
+        println!("DR15_NATIVE_CPU_COPY_BOUNDARY_EXACT bytes=512");
+        println!("DR15_NATIVE_CPU_COPY_LIFETIME_EXACT republished=4096 replaced=4096");
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
