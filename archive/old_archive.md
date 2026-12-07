@@ -20,3 +20,4 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXIII previous PR register](2026-12-07/PR-COMPLETION-DR23-6c1710a4.md) — blob `6c1710a4817dee5b3c8fd346d63d985f579087b2`.
 
 - [PR DR XXIII prior delivery register](2026-12-07/PR-COMPLETION-DR23-96472c2f.md) — blob `96472c2f869a428c768e681fa302384dec8cb2e0`.
+- [Before DR27 scalar handoff](2026-12-07/PR-COMPLETION-before-DR27-scalar.md) — byte-identical register.
