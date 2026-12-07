@@ -12,7 +12,7 @@ fn bounded_policy_exact_replay() {
         }).collect();
         macro_rules! replay {
             ($m:ident) => {{
-                let mut c=$m::MeshletCache::new(true,budget);
+                let mut c=$m::MeshletCache::<Arc<u64>>::new(true,budget);
                 let mut digest=0u64;
                 let start=Instant::now();
                 for &(key,now,charge) in black_box(&ops) {
