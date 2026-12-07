@@ -3535,7 +3535,7 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         #[cfg(all(test, windows))]
         if TEST_DPP_QUAD_PORTABLE.get() {
-            assert_eq!(wave_size, Some(32));
+            assert!(matches!(wave_size, Some(32 | 64)));
             assert_eq!(self.s.threads, Some([4, 1, 1]));
             self.s.wave_size = None;
         }
@@ -7760,7 +7760,7 @@ impl<'a> Lower<'a> {
             } else {
                 // In a structurised lane branch, a host shuffle from an
                 // inactive source is undefined. Check the source before reading.
-                let check_source = quad && !self.x.native.wave64
+                let check_source = quad && (!self.x.native.wave64 || self.s.wave_size == Some(64))
                     && self.s.threads.is_some() && !self.all_lane_block(self.cur_ir);
                 #[cfg(all(test, windows))]
                 let check_source = check_source && TEST_DPP_EXEC_FIX.get();
@@ -13485,7 +13485,8 @@ impl<'a> Lower<'a> {
         // FI=0 DPP16 quad sources must nevertheless respect that mask.
         // Keep pixel helpers, mesh, split waves and unguarded paths unchanged.
         let dpp8 = matches!(dpp, Dpp::Lanes { .. });
-        let source_checked = !fi && (quad || dpp8) && !self.x.native.wave64
+        let source_checked = !fi && (quad || dpp8)
+            && (!self.x.native.wave64 || (quad && self.s.wave_size == Some(64)))
             && self.s.threads.is_some() && self.s.mesh.is_none() && !self.s.pixel
             && (guard.is_some() || !self.all_lane_block(self.cur_ir))
             && !inst.name().starts_with("v_cmp_") && !inst.name().starts_with("v_cmpx_");
