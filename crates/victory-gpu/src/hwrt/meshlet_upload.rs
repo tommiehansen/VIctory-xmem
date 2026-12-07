@@ -87,7 +87,8 @@ impl Drop for Writer {
 
 #[derive(Default)]
 pub(super) struct MeshletUploads {
-    current: Option<Writer>,
+    current: Mutex<Option<Writer>>,
+    seen_small: std::sync::atomic::AtomicBool,
 }
 
 // The hot lookup reads a direct COM handle, just like the original
@@ -140,24 +141,31 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
     Ok(MeshletUpload { buffer, gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
-pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<MeshletUploads>) -> windows::core::Result<MeshletUpload> {
+pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK { return dedicated(device, bytes, width); }
-    let mut uploads = uploads.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((block, gpu_va)) = uploads.current.as_mut().and_then(|w| w.append(bytes, width)) {
+    // The first small allocation stays on the dedicated path, without
+    // acquiring the shared cursor lock. The bit only chooses admission;
+    // no resource contents or lifetime are published through it.
+    if !uploads.seen_small.load(Ordering::Relaxed)
+        && !uploads.seen_small.swap(true, Ordering::Relaxed) {
+        return dedicated(device, bytes, width);
+    }
+    let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
         return Ok(MeshletUpload::packed(block,gpu_va));
     }
     // At most one extra partial block is owned by the cursor beyond
     // the unique cache block budget. No published bytes are overwritten.
-    uploads.current = None;
+    *current = None;
     match Writer::new(device, BLOCK) {
         Ok(mut writer) => {
             let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
-            uploads.current = Some(writer);
+            *current = Some(writer);
             Ok(MeshletUpload::packed(block,gpu_va))
         }
         Err(_) => {
-            drop(uploads);
+            drop(current);
             dedicated(device, bytes, width)
         }
     }
@@ -183,7 +191,7 @@ mod tests {
     }
 
     fn arm(h: &crate::host::Host, payloads: &[Vec<u8>], packed: bool) -> (u128, usize, u64) {
-        let uploads = Mutex::new(MeshletUploads::default());
+        let uploads = MeshletUploads::default();
         let mut blocks = HashMap::new();
         let mut entries = Vec::with_capacity(payloads.len());
         let started = Instant::now();
@@ -230,6 +238,21 @@ mod tests {
         unsafe { back.Unmap(0, None); }
         list.reset();
         (elapsed, blocks.len(), blocks.values().sum())
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_startup_warp_exact() {
+        let h = host().expect("software D3D12 host");
+        let uploads = MeshletUploads::default();
+        let large = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads).unwrap();
+        assert!(large.block.is_none());
+        let first = upload(&h.device, &[1; 768], &uploads).unwrap();
+        assert!(first.block.is_none());
+        let second = upload(&h.device, &[2; 768], &uploads).unwrap();
+        let third = upload(&h.device, &[3; 768], &uploads).unwrap();
+        assert!(Arc::ptr_eq(second.block.as_ref().unwrap(), third.block.as_ref().unwrap()));
+        assert_eq!(third.gpu_va() - second.gpu_va(), 768);
     }
 
     #[test]
@@ -281,7 +304,7 @@ mod tests {
     struct ActualCache {
         old: RwLock<AddressMap<Key,Arc<OldEntry>>>,
         packed: RwLock<MeshletCache<MeshletUpload>>,
-        uploads: Mutex<MeshletUploads>,
+        uploads: MeshletUploads,
         made: u64,
         misses: u64,
         charged: u64,
@@ -292,7 +315,7 @@ mod tests {
         fn new(budget:u64)->Self {
             Self { old:RwLock::new(AddressMap::new(true)),
                 packed:RwLock::new(MeshletCache::new_packed(true,budget)),
-                uploads:Mutex::new(MeshletUploads::default()),made:0,misses:0,charged:0,peak:0 }
+                uploads:MeshletUploads::default(),made:0,misses:0,charged:0,peak:0 }
         }
 
         // Same lock, resource retention, Map/write and admission paths as
@@ -440,15 +463,16 @@ mod tests {
         }
     }
 
+
     const RAY_ORACLE:&str=r#"
 #define RS "SRV(t0), UAV(u0)"
 RaytracingAccelerationStructure scene:register(t0);
 RWByteAddressBuffer output:register(u0);
 [RootSignature(RS)]
-[numthreads(3,1,1)]
+[numthreads(4,1,1)]
 void main(uint id:SV_DispatchThreadID){
     RayDesc r;
-    r.Origin=float3(id==0?0.25:id==1?8.25:4.25,0.25,0);
+    r.Origin=float3(id==0?0.25:id==1?8.25:id==2?16.25:4.25,0.25,0);
     r.Direction=float3(0,0,1);r.TMin=0;r.TMax=64;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(scene,RAY_FLAG_NONE,255,r);
@@ -506,7 +530,7 @@ void main(uint id:SV_DispatchThreadID){
         let code=oracle_code();
         let root:ID3D12RootSignature=unsafe{h.device.CreateRootSignature(0,&code).unwrap()};
         let pso=root_pipeline(&h.device,&code,&root).unwrap();
-        let vertices:[f32;18]=[0.,0.,5.,1.,0.,5.,0.,1.,5.,8.,0.,9.,9.,0.,9.,8.,1.,9.];
+        let vertices:[f32;27]=[0.,0.,5.,1.,0.,5.,0.,1.,5.,8.,0.,9.,9.,0.,9.,8.,1.,9.,16.,0.,13.,17.,0.,13.,16.,1.,13.];
         for packed in [false,true]{
             let list=h.new_list().unwrap();
             let l=list4(&list).unwrap();
@@ -514,9 +538,9 @@ void main(uint id:SV_DispatchThreadID){
             unsafe{std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(),ptr,vertices.len()*4);}
             list.keep(&vb);
             let va=unsafe{vb.GetGPUVirtualAddress()};
-            let uploads=Mutex::new(MeshletUploads::default());
+            let uploads=MeshletUploads::default();
             let mut owners=Vec::new();let mut buffers=Vec::new();let mut ibs=Vec::new();
-            for indices in [[0u16,1,2],[3u16,4,5]]{
+            for indices in [[0u16,1,2],[3u16,4,5],[6u16,7,8]]{
                 let bytes:Vec<_>=indices.into_iter().flat_map(u16::to_le_bytes).collect();
                 if packed{
                     let entry=upload(&h.device,&bytes,&uploads).unwrap();
@@ -527,8 +551,10 @@ void main(uint id:SV_DispatchThreadID){
                 }
             }
             if packed{
-                assert_eq!(unsafe{buffers[0].GetGPUVirtualAddress()},unsafe{buffers[1].GetGPUVirtualAddress()});
-                assert_eq!(ibs[1]-ibs[0],256);
+                assert!(owners[0].block.is_none());
+                assert_ne!(unsafe{buffers[0].GetGPUVirtualAddress()},unsafe{buffers[1].GetGPUVirtualAddress()});
+                assert_eq!(unsafe{buffers[1].GetGPUVirtualAddress()},unsafe{buffers[2].GetGPUVirtualAddress()});
+                assert_eq!(ibs[2]-ibs[1],256);
             }
             for b in &buffers{list.keep(b);}
             let mut blases=Vec::new();
@@ -539,7 +565,7 @@ void main(uint id:SV_DispatchThreadID){
                     Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{
                         Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{
                             Transform3x4:0,IndexFormat:DXGI_FORMAT_R16_UINT,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,
-                            IndexCount:3,VertexCount:6,IndexBuffer:ib,
+                            IndexCount:3,VertexCount:9,IndexBuffer:ib,
                             VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:va,StrideInBytes:12},
                         }
                     }
@@ -554,7 +580,7 @@ void main(uint id:SV_DispatchThreadID){
             }
             // Only list-held resource references may remain when the card runs.
             drop(owners);drop(uploads);drop(buffers);
-            let (instances,ptr)=h.upload_buffer(128).unwrap();
+            let (instances,ptr)=h.upload_buffer(192).unwrap();
             for (i,b) in blases.iter().enumerate(){
                 let mut words=[0u32;16];
                 words[0]=1f32.to_bits();words[5]=1f32.to_bits();words[10]=1f32.to_bits();
@@ -564,25 +590,25 @@ void main(uint id:SV_DispatchThreadID){
             }
             list.keep(&instances);
             let tlas=ray_build(h,&dev5,&list,D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{
-                Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,NumDescs:2,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,NumDescs:3,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,
                 Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{InstanceDescs:unsafe{instances.GetGPUVirtualAddress()}},
                 ..Default::default()
             });
-            let output=create_default_buffer(&h.device,48,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
-            let back=h.read_back_buffer(48).unwrap();list.keep(&output);list.keep(&back);
+            let output=create_default_buffer(&h.device,64,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
+            let back=h.read_back_buffer(64).unwrap();list.keep(&output);list.keep(&back);
             unsafe{
                 l.SetComputeRootSignature(&root);l.SetPipelineState(&pso);
                 l.SetComputeRootShaderResourceView(0,tlas.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
                 l.Dispatch(1,1,1);
                 l.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                l.CopyBufferRegion(&back,0,&output,0,48);
+                l.CopyBufferRegion(&back,0,&output,0,64);
             }
             list.close();h.execute(&[&list]);
             assert!(unsafe{h.device.GetDeviceRemovedReason()}.is_ok());
             let mut ptr=std::ptr::null_mut();unsafe{back.Map(0,None,Some(&mut ptr)).unwrap();}
-            let got=unsafe{std::slice::from_raw_parts(ptr.cast::<u32>(),12)};
-            assert_eq!(got,&[1,10,0,5f32.to_bits(),1,11,0,9f32.to_bits(),0,0,0,0],"packed={packed}");
+            let got=unsafe{std::slice::from_raw_parts(ptr.cast::<u32>(),16)};
+            assert_eq!(got,&[1,10,0,5f32.to_bits(),1,11,0,9f32.to_bits(),1,12,0,13f32.to_bits(),0,0,0,0],"packed={packed}");
             unsafe{back.Unmap(0,None);}
             assert_eq!(h.log_messages(),None);list.reset();
             println!("MESHLET_DXR_EXACT packed={packed} vendor={vendor:#x}");

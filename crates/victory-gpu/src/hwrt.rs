@@ -5592,7 +5592,7 @@ struct HwRtManager {
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
     decoded_ibs: RwLock<MeshletCache<DecodedIb>>,
-    meshlet_uploads: Mutex<MeshletUploads>,
+    meshlet_uploads: MeshletUploads,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
@@ -6806,7 +6806,7 @@ impl HwRtManager {
             blas_table: Mutex::new(CachedBlasTable::default()),
             named_blas_table: Mutex::new(NamedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new_packed(freed_index_on(), meshlet_cache::BUDGET)),
-            meshlet_uploads: Mutex::new(MeshletUploads::default()),
+            meshlet_uploads: MeshletUploads::default(),
             validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),

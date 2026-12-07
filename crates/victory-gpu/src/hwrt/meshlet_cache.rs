@@ -23,40 +23,52 @@ struct Entry<T> {
 // Sequential admissions usually append to the current shared upload block.
 // Keep that group's accounting inline; only a block change needs hashing.
 struct Groups {
-    last: Option<(u64,u64,usize)>,
+    last_id: u64,
+    last_charge: u64,
+    last_count: usize,
     rest: HashMap<u64,(u64,usize),DirectHashBuilder>,
 }
 impl Groups {
-    fn new()->Self { Self {last:None,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
+    fn new()->Self { Self {last_id:0,last_charge:0,last_count:0,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
 
     #[inline]
     fn contains(&self,id:u64)->bool {
-        self.last.is_some_and(|(key,_,_)|key==id)||self.rest.contains_key(&id)
+        self.last_id==id||self.rest.contains_key(&id)
     }
 
-    #[inline]
+    #[inline(always)]
     fn add(&mut self,id:u64,charge:u64)->u64 {
-        if let Some((key,old,count))=&mut self.last {
-            if *key==id {debug_assert_eq!(*old,charge);*count+=1;return 0;}
+        // IDs are nonzero. A sequential upload changes only this counter.
+        if self.last_id==id {
+            debug_assert_eq!(self.last_charge,charge);
+            self.last_count+=1;
+            return 0;
         }
+        self.switch_group(id,charge)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn switch_group(&mut self,id:u64,charge:u64)->u64 {
         let (old,count,added)=match self.rest.remove(&id) {
             Some((old,count))=>{debug_assert_eq!(old,charge);(old,count,0)},
             None=>(charge,0,charge),
         };
-        if let Some((key,old,count))=self.last.replace((id,old,count+1)) {
-            self.rest.insert(key,(old,count));
+        if self.last_id!=0 {
+            self.rest.insert(self.last_id,(self.last_charge,self.last_count));
         }
+        self.last_id=id;
+        self.last_charge=old;
+        self.last_count=count+1;
         added
     }
 
     #[inline]
     fn release(&mut self,id:u64)->u64 {
-        if let Some((key,old,count))=&mut self.last {
-            if *key==id {
-                *count-=1;
-                if *count==0 {let charge=*old;self.last=None;return charge;}
-                return 0;
-            }
+        if self.last_id==id {
+            self.last_count-=1;
+            if self.last_count==0 {self.last_id=0;return self.last_charge;}
+            return 0;
         }
         use std::collections::hash_map::Entry;
         let Entry::Occupied(mut e)=self.rest.entry(id) else {panic!("owned block")};
@@ -66,7 +78,7 @@ impl Groups {
     }
 
     #[cfg(test)]
-    fn is_empty(&self)->bool {self.last.is_none()&&self.rest.is_empty()}
+    fn is_empty(&self)->bool {self.last_id==0&&self.rest.is_empty()}
 }
 
 // Bounded probation for one-pass streaming once the cache is full.
@@ -93,27 +105,44 @@ impl Probation {
 
 // Most removals are a single replacement or pressure bypass. Preserve
 // drop-outside-lock semantics without allocating a temporary Vec for one.
-pub(super) struct Removed<T> {
-    first:Option<T>,
-    rest:Vec<T>,
+pub(super) enum Removed<T> {
+    Empty,
+    One(T),
+    Many(Vec<T>),
 }
 impl<T> Removed<T> {
-    fn new()->Self {Self {first:None,rest:Vec::new()}}
+    #[inline]
+    fn new()->Self {Self::Empty}
     fn push(&mut self,value:T) {
-        if self.first.is_none() {self.first=Some(value);} else {self.rest.push(value);}
+        match self {
+            Self::Empty => *self=Self::One(value),
+            Self::One(_) => {
+                let Self::One(first)=std::mem::replace(self,Self::Empty) else {unreachable!()};
+                *self=Self::Many(vec![first,value]);
+            }
+            Self::Many(values) => values.push(value),
+        }
     }
     #[cfg(test)]
-    fn is_empty(&self)->bool {self.first.is_none()}
+    fn is_empty(&self)->bool {matches!(self,Self::Empty)}
+    #[cfg(test)]
+    fn as_slice(&self)->&[T] {
+        match self {
+            Self::Empty=>&[],
+            Self::One(value)=>std::slice::from_ref(value),
+            Self::Many(values)=>values,
+        }
+    }
 }
 #[cfg(test)]
 impl<T:std::fmt::Debug> std::fmt::Debug for Removed<T> {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-        f.debug_list().entries(self.first.iter().chain(&self.rest)).finish()
+        f.debug_list().entries(self.as_slice()).finish()
     }
 }
 #[cfg(test)]
 impl<T:PartialEq> PartialEq<Vec<T>> for Removed<T> {
-    fn eq(&self,other:&Vec<T>)->bool {self.first.iter().chain(&self.rest).eq(other.iter())}
+    fn eq(&self,other:&Vec<T>)->bool {self.as_slice()==other.as_slice()}
 }
 
 pub(super) struct Stats {
@@ -449,6 +478,25 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_retirement_preserves_order_and_ownership() {
+        let mut removed=Removed::new();
+        let a=Arc::new(1);
+        let b=Arc::new(2);
+        let c=Arc::new(3);
+        assert!(removed.is_empty());
+        removed.push(a.clone());
+        assert_eq!(removed.as_slice(), &[a.clone()]);
+        removed.push(b.clone());
+        removed.push(c.clone());
+        assert_eq!(removed.as_slice(), &[a.clone(),b.clone(),c.clone()]);
+        assert_eq!(Arc::strong_count(&a),2);
+        drop(removed);
+        assert_eq!(Arc::strong_count(&a),1);
+        assert_eq!(Arc::strong_count(&b),1);
+        assert_eq!(Arc::strong_count(&c),1);
+    }
 
     #[test]
     fn hwrt_meshlet_cache_interleaved_group_accounting() {
