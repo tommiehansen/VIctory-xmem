@@ -1,7 +1,7 @@
 name: PR lazy table direct and fallback full binding
 on:
   push:
-    branches: ['prc/dr14-lazy-table-direct-fallback-20261207']
+    branches: ['prc/dr14-lazy-table-scalar-fallback-20261207']
 permissions:
   contents: read
 jobs:
@@ -15,14 +15,18 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib dr14_lazy_table_snapshot_real_recording -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_lazy_direct_fallback_paired -- --ignored --nocapture --test-threads=1 | tee direct.log
           test "$(grep -c 'PR_LAZY_DIRECT case=' direct.log)" = 72
           python - <<'PY'
           import re,statistics
           rows=re.findall(r'PR_LAZY_DIRECT case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('direct.log').read())
+          bad=[]
           for case in ('direct','direct_epoch','uav'):
               p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
               assert len(p)==24
               pct=statistics.median(100*(c-b)/b for b,c in p)
               print(f'PR_LAZY_DIRECT_GATE case={case} pct={pct:.4f}')
+              if pct>0: bad.append((case,pct))
+          assert not bad,bad
           PY
