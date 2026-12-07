@@ -955,14 +955,16 @@ pub(crate) fn begin_piece_storage(at:usize,len:usize)->Result<Option<PieceStorag
             let (gpu,lifetime)=r.native_value_address(range).ok()??;
             let view=r.piece_view(gpu,range.len())?;
             if lifetime!=version.lifetime || view.version!=version || view.system!=range.start(){return None;}
-            views.push(view);
+            // Keep the synthetic guest address distinct from the host GPU VA.
+            views.push((gpu,view));
         }
         Some((targets,views))
     }).flatten().ok_or(())?;
     let mut snapshots=Vec::with_capacity(views.len());
-    for view in &views{
-        let snapshot=unsafe{readback_piece_inner(view.gpu,view.len,None,Some(view))}.ok_or(())?;
-        snapshots.push(snapshot);
+    for (address,view) in &views{
+        let (snapshot,stamp)=unsafe{readback_piece_inner(*address,view.len,None,Some(view))}.ok_or(())?;
+        if snapshot.version!=view.version{return Err(());}
+        snapshots.push((*address,snapshot,stamp));
     }
     let mut admitted=None;
     crate::watch::stable_mapping(||{
@@ -972,7 +974,7 @@ pub(crate) fn begin_piece_storage(at:usize,len:usize)->Result<Option<PieceStorag
             // A new writer, remap or changed lifetime after readback
             // must reject admission before the kernel can write.
             if r.native_cpu_copy_targets(span).as_deref()!=Some(targets.as_slice()) ||
-                snapshots.iter().any(|(view,stamp)|!r.piece_view(view.gpu,view.len)
+                snapshots.iter().any(|(address,view,stamp)|!r.piece_view(*address,view.len)
                     .is_some_and(|current|current.same_view(view) && current.version==view.version &&
                         current.binding.read_stamp()==Some(*stamp))){return;}
             admitted=r.begin_piece_storage(span);
