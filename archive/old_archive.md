@@ -38,3 +38,5 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 
 - [DR30 prior register](2026-12-07/PR-COMPLETION-f9d08b7f.md) — blob `f9d08b7f6a7da098a9e8bc84c030178e67d0b594`.
 - [PR-COMPLETION-9673abb5.md](2026-12-07/PR-COMPLETION-9673abb5.md) — byte-identical pre-DR XXXI register; prior gates, pins and review evidence.
+
+- [Pre-DR XXXII exact register (da028211)](2026-12-07/PR-COMPLETION-da028211.md)
