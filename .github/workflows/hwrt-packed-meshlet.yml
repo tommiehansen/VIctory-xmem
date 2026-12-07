@@ -2,7 +2,7 @@ name: HWRT packed meshlet qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-single-resource-owner
+      - hwrt/issue-658-inline-cache-entry
   workflow_dispatch:
 jobs:
   native-cache:

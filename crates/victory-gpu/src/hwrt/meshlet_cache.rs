@@ -160,7 +160,7 @@ pub(super) struct Stats {
 
 pub(super) struct MeshletCache<T> {
     // One pointer per map slot, as in the original Arc<DecodedIb> table.
-    map: AddressMap<Key, Box<Entry<T>>>,
+    map: AddressMap<Key, Entry<T>>,
     budget: u64,
     track_at: u64,
     tracking: bool,
@@ -251,10 +251,9 @@ impl<T> MeshletCache<T> {
             let added=self.add_charge(group,charge);
             self.bytes+=added;
             let allocation=Self::allocation(group,charge);
-            let entry=Box::new(Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses});
+            let entry=Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses};
             let mut dropped=Removed::new();
             if let Some(old)=self.map.insert_inline(key,entry) {
-                let old=*old;
                 Self::release_charge(&mut self.groups,&mut self.bytes,&old);
                 dropped.push(old.value);
                 self.tracking=self.bytes>=self.track_at;
@@ -283,7 +282,6 @@ impl<T> MeshletCache<T> {
 
     fn remove(&mut self, key: &Key, dropped: &mut Removed<T>) -> bool {
         let Some(entry) = self.map.remove_inline(key) else { return false };
-        let entry = *entry;
         self.entries -= 1;
         Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
         dropped.push(entry.value);
@@ -420,8 +418,7 @@ impl<T> MeshletCache<T> {
         self.bytes += added;
         let serial = self.misses;
         let allocation=Self::allocation(group,charge);
-        if let Some(old) = self.map.insert_inline(key, Box::new(Entry { value, allocation, used: AtomicU64::new(now), serial })) {
-            let old = *old;
+        if let Some(old) = self.map.insert_inline(key, Entry { value, allocation, used: AtomicU64::new(now), serial }) {
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
             dropped.push(old.value);
         } else { self.entries += 1; }
