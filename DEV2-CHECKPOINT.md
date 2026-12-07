@@ -48,3 +48,6 @@ A5 54/54 improved each listed metric. A3 (6 pairs) and A6 (6 pairs): selected-st
 | Dynamic W64 inverse throughput | 23 | 24 | +1 | +4.35% |
 
 A2 conditional code size +53.57/+33.33%, latency +42.00/+18.31% (W32/W64); dynamic code size +17.86/0%, latency +30.00/-5.63%. LDS allocation remains 1024 B in these fixtures despite smaller DXIL reservation. **PR: do not infer A2 performance qualification from WARP correctness or reserve counts; investigate/redesign conditional cost, and demonstrate net gain before promotion.** A3/A6 require representative benefit beyond these neutral final-ISA fixtures. A5 positive but small scoped static gain; no unmeasured FPS claim. All production pins remain PR-owned; Dev #2 compiler-only assignment completed. No new production changes or upstream merge.
+
+## Post-handoff audit
+[DEV2-AUDIT-20261207.md](DEV2-AUDIT-20261207.md) records all six reviews and three independent follow-ups: A3 CI47723077012, A4 CI47723292320, A5 CI47723117735 pending. Dev #2 owns audit CI only; PR-owned pins unchanged.
