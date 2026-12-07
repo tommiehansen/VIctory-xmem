@@ -510,8 +510,8 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 
 /// What the title's queues put in the line.
 enum Job {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue owns the fence until the wait is consumed.
+    Wait(crate::fence::QueuedFence, u64),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
@@ -527,10 +527,10 @@ enum Job {
         Vec<crate::list::Detached>,
         Vec<usize>,
         Vec<usize>,
-        Vec<(usize, u64)>,
+        Vec<(crate::fence::QueuedFence, u64)>,
     ),
     /// A signal of the queue's.
-    Signal(usize, u64),
+    Signal(crate::fence::QueuedFence, u64),
     Map(Box<dyn FnOnce() + Send>),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
@@ -546,7 +546,7 @@ enum Job {
 unsafe impl Send for Job {}
 
 enum Ask {
-    Wait(usize, u64),
+    Wait(crate::fence::QueuedFence, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
 }
@@ -556,7 +556,7 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
+            Job::Wait(fence, value) => Some(Ask::Wait(fence.clone(), *value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
@@ -628,9 +628,9 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => {
-                crate::fence::completed(fence as This) >= value
-                    || crate::host::late_fence_met(fence, value)
+            Ask::Wait(fence, value) => {
+                crate::fence::completed(fence.this()) >= *value
+                    || crate::host::late_fence_met(fence.address(), *value)
             }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
@@ -668,10 +668,10 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value
-                    && !crate::host::late_fence_met(fence, value)
-                    && !signals.iter().any(|&(f, v)| f == fence && v >= value)
+            Job::Wait(fence, value) => {
+                if crate::fence::completed(fence.this()) < *value
+                    && !crate::host::late_fence_met(fence.address(), *value)
+                    && !signals.iter().any(|(f, v)| f.address() == fence.address() && *v >= *value)
                 {
                     return Err(next);
                 }
@@ -689,7 +689,7 @@ impl Work for Job {
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Wait(0, 0));
+        let taken = std::mem::replace(self, Job::Wait(crate::fence::QueuedFence::empty(), 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => {
@@ -766,14 +766,14 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
-                        crate::fence::set(fence as This, value);
+                    if !crate::host::late_signal(fence.address(), value) {
+                        crate::fence::set(fence.this(), value);
                     }
                 }
             }
             Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
-                    crate::fence::set(fence as This, value);
+                if !crate::host::late_signal(fence.address(), value) {
+                    crate::fence::set(fence.this(), value);
                 }
             }
             Job::Map(apply) => apply(),
@@ -989,7 +989,7 @@ pub(super) fn map(
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
-    lane().push_behind(this as usize, false, Job::Signal(fence, value), || {
+    lane().push_behind(this as usize, false, Job::Signal(crate::fence::QueuedFence::new(fence as This), value), || {
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }
@@ -1003,7 +1003,7 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     lane().push_behind(
         this as usize,
         always,
-        Job::Wait(fence as usize, value),
+        Job::Wait(crate::fence::QueuedFence::new(fence), value),
         || {},
     );
 }

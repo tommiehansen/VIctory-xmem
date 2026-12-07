@@ -2800,7 +2800,7 @@ enum Late {
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    Signal(crate::fence::QueuedFence, u64),
 }
 
 struct Line {
@@ -3364,7 +3364,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(crate::fence::QueuedFence::new(fence as crate::object::This), value));
     LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -3386,7 +3386,7 @@ pub(crate) fn late_fence_met(fence: usize, value: u64) -> bool {
     let line = line();
     line.line
         .iter()
-        .any(|item| matches!(item, Late::Signal(f, v) if *f == fence && *v >= value))
+        .any(|item| matches!(item, Late::Signal(f, v) if f.address() == fence && *v >= value))
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
@@ -4265,7 +4265,7 @@ impl Host {
                     relay_spent(5, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.this(), value);
                     relay_spent(5, telling)
                 }
             };
