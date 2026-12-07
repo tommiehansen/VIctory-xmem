@@ -2669,23 +2669,27 @@ impl State {
         let group=original.groups.iter().find(|g|g.slot==slot)?;
         if !group.indexed.is_empty()||!group.uavs.is_empty()||group.max_dword>=256{return None;}
         let Root::Table(table)=*self.roots_ref(true).get(usize::from(slot))? else{return None;};
+        // A warm refusal never publishes a native lease. Let the original
+        // binder perform its own heap and guest memory checks.
+        let key=(table,std::ptr::from_ref(group) as usize,stores,0);
+        if self.scanned.get(&key).is_some_and(|&(epoch,_,_)|epoch==list.epoch()){return None;}
         let heap=self.heap_of(table)?;
         let records=group.max_dword/8+1;
         let bytes=records as usize*32;
         if table%32!=0||heap.samplers()||u64::from(heap.index(table)?)+u64::from(records)>u64::from(heap.count()){return None;}
         if !crate::um::cpu_ask(table,bytes as u64,"record table") &&
             table.checked_sub(u64::from(RECORDS_SPACE)).and_then(|at|at.checked_add(bytes as u64)).is_some_and(|end|end<=REACH){return None;}
-        let key=(table,std::ptr::from_ref(group) as usize,stores,0);
-        if self.scanned.get(&key).is_some_and(|&(epoch,_,_)|epoch==list.epoch()){return None;}
         let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
         let snapshot=capture_mixed_snapshot(table,bytes,&mut storage)?;
-        let mut requests=Vec::new();
-        for binding in &translated.native_bindings {
+        let count=translated.native_bindings.len();
+        if count==0||count>8{return None;}
+        let mut requests=[(0u64,ResourceType::Srv);8];
+        for (request,binding) in requests.iter_mut().zip(&translated.native_bindings) {
             if binding.slot!=slot||binding.root!=RootType::Other(USER_NATIVE_RAW_SRV)||binding.dynamic.is_some()
                 ||binding.word%8!=0||binding.word>group.max_dword{return None;}
-            requests.push((mixed_snapshot_record(snapshot,binding.word)?,binding.kind?));
+            *request=(mixed_snapshot_record(snapshot,binding.word)?,binding.kind?);
         }
-        if requests.is_empty()||requests.len()>8{return None;}
+        let requests=&requests[..count];
         let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind)).collect::<Option<Vec<_>>>()?;
         let keys=crate::records::native_raw_key(&prepared)?;
         let lease=crate::records::native_raw_publish(&prepared)?;
