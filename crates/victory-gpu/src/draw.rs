@@ -2690,9 +2690,33 @@ impl State {
             else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|heap| heap.samplers()) {
-                for u in &group.entries {
-                    self.table_entry(list, u, compute);
+            if let Some(heap) = self.heap_of(table).filter(|heap| heap.samplers()) {
+                #[cfg(test)]
+                let baseline = DR18_SAMPLER_BASELINE.get();
+                #[cfg(not(test))]
+                let baseline = false;
+                // The initial lookup chose the sampler heap. Reuse it only
+                // when every entry remains inside it and cannot enter the
+                // earlier resource heap's range.
+                if !baseline && group.entries.len() > 1
+                    && let Some(last) = table.checked_add(u64::from(group.max_dword) * 4)
+                    && heap.index(last).is_some()
+                    && (self.heaps[0] == 0 || {
+                        let other = crate::descriptor::heap(self.heaps[0] as This);
+                        other.start <= table || other.start > last
+                    })
+                    && let Some(host) = heap.host()
+                {
+                    for u in &group.entries {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        // All entries were bounded by the maximum above.
+                        let index = heap.index(handle).expect("bounded sampler table");
+                        Self::table_entry_at(list, u, host, index, handle);
+                    }
+                } else {
+                    for u in &group.entries {
+                        self.table_entry(list, u, compute);
+                    }
                 }
                 continue;
             }
@@ -5332,6 +5356,16 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        Self::table_entry_at(list, u, host, index, handle);
+    }
+
+    fn table_entry_at(
+        list: &HostList,
+        u: &UsedResource,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+    ) {
         if let Some(view) = host.mirror(index, handle, true) {
             table_readable(list, u.kind, &view, u.slot, u.table_offset_dwords);
             // Up to date by this draw: not the texture pass's to make.
@@ -6159,6 +6193,11 @@ impl<T, const N: usize> std::ops::Deref for Few<T, N> {
             &self.many
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR18_SAMPLER_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn table_readable(list: &HostList, kind: ResourceType, view: &View, slot: u8, word: u32) {
