@@ -540,16 +540,11 @@ pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
 // The one root word still carries the SRV index; its metadata identifies
 // a descriptor with exactly one fixed, whole-access minimum extent.
 const NATIVE_MINIMUM_BASE: u32 = 0x20_0000;
-/// Native heap indices are bounded by the host. This bit carries the
-/// whole-access out-of-bounds result without adding a root word.
-pub const NATIVE_MINIMUM_OOB: u32 = 1 << 31;
-/// All admitted fixed offsets are below this bit. A flagged view is
-/// shorter than its minimum end (at most 4108 bytes).
-pub const NATIVE_MINIMUM_SENTINEL_BIT: u32 = NATIVE_MINIMUM_OOB;
-
-pub fn native_minimum_index(index: u32, len: u32, end: u32) -> Option<u32> {
-    if index & NATIVE_MINIMUM_OOB != 0 { return None; }
-    Some(index | (u32::from(len < end) * NATIVE_MINIMUM_OOB))
+/// The binder selects a typed null raw SRV if the whole access exceeds
+/// the exact immutable descriptor extent.
+#[inline]
+pub fn native_minimum_needs_null(len: u32, end: u32) -> bool {
+    len < end
 }
 
 pub fn native_minimum_kind(end: u32) -> Option<u32> {
@@ -581,9 +576,8 @@ fn native_minimum_kind_roundtrip() {
             (end >= 8 && end <= 4108 && end.is_multiple_of(4)).then_some(end));
     }
     for end in [8,12,16,4108] {
-        assert_eq!(native_minimum_index(17,end,end),Some(17));
-        assert_eq!(native_minimum_index(17,end-1,end),Some(17|NATIVE_MINIMUM_OOB));
-        assert_eq!(native_minimum_index(NATIVE_MINIMUM_OOB,end,end),None);
+        assert!(!native_minimum_needs_null(end,end));
+        assert!(native_minimum_needs_null(end-1,end));
     }
     assert!(native_raw_root(RootType::Other(USER_NATIVE_RAW_SRV)));
     assert!(native_resource_root(RootType::Other(USER_NATIVE_TEXTURE_SRV)));
@@ -4040,20 +4034,14 @@ mod barycentric_tests {
 
 
 #[test]
-fn native_minimum_sentinel_stays_beyond_flagged_extent() {
+fn native_minimum_null_preserves_whole_access() {
     for width in [8u32,12,16] {
         for off in (0..=4108-width).step_by(4) {
             let end=off+width;
             if native_minimum_kind(end).is_none() { continue; }
-            for len in [0,end-1,end,end+4,u32::MAX] {
-                for index in [0,1,17,0x7fff_ffff] {
-                    let packed=native_minimum_index(index,len,end).unwrap();
-                    let at=off|(packed&NATIVE_MINIMUM_SENTINEL_BIT);
-                    assert_eq!(packed & !NATIVE_MINIMUM_OOB,index);
-                    if len<end {
-                        assert!(at>=len && at.checked_add(width).is_some());
-                    } else { assert_eq!(at,off); }
-                }
+            for len in [0,off,off+4,end-1,end,end+4,u32::MAX] {
+                assert_eq!(native_minimum_needs_null(len,end),
+                    off.checked_add(width).is_none_or(|last|last>len));
             }
         }
     }
