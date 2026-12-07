@@ -570,7 +570,7 @@ pub(crate) struct NativeRawKey {
 #[inline]
 fn native_raw_valid(p: &NativeRawPrepared) -> bool {
     read_native_record(p.handle) == Some(p.words)
-        && crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() == Some(&p.view)
+        && crate::descriptor::view_matches(p.words[1], p.words[2], &p.view)
 }
 
 #[inline]
@@ -583,6 +583,19 @@ pub(crate) fn native_raw_key_one(p: &NativeRawPrepared) -> Option<NativeRawKey> 
 pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
     if prepared.is_empty() || prepared.len() > 8 { return None; }
     prepared.iter().map(native_raw_key_one).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn dev2_native_raw_key_legacy(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
+    if prepared.is_empty() || prepared.len() > 8 { return None; }
+    prepared.iter().map(|p| {
+        if read_native_record(p.handle) != Some(p.words)
+            || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view) {
+            return None;
+        }
+        Some(NativeRawKey { handle: p.handle, words: p.words,
+            buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
+    }).collect()
 }
 
 /// Publish a complete table after native_raw_key verified its snapshots.
