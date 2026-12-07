@@ -8,5 +8,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-gpu --lib dr37_recorded_word_overlay -- --nocapture
-      - run: cargo check --locked -p victory --all-targets
+      - name: Run actual diagnostics test, reject zero tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr37_recorded_word_overlay -- --nocapture | Tee-Object -FilePath oracle.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path oracle.txt -Pattern 'test result: ok\. 1 passed; 0 failed' -Quiet)) { throw "diagnostic test did not run" }
+      - run: cargo check --locked -p victory --features diagnostics --all-targets
