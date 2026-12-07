@@ -1,7 +1,7 @@
 name: PR DR34 bound-heap native fill qualification
 on:
   push:
-    branches: ['pr/dr36-native-fill-guest-20261207']
+    branches: ['pr/dr37-fill-exclusive-lease-20261207']
 permissions:
   contents: read
 jobs:
