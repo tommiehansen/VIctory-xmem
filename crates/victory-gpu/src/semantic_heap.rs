@@ -156,10 +156,87 @@ impl std::ops::Deref for CaptureBytes {
 
 // A mapped event is already its payload. Do not initialize a dummy
 // 64-byte CPU snapshot or carry both representations in each queue entry.
+// Cached byte snapshots are revisited by the native 128-byte AVX2
+// scanner. Align the allocation, not the title address or logical range.
+// Every split/shared payload retains the original byte offsets.
+#[repr(C,align(64))]
+#[derive(Clone,Copy)]
+struct SnapshotLine([u8;64]);
+
+#[derive(Clone,Default)]
+struct SnapshotBytes {
+    lines:Vec<std::mem::MaybeUninit<SnapshotLine>>,
+    len:usize,
+}
+
+impl SnapshotBytes {
+    fn new()->Self{Self::default()}
+    fn len(&self)->usize{self.len}
+    fn capacity(&self)->usize{self.lines.capacity()*64}
+    fn is_empty(&self)->bool{self.len==0}
+    fn try_reserve_exact(&mut self,additional:usize)->Result<(),std::collections::TryReserveError>{
+        let need=self.len.saturating_add(additional).div_ceil(64);
+        self.lines.try_reserve_exact(need.saturating_sub(self.lines.len()))
+    }
+
+    // Only the logical byte prefix is initialized; padding is never
+    // exposed, compared, uploaded or counted as a logical write.
+    fn storage_len(&mut self,len:usize){
+        let need=len.div_ceil(64);
+        if need>self.lines.len(){
+            self.lines.reserve_exact(need-self.lines.len());
+        }
+        // SAFETY: MaybeUninit elements need no initialization or drop.
+        // Capacity is sufficient, and callers initialize all new logical
+        // bytes before changing self.len.
+        unsafe{self.lines.set_len(need);}
+    }
+
+    fn resize(&mut self,len:usize,value:u8){
+        self.storage_len(len);
+        if len>self.len{
+            unsafe{self.lines.as_mut_ptr().cast::<u8>().add(self.len).write_bytes(value,len-self.len);}
+        }
+        self.len=len;
+    }
+
+    fn clear(&mut self){self.lines.clear();self.len=0;}
+
+    fn extend_from_slice(&mut self,bytes:&[u8]){
+        let len=self.len.checked_add(bytes.len()).expect("snapshot length");
+        self.storage_len(len);
+        // SAFETY: source cannot alias a mutable snapshot. All appended
+        // bytes fit in the reserved, correctly aligned allocation.
+        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),self.lines.as_mut_ptr().cast::<u8>().add(self.len),bytes.len());}
+        self.len=len;
+    }
+
+    fn as_slice(&self)->&[u8]{
+        // SAFETY: every byte in the logical prefix is initialized.
+        unsafe{std::slice::from_raw_parts(self.lines.as_ptr().cast(),self.len)}
+    }
+
+    #[cfg(test)]
+    fn filled(len:usize,value:u8)->Self{
+        let mut bytes=Self::new();bytes.resize(len,value);bytes
+    }
+}
+
+impl std::ops::Deref for SnapshotBytes{
+    type Target=[u8];
+    fn deref(&self)->&[u8]{self.as_slice()}
+}
+impl std::ops::DerefMut for SnapshotBytes{
+    fn deref_mut(&mut self)->&mut[u8]{
+        // SAFETY: exclusive borrow and initialized logical prefix.
+        unsafe{std::slice::from_raw_parts_mut(self.lines.as_mut_ptr().cast(),self.len)}
+    }
+}
+
 enum Payload {
     Cpu(CaptureBytes),
     // Dense event and comparison cache share a single immutable allocation.
-    Shared{bytes:Arc<Vec<u8>>,from:usize,to:usize,
+    Shared{bytes:Arc<SnapshotBytes>,from:usize,to:usize,
         #[cfg(windows)] reserved:Option<crate::host::send::StagedCapture>},
     #[cfg(windows)]
     Staged(crate::host::send::StagedCapture),
@@ -178,7 +255,7 @@ pub(crate) struct Capture {
 #[cfg(windows)]
 pub(crate) struct ReservedSnapshot{
     staged:crate::host::send::StagedCapture,
-    bytes:Arc<Vec<u8>>,
+    bytes:Arc<SnapshotBytes>,
     from:usize,
     to:usize,
 }
@@ -303,7 +380,7 @@ const DEDUP_ENTRIES:usize=8;
 
 struct LastSent {
     span:Span,
-    bytes:Arc<Vec<u8>>,
+    bytes:Arc<SnapshotBytes>,
     revision:u64,
 }
 
@@ -311,15 +388,15 @@ pub(crate) struct DedupTicket {
     span:Span,
     revision:u64,
     epoch:u64,
-    last:Option<Arc<Vec<u8>>>,
+    last:Option<Arc<SnapshotBytes>>,
     cached_revision:Option<u64>,
-    scratch:Vec<u8>,
+    scratch:SnapshotBytes,
     detached:bool,
 }
 
 pub(crate) struct DedupCapture {
     ticket:DedupTicket,
-    bytes:Vec<u8>,
+    bytes:SnapshotBytes,
     runs:Vec<(usize,usize)>,
     sparse:bool,
     compact:bool,
@@ -427,7 +504,7 @@ impl DedupTicket {
 }
 
 #[cfg(any(windows,test))]
-fn append_compact_run(bytes:&mut Vec<u8>,runs:&mut Vec<(usize,usize)>,last:&[u8],at:usize,page:&[u8])->Option<()>{
+fn append_compact_run(bytes:&mut SnapshotBytes,runs:&mut Vec<(usize,usize)>,last:&[u8],at:usize,page:&[u8])->Option<()>{
     let end=at.checked_add(page.len())?;
     if end>last.len(){return None;}
     let gap=runs.last().and_then(|r|at.checked_sub(r.1)).filter(|&n|n<=64<<10);
@@ -450,7 +527,7 @@ fn append_compact_run(bytes:&mut Vec<u8>,runs:&mut Vec<(usize,usize)>,last:&[u8]
 }
 
 #[cfg(windows)]
-fn compact_native_delta(src:usize,last:&[u8],mut bytes:Vec<u8>)->Option<(Vec<u8>,Vec<(usize,usize)>)>{
+fn compact_native_delta(src:usize,last:&[u8],mut bytes:SnapshotBytes)->Option<(SnapshotBytes,Vec<(usize,usize)>)>{
     bytes.clear();
     let mut runs=Vec::new();
     let mut group=[0u8;64<<10];
@@ -469,8 +546,8 @@ fn compact_native_delta(src:usize,last:&[u8],mut bytes:Vec<u8>)->Option<(Vec<u8>
 }
 
 #[cfg(any(windows,test))]
-fn expand_compact_snapshot(bytes:&[u8],last:&[u8],runs:&[(usize,usize)])->Option<Vec<u8>>{
-    let mut full=Vec::new();
+fn expand_compact_snapshot(bytes:&[u8],last:&[u8],runs:&[(usize,usize)])->Option<SnapshotBytes>{
+    let mut full=SnapshotBytes::new();
     full.try_reserve_exact(last.len()).ok()?;
     let mut offset=0;
     let mut at=0;
@@ -576,7 +653,7 @@ pub(crate) struct Graphics {
     // Up to two reusable allocations within the original aggregate
     // 8 MiB spare limit. Disjoint producer tickets can take separate
     // scratch without allocating/zeroing a multi-megabyte Vec each time.
-    dedup_scratch:[Vec<u8>;2],
+    dedup_scratch:[SnapshotBytes;2],
     #[cfg(windows)]
     staging: Option<crate::host::send::EventStaging>,
     #[cfg(windows)]
@@ -863,8 +940,8 @@ impl Graphics {
         self.last_sent.retain(|entry|!entry.span.overlaps(span));
     }
 
-    fn take_dedup_scratch(&mut self,len:usize)->Vec<u8>{
-        let [a,b]=self.dedup_scratch.each_ref().map(Vec::capacity);
+    fn take_dedup_scratch(&mut self,len:usize)->SnapshotBytes{
+        let [a,b]=self.dedup_scratch.each_ref().map(SnapshotBytes::capacity);
         let index=match (a>=len,b>=len){
             (true,true)=>usize::from(b<a),
             (true,false)=>0,
@@ -874,10 +951,10 @@ impl Graphics {
         std::mem::take(&mut self.dedup_scratch[index])
     }
 
-    fn recycle_dedup_scratch(&mut self,bytes:Vec<u8>){
+    fn recycle_dedup_scratch(&mut self,bytes:SnapshotBytes){
         let size=bytes.capacity();
         if size==0 || size>DEDUP_MAX{return;}
-        let [a,b]=self.dedup_scratch.each_ref().map(Vec::capacity);
+        let [a,b]=self.dedup_scratch.each_ref().map(SnapshotBytes::capacity);
         let small=usize::from(b<a);
         let other=self.dedup_scratch[1-small].capacity();
         if other+size<=DEDUP_MAX{
@@ -887,9 +964,9 @@ impl Graphics {
         }else if size>other{
             // Keep the larger single buffer rather than exceed the
             // original total spare capacity.
-            self.dedup_scratch=[bytes,Vec::new()];
+            self.dedup_scratch=[bytes,SnapshotBytes::new()];
         }
-        debug_assert!(self.dedup_scratch.iter().map(Vec::capacity).sum::<usize>()<=DEDUP_MAX);
+        debug_assert!(self.dedup_scratch.iter().map(SnapshotBytes::capacity).sum::<usize>()<=DEDUP_MAX);
     }
 
     pub(crate) fn dedup_ticket(&mut self,span:Span)->Option<DedupTicket>{
@@ -924,7 +1001,7 @@ impl Graphics {
         let entry=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span
             && Some(entry.revision)==ticket.cached_revision && Arc::ptr_eq(&entry.bytes,&last))
             .expect("current dedup ticket");
-        let marker=Arc::new(Vec::new());
+        let marker=Arc::new(SnapshotBytes::new());
         entry.bytes=marker.clone();
         let bytes=Arc::try_unwrap(last).expect("exclusive detached cache");
         ticket.last=Some(marker);
@@ -1418,7 +1495,7 @@ mod tests {
         let observer=g.dedup_ticket(span).unwrap();
         assert!(g.dedup_requires_full(&capture));
         let capture=capture.into_full().unwrap();
-        assert_eq!(capture.bytes,live);
+        assert_eq!(capture.bytes.as_slice(),live.as_slice());
         assert!(!g.dedup_requires_full(&capture));
         assert!(g.publish_dedup(capture));
         assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
@@ -1461,7 +1538,7 @@ mod tests {
         complete_sparse_runs(&mut bytes,ticket.last.as_ref().unwrap(),&masks,&runs);
         let mut full=bytes.clone();
         complete_sparse_snapshot(&mut full,ticket.last.as_ref().unwrap(),&runs);
-        assert_eq!(full,live);
+        assert_eq!(full.as_slice(),live.as_slice());
         assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs,sparse:true,compact:false}));
         assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
         assert!(observer.last.as_ref().unwrap().iter().all(|&b|b==7));
@@ -1501,11 +1578,11 @@ mod tests {
         let mut out=vec![0u8;n];
         let masks=crate::safecopy::compare_event_sparse(&mut out,live.as_ptr() as usize,&old).unwrap();
         let runs=dedup_mask_runs(&masks,n);
-        let (compact,actual)=compact_native_delta(live.as_ptr() as usize,&old,Vec::new()).unwrap();
+        let (compact,actual)=compact_native_delta(live.as_ptr() as usize,&old,SnapshotBytes::new()).unwrap();
         assert_eq!(actual,runs);
-        assert_eq!(expand_compact_snapshot(&compact,&old,&actual).unwrap(),live);
+        assert_eq!(expand_compact_snapshot(&compact,&old,&actual).unwrap().as_slice(),live.as_slice());
         assert!(compact.capacity()<n);
-        let (unchanged,empty)=compact_native_delta(old.as_ptr() as usize,&old,Vec::new()).unwrap();
+        let (unchanged,empty)=compact_native_delta(old.as_ptr() as usize,&old,SnapshotBytes::new()).unwrap();
         assert!(unchanged.is_empty() && empty.is_empty());
     }
 
@@ -1521,7 +1598,7 @@ mod tests {
         assert!(g.publish_dedup(first));
         let old_cut=Boundary::at(g.revision());
         let mut live=old.clone();
-        let mut bytes=Vec::new();
+        let mut bytes=SnapshotBytes::new();
         let mut runs=Vec::new();
         for page in [15usize,17,34,52,200]{
             let at=page*4096;
@@ -1529,7 +1606,7 @@ mod tests {
             append_compact_run(&mut bytes,&mut runs,&old,at,&live[at..at+4096]).unwrap();
         }
         assert_eq!(runs,[(15*4096,35*4096),(52*4096,53*4096),(200*4096,201*4096)]);
-        assert_eq!(expand_compact_snapshot(&bytes,&old,&runs).unwrap(),live);
+        assert_eq!(expand_compact_snapshot(&bytes,&old,&runs).unwrap().as_slice(),live.as_slice());
         let ticket=g.dedup_ticket(span).unwrap();
         assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs,sparse:true,compact:true}));
         let earlier=g.take_at(&proof,Some(old_cut)).unwrap();
@@ -1594,7 +1671,7 @@ mod tests {
         g.take(&proof).unwrap();
         let mut live=vec![7u8;n];
         // An oversized recycled scratch buffer is charged in full.
-        g.recycle_dedup_scratch(vec![0u8;2*n]);
+        g.recycle_dedup_scratch(SnapshotBytes::filled(2*n,0));
         let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         let cap=first.bytes.capacity();
         assert_eq!(cap,2*n);
@@ -1619,12 +1696,41 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_alignment_preserves_exact_logical_bytes(){
+        assert_eq!(std::mem::size_of::<SnapshotLine>(),64);
+        assert_eq!(std::mem::align_of::<SnapshotLine>(),64);
+        let mut bytes=SnapshotBytes::new();
+        let mut expected=Vec::new();
+        for n in [0,1,63,64,65,127,128,129,4095,4096,4097,65536,17,0,8193]{
+            bytes.try_reserve_exact(n.saturating_sub(bytes.len())).unwrap();
+            bytes.resize(n,0x93);
+            expected.resize(n,0x93);
+            assert_eq!(bytes.as_slice(),expected.as_slice());
+            assert_eq!(bytes.as_ptr() as usize%64,0);
+            assert!(bytes.capacity()>=n && bytes.capacity()%64==0);
+            let extra=[0x71;79];
+            bytes.extend_from_slice(&extra);
+            expected.extend_from_slice(&extra);
+            if n>0{bytes[n-1]=0x27;expected[n-1]=0x27;}
+            let mut clone=bytes.clone();
+            assert_eq!(clone.as_slice(),expected.as_slice());
+            assert_eq!(clone.as_ptr() as usize%64,0);
+            clone[0]^=1;
+            assert_eq!(bytes.as_slice(),expected.as_slice());
+        }
+        bytes.clear();
+        assert!(bytes.is_empty());
+        bytes.extend_from_slice(&[0x42;65]);
+        assert_eq!(bytes.as_slice(),&[0x42;65]);
+    }
+
+    #[test]
     fn dedup_scratch_pool_is_bounded_and_reuses_disjoint_allocations(){
         let mut g=Graphics::default();
         let size=DEDUP_MAX/2;
-        g.recycle_dedup_scratch(vec![0u8;size]);
-        g.recycle_dedup_scratch(vec![1u8;size]);
-        assert_eq!(g.dedup_scratch.iter().map(Vec::capacity).sum::<usize>(),DEDUP_MAX);
+        g.recycle_dedup_scratch(SnapshotBytes::filled(size,0));
+        g.recycle_dedup_scratch(SnapshotBytes::filled(size,1));
+        assert_eq!(g.dedup_scratch.iter().map(SnapshotBytes::capacity).sum::<usize>(),DEDUP_MAX);
         let a=g.take_dedup_scratch(size);
         let b=g.take_dedup_scratch(size);
         assert_eq!(a.capacity(),size);
@@ -1632,8 +1738,8 @@ mod tests {
         assert_ne!(a.as_ptr(),b.as_ptr());
         g.recycle_dedup_scratch(a);
         g.recycle_dedup_scratch(b);
-        g.recycle_dedup_scratch(vec![0u8;DEDUP_MAX]);
-        assert_eq!(g.dedup_scratch.iter().map(Vec::capacity).sum::<usize>(),DEDUP_MAX);
+        g.recycle_dedup_scratch(SnapshotBytes::filled(DEDUP_MAX,0));
+        assert_eq!(g.dedup_scratch.iter().map(SnapshotBytes::capacity).sum::<usize>(),DEDUP_MAX);
         assert_eq!(g.take_dedup_scratch(DEDUP_MAX).capacity(),DEDUP_MAX);
     }
 
