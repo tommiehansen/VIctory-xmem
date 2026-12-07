@@ -2,7 +2,7 @@ name: HWRT unused layout qualification
 on:
   push:
     branches:
-      - hwrt/refit-compact-title-key
+      - hwrt/refit-compact-proven-update-flags
 jobs:
   windows:
     runs-on: windows-latest
