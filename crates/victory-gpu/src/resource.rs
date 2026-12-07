@@ -1133,6 +1133,7 @@ struct PieceMap {
     view:crate::semantic_pieces::native::View,
     stamp:u64,
     depth:u32,
+    _lease:crate::semantic_pieces::native::MapLease,
 }
 
 impl Drop for Backing {
@@ -4179,11 +4180,11 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
             active.depth=depth;
             unsafe{out.write(active.view.system as *mut u8);}
         }else{
-            let Some((snapshot,stamp))=(unsafe{
+            let Some((snapshot,stamp,lease))=(unsafe{
                 crate::semantic_observer::map_piece_snapshot(*address,len,view)
             })else{return E_INVALIDARG;};
             let data=snapshot.system as *mut u8;
-            *state=Some(Box::new(PieceMap{view:snapshot,stamp,depth:1}));
+            *state=Some(Box::new(PieceMap{view:snapshot,stamp,depth:1,_lease:lease}));
             unsafe{out.write(data);}
         }
         return S_OK;
@@ -5166,13 +5167,15 @@ mod tests {
         assert_eq!(create_at_address(null,address+1024,&buffer(256),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut alias),S_OK);
         let mut alias_data=std::ptr::null_mut();
         let alias_read=[0usize,256];
-        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        // Map the narrow alias, write before the larger overlapping Map,
+        // and require GPU landing to preserve the dirty overlap exactly.
         assert_eq!(map(alias,0,alias_read.as_ptr().cast(),&mut alias_data),S_OK);
+        unsafe{alias_data.add(16).write_bytes(0x6e,32);}
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
         assert_eq!(alias_data,unsafe{mapped.add(1024)});
-        unsafe{
-            mapped.add(192).write_bytes(0x5d,32);
-            alias_data.add(16).write_bytes(0x6e,32);
-        }
+        assert_eq!(unsafe{std::slice::from_raw_parts(alias_data.add(16),32)},&[0x6e;32]);
+        assert_eq!(unsafe{std::slice::from_raw_parts(mapped.add(256),8)},&[0xb7;8]);
+        unsafe{mapped.add(192).write_bytes(0x5d,32);}
         let alias_prior=events::piece_view(address+1024,256).unwrap();
         let alias_stamp=alias_prior.binding.read_stamp().unwrap();
         let full_write=[192usize,224];
@@ -5278,6 +5281,7 @@ mod tests {
         println!("DR15_NATIVE_DEFERRED_VALUE_EXACT bytes=8 overlap=4 boundary=1 native_wait=1");
         println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
         println!("DR15_SCOPED_ALIAS_MAP_EXACT bytes=64 generation_advance=1 nested=1");
+        println!("DR15_MAP_OVERLAP_PRESERVED_EXACT dirty=32 uncovered=3840");
     }
 
     #[cfg(all(windows,feature="diagnostics"))]
