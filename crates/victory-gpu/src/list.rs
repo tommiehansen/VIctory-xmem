@@ -2737,6 +2737,42 @@ mod dr20_barrier_lifetime {
     }
 
     #[test]
+    fn dr20_alias_and_twin_owners_survive_unsubmitted_recording() {
+        let host=crate::host::host().expect("WARP host");
+        let a=crate::resource::dr20_test_uav_texture();
+        let b=crate::resource::dr20_test_uav_texture();
+        // D32_FLOAT with depth and unordered-access flags: actual colour twin.
+        let depth=crate::resource::dr20_test_barrier_texture(40,6);
+        let owners=[
+            crate::resource::host_copy(a).expect("alias before"),
+            crate::resource::host_copy(b).expect("alias after"),
+            crate::resource::twin(depth).expect("depth colour twin").colour.clone(),
+        ];
+        let weak=owners.each_ref().map(std::sync::Arc::downgrade);
+        let mut recorded=boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_mut(&mut *recorded).cast();
+        let barriers=[
+            Barrier{kind:1,flags:0,first:a,second:b as u64,last:0},
+            Barrier{kind:2,flags:0,first:depth,second:0,last:0},
+        ];
+        assert_eq!(barrier(this,2,barriers.as_ptr()),0);
+        close(this);
+        drop(owners);
+        for resource in [a,b,depth] {
+            assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
+        }
+        let unrelated=host.new_list().unwrap();
+        unrelated.close();
+        for _ in 0..132 {host.execute(&[&unrelated]);}
+        assert!(weak.iter().all(|w|w.upgrade().is_some()),"exact alias endpoints and twin backing must outlive recording");
+        host.execute(&[host_list(this).unwrap()]);
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        drop(recorded);
+        assert!(weak.iter().all(|w|w.upgrade().is_none()),"no permanent owner after list destruction");
+        println!("DR20_BARRIER_ALIAS_TWIN exact retained and released");
+    }
+
+    #[test]
     fn dr20_barrier_full_record_submit_elapsed() {
         let host=crate::host::host().expect("WARP host");
         let a=crate::resource::dr20_test_uav_texture();
