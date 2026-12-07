@@ -1177,3 +1177,22 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn pr_table_snapshot_shader(used:Vec<victory_shader::UsedResource>,tables:crate::draw::TablePlan)->Arc<Shader>{
+    use victory_shader::{RootType,emit::{HostShader,UserData}};
+    Arc::new(Shader {
+        stage:"compute",hash:"pr-table-snapshot".into(),container:Vec::new(),
+        material_fields:None,ambient:None,probe:None,bake:false,
+        translated:OnceLock::from(Some(Translated{
+            host:HostShader {
+                stage:victory_shader::native::HwStage::Cs,dxil:Vec::new(),
+                user_data:vec![UserData{index:0,slot:0,root:RootType::Table,dword:0}],
+                samplers:Vec::new(),static_samplers:Vec::new(),
+                root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                root_indexed_views:Vec::new(),half_views:Vec::new(),
+            },
+            threads:Some([1,1,1]),used,tables,stores:false,stores_by_address:false,
+        })),
+    })
+}
