@@ -29,3 +29,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXX prior register](2026-12-07/PHASES-8-10-df909889.md) — byte-identical blob `df90988944cd41b7f14a4b38bd0a11b88805b75e`, pin `d5f67a7d4f69ae5dd930f90d4eaf8eec99e64274`; earlier A/A, handoff and regression evidence.
 
 - [HWRT singleton handoff checkpoint](2026-12-07/HWRT-ISSUE-658-ce4e36c0.md) — byte-identical blob `ce4e36c046f6032d8efaa4c35ee773d785f2d1cd`; previous production pins, exact gates and causal analysis.
+
+- [DR XXXI previous register](2026-12-07/PHASES-8-10-cc0d24f4.md) — byte-identical blob `cc0d24f46e764d496f21022a0f0df07621425c97`, pin `5f493406ca1609c2baa4520709867a07e3b2f274`; full previous evidence.
