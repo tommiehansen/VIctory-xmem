@@ -250,6 +250,34 @@ jobs:
           $status = $LASTEXITCODE
           if (Test-Path dr15-dedup-assessment.md) { Get-Content dr15-dedup-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           exit $status
+      - name: Exact production-reservation watched HeapFeed ABBA and BAAB
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dr15-watched-warp | Out-Null
+          $env:DR15_WATCHED_HEAP = '1'
+          $blocks = @('0','1','1','0','1','0','0','1')
+          try {
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+              $log = "dr15-watched-warp/dr15-dedup-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $marker = if ($blocks[$i] -eq '1') { 'enabled=1 asks=48 compared=147456 exact=1' } else { 'enabled=0 asks=0 compared=0 exact=1' }
+              if (-not (Select-String -Path $log -Pattern "DR15_WATCHED_HEAP_ACTIVATION $marker" -Quiet)) { exit 1 }
+            }
+          } finally {
+            Remove-Item Env:DR15_WATCHED_HEAP -ErrorAction SilentlyContinue
+            Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
+          }
+      - name: Assess paired watched HeapFeed regression evidence
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --dedup --logs dr15-watched-warp --require-no-regression --output dr15-watched-warp/assessment.md
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-watched-warp/assessment.md) { Get-Content dr15-watched-warp/assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
       - name: Assess paired replay regression evidence
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -383,6 +411,7 @@ jobs:
             dr15-dedup-*.log
             dr15-dedup-assessment.md
             dr15-watched-*.log
+            dr15-watched-warp/**
             dr15-fence-*.log
             dr15-timing-*.log
             dr15-replay-assessment.md
