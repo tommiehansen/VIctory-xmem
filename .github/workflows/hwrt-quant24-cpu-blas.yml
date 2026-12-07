@@ -2,7 +2,7 @@ name: HWRT exact Quant24 production BLAS
 on:
   push:
     branches:
-      - hwrt/quant24-cpu-blas-oracle
+      - hwrt/quant24-all-vector-blas
 jobs:
   exact:
     runs-on: windows-latest
@@ -15,6 +15,12 @@ jobs:
             split: 1
           - refits: 0
             split: 0
+          - refits: 4
+            split: 1
+          - refits: 4
+            split: 0
+          - refits: 8
+            split: 1
     env:
       VICTORY_D3D12_WARP: "1"
       VICTORY_HW_RT: "1"
