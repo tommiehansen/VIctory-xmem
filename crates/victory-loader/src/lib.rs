@@ -28,6 +28,7 @@ mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+pub mod detour;
 pub mod detail;
 #[cfg(windows)]
 pub mod detour;
@@ -43,6 +44,10 @@ mod profile;
 pub(crate) mod publish;
 pub mod range_allocator;
 pub mod resolution;
+pub mod root_sizes;
+pub mod semantic_events;
+pub mod heap_events;
+pub mod semantic_pager;
 pub mod resolve;
 #[cfg(windows)]
 mod stacks;
