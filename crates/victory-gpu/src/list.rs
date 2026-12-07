@@ -2323,6 +2323,8 @@ pub(crate) struct ValueWait {
     comparison: u32,
     reference: u64,
     wide: bool,
+    #[cfg(windows)]
+    native_lifetime:u64,
 }
 
 impl ValueWait {
@@ -2360,12 +2362,27 @@ impl ValueWait {
         if self.address == 0 {
             return true;
         }
+        #[cfg(windows)]
+        if self.native_lifetime!=0{
+            return crate::semantic_observer::native_wait_value(self.address,bytes,self.native_lifetime,false)
+                .is_some_and(|value|self.holds_for(value));
+        }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
+    }
+
+    // Only the queue worker's readiness check may settle a GPU-owned
+    // native value. Never do so while recording or joining lists.
+    #[cfg(windows)]
+    pub(crate) fn native_met(&self)->Option<bool>{
+        if self.native_lifetime==0{return None;}
+        let bytes=if self.wide{8}else{4};
+        Some(crate::semantic_observer::native_wait_value(self.address,bytes,self.native_lifetime,true)
+            .is_some_and(|value|self.holds_for(value)))
     }
 
     /// Where the value waited for is: address and bytes.
@@ -2400,11 +2417,22 @@ impl ValueWait {
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    #[cfg(windows)]
+    let native_lifetime={
+        let bytes=if wide{8}else{4};
+        if crate::semantic_observer::piece_overlaps(address,bytes){
+            crate::semantic_observer::piece_view(address,bytes)
+                .unwrap_or_else(||crate::host::fail(format_args!("native value wait has no exact placement")))
+                .version.lifetime
+        }else{0}
+    };
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        #[cfg(windows)]
+        native_lifetime,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
