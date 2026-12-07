@@ -213,7 +213,10 @@ fn dr19_dpp_wave64_export() {
         for mode in [0,1] {
             lower::TEST_DPP_EXEC_FIX.set(mode==1);
             lower::TEST_DPP_SOURCE_BIT_HITS.set(0);
+            super::bitcode::TEST_QUAD_IF_CONVERSION_HITS.set(0);
             let shader=lowered(&n,64).unwrap();
+            let converted=super::bitcode::TEST_QUAD_IF_CONVERSION_HITS.get();
+            assert_eq!(converted,u32::from(mode==1 && case<3),"native quad if conversion");
             let hits=lower::TEST_DPP_SOURCE_BIT_HITS.get();
             println!("DR21_DPP_SOURCE_BIT case={case} mode={mode} hits={hits}");
             assert_eq!(hits, u32::from(mode==1 && case<3), "physical Wave64 activation");

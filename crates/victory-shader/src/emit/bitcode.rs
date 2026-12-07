@@ -231,6 +231,11 @@ enum MdDef {
     Node(Vec<Option<Md>>),
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(crate) static TEST_QUAD_IF_CONVERSION_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
@@ -243,6 +248,7 @@ pub(crate) struct Module {
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     shortcuts: Vec<(usize, usize, usize, V)>,
+    quad_if_conversions: Vec<(usize, usize)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -675,6 +681,88 @@ impl Module {
             Some(Term::CondBr(cond, a, b)) if a != b && b == target => Some((cond, false)),
             _ => None,
         }
+    }
+
+    pub(crate) fn mark_quad_if_conversion(&mut self, head: usize, target: usize) {
+        self.quad_if_conversions.push((head, target));
+    }
+
+    /// Convert only a marked native quad's side-effect-free triangle.
+    /// The data shuffle was already evaluated in the all-lane dominator.
+    /// No memory/wave calls, loops, additional predecessors or speculative
+    /// integer division/shift operations are allowed in the moved block.
+    pub(crate) fn finish_quad_if_conversions(&mut self) -> bool {
+        let work = std::mem::take(&mut self.quad_if_conversions);
+        let mut changed = false;
+        for (head, target) in work {
+            let Some(Term::CondBr(cond, yes, no)) = self.blocks[head].term else { continue; };
+            let (join, taken) = if yes == target && no != target { (no, true) }
+                else if no == target && yes != target { (yes, false) }
+                else { continue; };
+            if join == head || target == head
+                || !matches!(self.blocks[target].term, Some(Term::Br(to)) if to == join)
+                || !self.blocks[target].phis.is_empty()
+            { continue; }
+            let preds = |to| self.blocks.iter().enumerate().filter_map(|(i,b)|
+                successors(b.term).contains(&to).then_some(i)).collect::<Vec<_>>();
+            if preds(target) != [head] { continue; }
+            let incoming = preds(join);
+            if incoming.len() != 2 || !incoming.contains(&head) || !incoming.contains(&target) {
+                continue;
+            }
+            if self.blocks[target].body.iter().any(|&i| {
+                let inst = &self.insts[i as usize];
+                !matches!(self.types[inst.ty.0 as usize], TypeDef::Int(_))
+                    || !matches!(inst.op,
+                        Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, ..)
+                        | Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, _)
+                        | Op::Cmp(..) | Op::Select(..) | Op::Extract(..))
+            }) { continue; }
+            let mut merges = Vec::new();
+            for &id in &self.blocks[join].phis {
+                let Op::Phi(values) = &self.insts[id as usize].op else { break; };
+                if values.len() != 2 { break; }
+                let Some(&(body,_)) = values.iter().find(|(_,b)| *b == target) else { break; };
+                let Some(&(other,_)) = values.iter().find(|(_,b)| *b == head) else { break; };
+                if !matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Int(_)) { break; }
+                merges.push((id,body,other));
+            }
+            if merges.len() != self.blocks[join].phis.len() { continue; }
+            let body = std::mem::take(&mut self.blocks[target].body);
+            self.blocks[head].body.extend(body);
+            let on = if taken { cond } else {
+                let one = self.bool(true);
+                self.bin(head, Bin::Xor, cond, one)
+            };
+            for (id, body, other) in merges {
+                let mut selected = body;
+                let mut active = on;
+                // Two predicates choosing the identical old value can use
+                // one conditional result, rather than a nested phi/select.
+                if let V::Inst(i) = body {
+                    if let Op::Select(test, yes, no) = self.insts[i as usize].op {
+                        if no == other {
+                            active = self.bin(head, Bin::And, on, test);
+                            selected = yes;
+                        } else if yes == other {
+                            let one = self.bool(true);
+                            let not = self.bin(head, Bin::Xor, test, one);
+                            active = self.bin(head, Bin::And, on, not);
+                            selected = no;
+                        }
+                    }
+                }
+                self.insts[id as usize].op = Op::Select(active, selected, other);
+                self.blocks[head].body.push(id);
+            }
+            self.blocks[join].phis.clear();
+            self.blocks[head].term = Some(Term::Br(join));
+            self.blocks[target].term = None;
+            changed = true;
+            #[cfg(all(test, windows))]
+            TEST_QUAD_IF_CONVERSION_HITS.set(TEST_QUAD_IF_CONVERSION_HITS.get() + 1);
+        }
+        changed
     }
 
     pub fn terminate(&mut self, block: usize, t: Term) {

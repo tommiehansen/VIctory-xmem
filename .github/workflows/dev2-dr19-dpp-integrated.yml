@@ -1,7 +1,7 @@
-name: Dev2 DR21 native64 branch predicate quad
+name: Dev2 DR22 native64 quad side-effect-free if conversion
 on:
   push:
-    branches: ['dev2/dr21-native64-branch-predicate-20261207']
+    branches: ['dev2/dr22-native64-quad-if-conversion-20261207']
   workflow_dispatch:
 permissions:
   contents: read

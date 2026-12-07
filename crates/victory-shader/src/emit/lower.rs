@@ -7117,6 +7117,7 @@ impl<'a> Lower<'a> {
             (read, Some(valid))
         };
         self.cur = c;
+        self.s.m.mark_quad_if_conversion(entry, target);
         #[cfg(all(test, windows))]
         TEST_DPP_SOURCE_BIT_HITS.set(TEST_DPP_SOURCE_BIT_HITS.get() + 1);
         Some(result)
