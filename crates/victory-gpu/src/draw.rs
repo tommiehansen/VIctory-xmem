@@ -5871,7 +5871,11 @@ impl State {
             None => None,
         };
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
+            .then(|| {
+                if crate::indirect::batch::single_lookup_enabled(){
+                    host_signature_borrowed(kind,stride)
+                }else{host_signature(kind,stride).map(std::borrow::Cow::Owned)}
+            })
             .flatten()
         else {
             why("no host signature");
@@ -6063,7 +6067,7 @@ impl State {
         );
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature.as_ref(),
                 max,
                 &bounded,
                 at,
@@ -6144,10 +6148,10 @@ mod thread_tests {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+fn common_host_signature_slot(kind:u32,stride:u32)->Option<&'static std::sync::OnceLock<ID3D12CommandSignature>>{
     static COMMON: [std::sync::OnceLock<ID3D12CommandSignature>; 6] =
         [const { std::sync::OnceLock::new() }; 6];
-    let slot = match (kind, stride) {
+    match (kind, stride) {
         (0, 16) => COMMON.first(),
         (1, 20) => COMMON.get(1),
         (2, 12) => COMMON.get(2),
@@ -6155,7 +6159,21 @@ pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSign
         (0, 32) => COMMON.get(4),
         (1, 32) => COMMON.get(5),
         _ => None,
-    };
+    }
+}
+
+// Common rootless signatures are process-owned; borrowing avoids one COM
+// AddRef/Release per execution. Uncommon signatures retain the original API.
+fn host_signature_borrowed(kind:u32,stride:u32)->Option<std::borrow::Cow<'static,ID3D12CommandSignature>>{
+    if let Some(slot)=common_host_signature_slot(kind,stride){
+        if slot.get().is_none(){drop(host_signature(kind,stride)?);}
+        return slot.get().map(std::borrow::Cow::Borrowed);
+    }
+    host_signature(kind,stride).map(std::borrow::Cow::Owned)
+}
+
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    let slot=common_host_signature_slot(kind,stride);
     if let Some(signature) = slot.and_then(|s| s.get()) {
         return Some(signature.clone());
     }
@@ -6827,6 +6845,11 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 assert!(state.execute_indirect(&list,(0,16,1),address,None));
                 let started=std::time::Instant::now();
                 if single_lookup{
+                    use windows::core::Interface;
+                    let original=host_signature(0,16).unwrap();
+                    let borrowed=host_signature_borrowed(0,16).unwrap();
+                    assert!(matches!(&borrowed,std::borrow::Cow::Borrowed(_)));
+                    assert_eq!(original.as_raw(),borrowed.as_ref().as_raw());
                     assert_eq!(state.batch.as_ref().unwrap().table.single_lookup,candidate);
                     assert_eq!(list.used(usize::MAX-0x77),!candidate,
                         "the unused window marker is not touched by a successful batch");
