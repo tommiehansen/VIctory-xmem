@@ -2865,6 +2865,52 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn dr52_guest_binary_descriptor_pressure_retirement() {
+        if !crate::query::guest::enabled() {return;}
+        let host=crate::host::host().expect("WARP host");
+        let heap=crate::descriptor::canon_heap(4).expect("canonical view heap");
+        let views=heap.host().expect("host view heap");
+        let free=views.dr52_free_dynamic();
+        assert!(free>=64);
+        let bulk=views.dynamic(free-64).unwrap();
+        let query=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(64);
+        let list=dr46_direct_guest_list();
+        with_state(list,|_,state| {
+            assert!(state.dr52_hold_dynamic(heap,64).is_some());
+        });
+        assert_eq!(views.dr52_free_dynamic(),0);
+        query_begin(list,query,1,0);query_end(list,query,1,0);
+        resolve_queries(list,query,1,0,1,buffer,0);
+        assert_eq!(close(list),S_OK);
+        let (detached,order)=detach(&[list]);
+        let Detached::Shared {owner,..}=&detached[0] else {panic!("missing replay lease");};
+        let active=std::sync::Arc::downgrade(owner);
+        let body=std::sync::Arc::downgrade(&owner.body);
+        host.execute_late(detached,order);
+        crate::host::settle_for_fence();
+        assert_eq!(views.dynamic(1),None);
+        assert_eq!(active.strong_count(),1);
+        // Replay with the same body: descriptors cannot be overwritten.
+        let (detached,order)=detach(&[list]);
+        host.execute_late(detached,order);
+        crate::host::settle_for_fence();
+        assert_eq!(views.dr52_free_dynamic(),0);
+        assert_eq!(list_release(list),0);
+        assert!(active.upgrade().is_none());
+        assert!(body.upgrade().is_some(),"GPU safety lag lost");
+        assert_eq!(views.dr52_free_dynamic(),64);
+        let returned=views.dynamic(64).unwrap();
+        views.release(returned,64);
+        views.release(bulk,free-64);
+        assert_eq!(views.dr52_free_dynamic(),free);
+        crate::host::dr52_wait_query_retirement(buffer);
+        for o in [query,buffer] {assert_eq!(slot::<extern "system" fn(This)->u32>(o,0x10)(o),0);}
+        println!("DR52_DESCRIPTOR_PRESSURE exhausted heap, active replay and final slot reuse exact");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn dr51_guest_binary_split_owner_lifecycle() {
         if !crate::query::guest::enabled() {return;}
         let heap=crate::query::guest::test_heap(4);
