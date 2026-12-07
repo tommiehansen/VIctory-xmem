@@ -69,7 +69,8 @@ impl At {
 
 // Reference gbuf_create_resource. Native aliases may have a static CPU
 // lock offset within their existing placement. New originals with special
-// offsets and dynamic format-44 subresource locks retain the legacy path.
+// offsets retain the legacy path. Format-44 aliases instead validate
+// each byte offset against their original native placement.
 pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
     if buf==0 || init==0{return original(buf,init,c,d);}
     let a=at();
@@ -83,15 +84,20 @@ pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
         let Some(size)=get::<u32>(object+8).checked_mul(u32::from(get::<u16>(object+0xc)&0xfff))else{return fallback();};
         let kind=flags&0x1f80;
         let offset=if flags&0x2040!=0{get::<u32>(object+0x14) as usize}else{0};
-        if size==0 || memory==0 || matches!(kind,0x980|0x1600) ||
-            (!native_alias && flags&0x2040!=0) || (bind&3!=0 && !size.is_multiple_of(16))
+        if size==0 || memory==0 || kind==0x980 ||
+            (!native_alias && (flags&0x2040!=0 || kind==0x1600)) || (bind&3!=0 && !size.is_multiple_of(16))
             // Constant records retain the title's 16-byte size. The
             // native allocation owns its separately zeroed 256-byte tail.
             || (bind&4!=0 && (!size.is_multiple_of(16) || (native_alias && !memory.is_multiple_of(256)))){
             return fallback();
         }
         let (gpu,system)=if native_alias{
-            let Some(system)=victory_gpu::semantic_observer::prepare_piece_alias_offset(object,memory,size as usize,offset)else{return 0;};
+            let system=if kind==0x1600{
+                victory_gpu::semantic_observer::prepare_piece_alias_dynamic(object,memory,size as usize)
+            }else{
+                victory_gpu::semantic_observer::prepare_piece_alias_offset(object,memory,size as usize,offset)
+            };
+            let Some(system)=system else{return 0;};
             (memory,system as u64)
         }else{
             // Exact initialized streamed originals can use DEFAULT
@@ -161,8 +167,13 @@ pub fn lock(original:Four,record:u64,b:u64,c:u64,d:u64)->u64{
         if !victory_gpu::semantic_observer::holds_piece(gpu,1){return original(record,b,c,d);}
         let mode=get::<u8>(record as usize+0x3c);
         let flags=get::<u16>(resource+0x10);
-        if flags&0x1f80==0x1600 || !matches!(mode,1..=5){return 0;}
-        let offset=if flags&0x2040!=0{u64::from(get::<u32>(resource+0x14))}else{0};
+        if !matches!(mode,1..=5){return 0;}
+        // GPL-3.0-or-later: pinned LARP lock_resource format-44 path.
+        let offset=if flags&0x1f80==0x1600{
+            u64::from(get::<u32>(record as usize+0x38))
+        }else if flags&0x2040!=0{
+            u64::from(get::<u32>(resource+0x14))
+        }else{0};
         let Some(bytes)=get::<u32>(resource+8).checked_mul(u32::from(get::<u16>(resource+0xc)&0xfff))else{return 0;};
         let Some(address)=victory_gpu::semantic_observer::piece_alias_source(resource,bytes as usize)else{return 0;};
         if address!=gpu || bytes==0{return 0;}

@@ -118,7 +118,13 @@ fn created(registry: &mut Registry, object: usize, resource: Resource, before: C
         // resource/view. The wrapper must not allocate a second lifetime.
         assert!(!aliased && registry.version(object)==Some(version) && registry.current(version)
             && registry.object_span(object)==Some(span) && Span::new(resource.memory,resource.len)==Some(span)
-            && resource.memory.checked_add(resource.lock_offset).and_then(|at|Span::new(at,resource.len))==registry.object_lock_span(object),
+            && if resource.mem_flags&0x1f80==0x1600{
+                registry.object_dynamic_lock(object) &&
+                    registry.object_lock_span(object).is_some_and(|s|s.start()==span.start() && s.contains(span))
+            }else{
+                !registry.object_dynamic_lock(object) &&
+                    resource.memory.checked_add(resource.lock_offset).and_then(|at|Span::new(at,resource.len))==registry.object_lock_span(object)
+            },
             "streamed creation identity changed");
         return;
     }
@@ -591,10 +597,23 @@ pub fn prepare_piece_alias(object:usize,address:u64,len:usize)->Option<usize>{
 
 #[cfg(windows)]
 pub fn prepare_piece_alias_offset(object:usize,address:u64,len:usize,offset:usize)->Option<usize>{
+    prepare_piece_alias_range(object,address,len,Some(offset))
+}
+
+#[cfg(windows)]
+pub fn prepare_piece_alias_dynamic(object:usize,address:u64,len:usize)->Option<usize>{
+    prepare_piece_alias_range(object,address,len,None)
+}
+
+#[cfg(windows)]
+fn prepare_piece_alias_range(object:usize,address:u64,len:usize,offset:Option<usize>)->Option<usize>{
     if !pieces_open(){return None;}
     if !CREATING.with(|s|s.borrow().last().is_some_and(|c|c.object==object && !c.ring && c.streamed.is_none())){return None;}
     let mut attached=None;
-    with_registry(|r|attached=r.attach_piece_alias_offset(object,address,len,offset));
+    with_registry(|r|attached=match offset{
+        Some(offset)=>r.attach_piece_alias_offset(object,address,len,offset),
+        None=>r.attach_piece_alias_dynamic(object,address,len),
+    });
     let (version,span)=attached?;
     CREATING.with(|s|s.borrow_mut().last_mut().expect("alias creation").streamed=Some((version,span)));
     Some(span.start())
@@ -1299,7 +1318,23 @@ fn dr15_multi_piece_fill_warp_exact(){
     unsafe{locked(record);}
     system[1536..1792].fill(0x5d);
     unsafe{unlocking(record);}
-    with_registry(|r|r.release(3));
+    with_registry(|r|{
+        r.release(3);
+        assert!(r.attach_piece_alias_dynamic(4,a+1024,256).is_some());
+    });
+    let mut lock=[0u8;0x40];
+    let record=lock.as_mut_ptr() as usize;
+    assert!(unsafe{prepare_piece_lock(record,4,a+3841,256,2)}.is_none());
+    let data=unsafe{prepare_piece_lock(record,4,a+3840,256,2)}.unwrap();
+    assert_eq!(data,base+3840);
+    lock[..8].copy_from_slice(&(data as u64).to_le_bytes());
+    lock[0x18..0x1c].copy_from_slice(&256u32.to_le_bytes());
+    lock[0x30..0x38].copy_from_slice(&4u64.to_le_bytes());
+    lock[0x3c]=2;
+    unsafe{locked(record);}
+    system[3840..4096].fill(0xd3);
+    unsafe{unlocking(record);}
+    with_registry(|r|r.release(4));
     let new_a=piece_view(a,4096).unwrap();
     assert!(new_a.same_view(&old_a));
     let expected=system.clone();

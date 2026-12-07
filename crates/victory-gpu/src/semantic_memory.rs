@@ -79,6 +79,7 @@ struct ObjectRef{
     span:Span,
     // CPU locks can name an offset within the same retained allocation.
     lock_span:Span,
+    dynamic_lock:bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +128,17 @@ impl Registry {
 
     pub(crate) fn object_lock_span(&self,object:usize)->Option<Span>{
         Some(self.by_object.get(&object)?.lock_span)
+    }
+
+    pub(crate) fn object_dynamic_lock(&self,object:usize)->bool{
+        self.by_object.get(&object).is_some_and(|o|o.dynamic_lock)
+    }
+
+    fn accepts_object_lock(&self,object:usize,span:Span,mode:u8)->bool{
+        let Some(o)=self.by_object.get(&object)else{return false;};
+        if !o.lock_span.contains(span){return false;}
+        if o.dynamic_lock{return span.len()==o.span.len();}
+        !matches!(mode,4|5) || o.lock_span==span
     }
 
     pub fn version(&self, object: usize) -> Option<Version> {
@@ -243,7 +255,7 @@ impl Registry {
             #[cfg(windows)]
             storage_write:false,
         });
-        self.by_object.insert(object,ObjectRef{key,span,lock_span:span});
+        self.by_object.insert(object,ObjectRef{key,span,lock_span:span,dynamic_lock:false});
         Some(version)
     }
 
@@ -273,9 +285,14 @@ impl Registry {
 
     #[cfg(any(windows,test))]
     fn attach_alias_owner_with_lock(&mut self,object:usize,version:Version,span:Span,lock_span:Span)->bool{
+        self.attach_alias_owner_with_range(object,version,span,lock_span,false)
+    }
+
+    #[cfg(any(windows,test))]
+    fn attach_alias_owner_with_range(&mut self,object:usize,version:Version,span:Span,lock_span:Span,dynamic_lock:bool)->bool{
         if object==0 || self.lock_tracking_lost || self.by_object.contains_key(&object) ||
             !self.current(version) || !version.span.contains(span) || !version.span.contains(lock_span) ||
-            span.len()!=lock_span.len() ||
+            (if dynamic_lock{lock_span.start()!=span.start() || lock_span.len()<span.len()}else{span.len()!=lock_span.len()}) ||
             !matches!(version.owner,Ownership::Immutable|Ownership::GpuMutable) ||
             self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span) || s.overlaps(lock_span))){return false;}
         let key=(version.span.start,version.lifetime);
@@ -285,7 +302,7 @@ impl Registry {
         if a.storage_write{return false;}
         let Some(owners)=a.owners.checked_add(1)else{return false;};
         a.owners=owners;
-        self.by_object.insert(object,ObjectRef{key,span,lock_span});
+        self.by_object.insert(object,ObjectRef{key,span,lock_span,dynamic_lock});
         true
     }
 
@@ -359,7 +376,7 @@ impl Registry {
         let preserve=self.pieces.as_ref().is_some_and(|book|book.existing_default(a.version).is_some());
         #[cfg(not(windows))]
         let preserve=false;
-        let exact=if preserve{self.object_lock_span(object).is_some_and(|own|own.contains(span))}else{a.version.span==span};
+        let exact=if preserve{self.accepts_object_lock(object,span,mode)}else{a.version.span==span};
         if !a.eligible || !(mode==2 || (preserve && matches!(mode,3..=5))) || !exact
             || a.open_writes!=0 || !self.overlapping_keys(span).eq(std::iter::once(key)) {
             self.invalidate(span);
@@ -426,8 +443,7 @@ impl Registry {
         if lock==0 || !matches!(mode,1..=5) || self.lock_tracking_lost ||
             self.locks.contains_key(&lock) || self.locks.len()>=65_536 ||
             !self.piece_readback_allowed(version) || self.version(object)!=Some(version) ||
-            !self.object_lock_span(object).is_some_and(|s|s.contains(span)){return false;}
-        if matches!(mode,4|5) && self.object_lock_span(object)!=Some(span){return false;}
+            !self.accepts_object_lock(object,span,mode){return false;}
         let Some(key)=self.key(object)else{return false;};
         if !self.overlapping_keys(span).eq(std::iter::once(key)) ||
             !self.pieces.as_ref().is_some_and(|b|b.existing_default(version).is_some()){return false;}
@@ -548,6 +564,19 @@ impl Registry {
         let span=Span::new(view.system,len)?;
         let lock_span=Span::new(view.system.checked_add(offset)?,len)?;
         self.attach_alias_owner_with_lock(object,version,span,lock_span).then_some((version,span))
+    }
+
+    // Reference format-44 uses a byte offset from the lock record,
+    // not the static header offset. Bound every future lock to the
+    // tail of the same original native allocation.
+    #[cfg(windows)]
+    pub(crate) fn attach_piece_alias_dynamic(&mut self,object:usize,address:u64,len:usize)->Option<(Version,Span)>{
+        let book=self.pieces.as_ref()?;
+        let version=book.writer_version(self,address,len)?;
+        let view=book.view(self,address,len)?;
+        let span=Span::new(view.system,len)?;
+        let allowed=Span::new(view.system,version.span.end().checked_sub(view.system)?)?;
+        self.attach_alias_owner_with_range(object,version,span,allowed,true).then_some((version,span))
     }
 
     #[cfg(windows)]
@@ -1144,6 +1173,23 @@ mod explicit_alias_tests{
         r.release(2);
         assert!(!r.current(old));
     }
+    #[test]
+    fn dynamic_offset_alias_checks_each_lock_against_parent(){
+        let mut r=Registry::default();
+        let whole=Span::new(0x10000,4096).unwrap();
+        let old=r.allocate(1,whole,true,true).unwrap();
+        let logical=Span::new(0x10100,256).unwrap();
+        let tail=Span::new(0x10100,3840).unwrap();
+        assert!(r.attach_alias_owner_with_range(2,old,logical,tail,true));
+        assert!(r.object_dynamic_lock(2));
+        for mode in 1..=5{
+            assert!(r.accepts_object_lock(2,Span::new(0x10f00,256).unwrap(),mode));
+            assert!(!r.accepts_object_lock(2,Span::new(0x10f01,256).unwrap(),mode));
+            assert!(!r.accepts_object_lock(2,Span::new(0x100ff,256).unwrap(),mode));
+            assert!(!r.accepts_object_lock(2,Span::new(0x10100,128).unwrap(),mode));
+        }
+    }
+
     #[test]
     fn unknown_overlap_revokes_the_whole_alias_group(){
         let mut r=Registry::default();
