@@ -2663,7 +2663,18 @@ impl<'a> Lower<'a> {
                 half: false,
             });
         }
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // Ignore the traversal instructions eliminated by native ray queries.
+        let rq_ref = &rq;
+        let insts = || {
+            p.blocks.iter().enumerate().flat_map(move |(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(i, _)| !rq_ref.is_eliminated(b, i))
+                    .map(|(_, inst)| inst)
+            })
+        };
+        let lane_constant_masks = |p: &Program, st: &Structured| !rq_ref.is_active() && lane_constant_masks(p, st);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -2689,7 +2700,13 @@ impl<'a> Lower<'a> {
         let mut maybe_partial_wave = false;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // The traversal's eliminated stack needs no LDS allocation.
+            let live_lds = !rq_ref.is_active()
+                || insts().any(|i| {
+                    matches!(i.fields, Fields::Ds { .. })
+                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                });
+            s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
             s.title_lds_dwords = s.lds_dwords;
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
@@ -3727,9 +3744,13 @@ impl<'a> Lower<'a> {
         self.shadow_exits = exits;
         // Loop headers count iterations (`LOOP_LIMIT`), except statically
         // counted loops (`super::counted`) and bounded shadow-mask loops:
-        // they end by what the code states.
+        // they end by what the code states. Lifted ray-query loops and their
+        // skipped blocks do not get counters here either.
         let mut counted = None;
         for &b in &order {
+            if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
+                continue;
+            }
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
             let header = p.blocks[b].preds.iter().any(|&q| back(q))
                 && !(exits && shadow_mask::bounded_loop(p.blocks[b].offset, self.iteration_limit()))
