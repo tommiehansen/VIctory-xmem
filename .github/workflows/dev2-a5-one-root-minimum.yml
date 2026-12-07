@@ -1,7 +1,7 @@
-name: Dev2 A5 exact borrowed view validation
+name: Dev2 A5 singleton direct publication
 on:
   push:
-    branches: ['dev2/audit-a5-exact-view-match-20261207']
+    branches: ['dev2/audit-a5-singleton-direct-20261207']
 permissions:
   contents: read
 jobs:
