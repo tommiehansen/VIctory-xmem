@@ -12777,7 +12777,9 @@ mod tests {
             let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
             let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
             for full_build in [false, true] {
-                for block in 0..8 {
+                // Full-build arms use identical normalization; measure their control variation separately.
+                let blocks = if full_build && n == 256 { 24 } else { 8 };
+                for block in 0..blocks {
                     let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
                     let times = order.map(|arm| {
                         let start = Instant::now();
