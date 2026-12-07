@@ -504,6 +504,29 @@ pub(crate) fn native_wait_value(address:u64,len:usize,lifetime:u64,synchronous:b
     }).flatten()
 }
 
+// Keep only the last fence-ordered scalar observation on this worker.
+// No resource lease or independent ownership map is introduced. Every
+// reuse requires the live registry version and the same writer stamp.
+#[cfg(windows)]
+#[derive(Clone,Copy)]
+struct WaitObservation{
+    version:Version,
+    address:u64,
+    len:usize,
+    stamp:u64,
+    value:u64,
+}
+
+#[cfg(windows)]
+thread_local!{
+    static WAIT_OBSERVATION:Cell<Option<WaitObservation>>=const{Cell::new(None)};
+    #[cfg(test)]
+    static WAIT_READBACKS:Cell<u64>=const{Cell::new(0)};
+}
+
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) fn test_wait_readbacks()->u64{WAIT_READBACKS.get()}
+
 // Queue readiness observes the already submitted GPU contents, not a
 // future writer merely recorded on another list. Unlike Map, this
 // readback never updates the system snapshot or grants CPU ownership.
@@ -513,17 +536,25 @@ pub(crate) fn native_wait_value(address:u64,len:usize,lifetime:u64,synchronous:b
 pub(crate) fn native_queue_wait_value(address:u64,len:usize,lifetime:u64)->Option<u64>{
     if !matches!(len,4|8) || lifetime==0{return None;}
     if let Some(value)=native_wait_value(address,len,lifetime,false){return Some(value);}
-    let view=read_registry(|r|{
+    let (view,stamp,cached)=read_registry(|r|{
         let v=r.piece_view(address,len)?;
-        (v.version.lifetime==lifetime && v.gpu_owned && !v.read_only &&
-            r.piece_readback_allowed(v.version)).then_some(v)
+        if v.version.lifetime!=lifetime || !v.gpu_owned || v.read_only ||
+            !r.piece_readback_allowed(v.version){return None;}
+        let stamp=v.binding.read_stamp();
+        let cached=stamp.and_then(|stamp|WAIT_OBSERVATION.get().filter(|old|
+            old.version==v.version && old.address==address && old.len==len && old.stamp==stamp))
+            .map(|old|old.value);
+        Some((v,stamp,cached))
     }).flatten()?;
+    if let Some(value)=cached{return Some(value);}
     let host=crate::host::host()?;
     let back=host.read_back_buffer(len as u64)?;
     let list=host.new_list().ok()?;
     view.binding.retain(&list);list.keep(&back);
     unsafe{list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset,len as u64);}
     list.close();host.execute(&[&list]);
+    #[cfg(test)]
+    WAIT_READBACKS.set(WAIT_READBACKS.get()+1);
     if unsafe{host.device.GetDeviceRemovedReason()}.is_err(){return None;}
     let mut mapped=std::ptr::null_mut();
     unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}
@@ -535,8 +566,16 @@ pub(crate) fn native_queue_wait_value(address:u64,len:usize,lifetime:u64)->Optio
     }
     read_registry(|r|{
         let current=r.piece_view(address,len)?;
-        (current.same_view(&view) && current.version==view.version &&
-            r.piece_readback_allowed(current.version)).then(||u64::from_le_bytes(raw))
+        if !current.same_view(&view) || current.version!=view.version ||
+            !r.piece_readback_allowed(current.version){return None;}
+        let value=u64::from_le_bytes(raw);
+        // Pending writers can submit without changing the generation.
+        // Never memoize their prior contents; a closed-list replay also
+        // advances the writer stamp on every actual submission.
+        if let Some(stamp)=stamp.filter(|&stamp|current.binding.read_stamp()==Some(stamp)){
+            WAIT_OBSERVATION.set(Some(WaitObservation{version:current.version,address,len,stamp,value}));
+        }
+        Some(value)
     }).flatten()
 }
 
