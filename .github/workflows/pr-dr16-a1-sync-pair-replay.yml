@@ -1,7 +1,7 @@
 name: PR A1 original fallback replay regression repair
 on:
   push:
-    branches: ['prc/dr16-a1-sync-pair-replay-20261207']
+    branches: ['prc/dr16-a1-sync-dispatch-20261207']
 permissions:
   contents: read
 jobs:
