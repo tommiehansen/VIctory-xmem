@@ -70,6 +70,8 @@ pub(crate) enum Role {
     /// Clamps named reflection resolves (`VICTORY_AMBIENT_REFLECT_IN`, e.g.
     /// `CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` for indoor glasses/eyes).
     ReflectedIn,
+    /// Checkerboard resolves write the diffuse UAV at a different slot.
+    ResolveCheckerboard,
 }
 
 fn reflect_in() -> &'static [String] {
@@ -115,6 +117,13 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Miss)
     } else if variant(b"CS_ResolveScreenSpace_") {
         Some(Role::ScreenHits)
+    } else if variant(b"CS_ScreenProbes_TemporalResolve_CB_")
+        || variant(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_")
+    {
+        Some(Role::ResolveCheckerboard)
+    } else if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        // An unknown checkerboard variant must not write the ordinary UAV.
+        None
     } else if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
@@ -139,9 +148,15 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 
-// Keep the original selection in the baseline oracle.
-pub(crate) fn resolve_light_at(_role: Role) -> (u8, u32) {
-    LIGHT
+// Checkerboard binding reported by ReVIctory b1d65e8 and VIctoryART b011483.
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
+
+pub(crate) fn resolve_light_at(role: Role) -> (u8, u32) {
+    if role == Role::ResolveCheckerboard { LIGHT_CB } else { LIGHT }
+}
+
+pub(crate) fn is_resolve(role: Role) -> bool {
+    matches!(role, Role::Resolve | Role::ResolveCheckerboard)
 }
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
@@ -984,7 +999,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        let bit = 1 << role as u32;
+        let metric_role = if is_resolve(role) { Role::Resolve } else { role };
+        let bit = 1 << metric_role as u32;
         if *said & bit == 0 {
             *said |= bit;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
@@ -1063,7 +1079,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 views.size[1].div_ceil(8),
                 1,
             ),
-            Role::Resolve => {
+            Role::Resolve | Role::ResolveCheckerboard => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
@@ -1176,6 +1192,9 @@ mod tests {
         );
         assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped"), Some(Role::ResolveCheckerboard));
+        assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_a1c765aa_Wrapped"), Some(Role::ResolveCheckerboard));
+        assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_unknown"), None);
     }
 
 

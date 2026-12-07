@@ -4632,7 +4632,7 @@ impl State {
             );
         }
         let at = match role {
-            Role::Resolve => crate::ambient::resolve_light_at(role),
+            Role::Resolve | Role::ResolveCheckerboard => crate::ambient::resolve_light_at(role),
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Alpha => ALPHA,
@@ -4640,8 +4640,15 @@ impl State {
             Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
             _ => unreachable!(),
         };
-        let image = self.table_view(t, ResourceType::Uav, at);
-        let depth = if role == Role::Resolve {
+        let checkerboard = role == Role::ResolveCheckerboard;
+        let image = if checkerboard {
+            self.checkerboard_view(t, ResourceType::Uav, at)
+        } else {
+            self.table_view(t, ResourceType::Uav, at)
+        };
+        let depth = if checkerboard {
+            self.checkerboard_view(t, ResourceType::Srv, DEPTH)
+        } else if crate::ambient::is_resolve(role) {
             self.table_view(t, ResourceType::Srv, DEPTH)
         } else {
             image
@@ -4650,13 +4657,18 @@ impl State {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
-        let format = if matches!(role, Role::Resolve | Role::Reflected) {
+        let format = if crate::ambient::is_resolve(role) || role == Role::Reflected {
             42
         } else {
             26
         };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format
+            || (checkerboard && (of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || of.DepthOrArraySize != 1 || seen.DepthOrArraySize != 1
+                || of.SampleDesc.Count != 1 || seen.SampleDesc.Count != 1
+                || image.ptr == depth.ptr))
             || (seen.Width, seen.Height) != (of.Width, of.Height)
             || volume != matches!(role, Role::Air | Role::Alpha)
         {
@@ -4775,6 +4787,38 @@ impl State {
     /// (root parameter, dwords into the table): its texture's or buffer's
     /// description and its place in the bound view heap. Tables made afresh
     /// for the draw are found where they were made (`ambient_tables`).
+    /// Checkerboard admission requires the declared table entry, exact view
+    /// type/format and the actual retained host resource. Never try LIGHT
+    /// when the checkerboard contract is absent.
+    fn checkerboard_view(
+        &self,
+        t: &crate::pipeline::Translated,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        t.used.iter().find(|u| u.kind == kind && u.root == RootType::Table
+            && (u.slot, u.table_offset_dwords) == (slot, offset))?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let resource = match &view {
+            View::Unordered(r, _, _) if kind == ResourceType::Uav => *r,
+            View::Shader(r, _) if kind == ResourceType::Srv => *r,
+            _ => return None,
+        };
+        let host = crate::resource::host_resource(resource as This)?;
+        let heap = self.view_heap().1;
+        let index = self.entry_index(true, slot, offset)?;
+        let kept = heap.kept_in(index)?;
+        if kept.as_raw() != host.as_raw() { return None; }
+        let d = unsafe { host.GetDesc() };
+        if !crate::descriptor::host::checkerboard_view_contract(&view, &d) {
+            return None;
+        }
+        Some((d, heap.gpu_handle(index)))
+    }
+
     fn table_view(
         &self,
         t: &crate::pipeline::Translated,
