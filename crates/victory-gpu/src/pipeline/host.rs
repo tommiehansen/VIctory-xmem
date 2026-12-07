@@ -1678,8 +1678,11 @@ mod tests {
                     next.close();
                     host.execute(&[&next]);
                     state.reset(std::ptr::null());
+                    assert_eq!(Arc::strong_count(&depth),refs+2);
                     drop(next);
+                    assert_eq!(Arc::strong_count(&depth),refs+1);
                     drop(first);
+                    assert_eq!(Arc::strong_count(&depth),refs);
                 }
                 crate::draw::DR24_TWIN_LEGACY.set(false);
                 println!("DR32_NO_TWIN_ORIGINAL exact list ownership bind/replay/epoch/reset");

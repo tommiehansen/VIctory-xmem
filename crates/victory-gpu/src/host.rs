@@ -1297,7 +1297,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<ByCopy<TwinUse>>,
     /// Depth planes used, since the last draw or dispatch was prepared,
     /// before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
@@ -1619,8 +1619,8 @@ fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+// Keys are addresses of strong, list-owned copies, never title-controlled keys.
+type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -5432,7 +5432,7 @@ impl HostList {
     pub(crate) fn settle_depth_draw(&self,resource:crate::object::This,wanted:u32,write:bool) {
         let Some((depth,twin))=crate::resource::depth_owners(resource) else {return;};
         if let Some(twin)=twin {
-            self.twin_use_owned::<false>(&depth,&twin,write);
+            self.twin_use_depth_entry(&depth,twin,write);
         }
         // Legalize once; depth settlement cannot request RTV/UAV bits.
         let wanted=legal_depth_for(depth.flags(),wanted);
@@ -5448,7 +5448,6 @@ impl HostList {
         twin:&std::sync::Arc<crate::resource::Twin>,write:bool)->bool {
         let colour=COLOUR;
         const UNORDERED_ACCESS:u32=0x8;
-        let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
             .entry(std::sync::Arc::as_ptr(twin) as usize)
@@ -5460,6 +5459,50 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        let copy=self.note_twin_use::<COLOUR>(u,depth,twin,write);
+        drop(twins);
+        if copy {
+            self.twin_copy(depth, twin, colour);
+        } else if colour {
+            self.settle(&twin.colour, UNORDERED_ACCESS);
+        }
+        // The depth plane's twin is written through unordered access too.
+        if colour && let Some(plane) = &twin.plane {
+            self.settle(plane, UNORDERED_ACCESS);
+        }
+        true
+    }
+
+    // Transfer the coherent snapshot's owned twin directly into the
+    // first depth entry. No extra Arc clone/drop or empty-state mutation.
+    // Later uses share the same transition helper as the generic path.
+    fn twin_use_depth_entry(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
+        twin:std::sync::Arc<crate::resource::Twin>,write:bool) {
+        use std::collections::hash_map::Entry;
+        let mut twins=self.twins.lock().unwrap_or_else(|e|e.into_inner());
+        match twins.entry(std::sync::Arc::as_ptr(&twin) as usize) {
+            Entry::Vacant(v)=>{
+                v.insert(TwinUse {
+                    depth:depth.clone(),twin,
+                    needs:[true,false],behind:[Some(false),write.then_some(true)],
+                    writing:false,late:false,
+                });
+                self.changed_something();
+            }
+            Entry::Occupied(o)=>{
+                let copy=self.note_twin_use::<false>(o.into_mut(),depth,&twin,write);
+                drop(twins);
+                if copy {self.twin_copy(depth,&twin,false);}
+            }
+        }
+    }
+
+    #[inline]
+    fn note_twin_use<const COLOUR:bool>(&self,u:&mut TwinUse,
+        depth:&std::sync::Arc<crate::resource::HostTexture>,
+        twin:&std::sync::Arc<crate::resource::Twin>,write:bool)->bool {
+        let colour=COLOUR;
+        let side=usize::from(colour);
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
             Some(behind) => behind,
@@ -5498,17 +5541,7 @@ impl HostList {
                 .unwrap_or_else(|e| e.into_inner())
                 .push((depth.clone(), twin.clone()));
         }
-        drop(twins);
-        if copy {
-            self.twin_copy(depth, twin, colour);
-        } else if colour {
-            self.settle(&twin.colour, UNORDERED_ACCESS);
-        }
-        // The depth plane's twin is written through unordered access too.
-        if colour && let Some(plane) = &twin.plane {
-            self.settle(plane, UNORDERED_ACCESS);
-        }
-        true
+        copy
     }
 
     /// The depth planes used before their pass since the last call.
@@ -10531,4 +10564,40 @@ fn long_frame() {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dr46_depth_legal_state_exact_first_twin_entry() {
+    use std::sync::Arc;
+    let host=host().expect("WARP host");
+    let resource=crate::resource::dr24_test_depth(40,6);
+    let (depth,twin)=crate::resource::depth_owners(resource).unwrap();
+    let twin=twin.unwrap();
+    let key=Arc::as_ptr(&twin) as usize;
+    let depth_refs=Arc::strong_count(&depth);
+    let twin_refs=Arc::strong_count(&twin);
+    for first in [false,true] {
+        let a=host.new_list().unwrap();
+        let b=host.new_list().unwrap();
+        for write in [first,false,true,true,false] {
+            a.twin_use_owned::<false>(&depth,&twin,write);
+            b.twin_use_depth_entry(&depth,twin.clone(),write);
+            let aa=a.twins.lock().unwrap();
+            let bb=b.twins.lock().unwrap();
+            let x=aa.get(&key).unwrap();
+            let y=bb.get(&key).unwrap();
+            assert_eq!((x.needs,x.behind,x.writing,x.late),(y.needs,y.behind,y.writing,y.late));
+            assert!(Arc::ptr_eq(&x.depth,&y.depth) && Arc::ptr_eq(&x.twin,&y.twin));
+            assert_eq!(Arc::strong_count(&depth),depth_refs+2);
+            assert_eq!(Arc::strong_count(&twin),twin_refs+2);
+        }
+        drop(b);
+        drop(a);
+        assert_eq!(Arc::strong_count(&depth),depth_refs);
+        assert_eq!(Arc::strong_count(&twin),twin_refs);
+    }
+    let release=crate::object::slot::<extern "system" fn(crate::object::This)->u32>(resource,0x10);
+    assert_eq!(release(resource),0);
+    println!("DR50_FIRST_TWIN_ENTRY exact ownership and transition lifecycle");
 }
