@@ -1292,35 +1292,32 @@ fn heap_buffer_pass(
             // needs no per-view hash lookup. Flush in first-seen order at
             // the first third identity, then use the existing run path.
             let mut remaining = ranges.ranges();
-            let mut hot: [Option<(&std::sync::Arc<crate::shadow::Shadow>,u64,u64)>;2] = [None,None];
-            for (shadow, from, to) in remaining.by_ref() {
+            if let Some((shadow, from, to)) = remaining.next() {
                 views += 1;
-                let mut matched = false;
-                for entry in &mut hot {
-                    match entry {
+                let mut first = (shadow, *from, *to);
+                let mut second: Option<(&std::sync::Arc<crate::shadow::Shadow>,u64,u64)> = None;
+                for (shadow, from, to) in remaining.by_ref() {
+                    views += 1;
+                    if std::sync::Arc::ptr_eq(first.0, shadow) {
+                        first.1 = first.1.min(*from);
+                        first.2 = first.2.max(*to);
+                        continue;
+                    }
+                    match &mut second {
                         Some((prior, low, high)) if std::sync::Arc::ptr_eq(prior,shadow) => {
                             *low = (*low).min(*from);
                             *high = (*high).max(*to);
-                            matched = true;
+                        }
+                        None => second = Some((shadow,*from,*to)),
+                        _ => {
+                            run = Some((shadow,*from,*to));
                             break;
                         }
-                        None => {
-                            *entry = Some((shadow,*from,*to));
-                            matched = true;
-                            break;
-                        }
-                        _ => {}
                     }
                 }
-                if !matched {
-                    for entry in &mut hot {
-                        if let Some((prior,low,high)) = entry.take() { merge(prior,low,high); }
-                    }
-                    run = Some((shadow,*from,*to));
-                    break;
-                }
+                merge(first.0,first.1,first.2);
+                if let Some((prior,low,high)) = second { merge(prior,low,high); }
             }
-            for (prior,low,high) in hot.into_iter().flatten() { merge(prior,low,high); }
             for (shadow, from, to) in remaining {
                 views += 1;
                 if let Some((prior, low, high)) = &mut run
