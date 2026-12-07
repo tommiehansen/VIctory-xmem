@@ -2754,7 +2754,7 @@ mod tests {
                 producer.list.DrawInstanced(3,1,0,0);
             };
             let resolved=match recording {
-                Some(recording)=>Some(recording.produce(&producer,produce)),
+                Some(recording)=>Some(unsafe {recording.produce(&producer,produce)}),
                 None=>{for index in 0..count {produce(index);}None}
             };
             let queries=resolved.as_ref().map_or(0,|r|r.groups());
@@ -2773,7 +2773,7 @@ mod tests {
                 consumer.list.DrawInstanced(3,instances,0,0);
             };
             match &resolved {
-                Some(r)=>r.consume(&consumer,consumer_cert,consume),
+                Some(r)=>unsafe {r.consume(&consumer,consumer_cert,consume)},
                 None=>{for index in 0..count {consume(index);}}
             }
             unsafe {
@@ -2833,8 +2833,8 @@ mod tests {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             }
             consumer.close();
-            // The guest handle and the fixture's native owner die before submission.
-            // Both recorded lists retain the actual heap via HostList::keep.
+            // The recording owner dies before submission; recorded lists
+            // retain all native resources until retirement.
             drop(resolved);
             // Both lists submitted together, no CPU readback or wait between producer and consumer.
             host.execute(&[&producer, &consumer]);
@@ -2867,7 +2867,7 @@ mod tests {
                 for (i, &v) in std::slice::from_raw_parts(ptr.cast::<u32>(), 4096).iter().enumerate() {
                     let object = ((i/64)/4*16 + (i%64)/4) as u32;
                     let expected = if object<count && !hidden_at(object) {u32::MAX} else {0};
-                    assert_eq!(v, expected, "pixel {i} native={native} stale={stale}");
+                    assert_eq!(v, expected, "pixel {i} native={native} stale={stale_consumer}");
                 }
                 pixel_read.Unmap(0, None);
                 producer_read.Map(0,None,Some(&mut ptr)).unwrap();
@@ -2904,6 +2904,7 @@ mod tests {
                 assert_eq!(stale.3,u64::from(count)*u64::from(instances)*3);
                 let mut total_delta=Vec::new();
                 let mut gpu_delta=Vec::new();
+                let mut aa_delta=Vec::new();
                 for pair in 0..16 {
                     let (a,b)=if pair%2==0 {
                         (record(false,count,instances,hidden,pattern,&prior,same,false),
@@ -2915,6 +2916,11 @@ mod tests {
                     assert_eq!(a.4,0);
                     assert!(b.3<=a.3);
                     if !same || prior.iter().all(|&v|v!=0) {assert_eq!(b.4,0);}
+                    if pair%4==0 {
+                        let aa=record(false,count,instances,hidden,pattern,&prior,same,false);
+                        let ab=record(false,count,instances,hidden,pattern,&prior,same,false);
+                        aa_delta.push((ab.0 as f64/aa.0 as f64-1.0)*100.0);
+                    }
                     total_delta.push((b.0 as f64/a.0 as f64-1.0)*100.0);
                     gpu_delta.push((b.1+b.2) as i128-(a.1+a.2) as i128);
                     println!("DR38_FUSED_PAIR count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} pair={pair} total_ns={}/{} query_ns={}/{} draw_ns={}/{} vertices={}/{} queries={}",a.0,b.0,a.1,b.1,a.2,b.2,a.3,b.3,b.4);
@@ -2923,7 +2929,9 @@ mod tests {
                 gpu_delta.sort();
                 let total=(total_delta[7]+total_delta[8])/2.0;
                 let gpu=(gpu_delta[7]+gpu_delta[8])/2;
-                println!("DR38_FUSED_GATE count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} total_pct={total:+.6} gpu_delta_ns={gpu} exact");
+                aa_delta.sort_by(f64::total_cmp);
+                let aa=(aa_delta[1]+aa_delta[2])/2.0;
+                println!("DR38_FUSED_GATE count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} total_pct={total:+.6} gpu_delta_ns={gpu} aa_pct={aa:+.6} exact");
                 if total>0.0||gpu>0 {regressions.push((count,prev,hidden,pattern,same,total,gpu));}
             }
         }

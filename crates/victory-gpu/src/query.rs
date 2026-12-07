@@ -288,7 +288,10 @@ pub(crate) mod fused {
         /// Wrap the already required producer draws, never add a proxy pass.
         /// This method consumes the recording; every query is initialized in
         /// this recording before it is resolved.
-        pub(crate) fn produce(self, list: &HostList, mut draw: impl FnMut(u32)) -> Resolved {
+        /// # Safety
+        /// The caller records a valid direct list and draws with no nested
+        /// queries or predication. The certificate covers all consumer effects.
+        pub(crate) unsafe fn produce(self, list: &HostList, mut draw: impl FnMut(u32)) -> Resolved {
             list.keep(&self.heap);
             list.keep(&self.result);
             for group in 0..self.plan.groups {
@@ -311,7 +314,11 @@ pub(crate) mod fused {
         /// Must be recorded after the producer in the same ordered GPU
         /// submission. A changed certificate takes the original draw path.
         /// No CPU visibility read, no fence wait, no previous zero culling.
-        pub(crate) fn consume(&self,list: &HostList,current: Certificate,mut draw: impl FnMut(u32)) {
+        /// # Safety
+        /// The producer is submitted before this list, with no reset or
+        /// intervening content change that invalidates the certificate. No
+        /// existing predicate, nested query, or side-effecting draw is allowed.
+        pub(crate) unsafe fn consume(&self,list: &HostList,current: Certificate,mut draw: impl FnMut(u32)) {
             if current!=self.plan.certificate {
                 for index in 0..self.plan.count {draw(index);}
                 return;
