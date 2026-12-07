@@ -728,6 +728,7 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+#[cfg(test)]
 fn batch_fixed_skip_empty_source()->String{
     format!("#define SKIP_EMPTY_GROUPS 1\n{}",batch::SOURCE)
 }
@@ -738,15 +739,10 @@ thread_local! {
     pub(crate) static DR42_FIXED_HITS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
 }
 
-fn fixed_skip_enabled()->bool{
-    #[cfg(test)]
-    if let Some(on)=DR42_FIXED_CLAMP.get(){return on;}
-    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ON.get_or_init(||std::env::var_os("VICTORY_CLAMP_SKIP_EMPTY").is_some_and(|v|v=="1"))
-}
-
+// Rejected by both DR42 timing runs (0/16); retain only the exact oracle.
+#[cfg(test)]
 fn batch_fixed_skip_empty()->Option<&'static Clamp>{
-    if !fixed_skip_enabled(){return None;}
+    if DR42_FIXED_CLAMP.get()!=Some(true){return None;}
     static FIXED:std::sync::OnceLock<Option<Clamp>>=std::sync::OnceLock::new();
     FIXED.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_fixed_skip_empty_source()).ok())).as_ref()
 }
@@ -769,8 +765,9 @@ pub(crate) fn open_batch(
     let signature = crate::draw::host_signature(2, 12);
     #[cfg(test)]
     let signature=signature.filter(|_|DR42_FIXED_CLAMP.get().is_none());
-    // Only the fixed dispatch variant has provably empty trailing groups.
-    // Keep the sized shader unchanged and retain the original fixed fallback.
+    // Historical exact activation fixture only. Production keeps the
+    // original sized/fixed clamp after rejecting the timing candidate.
+    #[cfg(test)]
     let c=if signature.is_none(){
         if let Some(fixed)=batch_fixed_skip_empty(){
             #[cfg(test)]
