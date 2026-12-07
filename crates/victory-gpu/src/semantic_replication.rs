@@ -325,6 +325,7 @@ thread_local! {
     pub(crate) static STATE_TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static STATE_TEST_CAPTURES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_VECTOR_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_DOUBLING_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_REFUSAL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("not attempted") };
@@ -361,6 +362,8 @@ pub(crate) struct CanonicalBinding {
 
 impl CanonicalBinding {
     pub(crate) fn capture(&mut self, host:&victory_shader::emit::HostShader, values:&[u32]) {
+        #[cfg(test)]
+        STATE_TEST_CAPTURES.set(STATE_TEST_CAPTURES.get()+1);
         use victory_shader::{RootType,emit::USER_ROOT_ADDRESS};
         self.addresses=None;
         self.destination_id=None;
