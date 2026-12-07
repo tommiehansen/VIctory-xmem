@@ -1,0 +1,21 @@
+name: PR lazy table admission census
+on:
+  push:
+    branches: ['prc/dr14-lazy-table-admission-census-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib pr_table_admission_census_exact -- --nocapture --test-threads=1 | tee census.log
+          test "$(grep -c 'PR_TABLE_CENSUS exact groups=' census.log)" = 1
