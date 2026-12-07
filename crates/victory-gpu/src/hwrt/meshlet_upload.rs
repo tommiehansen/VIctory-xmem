@@ -129,6 +129,7 @@ impl Drop for MeshletUpload {
 }
 
 // Keep the original large allocation path and bypass the cursor lock.
+#[inline(always)]
 fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::Result<MeshletUpload> {
     let buffer = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?;
     let gpu_va = unsafe {
@@ -141,6 +142,7 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
     Ok(MeshletUpload { buffer, gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
+#[inline(always)]
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK { return dedicated(device, bytes, width); }
@@ -151,6 +153,13 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
         && !uploads.seen_small.swap(true, Ordering::Relaxed) {
         return dedicated(device, bytes, width);
     }
+    upload_packed(device, bytes, width, uploads)
+}
+
+// Keep cursor acquisition, mapping and block creation out of the
+// dedicated upload's instruction path.
+#[inline(never)]
+fn upload_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
         return Ok(MeshletUpload::packed(block,gpu_va));

@@ -2,7 +2,7 @@ name: HWRT packed meshlet qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-compact-retirement
+      - hwrt/issue-658-dedicated-fast-path
   workflow_dispatch:
 jobs:
   native-cache:
