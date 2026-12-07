@@ -653,6 +653,29 @@ impl DedupTicket {
                 return Some(DedupCapture{ticket:self,bytes,runs:vec![(0,len)],sparse:false,compact:false});
             }
         }
+        // A competing reader requires a full immutable replacement.
+        // The full scanner writes every byte; avoid zeroing fresh scratch
+        // before immediately overwriting it. Sparse scanners still need
+        // initialized storage and retain the original path.
+        #[cfg(windows)]
+        if _native && bytes.len()<self.span.len()
+            && let Some(last)=&self.last
+            && Arc::strong_count(last)>2 && last.len()==self.span.len(){
+            let len=self.span.len();
+            let src=self.span.start();
+            let mut masks=None;
+            // SAFETY: the owned output is disjoint from the immutable
+            // prior and title source. Success initializes the entire span.
+            if unsafe{bytes.overwrite_exact(len,|dst,_|{
+                masks=crate::safecopy::compare_event_raw(dst,src,last);
+                masks.is_some()
+            })}{
+                let runs=dedup_mask_runs(&masks.unwrap(),len);
+                return Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false});
+            }
+            // Failure exposes no partial bytes; existing fallback below
+            // initializes its output before use.
+        }
         bytes.try_reserve_exact(self.span.len().saturating_sub(bytes.len())).ok()?;
         bytes.resize(self.span.len(),0);
         #[cfg(windows)]
@@ -1928,6 +1951,41 @@ mod tests {
             assert_eq!(bytes.capacity(),cap);
             bytes.resize(n,0);
             assert!(bytes.iter().all(|&b|b==0));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_contended_dedup_full_overwrite_preserves_prior(){
+        if !std::is_x86_feature_detected!("avx2"){return;}
+        assert!(crate::safecopy::on());
+        let n=DEDUP_MIN+4096;
+        let mut live=vec![7u8;n];
+        let span=s(live.as_ptr() as usize,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(g.publish_dedup(first));
+        let old_cut=Boundary::at(g.revision());
+        let observer=g.dedup_ticket(span).unwrap();
+        let mut ticket=g.dedup_ticket(span).unwrap();
+        ticket.scratch=SnapshotBytes::new();
+        assert!(Arc::strong_count(ticket.last.as_ref().unwrap())>2);
+        live[4097]=21;
+        live[n-1]=93;
+        let captured=ticket.capture_native(|_,_|panic!("full native capture must not need fallback")).unwrap();
+        assert!(!captured.sparse && !captured.compact);
+        assert_eq!(captured.bytes.as_slice(),live.as_slice());
+        assert_eq!(captured.runs,dedup_changed_runs(observer.last.as_ref().unwrap(),&live));
+        assert!(g.publish_dedup(captured));
+        assert!(observer.last.as_ref().unwrap().iter().all(|&b|b==7));
+        let old=g.take_at(&proof,Some(old_cut)).unwrap();
+        assert!(old.writes[0].cpu_bytes().unwrap().iter().all(|&b|b==7));
+        let delta=g.take(&proof).unwrap();
+        for write in delta.writes{
+            let payload=write.cpu_bytes().unwrap();
+            assert_eq!(payload,&live[write.offset..write.offset+payload.len()]);
         }
     }
 
