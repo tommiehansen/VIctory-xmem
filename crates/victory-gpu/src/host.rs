@@ -4274,11 +4274,22 @@ impl Host {
         let separate=direct.is_some_and(|(bytes,runs)|event_separate(synchronous,bytes,runs));
         let direct_inline=!separate && direct.is_some_and(|(bytes,_)|event_inline(synchronous,bytes));
         let mut extra_copy=None;
+        let mut prepared_own=None;
+        let mut own_attempted=false;
         if !direct_inline && !separate && (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
             if let Some(prior)=prior {
                 if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
                     let upload=events.as_ref();
                     if let Some(sync)=lane.list(&self.device) {
+                        // The reference batches disjoint small sends with
+                        // HeapFeed. Restrict XMEM to immutable packed raw
+                        // DEFAULT-buffer copies; never move scatter work
+                        // or an unproven shared destination to the COPY lane.
+                        if send::raw_lane_eligible(&dirty) {
+                            own_attempted=true;
+                            prepared_own=send::take(self,&dirty);
+                        }
+                        let batched_legacy=prepared_own.as_ref().is_some_and(send::Own::copy_only);
                         let required=prior.checked_add(1).unwrap_or_else(||fail(format_args!("semantic copy fence exhausted")));
                         let sent=unsafe{(||->windows::core::Result<()> {
                             sync.0.Reset()?;
@@ -4288,6 +4299,9 @@ impl Host {
                                 if !piece.submitted(required){fail(format_args!("piece producer fence invalid"));}
                             }
                             crate::semantic_pieces::native::PieceUpload::record_batch(&piece_uploads,&sync.1);
+                            if batched_legacy {
+                                prepared_own.as_ref().expect("raw packed upload").record(self,&sync.1,&dirty);
+                            }
                             sync.1.Close()?;
                             let completed=self.fence.GetCompletedValue();
                             if completed==u64::MAX{fail(format_args!("device removed before semantic copy"));}
@@ -4316,8 +4330,21 @@ impl Host {
                         }
                         #[cfg(test)]
                         DR15_PIECE_COPY_UPLOADS.fetch_add(piece_uploads.len() as u64,Ordering::Relaxed);
-                        if dirty.is_empty(){
-                            return Some(CardPlan{_synced:Vec::new(),list:sync,sends:None,events,piece_uploads,inline:false,copy_queue:true,extra_copy:None});
+                        if dirty.is_empty() || batched_legacy {
+                            for (shadow,ranges) in &dirty {
+                                let bytes:u64=ranges.iter().map(|&(a,b)|(b-a) as u64).sum();
+                                crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
+                                crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64,Ordering::Relaxed);
+                                #[cfg(feature="diagnostics")]
+                                traffic::moved(traffic::UP,shadow.span(),ranges.iter().copied());
+                            }
+                            #[cfg(test)]
+                            if batched_legacy {DR15_MIXED_COPY_BATCHES.fetch_add(1,Ordering::Relaxed);}
+                            return Some(CardPlan{
+                                _synced:dirty.into_iter().map(|(shadow,_)|shadow).collect(),
+                                list:sync,sends:prepared_own.map(send::Own::memory),events,piece_uploads,
+                                inline:false,copy_queue:true,extra_copy:None,
+                            });
                         }
                         // The direct queue already waits for the semantic
                         // copy. Record unrelated legacy copies on it, without
@@ -4332,7 +4359,9 @@ impl Host {
         let inline=direct.is_some() && !separate;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if dirty.is_empty() { None } else { send::take(self, &dirty) };
+        let own = if dirty.is_empty() { None }
+            else if own_attempted {prepared_own}
+            else {send::take(self,&dirty)};
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -7236,6 +7265,8 @@ static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::A
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_MIXED_COPY_BATCHES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)}; }
 #[cfg(test)]

@@ -417,7 +417,20 @@ pub(super) fn take(
     Some(Own { memory, copies })
 }
 
+// larp-amd HeapFeed/small_send batching (GPL-3.0-or-later): only
+// independent, device-local raw buffer runs can join a COPY list.
+// The existing packed upload owns the immutable bytes through retirement.
+pub(super) fn raw_lane_eligible(dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)])->bool {
+    !dirty.is_empty() && dirty.iter().all(|(shadow,ranges)|
+        shadow.native_card_destination()
+            && ranges.iter().all(|&(a,b)|!short(a,b-a)))
+}
+
 impl Own {
+    pub(super) fn copy_only(&self)->bool {
+        self.copies.iter().all(|copy|copy.pairs.1==0)
+    }
+
     /// Records the sends into `list`; the copies start in the common state.
     ///
     /// # Safety

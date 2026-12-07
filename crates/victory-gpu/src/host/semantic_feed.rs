@@ -344,6 +344,49 @@ fn dr15_graphics_replica_warp_exact() {
     assert_eq!(result.as_slice(),&expected[..16]);
     assert_eq!(written,0x1234);
     println!("DR15_NATIVE_COMPLETION_EXACT callback=1 readback=16 write=8");
+
+    // Mixed native heap and ordinary legacy buffer: the latter has a
+    // separate committed DEFAULT destination. Its full raw run may join
+    // the same COPY list, while a later short scatter run must stay direct.
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    let other=unsafe {VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE|0x20_0000,PAGE_READWRITE)} as usize;
+    assert_ne!(other,0);
+    crate::watch::title_memory_allocated(other,N);
+    let mut legacy_bytes=vec![0x5cu8;N];
+    unsafe{std::ptr::copy_nonoverlapping(legacy_bytes.as_ptr(),other as *mut u8,N);}
+    let legacy=crate::shadow::by_address(other as u64,N as u64).expect("independent legacy shadow");
+    assert!(legacy.native_card_destination());
+    let legacy_back=host.read_back_buffer(N as u64).expect("legacy readback");
+    let _=super::DR15_MIXED_COPY_BATCHES.swap(0,std::sync::atomic::Ordering::Relaxed);
+    for (i,(at,len)) in [(0,N),(128,4)].into_iter().enumerate(){
+        legacy_bytes[at..at+len].fill(0x5c+i as u8);
+        unsafe{std::ptr::copy_nonoverlapping(legacy_bytes[at..at+len].as_ptr(),(other+at) as *mut u8,len);}
+        title[128..192].fill(0x90+i as u8);
+        expected[128..192].fill(0x90+i as u8);
+        events::graphics_written(base+128,64,0);
+        let mixed=host.new_list().expect("mixed copy list");
+        legacy.refresh(&mixed,other as u64,N as u64);
+        mixed.mark_semantic_use();
+        mixed.keep(&bound.buffer);mixed.keep(&back);
+        mixed.keep(&legacy.buffer);mixed.keep(&legacy_back);
+        unsafe{
+            mixed.list.CopyBufferRegion(&back,0,&bound.buffer,0,N as u64);
+            mixed.list.CopyBufferRegion(&legacy_back,0,&legacy.buffer,0,N as u64);
+        }
+        mixed.close();host.execute(&[&mixed]);
+        assert_eq!(super::DR15_MIXED_COPY_BATCHES.swap(0,std::sync::atomic::Ordering::Relaxed),
+            u64::from(i==0),"raw-only batching must not admit scatter");
+        unsafe{
+            for (resource,bytes) in [(&back,expected.as_slice()),(&legacy_back,legacy_bytes.as_slice())]{
+                let mut data=std::ptr::null_mut();
+                resource.Map(0,None,Some(&mut data)).unwrap();
+                assert!(!data.is_null());
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),bytes);
+                resource.Unmap(0,None);
+            }
+        }
+    }
+    println!("DR15_MIXED_COPY_BATCH_EXACT raw=1 scatter_fallback=1 bytes=16384");
     // Independent check must find the late write; it may never repair it.
     assert!(!events::check_graphics(span));
     assert!(!events::graphics_current(&replica.proof));
