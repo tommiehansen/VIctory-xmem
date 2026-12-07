@@ -157,6 +157,7 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    pub(crate) native_replication: bool,
 }
 
 #[cfg(windows)]
@@ -231,6 +232,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let native_replication = crate::semantic_replication::matches(&programs);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -249,6 +251,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        native_replication,
     })
 }
 
