@@ -761,6 +761,17 @@ struct BarrierOwners {
 }
 #[cfg(windows)]
 impl BarrierOwners {
+    // Resolve the current backing under its publication lock every time,
+    // but clone only if this exact Arc is not already held by the batch.
+    fn resolve(&self, resource: This, uav: bool) -> Option<(This, Option<std::sync::Arc<crate::resource::HostTexture>>)> {
+        use windows::core::Interface;
+        crate::resource::barrier_copy(resource, uav, |copy| {
+            let held = self.first.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, copy))
+                || self.second.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, copy));
+            (copy.texture.as_raw().cast_const().cast(), (!held).then(|| copy.clone()))
+        })
+    }
+
     fn push(&mut self,copy:std::sync::Arc<crate::resource::HostTexture>) {
         for slot in [&mut self.first,&mut self.second] {
             match slot {
@@ -807,14 +818,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier, owners:&mut BarrierOw
             })
         }
         1|2 => {
-            let first=if b.first.is_null() {None} else {
-                Some(crate::resource::barrier_copy(b.first,b.kind==2)?)
+            let (first_raw, first) = if b.first.is_null() {(b.first, None)} else {
+                owners.resolve(b.first, b.kind == 2)?
             };
-            let second=if b.kind==1 && b.second!=0 {
-                Some(crate::resource::barrier_copy(b.second as This,false)?)
-            } else {None};
-            let first_raw=first.as_ref().map_or(b.first,|h|h.texture.as_raw().cast_const().cast());
-            let second_raw=second.as_ref().map_or(b.second,|h|h.texture.as_raw() as u64);
+            let (second_raw, second) = if b.kind == 1 && b.second != 0 {
+                let (raw, owner) = owners.resolve(b.second as This, false)?;
+                (raw as u64, owner)
+            } else {(b.second, None)};
             for copy in first.into_iter().chain(second) {owners.push(copy);}
             Some(Barrier{first:first_raw,second:second_raw,..*b})
         }
@@ -2800,6 +2810,26 @@ mod dr20_barrier_lifetime {
         drop(recorded);
         assert!(weak.iter().all(|w|w.upgrade().is_none()),"no permanent owner after list destruction");
         println!("DR20_BARRIER_ALIAS_TWIN exact retained and released");
+    }
+
+    #[test]
+    fn dr20_barrier_repeated_resolution_keeps_only_exact_owners() {
+        let target = crate::resource::dr20_test_uav_texture();
+        let copy = crate::resource::host_copy(target).unwrap();
+        let mut owners = BarrierOwners::default();
+        let before = std::sync::Arc::strong_count(&copy);
+        let (raw, first) = owners.resolve(target, true).unwrap();
+        owners.push(first.unwrap());
+        for _ in 0..64 {
+            let (again, duplicate) = owners.resolve(target, true).unwrap();
+            assert_eq!(again, raw);
+            assert!(duplicate.is_none());
+        }
+        assert_eq!(std::sync::Arc::strong_count(&copy), before + 1);
+        drop(owners);
+        assert_eq!(std::sync::Arc::strong_count(&copy), before);
+        assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(target, 0x10)(target), 0);
+        println!("DR20_BARRIER_REPEATED_OWNER exact");
     }
 
     #[test]
