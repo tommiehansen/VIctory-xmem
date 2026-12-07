@@ -1,29 +1,136 @@
-name: HWRT cutover foundation exact source tests
+name: HWRT cutover runtime matrix
 on:
   push:
     branches:
       - hwrt/reconcile-audit-a174cc14
+permissions:
+  contents: write
 jobs:
   qualify:
+    name: HWRT PR ${{ matrix.pr }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        suite: [all-targets, shader, rayquery]
+        include:
+          - pr: "429"
+            ref: 8afe8afa07f1965c52bfe3fef7e5b9a91442a120
+          - pr: "452"
+            ref: 515fc8c26faaa0eadf1eae44315d0cb92000bf9f
+          - pr: "595"
+            ref: 7c0d123490ea53a0d79f5c96563165bc79f09b37
+          - pr: "602"
+            ref: 76bdb8db49ceedbf94498aabf4c3572dac92f752
+          - pr: "633"
+            ref: 3420c344bb918a9fcd0411b4e1e047f5d10d1cac
+          - pr: "634"
+            ref: 6f66a7fcae4bd74585477a00cc7ab700a90e6971
+          - pr: "713"
+            ref: 5df6b4afa7390a3387a633bf236d9036b884c5e7
+          - pr: "714"
+            ref: 75104b9d601963c3576554dc4291ec433b9439f3
+          - pr: "756"
+            ref: 9edf6b104b5a13386aa91f3123bf7e25d6cc5644
     env:
-      CANDIDATE: 78655ee89e9ed3b90ac374ad7707137c88af14cb
+      OLD_BASE: 8c4e6633098326b94873f86140974306824b0cce
+      NEW_BASE: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
+      RESOLUTION: 55c5bb8e4aae64845d0f5c0789bc9615800b2f5d
+      RESOLUTION_OLD: 3420c344bb918a9fcd0411b4e1e047f5d10d1cac
+      OLD_HEAD: ${{ matrix.ref }}
+      PR_NUMBER: ${{ matrix.pr }}
       VICTORY_D3D12_WARP: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.CANDIDATE }}
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+      - name: Reconcile exact feature delta
+        shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          case "${{ matrix.suite }}" in
-            all-targets) cargo check --locked --release --workspace --all-targets ;;
-            shader) cargo test --locked --release -p victory-shader --lib -- --test-threads=1 2>&1 | tee shader.log; grep -E 'test result: ok\. [1-9][0-9]* passed' shader.log ;;
-            rayquery) cargo test --locked --release -p victory-shader --lib rayquery -- --test-threads=1 2>&1 | tee rayquery.log; grep -E 'test result: ok\. [1-9][0-9]* passed' rayquery.log ;;
-          esac
+          git config user.name "HWRT reconciliation"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.autocrlf false
+          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git refs/heads/main
+          test "$(git rev-parse FETCH_HEAD)" = "$NEW_BASE"
+          git cat-file -e "$RESOLUTION^{commit}"
+          mkdir -p "$RUNNER_TEMP/hwrt"
+          audit="$RUNNER_TEMP/hwrt"
+          resolved=(
+            crates/victory-gpu/src/descriptor/host.rs
+            crates/victory-gpu/src/draw.rs
+            crates/victory-gpu/src/host.rs
+            crates/victory-gpu/src/host/rtstamps.rs
+            crates/victory-gpu/src/list.rs
+            crates/victory-gpu/src/list/thin.rs
+            crates/victory-gpu/src/pipeline.rs
+            crates/victory-gpu/src/pool.rs
+            crates/victory-gpu/src/shader_cache.rs
+            crates/victory-shader/src/emit/lower.rs
+            crates/victory-shader/src/structure.rs
+            run.conf.default
+          )
+          excludes=(':!docs/SETTINGS.md')
+          for file in "${resolved[@]}"; do excludes+=(":!$file"); done
+          git diff --binary --full-index "$OLD_BASE" "$OLD_HEAD" -- . "${excludes[@]}" > "$audit/feature.patch"
+          git checkout --detach "$NEW_BASE"
+          git apply --3way --index "$audit/feature.patch"
+          for file in "${resolved[@]}"; do
+            if git diff --quiet "$OLD_BASE" "$OLD_HEAD" -- "$file"; then
+              echo "UNCHANGED $file"
+              continue
+            fi
+            git checkout "$RESOLUTION" -- "$file"
+            if ! git diff --quiet "$RESOLUTION_OLD" "$OLD_HEAD" -- "$file"; then
+              echo "VARIANT $file"
+              git diff --binary --full-index "$RESOLUTION_OLD" "$OLD_HEAD" -- "$file" > "$audit/variant.patch"
+              git apply --3way --index "$audit/variant.patch"
+            else
+              echo "IDENTICAL $file"
+            fi
+          done
+          git checkout "$RESOLUTION" -- crates/victory-gpu/src/host/rtstamps/tally.rs crates/victory-shader/src/ir.rs
+          test ! -e docs/HWRT.md
+          { printf '# Hardware ray tracing settings\n\n'; git show "$OLD_HEAD:docs/SETTINGS.md" | awk '/^### Hardware ray tracing \(experimental\)/ {p=1} p && /^### / && !/^### Hardware ray tracing \(experimental\)/ {exit} p {print}'; } > docs/HWRT.md
+          grep -q 'VICTORY_HW_RT_LIFT' docs/HWRT.md
+          python -c "from pathlib import Path; paths=['crates/victory-shader/src/emit/rayquery.rs','docs/HWRT.md']; [(p.write_bytes(p.read_bytes().rstrip(bytes([10,13]))+bytes([10]))) for p in map(Path,paths)]"
+          git add docs/HWRT.md crates/victory-shader/src/emit/rayquery.rs
+          git diff --cached --check
+          git diff --cached --stat
+          tree=$(git write-tree)
+          candidate=$(printf 'Reconcile HWRT PR #%s against current main\n' "$PR_NUMBER" | git commit-tree "$tree" -p "$OLD_HEAD" -p "$NEW_BASE")
+          git checkout --detach "$candidate"
+          git merge-base --is-ancestor "$OLD_HEAD" HEAD
+          git merge-base --is-ancestor "$NEW_BASE" HEAD
+          test -z "$(git status --porcelain)"
+          echo "CANDIDATE $candidate" | tee "$audit/candidate.txt"
+          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-b5ee9dfe-v2"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production compilation and exact tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --release --workspace --all-targets
+          tests() {
+            local log
+            log=$(mktemp)
+            cargo test --locked --release "$@" 2>&1 | tee "$log"
+            grep -E 'test result: ok\. [1-9][0-9]* passed' "$log" >/dev/null
+            rm "$log"
+          }
+          tests -p victory-shader --lib -- --test-threads=1
+          tests -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1
+          tests -p victory-hle --lib xboxbvh -- --test-threads=1
+          if [[ "$PR_NUMBER" == 595 || "$PR_NUMBER" == 714 ]]; then
+            tests -p victory-gpu --features diagnostics --lib builder_lean -- --test-threads=1
+          fi
+          if [[ "$PR_NUMBER" == 429 ]]; then
+            tests -p victory-gpu --features diagnostics --lib freed -- --test-threads=1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hwrt-reconcile-${{ matrix.pr }}
+          path: ${{ runner.temp }}/hwrt/
+          if-no-files-found: warn
