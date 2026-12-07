@@ -26,15 +26,16 @@ impl<T> PreparedBodies<T>{
     /// Return the original packet on failure, with no queue effects.
     pub(super) fn assemble(self,preludes:Vec<Option<T>>)->Result<PreparedParts<T>,Self>{
         if preludes.len()!=self.bodies.len(){return Err(self);}
-        let mut firsts=Vec::with_capacity(self.bodies.len()+1);
+        let mut firsts=Vec::with_capacity(self.bodies.len());
         let mut lists=Vec::with_capacity(self.bodies.len()+preludes.iter().filter(|x|x.is_some()).count());
         for (body,prelude) in self.bodies.into_vec().into_iter().zip(preludes){
             firsts.push(lists.len());
             if let Some(prelude)=prelude{lists.push(prelude);}
             lists.push(body);
         }
-        firsts.push(lists.len());
-        let cuts=self.parts.iter().map(|&p|firsts[p]).collect::<Vec<_>>();
+        // Original submit translates only starts of actual body lists;
+        // a terminal part is not an additional empty queue call.
+        let cuts=self.parts.iter().filter_map(|&p|firsts.get(p).copied()).collect::<Vec<_>>();
         Ok(PreparedParts{lists,cuts})
     }
 }
@@ -80,11 +81,10 @@ mod tests{
                         if let Some(p)=p{original.push(*p);}
                         original.push(i*2+1);
                     }
-                    firsts.push(original.len());
                     let result=packet.assemble(preludes).ok().unwrap();
                     assert_eq!(result.lists(),original);
                     let mut from=0;
-                    let original_parts=parts.iter().map(|&p|firsts[p]).chain([original.len()]).map(|to|{let x=from..to;from=to;x}).collect::<Vec<_>>();
+                    let original_parts=parts.iter().filter_map(|&p|firsts.get(p).copied()).chain([original.len()]).map(|to|{let x=from..to;from=to;x}).collect::<Vec<_>>();
                     assert_eq!(result.parts().collect::<Vec<_>>(),original_parts);
                     cases+=1;
                 }
