@@ -6990,14 +6990,16 @@ impl<'a> Lower<'a> {
     // A branch must be a single edge from the all-lane entry block.
     // Otherwise reach is only a necessary condition, not a lane census.
     fn scalar_source_active(&mut self, inst: &Inst, guard: Option<V>, src: V, span: u32) -> Option<V> {
-        if self.x.native.wave64 || self.s.wave_size != Some(32)
+        let native64 = self.x.native.wave64 && self.s.wave_size == Some(64);
+        if (!native64 && (self.x.native.wave64 || self.s.wave_size != Some(32)))
             || self.counted_dispatch || self.partial_active.is_some()
             || !self.s.threads.is_some_and(|t| t.iter().product::<u32>() % span == 0)
         { return None; }
         let b = self.cur_ir;
         let mask = if self.all_lane_block(b) && guard.is_some() {
             let lo = inst.read(Reg::S(EXEC))?;
-            self.x.st.mask_bits(lo, None)?
+            let hi = if native64 { Some(inst.read(Reg::S(EXEC + 1))?) } else { None };
+            self.x.st.mask_bits(lo, hi)?
         } else if guard.is_none() && self.x.p.blocks[b].preds.as_slice() == [0]
             && self.x.p.blocks[0].preds.is_empty()
             && self.all_lane_block(0) && !self.x.st.wide.contains(&0)
@@ -7013,6 +7015,31 @@ impl<'a> Lower<'a> {
             (Bool::TRUE, Bool::FALSE) => true,
             _ => return None,
         };
+        if native64 {
+            // Read only immutable, exact mask words; arbitrary lane predicates
+            // still require the active-lane census below.
+            let (low, high) = match atom {
+                Atom::Opaque(lo, hi) if self.params.contains_key(&lo)
+                    && self.params.contains_key(&hi) && !self.dead_mask_leaf(lo, hi) => {
+                    let Val::I32(low) = self.get(lo).ok()? else { return None; };
+                    let Val::I32(high) = self.get(hi).ok()? else { return None; };
+                    (low, high)
+                }
+                Atom::Constant(bits) => (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32)),
+                _ => return None,
+            };
+            let c = self.cur;
+            let k32 = self.s.m.i32(32);
+            let lower = self.s.m.cmp(c, pred::IULT, src, k32);
+            let word = self.s.m.select(c, lower, low, high);
+            let k31 = self.s.m.i32(31);
+            let index = self.s.m.bin(c, Bin::And, src, k31);
+            let bit = self.s.m.bin(c, Bin::LShr, word, index);
+            let one = self.s.m.i32(1);
+            let bit = self.s.m.bin(c, Bin::And, bit, one);
+            let zero = self.s.m.i32(0);
+            return Some(self.s.m.cmp(c, if invert { pred::EQ } else { pred::NE }, bit, zero));
+        }
         let word = match atom {
             Atom::Opaque(lo, hi) if lo == hi && self.params.contains_key(&lo)
                 && !self.dead_mask_leaf(lo, hi) => {
