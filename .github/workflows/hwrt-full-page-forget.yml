@@ -1,0 +1,24 @@
+name: HWRT full page forget qualification
+on:
+  push:
+    branches:
+      - hwrt/lean-full-page-forget
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/victory-gpu/src/hwrt
+          printf '%s\n' '#[path="freed.rs"] mod freed;' '#[path="lean_real.rs"] mod lean_real;' > lean_test.rs
+          rustc --edition=2024 --test -O lean_test.rs -o /tmp/lean-test
+          /tmp/lean-test --nocapture
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib lean -- --nocapture
