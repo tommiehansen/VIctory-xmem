@@ -50,6 +50,26 @@ uint load(uint source, uint at) {
     if (source == 2) return src2.Load(at);
     return src3.Load(at);
 }
+#if VECTOR_ARGUMENT_CLAMP
+uint4 load_record(uint source, uint at, uint words) {
+    // All supported records are 3, 4 or 5 dwords. Never fetch a fourth
+    // dword for the 3-dword dispatch or beyond the indexed fifth dword.
+    if (source == 0) {
+        if (words == 3) return uint4(src0.Load3(at), 0);
+        return src0.Load4(at);
+    }
+    if (source == 1) {
+        if (words == 3) return uint4(src1.Load3(at), 0);
+        return src1.Load4(at);
+    }
+    if (source == 2) {
+        if (words == 3) return uint4(src2.Load3(at), 0);
+        return src2.Load4(at);
+    }
+    if (words == 3) return uint4(src3.Load3(at), 0);
+    return src3.Load4(at);
+}
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -70,9 +90,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
+#if VECTOR_ARGUMENT_CLAMP
+        if (words >= 3) {
+            uint4 v = load_record(job.x & 3, job.y, words);
+            record[0] = v.x; record[1] = v.y; record[2] = v.z; record[3] = v.w;
+            if (words == 5) record[4] = load(job.x & 3, job.y + 16);
+        } else {
+            for (uint w = 0; w < words; w++) record[w] = load(job.x & 3, job.y + w * 4);
+        }
+#else
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 3, job.y + w * 4);
         }
+#endif
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
                 record[0] = 0;
@@ -212,9 +242,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
+#if VECTOR_ARGUMENT_CLAMP
+    if (words == 3) {
+        dst_args.Store3(job.z, uint3(record[0],record[1],record[2]));
+    } else if (words >= 4) {
+        dst_args.Store4(job.z, uint4(record[0],record[1],record[2],record[3]));
+        if (words == 5) dst_args.Store(job.z+16, record[4]);
+    } else {
+        for (uint s = 0; s < words; s++) dst_args.Store(job.z + s * 4, record[s]);
+    }
+#else
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
+#endif
 }
 "#;
 

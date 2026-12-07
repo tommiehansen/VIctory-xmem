@@ -685,6 +685,10 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
     true
 }
 
+fn batch_vector_source() -> String {
+    format!("#define VECTOR_ARGUMENT_CLAMP 1\n{}", batch::SOURCE)
+}
+
 fn batch_small_instance_source() -> String {
     format!("#define SMALL_INSTANCE_CLAMP 1\n{}", batch::SOURCE)
 }
@@ -695,7 +699,9 @@ fn batch_clamp() -> Option<&'static Clamp> {
     CLAMP
         .get_or_init(|| {
             let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| {
-                let source = if std::env::var_os("VICTORY_CLAMP_SMALL_INSTANCE").is_some_and(|v| v=="1") {
+                let source = if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
+                    batch_vector_source()
+                } else if std::env::var_os("VICTORY_CLAMP_SMALL_INSTANCE").is_some_and(|v| v=="1") {
                     batch_small_instance_source()
                 } else { batch::SOURCE.to_owned() };
                 make_from(&h.device, &source)
@@ -3479,7 +3485,9 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         unsafe{for i in 0..32u32 { for (v,(dx,dy)) in [(0f32,0f32),(8.,0.),(0.,8.)].into_iter().enumerate(){ let p=vertex_ptr.add((i as usize*3+v)*12).cast::<u32>(); p.write(((i%8*8) as f32+dx).to_bits());p.add(1).write(((i/8*8) as f32+dy).to_bits());p.add(2).write(i); } }}
         let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(32*3*2);
         unsafe{for i in 0..96u16{indices_ptr.cast::<u16>().add(i as usize).write(i);}}
-        let pass=make_from(&warp.device,batch::SOURCE).expect("existing clamp");
+        let pass=if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
+            make_from(&warp.device,&batch_vector_source())
+        } else {make_from(&warp.device,batch::SOURCE)}.expect("existing clamp");
         let (stamp_back,stamp_ptr,_)=warp.shared_buffer(32);
         let stamps:ID3D12QueryHeap=unsafe{
             let mut out=None;
@@ -3856,9 +3864,19 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
     #[test]
     #[ignore = "matched real clamp shader exactness and separate GPU timestamps"]
     fn dr38_small_instance_clamp() {
+        dr39_clamp_pair(&batch_small_instance_source());
+    }
+
+    #[test]
+    #[ignore = "exact vector argument loads/stores and GPU timings"]
+    fn dr39_vector_argument_clamp() {
+        dr39_clamp_pair(&batch_vector_source());
+    }
+
+    fn dr39_clamp_pair(candidate: &str) {
         let mut warp=WarpHarness::new().expect("WARP required");
         let a=make_from(&warp.device,batch::SOURCE).unwrap();
-        let b=make_from(&warp.device,&batch_small_instance_source()).unwrap();
+        let b=make_from(&warp.device,candidate).unwrap();
         let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
         let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
         let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);

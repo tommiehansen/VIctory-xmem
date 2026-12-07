@@ -41,6 +41,14 @@ jobs:
           test "$(grep -c 'DR38_CLAMP_GATE ' clamp.log)" -eq 16
           VICTORY_CLAMP_SMALL_INSTANCE=1 cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee clamp-state.log
           grep 'DR34_STATE_EXACT pixels=221184' clamp-state.log
+          cargo test --locked -p victory-gpu --release --lib dr39_vector_argument_clamp -- --ignored --nocapture --test-threads=1 | tee vector.log
+          grep 'DR38_CLAMP_EXACT words=354456' vector.log
+          test "$(grep -c 'DR38_CLAMP_BLOCK ' vector.log)" -eq 48
+          test "$(grep -c 'DR38_CLAMP_GATE ' vector.log)" -eq 16
+          VICTORY_CLAMP_VECTOR_ARGS=1 cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee vector-state.log
+          grep 'DR34_STATE_EXACT pixels=221184' vector-state.log
+          VICTORY_CLAMP_VECTOR_ARGS=1 cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee vector-draw.log
+          grep 'DR33_DRAW_EXACT' vector-draw.log
           cargo check --locked -p victory-gpu --features diagnostics
       - uses: actions/upload-artifact@v4
         if: always()
@@ -53,6 +61,9 @@ jobs:
             grouped.log
             clamp.log
             clamp-state.log
+            vector.log
+            vector-state.log
+            vector-draw.log
   linux:
     runs-on: ubuntu-latest
     steps:
