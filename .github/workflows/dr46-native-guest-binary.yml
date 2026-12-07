@@ -1,7 +1,7 @@
-name: DR XLVII native query recording arena
+name: DR XLVII native query full guest draw ABI
 on:
   push:
-    branches: ['btd/dr47-native-query-recording-arena-20261207']
+    branches: ['btd/dr47-native-query-guest-draw-20261207']
 jobs:
   host:
     runs-on: windows-latest
@@ -12,8 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
-      - run: cargo test --locked -p victory-gpu --release --lib dr46_guest_binary -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr46_guest_binary -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib guest_binary -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib guest_binary -- --nocapture --test-threads=1
         env:
           VICTORY_NATIVE_BINARY_QUERY: '0'
       - run: cargo test --locked -p victory-gpu --release --lib every_recording_method_is_written_down -- --nocapture --test-threads=1
