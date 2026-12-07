@@ -4165,6 +4165,7 @@ fn tap_take(
 /// knows as `made`: that one updatable on the host, with the same flags
 /// (but compaction) and layout. One built again compact since
 /// ([`HwRtManager::demote`]) is not.
+#[cfg(test)]
 #[inline(always)]
 fn refit_flags_match(base_flags: i32, refit_flags: i32) -> bool {
     // one rejection test: any differing non-compaction bit or absent update bit
@@ -4172,9 +4173,12 @@ fn refit_flags_match(base_flags: i32, refit_flags: i32) -> bool {
 }
 
 fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
-    refit_flags_match(made.base_flags, refit_flags)
-        && made.layout.len() == geometries.len()
-        && made.layout.iter().zip(geometries).all(|(key, geometry)| *key == title_key(geometry))
+    let flag_diff = ((made.base_flags ^ refit_flags) & !FLAG_ALLOW_COMPACT)
+        | (!refit_flags & FLAG_ALLOW_UPDATE);
+    let len_diff = made.layout.len() ^ geometries.len();
+    // reject differing flags or lengths before touching either geometry array
+    if len_diff | (flag_diff as u32 as usize) != 0 { return false; }
+    made.layout.iter().zip(geometries).all(|(key, geometry)| *key == title_key(geometry))
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
