@@ -170,7 +170,7 @@ struct Fixture {
 		for(auto b:{args[0],args[1],indices,predicate,readback}) destroy(b);
 		vkDestroyQueryPool(dev,queries,nullptr); vkDestroyFence(dev,fence,nullptr); vkDestroyCommandPool(dev,pool,nullptr); vkDestroyDevice(dev,nullptr); vkDestroyInstance(instance,nullptr);
 	}
-	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130,bool alias_test=false,bool adaptive=false,bool mixed=false){
+	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130,bool alias_test=false,bool adaptive=false,bool mixed=false,bool indexed_split=false){
 		require(cap>=1 && cap<=max_batch && run_length>=1 && run_length<=n,"invalid batch/run length");
 		// guard all shaders observing DrawIndex; unsafe arm is an explicit negative control only
 		uint32_t actual=(draw_id && !unsafe_control) || (adaptive && !mixed && run_length<8)?1:cap;
@@ -206,7 +206,11 @@ struct Fixture {
 			}
 			if(adaptive){
 				const auto& p=partitions[length];
-				if(p.count==1){ command(first,length); return; }
+				if(p.count==1){
+					if(indexed_split && indexed && length>=16 && length<=24){ uint32_t half=length/2; command(first,half); command(first+half,length-half); }
+					else command(first,length);
+					return;
+				}
 				for(uint32_t k=0;k<p.count;++k){
 					command(first,p.sizes[k]); first+=p.sizes[k];
 				}
@@ -248,7 +252,7 @@ struct Fixture {
 			uint32_t count=0;
 			while(remaining){
 				uint32_t length=std::min(remaining,mixed?schedule[oracle_index++%schedule.size()]:run_length);
-				count+=actual==1 || (adaptive && length<8)?length:(length+actual-1)/actual;
+				count+=actual==1 || (adaptive && length<8)?length:(indexed_split && indexed && adaptive && length>=16 && length<=24?2:(length+actual-1)/actual);
 				remaining-=length;
 			}
 			return count;
@@ -270,25 +274,18 @@ int main(int argc,char** argv){
 		require(a.calls==n && b.calls<n,"read-only alias control");
 		std::printf("DR30_DRAW_ALIAS_EXACT indexed=%d predicated=%d calls=%u->%u pixels=%u\n",i,p,a.calls,b.calls,width*height*2);
 	}
-	bool gate=true;
-	for(int ci=0;ci<4;++ci){
-		int id=(ci+block)%4,indexed=id/2,predicated=id%2;
-		std::array<uint32_t,15> lengths={1,2,3,4,7,8,9,16,24,32,33,39,64,65,130};
-		for(int j=0;j<15;++j){
-			uint32_t length=lengths[(j+ci+block)%15]; bool mixed=length==130; for(int w=0;w<2;++w){ f.run(indexed,predicated,1,false,false,length,true,false,mixed); f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
-			std::vector<double> total,record,enqueue,wait,gpu;
-			uint32_t calls=0;
-			for(int pair=0;pair<24;++pair){
-				Timing a{},b{};
-				if((pair+block)%2){ b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); }
-				else{ a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
-				calls=b.calls; total.push_back((b.total/a.total-1)*100); record.push_back(b.record-a.record); enqueue.push_back(b.enqueue-a.enqueue); wait.push_back(b.wait-a.wait); gpu.push_back(b.gpu-a.gpu);
-				std::printf("DR32_PLAN_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
-			}
-			double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
-			std::printf("DR32_PLAN_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
+	for(uint32_t length:{8u,16u,24u,32u}) for(int predicated=0;predicated<2;++predicated){
+		auto run=[&](uint32_t arm){ return f.run(true,predicated,arm<2?1:32,false,false,length,true,arm>=2,false,arm==3); };
+		std::vector<double> total[3],gpu[3],record[3],wait[3]; uint32_t calls[4]{};
+		for(int j=0;j<4;++j) for(uint32_t a=0;a<4;++a) run(a);
+		for(int j=0;j<32;++j){
+			Timing t[4]{};
+			for(uint32_t k=0;k<4;++k){ uint32_t a=(j/4)%2?(j%4+4-k)%4:(j+k)%4; t[a]=run(a); calls[a]=t[a].calls; }
+			for(int a=1;a<4;++a){ total[a-1].push_back((t[a].total/t[0].total-1)*100); gpu[a-1].push_back(t[a].gpu-t[0].gpu); record[a-1].push_back(t[a].record-t[0].record); wait[a-1].push_back(t[a].wait-t[0].wait); }
+			std::printf("DR32_INDEX_PAIR block=%d length=%u predicated=%d pair=%d total_us=%.3f,%.3f,%.3f,%.3f gpu_us=%.3f,%.3f,%.3f,%.3f record_us=%.3f,%.3f,%.3f,%.3f wait_us=%.3f,%.3f,%.3f,%.3f\n",block,length,predicated,j,t[0].total,t[1].total,t[2].total,t[3].total,t[0].gpu,t[1].gpu,t[2].gpu,t[3].gpu,t[0].record,t[1].record,t[2].record,t[3].record,t[0].wait,t[1].wait,t[2].wait,t[3].wait);
 		}
+		for(int a=1;a<4;++a){ double t=median(total[a-1]),g=median(gpu[a-1]); std::printf("DR32_INDEX_EXACT block=%d length=%u predicated=%d arm=%d calls=%u total_pct=%.6f gpu_delta_us=%.3f record_delta_us=%.3f wait_delta_us=%.3f strict_gate=%s\n",block,length,predicated,a,calls[a],t,g,median(record[a-1]),median(wait[a-1]),t<=0&&g<=0?"PASS":"FAIL"); }
 	}
-	std::printf("DR32_PLAN_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
+	std::printf("DR32_INDEX_DIAGNOSTIC block=%d physical_amd=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
 	return 0;
 }
