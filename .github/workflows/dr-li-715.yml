@@ -1,0 +1,20 @@
+name: PRC isolated direct initial shadow fill
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-715-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Exact first fill and known mutation
+        run: cargo test --locked -p victory-gpu --lib first_shadow_fill_is_exact_and_preserves_known_gpu_stores -- --nocapture
+      - name: Paired original and direct fill
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib prc_direct_shadow_fill_paired -- --ignored --nocapture --test-threads=1 | tee shadow.log
+          test "$(grep -c PRC_DIRECT_SHADOW shadow.log)" -eq 24
