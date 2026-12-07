@@ -1,0 +1,13 @@
+name: DR XX unsubmitted barrier lifetime baseline
+on:
+  push:
+    branches: ['btd/dr20-barrier-lifetime-oracle-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib unsubmitted_resource_barriers_retain_their_host_copy -- --nocapture --test-threads=1

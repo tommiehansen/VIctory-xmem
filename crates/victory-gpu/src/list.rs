@@ -2672,3 +2672,35 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test,windows))]
+mod dr20_barrier_lifetime {
+    use super::*;
+    #[test]
+    fn unsubmitted_resource_barriers_retain_their_host_copy() {
+        let host=crate::host::host().expect("WARP host");
+        let target=crate::resource::dr20_test_uav_texture();
+        let copy=crate::resource::host_copy(target).expect("actual host UAV texture");
+        let weak=std::sync::Arc::downgrade(&copy);
+        let mut recorded=boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_mut(&mut *recorded).cast();
+        let b=Barrier {kind:2,flags:0,first:target,second:0,last:0};
+        assert_eq!(barrier(this,1,&b),0);
+        close(this);
+        drop(copy);
+        let release=crate::object::slot::<extern "system" fn(This)->u32>(target,0x10);
+        assert_eq!(release(target),0);
+        assert!(weak.upgrade().is_some(),"initial retirement lag");
+        // Advance the actual synchronous submission/retirement sequence
+        // past the 128-submission lag without ever submitting the recorded
+        // UAV barrier. The command can still be submitted by the title.
+        let unrelated=host.new_list().unwrap();
+        unrelated.close();
+        for _ in 0..132 {host.execute(&[&unrelated]);}
+        let alive=weak.upgrade().is_some();
+        println!("DR20_BARRIER_OWNER_AFTER_LAG alive={alive}");
+        // Never submit a possibly dangling command. Release the recording.
+        drop(recorded);
+        assert!(alive,"unsubmitted UAV barrier outlived its exact host texture owner");
+    }
+}
