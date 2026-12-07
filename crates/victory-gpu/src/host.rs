@@ -5427,11 +5427,12 @@ impl HostList {
         if let Some(twin)=twin {
             self.twin_use_owned(&depth,&twin,false,write);
         }
-        let wanted=legal_for(depth.flags(),wanted);
+        let flags=depth.flags();
         // Same retention as transition(): move_copy takes the Arc and the
         // list's states retain it through the barrier and submission.
         let texture:&'static ID3D12Resource=unsafe {&*std::ptr::from_ref(&depth.texture)};
         if let Some(before)=self.move_copy(depth,wanted) {
+            let wanted=legal_for(flags,wanted);
             let barrier=transition(texture,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(wanted as i32));
             unsafe {self.list.barriers(&[barrier]);}
         }
