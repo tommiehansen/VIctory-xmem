@@ -31,9 +31,21 @@ struct Groups {
 impl Groups {
     fn new()->Self { Self {last_id:0,last_charge:0,last_count:0,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
 
+    // Under pressure, try adding a reference to an already charged block.
+    // A miss must leave accounting completely untouched.
     #[inline]
-    fn contains(&self,id:u64)->bool {
-        self.last_id==id||self.rest.contains_key(&id)
+    fn add_existing(&mut self,id:u64,charge:u64)->bool {
+        if self.last_id==id {
+            debug_assert_eq!(self.last_charge,charge);
+            self.last_count+=1;
+            return true;
+        }
+        if let Some((old,count))=self.rest.get_mut(&id) {
+            debug_assert_eq!(*old,charge);
+            *count+=1;
+            return true;
+        }
+        false
     }
 
     #[inline(always)]
@@ -50,17 +62,20 @@ impl Groups {
     #[cold]
     #[inline(never)]
     fn switch_group(&mut self,id:u64,charge:u64)->u64 {
-        let (old,count,added)=match self.rest.remove(&id) {
-            Some((old,count))=>{debug_assert_eq!(old,charge);(old,count,0)},
-            None=>(charge,0,charge),
-        };
+        // Revisited blocks already have a stable accounting slot. Do not
+        // remove/reinsert both groups just to change which one is inline.
+        if let Some((old,count))=self.rest.get_mut(&id) {
+            debug_assert_eq!(*old,charge);
+            *count+=1;
+            return 0;
+        }
         if self.last_id!=0 {
             self.rest.insert(self.last_id,(self.last_charge,self.last_count));
         }
         self.last_id=id;
-        self.last_charge=old;
-        self.last_count=count+1;
-        added
+        self.last_charge=charge;
+        self.last_count=1;
+        charge
     }
 
     #[inline]
@@ -160,7 +175,7 @@ pub(super) struct Stats {
 
 pub(super) struct MeshletCache<T> {
     // One pointer per map slot, as in the original Arc<DecodedIb> table.
-    map: AddressMap<Key, Entry<T>>,
+    map: AddressMap<Key, Entry<T>, DirectHashBuilder>,
     budget: u64,
     track_at: u64,
     tracking: bool,
@@ -187,8 +202,10 @@ pub(super) struct MeshletCache<T> {
 
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
+        let groups=Groups::new();
+        let map=AddressMap::new_with_hasher(indexed,groups.rest.hasher().separate());
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, small_started: false, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
+            map, budget, track_at: 0, tracking: true, small_started: false, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups, bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, bypassed: 0, last_sweep: 0,
         }
@@ -235,7 +252,10 @@ impl<T> MeshletCache<T> {
     // never a reservation; actual block charge is checked on admission.
     #[inline(always)]
     pub(super) fn upload_admission(&self) -> (bool, bool) {
-        (self.small_started, self.tracking)
+        // Packing can start before recency accounting becomes necessary.
+        // On the production 512 MiB cache, preserve dedicated cold uploads
+        // through 32 MiB, then amortize medium committed allocations earlier.
+        (self.small_started, self.bytes >= self.track_at/8)
     }
 
     #[inline(always)]
@@ -255,30 +275,50 @@ impl<T> MeshletCache<T> {
 
     #[inline]
     pub(super) fn insert_packed(&mut self,key:Key,value:T,group:Option<u64>,charge:u64)->Removed<T> {
-        let group=group.map(|g|NonZeroU64::new(g).expect("nonzero committed block identity"));
-        // Normal admission never needs the pressure queue or probation.
-        // Cold entries use admission serials; only reused entries need a
-        // recency epoch. Avoid clock/epoch work and repeated peak updates.
-        if charge!=0 && charge<=self.budget && self.bytes<=self.budget-charge && self.eviction.is_none() {
+        // All admitted bytes are bounded by budget. One remaining-capacity
+        // comparison covers both the per-charge and total-charge checks.
+        if charge!=0 && charge<=self.budget-self.bytes && self.eviction.is_none() {
+            // An empty cache cannot replace an existing entry or own a
+            // shared charge. Publish its first dedicated entry directly.
+            if self.entries==0 && group.is_none() {
+                debug_assert_eq!(self.bytes,0);
+                self.misses+=1;
+                let allocation=charge.checked_mul(2).expect("budget charge");
+                let old=self.map.insert_inline(key,Entry {
+                    value,allocation,used:AtomicU64::new(0),serial:self.misses,
+                });
+                debug_assert!(old.is_none());
+                self.entries=1;
+                self.bytes=charge;
+                self.tracking=charge>=self.track_at;
+                self.peak=self.peak.max(charge);
+                return Removed::Empty;
+            }
             self.misses+=1;
-            let added=self.add_charge(group,charge);
+            // Dedicated allocations need no group lookup or Option conversion.
+            let (allocation,added)=match group {
+                None=>(charge.checked_mul(2).expect("budget charge"),charge),
+                Some(id)=>{
+                    let id=NonZeroU64::new(id).expect("nonzero committed block identity");
+                    (Self::allocation(Some(id),charge),self.groups.add(id.get(),charge))
+                }
+            };
             self.bytes+=added;
-            let allocation=Self::allocation(group,charge);
             let entry=Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses};
-            let mut dropped=Removed::new();
             if let Some(old)=self.map.insert_inline(key,entry) {
                 Self::release_charge(&mut self.groups,&mut self.bytes,&old);
-                dropped.push(old.value);
                 self.tracking=self.bytes>=self.track_at;
-            } else {
-                self.entries+=1;
+                self.peak=self.peak.max(self.bytes);
+                return Removed::One(old.value);
             }
+            self.entries+=1;
             if added!=0 {
                 self.tracking=self.bytes>=self.track_at;
                 self.peak=self.peak.max(self.bytes);
             }
-            return dropped;
+            return Removed::Empty;
         }
+        let group=group.map(|g|NonZeroU64::new(g).expect("nonzero committed block identity"));
         self.insert_inner(key,value,group,charge,0)
     }
 
@@ -339,14 +379,22 @@ impl<T> MeshletCache<T> {
             for _ in 0..count {
                 if self.bytes <= target { break; }
                 let Some((key,serial))=queue.pop_front() else { break; };
-                let Some(entry)=self.map.get_inline(&key) else { continue; };
-                if entry.serial != serial { continue; }
-                let used=entry.used.load(Ordering::Relaxed);
-                if protect && used & REUSED != 0 && epoch.saturating_sub(used & !REUSED) <= window {
-                    queue.push_back((key,serial));
-                    continue;
+                let mut keep=false;
+                let removed=self.map.take_if(key,|entry| {
+                    if entry.serial!=serial {return false;}
+                    if protect {
+                        let used=entry.used.load(Ordering::Relaxed);
+                        keep=used & REUSED != 0 && epoch.saturating_sub(used & !REUSED)<=window;
+                    }
+                    !keep
+                });
+                if keep {queue.push_back((key,serial));}
+                if let Some(entry)=removed {
+                    self.entries-=1;
+                    Self::release_charge(&mut self.groups,&mut self.bytes,&entry);
+                    dropped.push(entry.value);
+                    self.evicted+=1;
                 }
-                if self.remove(&key,dropped) { self.evicted+=1; }
             }
         }
         debug_assert!(self.bytes<=target);
@@ -371,8 +419,8 @@ impl<T> MeshletCache<T> {
         // the block is shared and admits it; no duplicate hash lookup.
         let added = if self.bytes <= self.budget - charge {
             self.add_charge(group, charge)
-        } else if let Some(g) = group.filter(|g| self.groups.contains(g.get())) {
-            self.add_charge(Some(g), charge)
+        } else if group.is_some_and(|g| self.groups.add_existing(g.get(),charge)) {
+            0
         } else {
             // One-pass misses must not repeatedly displace useful cached
             // data. At full capacity admit new keys only after a second
@@ -490,6 +538,28 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn hwrt_meshlet_cache_first_dedicated_after_free_is_exact() {
+        for budget in [64,128,512<<20] {
+            let mut c=MeshletCache::new_packed(true,budget);
+            let k=(0x1000,3,false);
+            let other=(0x2000,3,true);
+            assert!(c.insert_packed(k,1,None,64).is_empty());
+            assert_eq!(c.stats().bytes,64);
+            assert_eq!(c.stats().entries,1);
+            assert_eq!(c.stats().misses,1);
+            assert_eq!(c.tracking,64>=c.track_at);
+            assert_eq!(c.insert_packed(k,2,None,64).as_slice(),&[1]);
+            assert_eq!(c.get_packed(&k),Some(&2));
+            c.invalidate(&Spans::One((0x1000,0x1001)));
+            assert_eq!((c.stats().bytes,c.stats().entries),(0,0));
+            assert!(c.insert_packed(other,3,None,64).is_empty());
+            assert_eq!(c.get_packed(&other),Some(&3));
+            assert_eq!((c.stats().bytes,c.stats().entries,c.stats().peak),(64,1,64));
+            assert_eq!(c.stats().misses,3);
+        }
+    }
+
+    #[test]
     fn hwrt_meshlet_cache_retirement_preserves_order_and_ownership() {
         let mut removed=Removed::new();
         let a=Arc::new(1);
@@ -506,6 +576,45 @@ mod tests {
         assert_eq!(Arc::strong_count(&a),1);
         assert_eq!(Arc::strong_count(&b),1);
         assert_eq!(Arc::strong_count(&c),1);
+    }
+
+    #[test]
+    fn hwrt_meshlet_cache_medium_packing_threshold_is_independent_of_tracking() {
+        let mut c=MeshletCache::new_packed(true,512<<20);
+        for i in 0..512u64 {
+            assert_eq!(c.upload_admission(),(false,false));
+            c.insert_packed((i*256,3,false),i,None,64<<10);
+        }
+        assert_eq!(c.stats().bytes,32<<20);
+        assert_eq!(c.upload_admission(),(false,true));
+        assert!(!c.tracking);
+        c.invalidate(&Spans::One((0,512*256)));
+        assert_eq!(c.stats().bytes,0);
+        assert_eq!(c.upload_admission(),(false,false));
+    }
+
+    #[test]
+    fn hwrt_meshlet_cache_group_revisits_stay_in_place() {
+        let mut g=Groups::new();
+        assert_eq!(g.add(1,64),64);
+        assert_eq!(g.add(2,128),128);
+        assert!(!g.add_existing(3,256));
+        assert!(g.add_existing(1,64));
+        assert!(g.add_existing(2,128));
+        assert_eq!(g.release(1),0);
+        assert_eq!(g.release(2),0);
+        for _ in 0..256 {
+            assert_eq!(g.add(1,64),0);
+            assert_eq!(g.add(2,128),0);
+            assert_eq!(g.last_id,2);
+        }
+        for _ in 0..256 {
+            assert_eq!(g.release(1),0);
+            assert_eq!(g.release(2),0);
+        }
+        assert_eq!(g.release(1),64);
+        assert_eq!(g.release(2),128);
+        assert!(g.is_empty());
     }
 
     #[test]
