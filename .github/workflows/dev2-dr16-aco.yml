@@ -1,7 +1,7 @@
-name: DR XVI final AMD ISA (compile only)
+name: PR DR XVI final AMD ISA (compile only)
 on:
   push:
-    branches: ['dev2/dr16-aco-qualification-20261207']
+    branches: ['prc/dr16-aco-qualification-20261207']
   workflow_dispatch:
 permissions:
   contents: read
