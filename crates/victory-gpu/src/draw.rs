@@ -6673,10 +6673,12 @@ fn dr39_replication_state_exact() {
     assert_eq!(victory_shader::emit::records(),0,"fixture must run the same non-record root lowering");
     const PAGE:u64=65536;
     const DST_BYTES:u64=3*PAGE;
-    let heap:ID3D12Heap=unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
+    let mut placed_heap:Option<ID3D12Heap>=None;
+    unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
         SizeInBytes:PAGE+DST_BYTES,Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
         Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,..Default::default()
-    }).unwrap()};
+    },&mut placed_heap).unwrap()};
+    let heap=placed_heap.unwrap();
     let placed=|offset:u64,bytes:u64| {
         let mut out:Option<ID3D12Resource>=None;
         unsafe {
