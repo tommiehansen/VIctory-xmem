@@ -460,7 +460,15 @@ pub(crate) struct NativeRawLease {
     slot: u32,
     count: u32,
     // Descriptor heaps do not retain the referenced COM resources.
-    _buffers: Vec<ID3D12Resource>,
+    _buffers: NativeRawBuffers,
+}
+
+// Keep the same strong references through retirement. A singleton lease
+// needs no heap allocation for a one-element Vec.
+#[allow(dead_code)]
+enum NativeRawBuffers {
+    One(ID3D12Resource),
+    Many(Vec<ID3D12Resource>),
 }
 
 impl NativeRawLease {
@@ -580,6 +588,33 @@ pub(crate) fn native_raw_key_one(p: &NativeRawPrepared) -> Option<NativeRawKey> 
         buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
 }
 
+// Same existing recording-local map, with equivalent keys independent
+// of their representation. The common single-record miss allocates no Vec.
+pub(crate) enum NativeRawCacheKey {
+    One(NativeRawKey),
+    Many(Vec<NativeRawKey>),
+}
+
+impl NativeRawCacheKey {
+    pub(crate) fn as_slice(&self) -> &[NativeRawKey] {
+        match self { Self::One(k) => std::slice::from_ref(k), Self::Many(k) => k }
+    }
+}
+
+impl std::borrow::Borrow<[NativeRawKey]> for NativeRawCacheKey {
+    fn borrow(&self) -> &[NativeRawKey] { self.as_slice() }
+}
+
+impl PartialEq for NativeRawCacheKey {
+    fn eq(&self, other: &Self) -> bool { self.as_slice() == other.as_slice() }
+}
+impl Eq for NativeRawCacheKey {}
+impl std::hash::Hash for NativeRawCacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_slice(), state);
+    }
+}
+
 pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
     if prepared.is_empty() || prepared.len() > 8 { return None; }
     prepared.iter().map(native_raw_key_one).collect()
@@ -587,6 +622,15 @@ pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<Nativ
 
 /// Publish a complete table after native_raw_key verified its snapshots.
 pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
+    native_raw_publish_impl::<false>(prepared)
+}
+
+pub(crate) fn native_raw_publish_minimum(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
+    native_raw_publish_impl::<true>(prepared)
+}
+
+#[inline]
+fn native_raw_publish_impl<const ONE: bool>(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
     let count = u32::try_from(prepared.len()).ok()?;
     if count == 0 || count > 8 { return None; }
     let heap = canon().host;
@@ -601,8 +645,12 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
     for (i,p) in prepared.iter().enumerate() {
         heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
     }
-    let lease = NativeRawLease { heap, slot, count,
-        _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() };
+    let buffers = if ONE && count == 1 {
+        NativeRawBuffers::One(prepared[0].buffer.clone())
+    } else {
+        NativeRawBuffers::Many(prepared.iter().map(|p| p.buffer.clone()).collect())
+    };
+    let lease = NativeRawLease { heap, slot, count, _buffers: buffers };
     #[cfg(feature = "diagnostics")]
     native_profile_end(started,"descriptor_publication",count as usize,true);
     Some(lease)
@@ -670,6 +718,12 @@ mod native_record_tests {
         let list = host.new_list().unwrap();
         let real_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
         assert_eq!(native_raw_key_one(&p).as_ref(), real_key.first());
+        let mut keys=std::collections::HashMap::new();
+        keys.insert(NativeRawCacheKey::One(real_key[0].clone()), 9);
+        assert_eq!(keys.get(real_key.as_slice()),Some(&9));
+        keys.insert(NativeRawCacheKey::Many(real_key.clone()), 11);
+        assert_eq!(keys.len(),1);
+        assert_eq!(keys.get(real_key.as_slice()),Some(&11));
         let real = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
         assert_eq!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap(), real);
         use victory_shader::emit::{native_minimum_index,NATIVE_MINIMUM_OOB};
