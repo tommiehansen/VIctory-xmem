@@ -113,6 +113,127 @@ std::arch::global_asm!(
     "mov rax, 0x8000000000000000",
     "vzeroupper",
     "ret",
+    // Exact sparse page capture: compare until the first mismatching
+    // vector pair, reconstruct only its already-matched prefix from the
+    // immutable prior snapshot, then copy the remaining source once.
+    // Unchanged pages need no output stores. Dense late mismatches fall
+    // back to the original fused loop within this 16-page group.
+    // rcx dst, rdx src, r8 prior, r9 pages. Low 16 bits are changed pages;
+    // bit 63 means a fault. Only Windows x64 volatile registers are used.
+    ".globl victory_event_sparse",
+    ".globl victory_event_sparse_at",
+    ".globl victory_event_sparse_after",
+    ".globl victory_event_sparse_failed",
+    "victory_event_sparse:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "vmovq xmm5, r9",
+    ".Ldr15_spage:",
+    "btr r10, 34",
+    "mov eax, 64",
+    ".Ldr15_scan:",
+    "victory_event_sparse_at:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vpxor ymm2, ymm0, ymmword ptr [r8]",
+    "vpxor ymm3, ymm1, ymmword ptr [r8 + 32]",
+    "vpor ymm2, ymm2, ymm3",
+    "vptest ymm2, ymm2",
+    "jnz .Ldr15_changed",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r8, 64",
+    "dec eax",
+    "jnz .Ldr15_scan",
+    "jmp .Ldr15_next",
+    ".Ldr15_changed:",
+    "bts r10, r11",
+    // Bits 32/33/34 are internal late-mismatch/full-loop hints.
+    "cmp eax, 32",
+    "ja .Ldr15_early",
+    "bt r10, 32",
+    "jnc .Ldr15_firstlate",
+    "bts r10, 33",
+    ".Ldr15_firstlate:",
+    "bts r10, 32",
+    "bts r10, 34",
+    ".Ldr15_early:",
+    "mov r9d, eax",
+    "sub r9d, 64",
+    "shl r9d, 6",
+    "movsxd r9, r9d",
+    "test r9, r9",
+    "jz .Ldr15_store",
+    ".Ldr15_prefix:",
+    "vmovdqu ymm2, ymmword ptr [r8 + r9]",
+    "vmovdqu ymm3, ymmword ptr [r8 + r9 + 32]",
+    "vmovdqu ymmword ptr [rcx + r9], ymm2",
+    "vmovdqu ymmword ptr [rcx + r9 + 32], ymm3",
+    "add r9, 64",
+    "jnz .Ldr15_prefix",
+    ".Ldr15_store:",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r8, 64",
+    "dec eax",
+    "jz .Ldr15_next",
+    ".Ldr15_tail:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r8, 64",
+    "dec eax",
+    "jnz .Ldr15_tail",
+    ".Ldr15_next:",
+    "inc r11",
+    "vmovq r9, xmm5",
+    "cmp r11, r9",
+    "jae .Ldr15_done",
+    "bt r10, 33",
+    "jc .Ldr15_fullpage",
+    "bt r10, 34",
+    "jnc .Ldr15_spage",
+    ".Ldr15_fullpage:",
+    "vpxor ymm2, ymm2, ymm2",
+    "vpxor ymm3, ymm3, ymm3",
+    "mov eax, 64",
+    ".Ldr15_full_loop:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vpxor ymm0, ymm0, ymmword ptr [r8]",
+    "vpxor ymm1, ymm1, ymmword ptr [r8 + 32]",
+    "vpor ymm2, ymm2, ymm0",
+    "vpor ymm3, ymm3, ymm1",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r8, 64",
+    "dec eax",
+    "jnz .Ldr15_full_loop",
+    "vpor ymm2, ymm2, ymm3",
+    "vptest ymm2, ymm2",
+    "jz .Ldr15_fullsame",
+    "bts r10, r11",
+    "bts r10, 34",
+    "jmp .Ldr15_next",
+    ".Ldr15_fullsame:",
+    "btr r10, 34",
+    "jmp .Ldr15_next",
+    "victory_event_sparse_after:",
+    ".Ldr15_done:",
+    "mov eax, r10d",
+    "vzeroupper",
+    "ret",
+    "victory_event_sparse_failed:",
+    "mov rax, 0x8000000000000000",
+    "vzeroupper",
+    "ret",
     ".globl victory_wc_lines",
     ".globl victory_wc_at",
     ".globl victory_wc_after",
@@ -188,6 +309,10 @@ unsafe extern "system" {
     fn victory_event_compare_at();
     fn victory_event_compare_after();
     fn victory_event_compare_failed();
+    fn victory_event_sparse(dst:*mut u8,src:*const u8,prior:*const u8,pages:usize)->u64;
+    fn victory_event_sparse_at();
+    fn victory_event_sparse_after();
+    fn victory_event_sparse_failed();
     fn victory_wc_lines(dst: *mut u8, src: *const u8, lines: usize) -> u32;
     fn victory_wc_at();
     fn victory_wc_after();
@@ -244,45 +369,21 @@ pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>
     Some(masks)
 }
 
-/// Capture each source page exactly once. Only changed pages leave the
-/// reusable L1 scratch page in sparse blocks. Other dst bytes are unspecified.
-/// Dense blocks reuse the original full-capture leaf.
-/// The caller may use the immutable prior snapshot to reconstruct gaps.
+/// Exact sparse capture. A changed page is complete; unchanged dst
+/// pages are unspecified. Source bytes are never read twice.
 pub(crate) fn compare_event_sparse(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>>{
     if dst.len()!=prior.len() || dst.is_empty() || dst.len()%4096!=0 ||
         src.checked_add(dst.len()).is_none() || !std::is_x86_feature_detected!("avx2") || !on(){
         return None;
     }
     let mut masks=Vec::new();
-    let blocks=dst.len().div_ceil(64<<10);
-    masks.try_reserve_exact(blocks).ok()?;
-    masks.resize(blocks,0u16);
-    let mut page=[0u8;4096];
-    let mut dense=false;
-    for (block,mask) in masks.iter_mut().enumerate(){
-        let start=block*(64<<10);
-        let end=(start+(64<<10)).min(dst.len());
-        let pages=(end-start)/4096;
-        // A dense preceding block selects the original direct capture.
-        // Never sample or reread source bytes to make this decision.
-        if dense{
-            let bits=unsafe{victory_event_compare(dst.as_mut_ptr().add(start),
-                (src+start) as *const u8,prior.as_ptr().add(start),pages)};
-            if bits>>63!=0{return None;}
-            *mask=bits as u16;
-        }else{
-            for at in (start..end).step_by(4096){
-                // Failed page invalidates the entire capture.
-                let bits=unsafe{victory_event_compare(page.as_mut_ptr(),
-                    (src+at) as *const u8,prior.as_ptr().add(at),1)};
-                if bits>>63!=0{return None;}
-                if bits!=0{
-                    dst[at..at+4096].copy_from_slice(&page);
-                    *mask|=1u16<<((at-start)/4096);
-                }
-            }
-        }
-        dense=mask.count_ones() as usize*2>=pages;
+    masks.try_reserve_exact(dst.len().div_ceil(64<<10)).ok()?;
+    for at in (0..dst.len()).step_by(64<<10){
+        let pages=(dst.len()-at).min(64<<10)/4096;
+        let mask=unsafe{victory_event_sparse(dst.as_mut_ptr().add(at),
+            (src+at) as *const u8,prior.as_ptr().add(at),pages)};
+        if mask>>63!=0{return None;}
+        masks.push(mask as u16);
     }
     #[cfg(test)]
     FUSED_EVENT_BYTES.fetch_add(dst.len() as u64,Ordering::Relaxed);
@@ -290,6 +391,9 @@ pub(crate) fn compare_event_sparse(dst:&mut[u8],src:usize,prior:&[u8])->Option<V
 }
 
 pub(crate) fn event_failure(at:usize)->Option<usize> {
+    if (victory_event_sparse_at as *const () as usize..victory_event_sparse_after as *const () as usize).contains(&at){
+        return Some(victory_event_sparse_failed as *const () as usize);
+    }
     if (victory_event_compare_at as *const () as usize..victory_event_compare_after as *const () as usize).contains(&at){
         return Some(victory_event_compare_failed as *const () as usize);
     }
@@ -731,6 +835,35 @@ mod tests {
         }
         assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
         assert_eq!(out,old);
+    }
+
+    #[test]
+    fn dr15_sparse_capture_late_mismatch_and_dense_fallback_exact(){
+        if !std::is_x86_feature_detected!("avx2"){return;}
+        assert!(on());
+        let src=Pages::new(16*4096);
+        let old=vec![0x31u8;src.1];
+        unsafe{src.0.write_bytes(0x31,src.1);}
+        for at in [4095usize,3*4096-1,4*4096+32,15*4096+4095]{
+            unsafe{src.0.add(at).write(0x92);}
+        }
+        let mut full=vec![0u8;src.1];
+        let mut sparse=vec![0xAAu8;src.1];
+        let expected=compare_event(&mut full,src.0 as usize,&old).unwrap();
+        assert_eq!(expected,[0x8015]);
+        assert_eq!(compare_event_sparse(&mut sparse,src.0 as usize,&old).unwrap(),expected);
+        for page in [0usize,2,4,15]{
+            let range=page*4096..(page+1)*4096;
+            assert_eq!(sparse[range.clone()],full[range]);
+        }
+        let mut protect=0;
+        unsafe{
+            // The late first mismatch selects the full loop on page 1.
+            assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protect),0);
+            assert!(compare_event_sparse(&mut sparse,src.0 as usize,&old).is_none());
+            assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protect),0);
+        }
+        assert_eq!(compare_event_sparse(&mut sparse,src.0 as usize,&old).unwrap(),expected);
     }
 
     /// Missing, forbidden and read-only pages: the copy fails, at any byte,
