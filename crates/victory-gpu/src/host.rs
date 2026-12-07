@@ -4623,8 +4623,12 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        // Only joined late submissions consume these offsets. Ordinary
+        // submissions never build or allocate the partition map.
+        let track_parts = late && !parts.is_empty();
+        #[cfg(test)]
+        let track_parts = track_parts || DR18_EAGER_FIRSTS.get();
+        let mut firsts = track_parts.then(|| Vec::with_capacity(runs.len()));
         let mut batch = Batch::default();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
@@ -4666,7 +4670,9 @@ impl Host {
         let mut pooled = Vec::new();
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
-            firsts.push(lists.len());
+            if let Some(firsts) = &mut firsts {
+                firsts.push(lists.len());
+            }
             if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
                 lists.push(Some(prelude));
             }
@@ -4723,7 +4729,9 @@ impl Host {
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             lists.insert(0, Some(ahead));
             lists.push(Some(behind));
-            firsts.iter_mut().for_each(|first| *first += 1);
+            if let Some(firsts) = &mut firsts {
+                firsts.iter_mut().for_each(|first| *first += 1);
+            }
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
@@ -4734,12 +4742,15 @@ impl Host {
             if let Some([front, behind]) = self.span_lists([feed_begin, feed_steps, feed_finish]) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
+                if let Some(firsts) = &mut firsts {
+                    firsts.iter_mut().for_each(|first| *first += 1);
+                }
             }
-            let cuts: Vec<usize> = parts
-                .iter()
-                .filter_map(|&n| firsts.get(n).copied())
-                .collect();
+            let cuts: Vec<usize> = firsts.as_ref().map_or_else(Vec::new, |firsts| {
+                parts.iter().filter_map(|&n| firsts.get(n).copied()).collect()
+            });
+            #[cfg(test)]
+            DR18_FIRSTS_COUNT.set(firsts.as_ref().map_or(0, Vec::len));
             let inside = barriers_at(lists.len(), &cuts);
             PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
             let lists = if !inside.is_empty() && parts_in_one_call() {
@@ -4837,7 +4848,8 @@ impl Host {
                 Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
             }
         }
-        let _ = &firsts;
+        #[cfg(test)]
+        DR18_FIRSTS_COUNT.set(firsts.as_ref().map_or(0, Vec::len));
         preludes_sent(pooled, *submitted, unsafe {
             self.fence.GetCompletedValue()
         });
@@ -10483,4 +10495,68 @@ fn long_frame() {
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR18_EAGER_FIRSTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DR18_FIRSTS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn dr18_partition_offsets_submission() {
+    use std::{hint::black_box,time::Instant};
+    let host=host().expect("WARP host");
+    let (a,ap)=host.shared_buffer(65536).unwrap();
+    let (b,bp)=host.shared_buffer(65536).unwrap();
+    let (c,cp)=host.shared_buffer(65536).unwrap();
+    let pattern:Vec<u8>=(0..65536usize).map(|i|(i.wrapping_mul(13)^(i>>8)) as u8).collect();
+    unsafe{std::ptr::copy_nonoverlapping(pattern.as_ptr(),ap,65536);}
+    let make=|n:usize| {
+        let lists:Vec<_>=(0..n).map(|_|host.new_list().unwrap()).collect();
+        unsafe {
+            lists[0].list.CopyBufferRegion(&b,0,&a,0,65536);
+            if n>1 { lists[n-1].list.CopyBufferRegion(&c,0,&b,0,65536); }
+            else { lists[0].list.CopyBufferRegion(&c,0,&a,0,65536); }
+        }
+        for list in &lists {list.close();}
+        lists
+    };
+    for candidate in [false,true] {
+        DR18_EAGER_FIRSTS.set(!candidate);
+        for parts in [&[][..],&[1,3,3,6,9][..]] {
+            let lists=make(8);
+            unsafe{std::ptr::write_bytes(cp,0,65536);}
+            let order=(0..lists.len()).collect();
+            let detached=lists.into_iter().map(crate::list::Detached::dr18_from_host).collect();
+            host.execute_parts(detached,order,parts);
+            settle_for_fence();
+            assert_eq!(DR18_FIRSTS_COUNT.get(),if candidate&&parts.is_empty(){0}else{8});
+            assert_eq!(unsafe{std::slice::from_raw_parts(cp,65536)},&pattern[..]);
+            println!("DR18_PARTS_EXACT candidate={candidate} cuts={} offsets={}",parts.len(),DR18_FIRSTS_COUNT.get());
+        }
+    }
+    for n in [1,32,128] {
+        let lists=make(n);
+        let refs=lists.iter().collect::<Vec<_>>();
+        let run=|candidate:bool| {
+            DR18_EAGER_FIRSTS.set(!candidate);
+            let began=Instant::now();
+            for _ in 0..4 {host.execute(black_box(&refs));}
+            let ns=began.elapsed().as_nanos();
+            assert_eq!(DR18_FIRSTS_COUNT.get(),if candidate{0}else{n});
+            assert_eq!(unsafe{std::slice::from_raw_parts(cp,65536)},&pattern[..]);
+            ns
+        };
+        for candidate in [false,true] {run(candidate);}
+        for block in 0..8 {
+            for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let ns=run(candidate);
+                println!("DR18_OFFSETS n={n} block={block} candidate={candidate} ns={ns} offsets={}",DR18_FIRSTS_COUNT.get());
+            }
+        }
+    }
+    DR18_EAGER_FIRSTS.set(false);
+    unsafe{assert!(host.device.GetDeviceRemovedReason().is_ok());}
 }
