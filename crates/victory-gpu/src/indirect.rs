@@ -3410,6 +3410,149 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         }
     }
 
+
+    #[test]
+    #[ignore = "real native draw execution, clamp and timing on WARP"]
+    fn dr33_multidraw_warp() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        const HLSL: &str = r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
+struct V { float4 pos : SV_Position; nointerpolation uint id : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint v : SV_VertexID, uint i : SV_InstanceID) {
+    float2 tile = float2(i%8, i/8)*8;
+    float2 p = tile + (v==0 ? float2(0,0) : v==1 ? float2(8,0) : float2(0,8));
+    V o; o.pos=float4(p.x/32-1,1-p.y/32,0,1); o.id=i; return o;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
+"#;
+        let mut warp=WarpHarness::new().expect("WARP required");
+        let vs=crate::host::compile(HLSL,s!("vs"),s!("vs_5_1")).expect("vertex shader");
+        let ps=crate::host::compile(HLSL,s!("ps"),s!("ps_5_1")).expect("pixel shader");
+        let root:ID3D12RootSignature=unsafe{warp.device.CreateRootSignature(0,&vs).unwrap()};
+        let mut blend=D3D12_BLEND_DESC::default();blend.RenderTarget[0].RenderTargetWriteMask=0xf;
+        let mut formats=[DXGI_FORMAT(0);8];formats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        let code=|b:&[u8]|D3D12_SHADER_BYTECODE{pShaderBytecode:b.as_ptr().cast(),BytecodeLength:b.len()};
+        let pso:ID3D12PipelineState=unsafe{
+            warp.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),VS:code(&vs),PS:code(&ps),
+                BlendState:blend,SampleMask:u32::MAX,RasterizerState:D3D12_RASTERIZER_DESC{
+                    FillMode:D3D12_FILL_MODE_SOLID,CullMode:D3D12_CULL_MODE_NONE,DepthClipEnable:true.into(),..Default::default()
+                },DepthStencilState:D3D12_DEPTH_STENCIL_DESC{
+                    DepthEnable:false.into(),DepthWriteMask:D3D12_DEPTH_WRITE_MASK_ZERO,DepthFunc:D3D12_COMPARISON_FUNC_ALWAYS,..Default::default()
+                },PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,NumRenderTargets:1,RTVFormats:formats,
+                SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+            }).unwrap()
+        };
+        let mut target:Option<ID3D12Resource>=None;
+        unsafe{
+            warp.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:64,Height:64,
+                    DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()},
+                D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut target).unwrap();
+        }
+        let target=target.unwrap();
+        let heap:ID3D12DescriptorHeap=unsafe{warp.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+            Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV,NumDescriptors:1,..Default::default()
+        }).unwrap()};
+        let rtv=unsafe{heap.GetCPUDescriptorHandleForHeapStart()};
+        unsafe{warp.device.CreateRenderTargetView(&target,None,rtv);}
+        let (src,src_ptr,src_gpu)=warp.shared_buffer(4096);
+        let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
+        let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
+        let scratch=warp.default_uav(64<<10);
+        let (back,back_ptr,_)=warp.shared_buffer(64*64*4);
+        let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(16);
+        unsafe{std::ptr::copy_nonoverlapping([0u16,1,2].as_ptr(),indices_ptr.cast(),3);}
+        let pass=make_from(&warp.device,batch::SOURCE).expect("existing clamp");
+        let (stamp_back,stamp_ptr,_)=warp.shared_buffer(16);
+        let stamps:ID3D12QueryHeap=unsafe{warp.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{
+            Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+        }).unwrap()};
+        let frequency=unsafe{warp.queue.GetTimestampFrequency().unwrap()} as f64;
+        let mut pixels=0u64;
+        for kind in [0u32,1]{
+            let stride=batch::words(kind).unwrap()*4;
+            let single=warp.signature(kind,stride);
+            let multi=warp.signature(kind,batch::SLOT);
+            for count in [8u32,16,24,32]{
+                unsafe{
+                    std::ptr::write_bytes(src_ptr,0,4096);
+                    for i in 0..count{
+                        let at=src_ptr.add(64+(i*stride) as usize).cast::<u32>();
+                        let words=if kind==0{[3,1,0,i,0]}else{[3,1,0,0,i]};
+                        std::ptr::copy_nonoverlapping(words.as_ptr(),at,(stride/4) as usize);
+                    }
+                }
+                let mut run=|candidate:bool,warp:&mut WarpHarness|{
+                    let started=std::time::Instant::now();
+                    unsafe{std::ptr::write_bytes(budget_ptr,0,256);}
+                    batch::record(&pass,&warp.list,(&scratch,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                    let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
+                    assert_eq!(table.place(7,0,kind),Some(0));
+                    let at=if candidate{table.place_run(7,64,kind,stride,count).unwrap()}else{
+                        for i in 0..count{assert_eq!(table.place(7,64+u64::from(i*stride),kind),Some(u64::from((i+1)*batch::SLOT)));}
+                        u64::from(batch::SLOT)
+                    };
+                    unsafe{
+                        warp.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        warp.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                        warp.list.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:64.0,Height:64.0,MinDepth:0.0,MaxDepth:1.0}]);
+                        warp.list.RSSetScissorRects(&[RECT{left:0,top:0,right:64,bottom:64}]);
+                        warp.list.SetGraphicsRootSignature(&root);
+                        warp.list.SetPipelineState(&pso);
+                        warp.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        if kind==1{warp.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW{BufferLocation:indices_gpu,SizeInBytes:6,Format:DXGI_FORMAT_R16_UINT}));}
+                        warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
+                        if candidate{batch::execute_run(&warp.list,&multi,&scratch,at,count);}else{
+                            for i in 0..count{warp.list.ExecuteIndirect(&single,1,&scratch,at+u64::from(i*batch::SLOT),None,0);}
+                        }
+                        warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                        warp.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
+                        warp.list.ResourceBarrier(&[transition(&target,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&scratch,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COMMON)]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&back),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:0,
+                                Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:64,Height:64,Depth:1,RowPitch:256}}}};
+                        let src=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&target),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                        warp.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        warp.list.ResourceBarrier(&[transition(&target,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    }
+                    let record=started.elapsed().as_secs_f64()*1e6;
+                    warp.submit_and_wait();
+                    let total=started.elapsed().as_secs_f64()*1e6;
+                    let gpu=unsafe{(stamp_ptr.cast::<u64>().add(1).read_volatile()-stamp_ptr.cast::<u64>().read_volatile()) as f64*1e6/frequency};
+                    let image=unsafe{std::slice::from_raw_parts(back_ptr,64*64*4).to_vec()};
+                    let spent=unsafe{budget_ptr.cast::<u32>().read_volatile()};
+                    assert_eq!(spent,count*3);
+                    for i in 0..count as usize{
+                        let at=((i/8*8+1)*64+i%8*8+1)*4;
+                        assert_eq!(&image[at..at+4],&[(i+1) as u8,0,0,255],"actual draw {i}");
+                    }
+                    pixels+=4096;
+                    (image,total,gpu,record)
+                };
+                for _ in 0..3{assert_eq!(run(false,&mut warp).0,run(true,&mut warp).0);}
+                let mut total=Vec::new();let mut gpu=Vec::new();
+                for pair in 0..24{
+                    let(a,b)=if pair%2==0{(run(false,&mut warp),run(true,&mut warp))}else{let b=run(true,&mut warp);(run(false,&mut warp),b)};
+                    assert_eq!(a.0,b.0,"full target");
+                    total.push((b.1/a.1-1.0)*100.0);gpu.push(b.2-a.2);
+                    println!("DR33_DRAW_PAIR kind={kind} count={count} pair={pair} total_us={:.3},{:.3} gpu_us={:.3},{:.3} record_us={:.3},{:.3}",a.1,b.1,a.2,b.2,a.3,b.3);
+                }
+                total.sort_by(f64::total_cmp);gpu.sort_by(f64::total_cmp);
+                let t=(total[11]+total[12])*0.5;let g=(gpu[11]+gpu[12])*0.5;
+                println!("DR33_DRAW_GATE kind={kind} count={count} calls={count}->1 total_pct={t:.6} gpu_delta_us={g:.3} strict={}",if t<=0.0&&g<=0.0{"PASS"}else{"FAIL"});
+            }
+        }
+        println!("DR33_DRAW_EXACT pixels={pixels} cases=8");
+        drop((src,indices));
+    }
+
     /// What a batch's table says of records added to it: one job per
     /// record, charged for every execution that reads it, and none for what
     /// the pass cannot read.
