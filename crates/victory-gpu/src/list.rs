@@ -430,8 +430,8 @@ fn can_replay(list:&List)->bool {
     if !host.has_native_query() && !list.earlier.iter().any(|p|p.host.has_native_query()) {
         return false;
     }
-    // One-shot callbacks and pooled texture readbacks require their own
-    // replay protocol; never give those recordings a shared body yet.
+    // Callback and arena recordings still require a replay protocol.
+    // Texture readbacks stay owned by the shared recording until retirement.
     host.replay_safe() && list.earlier.iter().all(|p|p.host.replay_safe())
 }
 

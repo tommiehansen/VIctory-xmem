@@ -3875,7 +3875,11 @@ fn read_backs(list: &HostList) {
     for observe in &deferred.after_gpu {
         observe();
     }
-    crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+    if list.replay_sequence.load(Ordering::Acquire)!=0 {
+        crate::texback::land_reusable(&deferred.texture_backs);
+    } else {
+        crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+    }
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -6223,8 +6227,7 @@ impl HostList {
 
     pub(crate) fn replay_safe(&self)->bool {
         let d=self.deferred();
-        !self.arena_uses.load(Ordering::Acquire) && d.texture_backs.is_empty()
-            && d.after_gpu.is_empty()
+        !self.arena_uses.load(Ordering::Acquire) && d.after_gpu.is_empty()
             && !d.copies.iter().any(|s|matches!(s,Step::Run(_)|Step::Host(..)))
     }
 
@@ -10667,4 +10670,46 @@ impl Host {
     pub(crate) fn dr35_timestamp_frequency(&self) -> u64 {
         unsafe { self.queue.GetTimestampFrequency().unwrap() }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dr51_guest_binary_replay_texture_readback() {
+    let host=host().expect("WARP host");
+    let resource=crate::resource::dr47_query_target(28,1,4);
+    let target=crate::texback::Target::new(resource).expect("texture readback target");
+    let copy=target.copy.clone();
+    let (layout,at,size)=crate::resource::title_texture(resource).unwrap();
+    let body=host.new_list().unwrap();
+    body.settle(&copy,0x800);
+    let back=crate::texback::record(&body.list,target).unwrap();
+    body.deferred().texture_backs.push(back);
+    body.close();
+    assert!(body.replay_safe());
+    body.mark_reusable();
+    let rtv=host.rtv(Some(&copy.texture),None);
+    let mut linear=vec![0u8;64*64*4];
+    for (color,expected) in [
+        ([1.0,0.0,0.0,1.0],[255u8,0,0,255]),
+        ([0.0,1.0,0.0,1.0],[0,255,0,255]),
+        ([0.0,0.0,1.0,1.0],[0,0,255,255]),
+    ] {
+        let writer=host.new_list().unwrap();
+        writer.settle(&copy,4);
+        unsafe {writer.list.ClearRenderTargetView(rtv,&color,None);}
+        writer.close();
+        host.execute(&[&writer]);
+        host.execute(&[&body]);
+        let tiled=unsafe {std::slice::from_raw_parts(at as *const u8,size)};
+        layout.detile(tiled,0,0,&mut linear,256,16384).unwrap();
+        assert!(linear.chunks_exact(4).all(|p|p==expected));
+        assert_eq!(body.deferred().texture_backs.len(),1);
+    }
+    // The title allocation is no longer valid. Replaying the retained GPU
+    // body must not publish into freed title memory.
+    let release=crate::object::slot::<extern "system" fn(crate::object::This)->u32>(resource,0x10);
+    assert_eq!(release(resource),0);
+    host.execute(&[&body]);
+    assert_eq!(body.deferred().texture_backs.len(),1);
+    println!("DR51_TEXTURE_REPLAY 3 exact pixel passes and invalidated allocation");
 }
