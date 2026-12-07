@@ -1,0 +1,26 @@
+name: DR XVIII immutable pipeline device facts
+on:
+  push:
+    branches: ['btd/dr18-pipeline-device-facts-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - name: Actual sampler PSO construction, GPU execution and paired elapsed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr18_pipeline_device_facts_actual -- --nocapture --test-threads=1 2>&1 | tee pipeline-facts.log
+          test "$(grep -c 'DR18_PIPELINE_EXACT baseline=' pipeline-facts.log)" = 2
+          test "$(grep -c 'DR18_PIPELINE_FACTS block=' pipeline-facts.log)" = 32
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-facts
+          path: pipeline-facts.log
