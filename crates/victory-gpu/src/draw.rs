@@ -6675,3 +6675,100 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual root SRV table preparation and fenced GPU readback"]
+fn pr_root_table_publication_paired() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let heap=crate::descriptor::canon_heap(1024).expect("view heap");
+    let mirrored=heap.host().expect("host heap");
+    let buffers=[crate::resource::test_buffer(65536),crate::resource::test_buffer(65536)];
+    let words=[0x12345678u32,0xdeadbeefu32];
+    let addresses=buffers.map(|b|crate::resource::buffer_bytes(b).unwrap().0 as u64);
+    for (a,w) in addresses.into_iter().zip(words) {
+        unsafe{(a as *mut u32).write(w);}
+    }
+    const HLSL:&str=r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants=1,b0)"
+ByteAddressBuffer input:register(t0);
+RWByteAddressBuffer output:register(u0);
+cbuffer C:register(b0){uint at;}
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(){output.Store(at*4,input.Load(0));}
+"#;
+    let (root,pso)=unsafe{
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("pr_root_table"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let (output,out)=host.shared_buffer(4096).expect("GPU readback");
+    for case in ["warm","mixed","mutation","epoch","null"] {
+        let run=|candidate:bool|{
+            PR_ROOT_TABLE_BASELINE.set(!candidate);
+            PR_ROOT_TABLE_CALLS.set(0);
+            let mut state=State::default();
+            state.heaps=[std::ptr::from_ref(heap) as usize,0];
+            let list=host.new_list().unwrap();
+            unsafe{
+                std::ptr::write_bytes(out,0xa5,4096);
+                list.list.SetDescriptorHeaps(&[Some(mirrored.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+            }
+            let mut ns=0u128;
+            let mut expected=Vec::new();
+            for i in 0..256usize {
+                let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
+                let address=(case!="null").then_some(addresses[side]);
+                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                    state.set_view(true,0,address.unwrap_or(0));
+                }
+                if case=="epoch"&&i%16==0 {list.changed_something();}
+                let began=std::time::Instant::now();
+                assert!(state.root_srv_table(&list,address,0,true,false));
+                ns+=began.elapsed().as_nanos();
+                unsafe{
+                    list.list.SetComputeRoot32BitConstant(2,i as u32,0);
+                    list.list.Dispatch(1,1,1);
+                }
+                expected.push(if case=="null"{0}else{words[side]});
+            }
+            let calls=PR_ROOT_TABLE_CALLS.get();
+            let wanted=if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"|"null"=>1,"mixed"|"epoch"=>16,_=>256}
+            }else{256};
+            assert_eq!(calls,wanted,"{case}");
+            list.close();host.execute(&[&list]);
+            assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u32>(),256)},expected.as_slice(),"{case}");
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            state.tables_done();
+            (ns,calls)
+        };
+        run(false);run(true);
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("PR_ROOT_TABLE case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={} candidate_calls={}",b.0,c.0,b.1,c.1);
+        }
+    }
+    PR_ROOT_TABLE_BASELINE.set(false);
+    for b in buffers {
+        crate::object::slot::<extern "system" fn(This)->u32>(b,0x10)(b);
+    }
+}
