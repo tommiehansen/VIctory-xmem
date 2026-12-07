@@ -21,7 +21,7 @@ for track, info in manifest.items():
     if track == "fixed":
         rows += [(track, f"fixed-{case}", None, root/f"fixed-handle-{case}-{m}.dxil", m) for case in (0,1) for m in (0,1)]
     elif track == "ballot":
-        rows += [(track, f"ballot-{case}", None, root/f"dpp-quad-{case}-{m}.dxil", m) for case in range(7) for m in (0,1)]
+        rows += [(track, f"ballot-{case}", None, root/f"dpp-quad-{case}-{m}.dxil", m) for case in range(10) for m in (0,1)]
 with (out/"cases.tsv").open("w") as f:
     for track,case,ps,shader,mode in rows:
         assert shader.is_file(), shader
