@@ -1,7 +1,7 @@
-name: DR XLII minimal readonly copy elimination
+name: DR XLIII depth single lookup settlement
 on:
   push:
-    branches: ['btd/dr42-minimal-depth-copy-20261207']
+    branches: ['btd/dr43-depth-single-lookup-20261207']
 jobs:
   full:
     runs-on: windows-latest
