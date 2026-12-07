@@ -13491,6 +13491,7 @@ impl<'a> Lower<'a> {
             && !inst.name().starts_with("v_cmp_") && !inst.name().starts_with("v_cmpx_");
         #[cfg(all(test, windows))]
         let source_checked = source_checked && TEST_DPP_EXEC_FIX.get();
+        let mut direct_quad = None;
         if source_checked {
             let active = self.active_guard(guard).unwrap_or_else(|| self.s.m.bool(true));
             // In a complete subgroup that reaches this instruction together,
@@ -13504,6 +13505,18 @@ impl<'a> Lower<'a> {
             let complete = !self.counted_dispatch && self.partial_active.is_none()
                 && self.all_lane_block(self.cur_ir) && self.s.wave_size == Some(32)
                 && self.s.threads.is_some_and(|t| t.iter().product::<u32>() % span == 0);
+            if complete && inside.is_none() && self.s.threads.is_some_and(|t| t[1..] == [1,1] && t[0] % 4 == 0) {
+                let lanes = match dpp {
+                    Dpp::Row { ctrl, .. } => Some([0,1,2,3].map(|i| (ctrl >> (2*i) & 3) as u8)),
+                    Dpp::Lanes { sel, .. } if span == 4 &&
+                        (0..4).all(|p| ((sel >> (3*(p+4))) & 7) == (((sel >> (3*p)) & 3) | 4)) =>
+                        Some([0,1,2,3].map(|i| (sel >> (3*i) & 3) as u8)),
+                    _ => None,
+                };
+                direct_quad = lanes.filter(|lanes|
+                    lanes.iter().all(|&l| l == lanes[0]) ||
+                    (0..4).all(|i| (i as u8 ^ lanes[i]) == lanes[0]));
+            }
             if complete && inside.is_none() && (zero || dpp8) {
                 // Inactive source values must be zero before the lane shuffle.
                 let z = k(self, 0);
@@ -13513,7 +13526,10 @@ impl<'a> Lower<'a> {
                     valid
                 } else {
                     let bit = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
-                    let read = self.read_lane(bit, safe_src);
+                    let read = match direct_quad {
+                        Some(lanes) => self.quad_read(bit, lanes),
+                        None => self.read_lane(bit, safe_src),
+                    };
                     let z = k(self, 0);
                     self.s.m.cmp(c, pred::NE, read, z)
                 });
@@ -13534,6 +13550,8 @@ impl<'a> Lower<'a> {
             && self.helpers_read(quad)
         {
             self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+        } else if let Some(lanes) = direct_quad {
+            self.quad_read(x, lanes)
         } else {
             self.read_lane(x, safe_src)
         };
