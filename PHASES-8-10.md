@@ -4,8 +4,8 @@ Read [ACTIVE-CHECKPOINT.md](ACTIVE-CHECKPOINT.md). [Archive index](archive/old_a
 ## DR XXIII — Lead acknowledged triple review
 Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). Accepted: DR XV/HWRT finish exclusive stacks; Dev one bounded read-only depth-twin candidate after regression closure; Dev2 one guarded specialization or exact kernel fusion after existing gates; PR selective transfer capability/activation diagnostics only, no production routing until evidence and assignment; DR research only. Deferred broad render graph, direct SPIR-V, blanket SDMA, async compute and arbitrary kernels: insufficient representative evidence. Distributed via ACTIVE-CHECKPOINT.md to all owners; Dev2/PR owner registers linked. No duplicate work or FPS promises.
 
-## DR — Kyty handoff awaiting Lead ACK
-[Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): queue Native Occlusion Queries + Multi-Draw Reconstruction first; assign owners when capacity permits, preserve regression-first gates. Lead acknowledge/route; PR credit exact external sources per [PR-FORMAT](PR-FORMAT.md).
+## DR — Kyty handoff acknowledged
+[Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev native occlusion activation audit after Depth Twin/PSO; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
 ## Dev — DR XXVIII (50% depth-twin closure / 40% PSO ownership / 10% further acceleration)
 Latest user directive: regressions have highest priority; immediately address failures. Maintain strict exactness and timing gates. Useful maintenance during CI; check CI last. No unchanged negative reruns, overlapping owners, upstream merges or force pushes. Actual allocation not measured.
