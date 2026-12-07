@@ -575,6 +575,21 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+// A cheap signature-only rejection before decoding native programs.
+fn potential_unused_mesh_row(
+    outputs: &[container::SigElement],
+    consumer: &[container::SigElement],
+) -> bool {
+    outputs.iter().any(|o| {
+        o.row.is_some()
+            && o.kind == 0
+            && !o.half
+            && !o.name.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("sv_"))
+            && !consumer.iter().any(|c| c.index == o.index
+                && c.name.eq_ignore_ascii_case(&o.name))
+    })
+}
+
 // Only entire ordinary per-vertex rows with an exact native mapping are
 // removed. Never infer that a declared pixel input is unused from its mask.
 fn unused_mesh_rows(
@@ -637,6 +652,7 @@ pub fn translate_mesh_for_pixel(
     let consumer = signature(pixel_inputs.data)?;
     let Some(output) = c.part(FourCC::OSG1) else { return Ok(None); };
     let outputs = signature(output.data)?;
+    if !potential_unused_mesh_row(&outputs, &consumer) { return Ok(None); }
     let prims = c.part(FourCC::PSG1).map(|p| signature(p.data)).transpose()?.unwrap_or_default();
     let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
@@ -2922,6 +2938,10 @@ mod tests {
         assert_eq!(before.len(), 3);
         assert_eq!(after.len(), 2);
         assert_eq!(before[..2], after[..]);
+        let pc = Container::parse(&pixel.dxil).unwrap();
+        let consumer = signature(pc.part(FourCC::ISG1).unwrap().data).unwrap();
+        assert!(potential_unused_mesh_row(&before, &consumer));
+        assert!(!potential_unused_mesh_row(&after, &consumer));
         assert!(candidate.dxil.len() < base.dxil.len());
         println!("DR16_MESH_EXPORTS rows=3->2 bytes={}->{}", base.dxil.len(), candidate.dxil.len());
     }
