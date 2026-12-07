@@ -19,9 +19,9 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev critical native occlusion implementation and CI qualification; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR L
-- [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 55%, Depth 20%, PSO 20%, #709 5%.
-- Native 7bc80110 CI47904350134 7/7 exact on/off actual 0/1/0/1 replay+duplicate; d358ee5a CI47904480415 8/8 exact on/off texture replay, timing FAIL off6/8 on7/8. PR ACK scoped. 82bd4376 CI47905170927 PASS16/16 timing, 8/8 exact on/off; qualified scoped handoff to PR (tracking/pr-completion DR-L-NATIVE-QUERY-QUALIFIED-HANDOFF.md); a3b35caf pool CI47905252219 9/9 exact, timing7/8 each FAIL; 993af8a7 split/owner CI47906152019 running; latest 5cfc39e0 singleton CI47906644013 running. Six fused gates and arena/callback exclusions open.
+## Dev — DR LI
+- [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 50%, Depth 25%, PSO 20%, #709 5%.
+- Native 82bd4376 CI47905170927 PASS16/16, 8/8 each mode; 993af8a7 CI47906152019 PASS16/16, 11/11 per mode, split/last-owner/upload and 3 overlapping replays exact. Frozen #784 handoff to PR; reject 5cfc39e0 CI47906644013 12/12 exact but 11/16 timing. DR LI destination lifetime a1ff6597 CI47916044251 running (compile normal/diagnostics PASS), front/fallback ownership 332d114a CI47916721192 running. Separate branches, no frozen pin changes. Descriptor pressure, arena/callback and six fused gates open.
 - Depth 795e175f CI47903324641 full13/16 independent13/16 FAIL; 1415b34f CI47904015277 full14/16 independent13/16 FAIL. DSV lifetime and 131072 legal states exact.
 - PSO 5897ee3e CI47903276910 11/14 FAIL; 048942d5 CI47903780655 13/14 FAIL split +0.160965%, 131072 exact.
 - #774/#779 frozen. #709 no new actionable evidence. Scoped handoff delivered; no blanket Ready. Prior checkpoints preserve obligations and PR-owned pins.
