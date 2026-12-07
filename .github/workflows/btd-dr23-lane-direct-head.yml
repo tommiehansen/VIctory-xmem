@@ -1,0 +1,16 @@
+name: DR XXIII direct lane head
+on:
+  push:
+    branches: ['btd/dr23-lane-direct-head-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib queue::behind::tests -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
