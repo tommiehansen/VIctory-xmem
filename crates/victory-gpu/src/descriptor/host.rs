@@ -72,6 +72,28 @@ impl Slots {
         self.all(mask)
     }
 
+    /// Drain the dirty set and enumerate the active rotating part in a
+    /// single walk. A dirty slot remains due even if it is now inactive.
+    /// The first pass rebuilds the range map, so inactive dirty slots are
+    /// ignored there, as in the original full pass.
+    fn sweep<const PARTS: u32>(&self, changed: &Self, all: bool, part: u32) -> Vec<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
+        assert_eq!(self.0.len(), changed.0.len());
+        let mask = if all { u64::MAX } else {
+            (part..u64::BITS).step_by(PARTS as usize).fold(0, |mask, bit| mask | (1 << bit))
+        };
+        let mut out = Vec::new();
+        for (n, (active, dirty)) in self.0.iter().zip(&changed.0).enumerate() {
+            // Drain before observing active membership. A write published
+            // after this exchange remains dirty for the next sweep.
+            let dirty = if dirty.load(Acquire) != 0 { dirty.swap(0, AcqRel) } else { 0 };
+            let active = active.load(Acquire) & mask;
+            Self::of(n, if all { active } else { active | dirty }, &mut out);
+        }
+        out
+    }
+
     /// All of them, and none is left.
     fn take(&self) -> Vec<u32> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -3034,6 +3056,11 @@ impl HostHeap {
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
         self.buffers.part::<PARTS>(part)
+    }
+
+    /// One actual buffer sweep, each due title slot at most once.
+    pub(crate) fn buffer_sweep_slots<const PARTS: u32>(&self, all: bool, part: u32) -> Vec<u32> {
+        self.buffers.sweep::<PARTS>(&self.changed, all, part)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -6782,5 +6809,97 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+}
+
+#[cfg(test)]
+mod dr14_buffer_sweep_tests {
+    use super::Slots;
+    use std::{hint::black_box, time::Instant};
+
+    fn baseline(active: &Slots, changed: &Slots, all: bool, part: u32) -> Vec<u32> {
+        let dirty = changed.take();
+        if all { active.all(u64::MAX) } else {
+            let mut out = active.part::<16>(part);
+            out.extend(dirty);
+            out
+        }
+    }
+
+    #[test]
+    fn dr14_buffer_sweep_union_exact() {
+        let active = Slots::new(65536);
+        let before = Slots::new(65536);
+        let after = Slots::new(65536);
+        let mut seed = 0x1234_5678u32;
+        for round in 0..96 {
+            for _ in 0..4000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let slot = (seed >> 8) & 65535;
+                if seed & 1 == 0 { active.put(slot); } else { active.remove(slot); }
+                before.put(slot);
+                after.put(slot);
+            }
+            let all = round % 31 == 0;
+            let part = round % 16;
+            let mut old = baseline(&active, &before, all, part);
+            old.sort_unstable();
+            old.dedup();
+            let new = active.sweep::<16>(&after, all, part);
+            assert_eq!(old, new);
+            assert!(before.take().is_empty());
+            assert!(after.take().is_empty());
+            // A write published after draining must be visible to the next
+            // scan even when it removes a slot outside the rotating part.
+            let slot = 65535;
+            active.remove(slot);
+            before.put(slot);
+            after.put(slot);
+            assert_eq!(active.sweep::<16>(&after, false, 0), {
+                let mut old = baseline(&active, &before, false, 0);
+                old.sort_unstable(); old.dedup(); old
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "paired CPU benchmark"]
+    fn dr14_buffer_sweep_union_benchmark() {
+        const N: usize = 262144;
+        for (name, all, density, stride) in [
+            ("cold", true, 4usize, 16usize),
+            ("idle", false, 4, N+1),
+            ("sparse", false, 4, 4096),
+            ("streaming", false, 2, 8),
+            ("dense", false, 1, 1),
+        ] {
+            let active = Slots::new(N);
+            let changed = Slots::new(N);
+            for slot in (0..N).step_by(density) { active.put(slot as u32); }
+            let dirty: Vec<u32> = if stride > N { Vec::new() } else {
+                (0..N).step_by(stride).map(|i| i as u32).collect()
+            };
+            let run = |candidate| {
+                for &slot in &dirty { changed.put(slot); }
+                let began = Instant::now();
+                let out = if candidate { active.sweep::<16>(&changed, all, 0) }
+                    else { baseline(&active, &changed, all, 0) };
+                let ns = began.elapsed().as_nanos();
+                black_box(&out);
+                (ns, out)
+            };
+            let (_, mut reference) = run(false);
+            reference.sort_unstable(); reference.dedup();
+            assert_eq!(run(true).1, reference);
+            for block in 0..12 {
+                for candidate in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                    let (ns, mut out) = run(candidate);
+                    let visits = out.len();
+                    out.sort_unstable(); out.dedup();
+                    assert_eq!(out, reference);
+                    println!("DR14_BUFFER_SWEEP case={name} block={block} candidate={candidate} ns={ns} visits={visits} unique={}", reference.len());
+                }
+            }
+        }
     }
 }

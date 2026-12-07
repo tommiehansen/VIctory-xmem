@@ -1067,27 +1067,20 @@ fn heap_buffer_pass(
         spans: indexed,
         unwatched,
     } = &mut *kept;
-    let changed = host.buffer_changes();
     let all = *passes == 0;
     let part = (*passes % HEAP_ROUND) as u32;
     let parts_count = HEAP_ROUND as u32;
     let mut revisited = (!all && indexed.is_some())
         .then(|| vec![false; ranges.0.len().div_ceil(parts_count as usize)]);
-    let slots = if all {
+    if all {
         ranges.0.clear();
         if let Some(indexed) = indexed {
             indexed.0.clear();
         }
-        host.buffer_slots()
-    } else {
-        // The written ones, and this pass's part of the others.
-        if indexed.is_none() {
-            ranges.forget_part(part, parts_count);
-        }
-        let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-        slots.extend(changed);
-        slots
-    };
+    } else if indexed.is_none() {
+        ranges.forget_part(part, parts_count);
+    }
+    let slots = host.buffer_sweep_slots::<{ HEAP_ROUND as u32 }>(all, part);
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
