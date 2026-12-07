@@ -45,3 +45,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXXVII Dev checkpoint 84b46248](2026-12-07/DR-XXXVII-DEV-CHECKPOINT-84b46248.md) — byte-identical prior active checkpoint, all timing negatives and exact source/CI pins.
 
 - [HWRT Ready and small decoder checkpoint](2026-12-07/HWRT-ISSUE-658-6be73de1.md) — exact blob `6be73de1a0c70553f1b27ee79c0319cbbdc6feb7`.
+
+- [HWRT queue reuse and singleton stage diagnostics](2026-12-07/HWRT-ISSUE-658-04b16424.md) — byte-identical blob `04b1642465a9d659b6903a28ba5e15ac75c75a39`.
