@@ -1,7 +1,7 @@
 name: PR native fixed range production binder
 on:
   push:
-    branches: ['prc/dr16-a5-native-range-binding-20261207']
+    branches: ['dev2/audit-a5-small-native-root-20261207']
 permissions:
   contents: read
 jobs:
@@ -17,5 +17,32 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib native_fixed_small_root_exact
           cargo test --locked --release -p victory-gpu --lib pr_native_range_bind_paired -- --ignored --nocapture --test-threads=1 | tee range.log
           test "$(grep -c 'PR_NATIVE_RANGE_BIND mode=' range.log)" = 48
+          python - <<'PY'
+          import re, statistics
+          rows = []
+          for line in open("range.log"):
+              if "PR_NATIVE_RANGE_BIND mode=" in line:
+                  rows.append({k:int(v) for k,v in re.findall(r"(\w+)=(\d+)", line)})
+          assert len(rows) == 48
+          regressions = []
+          for mode in range(3):
+              group = [r for r in rows if r["mode"] == mode]
+              assert len(group) == 16
+              for metric in ("bind", "total"):
+                  def elapsed(r, arm):
+                      if metric == "total":
+                          return sum(r[f"{part}_{arm}_ns"] for part in ("cold","bind","submit"))
+                      return r[f"{metric}_{arm}_ns"]
+                  delta = statistics.median(100*(elapsed(r,"candidate")-elapsed(r,"base"))/elapsed(r,"base") for r in group)
+                  print(f"DEV2_A5_GATE mode={mode} metric={metric} paired_pct={delta:.4f}")
+                  if delta > 0: regressions.append((mode,metric,delta))
+          assert not regressions, regressions
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: a5-small-native-root
+          path: range.log
