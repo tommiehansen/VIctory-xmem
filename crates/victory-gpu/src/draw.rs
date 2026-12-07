@@ -480,6 +480,46 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect()
 }
 
+// Keep the root-table proof separate from unrelated native-payload work.
+#[derive(Default)]
+struct RootTablePublication {
+    epoch: u64,
+    tables: u64,
+    writes: u64,
+}
+
+impl RootTablePublication {
+    fn clear(&mut self) { self.tables = 0; self.writes = 0; }
+
+    fn prepared(&self, epoch: u64, param: u32, writes: bool) -> bool {
+        self.epoch == epoch && 1u64.checked_shl(param).is_some_and(|bit|
+            self.tables & bit != 0 && (!writes || self.writes & bit != 0))
+    }
+
+    fn publish(&mut self, epoch: u64, param: u32, writes: bool) {
+        if self.epoch != epoch {
+            self.clear();
+            self.epoch = epoch;
+        }
+        if let Some(bit) = 1u64.checked_shl(param) {
+            self.tables |= bit;
+            if writes { self.writes |= bit; }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PR_ROOT_TABLE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PR_ROOT_TABLE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn root_table_reuse() -> bool {
+    #[cfg(test)]
+    if PR_ROOT_TABLE_BASELINE.get() { return false; }
+    !cfg!(feature = "diagnostics")
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -536,6 +576,7 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    root_publication: [RootTablePublication; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -617,6 +658,7 @@ impl State {
         self.reflection_miss = None;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.tables_gone = true;
     }
 }
@@ -1313,6 +1355,9 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        if self.pipeline != pipeline as usize {
+            self.root_publication.iter_mut().for_each(RootTablePublication::clear);
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -1320,10 +1365,12 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.host_heaps = [usize::MAX; 2];
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -1334,6 +1381,7 @@ impl State {
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
+        self.root_publication[usize::from(compute)].clear();
         if compute {
             &mut self.compute
         } else {
@@ -1557,6 +1605,7 @@ impl State {
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -2057,6 +2106,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2077,6 +2127,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.root_publication[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2084,6 +2135,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            self.root_publication[usize::from(compute)].clear();
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -2970,6 +3022,10 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        let reuse = root_table_reuse();
+        if reuse && self.root_publication[usize::from(compute)].prepared(list.epoch(), param, writes) {
+            return true;
+        }
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -3039,6 +3095,11 @@ impl State {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
         }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {
+            self.root_publication[usize::from(compute)].publish(list.epoch(),param,writes);
+        }
         true
     }
 
@@ -3055,6 +3116,10 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        let reuse = root_table_reuse();
+        if reuse && self.root_publication[usize::from(compute)].prepared(list.epoch(), param, false) {
+            return true;
+        }
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3120,6 +3185,11 @@ impl State {
             } else {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
+        }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {
+            self.root_publication[usize::from(compute)].publish(list.epoch(),param,false);
         }
         true
     }
@@ -4563,6 +4633,7 @@ impl State {
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.root_publication[1].clear();
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -4853,6 +4924,7 @@ impl State {
         if done {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.root_publication[1].clear();
         }
     }
 
@@ -5666,6 +5738,7 @@ impl State {
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+            self.root_publication[1].clear();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -5884,6 +5957,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+            self.root_publication[1].clear();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
