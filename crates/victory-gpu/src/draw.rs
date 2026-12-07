@@ -2703,7 +2703,7 @@ impl State {
                 let offset = if PR_TABLE_LEGACY_SCAN.get() {
                     self.pr_legacy_scan(list, c, group, table, direct, true, compute)
                 } else {
-                    self.scan::<false>(list, c, group, table, direct, true, compute).unwrap()
+                    self.scan::<false>(list, c, group, table, direct, true, compute)
                 };
                 made.push((group.slot, offset));
                 continue;
@@ -2744,8 +2744,7 @@ impl State {
             crate::um::heat(table, bytes);
             made.push((
                 group.slot,
-                self.scan::<false>(list, c, group, table, direct as u32, true, compute)
-                    .expect("direct table already has an offset"),
+                self.scan::<false>(list, c, group, table, direct as u32, true, compute),
             ));
         }
         made
@@ -2764,9 +2763,10 @@ impl State {
             if PR_TABLE_LEGACY_SCAN.get() {
                 return Some(self.pr_legacy_scan(list, c, group, table, offset, false, compute));
             }
-            return self.scan::<false>(list, c, group, table, offset, false, compute);
+            return Some(self.scan::<false>(list, c, group, table, offset, false, compute));
         }
-        self.scan::<true>(list, c, group, table, 0, false, compute)
+        let offset = self.scan::<true>(list, c, group, table, 0, false, compute);
+        (offset != u32::MAX).then_some(offset)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2779,7 +2779,7 @@ impl State {
         direct: u32,
         is_direct: bool,
         compute: bool,
-    ) -> Option<u32> {
+    ) -> u32 {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
         let tested = TESTED_DEPTH.get();
         let key = (
@@ -2812,12 +2812,15 @@ impl State {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
-            return Some(offset);
+            return offset;
         }
         // A read-only scan hit returns the previous offset, not a fresh
         // snapshot. Allocate and copy only when the scan actually needs it.
         let direct = if LAZY {
-            self.beside(list, table, group.max_dword / 8 + 1, &[])?
+            let Some(offset) = self.beside(list, table, group.max_dword / 8 + 1, &[]) else {
+                return u32::MAX;
+            };
+            offset
         } else { direct };
         let uav_only = hit.is_some();
         if !uav_only {
@@ -2938,7 +2941,7 @@ impl State {
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
         if let Some((_, offset, _)) = hit {
-            return Some(offset);
+            return offset;
         }
         let offset = if uncovered.is_empty() {
             direct
@@ -2952,7 +2955,7 @@ impl State {
         {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
-        Some(offset)
+        offset
     }
 
     #[cfg(test)]
