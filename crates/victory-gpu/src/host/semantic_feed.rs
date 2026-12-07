@@ -365,7 +365,13 @@ fn dr15_graphics_replica_warp_exact() {
         expected[128..192].fill(0x90+i as u8);
         events::graphics_written(base+128,64,0);
         let mixed=host.new_list().expect("mixed copy list");
-        legacy.refresh(&mixed,other as u64,N as u64);
+        if i==0 {
+            legacy.refresh(&mixed,other as u64,N as u64);
+        }else{
+            // Exercise the actual exact CPU-copy notification. A whole-buffer
+            // refresh can expand a four-byte store to a page-sized raw run.
+            crate::shadow::send_copied(other+at,len);
+        }
         mixed.mark_semantic_use();
         mixed.keep(&bound.buffer);mixed.keep(&back);
         mixed.keep(&legacy.buffer);mixed.keep(&legacy_back);
