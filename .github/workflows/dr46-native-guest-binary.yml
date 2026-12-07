@@ -1,7 +1,7 @@
-name: DR XLVI opt-in guest binary query integration
+name: DR XLVII native query recording arena
 on:
   push:
-    branches: ['btd/dr46-native-guest-binary-20261207']
+    branches: ['btd/dr47-native-query-recording-arena-20261207']
 jobs:
   host:
     runs-on: windows-latest
