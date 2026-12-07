@@ -263,6 +263,8 @@ impl Registry {
         let key=(version.span.start,version.lifetime);
         let a=self.allocations.get_mut(&key).expect("current lifetime");
         if !a.eligible || a.open_writes!=0{return false;}
+        #[cfg(windows)]
+        if a.storage_write{return false;}
         let Some(owners)=a.owners.checked_add(1)else{return false;};
         a.owners=owners;
         self.by_object.insert(object,ObjectRef{key,span});

@@ -289,8 +289,10 @@ pub unsafe fn open_pieces(base:u64,slots:u32)->bool {
 
 #[cfg(windows)]
 pub fn holds_piece(address:u64,len:usize)->bool {
-    if !PIECES_OPEN.load(Ordering::Acquire){return false;}
-    read_registry(|r|r.holds_piece(address,len)).unwrap_or(false)
+    // The aperture is immutable after its release publication. Only
+    // actual placement lookup needs the registry lock.
+    pieces_open() && len!=0 && address>=PIECES_BASE.load(Ordering::Relaxed) &&
+        address.checked_add(len as u64).is_some_and(|end|end<=PIECES_END.load(Ordering::Relaxed))
 }
 
 #[cfg(windows)]
@@ -368,7 +370,7 @@ pub unsafe fn prepare_piece_lock(lock:usize,object:usize,address:u64,len:usize,m
 #[cfg(windows)]
 unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8)>,
     expected:Option<&crate::semantic_pieces::native::View>)->Option<(crate::semantic_pieces::native::View,u64)>{
-    if len==0 || !pieces_open(){return None;}
+    if len==0 || !pieces_open() || !crate::safecopy::on(){return None;}
     let host=crate::host::host()?;
     crate::queue::before_sync();
     let (view,stamp)=read_registry(|r|{
@@ -423,9 +425,10 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
             if !current.same_view(&view) || current.version!=view.version ||
                 !r.piece_readback_allowed(current.version) ||
                 current.binding.read_stamp()!=Some(stamp){return;}
-            if !finish(r,&current){return;}
-            unsafe{std::ptr::copy_nonoverlapping(mapped.cast::<u8>(),view.system as *mut u8,len);}
-            copied=true;
+            // A failed copy cannot publish an exclusive title lock.
+            // Keep GPU ownership and allow a fresh readback attempt.
+            if !unsafe{crate::safecopy::copy_event(view.system as *mut u8,mapped.cast::<u8>(),len)}{return;}
+            copied=finish(r,&current);
         });
         if copied{crate::watch::wrote(view.system,len);}
         copied
@@ -1226,6 +1229,10 @@ fn dr15_multi_piece_fill_warp_exact(){
     hooked();
     assert!(unsafe{open_pieces(1<<36,1)});
     const N:usize=8192;
+    let end=(1u64<<36)+(256<<20);
+    assert!(holds_piece(1<<36,1) && holds_piece(end-1,1));
+    assert!(!holds_piece(end-1,2) && !holds_piece(end,1));
+    assert!(!holds_piece(1<<36,0) && !holds_piece(u64::MAX,2));
     let mut system=vec![0x31u8;N];
     let base=system.as_ptr() as usize;
     let a=unsafe{test_allocate_piece(1,&system[..4096])}.unwrap();
@@ -1253,6 +1260,7 @@ fn dr15_multi_piece_fill_warp_exact(){
     // One storage producer crosses the same placement boundary. Both
     // CPU-visible generations stay closed until the complete capture.
     let stream=begin_piece_storage(base+3968,256).unwrap().expect("cross-placement storage");
+    with_registry(|r|assert!(r.attach_piece_alias(3,a,64).is_none(),"no alias admission during storage"));
     assert!(!piece_view(a,4096).unwrap().cpu_current);
     assert!(!piece_view(b,4096).unwrap().cpu_current);
     system[3968..4224].fill(0xc8);

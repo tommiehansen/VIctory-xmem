@@ -553,9 +553,10 @@ fn dr15_submission_replay_exact() {
         value=="1"
     });
     let separate=forced_separate.unwrap_or(false);
-    // Keep historical diagnostic controls and the production default
-    // distinct; the strict replay must exercise the real policy.
-    super::DR15_SEPARATE_UPLOAD.set(forced_separate);
+    // Timestamp controls must retain their original queue policy so
+    // existing phase reports remain comparable. Strict replay is native.
+    let timing_control=std::env::var("DR15_REPLAY_TIMESTAMPS").as_deref()==Ok("1");
+    super::DR15_SEPARATE_UPLOAD.set(forced_separate.or(timing_control.then_some(false)));
     // Historical timestamp pairs use the direct queue clock. The strict
     // uninstrumented replay qualifies the actual copy-lane default.
     let copy_queue=std::env::var_os("DR15_REPLAY_SEPARATE").is_none()
@@ -714,6 +715,10 @@ fn dr15_submission_replay_exact() {
         }
         println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
+    }
+    if semantic && forced_separate.is_none() && !timing_control{
+        assert_eq!(policy_counts,[(frames/2) as u64,0,(frames/4) as u64],
+            "strict replay must execute the production single-copy policy");
     }
     println!("DR15_REPLAY_POLICY mode={mode} inline={} copy_lane={} separate={}",policy_counts[0],policy_counts[1],policy_counts[2]);
     println!("DR15_REPLAY_EXACT mode={mode} frames={frames} warmup={WARM} bytes={n}");
