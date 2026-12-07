@@ -1,6 +1,10 @@
 # Current Lead / Dev / DR coordination — 2026-12-07
 Read [ACTIVE-CHECKPOINT.md](ACTIVE-CHECKPOINT.md). [Archive index](archive/old_archive.md); [complete previous register](archive/2026-12-07/PHASES-8-10-700d11b1.md). Current owner records authoritative; verify live CI/heads. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>.
 
+
+## User directive — external PR regressions and replies (P0)
+[Full handoff and source comments](EXTERNAL-PR-REVIEW-HANDOFF-20261207.md). Lead assign #721 native admission, #760/#755/#762 regressions; coordinate lifetime stack, preserve correctness, no regression waivers. #763/#764/#767 positive physical evidence/replies, #305 older closed report; audit all remaining comments, update public PRs and report verified fixes. #762 already acknowledged, not resolved. User mandates all regression closure and substantive replies.
+
 ## DR XXIII — Lead acknowledged triple review
 Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). Accepted: DR XV/HWRT finish exclusive stacks; Dev one bounded read-only depth-twin candidate after regression closure; Dev2 one guarded specialization or exact kernel fusion after existing gates; PR selective transfer capability/activation diagnostics only, no production routing until evidence and assignment; DR research only. Deferred broad render graph, direct SPIR-V, blanket SDMA, async compute and arbitrary kernels: insufficient representative evidence. Distributed via ACTIVE-CHECKPOINT.md to all owners; Dev2/PR owner registers linked. No duplicate work or FPS promises.
 
