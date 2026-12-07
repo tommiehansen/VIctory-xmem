@@ -35,32 +35,62 @@ pub(super) fn unregister(heap:This,token:Option<(u64,u32)>) {
 // Tokens, not naked GPU pointers, go through the ordinary ordered writes.
 // Missing/unreadable results are visible. A weak registry never extends
 // a recording lifetime and cannot access a freed mapping.
-type Words=HashMap<u64,(Weak<Batch>,usize)>;
+const CAPACITY:u32=256;
+type Words=HashMap<u64,Weak<Batch>>;
 fn words()->&'static Mutex<Words> {
     static WORDS:OnceLock<Mutex<Words>>=OnceLock::new();
     WORDS.get_or_init(Mutex::default)
 }
 struct Batch {
-    first:u64,
-    values:Box<[AtomicU64]>,
+    id:u64,
+    used:std::sync::atomic::AtomicU32,
+    values:[AtomicU64;CAPACITY as usize],
 }
 impl Batch {
-    fn new(count:u32)->Arc<Self> {
-        let b=Arc::new(Self {first:next_id(u64::from(count)),values:(0..count).map(|_|AtomicU64::new(1)).collect()});
-        let mut map=words().lock().unwrap_or_else(|e|e.into_inner());
-        for i in 0..count as usize {map.insert(b.first+i as u64,(Arc::downgrade(&b),i));}
-        b
+    fn new()->Option<Arc<Self>> {
+        static NEXT:AtomicU64=AtomicU64::new(1);
+        let id=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
+            |n|(n<u64::MAX/256).then_some(n+1)).ok()?;
+        let batch=Arc::new(Self {id,used:Default::default(),values:std::array::from_fn(|_|AtomicU64::new(1))});
+        words().lock().unwrap_or_else(|e|e.into_inner()).insert(id,Arc::downgrade(&batch));
+        Some(batch)
     }
 }
 impl Drop for Batch {
     fn drop(&mut self) {
-        let mut map=words().lock().unwrap_or_else(|e|e.into_inner());
-        for i in 0..self.values.len() {map.remove(&(self.first+i as u64));}
+        words().lock().unwrap_or_else(|e|e.into_inner()).remove(&self.id);
     }
 }
 pub(crate) fn value(token:u64)->u64 {
-    let entry=words().lock().unwrap_or_else(|e|e.into_inner()).get(&token).cloned();
-    entry.and_then(|(b,i)|b.upgrade().map(|b|b.values[i].load(Ordering::Acquire))).unwrap_or(1)
+    let entry=words().lock().unwrap_or_else(|e|e.into_inner()).get(&(token>>8)).cloned();
+    entry.and_then(|b|b.upgrade().map(|b|b.values[(token&255) as usize].load(Ordering::Acquire))).unwrap_or(1)
+}
+
+// A recording owns one bounded readback resource and one result registry
+// entry. Each resolve receives a distinct slice, even on repeated indices.
+struct Readback {
+    resource:ID3D12Resource,
+    batch:Arc<Batch>,
+}
+impl Readback {
+    fn new(list:&HostList)->Option<Self> {
+        let host=crate::host::host()?;
+        let resource=host.read_back_buffer(u64::from(CAPACITY)*8)?;
+        let batch=Batch::new()?;
+        let readback=resource.clone();
+        let owner=batch.clone();
+        list.after_gpu(move ||{
+            let count=owner.used.load(Ordering::Acquire) as usize;
+            let mut data=std::ptr::null_mut();
+            let mapped=unsafe {readback.Map(0,None,Some(&mut data))}.is_ok();
+            for (i,v) in owner.values[..count].iter().enumerate() {
+                let value=if mapped && !data.is_null() {u64::from(unsafe {data.cast::<u64>().add(i).read_unaligned()}!=0)}else{1};
+                v.store(value,Ordering::Release);
+            }
+            if mapped {unsafe {readback.Unmap(0,None);}}
+        });
+        Some(Self {resource,batch})
+    }
 }
 
 pub(crate) struct State {
@@ -70,10 +100,10 @@ pub(crate) struct State {
     active:Option<u32>,
     ended:[bool;256],
     invalid:bool,
-    remaining:u32,
+    readback:Option<Readback>,
 }
 impl Default for State {
-    fn default()->Self {Self {identity:0,count:0,heap:None,active:None,ended:[false;256],invalid:false,remaining:256}}
+    fn default()->Self {Self {identity:0,count:0,heap:None,active:None,ended:[false;256],invalid:false,readback:None}}
 }
 impl State {
     pub(crate) fn uncertain(&mut self,list:&HostList) {
@@ -114,28 +144,15 @@ impl State {
     pub(crate) fn resolve(&mut self,list:&HostList,id:u64,first:u32,count:u32,dst:*mut u8)->bool {
         let Some(end)=first.checked_add(count) else {return false;};
         if self.invalid || id==0 || self.identity!=id || self.active.is_some() || count==0 ||
-            count>self.remaining || end>self.count || !self.ended[first as usize..end as usize].iter().all(|v|*v) {return false;}
+            count>CAPACITY || end>self.count || !self.ended[first as usize..end as usize].iter().all(|v|*v) {return false;}
         let Some(heap)=&self.heap else {return false;};
-        let Some(host)=crate::host::host() else {return false;};
-        let Some(readback)=host.read_back_buffer(u64::from(count)*8) else {return false;};
-        let batch=Batch::new(count);
-        unsafe {list.list.ResolveQueryData(heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,first,count,&readback,0);}
-        // Hold readback + values until retirement/replay. Read only once
-        // the GPU finished, before the existing ordered writes are landed.
-        let owner=batch.clone();
-        list.after_gpu(move ||{
-            let mut data=std::ptr::null_mut();
-            let mapped=unsafe {readback.Map(0,None,Some(&mut data))}.is_ok();
-            for (i,v) in owner.values.iter().enumerate() {
-                let value=if mapped && !data.is_null() {u64::from(unsafe {data.cast::<u64>().add(i).read_unaligned()}!=0)}else{1};
-                v.store(value,Ordering::Release);
-            }
-            if mapped {unsafe {readback.Unmap(0,None);}}
-        });
-        for i in 0..count as usize {
-            list.defer_write(unsafe {dst.add(i*8)},Written::NativeBinary(batch.first+i as u64),8);
-        }
-        self.remaining-=count;
+        if self.readback.is_none() {self.readback=Readback::new(list);}
+        let Some(readback)=&self.readback else {return false;};
+        let at=readback.batch.used.load(Ordering::Relaxed);
+        if count>CAPACITY-at {return false;}
+        unsafe {list.list.ResolveQueryData(heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,first,count,&readback.resource,u64::from(at)*8);}
+        readback.batch.used.store(at+count,Ordering::Release);
+        list.defer_native_query_words(dst,(readback.batch.id<<8)|u64::from(at),count);
         true
     }
 }
