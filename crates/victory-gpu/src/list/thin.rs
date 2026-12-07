@@ -1353,6 +1353,126 @@ mod tests {
         assert_eq!(release(allocator),0);
     }
 
+
+    #[cfg(feature="diagnostics")]
+    #[test]
+    #[ignore="actual raster producer, compute consumers, thin replay"]
+    fn pr_cache_sync_graphics_elapsed(){
+        use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::s;
+        let _turn=crate::indirect::tests::warp_turn();
+        let host=crate::host::host().expect("WARP host");
+        const VS:&str=r#"
+float4 main(uint i:SV_VertexID):SV_Position {
+    return float4(float(i&1)*4-1,float(i>>1)*4-1,0,1);
+}
+"#;
+        const PS:&str=r#"
+#define RS "UAV(u0, visibility=SHADER_VISIBILITY_PIXEL)"
+RWByteAddressBuffer output:register(u0);
+[RootSignature(RS)]
+void main(float4 p:SV_Position) {
+    uint i=(uint)p.x+16*(uint)p.y;
+    output.Store(i*4,i*17+3);
+}
+"#;
+        let compile=|source:&str,target:windows::core::PCSTR|{
+            let mut code:Option<ID3DBlob>=None;
+            unsafe { D3DCompile(source.as_ptr().cast(),source.len(),s!("prc"),None,None,s!("main"),target,0,0,&mut code,None).unwrap(); }
+            code.unwrap()
+        };
+        let vs=compile(VS,s!("vs_5_1"));
+        let ps=compile(PS,s!("ps_5_1"));
+        let (groot,gpso)=unsafe{
+            let bytes=std::slice::from_raw_parts(ps.GetBufferPointer().cast::<u8>(),ps.GetBufferSize());
+            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+            let code=|b:&ID3DBlob|D3D12_SHADER_BYTECODE{pShaderBytecode:b.GetBufferPointer().cast(),BytecodeLength:b.GetBufferSize()};
+            let desc=D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),VS:code(&vs),PS:code(&ps),
+                SampleMask:u32::MAX,
+                RasterizerState:D3D12_RASTERIZER_DESC{FillMode:D3D12_FILL_MODE_SOLID,CullMode:D3D12_CULL_MODE_NONE,DepthClipEnable:true.into(),..Default::default()},
+                DepthStencilState:D3D12_DEPTH_STENCIL_DESC{DepthWriteMask:D3D12_DEPTH_WRITE_MASK_ZERO,DepthFunc:D3D12_COMPARISON_FUNC_ALWAYS,..Default::default()},
+                PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+            };
+            let pipeline:ID3D12PipelineState=host.device.CreateGraphicsPipelineState(&desc).unwrap();
+            (root,pipeline)
+        };
+        let (root,pso)=crate::indirect::tests::semantic_sync_worker(&host.device);
+        let null=std::ptr::null();
+        let mut allocator=null;
+        assert_eq!(super::create_allocator(null,0,&ALLOCATOR_IIDS[0],&mut allocator),S_OK);
+        let mut list=null;
+        assert_eq!(super::create_list(null,0,0,allocator,null,&LIST_IIDS[1],&mut list),S_OK);
+        assert!(super::host_list(list).is_none());
+        let (buffer,ptr)=host.shared_buffer(2048).expect("shared UAV");
+        let mut round=0;
+        for mode in [0,1]{
+            let mut measure=|candidate:bool|{
+                PR_CACHE_SYNC_OVERRIDE.store(if candidate{2}else{1},std::sync::atomic::Ordering::SeqCst);
+                let started=std::time::Instant::now();
+                for _ in 0..8{
+                    if round!=0{assert_eq!(list_reset(list,allocator,null),S_OK);}
+                    round+=1;
+                    let back=for_external(list).expect("translated list");
+                    let rec=&super::host_list(back).unwrap().list;
+                    let before=super::SYNC_ISSUED.load(Relaxed);
+                    unsafe{
+                        std::ptr::write_bytes(ptr,0xa5,2048);
+                        rec.SetGraphicsRootSignature(&groot);
+                        rec.SetPipelineState(&gpso);
+                        rec.SetGraphicsRootUnorderedAccessView(0,buffer.GetGPUVirtualAddress());
+                        rec.OMSetRenderTargets(0,None,false,None);
+                        rec.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        rec.RSSetViewports(&[D3D12_VIEWPORT{Width:16.0,Height:16.0,MaxDepth:1.0,..Default::default()}]);
+                        rec.RSSetScissorRects(&[RECT{left:0,top:0,right:16,bottom:16}]);
+                        rec.DrawInstanced(3,1,0,0);
+                        for phase in 0..3{
+                            sync(list,0x100000,0x20000,0,0);
+                            if mode==1{
+                                let vp=D3D12_VIEWPORT{Width:16.0,Height:16.0,MaxDepth:1.0,..Default::default()};
+                                viewports(list,1,&vp);
+                            }
+                            let (flags,control)=[(0xc280,0x20000),(0xc380,0x20000),(0xc3c0,0x80020000)][phase as usize];
+                            sync(list,flags,control,0,0);
+                            assert_eq!(for_external(list),Some(back));
+                            rec.SetComputeRootSignature(&root);
+                            rec.SetPipelineState(&pso);
+                            rec.SetComputeRootUnorderedAccessView(1,buffer.GetGPUVirtualAddress());
+                            rec.SetComputeRoot32BitConstant(0,phase+1,0);
+                            rec.Dispatch(4,1,1);
+                        }
+                    }
+                    let recordings=submitted(&[list]);
+                    assert_eq!(recordings.len(),1);
+                    recordings[0].wait();
+                    assert_eq!(recordings[0].back(),back);
+                    assert_eq!(super::SYNC_ISSUED.load(Relaxed)-before,if candidate&&mode==0{3}else{6});
+                    host.execute(&[super::host_list(back).unwrap()]);
+                    for i in 0..256{
+                        let v=(((255-i) as u32*17+3)*3+5)^0x12345678;
+                        unsafe{
+                            assert_eq!(ptr.cast::<u32>().add(i).read(),v);
+                            assert_eq!(ptr.cast::<u32>().add(256+i).read(),v+7);
+                        }
+                    }
+                }
+                started.elapsed().as_nanos()
+            };
+            let _=(measure(false),measure(true));
+            for pair in 0..16{
+                let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+                println!("PR_A1_GRAPHICS mode={mode} pair={pair} baseline_ns={b} candidate_ns={c}");
+            }
+        }
+        PR_CACHE_SYNC_OVERRIDE.store(0,std::sync::atomic::Ordering::SeqCst);
+        let release=|o:This|object::slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        assert_eq!(release(list),0);
+        assert_eq!(release(allocator),0);
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
