@@ -12,6 +12,25 @@ const SWEEP_MS: u64 = 5_000;
 const REUSED: u64 = 1 << 63;
 type Key = (u64, u32, bool);
 
+// Preserve all key fields and address-first ordering, but hash the shape
+// in one word rather than separately mixing count and winding.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MapKey(Key);
+
+impl std::hash::Hash for MapKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (address,count,winding)=self.0;
+        state.write_u64(address);
+        state.write_u64((u64::from(count)<<1)|u64::from(winding));
+    }
+}
+
+impl super::freed::AddressKey for MapKey {
+    #[inline]
+    fn address(self)->u64 {self.0.0}
+}
+
 struct Entry<T> {
     value: T,
     // Low bit distinguishes a shared block identity from a dedicated charge.
@@ -175,7 +194,7 @@ pub(super) struct Stats {
 
 pub(super) struct MeshletCache<T> {
     // One pointer per map slot, as in the original Arc<DecodedIb> table.
-    map: AddressMap<Key, Entry<T>, DirectHashBuilder>,
+    map: AddressMap<MapKey, Entry<T>, DirectHashBuilder>,
     budget: u64,
     track_at: u64,
     tracking: bool,
@@ -228,7 +247,7 @@ impl<T> MeshletCache<T> {
     // recency only as ownership approaches the budget, before eviction.
     #[inline]
     pub(super) fn get_lazy(&self, key: &Key, clock: impl FnOnce() -> u64) -> Option<&T> {
-        let entry = self.map.get_inline(key)?;
+        let entry = self.map.get_inline(&MapKey(*key))?;
         if self.bytes >= self.track_at {
             let now = clock();
             if now > entry.used.load(Ordering::Relaxed) {
@@ -243,7 +262,7 @@ impl<T> MeshletCache<T> {
     // clock on misses or hits, and at most one recency write per epoch.
     #[inline(always)]
     pub(super) fn get_packed(&self,key:&Key)->Option<&T> {
-        let entry=self.map.get_inline(key)?;
+        let entry=self.map.get_inline(&MapKey(*key))?;
         if self.tracking { self.touch(entry); }
         Some(&entry.value)
     }
@@ -289,7 +308,7 @@ impl<T> MeshletCache<T> {
             };
             self.bytes+=added;
             let entry=Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses};
-            if let Some(old)=self.map.insert_inline(key,entry) {
+            if let Some(old)=self.map.insert_inline(MapKey(key),entry) {
                 Self::release_charge(&mut self.groups,&mut self.bytes,&old);
                 self.tracking=self.bytes>=self.track_at;
                 self.peak=self.peak.max(self.bytes);
@@ -318,7 +337,7 @@ impl<T> MeshletCache<T> {
     }
 
     fn remove(&mut self, key: &Key, dropped: &mut Removed<T>) -> bool {
-        let Some(entry) = self.map.remove_inline(key) else { return false };
+        let Some(entry) = self.map.remove_inline(&MapKey(*key)) else { return false };
         self.entries -= 1;
         Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
         dropped.push(entry.value);
@@ -344,7 +363,7 @@ impl<T> MeshletCache<T> {
     #[cold]
     fn rebuild_eviction(&mut self) {
         let mut keys = Vec::with_capacity(self.entries);
-        self.map.visit(|key, entry| keys.push((entry.serial, *key)));
+        self.map.visit(|key, entry| keys.push((entry.serial, key.0)));
         keys.sort_unstable();
         self.eviction = Some(keys.into_iter().map(|(serial,key)|(key,serial)).collect());
     }
@@ -364,7 +383,7 @@ impl<T> MeshletCache<T> {
                 if self.bytes <= target { break; }
                 let Some((key,serial))=queue.pop_front() else { break; };
                 let mut keep=false;
-                let removed=self.map.take_if(key,|entry| {
+                let removed=self.map.take_if(MapKey(key),|entry| {
                     if entry.serial!=serial {return false;}
                     if protect {
                         let used=entry.used.load(Ordering::Relaxed);
@@ -410,7 +429,7 @@ impl<T> MeshletCache<T> {
             // data. At full capacity admit new keys only after a second
             // observation; replacements and already owned groups retain
             // their existing behavior. The caller/list still owns bytes.
-            if self.epoch_policy && self.map.get_inline(&key).is_none() {
+            if self.epoch_policy && self.map.get_inline(&MapKey(key)).is_none() {
                 let serial=self.misses;
                 let window=self.entries.max(PROBATION_SLOTS) as u64;
                 let probation=self.probation.get_or_insert_with(Probation::new);
@@ -437,7 +456,7 @@ impl<T> MeshletCache<T> {
                         if self.epoch_policy && epoch.saturating_sub(used & !REUSED) > window {
                             used &= !REUSED;
                         }
-                        (used, *key)
+                        (used, key.0)
                     }).collect();
                     // Partition into oldest quarters rather than sorting the
                     // entire registry. Sort only the next eviction chunk to
@@ -463,7 +482,7 @@ impl<T> MeshletCache<T> {
         self.bytes += added;
         let serial = self.misses;
         let allocation=Self::allocation(group,charge);
-        if let Some(old) = self.map.insert_inline(key, Entry { value, allocation, used: AtomicU64::new(now), serial }) {
+        if let Some(old) = self.map.insert_inline(MapKey(key), Entry { value, allocation, used: AtomicU64::new(now), serial }) {
             Self::release_charge(&mut self.groups, &mut self.bytes, &old);
             dropped.push(old.value);
         } else { self.entries += 1; }
@@ -497,7 +516,7 @@ impl<T> MeshletCache<T> {
         if now.saturating_sub(self.last_sweep) < SWEEP_MS { return Removed::new(); }
         self.last_sweep = now;
         let keys: Vec<_> = self.map.iter().filter_map(|(key, entry)| {
-            (now.saturating_sub(entry.used.load(Ordering::Relaxed)) >= IDLE_MS).then_some(*key)
+            (now.saturating_sub(entry.used.load(Ordering::Relaxed)) >= IDLE_MS).then_some(key.0)
         }).collect();
         let mut dropped = Removed::new();
         for key in keys {
@@ -520,6 +539,31 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_combined_shape_preserves_identity_and_frees() {
+        let mut c=MeshletCache::new_packed(true,512<<20);
+        for address in [0x1000,0x2000,0x80000000] {
+            for count in [0,1,3,u32::MAX] {
+                for winding in [false,true] {
+                    let k=(address,count,winding);
+                    c.insert_packed(k,k,None,64);
+                    assert_eq!(c.get_packed(&k),Some(&k));
+                }
+            }
+        }
+        assert_eq!(c.stats().entries,24);
+        c.invalidate(&Spans::One((0x1000,0x2000)));
+        assert_eq!(c.stats().entries,16);
+        assert_eq!(c.stats().bytes,16*64);
+        for count in [0,1,3,u32::MAX] {
+            for winding in [false,true] {
+                assert!(c.get_packed(&(0x1000,count,winding)).is_none());
+                let k=(0x2000,count,winding);
+                assert_eq!(c.get_packed(&k),Some(&k));
+            }
+        }
+    }
 
     #[test]
     fn hwrt_meshlet_cache_retirement_preserves_order_and_ownership() {
