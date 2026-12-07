@@ -6447,17 +6447,28 @@ impl HostList {
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
-        let key = crate::records::native_raw_key(prepared);
+        // The native ABI admits at most eight resources. Validate into a
+        // bounded stack array; do not allocate an owned key on a cache hit.
+        if prepared.is_empty() || prepared.len() > 8 { return None; }
+        let mut keys = [crate::records::NativeRawKey::default(); 8];
+        for (k, p) in keys.iter_mut().zip(prepared) {
+            let Some(key) = crate::records::native_raw_key_one(p) else {
+                #[cfg(feature = "diagnostics")]
+                crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),false);
+                return None;
+            };
+            *k = key;
+        }
+        let key = &keys[..prepared.len()];
         #[cfg(feature = "diagnostics")]
-        crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
-        let key = key?;
+        crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),true);
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let mut deferred = self.deferred();
         // A separate control retains the native shader and all admission,
         // validation, allocation and retirement work, but bypasses reuse.
         let cache = Self::native_raw_cache_enabled();
-        let hit = if cache { deferred.native_raw_cache.get(&key).copied() } else { None };
+        let hit = if cache { deferred.native_raw_cache.get(key).copied() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
@@ -6467,7 +6478,7 @@ impl HostList {
         deferred.native_raw.push(lease);
         // Keep the cache bounded even for long recordings with unique tables.
         if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(key, index);
+            deferred.native_raw_cache.insert(key.to_vec(), index);
         }
         Some(index)
     }
