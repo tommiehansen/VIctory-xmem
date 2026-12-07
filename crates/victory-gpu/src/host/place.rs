@@ -243,10 +243,11 @@ impl HostList {
         let Some(to)=crate::shadow::peek(dst,len).filter(|s|s.in_place()) else { return false; };
         let Some(at)=to.native_buffer_offset(dst,len,true) else {return false;};
         let Some(host)=host() else { return false; };
-        let Some(descriptors)=native_fill_reserve(&to.buffer,at,len,true) else {return false;};
+        let Some(descriptors)=native_fill_reserve(&to.buffer,at,len,Some(&to)) else {return false;};
         // All fallible preparation finished before command-list effects.
         before();
         record_native_fill_owned(host,self,&to.buffer,descriptors,value,false,Some((&to,dst)));
+        to.gpu_writes(self,dst,len);
         self.changed_something();
         true
     }
@@ -377,20 +378,46 @@ impl HostList {
     }
 }
 
+// Bound the number of cached slots, including replaced slots still in flight.
+static FILL_CACHED: AtomicU32 = AtomicU32::new(0);
+const MAX_FILL_CACHED: u32 = 64;
+
 pub(super) struct FillSlot {
     heap: &'static crate::descriptor::host::HostHeap,
     index: u32,
     _resource: ID3D12Resource,
+    cached: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct FillCache {
+    entry: Mutex<Option<(u64, u64, std::sync::Arc<FillSlot>)>>,
+}
+
+pub(super) enum FillLease {
+    Owned(FillSlot),
+    Shared(std::sync::Arc<FillSlot>),
+}
+impl std::ops::Deref for FillLease {
+    type Target = FillSlot;
+    fn deref(&self) -> &FillSlot {
+        match self {
+            Self::Owned(slot) => slot,
+            Self::Shared(slot) => slot.as_ref(),
+        }
+    }
 }
 impl Drop for FillSlot {
     fn drop(&mut self) {
         self.heap.make_null(self.index);
         self.heap.release(self.index,1);
+        if self.cached { FILL_CACHED.fetch_sub(1, Ordering::Relaxed); }
     }
 }
 
 struct FillPrepared {
-    slot: FillSlot,
+    slot: FillLease,
+    cached_gpu: bool,
     cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
     cached_cpu:bool,
     at: u64,
@@ -407,17 +434,43 @@ fn native_fill_descriptors(_host: &Host, dst: &ID3D12Resource, at: u64, len: u64
 
 fn native_fill_descriptors_owned(dst:&ID3D12Resource,at:u64,len:u64,width:u64)->Option<FillPrepared>{
     if len==0 || at.checked_add(len)? > width {return None;}
-    native_fill_reserve(dst,at,len,false)
+    native_fill_reserve(dst,at,len,None)
 }
 
 // Caller has proved the complete immutable buffer extent.
-fn native_fill_reserve(dst:&ID3D12Resource,at:u64,len:u64,placed:bool)->Option<FillPrepared>{
+fn native_fill_reserve(dst:&ID3D12Resource,at:u64,len:u64,placed:Option<&std::sync::Arc<Shadow>>)->Option<FillPrepared>{
     if len==0 || (at|len)&3!=0 {return None;}
     u32::try_from(len/4).ok()?;
     let heap=crate::records::canon().host;
-    let (cpu,cached_cpu)=heap.fill_staging(placed)?;
+    let (cpu,cached_cpu)=heap.fill_staging(placed.is_some())?;
+    if cached_cpu && let Some(owner) = placed {
+        let cache = owner.native_fill_cache.get_or_init(FillCache::default);
+        let mut entry = cache.entry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((offset, size, slot)) = entry.as_ref() {
+            if *offset == at && *size == len {
+                return Some(FillPrepared {slot:FillLease::Shared(slot.clone()),cached_gpu:true,cpu,cached_cpu,at,len});
+            }
+        }
+        // Never mutate a descriptor still owned by an earlier recording.
+        // On replacement the old slot remains leased until its last owner.
+        drop(entry.take());
+        if FILL_CACHED.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
+            |n| (n < MAX_FILL_CACHED).then_some(n+1)).is_ok()
+        {
+            let Some(index) = heap.dynamic_fill() else {
+                FILL_CACHED.fetch_sub(1,Ordering::Relaxed);
+                return None;
+            };
+            let slot = std::sync::Arc::new(FillSlot {heap,index,_resource:dst.clone(),cached:true});
+            // Only the dedicated per-thread CPU slot is used here.
+            // Publish the immutable GPU descriptor before sharing its lease.
+            heap.fill_slot(index,dst,at,len,cpu,Some(owner));
+            *entry = Some((at,len,slot.clone()));
+            return Some(FillPrepared {slot:FillLease::Shared(slot),cached_gpu:true,cpu,cached_cpu,at,len});
+        }
+    }
     let index=heap.dynamic_fill()?;
-    Some(FillPrepared {slot:FillSlot {heap,index,_resource:dst.clone()},cpu,cached_cpu,at,len})
+    Some(FillPrepared {slot:FillLease::Owned(FillSlot {heap,index,_resource:dst.clone(),cached:false}),cached_gpu:false,cpu,cached_cpu,at,len})
 }
 
 #[cfg(test)]
@@ -429,7 +482,7 @@ fn record_native_fill(host: &Host, list: &HostList, dst: &ID3D12Resource,
 fn record_native_fill_owned(host: &Host, list: &HostList, dst: &ID3D12Resource,
     prepared: FillPrepared, value: u32, bind_heap:bool,
     placed: Option<(&std::sync::Arc<crate::shadow::Shadow>,u64)>) {
-    let FillPrepared {slot,cpu,cached_cpu,at,len}=prepared;
+    let FillPrepared {slot,cached_gpu,cpu,cached_cpu,at,len}=prepared;
     let heap=slot.heap;
     let index=slot.index;
     // The slot itself owns the resource until recording retirement.
@@ -438,24 +491,8 @@ fn record_native_fill_owned(host: &Host, list: &HostList, dst: &ID3D12Resource,
     {
         let mut deferred = list.deferred();
         if let Some((shadow,address)) = placed {
-            // The caller proved the complete placed extent, so the refresh
-            // and GPU-write keys are identical. Publish both under one guard.
-            // Residency hints are idempotent bit sets; request them once.
-            let address = address as usize;
-            let len = len as usize;
-            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-            let fresh = deferred.refreshed.insert(key);
-            let written = deferred.gpu_written.insert(key);
-            if fresh || written {
-                crate::um::lazy::want(address, len);
-                crate::um::heat_from(address, len);
-            }
-            if fresh {
-                deferred.hold_placed(shadow.clone());
-            }
-            if written {
-                deferred.placed_writes.push((address, address + len));
-            }
+            // Complete placed extent already proved by the caller.
+            deferred.refresh(shadow,address as usize,len as usize);
         }
         deferred.native_fill_slots.push(slot);
     }
@@ -463,7 +500,13 @@ fn record_native_fill_owned(host: &Host, list: &HostList, dst: &ID3D12Resource,
     unsafe {
         wait_for_all_with(&list.list,interface.as_ref());
         if bind_heap { list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]); }
-        heap.fill_slot(index,dst,at,len,cpu,if cached_cpu {placed.map(|(owner,_)|owner)} else {None});
+        let owner = if cached_cpu {placed.map(|(owner,_)|owner)} else {None};
+        if cached_gpu {
+            // The GPU slot is immutable; only ensure this thread's CPU view.
+            heap.fill_cpu_view(dst,at,len,cpu,owner);
+        } else {
+            heap.fill_slot(index,dst,at,len,cpu,owner);
+        }
         list.list.ClearUnorderedAccessViewUint(heap.gpu_handle(index),cpu,dst,&[value;4],&[]);
         wait_for_all_with(&list.list,interface.as_ref());
     }
@@ -530,6 +573,54 @@ fn dr33_native_fill_lease_exact() {
     list.reset();
     assert!(list.deferred().native_fill_slots.is_empty());
     println!("DR33_FILL_LEASE_EXACT two_slots distinct staging reuse retirement");
+}
+
+#[cfg(test)]
+#[test]
+fn dr33_native_fill_lease_exact_shared_placed() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let len=65536u64;
+    let dst=crate::shadow::dr36_placed_fixture(2*len+256);
+    let heap=crate::records::canon().host;
+    let words=(2*len/4+64) as usize;
+    unsafe {std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),words).fill(0x5a5a5a5a);}
+    let mut lists=Vec::new();
+    let mut indices=Vec::new();
+    let mut weak=Vec::new();
+    for (offset,value) in [(64,1),(64,2),(len+128,3)] {
+        let list=host.new_list().unwrap();
+        unsafe {list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);}
+        assert!(list.native_fill_in_place(dst.address+offset,len,value,||{}));
+        {
+            let deferred=list.deferred();
+            let FillLease::Shared(slot)=&deferred.native_fill_slots[0] else {panic!("expected shared immutable slot")};
+            indices.push(slot.index);
+            weak.push(std::sync::Arc::downgrade(slot));
+        }
+        list.close();
+        lists.push(list);
+    }
+    assert_eq!(indices[0],indices[1]);
+    assert_ne!(indices[1],indices[2]);
+    assert!(weak[0].upgrade().is_some());
+    for list in &lists {host.execute(&[list]);}
+    unsafe {
+        let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),words);
+        let n=(len/4) as usize;
+        assert!(out[..16].iter().all(|&v|v==0x5a5a5a5a));
+        assert!(out[16..16+n].iter().all(|&v|v==2));
+        assert!(out[16+n..32+n].iter().all(|&v|v==0x5a5a5a5a));
+        assert!(out[32+n..32+2*n].iter().all(|&v|v==3));
+        assert!(out[32+2*n..].iter().all(|&v|v==0x5a5a5a5a));
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    for list in &lists {list.reset();}
+    assert!(weak[0].upgrade().is_none());
+    assert!(weak[2].upgrade().is_some());
+    drop(dst);
+    assert!(weak[2].upgrade().is_none());
+    println!("DR58_FILL_SHARED exact reused/replaced/retired");
 }
 
 #[cfg(test)]

@@ -3469,7 +3469,7 @@ impl HostHeap {
     /// Publish the same immutable typed descriptor to the reserved GPU slot.
     /// The exclusive FillSlot owns the buffer until command-list reset,
     /// and clears this descriptor before returning the slot.
-    pub(crate) fn fill_slot(&self, index:u32, buffer:&ID3D12Resource,
+    pub(crate) fn fill_cpu_view(&self, buffer:&ID3D12Resource,
         offset:u64, len:u64, cpu:D3D12_CPU_DESCRIPTOR_HANDLE,
         cache_owner:Option<&std::sync::Arc<crate::shadow::Shadow>>) {
         let host=host().expect("live host heap");
@@ -3503,6 +3503,13 @@ impl HostHeap {
             }).unwrap_or(false)
         });
         if !prepared {create();}
+    }
+
+    pub(crate) fn fill_slot(&self, index:u32, buffer:&ID3D12Resource,
+        offset:u64, len:u64, cpu:D3D12_CPU_DESCRIPTOR_HANDLE,
+        cache_owner:Option<&std::sync::Arc<crate::shadow::Shadow>>) {
+        self.fill_cpu_view(buffer,offset,len,cpu,cache_owner);
+        let host=host().expect("live host heap");
         unsafe {
             host.device.CopyDescriptorsSimple(1,self.cpu(index),cpu,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }

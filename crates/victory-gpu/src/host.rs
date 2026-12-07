@@ -2422,7 +2422,7 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    native_fill_slots: Vec<place::FillSlot>,
+    native_fill_slots: Vec<place::FillLease>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -3740,6 +3740,7 @@ pub(crate) mod indirects;
 pub mod node_test;
 mod panel;
 mod place;
+pub(crate) use place::FillCache;
 pub(crate) mod rec;
 #[cfg(test)]
 mod rtbench;

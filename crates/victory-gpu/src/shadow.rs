@@ -33,6 +33,7 @@ pub(crate) struct Shadow {
     width: std::sync::OnceLock<u64>,
     // Immutable descriptor facts for native transfer admission.
     native_buffer: std::sync::OnceLock<Option<(u64,bool)>>,
+    pub(crate) native_fill_cache: std::sync::OnceLock<crate::host::FillCache>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -1082,6 +1083,7 @@ impl Shadow {
         Shadow {
             width: Default::default(),
             native_buffer: Default::default(),
+            native_fill_cache: Default::default(),
             buffer,
             data,
             gpu,

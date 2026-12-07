@@ -2016,7 +2016,7 @@ impl State {
         }
     }
 
-    fn bind_heaps<const COMPACT:bool>(&mut self,list:&HostList,canon:&'static crate::records::Canon){
+    fn bind_heaps(&mut self,list:&HostList,canon:&'static crate::records::Canon){
         let l=&list.list;
         // Heaps first: a root signature with directly indexed heaps must be set
         // after them, with both a view heap and a sampler heap bound.
@@ -2034,23 +2034,15 @@ impl State {
                 }
             }
             let view_heap = canon.host.heap.clone();
-            if COMPACT {
-                let heaps = [Some(view_heap), sampler_heap];
-                let count = 1 + usize::from(heaps[1].is_some());
-                for heap in heaps[..count].iter().flatten() {
-                    list.keep(heap);
-                }
-                unsafe { l.SetDescriptorHeaps(&heaps[..count]); }
-            } else {
-                let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-                list.keep(&view_heap);
-                heaps.push(Some(view_heap));
-                if let Some(h) = sampler_heap {
-                    list.keep(&h);
-                    heaps.push(Some(h));
-                }
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            list.keep(&view_heap);
+            heaps.push(Some(view_heap));
+            if let Some(h) = sampler_heap {
+                list.keep(&h);
+                heaps.push(Some(h));
             }
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -2072,7 +2064,7 @@ impl State {
         }
         let canon = crate::records::canon();
         self.heap_textures_once(list,canon);
-        self.bind_heaps::<false>(list,canon);
+        self.bind_heaps(list,canon);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -4616,7 +4608,7 @@ impl State {
         let dst=*dst;
         list.native_fill_in_place(dst,u64::from(groups)*64*4,value,||{
             if early{
-                self.bind_heaps::<true>(list,crate::records::canon());
+                self.bind_heaps(list,crate::records::canon());
                 TESTED_DEPTH.set((0,false));
                 STORES.set(true);
                 WRITE_PAGES.set(false);
