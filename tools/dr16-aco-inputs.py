@@ -10,10 +10,22 @@ pins = {
     "range": (47720967488, "16fed6ae5bf2d57052c733ffd124cf8b05905184", "native-range-dxil", 27),
     "allocation": (47721166923, "04d59e9b88023c8b2804362058d7b3ec289941be", "mesh-allocation-dxil", 5),
 }
+class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and redirected.host != req.host:
+            if redirected.type != "https":
+                raise ValueError("non-HTTPS artifact redirect")
+            redirected.remove_header("Authorization")
+            redirected.remove_header("Accept")
+        return redirected
+
+opener = urllib.request.build_opener(ArtifactRedirect())
 def request(path):
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
-    return urllib.request.urlopen(req, timeout=60).read()
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}")
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
+    req.add_unredirected_header("Accept", "application/vnd.github+json")
+    return opener.open(req, timeout=60).read()
 def get(path):
     return json.loads(request(path))
 manifest = {}
@@ -48,4 +60,4 @@ for name, (run_id, sha, artifact, count) in pins.items():
         manifest[name] = {"run_id": run_id, "sha": sha, "status": "unavailable", "reason": str(e)}
     print("DR16_INPUT", name, json.dumps(manifest[name]), flush=True)
 (out / "dr16-inputs.json").write_text(json.dumps(manifest, indent=2))
-assert any(v["status"] == "verified" for v in manifest.values()), "no qualified exports"
+assert all(v["status"] == "verified" for v in manifest.values()), "incomplete qualified exports"
