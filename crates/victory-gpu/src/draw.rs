@@ -1006,13 +1006,6 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
-/// The host address of a root view: its buffer's host copy, or for a constant
-/// buffer not 256-byte aligned there (the console needs 16) a copy in upload
-/// memory. shortcut: a root view has no size; constant buffers are taken as 64
-/// KiB (cut at their buffer's end), other views as all that is left of their
-/// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex streams of
-/// a cutscene frame reach further, and what lay past the first megabyte was
-/// never brought up to date - meshes without bodies, exploded triangles.
 // The shadow returned by find() owns the live resource and its placed bias.
 #[inline]
 fn root_shadow_offset(s: &crate::shadow::Shadow, address: u64) -> u64 {
@@ -1028,6 +1021,13 @@ fn root_shadow_offset(s: &crate::shadow::Shadow, address: u64) -> u64 {
     s.offset(address)
 }
 
+/// The host address of a root view: its buffer's host copy, or for a constant
+/// buffer not 256-byte aligned there (the console needs 16) a copy in upload
+/// memory. shortcut: a root view has no size; constant buffers are taken as 64
+/// KiB (cut at their buffer's end), other views as all that is left of their
+/// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex streams of
+/// a cutscene frame reach further, and what lay past the first megabyte was
+/// never brought up to date - meshes without bodies, exploded triangles.
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let shadow = crate::shadow::find(address, 1)?;
     let len = if srv {
@@ -6620,10 +6620,9 @@ thread_local! {
 #[cfg(test)]
 #[test]
 fn dr17_root_offset_actual_binding() {
-    use crate::host::transition;
     use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::s;
     use std::{hint::black_box,time::Instant};
     let host = crate::host::host().expect("WARP host");
@@ -6659,8 +6658,13 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
     let title_heap=crate::descriptor::canon_heap(16).expect("title descriptor heap");
     let heap=title_heap.host().expect("host descriptor heap");
     let make = |placed:bool| {
-        if !placed { return (host.uav_buffer(65536).unwrap(),None); }
-        let props=D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()};
+        if !placed {
+            let (buffer,data)=host.shared_buffer(65536).unwrap();
+            return (buffer,None,data);
+        }
+        let props=D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty:D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference:D3D12_MEMORY_POOL_L0,..Default::default()};
         let mut h:Option<ID3D12Heap>=None;
         let mut b:Option<ID3D12Resource>=None;
         unsafe {
@@ -6673,15 +6677,18 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                 Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 ..Default::default()
             },D3D12_RESOURCE_STATE_COMMON,None,&mut b).unwrap();
-            (b.unwrap(),Some(h))
+            let b=b.unwrap();
+            let mut data=std::ptr::null_mut();
+            b.Map(0,None,Some(&mut data)).unwrap();
+            (b,Some(h),data.cast::<u8>())
         }
     };
     let mut submitted=0u64;
     let mut oracle_cases=0;
     for placed in [false,true] {
         let bias=if placed { 68 } else { 0 };
-        let (src,sh)=make(placed);
-        let (dst,dh)=make(placed);
+        let (src,sh,src_data)=make(placed);
+        let (dst,dh,dst_data)=make(placed);
         let sa=0x40_1100_0000u64;
         let da=0x40_1200_0000u64;
         let len=32768;
@@ -6691,11 +6698,6 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
             for (s,a) in [(&ss,sa),(&ds,da)] {
                 assert_eq!(s.offset(a+at),s.gpu(a+at)-unsafe{s.buffer.GetGPUVirtualAddress()});
             }
-        }
-        let (upload,ptr)=host.upload_buffer(65536).unwrap();
-        let readback=host.read_back_buffer(65536).unwrap();
-        unsafe {
-            for i in 0..16384u32 { ptr.cast::<u32>().add(i as usize).write(i^0x98760000); }
         }
         let bind = |state:&mut State,list:&HostList,src:Option<u64>,dst:Option<u64>,biased:bool| {
             let sv=src.map_or(0,|addr|{
@@ -6723,46 +6725,41 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
             for (off,biased,missing_src,missing_dst) in [
                 (0,true,false,false),(4,true,false,false),(12,true,false,false),
                 (256,false,false,false),(4,false,false,false),(12,false,false,false),
-                (16,true,true,false),(16,true,false,true),(len-4,true,false,false)
+                (16,true,true,false),(16,true,false,true),(len-16,true,false,false)
             ] {
                 let list=host.new_list().unwrap();
                 let mut state=State::default();
                 setup(&list,&mut state);
+                println!("DR17_ROOT_ARM placed={placed} candidate={candidate} offset={off} biased={biased} missing_src={missing_src} missing_dst={missing_dst}");
+                // WARP's CPU-visible buffers are in COMMON, promoted for the
+                // dispatch and decay after the fenced submission.
                 unsafe {
-                    list.list.CopyBufferRegion(&src,0,&upload,0,65536);
-                    list.list.CopyBufferRegion(&dst,0,&upload,0,65536);
-                    list.list.ResourceBarrier(&[
-                        transition(&src,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                        transition(&dst,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-                    ]);
+                    for i in 0..16384u32 {
+                        src_data.cast::<u32>().add(i as usize).write(i^0x98760000);
+                        dst_data.cast::<u32>().add(i as usize).write(i^0x98760000);
+                    }
                 }
                 let constants=bind(&mut state,&list,(!missing_src).then_some(sa+off),
                     (!missing_dst).then_some(da+off),biased);
                 unsafe {
                     list.list.SetComputeRoot32BitConstants(0,2,constants.as_ptr().cast(),0);
                     list.list.Dispatch(1,1,1);
-                    list.list.ResourceBarrier(&[
-                        transition(&dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)
-                    ]);
-                    list.list.CopyBufferRegion(&readback,0,&dst,0,65536);
                     list.list.Close().unwrap();
                     let cmd:ID3D12CommandList=list.list.cast().unwrap();
                     queue.ExecuteCommandLists(&[Some(cmd)]);
                     submitted+=1;
                     queue.Signal(&fence,submitted).unwrap();
                     fence.SetEventOnCompletion(submitted,event).unwrap();
-                    WaitForSingleObject(event,INFINITE);
-                    let mut data=std::ptr::null_mut();
-                    readback.Map(0,None,Some(&mut data)).unwrap();
+                    assert_eq!(WaitForSingleObject(event,30000),windows::Win32::Foundation::WAIT_OBJECT_0);
+                    device.GetDeviceRemovedReason().expect("WARP dispatch device alive");
                     let changed=((bias+off)/4) as u32;
                     let valid=!missing_src && (biased || (bias+off)%16==0);
                     let expected=if valid {changed^0x98760000} else {0};
                     for i in 0..16384u32 {
                         let want=if i==changed&&!missing_dst {expected^0x12345678} else {i^0x98760000};
-                        assert_eq!(data.cast::<u32>().add(i as usize).read(),want,
+                        assert_eq!(dst_data.cast::<u32>().add(i as usize).read_volatile(),want,
                             "placed={placed} candidate={candidate} offset={off} biased={biased} word={i}");
                     }
-                    readback.Unmap(0,None);
                 }
                 oracle_cases+=1;
             }
