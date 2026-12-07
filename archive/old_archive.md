@@ -23,3 +23,5 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [Before DR27 scalar handoff](2026-12-07/PR-COMPLETION-before-DR27-scalar.md) — byte-identical register.
 
 - [PR register before DR23 CBV/SRV integration](2026-12-07/PR-COMPLETION-a4fd5144.md) — blob `a4fd514478796a06dfab29425fe904264a222f46`; preserves prior exact evidence and dispositions.
+
+- [PR register before lifetime integration](2026-12-07/PR-COMPLETION-c546fc7d.md) — blob `c546fc7d82e6c4a4e260027905862048be0d4892`.
