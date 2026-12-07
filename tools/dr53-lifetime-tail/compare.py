@@ -12,7 +12,8 @@ root = Path.cwd()
 fixtures = root / "tools/dr53-lifetime-tail"
 pins = {
     "baseline": "8c4e6633098326b94873f86140974306824b0cce",
-    "lane": "403124cbf06278d61db2b073eb90f016f3451a04",
+    "relay": "cb10132e120c15c9f0c653621ed99045bc428be5",
+    "lane": "bc40dc4cdf18a5037eddab58dd161c6af5f44887",
 }
 scratch = Path(tempfile.mkdtemp(prefix="dr53-tail-"))
 trees = {}
@@ -67,13 +68,14 @@ failures = []
 # Keep all independently qualified source gates; do not hide later results
 # if a prior suite fails.
 for arm, tests in [
+    ("relay", ["flights_land_in_the_order_they_were_sent","parts_in_one_call_run_in_order_on_the_card","dr20_relay_direct_prefix"]),
     ("lane", ["queue::behind::tests","dr23_lane_direct_head","dr27_lane_causal"]),
 ]:
     for test in tests:
         result=subprocess.run([str(bins[arm]),test,"--nocapture","--test-threads=1"], cwd=trees[arm], env=env, timeout=300)
         if result.returncode:
             failures.append((arm,test,result.returncode))
-for track in ("lane",):
+for track in ("relay", "lane"):
     measure("baseline", track)
     measure(track, track)
     deltas = {}
