@@ -2004,6 +2004,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (root,_)=root_signature(device,&[],&[],false).unwrap();
         let count_copies=||crate::resource::TWINS[3].load(Ordering::Relaxed);
         let mut failures=Vec::new();
+        let causal = std::env::var("VICTORY_DR37_CASE").ok();
+        let causal_split = std::env::var("VICTORY_DR37_SPLIT").ok();
         // All descriptors are writable. Only immutable PSO state proves
         // absence of writes. This is a test-only activation, not State integration.
         for (format,kind,readonly) in [
@@ -2011,6 +2013,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             (45,"stencil_disabled",true),(45,"stencil_mask_zero",true),
             (45,"stencil_keep",true),(45,"stencil_write",false),
         ] {
+            if causal.as_ref().is_some_and(|s| s != kind) { continue; }
             let flags=0u32;
             let twin_expected=true;
             let resource=crate::resource::dr24_test_depth(format,if twin_expected {6}else{2});
@@ -2109,10 +2112,16 @@ void main(uint3 id : SV_DispatchThreadID) {
             };
             let profile=std::cell::Cell::new(false);
             let phases=std::cell::Cell::new([0u128;5]);
+            let queue=std::cell::Cell::new([0u128;4]);
+            let init_ns=std::cell::Cell::new(0u128);
+            let barriers=std::cell::Cell::new(0usize);
             let run=|legacy:bool,split:bool| {
+                let init_stamp = profile.get().then(std::time::Instant::now);
                 initialize();
+                if let Some(t)=init_stamp { init_ns.set(init_ns.get()+t.elapsed().as_nanos()); }
                 crate::draw::DR24_TWIN_LEGACY.set(false);
                 let before=count_copies();
+                if profile.get() && causal.is_some() { crate::host::dr31_begin(); }
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
                 let mut stamp=profile.get().then(std::time::Instant::now);
@@ -2177,6 +2186,12 @@ void main(uint3 id : SV_DispatchThreadID) {
                     host.execute(&[&list]);
                 }
                 let elapsed=began.elapsed().as_nanos();
+                if profile.get() && causal.is_some() {
+                    let trace=crate::host::dr31_end();
+                    let prev=queue.get();
+                    queue.set(std::array::from_fn(|i|prev[i]+trace.queue_phases[i]));
+                    barriers.set(barriers.get()+trace.actual_batches.len());
+                }
                 if let Some(t)=stamp {
                     times[3]=consumer_ns.get();
                     times[4]=t.elapsed().as_nanos().saturating_sub(times[3]);
@@ -2207,6 +2222,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {
+                if causal_split.as_ref().is_some_and(|s| s != if split {"true"} else {"false"}) { continue; }
                 if let Some(legacy)=independent {
                     // A fresh process for each entire arm. Warm each workload
                     // identically, then measure eight actual complete paths.
@@ -2215,10 +2231,15 @@ void main(uint3 id : SV_DispatchThreadID) {
                         assert_eq!(copies,u64::from(legacy||!readonly));
                     }
                     let mut ns=0u128;
+                    profile.set(causal.is_some());
                     for _ in 0..8 {
                         let (elapsed,copies)=run(legacy,split);
                         assert_eq!(copies,u64::from(legacy||!readonly));
                         ns+=elapsed;
+                    }
+                    profile.set(false);
+                    if causal.is_some() {
+                        println!("DR37_PSO_CAUSAL kind={kind} split={split} legacy={legacy} ns={ns} init_ns={} phases={:?} queue={:?} batches={} exact",init_ns.get(),phases.get(),queue.get(),barriers.get());
                     }
                     println!("DR31_PSO_INDEPENDENT kind={kind} split={split} legacy={legacy} ns={ns} exact");
                     continue;
