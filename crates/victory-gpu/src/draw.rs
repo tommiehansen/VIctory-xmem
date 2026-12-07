@@ -516,6 +516,78 @@ impl IndexBinding {
     }
 }
 
+// Keep the root-table proof separate from unrelated native-payload work.
+#[derive(Default)]
+struct RootTablePublication {
+    epoch: u64,
+    tables: u64,
+    writes: u64,
+}
+
+impl RootTablePublication {
+    // No write proof is visible until its table bit is published again.
+    fn clear(&mut self) { self.tables = 0; }
+
+    fn prepared(&self, epoch: impl FnOnce() -> u64, param: u32, writes: bool) -> bool {
+        let Some(bit) = 1u64.checked_shl(param) else { return false };
+        self.tables & bit != 0 && (!writes || self.writes & bit != 0) && self.epoch == epoch()
+    }
+
+    fn publish(&mut self, epoch: u64, param: u32, writes: bool) {
+        if self.tables == 0 || self.epoch != epoch {
+            self.epoch = epoch;
+            let bit = 1u64.checked_shl(param).unwrap_or(0);
+            self.tables = bit;
+            self.writes = if writes { bit } else { 0 };
+        } else if let Some(bit) = 1u64.checked_shl(param) {
+            self.tables |= bit;
+            if writes { self.writes |= bit; }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pr_root_table_empty_proof() {
+    let mut p = RootTablePublication::default();
+    assert!(!p.prepared(|| panic!("empty proof read epoch"),0,false));
+    p.publish(1,0,true);
+    p.publish(1,63,false);
+    assert!(p.prepared(|| 1,0,true));
+    assert!(p.prepared(|| 1,63,false));
+    assert!(!p.prepared(|| panic!("missing write proof read epoch"),63,true));
+    assert!(!p.prepared(|| 2,0,false));
+    assert!(!p.prepared(|| panic!("invalid param read epoch"),64,false));
+    p.clear();
+    assert!(!p.prepared(|| panic!("cleared proof read epoch"),0,true));
+    p.publish(1,0,false);
+    assert!(p.prepared(|| 1,0,false));
+    assert!(!p.prepared(|| 1,0,true));
+    assert!(!p.prepared(|| 1,63,false));
+    p.publish(1,0,true);
+    assert!(p.prepared(|| 1,0,true));
+    p.publish(2,63,true);
+    assert!(!p.prepared(|| 2,0,false));
+    assert!(p.prepared(|| 2,63,true));
+    p.publish(3,64,true);
+    assert!(!p.prepared(|| 3,63,true));
+    p.publish(3,0,false);
+    assert!(!p.prepared(|| 3,0,true));
+}
+
+#[cfg(test)]
+thread_local! {
+    static PR_ROOT_TABLE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PR_ROOT_TABLE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PR_ROOT_UAV_READY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn root_table_reuse() -> bool {
+    #[cfg(test)]
+    if PR_ROOT_TABLE_BASELINE.get() { return false; }
+    !cfg!(feature = "diagnostics")
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -572,6 +644,7 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    root_publication: [RootTablePublication; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -582,7 +655,7 @@ pub(crate) struct State {
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, RootUavProof)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     scanned: std::collections::HashMap<
@@ -653,6 +726,7 @@ impl State {
         self.reflection_miss = None;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.tables_gone = true;
     }
 }
@@ -689,6 +763,41 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+/// Readiness of the exact retained UAV slot, independently of its current
+/// root parameter. Root changes still rebind the driver descriptor.
+#[derive(Default)]
+struct RootUavProof {
+    epoch: u64,
+    access: u8,
+}
+
+impl RootUavProof {
+    fn prepared(&self, epoch: u64, writes: bool) -> bool {
+        self.access >= 1 + u8::from(writes) && self.epoch == epoch
+    }
+
+    fn publish(&mut self, epoch: u64, writes: bool) {
+        self.epoch = epoch;
+        self.access = 1 + u8::from(writes);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pr_root_uav_slot_proof() {
+    let mut p = RootUavProof::default();
+    assert!(!p.prepared(0,false));
+    p.publish(1,false);
+    assert!(p.prepared(1,false));
+    assert!(!p.prepared(1,true));
+    p.publish(1,true);
+    assert!(p.prepared(1,true));
+    assert!(p.prepared(1,false));
+    assert!(!p.prepared(2,false));
+    p.publish(2,false);
+    assert!(!p.prepared(2,true));
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -1042,6 +1151,21 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+// The shadow returned by find() owns the live resource and its placed bias.
+#[inline]
+fn root_shadow_offset(s: &crate::shadow::Shadow, address: u64) -> u64 {
+    #[cfg(test)]
+    match DR17_OFFSET_MODE.get() {
+        1 => return s.gpu(address) - unsafe { s.buffer.GetGPUVirtualAddress() },
+        2 => {
+            DR17_VA_QUERIES.set(DR17_VA_QUERIES.get() + 1);
+            return s.gpu(address) - unsafe { s.buffer.GetGPUVirtualAddress() };
+        }
+        _ => {}
+    }
+    s.offset(address)
+}
+
 /// The host address of a root view: its buffer's host copy, or for a constant
 /// buffer not 256-byte aligned there (the console needs 16) a copy in upload
 /// memory. shortcut: a root view has no size; constant buffers are taken as 64
@@ -1349,6 +1473,9 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        if self.pipeline != pipeline as usize {
+            self.root_publication.iter_mut().for_each(RootTablePublication::clear);
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -1356,10 +1483,12 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.host_heaps = [usize::MAX; 2];
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -1370,6 +1499,7 @@ impl State {
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
+        self.root_publication[usize::from(compute)].clear();
         if compute {
             &mut self.compute
         } else {
@@ -1593,6 +1723,7 @@ impl State {
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -1714,9 +1845,7 @@ impl State {
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
+                    (root_shadow_offset(&s, address) & 15) as u32
                 }),
                 _ => 0,
             };
@@ -2140,6 +2269,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+        self.root_publication.iter_mut().for_each(RootTablePublication::clear);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2160,6 +2290,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.root_publication[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2167,6 +2298,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            self.root_publication[usize::from(compute)].clear();
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -3037,6 +3169,35 @@ impl State {
         Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_init(&mut self, heap: usize, candidate: bool) {
+        self.heaps = [heap,0];
+        PR_ROOT_TABLE_BASELINE.set(!candidate);
+        PR_ROOT_TABLE_CALLS.set(0);
+        PR_ROOT_UAV_READY_CALLS.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_bind(&mut self, list: &HostList, src: Option<u64>, dst: Option<u64>,
+        srv: u32, uav: u32, change: bool) -> bool {
+        if change {
+            self.set_view(false,0,src.unwrap_or(0));
+            self.set_view(false,1,dst.unwrap_or(0));
+        }
+        self.root_srv_table(list,src,srv,false,false) && self.root_uav(list,dst,uav,false,true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_calls() -> usize {
+        PR_ROOT_TABLE_CALLS.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_finish(&mut self) {
+        PR_ROOT_TABLE_BASELINE.set(false);
+        self.tables_done();
+    }
+
     /// Binds a root UAV: a raw unordered access view of the title buffer's
     /// host copy from `address` on, as a one-view table (a null view
     /// without an address, without a host copy shaders can write, or at an
@@ -3053,6 +3214,14 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        #[cfg(test)]
+        if DR17_OFFSET_MODE.get()!=0 {
+            return self.root_uav_offset_baseline(list,address,param,compute,writes);
+        }
+        let reuse = root_table_reuse();
+        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, writes) {
+            return true;
+        }
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -3064,12 +3233,16 @@ impl State {
             }
             Some(s)
         };
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+            #[cfg(test)]
+            PR_ROOT_UAV_READY_CALLS.set(PR_ROOT_UAV_READY_CALLS.get()+1);
             let len = s.left(a);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
+                crate::host::wide_write(a, len, pipeline);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -3082,18 +3255,19 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
+        // The list already owns the shadow for this exact dynamic slot.
+        // Borrow it during refresh/write declaration, transfer on miss.
+        use std::collections::hash_map::Entry;
+        let slot = match self.root_uav_slots.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = root_shadow_offset(s, *a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
@@ -3105,15 +3279,14 @@ impl State {
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                entry.insert((index, shadow.map(|(_,s)|s), RootUavProof::default()))
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
+        if !reuse || !slot.2.prepared(list.epoch(), writes) {
+            if let Some((a, s)) = address.zip(slot.1.as_ref()) { ready(a,s); }
+            if reuse { slot.2.publish(list.epoch(),writes); }
         }
-        let handle = host.gpu_handle(index);
+        let handle = host.gpu_handle(slot.0);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3121,6 +3294,116 @@ impl State {
             } else {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
+        }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {
+            self.root_publication[usize::from(compute)].publish(list.epoch(),param,writes);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn root_uav_offset_baseline(
+        &mut self,
+        list: &HostList,
+        address: Option<u64>,
+        param: u32,
+        compute: bool,
+        writes: bool,
+    ) -> bool {
+        let reuse = root_table_reuse();
+        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, writes) {
+            return true;
+        }
+        const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+        let find = |a: u64| {
+            let s = crate::shadow::find(a, 1)?;
+            // SAFETY: a live buffer.
+            let flags = unsafe { s.buffer.GetDesc() }.Flags;
+            if flags.0 & UNORDERED == 0 {
+                once!("a root UAV of a buffer whose host copy shaders cannot write");
+                return None;
+            }
+            Some(s)
+        };
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
+        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+            #[cfg(test)]
+            PR_ROOT_UAV_READY_CALLS.set(PR_ROOT_UAV_READY_CALLS.get()+1);
+            let len = s.left(a);
+            s.refresh(list, a, len);
+            if writes {
+                #[cfg(feature = "diagnostics")]
+                crate::host::wide_write(a, len, pipeline);
+                s.gpu_writes(list, a, len);
+            }
+        };
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            once!("a root UAV without a bound view heap: the draw is dropped");
+            return false;
+        };
+        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let index = match self.root_uav_slots.get_mut(&key) {
+            Some((index, shadow, proof)) => {
+                if !reuse || !proof.prepared(list.epoch(), writes) {
+                    if let Some((a,s)) = address.zip(shadow.clone()) {
+                        ready(a,&s);
+                    }
+                    if reuse {
+                        proof.publish(list.epoch(),writes);
+                    }
+                }
+                *index
+            }
+            None => {
+                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+                let Some(index) = host.dynamic(1) else {
+                    return false;
+                };
+                self.dynamic.push((key.0, index, 1));
+                if let Some((a, s)) = &shadow {
+                    let offset = root_shadow_offset(s, *a);
+                    // Raw views start on 16 bytes: from the 16 bytes
+                    // below, and the shader adds the rest to its offsets
+                    // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
+                    // not on 16 bytes got a null view at first: the
+                    // builder's counters are at such addresses.)
+                    let bias = offset & 15;
+                    host.raw_uav_at(index, &s.buffer, offset - bias, s.reach(*a) + bias);
+                }
+                if shadow.is_none() {
+                    host.null_raw_uav_at(index);
+                }
+                let mut proof = RootUavProof::default();
+                if let Some((a,s)) = &shadow {
+                    ready(*a,s);
+                }
+                if reuse {
+                    proof.publish(list.epoch(),writes);
+                }
+                self.root_uav_slots.insert(key,(index,shadow.map(|(_,s)|s),proof));
+                index
+            }
+        };
+        let handle = host.dr17_gpu_handle_baseline(index);
+        // SAFETY: an open list; the slot is in the bound view heap.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootDescriptorTable(param, handle);
+            } else {
+                list.list.SetGraphicsRootDescriptorTable(param, handle);
+            }
+        }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {
+            self.root_publication[usize::from(compute)].publish(list.epoch(),param,writes);
         }
         true
     }
@@ -3138,6 +3421,99 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        #[cfg(test)]
+        if DR17_OFFSET_MODE.get()!=0 {
+            return self.root_srv_offset_baseline(list,address,param,compute,biased);
+        }
+        let reuse = root_table_reuse();
+        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, false) {
+            return true;
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            once!("a root SRV without a bound view heap: the draw is dropped");
+            return false;
+        };
+        // A view that begins early is another view than one that does not
+        // (title addresses stay below bit 63).
+        let key = (
+            std::ptr::from_ref(heap) as usize,
+            address.unwrap_or(0) | u64::from(biased) << 63,
+        );
+        use std::collections::hash_map::Entry;
+        let slot = match self.root_srv_slots.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let Some(index) = host.dynamic(1) else {
+                    return false;
+                };
+                self.dynamic.push((key.0, index, 1));
+                let slot = entry.insert((index, shadow.map(|(_,s)|s)));
+                match address.zip(slot.1.as_ref()) {
+                    Some((a, s)) => {
+                        let offset = root_shadow_offset(s, a);
+                        if biased {
+                            // From the 16 bytes below; the shader adds the
+                            // rest (`victory_shader::emit::USER_VIEW_BIAS`).
+                            let bias = offset & 15;
+                            host.raw_at(index, &s.buffer, offset - bias, s.reach(a) + bias);
+                        } else if offset.is_multiple_of(crate::descriptor::host::RAW_ALIGN) {
+                            host.raw_at(index, &s.buffer, offset, s.reach(a));
+                        } else {
+                            // Raw views start on 16 bytes; one from the
+                            // aligned start would shift every read.
+                            once!(
+                                address = format_args!("{a:#x}"),
+                                "a root SRV not on 16 bytes reads zeros"
+                            );
+                            host.null_raw_at(index);
+                        }
+                    }
+                    None => host.null_raw_at(index),
+                }
+                slot
+            }
+        };
+        // As for root descriptors (`root_view`): all that is left of the
+        // buffer is brought up to date. The first 1 MiB only left what lay
+        // past it stale (most mesh vertex streams reach further).
+        if let Some((a, s)) = address.zip(slot.1.as_ref()) {
+            s.refresh(list, a, s.left(a));
+        }
+        let handle = host.gpu_handle(slot.0);
+        // SAFETY: an open list; the slot is in the bound view heap.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootDescriptorTable(param, handle);
+            } else {
+                list.list.SetGraphicsRootDescriptorTable(param, handle);
+            }
+        }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {
+            self.root_publication[usize::from(compute)].publish(list.epoch(),param,false);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn root_srv_offset_baseline(
+        &mut self,
+        list: &HostList,
+        address: Option<u64>,
+        param: u32,
+        compute: bool,
+        biased: bool,
+    ) -> bool {
+        let reuse = root_table_reuse();
+        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, false) {
+            return true;
+        }
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3164,9 +3540,7 @@ impl State {
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                        let offset = s.gpu(*a) - base;
+                        let offset = root_shadow_offset(s, *a);
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
@@ -3195,7 +3569,7 @@ impl State {
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, s.left(*a));
         }
-        let handle = host.gpu_handle(index);
+        let handle = host.dr17_gpu_handle_baseline(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3203,6 +3577,11 @@ impl State {
             } else {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
+        }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {
+            self.root_publication[usize::from(compute)].publish(list.epoch(),param,false);
         }
         true
     }
@@ -4646,6 +5025,7 @@ impl State {
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.root_publication[1].clear();
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -4936,6 +5316,7 @@ impl State {
         if done {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.root_publication[1].clear();
         }
     }
 
@@ -5749,6 +6130,7 @@ impl State {
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+            self.root_publication[1].clear();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -5967,6 +6349,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+            self.root_publication[1].clear();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -6726,6 +7109,469 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual root SRV table preparation and fenced GPU readback"]
+fn pr_root_table_publication_paired() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let heap=crate::descriptor::canon_heap(1024).expect("view heap");
+    let mirrored=heap.host().expect("host heap");
+    let buffers=[crate::resource::test_buffer(65536),crate::resource::test_buffer(65536)];
+    let words=[0x12345678u32,0xdeadbeefu32];
+    let addresses=buffers.map(|b|crate::resource::buffer_bytes(b).unwrap().0 as u64);
+    for (a,w) in addresses.into_iter().zip(words) {
+        unsafe{(a as *mut u32).write(w);}
+    }
+    const HLSL:&str=r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants=1,b0)"
+ByteAddressBuffer input:register(t0);
+RWByteAddressBuffer output:register(u0);
+cbuffer C:register(b0){uint at;}
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(){output.Store(at*4,input.Load(0));}
+"#;
+    let (root,pso)=unsafe{
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("pr_root_table"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let (output,out)=host.shared_buffer(4096).expect("GPU readback");
+    for case in ["warm","mixed","mutation","epoch","null"] {
+        let run=|candidate:bool|{
+            PR_ROOT_TABLE_BASELINE.set(!candidate);
+            PR_ROOT_TABLE_CALLS.set(0);
+            let mut state=State::default();
+            state.heaps=[std::ptr::from_ref(heap) as usize,0];
+            let list=host.new_list().unwrap();
+            unsafe{
+                std::ptr::write_bytes(out,0xa5,4096);
+                list.list.SetDescriptorHeaps(&[Some(mirrored.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+            }
+            let mut ns=0u128;
+            let mut expected=Vec::new();
+            for i in 0..256usize {
+                let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
+                let address=(case!="null").then_some(addresses[side]);
+                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                    state.set_view(true,0,address.unwrap_or(0));
+                }
+                if case=="epoch"&&i%16==0 {list.changed_something();}
+                let began=std::time::Instant::now();
+                assert!(state.root_srv_table(&list,address,0,true,false));
+                ns+=began.elapsed().as_nanos();
+                unsafe{
+                    list.list.SetComputeRoot32BitConstant(2,i as u32,0);
+                    list.list.Dispatch(1,1,1);
+                }
+                expected.push(if case=="null"{0}else{words[side]});
+            }
+            let calls=PR_ROOT_TABLE_CALLS.get();
+            let wanted=if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"|"null"=>1,"mixed"|"epoch"=>16,_=>256}
+            }else{256};
+            assert_eq!(calls,wanted,"{case}");
+            list.close();host.execute(&[&list]);
+            assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u32>(),256)},expected.as_slice(),"{case}");
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            state.tables_done();
+            (ns,calls)
+        };
+        run(false);run(true);
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("PR_ROOT_TABLE case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={} candidate_calls={}",b.0,c.0,b.1,c.1);
+        }
+    }
+    PR_ROOT_TABLE_BASELINE.set(false);
+    for b in buffers {
+        crate::object::slot::<extern "system" fn(This)->u32>(b,0x10)(b);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual root UAV table preparation and fenced GPU readback"]
+fn pr_root_uav_publication_paired() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let heap=crate::descriptor::canon_heap(1024).expect("view heap");
+    let mirrored=heap.host().expect("host heap");
+    let buffers=[crate::resource::test_buffer(65536),crate::resource::test_buffer(65536)];
+    let words=[0x12345678u32,0xdeadbeefu32];
+    let addresses=buffers.map(|b|crate::resource::buffer_bytes(b).unwrap().0 as u64);
+    for (a,w) in addresses.into_iter().zip(words) {
+        unsafe{(a as *mut u32).write(w);}
+    }
+    const HLSL:&str=r#"
+#define RS "DescriptorTable(UAV(u1)), UAV(u0), RootConstants(num32BitConstants=2,b0)"
+RWByteAddressBuffer input:register(u1);
+RWByteAddressBuffer output:register(u0);
+cbuffer C:register(b0){uint at; uint phase;}
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(){
+    if(phase==0){ output.Store(at*4,input.Load(0)); }
+    else if(phase==1){ input.Store((at+1)*4,0x76540000u+at); }
+    else { output.Store((at+256)*4,input.Load((at+1)*4)); }
+}
+"#;
+    let (root,pso)=unsafe{
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("pr_root_table"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let (output,out)=host.shared_buffer(4096).expect("GPU readback");
+    for case in ["warm","mixed","mutation","epoch","null","write_upgrade"] {
+        let run=|candidate:bool|{
+            PR_ROOT_TABLE_BASELINE.set(!candidate);
+            PR_ROOT_TABLE_CALLS.set(0);
+            PR_ROOT_UAV_READY_CALLS.set(0);
+            let mut state=State::default();
+            state.heaps=[std::ptr::from_ref(heap) as usize,0];
+            let list=host.new_list().unwrap();
+            unsafe{
+                std::ptr::write_bytes(out,0xa5,4096);
+                list.list.SetDescriptorHeaps(&[Some(mirrored.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+            }
+            let mut ns=0u128;
+            let mut expected=Vec::new();
+            let mut written=Vec::new();
+            for i in 0..256usize {
+                let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
+                let address=(case!="null").then_some(addresses[side]);
+                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                    state.set_view(true,0,address.unwrap_or(0));
+                }
+                if case=="epoch"&&i%16==0 {list.changed_something();}
+                let began=std::time::Instant::now();
+                assert!(state.root_uav(&list,address,0,true,case!="write_upgrade" || i>=128));
+                ns+=began.elapsed().as_nanos();
+                unsafe{
+                    list.list.SetComputeRoot32BitConstant(2,i as u32,0);
+                    list.list.SetComputeRoot32BitConstant(2,0,1);
+                    list.list.Dispatch(1,1,1);
+                    if case!="write_upgrade" || i>=128 {
+                        list.list.SetComputeRoot32BitConstant(2,1,1);
+                        list.list.Dispatch(1,1,1);
+                    }
+                }
+                written.push(if case=="null" || case=="write_upgrade" && i<128 {0}else{0x76540000u32+i as u32});
+                expected.push(if case=="null"{0}else{words[side]});
+            }
+            let calls=PR_ROOT_TABLE_CALLS.get();
+            let wanted=if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"|"null"=>1,"mixed"|"epoch"=>16,"write_upgrade"=>2,_=>256}
+            }else{256};
+            assert_eq!(calls,wanted,"{case}");
+            let ready_calls=PR_ROOT_UAV_READY_CALLS.get();
+            let wanted_ready=if case=="null" {0} else if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"=>1,"mixed"|"mutation"=>2,"epoch"=>16,"write_upgrade"=>2,_=>unreachable!()}
+            } else {256};
+            assert_eq!(ready_calls,wanted_ready,"{case} exact slot readiness");
+            // The second pass reads the actual UAV writes, not a value
+            // forwarded from a Store in the same shader invocation.
+            unsafe {
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                };
+                list.list.ResourceBarrier(&[barrier]);
+            }
+            for i in 0..256usize {
+                if case=="write_upgrade" && i<128 {continue;}
+                let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
+                let address=(case!="null").then_some(addresses[side]);
+                state.set_view(true,0,address.unwrap_or(0));
+                assert!(state.root_uav(&list,address,0,true,false));
+                unsafe {
+                    list.list.SetComputeRoot32BitConstant(2,i as u32,0);
+                    list.list.SetComputeRoot32BitConstant(2,2,1);
+                    list.list.Dispatch(1,1,1);
+                }
+            }
+            list.close();host.execute(&[&list]);
+            assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u32>(),256)},expected.as_slice(),"{case}");
+            let actual=unsafe{std::slice::from_raw_parts(out.cast::<u32>().add(256),256)};
+            for i in 0..256 {
+                if case=="write_upgrade" && i<128 {continue;}
+                assert_eq!(actual[i],written[i],"{case} UAV write {i}");
+            }
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            state.tables_done();
+            (ns,calls)
+        };
+        run(false);run(true);
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("PR_ROOT_UAV case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={} candidate_calls={}",b.0,c.0,b.1,c.1);
+        }
+    }
+    PR_ROOT_TABLE_BASELINE.set(false);
+    for b in buffers {
+        crate::object::slot::<extern "system" fn(This)->u32>(b,0x10)(b);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR17_OFFSET_MODE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static DR17_VA_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn dr17_root_offset_actual_binding() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::s;
+    use std::{hint::black_box,time::Instant};
+    let host = crate::host::host().expect("WARP host");
+    let device = &host.device;
+    let source = r#"
+#define RS "RootConstants(num32BitConstants=2,b0),DescriptorTable(SRV(t0)),DescriptorTable(UAV(u0))"
+cbuffer C : register(b0) { uint src_bias; uint dst_bias; }
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
+"#;
+    let (root,pso,queue,fence,event) = unsafe {
+        let mut code: Option<ID3DBlob> = None;
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("root-offset"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root: ID3D12RootSignature=device.CreateRootSignature(0,bytes).unwrap();
+        let pso: ID3D12PipelineState=device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE {pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        let queue: ID3D12CommandQueue=device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()
+        }).unwrap();
+        let fence:ID3D12Fence=device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        let event=CreateEventW(None,false,false,None).unwrap();
+        (root,pso,queue,fence,event)
+    };
+    let title_heap=crate::descriptor::canon_heap(16).expect("title descriptor heap");
+    let heap=title_heap.host().expect("host descriptor heap");
+    let make = |placed:bool| {
+        if !placed {
+            let (buffer,data)=host.shared_buffer(65536).unwrap();
+            return (buffer,None,data);
+        }
+        let props=D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty:D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference:D3D12_MEMORY_POOL_L0,..Default::default()};
+        let mut h:Option<ID3D12Heap>=None;
+        let mut b:Option<ID3D12Resource>=None;
+        unsafe {
+            device.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes:65536,Properties:props,
+                Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,..Default::default()},&mut h).unwrap();
+            let h=h.unwrap();
+            device.CreatePlacedResource(&h,0,&D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:65536,Height:1,DepthOrArraySize:1,
+                MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },D3D12_RESOURCE_STATE_COMMON,None,&mut b).unwrap();
+            let b=b.unwrap();
+            let mut data=std::ptr::null_mut();
+            b.Map(0,None,Some(&mut data)).unwrap();
+            (b,Some(h),data.cast::<u8>())
+        }
+    };
+    let mut submitted=0u64;
+    let mut oracle_cases=0;
+    let mut fallback_cases=0;
+    for placed in [false,true] {
+        let bias=if placed { 68 } else { 0 };
+        let (src,sh,src_data)=make(placed);
+        let (dst,dh,dst_data)=make(placed);
+        let sa=0x40_1100_0000u64;
+        let da=0x40_1200_0000u64;
+        let len=32768;
+        let ss=crate::shadow::dr17_register_shadow(src.clone(),sh,sa,len,bias);
+        let ds=crate::shadow::dr17_register_shadow(dst.clone(),dh,da,len,bias);
+        for at in [0,4,12,16,256,len-4] {
+            for (s,a) in [(&ss,sa),(&ds,da)] {
+                assert_eq!(s.offset(a+at),s.gpu(a+at)-unsafe{s.buffer.GetGPUVirtualAddress()});
+            }
+        }
+        let bind = |state:&mut State,list:&HostList,src:Option<u64>,dst:Option<u64>,biased:bool| {
+            let sv=src.map_or(0,|addr|{
+                set(state.roots(true),0,Root::View(addr));
+                state.host_word(true,victory_shader::emit::USER_VIEW_BIAS,0,0,None)
+            });
+            let dv=dst.map_or(0,|addr|{
+                set(state.roots(true),1,Root::View(addr));
+                state.host_word(true,victory_shader::emit::USER_VIEW_BIAS,1,0,None)
+            });
+            assert!(state.root_srv_table(list,src,1,true,biased));
+            assert!(state.root_uav(list,dst,2,true,false));
+            [if biased {sv}else{0},dv]
+        };
+        let setup=|list:&HostList,state:&mut State| {
+            state.heaps=[std::ptr::from_ref(title_heap) as usize,0];
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+            }
+        };
+        for candidate in [false,true] {
+            DR17_OFFSET_MODE.set(u8::from(!candidate));
+            for (off,biased,missing_src,missing_dst) in [
+                (0,true,false,false),(4,true,false,false),(12,true,false,false),
+                (256,false,false,false),(4,false,false,false),(12,false,false,false),
+                (16,true,true,false),(16,true,false,true),(2,false,false,false),(len-16,true,false,false)
+            ] {
+                let list=host.new_list().unwrap();
+                let mut state=State::default();
+                setup(&list,&mut state);
+                println!("DR17_ROOT_ARM placed={placed} candidate={candidate} offset={off} biased={biased} missing_src={missing_src} missing_dst={missing_dst}");
+                // WARP's CPU-visible buffers are in COMMON, promoted for the
+                // dispatch and decay after the fenced submission.
+                unsafe {
+                    for i in 0..16384u32 {
+                        src_data.cast::<u32>().add(i as usize).write(i^0x98760000);
+                        dst_data.cast::<u32>().add(i as usize).write(i^0x98760000);
+                    }
+                }
+                let _ = crate::descriptor::host::dr17_take_null_views();
+                crate::descriptor::host::dr17_begin_raw_views();
+                let constants=bind(&mut state,&list,(!missing_src).then_some(sa+off),
+                    (!missing_dst).then_some(da+off),biased);
+                let offset=bias+off;
+                let null_srv=missing_src || (!biased && offset%crate::descriptor::host::RAW_ALIGN!=0);
+                let null_slots=crate::descriptor::host::dr17_take_null_views();
+                let expected_srv=null_srv.then(||state.root_srv_slots.values().next().unwrap().0);
+                let expected_uav=missing_dst.then(||state.root_uav_slots.values().next().unwrap().0);
+                assert_eq!(null_slots,(expected_srv,expected_uav));
+                let raw_views=crate::descriptor::host::dr17_take_raw_views();
+                let expected_raw_srv=(!null_srv).then(||{
+                    let align_bias=if biased {offset&15}else{0};
+                    (state.root_srv_slots.values().next().unwrap().0,offset-align_bias,len-off+align_bias)
+                });
+                let expected_raw_uav=(!missing_dst).then(||{
+                    let align_bias=offset&15;
+                    (state.root_uav_slots.values().next().unwrap().0,offset-align_bias,len-off+align_bias)
+                });
+                assert_eq!(raw_views,[expected_raw_srv,expected_raw_uav]);
+                // WARP rejects unbiassed sub-16-byte SRVs at creation, not
+                // merely at dispatch. The test-only COM boundary oracle checks
+                // the exact descriptor fields and substitutes a valid placeholder.
+                unsafe { device.GetDeviceRemovedReason().expect("WARP device alive after binding"); }
+                let warp_unaligned=!biased && offset%16!=0;
+                if null_srv || missing_dst || warp_unaligned {
+                    unsafe { list.list.Close().unwrap(); }
+                    fallback_cases+=1;
+                    println!("DR17_ROOT_FALLBACK exact descriptor selection placed={placed} candidate={candidate} offset={off} null_srv={null_srv} null_uav={missing_dst} warp_unaligned={warp_unaligned}");
+                    continue;
+                }
+                unsafe {
+                    list.list.SetComputeRoot32BitConstants(0,2,constants.as_ptr().cast(),0);
+                    list.list.Dispatch(1,1,1);
+                    list.list.Close().unwrap();
+                    let cmd:ID3D12CommandList=list.list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cmd)]);
+                    submitted+=1;
+                    queue.Signal(&fence,submitted).unwrap();
+                    fence.SetEventOnCompletion(submitted,event).unwrap();
+                    assert_eq!(WaitForSingleObject(event,30000),windows::Win32::Foundation::WAIT_OBJECT_0);
+                    device.GetDeviceRemovedReason().expect("WARP dispatch device alive");
+                    let changed=((bias+off)/4) as u32;
+                    let valid=!missing_src && (biased || (bias+off)%16==0);
+                    let expected=if valid {changed^0x98760000} else {0};
+                    for i in 0..16384u32 {
+                        let want=if i==changed&&!missing_dst {expected^0x12345678} else {i^0x98760000};
+                        assert_eq!(dst_data.cast::<u32>().add(i as usize).read_volatile(),want,
+                            "placed={placed} candidate={candidate} offset={off} biased={biased} word={i}");
+                    }
+                }
+                oracle_cases+=1;
+                println!("DR17_ROOT_EXECUTED exact placed={placed} candidate={candidate} offset={off}");
+            }
+        }
+        let run=|candidate:bool,case:&str,census:bool| {
+            DR17_OFFSET_MODE.set(if candidate {0} else if census {2} else {1});
+            DR17_VA_QUERIES.set(0);
+            let list=host.new_list().unwrap();
+            let mut state=State::default();
+            setup(&list,&mut state);
+            let began=Instant::now();
+            for n in 0..256u64 {
+                let off=match case {"cold"=>n*16,"mixed"=>(n/16)*16,_=>0};
+                black_box(bind(&mut state,&list,Some(sa+off),Some(da+off),true));
+            }
+            let ns=began.elapsed().as_nanos();
+            let queries=DR17_VA_QUERIES.get();
+            let expected=512+match case {"cold"=>512,"mixed"=>32,_=>2};
+            assert_eq!(queries,if candidate || !census {0}else{expected});
+            unsafe {list.list.Close().unwrap();}
+            (ns,queries)
+        };
+        for case in ["warm","cold","mixed"] {
+            let (_,baseline_queries)=run(false,case,true);
+            let (_,candidate_queries)=run(true,case,true);
+            for candidate in [false,true] {run(candidate,case,false);}
+            for block in 0..8 {
+                for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let (ns,_)=run(candidate,case,false);
+                    let queries=if candidate {candidate_queries}else{baseline_queries};
+                    println!("DR17_ROOT placed={placed} case={case} block={block} candidate={candidate} ns={ns} queries={queries}");
+                }
+            }
+        }
+        crate::shadow::unregister(src.as_raw() as usize,sa);
+        crate::shadow::unregister(dst.as_raw() as usize,da);
+    }
+    DR17_OFFSET_MODE.set(0);
+    unsafe {
+        windows::Win32::Foundation::CloseHandle(event).unwrap();
+        assert!(device.GetDeviceRemovedReason().is_ok());
+    }
+    assert_eq!(oracle_cases,20);
+    assert_eq!(fallback_cases,20);
+    println!("DR17_ROOT_EXACT cases={oracle_cases} fallback={fallback_cases}");
 }
 
 
