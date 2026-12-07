@@ -453,6 +453,17 @@ struct Pipeline {
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
+#[cfg(all(test, windows))]
+pub(crate) fn with_test_graphics<R>(made: host::HostPipeline, f: impl FnOnce(This) -> R) -> R {
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS), packet: [0; 8], shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(true),
+        host: Arc::new(make::Pending::ready_fixture(made)), builder: false, native: None,
+    });
+    f(std::ptr::from_ref(pipeline.as_ref()).cast())
+}
+
+
 #[cfg(windows)]
 struct NativeGraphics {
     key: u64,
