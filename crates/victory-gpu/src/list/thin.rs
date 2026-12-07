@@ -853,7 +853,7 @@ fn indirect_run_count(w: &[u64], rest: &[u64], stride: u32, limit: usize) -> u32
         return 0;
     }
     let mut count = 1u32;
-    for next in rest.chunks_exact(7).take(limit.min(32).saturating_sub(1)) {
+    for next in rest.chunks_exact(7).take(limit.min(64).saturating_sub(1)) {
         if next[0] != (Plain::EXECUTE_INDIRECT as u64 | (6 << 16))
             || next[1] != w[0] || next[2] != 1 || next[3] != w[2]
             || next[5] != 0 || next[6] != 0
@@ -863,7 +863,9 @@ fn indirect_run_count(w: &[u64], rest: &[u64], stride: u32, limit: usize) -> u32
         }
         count += 1;
     }
-    if count >= 8 { count } else { 0 }
+    if count < 8 { return 0; }
+    let batches = count.div_ceil(32);
+    count.div_ceil(batches)
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -900,11 +902,14 @@ fn try_indirect_run(list: This, w: &[u64], rest: &[u64], limit: usize) -> Option
 fn dr33_indirect_stream_boundaries() {
     let first = [7, 1, 9, 0, 0, 0];
     let mut rest = Vec::new();
-    for i in 1..40 {
+    for i in 1..64 {
         rest.extend([Plain::EXECUTE_INDIRECT as u64 | (6 << 16), 7, 1, 9, i * 20, 0, 0]);
     }
     assert_eq!(indirect_run_count(&first, &rest, 20, 64), 32);
     assert_eq!(indirect_run_count(&first, &rest, 20, 16), 16);
+    assert_eq!(indirect_run_count(&first, &rest, 20, 33), 17);
+    assert_eq!(indirect_run_count(&first, &rest, 20, 39), 20);
+    assert_eq!(indirect_run_count(&first, &rest, 20, 63), 32);
     assert_eq!(indirect_run_count(&first, &rest, 20, 7), 0);
     for column in 0..7 {
         let mut bad = rest.clone();
@@ -913,7 +918,7 @@ fn dr33_indirect_stream_boundaries() {
     }
     assert_eq!(indirect_run_count(&first, &rest[..48], 20, 64), 0);
     assert_eq!(indirect_run_count(&first, &rest, 16, 64), 0);
-    println!("DR33_STREAM_EXACT boundaries=12");
+    println!("DR33_STREAM_EXACT boundaries=15");
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
