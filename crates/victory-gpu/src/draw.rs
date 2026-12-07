@@ -1446,7 +1446,14 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            #[cfg(test)]
+            let legacy=match option_env!("VICTORY_DR35_COMPILE_ARM") {
+                Some("baseline")=>true,Some("candidate")=>false,_=>DR24_TWIN_LEGACY.get(),
+            };
+            #[cfg(not(test))]
+            let legacy=false;
+            let texture=if legacy {crate::resource::host_resource(record.resource)}
+                else {crate::resource::depth_binding(record.resource)}?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
