@@ -1,0 +1,9 @@
+# old_archive.md — Dev #2 historical evidence
+Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commit/4f89710385e855bdd2f6df2068cc92942b01f430). Original blob identities preserved; inherited historical snapshots are not live owner status. Current: [DEV2-CHECKPOINT.md](../DEV2-CHECKPOINT.md).
+
+- [ACTIVE-CHECKPOINT.md](2026-12-07/ACTIVE-CHECKPOINT.md) — blob `30fb459386f56f8ebe5044baa5dc2a245cd1e3d4`
+- [DEV2-AUDIT-20261207.md](2026-12-07/DEV2-AUDIT-20261207.md) — blob `45a554b565f707864a3b84963302fe21246f98ee`
+- [DEV2-CHECKPOINT.md](2026-12-07/DEV2-CHECKPOINT.md) — blob `6f0f5113df934b91a8c4dce3ad9d667d7a39cdbf`
+- [DR-XV-SEMANTIC-MEMORY.md](2026-12-07/DR-XV-SEMANTIC-MEMORY.md) — blob `32470b805e89868962f3d7a7c678086f97f1e6d7`
+- [HWRT-ISSUE-658.md](2026-12-07/HWRT-ISSUE-658.md) — blob `4ddc9c733b360432b6da2aee80fa92eee7b64a12`
+- [PHASES-8-10.md](2026-12-07/PHASES-8-10.md) — blob `94b203156c075888ced009d3a128c0b01ffa320d`
