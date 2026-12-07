@@ -90,6 +90,8 @@ use crate::object::This;
 mod freed;
 mod remap;
 mod meshlet_cache;
+#[cfg(all(test, feature = "diagnostics"))]
+mod bounded_production_oracle;
 use meshlet_cache::MeshletCache;
 use freed::AddressMap;
 
