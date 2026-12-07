@@ -74,6 +74,49 @@ macro_rules! replay_arm {
     }}
 }
 
+// Shared-block publication, replacement, mixed dedicated ownership and frees.
+macro_rules! mixed_arm {
+    ($module:ident) => {{
+        let budget=8<<20;
+        let mut cache=$module::MeshletCache::<Value>::new_packed(true,budget);
+        let mut d=0u64;
+        let start=Instant::now();
+        for i in 0..65536u64 {
+            let id=(i*17)%2048;
+            let k=key(id);
+            let v=value(id);
+            if i%7==0 || cache.get_packed(&k).is_none() {
+                let group=if id%5==0 {None} else {Some(id/16+1)};
+                black_box(cache.insert_packed(k,v,group,64<<10));
+            }
+            d=digest(d,black_box(v));
+            if i%128==127 {
+                cache.invalidate(&Spans::One((key(id/8*8).0,key(id/8*8+8).0)));
+            }
+        }
+        let ns=start.elapsed().as_nanos();
+        let s=cache.stats();
+        assert!(s.peak<=budget);
+        let counters=(s.entries,s.bytes,s.peak,s.hits,s.misses,s.evicted,s.freed,s.bypassed);
+        let visible:Vec<_>=(0..2048).map(|id|cache.get_packed(&key(id)).copied()).collect();
+        (ns,d,counters,visible)
+    }}
+}
+
+#[test]
+fn native_mixed_admission_differential() {
+    let a=mixed_arm!(reference);
+    let b=mixed_arm!(candidate);
+    assert_eq!((&a.1,&a.2,&a.3),(&b.1,&b.2,&b.3));
+    for block in 0..16 {
+        for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+            let r=if new {mixed_arm!(candidate)} else {mixed_arm!(reference)};
+            assert_eq!((&r.1,&r.2,&r.3),(&a.1,&a.2,&a.3));
+            println!("native_replay,mixed,{block},{new},{},{}",r.0,r.1);
+        }
+    }
+}
+
 #[test]
 fn native_cold_and_pressure_differential() {
     for n in [1u64,2,16] {
