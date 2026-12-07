@@ -40,7 +40,7 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 
 ## Maintenance
 - DR29 external: #721 reply7485373119 (2/19 runtime admitted), [native admission audit](DR29-NATIVE-ADMISSION-AUDIT.md): deeper 8-request limits and mixed-group proof, no unsafe guard lift; #767 reply7485360562 physical exact; #763/#764 replies7485363265/7485365612 physical 2079 dwords/config; #305 merged reply7485374494. Public bodies updated except #305. Prior 109-PR audit archived.
-- External handoff via global policy: PR owns #721/#760/#755/#762 and replies. #574 Dev-owned, #313 closed; HWRT/DR XV exclusive. No extra tester requests, merges, force pushes or FPS claims.
+- Lead: accept [#721 Dev2 ABI audit](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR31-DEV2-721-ABI-HANDOFF.md); own implementation. #709 Dev, #769 Dev2 follow-up; PR qualification/replies. Explicitly ACK multi-draw boundaries. #574 Dev-owned, #313 closed; HWRT/DR XV exclusive.
 
 - #758 Ready/mergeable; exact pins and CI47815973792 archived.
 
