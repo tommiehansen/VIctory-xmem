@@ -216,31 +216,8 @@ impl Shader {}
 #[cfg(windows)]
 // Recognize only the fully specified native program; no inferred effects.
 fn native_fill_program(programs: &[victory_shader::NativeProgram]) -> bool {
-    use victory_shader::{HwStage, RootParam, RootType, ResourceType, UsedResource};
-    use victory_shader::native::StageIo;
     let [p] = programs else { return false; };
-    let StageIo::Cs(cs) = &p.io else { return false; };
-    if p.stage != HwStage::Cs || p.wave64 || p.vgprs < 3
-        || cs.rsrc2 != (3 << 1 | 1 << 7) || cs.threads != [64,1,1] { return false; }
-    let layout = [
-        RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2,
-            base_register: 0, user_data: 0, slot: 0 },
-        RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1,
-            base_register: 0, user_data: 2, slot: 1 },
-    ];
-    let used = [UsedResource { kind: ResourceType::Uav, root: RootType::Descriptor,
-        table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0 }];
-    if p.layout.as_slice() != layout || p.used.as_slice() != used { return false; }
-    const WORDS: [u32; 7] = [
-        0x8F04_8803, // s_lshl_b32 s4, s3, 8
-        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
-        0x4A04_0404, // v_add_nc_u32 v2, s4, v2
-        0x7E02_0202, // v_mov_b32 v1, s2
-        0xDC70_8000, 0x0000_0102, // global_store_dword v2, v1, s[0:1]
-        0xBF81_0000, // s_endpgm
-    ];
-    p.code.len() == WORDS.len()*4
-        && p.code.chunks_exact(4).zip(WORDS).all(|(bytes, word)| bytes == word.to_le_bytes())
+    victory_shader::native::is_exact_native_fill(p)
 }
 
 #[cfg(all(test, windows))]
