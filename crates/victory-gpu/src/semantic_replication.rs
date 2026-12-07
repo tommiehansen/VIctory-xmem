@@ -228,9 +228,15 @@ RWByteAddressBuffer dst : register(u0);
 [RootSignature(RS)]
 [numthreads(64,1,1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x < vectors) {
-        uint at = id.x * 16;
-        dst.Store4(at,src.Load4(at & 4095u));
+    // One source vector feeds two complete periods. The second write is
+    // independently bounded so odd periods and partial tails stay exact.
+    uint j = id.x & 255u;
+    uint at = (id.x >> 8) * 512u + j;
+    if (at < vectors) {
+        uint4 value = src.Load4(j * 16u);
+        dst.Store4(at * 16u,value);
+        if (at + 256u < vectors)
+            dst.Store4((at + 256u) * 16u,value);
     }
 }
 "#;
@@ -274,6 +280,13 @@ pub(crate) fn vector_kernel(device:&ID3D12Device)->Option<&'static VectorKernel>
     }).as_ref()
 }
 
+// Each full two-period block uses 256 lanes instead of 512. The
+// last partial block uses exactly the lanes needed by its first period.
+#[inline]
+fn paired_vector_groups(vectors:u32)->u32 {
+    ((vectors/512)*256+(vectors%512).min(256)).div_ceil(64)
+}
+
 // Only after complete admission and the normal source/destination leases.
 // Exact range and 16-byte alignment make the unbounded root descriptors
 // safe: the shader can read only the 4KiB period and write the proved range.
@@ -287,7 +300,7 @@ pub(crate) unsafe fn record_vector(list:&ID3D12GraphicsCommandList,kernel:&Vecto
         list.SetComputeRoot32BitConstant(0,vectors,0);
         list.SetComputeRootShaderResourceView(1,src_gpu);
         list.SetComputeRootUnorderedAccessView(2,dst_gpu);
-        list.Dispatch(groups.div_ceil(4),1,1);
+        list.Dispatch(paired_vector_groups(vectors),1,1);
     }
 }
 
@@ -311,6 +324,35 @@ fn dr44_vector_index_exact(){
         assert!(seen.iter().all(|&writes|writes==1));
     }
     println!("DR44_VECTOR_INDEX_EXACT words={exact}");
+}
+
+#[cfg(test)]
+#[test]
+fn dr48_paired_vector_index_exact(){
+    let mut exact=0u64;
+    let mut source_reads=0u64;
+    for groups in 256..=512u32{
+        let vectors=groups*16;
+        let mut seen=vec![0u8;groups as usize*64];
+        for thread in 0..paired_vector_groups(vectors)*64{
+            let j=thread&255;
+            let at=(thread>>8)*512+j;
+            if at>=vectors{continue;}
+            source_reads+=1;
+            for vector in [at,at+256]{
+                if vector>=vectors{continue;}
+                for lane in 0..4{
+                    let word=vector*4+lane;
+                    assert_eq!(j*4+lane,word%1024);
+                    seen[word as usize]+=1;
+                    exact+=1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&writes|writes==1));
+    }
+    assert!(source_reads*4<exact);
+    println!("DR48_PAIRED_VECTOR_EXACT words={exact} reads={source_reads}");
 }
 
 // A full-group, fixed-period kernel. Match every instruction and the
