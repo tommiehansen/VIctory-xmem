@@ -1,0 +1,10 @@
+name: DR XXXVI temporal dither reference oracle
+on:
+  push:
+    branches: ['btd/dr36-temporal-dither-oracle-20261207']
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/dr36_temporal_dither_oracle.py
