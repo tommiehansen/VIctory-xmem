@@ -386,17 +386,15 @@ fn compact_native_delta(src:usize,last:&[u8],mut bytes:Vec<u8>)->Option<(Vec<u8>
     bytes.clear();
     let mut runs=Vec::new();
     let mut group=[0u8;64<<10];
-    for at in (0..last.len()).step_by(64<<10){
-        let n=(last.len()-at).min(group.len());
-        let masks=crate::safecopy::compare_event_sparse(&mut group[..n],src.checked_add(at)?,&last[at..at+n])?;
-        let mut bits=*masks.first()?;
+    crate::safecopy::visit_event_sparse(&mut group,src,last,|at,mut bits,group|{
         while bits!=0{
             let page=bits.trailing_zeros() as usize;
             bits&=bits-1;
             let from=page*4096;
             append_compact_page(&mut bytes,&mut runs,last,at+from,&group[from..from+4096])?;
         }
-    }
+        Some(())
+    })?;
     Some((bytes,runs))
 }
 
@@ -1355,6 +1353,27 @@ mod tests {
         let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(next.runs.is_empty());
         assert!(g.publish_dedup(next));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_compact_capture_matches_full_comparison(){
+        if !std::is_x86_feature_detected!("avx2"){return;}
+        let n=DEDUP_MIN+4096;
+        let old=vec![7u8;n];
+        let mut live=old.clone();
+        for page in [0usize,15,16,33,90,256]{
+            live[page*4096+17]=page as u8;
+        }
+        let mut out=vec![0u8;n];
+        let masks=crate::safecopy::compare_event_sparse(&mut out,live.as_ptr() as usize,&old).unwrap();
+        let runs=dedup_mask_runs(&masks,n);
+        let (compact,actual)=compact_native_delta(live.as_ptr() as usize,&old,Vec::new()).unwrap();
+        assert_eq!(actual,runs);
+        assert_eq!(expand_compact_snapshot(&compact,&old,&actual).unwrap(),live);
+        assert!(compact.capacity()<n);
+        let (unchanged,empty)=compact_native_delta(old.as_ptr() as usize,&old,Vec::new()).unwrap();
+        assert!(unchanged.is_empty() && empty.is_empty());
     }
 
     #[test]
