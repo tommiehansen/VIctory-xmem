@@ -205,7 +205,21 @@ jobs:
             if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
             if (@(Select-String -Path $log -Pattern 'DR15_REPLAY mode=.* exact=1').Count -ne 4) { exit 1 }
           }
+      - name: Exact recurring 12 MiB HeapFeed dedup ABBA
+        if: always()
+        shell: pwsh
+        run: |
+          $blocks = @('0','1','1','0')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+            $log = "dr15-dedup-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_HEAP_DEDUP_EXACT enabled=$($blocks[$i]) frames=16" -Quiet)) { exit 1 }
+          }
+          Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
       - name: Assess paired replay regression evidence
+        if: always()
         shell: pwsh
         run: |
           python validation/dr15-replay-assess.py --self-test
@@ -304,6 +318,7 @@ jobs:
           name: dr15-native-replay
           path: |
             dr15-replay-*.log
+            dr15-dedup-*.log
             dr15-timing-*.log
             dr15-replay-assessment.md
             dr15-queue-*.log

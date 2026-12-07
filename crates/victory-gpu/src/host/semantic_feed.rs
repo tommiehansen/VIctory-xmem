@@ -633,6 +633,71 @@ fn dr18_unlocked_capture_warp_exact(){
     println!("DR18_UNLOCKED_CAPTURE_EXACT frames=96 bytes={N} producers=4");
 }
 
+// larp-amd #248: actual callback, native uploads and every byte read back.
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="explicit WARP adapter; separate dedup modes"]
+fn dr15_heap_dedup_warp_exact(){
+    use super::*;
+    use crate::semantic_observer as events;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    const CHUNK:usize=4<<20;
+    const N:usize=3*CHUNK;
+    let enabled=std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1");
+    let host=super::host().expect("WARP device");
+    let base=unsafe{VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    let mut expected=vec![0x31u8;N];
+    unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,N);}
+    events::hooked();events::graphics_hooked();
+    events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
+    let card=host.uav_buffer(N as u64).unwrap();
+    let replica=unsafe{admit(Span::new(base,N).unwrap(),card,false,false)}.unwrap();
+    let back=host.read_back_buffer(N as u64).unwrap();
+    let list=host.new_list().unwrap();
+    let consume=|expected:&[u8]|{
+        list.mark_semantic_use();
+        list.keep(&replica.shadow.buffer);list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
+        list.close();host.execute(&[&list]);
+        let upload=crate::shadow::card_stats()[0];
+        unsafe{
+            let mut data=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected);
+            back.Unmap(0,None);
+        }
+        list.reset();upload
+    };
+    assert_eq!(consume(&expected),N as u64);
+    for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
+    assert_eq!(consume(&expected),N as u64);
+    let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
+    for frame in 0..16usize{
+        let start=std::time::Instant::now();
+        for chunk in 0..3{
+            let at=chunk*CHUNK+frame*4096+128;
+            if frame%4!=0{
+                expected[at]=frame as u8;
+                unsafe{(base as *mut u8).add(at).write(frame as u8);}
+            }
+            events::graphics_written(base+chunk*CHUNK,CHUNK,0);
+        }
+        announce+=start.elapsed().as_nanos();
+        let bytes=consume(&expected);
+        wall+=start.elapsed().as_nanos();
+        assert_eq!(bytes,if enabled{if frame%4==0{0}else{3*4096}}else{N as u64});
+        uploaded+=bytes;
+    }
+    expected[32]=0x9a;unsafe{(base as *mut u8).add(32).write(0x9a);}
+    events::graphics_written(base+32,1,0);
+    assert_eq!(consume(&expected),1);
+    events::graphics_written(base,CHUNK,0);
+    assert_eq!(consume(&expected),CHUNK as u64);
+    println!("DR15_HEAP_DEDUP_EXACT enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
+        u8::from(enabled),16*N);
+}
+
 /// Paired native replay. Separate processes run the baseline and candidate
 /// because the title's semantic admission is deliberately process-lifetime.
 /// Both execute actual HostList::refresh/Host::execute/CardPlan and a GPU

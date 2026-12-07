@@ -158,7 +158,6 @@ impl std::ops::Deref for CaptureBytes {
 // 64-byte CPU snapshot or carry both representations in each queue entry.
 enum Payload {
     Cpu(CaptureBytes),
-    Shared(Arc<Vec<u8>>,usize,usize),
     #[cfg(windows)]
     Staged(crate::host::send::StagedCapture),
 }
@@ -175,7 +174,6 @@ impl Capture {
     pub(crate) fn len(&self)->usize {
         match &self.payload {
             Payload::Cpu(bytes)=>bytes.len(),
-            Payload::Shared(_,from,to)=>to-from,
             #[cfg(windows)]
             Payload::Staged(s)=>s.len(),
         }
@@ -184,7 +182,6 @@ impl Capture {
     pub(crate) fn cpu_bytes(&self)->Option<&[u8]> {
         match &self.payload {
             Payload::Cpu(bytes)=>Some(bytes),
-            Payload::Shared(bytes,from,to)=>Some(&bytes[*from..*to]),
             #[cfg(windows)]
             Payload::Staged(_)=>None,
         }
@@ -193,7 +190,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn staged(&self)->Option<&crate::host::send::StagedCapture> {
         match &self.payload {
-            Payload::Cpu(_) | Payload::Shared(..)=>None,
+            Payload::Cpu(_)=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -201,7 +198,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn into_staged(self)->Option<crate::host::send::StagedCapture> {
         match self.payload {
-            Payload::Cpu(_) | Payload::Shared(..)=>None,
+            Payload::Cpu(_)=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -615,10 +612,17 @@ impl Graphics {
         for (from,to) in runs{
             #[cfg(windows)]
             let staged=self.staging.as_mut().and_then(|arena|arena.capture_snapshot(&bytes[from..to]));
+            // Charge the exact retained payload, not the entire snapshot.
+            let cpu=||{
+                let mut payload=CaptureBytes::new(to-from)?;
+                payload.as_mut_slice().copy_from_slice(&bytes[from..to]);
+                Some(Payload::Cpu(payload))
+            };
             #[cfg(windows)]
-            let payload=staged.map(Payload::Staged).unwrap_or_else(||Payload::Shared(bytes.clone(),from,to));
+            let payload=staged.map(Payload::Staged).or_else(cpu);
             #[cfg(not(windows))]
-            let payload=Payload::Shared(bytes.clone(),from,to);
+            let payload=cpu();
+            let Some(payload)=payload else{self.poisoned=true;return true;};
             self.pending.push_back(Capture{revision:self.revision,initial_full:false,
                 offset:ticket.span.start()-base+from,payload});
         }
