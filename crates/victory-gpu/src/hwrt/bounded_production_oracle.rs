@@ -9,7 +9,7 @@ const PAYLOAD: usize = 768;
 
 enum Cache {
     Original(AddressMap<Key, Arc<DecodedIb>>),
-    Bounded(MeshletCache<Arc<DecodedIb>>),
+    Bounded(MeshletCache<DecodedIb>),
 }
 
 impl Cache {
@@ -23,7 +23,7 @@ impl Cache {
     {
         let key = (0x100000 + id as u64 * 256, 3, false);
         let hit = match self {
-            Self::Original(map) => map.get(&key),
+            Self::Original(map) => map.get(&key).map(Arc::as_ref),
             Self::Bounded(map) => map.get(&key, now_ms()),
         };
         if let Some(entry) = hit {
@@ -40,11 +40,11 @@ impl Cache {
             buffer.Unmap(0, None);
             buffer.GetGPUVirtualAddress()
         };
-        let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: 3, max_index: 2 });
+        let entry = DecodedIb { buffer, gpu_va, icount: 3, max_index: 2 };
         list.keep(&entry.buffer);
         let result = (entry.buffer.clone(), entry.gpu_va, true);
         match self {
-            Self::Original(map) => { map.insert(key, entry); }
+            Self::Original(map) => { map.insert(key, Arc::new(entry)); }
             Self::Bounded(map) => {
                 drop(map.insert(key, entry, width.next_multiple_of(CHARGE), now_ms()));
             }
