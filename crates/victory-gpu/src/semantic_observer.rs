@@ -745,6 +745,29 @@ impl PieceStorage{
     fn capture(&self)->bool{
         if self.targets.is_empty(){return true;}
         let Some(host)=crate::host::host()else{return false;};
+        // A storage operation spanning several placements publishes only
+        // after every surviving destination has been captured exactly.
+        if self.targets.len()>1{
+            for _ in 0..2{
+                let Some(live)=read_registry(|r|r.storage_fill_targets(&self.targets)).flatten()else{return false;};
+                if live.is_empty(){return true;}
+                let Some(size)=live.iter().try_fold(0usize,|sum,(_,span)|
+                    sum.checked_add(span.len().checked_next_multiple_of(16)?))else{return false;};
+                let Some(arena)=crate::host::send::EventStaging::reserve_piece(host,size)else{return false;};
+                let queued=crate::watch::stable_mapping(||{
+                    if live.iter().any(|(_,span)|!private_piece_system(span.start(),span.len()) ||
+                        !crate::texture::committed(span.start() as *const u8,span.len())){return false;}
+                    let mut queued=false;
+                    with_registry(|r|{
+                        queued=r.queue_piece_storage_batch(&self.targets,&live,arena);
+                        if queued{PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+                    });
+                    queued
+                }).unwrap_or(false);
+                if queued{return true;}
+            }
+            return false;
+        }
         for &(old,span) in &self.targets{
             let mut captured=false;
             for _ in 0..2{
