@@ -33,3 +33,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXXI previous register](2026-12-07/PHASES-8-10-cc0d24f4.md) — byte-identical blob `cc0d24f46e764d496f21022a0f0df07621425c97`, pin `5f493406ca1609c2baa4520709867a07e3b2f274`; full previous evidence.
 
 - [DR XXXI diagnostic checkpoint](2026-12-07/PHASES-8-10-3aa9f99d.md) — byte-identical blob `3aa9f99d7e637574141f2a4bbe66d12673d23e39`, pin `b4ae0cc7c1ca4ba78dc496b47557f4b3deba351e`; previous phase and negative data.
+
+- [DR XXXII prior register](2026-12-07/PHASES-8-10-700d11b1.md) — byte-identical blob `700d11b161a8157bb99a35e414cf3a0ec27b88e7`, pin `d165a6c30b9d2650899bb95cde16874528abbe86`; previous causal, independent and regression evidence.
