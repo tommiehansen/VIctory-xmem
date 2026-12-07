@@ -3409,6 +3409,7 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u6
 /// The layout of a title geometry as a refit must keep it (what DXR 1.1
 /// requires of an update, in the title's own terms): its addresses left out
 /// but for the index buffer (the topology) and whether it has a transform.
+#[cfg(test)]
 fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
     match *g {
         OwnedGeometry::Triangles {
@@ -3433,8 +3434,36 @@ fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
 }
 
 /// Build the same normalized keys as the original full-build path.
-fn title_layout(geometries: &[OwnedGeometry]) -> Vec<OwnedGeometry> {
-    geometries.iter().map(title_geometry).collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TitleKey {
+    Triangles {
+        index_buffer: u64,
+        flags: u32,
+        index_format: u32,
+        vertex_format: u32,
+        index_count: u32,
+        vertex_count: u32,
+        has_transform: bool,
+    },
+    Aabbs { count: u64, flags: u32 },
+    Null,
+}
+
+#[inline]
+fn title_key(g: &OwnedGeometry) -> TitleKey {
+    match *g {
+        OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
+            index_count, vertex_count, index_buffer, .. } => TitleKey::Triangles {
+            index_buffer, flags, index_format, vertex_format, index_count, vertex_count,
+            has_transform: transform3x4 != 0,
+        },
+        OwnedGeometry::Aabbs { flags, count, .. } => TitleKey::Aabbs { count, flags },
+        OwnedGeometry::Null => TitleKey::Null,
+    }
+}
+
+fn title_layout(geometries: &[OwnedGeometry]) -> Vec<TitleKey> {
+    geometries.iter().map(title_key).collect()
 }
 
 struct PreparedBlas {
@@ -4140,7 +4169,7 @@ fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> boo
     made.base_flags & FLAG_ALLOW_UPDATE != 0
         && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
         && made.layout.as_slice().len() == geometries.len()
-        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_geometry(geometry))
+        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_key(geometry))
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -4172,7 +4201,7 @@ struct TapEntry {
 #[derive(Clone, PartialEq)]
 struct TapMade {
     base_flags: i32,
-    layout: Vec<OwnedGeometry>,
+    layout: Vec<TitleKey>,
 }
  
 impl TapMade {
@@ -11315,6 +11344,50 @@ mod tests {
     /// One planned in place while the swap happened finds another structure
     /// there and is not a refit of the old one either.
     #[test]
+    fn compact_title_key_matches_legacy_and_paired() {
+        use std::{hint::black_box,time::Instant};
+        assert!(std::mem::size_of::<TitleKey>() < std::mem::size_of::<OwnedGeometry>());
+        let base=OwnedGeometry::Triangles{flags:1,transform3x4:8,index_format:1,vertex_format:2,
+            index_count:9,vertex_count:3,index_buffer:16,vertex_buffer:24,vertex_stride:12};
+        let mut variants=vec![base.clone(),OwnedGeometry::Null,OwnedGeometry::Aabbs{flags:1,count:4,start_address:8,stride:16},
+            OwnedGeometry::Aabbs{flags:1,count:4,start_address:32,stride:32},OwnedGeometry::Aabbs{flags:1,count:5,start_address:8,stride:16}];
+        for i in 0..10 {
+            let mut g=base.clone();
+            if let OwnedGeometry::Triangles{flags,transform3x4,index_format,vertex_format,index_count,vertex_count,index_buffer,vertex_buffer,vertex_stride}= &mut g {
+                match i {0=>*flags^=1,1=>*transform3x4=0,2=>*transform3x4=24,3=>*index_format^=1,
+                    4=>*vertex_format^=1,5=>*index_count+=1,6=>*vertex_count+=1,7=>*index_buffer+=1,
+                    8=>*vertex_buffer+=1,_=>*vertex_stride+=1}
+            }
+            variants.push(g);
+        }
+        for a in &variants {for b in &variants {
+            assert_eq!(title_geometry(a)==title_geometry(b),title_key(a)==title_key(b));
+        }}
+        for n in [1,8,64,256] {
+            for scenario in ["triangles","mixed","mismatch"] {
+                let input:Vec<_>=(0..n).map(|i|if scenario=="triangles" {base.clone()} else {variants[i%variants.len()].clone()}).collect();
+                let mut other=input.clone();
+                if scenario=="mismatch" {other[n-1]=OwnedGeometry::Null;if title_geometry(&input[n-1])==OwnedGeometry::Null {other[n-1]=base.clone();}}
+                let old:Vec<_>=input.iter().map(title_geometry).collect();
+                let new=TapMade::for_build(FLAG_ALLOW_UPDATE,&input);
+                let old_match=|g:&[OwnedGeometry]|old.len()==g.len()&&old.iter().zip(g).all(|(k,g)|*k==title_geometry(g));
+                assert_eq!(old_match(&other),refits(&new,FLAG_ALLOW_UPDATE,&other));
+                for block in 0..8 {
+                    for compact in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let start=Instant::now();
+                        for _ in 0..4096 {
+                            let g=black_box(&other);
+                            if compact {black_box(refits(black_box(&new),FLAG_ALLOW_UPDATE,g));}
+                            else {black_box(old_match(g));}
+                        }
+                        println!("compact_title_match,{scenario}-{n},{block},{compact},{}",start.elapsed().as_nanos());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn nonupdatable_build_layout_exact_and_paired() {
         use std::{hint::black_box,time::Instant};
         for n in [0,1,8,64,256] {
@@ -11323,14 +11396,17 @@ mod tests {
                 vertex_count:3,index_buffer:i*16,vertex_buffer:24,vertex_stride:12
             }).collect();
             for flags in [0,FLAG_ALLOW_UPDATE] {
-                let old=TapMade {base_flags:flags,layout:title_layout(&input)};
+                let old:Vec<_>=input.iter().map(title_geometry).collect();
                 let new=TapMade::for_build(flags,&input);
-                assert_eq!(old.base_flags,new.base_flags);
-                if flags & FLAG_ALLOW_UPDATE!=0 {assert_eq!(old.layout,new.layout);}
+                assert_eq!(flags,new.base_flags);
+                if flags & FLAG_ALLOW_UPDATE!=0 {assert_eq!(old.iter().map(title_key).collect::<Vec<_>>(),new.layout);}
                 else {assert!(new.layout.is_empty());}
                 for refit_flags in [0,FLAG_ALLOW_UPDATE,FLAG_ALLOW_UPDATE|FLAG_ALLOW_COMPACT] {
-                    assert_eq!(refits(&old,refit_flags,&input),refits(&new,refit_flags,&input));
-                    assert_eq!(refits(&old.clone(),refit_flags,&input),refits(&new.clone(),refit_flags,&input));
+                    let expected=flags & FLAG_ALLOW_UPDATE != 0
+                        && (refit_flags & !FLAG_ALLOW_COMPACT) == (flags & !FLAG_ALLOW_COMPACT)
+                        && old.iter().zip(&input).all(|(k,g)|*k==title_geometry(g));
+                    assert_eq!(expected,refits(&new,refit_flags,&input));
+                    assert_eq!(expected,refits(&new.clone(),refit_flags,&input));
                 }
             }
             if n==0 {continue;}
@@ -11341,9 +11417,8 @@ mod tests {
                         for i in 0..4096 {
                             let flags=black_box(if i%100<percent {FLAG_ALLOW_UPDATE} else {0});
                             let geoms=black_box(&input);
-                            let made=if new {TapMade::for_build(flags,geoms)}
-                                else {TapMade {base_flags:flags,layout:title_layout(geoms)}};
-                            black_box(made);
+                            if new {black_box(TapMade::for_build(flags,geoms));}
+                            else {black_box((flags,geoms.iter().map(title_geometry).collect::<Vec<_>>()));}
                         }
                         println!("unused_refit_layout,{scenario}-{n},{block},{new},{}",start.elapsed().as_nanos());
                     }
