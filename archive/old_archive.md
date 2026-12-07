@@ -36,3 +36,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXIX checkpoint 0bbabd3e](2026-12-07/DEV2-CHECKPOINT-DR29-0bbabd3e.md) — byte-identical prior checkpoint.
 
 - [DR XXX native qualification](2026-12-07/DR30-NATIVE-QUALIFICATION.md) — 2592 draw pairs, 216 replication sets, exact controls and negative gates.
+
+- [DR XXX checkpoint e1a4e245](2026-12-07/DEV2-CHECKPOINT-DR30-e1a4e245.md) — byte-identical prior checkpoint incl Lead #721 routing.
