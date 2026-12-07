@@ -78,6 +78,14 @@ impl Pending {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn ready_fixture(made: HostPipeline) -> Pending {
+        let p = Pending::new(Vec::new(), None);
+        let _ = p.made.set(Some(made));
+        p.used.store(true, Ordering::Relaxed);
+        p
+    }
+
     pub(crate) fn without_host() -> Pending {
         let p = Pending::new(Vec::new(), None);
         let _ = p.made.set(None);
