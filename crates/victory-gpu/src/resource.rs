@@ -1179,6 +1179,8 @@ pub(crate) struct HostTexture {
     /// uploads from title memory leave them as they are.
     pub(crate) gpu_written: crate::texture::GpuWritten,
     piece: Option<crate::pool::Piece>,
+    // Exact allocation provenance, not inferred from a missing pool record.
+    private_committed: bool,
     leaving_alone: std::sync::atomic::AtomicBool,
 }
 
@@ -1706,6 +1708,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             }
             return None;
         };
+        let (texture, private_committed) = texture;
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -1721,6 +1724,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = HostTexture::new(texture, state);
         host.base = base;
+        host.private_committed = private_committed;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -3015,6 +3019,10 @@ impl HostTexture {
         self.flags
     }
 
+    pub(crate) fn upload_needs_aliasing(&self) -> bool {
+        !self.private_committed
+    }
+
     fn new(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
@@ -3040,6 +3048,7 @@ impl HostTexture {
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
             piece,
+            private_committed: false,
             leaving_alone: Default::default(),
         }
     }
@@ -3226,6 +3235,9 @@ fn copy_target_needs_detach(
     is_alias && (is_pooled || is_title_filled || has_partial_mips)
 }
 
+#[cfg(all(windows, test))]
+static TEST_PRIVATE_UPLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(windows)]
 fn host_texture_in(
     desc: &ResourceDesc,
@@ -3234,7 +3246,7 @@ fn host_texture_in(
     reserved: bool,
     grow: bool,
     allow_pool: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3291,6 +3303,8 @@ fn host_texture_in(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
+    #[cfg(test)]
+    let allow_pool = allow_pool && !TEST_PRIVATE_UPLOAD.load(std::sync::atomic::Ordering::Relaxed);
     if allow_pool
         && fills(desc)
         && d.sample_count <= 1
@@ -3312,7 +3326,7 @@ fn host_texture_in(
                 d.width, d.height, d.format, d.flags
             )
         });
-        return Some(t);
+        return Some((t, false));
     }
     if !grow {
         return None;
@@ -3372,7 +3386,7 @@ fn host_texture_in(
             )
         });
     }
-    texture
+    texture.map(|t| (t, !reserved))
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -5101,6 +5115,75 @@ mod tests {
         fill(streamed, 0x33);
         submit(reads(streamed));
         assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_texture_upload_omits_only_aliasing_barriers() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        use std::sync::atomic::Ordering::Relaxed;
+        let host = crate::host::host().expect("WARP host");
+        let null = std::ptr::null();
+        TEST_PRIVATE_UPLOAD.store(true, Relaxed);
+        for candidate in [false, true] {
+            crate::host::TEST_PRIVATE_UPLOAD_BASELINE.store(!candidate, Relaxed);
+            let mut image = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &texture(4, 4, 28, 1),
+                0x400, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+            let copy = host_copy(image).expect("host allocation");
+            assert!(!copy.upload_needs_aliasing());
+            let (memory, desc) = texture_memory(image).unwrap();
+            let size = footprint(&desc).unwrap().size as usize;
+            for (round, value) in [0x35u8, 0x9a].into_iter().enumerate() {
+                unsafe { memory.cast_mut().write_bytes(value, size); }
+                let list = host.new_list().expect("upload list");
+                crate::texture::upload(&list, image, &copy.texture);
+                list.settle(&copy, 0x800);
+                let rb = host.read_back_buffer(1024).expect("readback");
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&rb) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT(28), Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
+                let before = crate::host::TEST_UPLOAD_ALIAS_BARRIERS.load(Relaxed);
+                list.close();
+                host.execute(&[&list]);
+                let barriers = crate::host::TEST_UPLOAD_ALIAS_BARRIERS.load(Relaxed) - before;
+                assert_eq!(barriers, u64::from(!candidate && round == 0));
+                unsafe {
+                    let mut data = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut data)).unwrap();
+                    let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 1024);
+                    for row in 0..4 {
+                        assert_eq!(&bytes[row*256..row*256+16], &[value;16]);
+                    }
+                    rb.Unmap(0, None);
+                }
+                println!("DR14_PRIVATE_UPLOAD candidate={candidate} round={round} barriers={barriers} exact_bytes=64");
+            }
+        }
+        crate::host::TEST_PRIVATE_UPLOAD_BASELINE.store(false, Relaxed);
+        TEST_PRIVATE_UPLOAD.store(false, Relaxed);
+        // Unknown/pooled provenance remains conservative, even without a
+        // reclaim record (e.g. failure to attach the pool's COM metadata).
+        let d = texture(4, 4, 28, 1);
+        let (raw, private) = host_texture_in(&d, 0x400, null.cast(), false, true, false).unwrap();
+        assert!(private);
+        let unknown = HostTexture::new(raw, 0x400);
+        assert!(unknown.upload_needs_aliasing());
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets
