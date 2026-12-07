@@ -81,6 +81,68 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
+        self.publish(&path, converter, convert)?;
+        Ok(path)
+    }
+
+    /// Read the cached bytes through the file handle rather than first
+    /// querying the path's metadata and then reopening it.
+    pub fn read_or_convert(
+        &self, converter:&dyn Converter, input:&[u8],
+    )->Result<(PathBuf,Option<Vec<u8>>)> {
+        let key=CacheKey::new(converter,input);
+        self.read_or_convert_key(converter,key,||converter.convert(input))
+    }
+
+    pub fn read_or_convert_parts(
+        &self, converter:&dyn Converter, input:&[&[u8]],
+    )->Result<(PathBuf,Option<Vec<u8>>)> {
+        let key=CacheKey::new_parts(converter,input);
+        self.read_or_convert_key(converter,key,||converter.convert_parts(input))
+    }
+
+    fn read_or_convert_key(
+        &self, converter:&dyn Converter,key:CacheKey,
+        convert:impl FnOnce()->Result<Vec<u8>>,
+    )->Result<(PathBuf,Option<Vec<u8>>)> {
+        use std::io::Read;
+        let path=self.path_for(&key);
+        let hit=File::open(&path).and_then(|mut file| {
+            let metadata=file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::other("cache entry is not a regular file"));
+            }
+            let mut data=Vec::new();
+            if let Ok(size)=usize::try_from(metadata.len()) {
+                data.try_reserve_exact(size).map_err(io::Error::other)?;
+            }
+            file.read_to_end(&mut data)?;
+            Ok(data)
+        });
+        match hit {
+            Ok(data) => {
+                tracing::trace!(converter=converter.id(), key=%key.to_hex(), "cache hit");
+                return Ok((path,Some(data)));
+            }
+            // A concurrent publisher may have won the race. As before,
+            // competing conversions publish only complete files.
+            Err(e) if e.kind()==io::ErrorKind::NotFound => {}
+            Err(_) if path.is_file() => {
+                // Preserve the original caller's corruption/IO recovery.
+                let data=std::fs::read(&path).ok();
+                return Ok((path,data));
+            }
+            Err(_) => {}
+        }
+        self.publish(&path,converter,convert)?;
+        let data=std::fs::read(&path).ok();
+        Ok((path,data))
+    }
+
+    fn publish(
+        &self,path:&Path,converter:&dyn Converter,
+        convert:impl FnOnce()->Result<Vec<u8>>,
+    )->Result<()> {
         let output = convert()
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
@@ -94,7 +156,7 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
         }
         published?;
-        Ok(path)
+        Ok(())
     }
 }
 
@@ -191,14 +253,19 @@ mod tests {
         let path = cache.path_for(&CacheKey::new(&conv,&joined));
         std::thread::scope(|scope| {
             let a = scope.spawn(|| cache.get_or_convert(&conv,&joined).unwrap());
-            let b = scope.spawn(|| cache.get_or_convert_parts(&conv,&parts).unwrap());
+            let b = scope.spawn(|| cache.read_or_convert_parts(&conv,&parts).unwrap());
             assert_eq!(a.join().unwrap(),path);
-            assert_eq!(b.join().unwrap(),path);
+            let (published,bytes)=b.join().unwrap();
+            assert_eq!(published,path);
+            assert_eq!(bytes.as_deref(),Some(joined.as_slice()));
         });
         assert_eq!(std::fs::read(&path).unwrap(),joined);
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
         // A hit must not enter the converter's two-party barrier again.
         assert_eq!(cache.get_or_convert_parts(&conv,&parts).unwrap(),path);
+        let (hit,bytes)=cache.read_or_convert(&conv,&joined).unwrap();
+        assert_eq!(hit,path);
+        assert_eq!(bytes.as_deref(),Some(joined.as_slice()));
     }
 
     #[test]

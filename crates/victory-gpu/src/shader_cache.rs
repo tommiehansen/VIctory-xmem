@@ -301,11 +301,7 @@ fn cached_by(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    if container.len() < SEGMENTED_MIN {
-        cached_by_mode::<true>(cache, build, source, container, translate)
-    } else {
-        cached_by_mode::<false>(cache, build, source, container, translate)
-    }
+    cached_by_mode::<false>(cache, build, source, container, translate)
 }
 
 fn cached_by_mode<const LEGACY: bool>(
@@ -317,7 +313,7 @@ fn cached_by_mode<const LEGACY: bool>(
 ) -> Result<HostShader, String> {
     let prefix = shader_key_prefix(build, container);
     let parts: [&[u8]; 2] = [&prefix, container];
-    let owned = if LEGACY { Some(parts.concat()) } else { None };
+    let owned = if LEGACY || container.len()<SEGMENTED_MIN { Some(parts.concat()) } else { None };
     let input = owned.as_deref();
     let converter = Translate {
         translate,
@@ -326,12 +322,17 @@ fn cached_by_mode<const LEGACY: bool>(
     };
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = if let Some(input) = input {
-            cache.get_or_convert(&converter, input)
+        let (path,bytes) = if LEGACY {
+            let path=cache.get_or_convert(&converter,input.expect("legacy contiguous input"))
+                .map_err(|e|format!("{e:#}"))?;
+            let bytes=std::fs::read(&path).ok();
+            (path,bytes)
+        } else if let Some(input)=input {
+            cache.read_or_convert(&converter,input).map_err(|e|format!("{e:#}"))?
         } else {
-            cache.get_or_convert_parts(&converter, &parts)
-        }.map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+            cache.read_or_convert_parts(&converter,&parts).map_err(|e|format!("{e:#}"))?
+        };
+        if let Some((shader, made_by)) = bytes.and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
