@@ -1250,6 +1250,17 @@ fn dr15_multi_piece_fill_warp_exact(){
     assert!(new_a.same_view(&old_a) && new_b.same_view(&old_b));
     assert_ne!(new_a.version.generation,old_a.version.generation);
     assert_ne!(new_b.version.generation,old_b.version.generation);
+    // One storage producer crosses the same placement boundary. Both
+    // CPU-visible generations stay closed until the complete capture.
+    let stream=begin_piece_storage(base+3968,256).unwrap().expect("cross-placement storage");
+    assert!(!piece_view(a,4096).unwrap().cpu_current);
+    assert!(!piece_view(b,4096).unwrap().cpu_current);
+    system[3968..4224].fill(0xc8);
+    assert!(stream.finish());
+    let new_a=piece_view(a,4096).unwrap();
+    let new_b=piece_view(b,4096).unwrap();
+    assert!(new_a.same_view(&old_a) && new_b.same_view(&old_b));
+    assert!(new_a.cpu_current && new_b.cpu_current);
     let expected=system.clone();
     system.fill(0x99);
     let back=host.read_back_buffer(N as u64).unwrap();
