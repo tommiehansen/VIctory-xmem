@@ -530,7 +530,7 @@ pub fn prepare_piece_alias(object:usize,address:u64,len:usize)->Option<usize>{
 #[cfg(windows)]
 pub fn has_piece_fill_targets(at:usize,len:usize)->bool{
     pieces_open() && Span::new(at,len).is_some_and(|span|
-        read_registry(|r|!r.piece_fill_targets(span).is_empty()).unwrap_or(false))
+        read_registry(|r|r.has_published_piece_overlap(span)).unwrap_or(false))
 }
 
 #[cfg(windows)]
@@ -619,7 +619,7 @@ pub unsafe fn fill_piece_memory(at:usize,len:usize)->bool{
                 if !private_piece_system(range.start(),range.len()){return false;}
                 let mut queued=false;
                 with_registry(|r|{
-                    queued=r.queue_piece_fill(old,range,arena.take());
+                    queued=r.queue_piece_fill(span,old,range,arena.take());
                     if queued{PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
                 });
                 queued
