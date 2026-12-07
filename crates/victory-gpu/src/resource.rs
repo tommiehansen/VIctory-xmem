@@ -5169,11 +5169,11 @@ mod tests {
                 let mut elapsed=0u128;
                 let mut writers=0;
                 for i in 0..2048 {
+                    let started=std::time::Instant::now();
                     if mode==1 || mode==2 && i%16==0 {
-                        assert!(list.twin_use(resources[i%count],true,true));
+                        assert!(if candidate {list.twin_use(resources[i%count],true,true)}else{list.pr_baseline_twin_use(resources[i%count],true,true)});
                         writers+=1;
                     }
-                    let started=std::time::Instant::now();
                     if candidate {list.twins_written();} else {list.pr_baseline_twins_written();}
                     elapsed+=started.elapsed().as_nanos();
                 }
@@ -5196,6 +5196,40 @@ mod tests {
         for depth in resources {object::slot::<extern "system" fn(This)->u32>(depth,0x10)(depth);}
     }
 
+
+    #[cfg(windows)]
+    #[test]
+    fn pr_twin_multiple_pending_exact() {
+        let host=crate::host::host().expect("host");
+        let null=std::ptr::null();
+        let desc=ResourceDesc { flags:6, ..texture(4,4,55,1) };
+        let mut resources=Vec::new();
+        for _ in 0..3 {
+            let mut depth=null;
+            assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x10,
+                null.cast(),&RESOURCE_IIDS[0],&mut depth),S_OK);
+            resources.push(depth);
+        }
+        let list=host.new_list().expect("recording");
+        for &depth in &resources { assert!(list.twin_use(depth,true,false)); }
+        for &depth in &[resources[0],resources[1],resources[0]] {
+            assert!(list.twin_use(depth,true,true));
+        }
+        list.twins_written();
+        let (pending,scans,states)=list.test_twin_publications();
+        assert!(!pending);
+        assert_eq!(scans,1);
+        assert_eq!(states.iter().filter(|(writing,behind)| !writing && behind[0]==Some(true)).count(),2);
+        assert!(list.twin_use(resources[2],true,true));
+        list.twins_written();
+        let (pending,scans,states)=list.test_twin_publications();
+        assert!(!pending);
+        assert_eq!(scans,2);
+        assert!(states.iter().all(|(writing,behind)| !writing && behind[0]==Some(true)));
+        list.close();
+        drop(list);
+        for depth in resources {object::slot::<extern "system" fn(This)->u32>(depth,0x10)(depth);}
+    }
 
     #[cfg(windows)]
     #[test]
