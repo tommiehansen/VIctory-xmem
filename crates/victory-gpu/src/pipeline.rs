@@ -1236,3 +1236,27 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn pr_range_fixture_shader(candidate:bool,offset:u32)->Arc<Shader> {
+    use victory_shader::{RootType,emit::{HostShader,UserData,USER_NATIVE_RAW_SRV,native_range_word}};
+    let mut user_data=vec![UserData{index:0,slot:2,root:RootType::Other(USER_NATIVE_RAW_SRV),dword:0}];
+    if candidate {
+        user_data.push(UserData{index:1,slot:2,root:RootType::Other(native_range_word(offset,8).unwrap()),dword:0});
+    }
+    Arc::new(Shader {
+        stage:"compute",hash:"pr-native-range".into(),container:Vec::new(),
+        material_fields:None,ambient:None,probe:None,bake:false,
+        translated:OnceLock::from(Some(Translated{
+            host:HostShader {
+                stage:victory_shader::native::HwStage::Cs,dxil:Vec::new(),
+                user_data,samplers:Vec::new(),static_samplers:Vec::new(),
+                root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                root_indexed_views:Vec::new(),half_views:Vec::new(),
+            },
+            threads:Some([1,1,1]),used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+            stores:false,stores_by_address:false,
+        })),
+        native_raw:OnceLock::new(),
+    })
+}
