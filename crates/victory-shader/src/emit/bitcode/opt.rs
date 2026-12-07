@@ -65,12 +65,14 @@ pub(crate) const WIDE: u32 = 64;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
+/// Opt-in reuse of explicit Texture2D SRV loads in an unbroken memory region.
+pub(crate) const DOM_TEXTURE: u32 = 256;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | DOM_TEXTURE;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
 /// The established passes. WIDE and DOM_LOADS can be compared separately.
-pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | DOM_TEXTURE);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -95,6 +97,7 @@ pub(crate) struct Usage {
 const FUNC_GET_DIMENSIONS: u8 = 1;
 const FUNC_RAW_BUFFER_LOAD: u8 = 2;
 const FUNC_ANNOTATE_HANDLE: u8 = 4;
+const FUNC_TEXTURE_LOAD: u8 = 8;
 
 /// FxHash's multiply-rotate step, matching `structure::Fx`.
 #[derive(Default)]
@@ -447,7 +450,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | DOM_TEXTURE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -1003,6 +1006,33 @@ impl Module {
             .is_some_and(|&w| self.int_k(V::Const(w)) == Some((32, 11)))
     }
 
+    // Only explicit Texture2D SRV texel reads, never implicit-derivative
+    // sampling, feedback, or UAV/coherent/ROV resources.
+    fn is_explicit_texture_srv(&self, func_flags: &[u8], i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if func_flags[*f as usize] & FUNC_TEXTURE_LOAD == 0 {
+            return false;
+        }
+        let Some(&V::Inst(handle)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return false;
+        };
+        if func_flags[*annotate as usize] & FUNC_ANNOTATE_HANDLE == 0 {
+            return false;
+        }
+        let Some(&V::Const(props)) = a.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        words.first().is_some_and(|&w| self.int_k(V::Const(w)) == Some((32, 2)))
+    }
+
     fn key_hash(&self, func_flags: &[u8], i: u32, raw_srv: bool, region: usize) -> Option<u64> {
         let inst = &self.insts[i as usize];
         // Region participates only for raw SRVs; remove() and key_eq() ignore it otherwise.
@@ -1147,7 +1177,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        let regions = (passes & (DOM_LOADS | DOM_TEXTURE) != 0).then(|| self.memory_regions(&tree, &effects));
 
         scratch.repl.resize(self.insts.len(), None);
         scratch.repl.fill(None);
@@ -1170,6 +1200,8 @@ impl Module {
                 flags |= FUNC_GET_DIMENSIONS;
             } else if f.name.starts_with("dx.op.rawBufferLoad.") {
                 flags |= FUNC_RAW_BUFFER_LOAD;
+            } else if f.name.starts_with("dx.op.textureLoad.") {
+                flags |= FUNC_TEXTURE_LOAD;
             } else if f.name == "dx.op.annotateHandle" {
                 flags |= FUNC_ANNOTATE_HANDLE;
             }
@@ -1335,7 +1367,8 @@ impl Module {
                         .map(|h| (h, false, 0))
                 } else if regions.is_some()
                     && class == Effect::Reads
-                    && self.is_raw_srv(&scratch.func_flags, i)
+                    && ((passes & DOM_LOADS != 0 && self.is_raw_srv(&scratch.func_flags, i))
+                        || (passes & DOM_TEXTURE != 0 && self.is_explicit_texture_srv(&scratch.func_flags, i)))
                 {
                     self.key_hash(&scratch.func_flags, i, true, region)
                         .map(|h| (h, true, region))
@@ -2212,6 +2245,52 @@ mod tests {
                 stores(&m, join),
                 [vec![first, if same { first } else { second }]]
             );
+        }
+    }
+
+    #[test]
+    fn explicit_texture_srv_reuse_requires_exact_operands_and_memory_region() {
+        for (kind, name, write, back_edge, different_coord, enabled, same) in [
+            (2, "textureLoad.f32", false, false, false, true, true),
+            (2, "textureLoad.f32", false, false, false, false, false),
+            (2, "textureLoad.f32", true, false, false, true, false),
+            (2, "textureLoad.f32", false, true, false, true, false),
+            (2, "textureLoad.f32", false, false, true, true, false),
+            (0x1002, "textureLoad.f32", false, false, false, true, false),
+            (0x3002, "textureLoad.f32", false, false, false, true, false),
+            (4, "textureLoad.f32", false, false, false, true, false),
+            (2, "sample.f32", false, false, false, true, false),
+            (2, "sampleLevel.f32", false, false, false, true, false),
+        ] {
+            let Diamond {
+                k: Kit { mut m, b, writes, .. },
+                then, other, join, x, y, c,
+            } = diamond();
+            let i32t = m.int(32);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function(&format!("dx.op.{name}"), ty, Some(Attr::ReadOnly), false);
+            let (op, zero) = (m.i32(216), m.i32(0));
+            let kind = m.i32(kind);
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(66);
+            let first = m.call(b, load, vec![op, h, x]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(join, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+                m.call(then, writes, vec![y, x]);
+            }
+            let second = m.call(join, load, vec![op, h, if different_coord { y } else { x }]);
+            m.call(join, writes, vec![first, second]);
+            m.optimise(if enabled { DOM_TEXTURE } else { 0 });
+            assert_eq!(stores(&m, join), [vec![first, if same { first } else { second }]], "{name} enabled={enabled} write={write} loop={back_edge}");
         }
     }
 
