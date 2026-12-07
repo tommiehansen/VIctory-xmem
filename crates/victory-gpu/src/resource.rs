@@ -1656,6 +1656,8 @@ pub(crate) fn depth_pair(this: This) -> Option<(std::sync::Arc<HostTexture>, Opt
     // A bound DSV almost always has its backing already published.
     // Preserve the publication lock and touch, without entering creation.
     {
+        #[cfg(test)]
+        crate::host::dr31_trace(|t|t.publications+=1);
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pair) = made.as_ref() {
             let now = crate::host::moment();
@@ -1670,6 +1672,8 @@ pub(crate) fn depth_pair(this: This) -> Option<(std::sync::Arc<HostTexture>, Opt
 
 #[cfg(windows)]
 fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>) -> Option<Made> {
+    #[cfg(test)]
+    crate::host::dr31_trace(|t|t.publications+=1);
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {

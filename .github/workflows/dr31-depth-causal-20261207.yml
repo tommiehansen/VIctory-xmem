@@ -1,0 +1,13 @@
+name: DR XXXI Depth Twin causal diagnostic only
+on:
+  push:
+    branches: ['btd/dr31-depth-causal-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib dr31_causal_actual_paths -- --nocapture --test-threads=1

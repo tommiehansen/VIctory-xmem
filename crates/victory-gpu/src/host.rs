@@ -1979,6 +1979,8 @@ fn record_twin_copy(
     } else {
         (&twin.colour.texture, depth)
     };
+    #[cfg(test)]
+    dr31_trace(|t|t.gpu.push([2,depth.as_raw() as usize,twin.colour.texture.as_raw() as usize,usize::from(colour),0]));
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
     // shortcut: the depth plane's twin is not given the plane (that is a
     // pass the other way: the plane read by a shader, the twin as its
@@ -4542,6 +4544,8 @@ impl Host {
         parts: &[usize],
         late: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        #[cfg(test)]
+        let dr31_prepare=dr31_stamp();
         #[cfg(feature = "diagnostics")]
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -4811,6 +4815,13 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
+        #[cfg(test)]
+        {
+            dr31_elapsed(dr31_prepare,1);
+            dr31_trace(|t|t.gpu.push([3,runs.len(),lists.len(),pooled.len(),0]));
+        }
+        #[cfg(test)]
+        let dr31_send=dr31_stamp();
         submitting(2, runs.len());
         *submitted += 1;
         let sent_at = crate::clock::Instant::now();
@@ -4837,6 +4848,10 @@ impl Host {
                 Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
             }
         }
+        #[cfg(test)]
+        dr31_elapsed(dr31_send,2);
+        #[cfg(test)]
+        let dr31_retire=dr31_stamp();
         let _ = &firsts;
         preludes_sent(pooled, *submitted, unsafe {
             self.fence.GetCompletedValue()
@@ -4847,6 +4862,10 @@ impl Host {
             crate::framegen::landed(this_submission, std::time::Instant::now());
         }
         bury(this_submission);
+        #[cfg(test)]
+        dr31_elapsed(dr31_retire,3);
+        #[cfg(test)]
+        let dr31_post=dr31_stamp();
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -4918,6 +4937,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_ends(lock);
         working(was_working);
+        #[cfg(test)]
+        dr31_elapsed(dr31_post,4);
         None
     }
 
@@ -5161,6 +5182,8 @@ impl Host {
 
 impl HostList {
     pub(crate) fn close(&self) {
+        #[cfg(test)]
+        let dr31_close=dr31_stamp();
         let _closing = crate::timeline::span("closing a host list");
         // Planes noted late by a use no draw or dispatch followed: their
         // pass is `twins_to_depth`'s.
@@ -5187,6 +5210,8 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        #[cfg(test)]
+        dr31_elapsed(dr31_close,0);
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -5718,6 +5743,22 @@ impl HostList {
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        dr31_trace(|t| {
+            let mut owners:Vec<_>=states.values().map(|(first,last,copy)|[
+                1,copy.texture.as_raw() as usize,*first as usize,*last as usize,0]).collect();
+            for u in twins.values() {
+                let behind=|v:Option<bool>|v.map_or(0,|x|1+usize::from(x));
+                owners.push([2,u.depth.texture.as_raw() as usize,u.twin.colour.texture.as_raw() as usize,
+                    usize::from(u.needs[0]) | (usize::from(u.needs[1])<<1),
+                    behind(u.behind[0]) | (behind(u.behind[1])<<2)]);
+                t.refs[1]+=std::sync::Arc::strong_count(&u.twin);
+            }
+            t.refs[0]+=states.values().map(|(_,_,copy)|std::sync::Arc::strong_count(copy)).sum::<usize>();
+            owners.sort_unstable();
+            t.owners.push([3,owners.len(),0,0,0]);
+            t.owners.extend(owners);
+        });
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
@@ -9976,6 +10017,8 @@ pub(crate) fn transition(
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
+    #[cfg(test)]
+    dr31_trace(|t|t.gpu.push([1,resource.as_raw() as usize,before.0 as usize,after.0 as usize,0]));
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -10538,4 +10581,39 @@ fn long_frame() {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[derive(Default, Debug)]
+pub(crate) struct Dr31Trace {
+    pub gpu: Vec<[usize; 5]>,
+    pub owners: Vec<[usize; 5]>,
+    pub publications: u64,
+    pub refs: [usize; 2],
+    // close, submission preparation, send/wait, retirement, post-submit
+    pub ns: [u128; 5],
+}
+#[cfg(test)]
+thread_local! {
+    static DR31_TRACE: std::cell::RefCell<Option<Dr31Trace>> = const {std::cell::RefCell::new(None)};
+}
+#[cfg(test)]
+pub(crate) fn dr31_begin() {
+    DR31_TRACE.with(|t| *t.borrow_mut() = Some(Dr31Trace::default()));
+}
+#[cfg(test)]
+pub(crate) fn dr31_end() -> Dr31Trace {
+    DR31_TRACE.with(|t| t.borrow_mut().take().unwrap())
+}
+#[cfg(test)]
+pub(crate) fn dr31_trace(f: impl FnOnce(&mut Dr31Trace)) {
+    DR31_TRACE.with(|t| { if let Some(t)=t.borrow_mut().as_mut() {f(t);} });
+}
+#[cfg(test)]
+fn dr31_stamp() -> Option<std::time::Instant> {
+    DR31_TRACE.with(|t|t.borrow().is_some().then(std::time::Instant::now))
+}
+#[cfg(test)]
+fn dr31_elapsed(stamp: Option<std::time::Instant>, phase:usize) {
+    if let Some(t)=stamp {dr31_trace(|p|p.ns[phase]+=t.elapsed().as_nanos());}
 }

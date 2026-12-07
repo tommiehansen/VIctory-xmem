@@ -1488,6 +1488,15 @@ mod tests {
 
     #[test]
     fn dr24_readonly_depth_twin_actual_draws() {
+        dr31_fixture(false);
+    }
+
+    #[test]
+    fn dr31_causal_actual_paths() {
+        dr31_fixture(true);
+    }
+
+    fn dr31_fixture(causal:bool) {
         use crate::object::{This,slot};
         let host=host().expect("WARP host");
         let device=&host.device;
@@ -1506,6 +1515,7 @@ mod tests {
             (45,1,true,false,false),(45,2,true,false,false),(40,0,true,false,false),
             (40,1,false,true,false),(40,1,true,true,true),
         ] {
+            if causal && (readonly && twin_expected) {continue;}
             let placement=placed.then(crate::resource::dr26_test_placed_depth_pair);
             let resource=placement.as_ref().map(|(pair,_)|pair[0])
                 .unwrap_or_else(||crate::resource::dr24_test_depth(format,if twin_expected {6}else{2}));
@@ -1859,6 +1869,34 @@ void main(uint3 id : SV_DispatchThreadID) {
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {
+                if causal {
+                    // Independent AB/BA blocks from identical initialization.
+                    // Measure close, prep, GPU wait and retirement separately.
+                    // Actual transition/copy stream and list-owned identities
+                    // are captured separately from timings, not a timing gate.
+                    for pair in 0..8 {
+                        let measure=|legacy| {
+                            initialize();
+                            crate::host::dr31_begin();
+                            let (_,copies)=run(legacy,split,"ordinary");
+                            (copies,crate::host::dr31_end())
+                        };
+                        let (a,b)=if pair%2==0 {(measure(true),measure(false))}
+                            else {let b=measure(false);(measure(true),b)};
+                        assert_eq!(a.0,b.0);
+                        let mut ag=a.1.gpu.clone();
+                        let mut bg=b.1.gpu.clone();
+                        ag.sort_unstable();bg.sort_unstable();
+                        let ordered=a.1.gpu==b.1.gpu;
+                        let same_commands=ag==bg;
+                        let same_owners=a.1.owners==b.1.owners;
+                        println!("DR31_CAUSAL format={format} flags={flags} twin={twin_expected} split={split} pair={pair} ordered={ordered} same_commands={same_commands} same_owners={same_owners} gpu_events={}/{} publications={}/{} refs={:?}/{:?} ns={:?}/{:?}",a.1.gpu.len(),b.1.gpu.len(),a.1.publications,b.1.publications,a.1.refs,b.1.refs,a.1.ns,b.1.ns);
+                        if !same_commands || !same_owners {
+                            println!("DR31_DIFF baseline_gpu={:?} candidate_gpu={:?} baseline_owners={:?} candidate_owners={:?}",a.1.gpu,b.1.gpu,a.1.owners,b.1.owners);
+                        }
+                    }
+                    continue;
+                }
                 let (_,base)=run(true,split,"ordinary");
                 let (_,candidate)=run(false,split,"ordinary");
                 let expected_base=u64::from(twin_expected);
