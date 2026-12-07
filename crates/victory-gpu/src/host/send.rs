@@ -662,6 +662,7 @@ impl Drop for DeferredEventCopy {
     }
 }
 
+#[inline]
 fn read_event_bytes(direct_read:bool,src:usize,dst:usize,len:usize)->bool{
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -827,8 +828,8 @@ fn ordered_copy_runs(writes:&[crate::semantic_heap::Capture])
         let mut len=source.len;
         while let Some(next)=iter.peek(){
             let s=next.staged().expect("validated ordered source");
-            if !std::sync::Arc::ptr_eq(&source.memory,&s.memory) ||
-                !adjacent_copy(first.offset,len,source.offset as u64,next.offset,s.offset as u64){break;}
+            if !adjacent_copy(first.offset,len,source.offset as u64,next.offset,s.offset as u64) ||
+                !std::sync::Arc::ptr_eq(&source.memory,&s.memory){break;}
             len+=s.len;
             iter.next();
         }
@@ -1049,7 +1050,9 @@ impl EventUpload {
         // exclusions. Recheck exact bounds and disjointness in one pass;
         // preserve announcement order on any overlap by using the overlay.
         let mut previous_end=0usize;
+        let mut previous_source:Option<&StagedCapture>=None;
         let mut logical=0u64;
+        let mut runs=0u64;
         let ordered=!captured.writes.is_empty() && captured.writes.iter().all(|w| {
             let Some(staged)=w.staged() else{return false;};
             let Some(end)=w.offset.checked_add(staged.len) else{return false;};
@@ -1059,13 +1062,20 @@ impl EventUpload {
                 || staged.offset.checked_add(staged.len).is_none_or(|n|n as u64>staged.memory.size) {
                 return false;
             }
+            // Count fused commands in the existing validation pass;
+            // scattered writes never require a second planning walk.
+            if w.offset!=previous_end || previous_source.is_none_or(|prior|
+                prior.offset.checked_add(prior.len)!=Some(staged.offset) ||
+                !std::sync::Arc::ptr_eq(&prior.memory,&staged.memory)){
+                runs+=1;
+            }
+            previous_source=Some(staged);
             previous_end=end;
             logical+=staged.len as u64;
             true
         });
         if ordered {
             STATS[0].fetch_add(logical,Ordering::Relaxed);
-            let runs=ordered_copy_runs(&captured.writes).count() as u64;
             STATS[1].fetch_add(runs,Ordering::Relaxed);
             STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
             #[cfg(test)]
