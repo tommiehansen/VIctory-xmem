@@ -50,17 +50,20 @@ impl Groups {
     #[cold]
     #[inline(never)]
     fn switch_group(&mut self,id:u64,charge:u64)->u64 {
-        let (old,count,added)=match self.rest.remove(&id) {
-            Some((old,count))=>{debug_assert_eq!(old,charge);(old,count,0)},
-            None=>(charge,0,charge),
-        };
+        // Revisited blocks already have a stable accounting slot. Do not
+        // remove/reinsert both groups just to change which one is inline.
+        if let Some((old,count))=self.rest.get_mut(&id) {
+            debug_assert_eq!(*old,charge);
+            *count+=1;
+            return 0;
+        }
         if self.last_id!=0 {
             self.rest.insert(self.last_id,(self.last_charge,self.last_count));
         }
         self.last_id=id;
-        self.last_charge=old;
-        self.last_count=count+1;
-        added
+        self.last_charge=charge;
+        self.last_count=1;
+        charge
     }
 
     #[inline]
@@ -510,6 +513,25 @@ mod tests {
         assert_eq!(Arc::strong_count(&a),1);
         assert_eq!(Arc::strong_count(&b),1);
         assert_eq!(Arc::strong_count(&c),1);
+    }
+
+    #[test]
+    fn hwrt_meshlet_cache_group_revisits_stay_in_place() {
+        let mut g=Groups::new();
+        assert_eq!(g.add(1,64),64);
+        assert_eq!(g.add(2,128),128);
+        for _ in 0..256 {
+            assert_eq!(g.add(1,64),0);
+            assert_eq!(g.add(2,128),0);
+            assert_eq!(g.last_id,2);
+        }
+        for _ in 0..256 {
+            assert_eq!(g.release(1),0);
+            assert_eq!(g.release(2),0);
+        }
+        assert_eq!(g.release(1),64);
+        assert_eq!(g.release(2),128);
+        assert!(g.is_empty());
     }
 
     #[test]
