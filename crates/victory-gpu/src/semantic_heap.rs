@@ -234,6 +234,7 @@ const DEDUP_ENTRIES:usize=8;
 struct LastSent {
     span:Span,
     bytes:Arc<Vec<u8>>,
+    dense:bool,
 }
 
 pub(crate) struct DedupTicket {
@@ -241,6 +242,7 @@ pub(crate) struct DedupTicket {
     revision:u64,
     epoch:u64,
     last:Option<Arc<Vec<u8>>>,
+    prefer_full:bool,
     scratch:Vec<u8>,
 }
 
@@ -269,8 +271,18 @@ impl DedupTicket {
         bytes.resize(self.span.len(),0);
         #[cfg(windows)]
         if _native && let Some(last)=&self.last{
-            if let Some(masks)=crate::safecopy::compare_event_sparse(&mut bytes,self.span.start(),last){
+            // Retain the proven fused full path for a previously dense
+            // entry or a known competing snapshot reader. The hint never
+            // changes the comparison, exact masks or revision rules.
+            let full=self.prefer_full || Arc::strong_count(last)>2;
+            let masks=if full{
+                crate::safecopy::compare_event(&mut bytes,self.span.start(),last)
+            }else{
+                crate::safecopy::compare_event_sparse(&mut bytes,self.span.start(),last)
+            };
+            if let Some(masks)=masks{
                 let runs=dedup_mask_runs(&masks,bytes.len());
+                if full{return Some(DedupCapture{ticket:self,bytes,runs,sparse:false});}
                 // Changed pages are captured from the live source. Coalesced
                 // gaps use immutable, exactly compared prior bytes, never a
                 // second live read. The other scratch pages remain unused.
@@ -671,8 +683,10 @@ impl Graphics {
         if intersection(&proof.excluded,at,at+span.len()).is_some(){return None;}
         #[cfg(windows)]
         if !self.unlocked.is_empty(){return None;}
-        let last=self.last_sent.iter().find(|entry|entry.span==span).map(|entry|entry.bytes.clone());
-        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,
+        let entry=self.last_sent.iter().find(|entry|entry.span==span);
+        let last=entry.map(|entry|entry.bytes.clone());
+        let prefer_full=entry.is_some_and(|entry|entry.dense);
+        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,prefer_full,
             scratch:std::mem::take(&mut self.dedup_scratch)})
     }
 
@@ -697,6 +711,9 @@ impl Graphics {
         // cache entry, reference-count allocation or staging reservation.
         if runs.is_empty(){
             debug_assert!(ticket.last.is_some());
+            if let Some(entry)=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span){
+                entry.dense=false;
+            }
             if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
                 self.dedup_scratch=bytes;
             }
@@ -726,6 +743,7 @@ impl Graphics {
         }
         self.pending_bytes+=total;
         if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
+        let dense=ticket.last.is_some() && total>=ticket.span.len()/2;
         if sparse{
             // The old entry was removed above. Reuse its allocation only
             // when exclusively owned; Arc::make_mut preserves concurrent
@@ -735,13 +753,13 @@ impl Graphics {
             for &(from,to) in &runs{
                 updated[from..to].copy_from_slice(&bytes[from..to]);
             }
-            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last});
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,dense});
             if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
                 self.dedup_scratch=bytes;
             }
             return true;
         }
-        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes)});
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),dense});
         // Earlier captures own only their exact changed bytes, never this
         // cache allocation. A competing ticket may still own the old
         // snapshot; in that case do not reuse it.
