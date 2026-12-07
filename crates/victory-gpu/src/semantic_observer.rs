@@ -668,16 +668,27 @@ pub(crate) fn prepare_native_cpu_copy(host:&crate::host::Host,at:usize,len:usize
 // retained at recording time. A recycled CPU address alone is not proof.
 #[cfg(windows)]
 pub(crate) fn prepare_native_piece_value(host:&crate::host::Host,address:u64,
-    expected:&crate::semantic_pieces::native::View,source:&[u8])
+    expected:&crate::semantic_pieces::native::View,source:&[u8],
+    arena:&mut Option<crate::host::send::EventStaging>)
     ->Option<NativeCpuFillPlan>{
     if source.len()!=expected.len || expected.read_only{return None;}
     let current=piece_view(address,source.len())?;
     if !current.same_view(expected) || current.version.lifetime!=expected.version.lifetime ||
         current.system!=expected.system{return None;}
-    let plan=prepare_native_cpu_copy(host,current.system,source.len(),source.as_ptr() as usize)?;
-    if plan.fills.len()!=1 || plan.fills[0].0.lifetime!=expected.version.lifetime ||
-        plan.fills[0].1!=plan.span{return None;}
-    Some(plan)
+    let span=Span::new(current.system,source.len())?;
+    let targets=read_registry(|r|r.native_cpu_copy_targets(span)).flatten()?;
+    let [(old,range)]=targets.as_slice()else{return None;};
+    if old.lifetime!=expected.version.lifetime || *range!=span{return None;}
+    let staged=match arena.as_mut().and_then(|a|a.capture_snapshot(source)){
+        Some(staged)=>staged,
+        None=>{
+            let mut fresh=crate::host::send::EventStaging::reserve_values(host)?;
+            let staged=fresh.capture_snapshot(source)?;
+            *arena=Some(fresh);
+            staged
+        }
+    };
+    Some(NativeCpuFillPlan{span,fills:vec![(*old,*range,staged)]})
 }
 
 // Caller holds the recording-time destination ticket and stable_mapping.
