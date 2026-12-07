@@ -6667,9 +6667,9 @@ fn dr19_checkerboard_production_table_selection() {
     let target_at = image_base + 4*u64::from(LIGHT_CB.1);
     let depth_at = depth_base + 4*u64::from(DEPTH.1);
     let null = std::ptr::null();
-    crate::descriptor::create_uav(null,old,null,null,old_at);
-    crate::descriptor::create_uav(null,target,null,null,target_at);
-    crate::descriptor::create_srv(null,depth,null,depth_at);
+    crate::descriptor::create_uav(null,old,null,std::ptr::null(),old_at);
+    crate::descriptor::create_uav(null,target,null,std::ptr::null(),target_at);
+    crate::descriptor::create_srv(null,depth,std::ptr::null(),depth_at);
     let canon = crate::records::canon();
     let mirror = |at| {
         let index = crate::records::slot_at(at).expect("canonical record");
@@ -6718,7 +6718,7 @@ fn dr19_checkerboard_production_table_selection() {
     // A separate UAV of the depth resource is needed only for initialization.
     let mut depth_uav = [0u64;4];
     let depth_uav_at = depth_uav.as_mut_ptr() as u64;
-    crate::descriptor::create_uav(null,depth,null,null,depth_uav_at);
+    crate::descriptor::create_uav(null,depth,null,std::ptr::null(),depth_uav_at);
     let depth_uav_slot = mirror(depth_uav_at);
     let mut readback:Option<ID3D12Resource>=None;
     unsafe {
@@ -6782,12 +6782,11 @@ fn dr19_checkerboard_production_table_selection() {
     assert_eq!(results[0],[0xdead0000;16]);
     assert!(results[1].iter().all(|&x|x!=0xdead0001));
     // Missing slot, wrong kind, wrong format must never redirect to LIGHT.
-    crate::descriptor::create_srv(null,target,null,target_at);
+    crate::descriptor::create_srv(null,target,std::ptr::null(),target_at);
     assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
-    crate::descriptor::create_uav(null,wrong,null,null,target_at);
+    crate::descriptor::create_uav(null,wrong,null,std::ptr::null(),target_at);
     mirror(target_at);
     assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
-    state.set_table(true,1,0);
     // The title's missing root is modeled as None, not an invalid pointer.
     state.compute[1]=Root::None;
     assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
