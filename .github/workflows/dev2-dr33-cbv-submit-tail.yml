@@ -39,6 +39,11 @@ jobs:
           test "$(grep -c 'DR41_CBV_ISOLATED_PAIR ' replay.log)" -eq 128
           test "$(grep -c 'DR41_CBV_ISOLATED_GATE ' replay.log)" -eq 20
           grep 'DR41_CBV_ISOLATED_EXACT additional_words=32768' replay.log
+          # Keep the original strict wall, total, GPU and cycle requirements.
+          # The isolated COM arm is causal evidence, not a waiver.
+          test "$(grep -c 'DR38_CBV_REPLAY_GATE .*strict=PASS' replay.log)" -eq 12
+          test "$(grep -c 'DR39_CBV_CYCLE_GATE .*strict=PASS' replay.log)" -eq 4
+          test "$(grep -c 'DR41_CBV_ISOLATED_GATE .*phase=\(submit\|total\|gpu\|caller_cycles\) .*strict=PASS' replay.log)" -eq 16
       - uses: actions/upload-artifact@v4
         if: always()
         with:
