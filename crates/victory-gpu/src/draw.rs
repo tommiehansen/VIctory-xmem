@@ -6741,11 +6741,13 @@ fn builder_burst(nanos: u64) {
 #[test]
 #[ignore = "actual WARP native lease publication and binder timing"]
 fn dev2_minimum_lease_bind_paired() {
-    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
-    use windows::core::s;
+    let dxc=victory_shader::emit::validator::Validator::default_path().unwrap().with_file_name("dxc.exe");
+    assert!(dxc.exists(), "DXC required for actual heap-indexed shader");
+    let dir=std::env::temp_dir().join(format!("dev2-a5-minimum-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     use crate::pipeline::host::Stage;
     let host=crate::host::host().expect("D3D12 host");
-    let canon=crate::records::canon();
+    let _canon=crate::records::canon();
     let (source,ptr)=host.upload_buffer(32).unwrap();
     unsafe {for i in 0..8 {ptr.cast::<u32>().add(i).write((i as u32+1)*17);}}
     let mut records=[[0u64;4];2];
@@ -6761,13 +6763,13 @@ fn dev2_minimum_lease_bind_paired() {
             format!("({offset}+8<=length?{offset}:0xfffffff0)")
         };
         let hlsl=format!(r#"
-#define RS "RootConstants(num32BitConstants=1,b0), DescriptorTable(SRV(t0)), UAV(u0)"
+#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=1,b0), UAV(u0)"
 cbuffer C : register(b0) {{ uint slot; }};
-ByteAddressBuffer input : register(t0);
 RWByteAddressBuffer output : register(u0);
 [RootSignature(RS)]
 [numthreads(1,1,1)]
 void main() {{
+    ByteAddressBuffer input=ResourceDescriptorHeap[slot];
     uint length=0;
     {}
     uint at={address};
@@ -6776,12 +6778,14 @@ void main() {{
     output.Store2(0,v);
 }}
 "#,if candidate {""}else{"input.GetDimensions(length);"});
+        let src=dir.join(format!("minimum-{candidate}-{offset}.hlsl"));
+        let dst=dir.join(format!("minimum-{candidate}-{offset}.dxil"));
+        std::fs::write(&src,hlsl).unwrap();
+        assert!(std::process::Command::new(&dxc).args(["-nologo","-T","cs_6_6","-E","main","-Fo"])
+            .arg(&dst).arg(&src).status().unwrap().success());
+        let bytes=std::fs::read(&dst).unwrap();
         unsafe {
-            let mut code:Option<ID3DBlob>=None;
-            D3DCompile(hlsl.as_ptr().cast(),hlsl.len(),s!("prc"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
-            let code=code.unwrap();
-            let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
-            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,&bytes).unwrap();
             let pso=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
                 pRootSignature:std::mem::transmute_copy(&root),
                 CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
@@ -6830,8 +6834,7 @@ void main() {{
                 let ns=begin.elapsed().as_nanos();
                 if i==0 {cold=ns;} else {elapsed+=ns;}
                 unsafe {
-                    list.list.SetComputeRootDescriptorTable(1,canon.host.gpu_handle(selected));
-                    list.list.SetComputeRootUnorderedAccessView(2,out.GetGPUVirtualAddress()+(i*256) as u64);
+                    list.list.SetComputeRootUnorderedAccessView(1,out.GetGPUVirtualAddress()+(i*256) as u64);
                     list.list.Dispatch(1,1,1);
                 }
                 let at=if offset+8<=len {offset}else{0xfffffff0};
@@ -6862,4 +6865,5 @@ void main() {{
         }
     }
     crate::object::slot::<extern "system" fn(This)->u32>(heap,0x10)(heap);
+    let _=std::fs::remove_dir_all(dir);
 }
