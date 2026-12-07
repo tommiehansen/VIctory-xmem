@@ -34,3 +34,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXIX native Vulkan results](2026-12-07/DR29-NATIVE-VULKAN-RESULTS.md) — all 1344 draw pairs/84 blocks and 216 semantic pairs/18 cases, exact controls, negative evidence.
 
 - [DR XXIX checkpoint 0bbabd3e](2026-12-07/DEV2-CHECKPOINT-DR29-0bbabd3e.md) — byte-identical prior checkpoint.
+
+- [DR XXX native qualification](2026-12-07/DR30-NATIVE-QUALIFICATION.md) — 2592 draw pairs, 216 replication sets, exact controls and negative gates.
