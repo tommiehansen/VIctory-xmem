@@ -34,6 +34,7 @@ type Why = &'static str;
 thread_local! {
     pub(super) static TEST_VECTOR_CBV_FUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     pub(super) static TEST_VECTOR_CBV_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_CROSS_ROW_FUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -17804,10 +17805,14 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            let cross = true;
+            #[cfg(all(test, windows))]
+            let cross = TEST_CROSS_ROW_FUSION.get();
             // Fuse only within proven aligned rows, never across a wrapping
             // byte address. Rebased views retain their per-dword range checks.
             if raw.is_some() && !self.based.contains_key(&h)
                 && let Some(r) = residue.filter(|&r| r % 4 == 0)
+                && (cross || r + 4 * (count - 1) < 16)
                 && count > (r + 4 * (count - 1)) / 16 + 1
             {
                 let mut first = 0;
