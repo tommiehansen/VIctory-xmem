@@ -1399,3 +1399,62 @@ fn pr_checkerboard_classifier_paired() {
         }
     }
 }
+
+#[cfg(test)]
+fn pr_cb_role_oracle(container: &[u8]) -> Option<Role> {
+    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    let variant = |name: &[u8]| {
+        container.windows(name.len() + 9).any(|w| {
+            w.starts_with(name)
+                && w[name.len()..name.len() + 8]
+                    .iter()
+                    .all(u8::is_ascii_hexdigit)
+                && w[name.len() + 8] == b'_'
+        })
+    };
+    if variant(b"CS_RayMiss_") {
+        Some(Role::Miss)
+    } else if variant(b"CS_ResolveScreenSpace_") {
+        Some(Role::ScreenHits)
+    } else if variant(b"CS_ScreenProbes_TemporalResolve_CB_")
+        || variant(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_")
+    {
+        Some(Role::ResolveCheckerboard)
+    } else if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        // An unknown checkerboard variant must not write the ordinary UAV.
+        None
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
+        Some(Role::Resolve)
+    } else if has(b"CS_CacheScreenSpaceRadiance") {
+        Some(Role::Radiance)
+    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
+        Some(Role::Air)
+    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
+    } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") {
+        Some(Role::ReflectedAlpha)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::Reflected)
+    } else if reflect_in().iter().any(|name| has(name.as_bytes())) {
+        Some(Role::ReflectedIn)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pr_checkerboard_fast_search_exact() {
+    let names: &[&[u8]] = &[b"",b"CS_ScreenProbes_TemporalResolve",b"CS_ScreenProbes_TemporalResolve_CB_",b"CS_ScreenProbes_TemporalResolve_CB_abcdef12_Wrapped",b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_ABCDEF12_Wrapped",b"CS_ScreenProbes_TemporalResolve_CB_abcdef1g_Wrapped",b"CS_RayMiss_abcdef12_Wrapped",b"CS_ResolveScreenSpace_abcdef12_Wrapped",b"CS_CacheScreenSpaceRadiance_abcdef12_Wrapped",b"CS_AccumulateLocalLightInscatteringVolume_abcdef12_Wrapped",b"CS_SpatialFilterAlpha",b"CS_DeferredFallbacksAlpha_SkyProbe",b"CS_UpdateHistory",b"CS_OtherShader_abcdef12_Wrapped"];
+    for first in names {
+        for second in names {
+            for cut in 0..=second.len() {
+                let mut bytes=vec![0xff;17];
+                bytes.extend_from_slice(first);
+                bytes.extend_from_slice(&[0,255,1]);
+                bytes.extend_from_slice(&second[..cut]);
+                assert_eq!(role(&bytes),pr_cb_role_oracle(&bytes));
+            }
+        }
+    }
+}
