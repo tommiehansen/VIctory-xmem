@@ -6858,6 +6858,13 @@ void main() {{
         }
     };
     let pipelines:[Vec<_>;2]=[false,true].map(|candidate|[0,12,16].map(|offset|make(candidate,offset)).into());
+    for candidate in [false,true] {
+        for p in &pipelines[usize::from(candidate)] {
+            let stage = &p.stages[0];
+            assert_eq!(native_fixed_root_values(&[(2,0,first,16)], &stage.translated().host.user_data,
+                stage.user_data.unwrap().1).is_some(), candidate);
+        }
+    }
     const N:usize=256;
     for mode in [0,1,2] {
         let measure=|candidate:bool| {
