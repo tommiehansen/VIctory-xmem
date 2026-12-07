@@ -1,7 +1,7 @@
-name: Dev2 DR31 adaptive multi-draw
+name: Dev2 DR31 balanced multi-draw
 on:
   push:
-    branches: ['dev2/dr31-multidraw-adaptive-20261207']
+    branches: ['dev2/dr31-multidraw-balanced-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,16 +38,16 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
           test -n "$VK_DRIVER_FILES"
           ./oracle vs.spv vs_drawid.spv fs.spv ${{ matrix.block }} | tee oracle.log
-          test "$(grep -c '^DR31_DRAW_EXACT ' oracle.log)" -eq 52
-          test "$(grep -c '^DR31_DRAW_PAIR ' oracle.log)" -eq 1248
+          test "$(grep -c '^DR31_BAL_EXACT ' oracle.log)" -eq 60
+          test "$(grep -c '^DR31_BAL_PAIR ' oracle.log)" -eq 1440
           test "$(grep -c '^DR29_DRAW_ID_NEGATIVE ' oracle.log)" -eq 4
           test "$(grep -c '^DR30_DRAW_ALIAS_EXACT ' oracle.log)" -eq 4
           grep '^DR30_DRAW_GUARDS positive=1 negative=13' oracle.log
-          grep '^DR31_DRAW_DIAGNOSTIC .*physical_amd=false .*no_qualification=true' oracle.log
+          grep '^DR31_BAL_DIAGNOSTIC .*physical_amd=false .*no_qualification=true' oracle.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dr31-native-draw-${{ matrix.block }}
+          name: dr31-balanced-draw-${{ matrix.block }}
           path: |
             validation/dr29-native-multidraw/oracle.log
             validation/dr29-native-multidraw/*.spvasm
