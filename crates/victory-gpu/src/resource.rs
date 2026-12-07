@@ -1122,7 +1122,17 @@ enum Backing {
     #[cfg(windows)]
     Viewed(*mut u8),
     #[cfg(windows)]
-    Piece { address:u64, view:crate::semantic_pieces::native::View },
+    Piece { address:u64, view:crate::semantic_pieces::native::View,
+        mapped:std::sync::Mutex<Option<Box<PieceMap>>> },
+}
+
+// Scope belongs to the resource object; the registry remains the sole
+// authority on placement and generation. No state is allocated until Map.
+#[cfg(windows)]
+struct PieceMap {
+    view:crate::semantic_pieces::native::View,
+    stamp:u64,
+    depth:u32,
 }
 
 impl Drop for Backing {
@@ -3394,7 +3404,7 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     let r = resource(this);
     if r.desc.dimension!=BUFFER{return None;}
     #[cfg(windows)]
-    if let Backing::Piece{address,view}=&r.backing{
+    if let Backing::Piece{address,view,..}=&r.backing{
         let current=crate::semantic_observer::piece_view(*address,usize::try_from(r.desc.width).ok()?)?;
         if !current.cpu_current || !current.same_view(view){return None;}
         return Some((current.system as *mut u8,r.desc.width));
@@ -3700,7 +3710,7 @@ pub(crate) extern "system" fn create_at_address(
         let Ok(len)=usize::try_from(desc.width) else{return E_INVALIDARG;};
         let Some(view)=crate::semantic_observer::piece_view(address,len) else{return E_INVALIDARG;};
         if desc.flags & 4 !=0 && view.read_only{return E_INVALIDARG;}
-        return hand_out_at(desc,Backing::Piece{address,view},clear,iid,out);
+        return hand_out_at(desc,Backing::Piece{address,view,mapped:Default::default()},clear,iid,out);
     }
     hand_out_at(desc, Backing::Address(address as *mut u8), clear, iid, out)
 }
@@ -4125,9 +4135,26 @@ extern "system" fn resource_release(this: This) -> u32 {
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
         #[cfg(windows)]
-        if matches!(&resource(this).backing,Backing::Piece{..}){
-            let Some((data,_))=buffer_bytes(this)else{return E_INVALIDARG;};
-            unsafe{out.write(data);}
+        if let Backing::Piece{address,view,mapped}=&resource(this).backing{
+            unsafe{out.write(std::ptr::null_mut());}
+            let len=view.len;
+            if _sub!=0 || map_range(_read,len).is_none(){return E_INVALIDARG;}
+            let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(active)=state.as_mut(){
+                if !crate::semantic_observer::mapped_piece_current(*address,len,&active.view,active.stamp){
+                    return E_INVALIDARG;
+                }
+                let Some(depth)=active.depth.checked_add(1)else{return E_INVALIDARG;};
+                active.depth=depth;
+                unsafe{out.write(active.view.system as *mut u8);}
+            }else{
+                let Some((snapshot,stamp))=(unsafe{
+                    crate::semantic_observer::map_piece_snapshot(*address,len,view)
+                })else{return E_INVALIDARG;};
+                let data=snapshot.system as *mut u8;
+                *state=Some(Box::new(PieceMap{view:snapshot,stamp,depth:1}));
+                unsafe{out.write(data);}
+            }
             return S_OK;
         }
         // SAFETY: checked non-null; the title passes room for a pointer.
@@ -4135,7 +4162,34 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+
+// D3D12_RANGE is two SIZE_T fields. A null written range means the whole
+// mapped subresource; an empty range means no CPU writes.
+#[cfg(windows)]
+fn map_range(range:*const c_void,len:usize)->Option<(usize,usize)>{
+    if range.is_null(){return Some((0,len));}
+    let [from,to]=unsafe{range.cast::<[usize;2]>().read_unaligned()};
+    (from<=to && to<=len).then_some((from,to))
+}
+
+extern "system" fn unmap(_this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(windows)]
+    if let Backing::Piece{address,view,mapped}=&resource(_this).backing{
+        let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(active)=state.as_mut()else{return;};
+        let Some((from,to))=map_range(_written,view.len).filter(|_|_sub==0)else{
+            crate::host::fail(format_args!("invalid native Piece Unmap range"));
+        };
+        if from!=to{
+            let Some(next)=crate::semantic_observer::unmap_piece_written(
+                *address,view.len,&active.view,active.stamp,from,to
+            )else{crate::host::fail(format_args!("native Piece Unmap lost its mapped generation"));};
+            active.view=next;
+        }
+        active.depth-=1;
+        if active.depth==0{*state=None;}
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
