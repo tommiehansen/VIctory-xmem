@@ -3108,29 +3108,46 @@ mod tests {
                     triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
                 let c=super::lower::with_mesh_optimizations(true,false,||
                     triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
-                assert_eq!(b.dxil,c.dxil);
+                assert_eq!(b,c);
             }
         }
-        for mode in [0,1,2]{
+        // Separate cold construction from warmed draw timing. No pipeline
+        // is rebuilt immediately before a measured draw arm.
+        let build=|candidate:bool|{
+            let mut pipes=Vec::new();
+            for &(prefix,before,after) in &cases{
+                let ms=super::lower::with_mesh_optimizations(candidate,false,||
+                    triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
+                let c=Container::parse(&ms.dxil).unwrap();
+                let psv=c.part(FourCC::PSV0).unwrap().data;
+                let read=|at|u16::from_le_bytes([psv[at],psv[at+1]]);
+                assert_eq!((read(16),read(18)),if candidate{after}else{(before.0 as u16,before.1 as u16)});
+                let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                pipes.push((root,pso));
+            }
+            pipes
+        };
+        let cold=|candidate:bool|{
+            let started=std::time::Instant::now();
+            let pipes=build(candidate);
+            let ns=started.elapsed().as_nanos();
+            drop(pipes);
+            ns
+        };
+        let _=(cold(false),cold(true));
+        let mut cold_pairs=Vec::new();
+        for pair in 0..72{
+            let (b,c)=if pair%2==0{(cold(false),cold(true))}else{let c=cold(true);(cold(false),c)};
+            cold_pairs.push((b,c));
+        }
+        let pipes=[build(false),build(true)];
+        for mode in 0..3{
             let measure=|candidate:bool|{
-                let started=std::time::Instant::now();
-                let mut pipes=Vec::new();
-                for &(prefix,before,after) in &cases{
-                    let ms=super::lower::with_mesh_optimizations(candidate,false,||
-                        triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
-                    let c=Container::parse(&ms.dxil).unwrap();
-                    let psv=c.part(FourCC::PSV0).unwrap().data;
-                    let read=|at|u16::from_le_bytes([psv[at],psv[at+1]]);
-                    assert_eq!((read(16),read(18)),if candidate{after}else{(before.0 as u16,before.1 as u16)});
-                    let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
-                    let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
-                    pipes.push((root,pso));
-                }
-                let cold=started.elapsed().as_nanos();
                 let started=std::time::Instant::now();
                 for i in 0..24{
                     let case=match mode{0=>2,1=>i%2,_=>i%3};
-                    let (root,pso)=&pipes[case];
+                    let (root,pso)=&pipes[usize::from(candidate)][case];
                     let texels=host.draw(root,pso,&Draw{
                         roots:vec![(0,Root::Constants(vec![0]))],
                         textures:&[],samplers:&[],vertices:&[],stride:0,
@@ -3139,15 +3156,17 @@ mod tests {
                     assert_eq!(texels.len(),256);
                     assert!(texels.iter().all(|t|*t==[1.0,0.5,0.25,1.0]));
                 }
-                (cold,started.elapsed().as_nanos())
+                started.elapsed().as_nanos()
             };
             let _=(measure(false),measure(true));
             for pair in 0..24{
                 let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
-                println!("PR_MESH_PASS mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} draw_base_ns={} draw_candidate_ns={}",b.0,c.0,b.1,c.1);
+                let (cb,cc)=cold_pairs[mode*24+pair];
+                println!("PR_MESH_PASS mode={mode} pair={pair} cold_base_ns={cb} cold_candidate_ns={cc} draw_base_ns={b} draw_candidate_ns={c}");
             }
         }
     }
+
 
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
     /// barycentrics, `SPI_PS_INPUT_ADDR` bit 0) runs at sample frequency:
