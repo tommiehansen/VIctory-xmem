@@ -1,0 +1,58 @@
+name: Dev2 A5 one-root minimum lease
+on:
+  push:
+    branches: ['dev2/audit-a5-one-root-publish-20261207']
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_NATIVE_ABI_EXPORT: ${{ github.workspace }}/abi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib native_wide_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
+          test "$(grep -c DR12_ABI_GPU_EXACT abi.log)" = 27
+          grep DEV2_A5_SHARED_FALLBACK_EXACT abi.log
+          cargo test --locked --release -p victory-gpu --lib native_minimum_null_lease_key_is_distinct -- --ignored --nocapture --test-threads=1 | tee lease.log
+          grep DEV2_A5_NULL_LEASE_EXACT lease.log
+          cargo test --locked --release -p victory-gpu --lib dev2_minimum_lease_bind_paired -- --ignored --nocapture --test-threads=1 | tee timing.log
+          python - <<'PY'
+          import re, statistics
+          rows = []
+          for line in open("timing.log"):
+              m = re.search(r"DEV2_A5_MINIMUM_LEASE mode=(\d+) pair=(\d+) cold_base_ns=(\d+) cold_candidate_ns=(\d+) bind_base_ns=(\d+) bind_candidate_ns=(\d+) submit_base_ns=(\d+) submit_candidate_ns=(\d+)", line)
+              if m: rows.append(tuple(map(int,m.groups())))
+          assert len(rows)==48 and len({(r[0],r[1]) for r in rows})==48
+          regressions=[]
+          for mode in range(3):
+              p=[r for r in rows if r[0]==mode]
+              assert len(p)==16
+              for name,b,c in (("bind",lambda r:r[4],lambda r:r[5]),("total",lambda r:r[2]+r[4]+r[6],lambda r:r[3]+r[5]+r[7])):
+                  pct=statistics.median(100*(c(r)-b(r))/b(r) for r in p)
+                  print(f"DEV2_A5_GATE mode={mode} metric={name} paired_pct={pct:.6f}")
+                  if pct>0: regressions.append((mode,name,pct))
+          assert not regressions, regressions
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev2-a5-one-root
+          path: |
+            abi
+            abi.log
+            lease.log
+            timing.log
