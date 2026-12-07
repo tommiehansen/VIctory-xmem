@@ -3917,6 +3917,39 @@ mod tests {
     use super::*;
     use crate::ir;
 
+    /// A 22-layer parity diamond: 2^22 tree paths (past `MAX_MEET`, where
+    /// `meet` answers "maybe") but ~60 diagram nodes, which the exact checks
+    /// decide. (5485daf7)
+    #[test]
+    fn sat_under_atoms_and_implies_atom_handle_deep_diamonds() {
+        let mut b = Bools::new();
+        let mut parity = Bool::TRUE;
+        for i in 0..22u32 {
+            let x = b.atom(Atom::Lane(Value(i + 1)), i as usize);
+            let y = b.atom(Atom::Lane(Value(i + 100)), i as usize);
+            let eq = b.xor(x, y);
+            parity = b.and(parity, eq);
+        }
+        let phi_atom = Atom::Phi(Value(999));
+        let phi = b.atom(phi_atom, 50);
+        let not_phi = b.not(phi);
+        let deep = b.and(parity, not_phi);
+        // (5485daf7's tree's `meet` gave up here; this tree's checks late
+        // variables first and decides it: both must agree.)
+        assert!(!b.meet(&[(deep, true), (phi, true)]));
+        let fix_true = HashMap::from([(phi_atom, true)]);
+        let fix_false = HashMap::from([(phi_atom, false)]);
+        assert!(!b.sat_under_atoms(deep, true, &fix_true));
+        assert!(b.sat_under_atoms(deep, true, &fix_false));
+        assert!(b.implies_atom(deep, phi_atom, false));
+        assert!(!b.implies_atom(deep, phi_atom, true));
+        let other = Atom::Lane(Value(777));
+        assert!(!b.implies_atom(deep, other, true));
+        assert!(b.implies_atom(Bool::FALSE, phi_atom, true));
+        assert!(!b.implies_atom(Bool::TRUE, phi_atom, true));
+    }
+
+
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     fn build(words: &[u32], wave64: bool) -> Program {
