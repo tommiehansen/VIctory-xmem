@@ -561,6 +561,8 @@ pub(crate) struct State {
     >,
     root_side: std::collections::HashMap<u64, u64>,
     counts: [u32; 6],
+    #[cfg(feature = "diagnostics")]
+    table_census: [u64; 15],
     settled: (u64, usize, u32),
     vertex_stamp: u32,
     index_stamp: u32,
@@ -586,6 +588,8 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     fn counted(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        crate::records::table_census_publish(std::mem::take(&mut self.table_census));
         use crate::records::{AGAIN, FIRST, FRESH, SCANNED, SLOW, WRITTEN};
         for (what, n) in [SCANNED, SLOW, FRESH, WRITTEN, AGAIN, FIRST]
             .into_iter()
@@ -2686,17 +2690,25 @@ impl State {
         let space = u64::from(victory_shader::emit::RECORDS_SPACE);
         let mut made = Few::default();
         for group in &plan.groups {
+            #[cfg(feature = "diagnostics")]
+            { self.table_census[0] += 1; }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
             else {
+                #[cfg(feature = "diagnostics")]
+                { self.table_census[1] += 1; }
                 continue;
             };
             if self.heap_of(table).is_some_and(|heap| heap.samplers()) {
+                #[cfg(feature = "diagnostics")]
+                { self.table_census[2] += 1; }
                 for u in &group.entries {
                     self.table_entry(list, u, compute);
                 }
                 continue;
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
+                #[cfg(feature = "diagnostics")]
+                { self.table_census[3] += 1; }
                 if let Some(copy) = self.scan_copied(list, c, group, table, compute) {
                     made.push((group.slot, copy));
                     continue;
@@ -2719,15 +2731,21 @@ impl State {
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
                 }) && let Some(copy) = self.scan_copied(list, c, group, table, compute)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    { self.table_census[4] += 1; }
                     made.push((group.slot, copy));
                     continue;
                 }
+                #[cfg(feature = "diagnostics")]
+                { self.table_census[5] += 1; }
                 once!(
                     table = format_args!("{table:#x}"),
                     "a descriptor table outside the card's first reach of title memory reads nothing"
                 );
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            { self.table_census[6] += 1; }
             crate::um::lazy::want(table as usize, bytes as usize);
             crate::um::heat(table, bytes);
             made.push((
@@ -2747,9 +2765,13 @@ impl State {
         #[cfg(test)]
         let eager = eager || TEST_TABLE_EAGER.get();
         if eager {
+            #[cfg(feature = "diagnostics")]
+            { self.table_census[7] += 1; }
             let offset = self.beside(list, table, group.max_dword / 8 + 1, &[])?;
             return self.scan::<false>(list, c, group, table, offset, false, compute);
         }
+        #[cfg(feature = "diagnostics")]
+        { self.table_census[8] += 1; }
         self.scan::<true>(list, c, group, table, 0, false, compute)
     }
 
@@ -2793,6 +2815,11 @@ impl State {
         if let Some((_, offset, depth)) = hit
             && group.uavs.is_empty()
         {
+            #[cfg(feature = "diagnostics")]
+            if LAZY {
+                self.table_census[9] += 1;
+                self.table_census[10] += u64::from(group.max_dword / 8 + 1) * 32;
+            }
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
@@ -2801,6 +2828,13 @@ impl State {
         // A read-only scan hit returns the previous offset, not a fresh
         // snapshot. Allocate and copy only when the scan actually needs it.
         let direct = if LAZY {
+            #[cfg(feature = "diagnostics")]
+            {
+                let reason = if !picked.is_empty() { 11 } else {
+                    match self.scanned.get(&key) { None => 12, Some(_) => 13 }
+                };
+                self.table_census[reason] += 1;
+            }
             self.beside(list, table, group.max_dword / 8 + 1, &[])?
         } else { direct };
         let uav_only = hit.is_some();
@@ -2927,6 +2961,8 @@ impl State {
         let offset = if uncovered.is_empty() {
             direct
         } else {
+            #[cfg(feature = "diagnostics")]
+            { self.table_census[14] += 1; }
             self.beside(list, table, group.max_dword / 8 + 1, &uncovered)
                 .unwrap_or(direct)
         };
