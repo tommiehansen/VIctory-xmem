@@ -12233,9 +12233,9 @@ impl<'a> Lower<'a> {
         Some((root.slot, word))
     }
 
-    // A null SRV is equivalent only if every use of its descriptor needs
-    // the same whole wide read. Initially require one consumer and one
-    // descriptor producer at this table location.
+    // A packed whole-access validity bit is equivalent only if every
+    // use of its descriptor needs the same wide read. Initially require
+    // one consumer and one descriptor producer at this table location.
     fn native_fixed_minimum(&self, load: Site) -> Option<u32> {
         #[cfg(test)]
         if !NATIVE_MINIMUM.get() { return None; }
@@ -12328,6 +12328,10 @@ impl<'a> Lower<'a> {
                     let kind = self.native_fixed_minimum(*load).and_then(super::native_minimum_kind)
                         .unwrap_or(super::USER_NATIVE_RAW_SRV);
                     let index = self.host_word(RootType::Other(kind), slot, word);
+                    let index = if super::native_raw_minimum(kind).is_some() {
+                        let mask = self.s.m.i32(!super::NATIVE_MINIMUM_OOB);
+                        self.s.m.bin(self.cur, Bin::And, index, mask)
+                    } else { index };
                     let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
                     self.handles.insert(key, h);
                     return Ok(h);
@@ -18475,7 +18479,15 @@ impl<'a> Lower<'a> {
                             if self.s.m.int_value(off).and_then(|v| u32::try_from(v).ok())
                                 .and_then(|at| at.checked_add(4 * count)) != Some(end)
                             { return Err("native minimum access changed"); }
-                            off
+                            let (slot, word) = self.native_fixed_descriptor(*load).unwrap();
+                            let kind = super::native_minimum_kind(end).unwrap();
+                            let index = self.host_word(RootType::Other(kind), slot, word);
+                            let bit = self.s.m.i32(super::NATIVE_MINIMUM_OOB);
+                            let bit = self.s.m.bin(c, Bin::And, index, bit);
+                            let zero = self.s.m.i32(0);
+                            let outside = self.s.m.cmp(c, pred::NE, bit, zero);
+                            let sentinel = self.s.m.i32(0xffff_fff0);
+                            self.s.m.select(c, outside, sentinel, off)
                         } else {
                             self.native_wide_at(h, off, 4 * count)
                         }
@@ -21481,13 +21493,14 @@ mod tests {
                     }
                     records[16..].copy_from_slice(data);
                     let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
-                    let minimum = shader.user_data.iter().find_map(|u| match u.root {
-                        RootType::Other(k) => super::super::native_raw_minimum(k),
-                        _ => None,
-                    });
-                    views[0]=if minimum.is_some_and(|end| end > data.len() as u32 * 4) {
-                        View::NullRaw
-                    } else { View::Buffer{data,stride:Stride::Raw} };
+                    for u in &shader.user_data {
+                        if let RootType::Other(k)=u.root
+                            && let Some(end)=super::super::native_raw_minimum(k)
+                        {
+                            constants[u.index as usize]=super::super::native_minimum_index(0,data.len() as u32*4,end).unwrap();
+                        }
+                    }
+                    views[0]=View::Buffer{data,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes*width);
                     let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
