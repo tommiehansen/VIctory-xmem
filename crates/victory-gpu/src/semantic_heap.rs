@@ -2068,8 +2068,28 @@ mod tests {
         assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,0);
         assert!(g.publish_dedup(again));
         println!("DR15_WATCHED_DEDUP_EXACT bytes={n} compared=12288 uploaded=8192 clean_compared=0 journal_reset=1");
+        let cut=g.last_sent.back().unwrap().watch_cut.unwrap();
+        {
+            let _changing=crate::watch::title_memory_remapping();
+            assert!(crate::watch::semantic_event_cut(base,base+n,cut).is_none());
+        }
+        {
+            let _kernel=crate::watch::piece_readback_writing(base+4096,4096);
+            assert!(crate::watch::semantic_event_cut(base,base+n,cut).is_none());
+        }
+        use windows_sys::Win32::System::Memory::{VirtualProtect,PAGE_READONLY,MEM_DECOMMIT};
+        let mut old=0;
+        assert_ne!(unsafe{VirtualProtect((base+4096) as *const _,4096,PAGE_READONLY,&mut old)},0);
+        assert!(crate::watch::semantic_event_cut(base,base+n,cut).is_none());
+        assert_ne!(unsafe{VirtualProtect((base+4096) as *const _,4096,PAGE_READWRITE,&mut old)},0);
+        assert!(crate::watch::semantic_event_cut(base,base+n,cut).is_some());
+        // A successful dirty-bit query is insufficient for a decommitted
+        // page. Refuse the cut instead of treating its old bytes as clean.
         drop(g);
+        assert_ne!(unsafe{VirtualFree((base+4096) as *mut _,4096,MEM_DECOMMIT)},0);
+        assert!(crate::watch::semantic_event_cut(base,base+n,cut).is_none());
         assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
+        println!("DR15_WATCH_BACKING_EXACT remap=1 kernel=1 protected=1 decommitted=1");
     }
 
     #[cfg(windows)]
