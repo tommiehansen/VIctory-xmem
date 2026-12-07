@@ -5760,10 +5760,10 @@ impl State {
             // deliberately preserves every original GPU call and SLOT offset.
             unsafe {
                 if native {
-                    crate::indirect::batch::execute_run(&list.list, &signature, &bounded, at, count);
+                    crate::indirect::batch::execute_run(&list.list, signature.as_ref(), &bounded, at, count);
                 } else {
                     for i in 0..count {
-                        list.list.ExecuteIndirect(&signature,1,&bounded,at+u64::from(i*pitch),None,0);
+                        list.list.ExecuteIndirect(signature.as_ref(),1,&bounded,at+u64::from(i*pitch),None,0);
                     }
                 }
             };
@@ -5776,7 +5776,7 @@ impl State {
             for i in 1..count {
                 if self.prepare(list, kind == 1) {
                     unsafe {
-                        list.list.ExecuteIndirect(&signature, 1, &bounded,
+                        list.list.ExecuteIndirect(signature.as_ref(), 1, &bounded,
                             at + u64::from(i * pitch), None, 0)
                     };
                     // The same admitted pipeline has no drew() side effects.
