@@ -1836,17 +1836,19 @@ mod tests {
         let record = |native: bool, count: u32, instances: u32, hidden: u32, stale: bool| {
             let start = std::time::Instant::now();
             let epoch = producer.epoch();
-            let guest = Dr35GuestQuery::new(device, count);
-            producer.keep(&guest.native);
-            consumer.keep(&guest.native);
-            producer.keep(&results);
-            consumer.keep(&results);
+            let guest = native.then(|| Dr35GuestQuery::new(device, count));
+            if let Some(guest) = &guest {
+                producer.keep(&guest.native);
+                consumer.keep(&guest.native);
+                producer.keep(&results);
+                consumer.keep(&results);
+            }
             unsafe {
                 producer.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(3), 1.0, 37, None);
                 producer.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 bind(&producer);
                 producer.list.EndQuery(&timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                if native {
+                if let Some(guest) = &guest {
                     for index in 0..count {
                         producer.list.OMSetStencilRef(if index < hidden { 38 } else { 37 });
                         producer.list.BeginQuery(&guest.native, D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
@@ -1864,6 +1866,7 @@ mod tests {
                 consumer.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 bind(&consumer);
                 consumer.list.BeginQuery(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+                let mut predicated = false;
                 for index in 0..count {
                     let state = u64::from(index < hidden);
                     let proof = Dr35VisibilityProof { generation: epoch, index, state,
@@ -1873,12 +1876,16 @@ mod tests {
                     consumer.list.OMSetStencilRef(if index < hidden { 38 } else { 37 });
                     if let Some(offset) = dr35_admit(native, count, proof, observed) {
                         consumer.list.SetPredication(&results, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
-                    } else {
+                        predicated = true;
+                    } else if predicated {
                         consumer.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                        predicated = false;
                     }
                     consumer.list.DrawInstanced(3, instances, 0, 0);
                 }
-                consumer.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                if predicated {
+                    consumer.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                }
                 consumer.list.EndQuery(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
                 consumer.list.EndQuery(&timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 2);
                 consumer.list.ResolveQueryData(&timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, &stamp_read, 0);
