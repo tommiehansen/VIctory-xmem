@@ -5193,7 +5193,15 @@ mod tests {
         expected[128..132].copy_from_slice(&value.to_le_bytes()[..4]);
         expected[132..136].copy_from_slice(&low.to_le_bytes());
         let current=events::piece_view(address,4096).unwrap();
-        assert!(current.same_view(&view));
+        // The original writer is a 512-byte view at +256, not the
+        // full 4096-byte resource. Prove placement and offset identity
+        // explicitly instead of comparing different view extents.
+        assert!(current.binding.same_placement(&view.binding));
+        assert_eq!(current.version.lifetime,view.version.lifetime);
+        assert_eq!(current.offset+256,view.offset);
+        assert_eq!(current.system+256,view.system);
+        assert_eq!(current.len,4096);
+        assert_eq!(view.len,512);
         let consumer=host.new_list().unwrap();
         current.binding.retain(&consumer);consumer.keep(&back);
         unsafe{consumer.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
