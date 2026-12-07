@@ -552,7 +552,7 @@ struct LastSent {
     #[cfg(windows)]
     watch_cut:Option<u64>,
     #[cfg(windows)]
-    watch_sparse_streak:u8,
+    watch_dense_streak:u8,
 }
 
 pub(crate) struct DedupTicket {
@@ -568,7 +568,7 @@ pub(crate) struct DedupTicket {
     #[cfg(windows)]
     watch_cut:Option<u64>,
     #[cfg(windows)]
-    watch_sparse_streak:u8,
+    watch_dense_streak:u8,
 }
 
 pub(crate) struct DedupCapture {
@@ -617,7 +617,7 @@ impl DedupTicket {
         // contended watch queries use the exact full compare; no cut is
         // retained from a failed query.
         #[cfg(windows)]
-        let ask_watch=_native && (self.last.is_none() || (self.detached && self.watch_sparse_streak>=2))
+        let ask_watch=_native && (self.last.is_none() || (self.detached && self.watch_dense_streak<2))
             && self.watch_cut.is_some();
         #[cfg(windows)]
         let watched=if ask_watch{
@@ -625,9 +625,9 @@ impl DedupTicket {
         }else{None};
         #[cfg(windows)]
         {
-            // Dense or alternating events take the same full compare as
-            // before, without paying a repeated kernel query. Retaining
-            // an older cut only over-reports dirtiness on the next query.
+            // Repeated fully dense events take the original full compare.
+            // Alternating or partially dense events still benefit from exact
+            // dirty-page selection. An older cut only over-reports dirtiness.
             // A failed attempted query never leaves an armed proof.
             if ask_watch{self.watch_cut=watched.as_ref().map(|(cut,_)|*cut);}
             else if !_native{self.watch_cut=None;}
@@ -1232,13 +1232,13 @@ impl Graphics {
         #[cfg(windows)]
         let watch_cut=entry.map_or(Some(0),|entry|entry.watch_cut);
         #[cfg(windows)]
-        let watch_sparse_streak=entry.map_or(2,|entry|entry.watch_sparse_streak);
+        let watch_dense_streak=entry.map_or(0,|entry|entry.watch_dense_streak);
         let epoch=proof.epoch;
         let scratch=self.take_dedup_scratch(span.len());
         Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false,
             #[cfg(windows)] mapped_candidate:self.staging.is_some(),
             #[cfg(windows)] watch_cut,
-            #[cfg(windows)] watch_sparse_streak})
+            #[cfg(windows)] watch_dense_streak})
     }
 
     #[cfg(any(windows,test))]
@@ -1314,9 +1314,9 @@ impl Graphics {
         let base=proof.span.start();
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
         #[cfg(windows)]
-        let watch_sparse_streak=if ticket.last.is_none(){2}
-            else if total<=ticket.span.len()/4{ticket.watch_sparse_streak.saturating_add(1).min(2)}
-            else{0};
+        let watch_dense_streak=if ticket.watch_cut.is_some() && ticket.last.is_some() && total==ticket.span.len(){
+            ticket.watch_dense_streak.saturating_add(1).min(2)
+        }else{0};
         debug_assert!(!compact || (sparse && total==bytes.len()));
         // Only a fully materialized, dense, single-run capture is shared.
         // Sparse deltas retain their compact staged/CPU payload path.
@@ -1343,7 +1343,7 @@ impl Graphics {
             if let Some(entry)=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span){
                 entry.revision=self.revision;
                 #[cfg(windows)]
-                {entry.watch_cut=ticket.watch_cut;entry.watch_sparse_streak=watch_sparse_streak;}
+                {entry.watch_cut=ticket.watch_cut;entry.watch_dense_streak=watch_dense_streak;}
                 if ticket.detached{
                     entry.bytes=Arc::new(bytes);
                     return true;
@@ -1361,7 +1361,7 @@ impl Graphics {
                 payload:Payload::Shared{bytes:snapshot.clone(),from,to,#[cfg(windows)] reserved:None}});
             self.pending_bytes+=retained;
             if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
-            self.last_sent.push_back(LastSent{span:ticket.span,bytes:snapshot,revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut,#[cfg(windows)] watch_sparse_streak});
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:snapshot,revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut,#[cfg(windows)] watch_dense_streak});
             if let Some(old)=ticket.last.and_then(|last|Arc::try_unwrap(last).ok()){
                 self.recycle_dedup_scratch(old);
             }
@@ -1420,11 +1420,11 @@ impl Graphics {
                 }else{&bytes[from..to]};
                 updated[from..to].copy_from_slice(payload_bytes);
             }
-            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut,#[cfg(windows)] watch_sparse_streak});
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut,#[cfg(windows)] watch_dense_streak});
             self.recycle_dedup_scratch(bytes);
             return true;
         }
-        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut,#[cfg(windows)] watch_sparse_streak});
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut,#[cfg(windows)] watch_dense_streak});
         // Earlier captures own only their exact changed bytes, never this
         // cache allocation. A competing ticket may still own the old
         // snapshot; in that case do not reuse it.
@@ -2174,13 +2174,12 @@ mod tests {
                     assert_eq!(compared,0);assert_eq!(asks,24);
                 }else if scenario=="sparse"{
                     assert!(compared<(24*N/16) as u64);assert_eq!(asks,24);
+                }else if scenario=="dense"{
+                    assert_eq!(compared,(24*N) as u64);
+                    assert_eq!(asks,2,"only the first two warm full updates may query the kernel");
                 }else{
-                    // The initial mixed event changes only its first
-                    // half; that first query legitimately skips 2 MiB.
-                    // All later events in both arms must compare fully.
-                    let expected=24*N-if scenario=="mixed"{N/2}else{0};
-                    assert_eq!(compared,expected as u64);
-                    assert_eq!(asks,1,"only the first warm dense event may query the kernel");
+                    assert_eq!(compared,(12*(N/2+4096)) as u64);
+                    assert_eq!(asks,24,"partial alternating changes must retain exact dirty-page selection");
                 }
                 println!("DR15_WATCH_TIMING scenario={scenario} block={block} enabled={} frames=16 capture_ns={} compared={compared} asks={asks} exact=1",u8::from(enabled),timings[block]);
                 drop(g);
