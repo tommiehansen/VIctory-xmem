@@ -2382,3 +2382,62 @@ fn dev_wave64_half_broadcast_export() {
         }
     }
 }
+
+#[test]
+fn dev_wave64_rotation_export() {
+    let output=std::env::var("VICTORY_WAVE32_EXPORT").expect("export directory");
+    let output=std::path::Path::new(&output);
+    std::fs::create_dir_all(output).unwrap();
+    let mut validator=validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("strict DXIL validator");
+    let base=[
+        0x4A04_00FF,0x0000_4000,0x3602_009F,0x3402_0282,
+        0x4A02_02FF,0x0000_0103,0xDACC_000C,0x0300_0201,
+        0x340C_0082,0xE070_1000,0x8002_0306,
+    ];
+    // Complete composition oracle, every pair of rotations and both halves.
+    for seed in [0u32, 0x12345678, u32::MAX] {
+        let input: [u32;64]=std::array::from_fn(|i| seed.wrapping_add(i as u32 * 17));
+        for a in 0..32 { for b in 0..32 {
+            let rotate = |src: &[u32;64], k: usize| -> [u32;64] {
+                std::array::from_fn(|i| src[(i & !31) | ((i+k)&31)])
+            };
+            assert_eq!(rotate(&rotate(&input,a),b),rotate(&input,(a+b)&31));
+        }}
+    }
+    for (threads, affine) in [(64,true),(32,true),(64,false)] {
+        for count in [1usize,2,4,8] {
+            let mut words=base.to_vec();
+            // The negative fixture uses the unscaled thread ID as its
+            // permute byte address: not a rotation of all 32 lanes.
+            if !affine { words[2]=0x7E02_0300; words[3]=0x7E02_0301; }
+            for _ in 1..count {words.splice(8..8,[0xDACC_000C,0x0300_0301]);}
+            let native=native_of(&words,true,threads);
+            let ir=ir::build(&native.code,native.wave64,native.vgprs).expect("ir");
+            let mut baseline=Vec::new();
+            for mode in [0u8,4] {
+                let previous=lower::TEST_WAVE32_RELAX.replace(Some(mode));
+                let rdna=lower::TEST_RDNA.replace(Some(1));
+                let result=lowered_sized_details(&native,&ir,&HashSet::new(),64,false);
+                lower::TEST_RDNA.set(rdna);
+                lower::TEST_WAVE32_RELAX.set(previous);
+                let (wave,mut shader,lds)=result.expect("lower");
+                assert_eq!(wave,Some(64));
+                assert_eq!(lds,0);
+                if mode==0 {baseline=shader.dxil.clone();}
+                if mode==4 {
+                    if !affine || threads!=64 || count==1 {assert_eq!(baseline,shader.dxil);}
+                    else {assert_ne!(baseline,shader.dxil);}
+                }
+                validator.validate(&mut shader.dxil).expect("strict DXIL");
+                if affine && threads==64 {
+                    let stem=output.join(format!("wave32-{count}-{mode}"));
+                    std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+                    std::fs::write(stem.with_extension("words"),shader.user_data_dwords().max(1).to_string()).unwrap();
+                    std::fs::write(stem.with_extension("wave"),"64").unwrap();
+                    println!("PRC_WAVE32_EXPORT count={count} mode={mode} required_wave=64 lds={lds}");
+                }
+            }
+        }
+    }
+}

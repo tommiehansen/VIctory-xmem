@@ -2085,6 +2085,7 @@ pub fn wave32_relax_mode() -> u8 {
         Some(v) if v == "1" => 1,
         Some(v) if v == "2" => 2,
         Some(v) if v == "3" => 3,
+        Some(v) if v == "4" => 4,
         _ => 0,
     })
 }
@@ -7762,6 +7763,88 @@ impl<'a> Lower<'a> {
             && matches!(v.src.first(), Some(Operand::Literal(_) | Operand::Const(128..=208)))
     }
 
+    /// Evaluate only a bounded, unguarded integer expression of the exact
+    /// console thread ID. No assumptions about arbitrary dynamic VGPRs.
+    fn lane_address_values(&self, value: Value, b: usize, before: usize, depth: u8) -> Option<[u32; 64]> {
+        if self.x.io.inputs.iter().any(|&(v, input)| v == value && input == Input::ThreadIdInGroup(0)) {
+            return Some(std::array::from_fn(|lane| lane as u32));
+        }
+        if depth == 0 { return None; }
+        let &(db, di) = self.idx.def_site.get(&value)?;
+        if db != b || di >= before || self.x.st.guards[db][di].is_some() { return None; }
+        let def = &self.x.p.blocks[db].insts[di];
+        let Fields::Valu(v) = &def.fields else { return None; };
+        if v.dpp.is_some() || v.sdwa.is_some() || v.neg != 0 || v.abs != 0
+            || v.opsel != 0 || v.clamp || v.omod != 0 || v.carry.is_some()
+        { return None; }
+        let operand = |op: &Operand| -> Option<[u32; 64]> {
+            match *op {
+                Operand::Vector { reg, dwords: 1 } =>
+                    self.lane_address_values(def.read(Reg::V(reg))?, b, di, depth-1),
+                Operand::Literal(n) => Some([n; 64]),
+                Operand::Const(n @ 128..=208) => Some([crate::resource::inline(n)?; 64]),
+                _ => None,
+            }
+        };
+        match (def.name(), v.src.as_slice()) {
+            ("v_mov_b32", [a]) => operand(a),
+            (op @ ("v_and_b32" | "v_add_nc_u32" | "v_lshlrev_b32" | "v_xor_b32"), [a, b]) => {
+                let (a,b) = (operand(a)?,operand(b)?);
+                Some(std::array::from_fn(|i| match op {
+                    "v_and_b32" => a[i] & b[i],
+                    "v_add_nc_u32" => a[i].wrapping_add(b[i]),
+                    "v_lshlrev_b32" => b[i].wrapping_shl(a[i] & 31),
+                    _ => a[i] ^ b[i],
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    fn half_rotation(&self, b: usize, i: usize) -> Option<(Value, u32)> {
+        let inst = &self.x.p.blocks[b].insts[i];
+        if inst.name() != "ds_bpermute_b32" || self.x.st.guards[b][i].is_some() { return None; }
+        let Fields::Ds { addr: Some(Operand::Vector { reg: address, dwords: 1 }),
+            data, offset0, offset1, gds: false, .. } = &inst.fields else { return None; };
+        let Some(Operand::Vector { reg: data, dwords: 1 }) = data.first() else { return None; };
+        let lanes = self.lane_address_values(inst.read(Reg::V(*address))?, b, i, 4)?;
+        let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
+        let shift = (lanes[0].wrapping_add(offset) >> 2) & 31;
+        if lanes.iter().enumerate().any(|(i, a)| ((a.wrapping_add(offset) >> 2) & 31) != ((i as u32 + shift) & 31)) {
+            return None;
+        }
+        Some((inst.read(Reg::V(*data))?, shift))
+    }
+
+    /// Compose adjacent full-EXEC half rotations. A predecessor must have
+    /// no other live use; the final ACO can then delete its entire shuffle.
+    fn half_rotation_chain(&self, b: usize, i: usize) -> Option<(Value, u32)> {
+        if wave32_relax_mode() != 4 || host_rdna() == 0
+            || self.s.wave_size != Some(64) || self.s.threads != Some([64, 1, 1])
+            || !self.console_lanes || !self.x.native.wave64 || self.halves.is_some()
+            || self.maybe_partial_wave || self.partial_active.is_some()
+            || self.x.p.blocks.len() != 1 || i == 0
+        { return None; }
+        let (mut value, mut shift) = self.half_rotation(b, i)?;
+        let mut next = i;
+        let mut count = 1;
+        while next > 0 && count < 16 {
+            let prev = next-1;
+            let inst = &self.x.p.blocks[b].insts[prev];
+            let Fields::Ds { dst: Some(Operand::Vector { reg, dwords: 1 }), .. } = &inst.fields else { break; };
+            if inst.write(Reg::V(*reg)) != Some(value)
+                || self.idx.phi_uses.get(&value).is_some_and(|uses| !uses.is_empty())
+                || !self.idx.inst_uses.get(&value).is_some_and(|uses| uses.as_slice() == [(b, next)])
+            { break; }
+            let Some((source, rotation)) = self.half_rotation(b, prev) else { break; };
+            value = source;
+            shift = (shift + rotation) & 31;
+            next = prev;
+            count += 1;
+        }
+        (count >= 2).then_some((value, shift))
+    }
+
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
             dst,
@@ -7865,6 +7948,22 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
+            if guard.is_none() && let Some((value, shift)) = self.half_rotation_chain(b, i) {
+                let x = self.i32_of(value)?;
+                let result = if shift == 0 { x } else {
+                    let me = self.lane_index();
+                    let k = self.s.m.i32(shift);
+                    let low = self.s.m.i32(31);
+                    let high = self.s.m.i32(!31);
+                    let index = self.s.m.bin(c, Bin::Add, me, k);
+                    let index = self.s.m.bin(c, Bin::And, index, low);
+                    let base = self.s.m.bin(c, Bin::And, me, high);
+                    let lane = self.s.m.bin(c, Bin::Or, base, index);
+                    self.read_lane(x, lane)
+                };
+                self.write(inst, Reg::V(dst_reg.ok_or("a permute result")?), result, None);
+                return Ok(());
+            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             if guard.is_none() && self.redundant_half_broadcast(inst, b, i) {
