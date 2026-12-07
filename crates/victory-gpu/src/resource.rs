@@ -5166,7 +5166,7 @@ mod tests {
             crate::descriptor::create_srv(null,resource,&desc,heap.handle(slot).unwrap());
         };
         for heap in heaps {heap.host().expect("host heap");}
-        for mode in ["cold","idle","sparse","overlap","disjoint","dense"]{
+        for mode in ["cold","idle","sparse","overlap","disjoint","dense","alternating"]{
             let measure=|candidate:bool|{
                 let heap=heaps[usize::from(candidate)];
                 for slot in 0..n{put(heap,slot,buffers[0]);}
@@ -5182,6 +5182,7 @@ mod tests {
                     "overlap"=>slot%16==0,
                     "disjoint"=>slot%16==1,
                     "dense"=>true,
+                    "alternating"=>slot%2==1,
                     _=>false,
                 };
                 for slot in 0..n{if changed(slot){put(heap,slot,buffers[1]);}}
