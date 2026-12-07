@@ -16,8 +16,9 @@ jobs:
         run: |
           set -euo pipefail
           status=0
+          : > hwrt-timing.log
           gpu() {
-            cargo test --locked --release -p victory-gpu --features diagnostics --lib "$@" || status=1
+            cargo test --locked --release -p victory-gpu --features diagnostics --lib "$@" 2>&1 | tee -a hwrt-timing.log || status=1
           }
           gpu hwrt -- --test-threads=1 --nocapture
           gpu builder_lean -- --test-threads=1 --nocapture
@@ -26,4 +27,87 @@ jobs:
             gpu "$test" -- --ignored --test-threads=1 --nocapture
           done
           gpu quant24 -- --test-threads=1 --nocapture
+          python - <<'PY' || status=1
+          from collections import defaultdict
+          from statistics import median
+          import re
+          import sys
+          
+          csv_shapes = {
+              "actual_meshlet_cache": (3, 8, 1),
+              "cold_cache": (5, 16, 2),
+              "raw_blocked": (2, 24, 2),
+              "packed_revisit": (3, 16, 2),
+              "cold_blocked": (2, 24, 2),
+              "meshlet_upload": (4, 8, 1),
+              "block_retire": (2, 24, 2),
+              "meshlet_build_owner": (4, 32, 2),
+              "sanitize_admission": (36, 24, 2),
+              "wave_unique": (4, 8, 2),
+              "sanitize_append": (3, 8, 2),
+              "wave_monotonic": (16, 16, 2),
+              "sanitize_outer": (12, 16, 2),
+              "meshlet_dense": (10, 16, 2),
+              "meshlet_small": (16, 16, 2),
+              "compact_title_layout": (32, 24, 2),
+              "remap_stable_slots": (3, 8, 2),
+          }
+          native_shapes = {
+              "SANITIZE_GRAPH_ADAPTIVE": (72, 24, 3),
+              "SANITIZE_U16_SPECIALIZED": (32, 24, 3),
+              "SANITIZE_RECORD_BATCH": (32, 24, 3),
+              "WAVE_POSTBUILD_NATIVE": (2, 32, 1),
+              "REFIT_LAYOUT_BENCH": (8, 10, 1),
+              "REFIT_LAYOUT_MIXED": (12, 8, 1),
+          }
+          data = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [[], []])))
+          csv_pattern = re.compile(r"\b(" + "|".join(csv_shapes) + r"),([^,]+),(\d+),(false|true|original|packed),(\d+)")
+          native_pattern = re.compile(r"\b(" + "|".join(native_shapes) + r") (.*?) block=(\d+) order=\[([^\]]+)\] (.*)")
+          for line in open("hwrt-timing.log", encoding="utf-8", errors="replace"):
+              m = csv_pattern.search(line)
+              if m:
+                  name, shape, block, variant, ns = m.groups()
+                  data[name][shape][int(block)][int(variant in ("true", "packed"))].append(int(ns))
+                  continue
+              m = native_pattern.search(line)
+              if m:
+                  name, shape, block, order, rest = m.groups()
+                  order = list(map(int, order.split(",")))
+                  for metric, raw in re.findall(r"(?:^| )(ns|gpu_ns|record_ns)=\[([^\]]+)\]", rest):
+                      values = list(map(int, raw.split(",")))
+                      assert len(values) == len(order) == 4 and sorted(order) == [0, 0, 1, 1]
+                      arms = data[name][shape + " " + metric][int(block)]
+                      for variant, ns in zip(order, values):
+                          arms[variant].append(ns)
+          
+          failed = 0
+          for name, (shapes, blocks, samples) in csv_shapes.items():
+              if len(data[name]) != shapes:
+                  print("MISSING", name, len(data[name]), "expected", shapes)
+                  failed += 1
+          for name, (shapes, blocks, metrics) in native_shapes.items():
+              if len(data[name]) != shapes * metrics:
+                  print("MISSING", name, len(data[name]), "expected", shapes * metrics)
+                  failed += 1
+          for name, cases in sorted(data.items()):
+              blocks = (csv_shapes.get(name) or native_shapes[name])[1]
+              samples = csv_shapes[name][2] if name in csv_shapes else 2
+              for shape, rows in sorted(cases.items()):
+                  if set(rows) != set(range(blocks)) or any(len(a) != samples or len(b) != samples for a,b in rows.values()):
+                      print("INCOMPLETE", name, shape)
+                      failed += 1
+                      continue
+                  if any(median(a) <= 0 for a,b in rows.values()):
+                      print("INVALID BASELINE", name, shape)
+                      failed += 1
+                      continue
+                  delta = median([(median(b) / median(a) - 1) * 100 for a,b in rows.values()])
+                  control = "aa=true" in shape or shape == "aa"
+                  result = "CONTROL" if control else ("FAIL" if delta > 0 else "PASS")
+                  print(f"TIMING {result} {name} {shape}: {delta:+.6f}% ({blocks} paired blocks)")
+                  if not control and delta > 0:
+                      failed += 1
+          print("HWRT timing qualification failures:", failed)
+          sys.exit(int(failed != 0))
+          PY
           exit "$status"
