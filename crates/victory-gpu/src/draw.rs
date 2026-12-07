@@ -6779,6 +6779,13 @@ fn dr39_replication_state_exact() {
     assert!(!rep::matches(std::slice::from_ref(&changed)));
     rep::STATE_TEST_PLACED.set(Some((src,dst+32,DST_BYTES-32)));
     let mut exact=0u64;
+    let mut doubled_hits=0u32;
+    let doubling=rep::doubling_enabled();
+    if doubling{
+        let probe=host.new_list().unwrap();
+        assert!(rep::doubling_list(&host.device,&probe.list).is_some(),"enhanced self-copy support required; no qualification on fallback");
+        probe.close();
+    }
     let mut run=|pipeline:This,groups:u32,on:bool,expected_hit:bool,period:u32|{
         let list=host.new_list().unwrap();
         // Initialize both resources every time, then return to COMMON before
@@ -6794,12 +6801,16 @@ fn dr39_replication_state_exact() {
         let mut state=State::default();state.set_pipeline(pipeline);
         state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
         rep::STATE_TEST_ON.set(Some(on));rep::STATE_TEST_HITS.set(0);
+        rep::STATE_TEST_DOUBLING_HITS.set(0);
         rep::STATE_TEST_REFUSAL.set("not attempted");
         let started=std::time::Instant::now();
         state.dispatch(&list,groups,1,1,0);
         assert_eq!(rep::STATE_TEST_HITS.get(),u32::from(expected_hit),
             "actual State activation: {}",rep::STATE_TEST_REFUSAL.get());
         let record=started.elapsed().as_secs_f64()*1e6;
+        let actual_doubling=rep::STATE_TEST_DOUBLING_HITS.get();
+        assert_eq!(actual_doubling,u32::from(doubling&&expected_hit),"actual enhanced copy activation");
+        doubled_hits+=actual_doubling;
         unsafe {
             list.list.ResourceBarrier(&[crate::host::transition(&destination,
                 if expected_hit {D3D12_RESOURCE_STATE_COPY_DEST}else{D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
@@ -6863,4 +6874,8 @@ fn dr39_replication_state_exact() {
     crate::inplace::title_memory_section_gone(section);
     for a in [src,dst]{assert_ne!(unsafe{VirtualFree(a as *mut _,0,MEM_RELEASE)},0);}
     println!("DR39_REPL_STATE_EXACT words={exact}");
+    if doubling{
+        assert_eq!(doubled_hits,82);
+        println!("DR43_REPL_DOUBLING_EXACT hits={doubled_hits} words={exact}");
+    }
 }
