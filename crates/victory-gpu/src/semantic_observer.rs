@@ -388,7 +388,7 @@ pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:u
 /// ordering (Map/lock contract); unsubmitted writers are refused.
 #[cfg(windows)]
 pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
-    unsafe{readback_piece_inner(address,len,None,None)}.map(|(view,_)|view.system)
+    unsafe{readback_piece_inner(address,len,None,None,false)}.map(|(view,_,_)|view.system)
 }
 
 /// Native title lock: reserve the exact access before returning the
@@ -396,12 +396,13 @@ pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
 #[cfg(windows)]
 pub unsafe fn prepare_piece_lock(lock:usize,object:usize,address:u64,len:usize,mode:u8)->Option<usize>{
     if !matches!(mode,1..=5){return None;}
-    unsafe{readback_piece_inner(address,len,Some((lock,object,mode)),None)}.map(|(view,_)|view.system)
+    unsafe{readback_piece_inner(address,len,Some((lock,object,mode)),None,false)}.map(|(view,_,_)|view.system)
 }
 
 #[cfg(windows)]
 unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8)>,
-    expected:Option<&crate::semantic_pieces::native::View>)->Option<(crate::semantic_pieces::native::View,u64)>{
+    expected:Option<&crate::semantic_pieces::native::View>,map:bool)
+    ->Option<(crate::semantic_pieces::native::View,u64,Option<crate::semantic_pieces::native::MapLease>)>{
     if len==0 || !pieces_open() || !crate::safecopy::on(){return None;}
     let host=crate::host::host()?;
     crate::queue::before_sync();
@@ -422,6 +423,7 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
             r.begin_native_lock(lock,object,span,mode,current.version)
         }else{true}
     };
+    let mut lease=None;
     if view.cpu_current || lock.is_some_and(|(_,_,mode)|matches!(mode,2|4)){
         // Even a CPU-current or write-only access must prove the system
         // mapping has not changed before publishing the pointer/lock.
@@ -433,12 +435,16 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
                 let Some(current)=r.piece_view(address,len)else{return;};
                 if current.same_view(&view) && current.version==view.version &&
                     r.piece_readback_allowed(current.version) && current.binding.read_stamp()==Some(stamp){
+                    if map{
+                        lease=unsafe{current.binding.map_scope(current.system,len,stamp,None)};
+                        if lease.is_none(){return;}
+                    }
                     ok=finish(r,&current);
                 }
             });
             ok
         }).unwrap_or(false);
-        return ok.then_some((view,stamp));
+        return ok.then_some((view,stamp,lease));
     }
     if !view.gpu_owned || view.read_only{return None;}
     let back=host.read_back_buffer(len as u64)?;
@@ -461,16 +467,23 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
             if !current.same_view(&view) || current.version!=view.version ||
                 !r.piece_readback_allowed(current.version) ||
                 current.binding.read_stamp()!=Some(stamp){return;}
-            // A failed copy cannot publish an exclusive title lock.
-            // Keep GPU ownership and allow a fresh readback attempt.
-            if !unsafe{crate::safecopy::copy_event(view.system as *mut u8,mapped.cast::<u8>(),len)}{return;}
+            // A new CPU scope cannot overwrite bytes of another live
+            // alias. For an explicit non-Map readback, refuse overlapping
+            // scopes rather than replacing unannounced CPU writes.
+            if map{
+                lease=unsafe{current.binding.map_scope(current.system,len,stamp,Some(mapped.cast::<u8>()))};
+                if lease.is_none(){return;}
+            }else{
+                if current.binding.has_mapped_overlap(current.system,len){return;}
+                if !unsafe{crate::safecopy::copy_event(view.system as *mut u8,mapped.cast::<u8>(),len)}{return;}
+            }
             copied=finish(r,&current);
         });
         if copied{crate::watch::wrote(view.system,len);}
         copied
     }).unwrap_or(false);
     unsafe{back.Unmap(0,None);}
-    ok.then_some((view,stamp))
+    ok.then_some((view,stamp,lease))
 }
 
 // Wait probes cannot treat an unmapped synthetic address as satisfied.
@@ -482,7 +495,8 @@ pub(crate) fn native_wait_value(address:u64,len:usize,lifetime:u64,synchronous:b
     let initial=piece_view(address,len)?;
     if initial.version.lifetime!=lifetime{return None;}
     let (view,stamp)=if synchronous{
-        unsafe{readback_piece_inner(address,len,None,Some(&initial))}?
+        let (view,stamp,_)=unsafe{readback_piece_inner(address,len,None,Some(&initial),false)}?;
+        (view,stamp)
     }else{
         if !initial.cpu_current{return None;}
         let stamp=initial.binding.read_stamp()?;
@@ -584,8 +598,10 @@ pub(crate) fn native_queue_wait_value(address:u64,len:usize,lifetime:u64)->Optio
 // The caller must order CPU access against GPU work, as with D3D12 Map.
 #[cfg(windows)]
 pub(crate) unsafe fn map_piece_snapshot(address:u64,len:usize,
-    expected:&crate::semantic_pieces::native::View)->Option<(crate::semantic_pieces::native::View,u64)>{
-    unsafe{readback_piece_inner(address,len,None,Some(expected))}
+    expected:&crate::semantic_pieces::native::View)
+    ->Option<(crate::semantic_pieces::native::View,u64,crate::semantic_pieces::native::MapLease)>{
+    let (view,stamp,lease)=unsafe{readback_piece_inner(address,len,None,Some(expected),true)}?;
+    Some((view,stamp,lease?))
 }
 
 // CPU-only fills can advance the generation while an alias is mapped.
@@ -962,7 +978,7 @@ pub(crate) fn begin_piece_storage(at:usize,len:usize)->Result<Option<PieceStorag
     }).flatten().ok_or(())?;
     let mut snapshots=Vec::with_capacity(views.len());
     for (address,view) in &views{
-        let (snapshot,stamp)=unsafe{readback_piece_inner(*address,view.len,None,Some(view))}.ok_or(())?;
+        let (snapshot,stamp,_)=unsafe{readback_piece_inner(*address,view.len,None,Some(view),false)}.ok_or(())?;
         if snapshot.version!=view.version{return Err(());}
         snapshots.push((*address,snapshot,stamp));
     }
