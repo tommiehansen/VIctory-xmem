@@ -328,6 +328,9 @@ const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
     Value(u64),
+    /// A native binary query result, resolved after GPU completion.
+    #[cfg(windows)]
+    NativeBinary(u64),
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
@@ -340,6 +343,8 @@ impl Written {
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
             Written::Value(v) => v,
+            #[cfg(windows)]
+            Written::NativeBinary(token)=>crate::query::guest::value(token),
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<crate::clock::Instant> =
                     std::sync::OnceLock::new();
