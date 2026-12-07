@@ -265,6 +265,7 @@ pub(crate) struct DedupCapture {
     bytes:Vec<u8>,
     runs:Vec<(usize,usize)>,
     sparse:bool,
+    compact:bool,
 }
 
 #[cfg(any(windows,test))]
@@ -272,13 +273,18 @@ impl DedupCapture {
     // A competing ticket may have acquired the prior snapshot after the
     // initial capture chose sparse reconstruction. Materialize its gaps
     // outside the registry lock rather than cloning the entire Arc there.
-    pub(crate) fn into_full(mut self)->Self{
+    pub(crate) fn into_full(mut self)->Option<Self>{
         if self.sparse{
-            complete_sparse_snapshot(&mut self.bytes,self.ticket.last.as_ref()
-                .expect("sparse capture requires prior snapshot"),&self.runs);
+            let last=self.ticket.last.as_ref().expect("sparse capture requires prior snapshot");
+            if self.compact{
+                self.bytes=expand_compact_snapshot(&self.bytes,last,&self.runs)?;
+                self.compact=false;
+            }else{
+                complete_sparse_snapshot(&mut self.bytes,last,&self.runs);
+            }
             self.sparse=false;
         }
-        self
+        Some(self)
     }
 }
 
@@ -295,6 +301,24 @@ impl DedupTicket {
     }
 
     fn capture_impl(mut self,mut read:impl FnMut(usize,&mut[u8])->bool,_native:bool)->Option<DedupCapture>{
+        // When another producer has checked out the bounded scratch pool,
+        // compare one group at a time instead of zeroing a full heap chunk.
+        // Dense or contended results are expanded before publication.
+        #[cfg(windows)]
+        if _native && self.scratch.capacity()<self.span.len()
+            && self.last.as_ref().is_some_and(|last|Arc::strong_count(last)<=2)
+            && self.span.len()%4096==0{
+            let last=self.last.as_ref().unwrap();
+            let spare=std::mem::take(&mut self.scratch);
+            if let Some((bytes,runs))=compact_native_delta(self.span.start(),last,spare){
+                let sparse=runs.is_empty() || (bytes.len()<self.span.len()/2 && Arc::strong_count(last)<=2);
+                if sparse{return Some(DedupCapture{ticket:self,bytes,runs,sparse:true,compact:true});}
+                let full=expand_compact_snapshot(&bytes,last,&runs)?;
+                return Some(DedupCapture{ticket:self,bytes:full,runs,sparse:false,compact:false});
+            }
+            // Failed native comparison: overwrite with the existing exact
+            // kernel/direct fallback, never publish a partial compact delta.
+        }
         let mut bytes=std::mem::take(&mut self.scratch);
         bytes.try_reserve_exact(self.span.len().saturating_sub(bytes.len())).ok()?;
         bytes.resize(self.span.len(),0);
@@ -312,7 +336,7 @@ impl DedupTicket {
             };
             if let Some(masks)=masks{
                 let runs=dedup_mask_runs(&masks,bytes.len());
-                if full{return Some(DedupCapture{ticket:self,bytes,runs,sparse:false});}
+                if full{return Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false});}
                 // Changed pages are captured from the live source. Coalesced
                 // gaps use immutable, exactly compared prior bytes, never a
                 // second live read. The other scratch pages remain unused.
@@ -323,15 +347,75 @@ impl DedupTicket {
                 let changed:usize=runs.iter().map(|&(a,b)|b-a).sum();
                 let sparse=runs.is_empty() || (changed<bytes.len()/2 && Arc::strong_count(last)<=2);
                 if !sparse{complete_sparse_snapshot(&mut bytes,last,&runs);}
-                return Some(DedupCapture{ticket:self,bytes,runs,sparse});
+                return Some(DedupCapture{ticket:self,bytes,runs,sparse,compact:false});
             }
         }
         if !read(self.span.start(),&mut bytes){return None;}
         let runs=if let Some(last)=&self.last {
             dedup_changed_runs(last,&bytes)
         }else{vec![(0,bytes.len())]};
-        Some(DedupCapture{ticket:self,bytes,runs,sparse:false})
+        Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false})
     }
+}
+
+#[cfg(any(windows,test))]
+fn append_compact_page(bytes:&mut Vec<u8>,runs:&mut Vec<(usize,usize)>,last:&[u8],at:usize,page:&[u8])->Option<()>{
+    let end=at.checked_add(page.len())?;
+    if end>last.len(){return None;}
+    let gap=runs.last().and_then(|r|at.checked_sub(r.1)).filter(|&n|n<=64<<10);
+    let additional=page.len().checked_add(gap.unwrap_or(0))?;
+    let needed=bytes.len().checked_add(additional)?;
+    if needed>last.len(){return None;}
+    if needed>bytes.capacity(){
+        let cap=needed.next_power_of_two().min(last.len());
+        bytes.try_reserve_exact(cap-bytes.len()).ok()?;
+    }
+    if let Some(gap)=gap{
+        bytes.extend_from_slice(&last[at-gap..at]);
+        runs.last_mut().unwrap().1=end;
+    }else{
+        runs.try_reserve(1).ok()?;
+        runs.push((at,end));
+    }
+    bytes.extend_from_slice(page);
+    Some(())
+}
+
+#[cfg(windows)]
+fn compact_native_delta(src:usize,last:&[u8],mut bytes:Vec<u8>)->Option<(Vec<u8>,Vec<(usize,usize)>)>{
+    bytes.clear();
+    let mut runs=Vec::new();
+    let mut group=[0u8;64<<10];
+    for at in (0..last.len()).step_by(64<<10){
+        let n=(last.len()-at).min(group.len());
+        let masks=crate::safecopy::compare_event_sparse(&mut group[..n],src.checked_add(at)?,&last[at..at+n])?;
+        let mut bits=*masks.first()?;
+        while bits!=0{
+            let page=bits.trailing_zeros() as usize;
+            bits&=bits-1;
+            let from=page*4096;
+            append_compact_page(&mut bytes,&mut runs,last,at+from,&group[from..from+4096])?;
+        }
+    }
+    Some((bytes,runs))
+}
+
+#[cfg(any(windows,test))]
+fn expand_compact_snapshot(bytes:&[u8],last:&[u8],runs:&[(usize,usize)])->Option<Vec<u8>>{
+    let mut full=Vec::new();
+    full.try_reserve_exact(last.len()).ok()?;
+    let mut offset=0;
+    let mut at=0;
+    for &(from,to) in runs{
+        full.extend_from_slice(last.get(at..from)?);
+        let end=offset+(to-from);
+        full.extend_from_slice(bytes.get(offset..end)?);
+        offset=end;
+        at=to;
+    }
+    full.extend_from_slice(last.get(at..)?);
+    if offset!=bytes.len() || full.len()!=last.len(){return None;}
+    Some(full)
 }
 
 #[cfg(any(windows,test))]
@@ -783,13 +867,14 @@ impl Graphics {
     // generation remains current. Never replace or merge older revisions:
     // a queued historical consumer still owns its immutable payload.
     pub(crate) fn publish_dedup(&mut self,capture:DedupCapture)->bool{
-        let DedupCapture{ticket,bytes,runs,sparse}=capture;
+        let DedupCapture{ticket,bytes,runs,sparse,compact}=capture;
         let Some(proof)=self.proof.as_ref()else{return false;};
         if !self.dedup_current(&ticket){return false;}
         #[cfg(windows)]
         if !self.unlocked.is_empty(){return false;}
         let base=proof.span.start();
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
+        debug_assert!(!compact || (sparse && total==bytes.len()));
         // Only a fully materialized, dense, single-run capture is shared.
         // Sparse deltas retain their compact staged/CPU payload path.
         let share=ticket.last.is_some() && !sparse && runs.len()==1 && total>=bytes.len()/2
@@ -832,13 +917,20 @@ impl Graphics {
         if self.pending.is_empty(){
             if let Some(arena)=&mut self.staging{arena.rewind_if_idle();}
         }
+        let mut compact_at=0;
         for &(from,to) in &runs{
+            let payload_bytes=if compact{
+                let end=compact_at+(to-from);
+                let slice=&bytes[compact_at..end];
+                compact_at=end;
+                slice
+            }else{&bytes[from..to]};
             #[cfg(windows)]
-            let staged=self.staging.as_mut().and_then(|arena|arena.capture_snapshot(&bytes[from..to]));
+            let staged=self.staging.as_mut().and_then(|arena|arena.capture_snapshot(payload_bytes));
             // Charge the exact retained payload, not the entire snapshot.
             let cpu=||{
                 let mut payload=CaptureBytes::new(to-from)?;
-                payload.as_mut_slice().copy_from_slice(&bytes[from..to]);
+                payload.as_mut_slice().copy_from_slice(payload_bytes);
                 Some(Payload::Cpu(payload))
             };
             #[cfg(windows)]
@@ -857,8 +949,15 @@ impl Graphics {
             // tickets' immutable snapshots if another reader is alive.
             let mut last=ticket.last.expect("sparse capture requires prior snapshot");
             let updated=Arc::make_mut(&mut last);
+            let mut compact_at=0;
             for &(from,to) in &runs{
-                updated[from..to].copy_from_slice(&bytes[from..to]);
+                let payload_bytes=if compact{
+                    let end=compact_at+(to-from);
+                    let slice=&bytes[compact_at..end];
+                    compact_at=end;
+                    slice
+                }else{&bytes[from..to]};
+                updated[from..to].copy_from_slice(payload_bytes);
             }
             self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,revision:self.revision});
             self.recycle_dedup_scratch(bytes);
@@ -1182,12 +1281,12 @@ mod tests {
         bytes.resize(n,0xCC);
         live[4097]=9;
         bytes[4096..8192].copy_from_slice(&live[4096..8192]);
-        let capture=DedupCapture{ticket,bytes,runs:vec![(4096,8192)],sparse:true};
+        let capture=DedupCapture{ticket,bytes,runs:vec![(4096,8192)],sparse:true,compact:false};
         assert!(!g.dedup_requires_full(&capture));
         // A ticket arrives after capture chose the sparse route.
         let observer=g.dedup_ticket(span).unwrap();
         assert!(g.dedup_requires_full(&capture));
-        let capture=capture.into_full();
+        let capture=capture.into_full().unwrap();
         assert_eq!(capture.bytes,live);
         assert!(!g.dedup_requires_full(&capture));
         assert!(g.publish_dedup(capture));
@@ -1232,7 +1331,7 @@ mod tests {
         let mut full=bytes.clone();
         complete_sparse_snapshot(&mut full,ticket.last.as_ref().unwrap(),&runs);
         assert_eq!(full,live);
-        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs,sparse:true}));
+        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs,sparse:true,compact:false}));
         assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
         assert!(observer.last.as_ref().unwrap().iter().all(|&b|b==7));
         let first=g.take_at(&proof,Some(old_cut)).unwrap();
@@ -1250,12 +1349,44 @@ mod tests {
         bytes.resize(n,0xCC);
         live[4097]=21;
         bytes[4096..8192].copy_from_slice(&live[4096..8192]);
-        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs:vec![(4096,8192)],sparse:true}));
+        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs:vec![(4096,8192)],sparse:true,compact:false}));
         assert_eq!(Arc::as_ptr(&g.last_sent.front().unwrap().bytes),cache);
         assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
         let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(next.runs.is_empty());
         assert!(g.publish_dedup(next));
+    }
+
+    #[test]
+    fn compact_delta_preserves_cross_group_gaps_and_historical_versions(){
+        let n=DEDUP_MIN;
+        let span=s(100,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let old=vec![7u8;n];
+        let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&old);true}).unwrap();
+        assert!(g.publish_dedup(first));
+        let old_cut=Boundary::at(g.revision());
+        let mut live=old.clone();
+        let mut bytes=Vec::new();
+        let mut runs=Vec::new();
+        for page in [15usize,17,34,52,200]{
+            let at=page*4096;
+            live[at+17]=page as u8;
+            append_compact_page(&mut bytes,&mut runs,&old,at,&live[at..at+4096]).unwrap();
+        }
+        assert_eq!(runs,[(15*4096,35*4096),(52*4096,53*4096),(200*4096,201*4096)]);
+        assert_eq!(expand_compact_snapshot(&bytes,&old,&runs).unwrap(),live);
+        let ticket=g.dedup_ticket(span).unwrap();
+        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs,sparse:true,compact:true}));
+        let earlier=g.take_at(&proof,Some(old_cut)).unwrap();
+        assert_eq!(earlier.writes[0].cpu_bytes().unwrap(),old.as_slice());
+        let delta=g.take(&proof).unwrap();
+        for w in delta.writes{
+            assert_eq!(w.cpu_bytes().unwrap(),&live[w.offset..w.offset+w.len()]);
+        }
+        assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live.as_slice());
     }
 
     #[test]
