@@ -250,6 +250,8 @@ pub(crate) struct Module {
     /// Loads from immutable runtime tables (e.g. `records` metadata) that are
     /// pure for the whole run of the shader.
     pure_loads: std::collections::HashSet<u32>,
+    // Explicit mip-gather dimensions; eligible only for same-block reuse.
+    gather_dimensions: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -422,6 +424,12 @@ impl Module {
     pub fn mark_pure(&mut self, v: V) {
         if let V::Inst(i) = v {
             self.pure_loads.insert(i);
+        }
+    }
+
+    pub fn mark_gather_dimensions(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.gather_dimensions.insert(i);
         }
     }
 
