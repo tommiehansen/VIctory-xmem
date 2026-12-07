@@ -53,7 +53,7 @@ struct Creation {
     allocates: bool,
     initial_data: bool,
     ring: bool,
-    streamed:Option<Version>,
+    streamed:Option<(Version,Span)>,
 }
 
 #[derive(Clone, Copy)]
@@ -110,11 +110,11 @@ unsafe fn resource_at(object: usize) -> Resource {
 }
 
 fn created(registry: &mut Registry, object: usize, resource: Resource, before: Creation,aliased:bool) {
-    if let Some(version)=before.streamed{
+    if let Some((version,span))=before.streamed{
         // The creation replacement prepared the piece before making the
         // resource/view. The wrapper must not allocate a second lifetime.
-        assert!(!aliased && version.object==object && registry.current(version)
-            && Span::new(resource.memory,resource.len)==Some(version.span),"streamed creation identity changed");
+        assert!(!aliased && registry.version(object)==Some(version) && registry.current(version)
+            && registry.object_span(object)==Some(span) && Span::new(resource.memory,resource.len)==Some(span),"streamed creation identity changed");
         return;
     }
     if let Some(span) = Span::new(resource.memory, resource.len) {
@@ -132,7 +132,7 @@ pub unsafe fn create(object: usize, init: usize, done: Option<bool>) {
     if !active() || object == 0 { return; }
     match done {
         None => {
-            with_registry(|r| r.invalidate_object(object));
+            with_registry(|r| r.release(object));
             // SAFETY: the engine's initial-data record is live.
             let (allocates, initial_data) = if init == 0 { (true, false) }
                 else { unsafe { (load::<u64>(init + 0x10) == 0, load::<u64>(init) != 0) } };
@@ -404,11 +404,30 @@ pub unsafe fn prepare_streamed_piece(object:usize,at:usize,len:usize,bind:u16)->
     let version=version?;
     let result=unsafe{make_uploaded_piece(object)};
     if result.is_some(){
-        CREATING.with(|stack|stack.borrow_mut().last_mut().expect("creation wrapper").streamed=Some(version));
+        CREATING.with(|stack|stack.borrow_mut().last_mut().expect("creation wrapper").streamed=Some((version,span)));
     }else{
         with_registry(|r|{if r.current(version){r.release(object);}});
     }
     result
+}
+
+#[cfg(windows)]
+pub fn piece_alias_source(object:usize,len:usize)->Option<u64>{
+    if !pieces_open(){return None;}
+    read_registry(|r|r.piece_alias_source(object,len)).flatten()
+}
+
+/// The alias's creation is owned by the shared CREATE wrapper. The
+/// synthetic init address names the same native placement and lifetime.
+#[cfg(windows)]
+pub fn prepare_piece_alias(object:usize,address:u64,len:usize)->Option<usize>{
+    if !pieces_open(){return None;}
+    if !CREATING.with(|s|s.borrow().last().is_some_and(|c|c.object==object && !c.ring && c.streamed.is_none())){return None;}
+    let mut attached=None;
+    with_registry(|r|attached=r.attach_piece_alias(object,address,len));
+    let (version,span)=attached?;
+    CREATING.with(|s|s.borrow_mut().last_mut().expect("alias creation").streamed=Some((version,span)));
+    Some(span.start())
 }
 
 #[cfg(windows)]

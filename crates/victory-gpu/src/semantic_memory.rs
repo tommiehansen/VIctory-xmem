@@ -68,6 +68,13 @@ struct Allocation {
     // Eligibility is lost permanently for this lifetime on ambiguous events.
     eligible: bool,
     open_writes: usize,
+    owners:usize,
+}
+
+#[derive(Clone,Copy,Debug)]
+struct ObjectRef{
+    key:(usize,u64),
+    span:Span,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,8 +90,8 @@ struct WriteWindow {
 pub struct Registry {
     // All overlapping live objects remain represented. This is the only
     // ownership state; by_object is an index, not a second registry.
-    allocations: BTreeMap<(usize, usize), Allocation>,
-    by_object: BTreeMap<usize, usize>,
+    allocations: BTreeMap<(usize, u64), Allocation>,
+    by_object: BTreeMap<usize, ObjectRef>,
     locks: BTreeMap<usize, WriteWindow>,
     lock_tracking_lost:bool,
     max_len: usize,
@@ -104,8 +111,12 @@ impl Registry {
         self.next_generation
     }
 
-    fn key(&self, object: usize) -> Option<(usize, usize)> {
-        self.by_object.get(&object).map(|&start| (start, object))
+    fn key(&self, object: usize) -> Option<(usize, u64)> {
+        self.by_object.get(&object).map(|r|r.key)
+    }
+
+    pub(crate) fn object_span(&self,object:usize)->Option<Span>{
+        Some(self.by_object.get(&object)?.span)
     }
 
     pub fn version(&self, object: usize) -> Option<Version> {
@@ -115,16 +126,16 @@ impl Registry {
     // Adapt Mandy's ordered overlap search. Overlapping aliases are kept,
     // so the maximum live allocation length bounds the backward search.
     // This runs on lifecycle events, never as a refresh-discovery pass.
-    fn overlapping(&self, span: Span) -> Vec<(usize, usize)> {
+    fn overlapping(&self, span: Span) -> Vec<(usize, u64)> {
         let low = span.start.saturating_sub(self.max_len);
         self.allocations.range((low, 0)..(span.end, 0))
             .filter(|(_, a)| a.version.span.overlaps(span))
             .map(|(&key, _)| key).collect()
     }
 
-    fn make_legacy(&mut self, key: (usize, usize)) {
+    fn make_legacy(&mut self, key: (usize, u64)) {
         #[cfg(windows)]
-        if let Some(book)=self.pieces.as_mut(){book.revoke_object(key.1);}
+        if let Some(book)=self.pieces.as_mut(){book.revoke_lifetime(key.1);}
         let generation = self.next();
         if let Some(a) = self.allocations.get_mut(&key) {
             a.eligible = false;
@@ -191,7 +202,7 @@ impl Registry {
     /// contract before setting eligible. Unknown/borrowed/GPU-write classes
     /// stay Legacy. An alias permanently invalidates both current lifetimes.
     pub(crate) fn can_admit_streamed(&self,object:usize,span:Span)->bool{
-        object!=0 && !self.lock_tracking_lost && self.overlapping(span).iter().all(|key|key.1==object)
+        object!=0 && !self.lock_tracking_lost && self.overlapping(span).iter().all(|key|Some(*key)==self.key(object))
             && !self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span)))
     }
 
@@ -210,10 +221,11 @@ impl Registry {
             else { Ownership::CpuMutable };
         let version = Version { object, span, lifetime, generation: lifetime, owner };
         self.max_len = self.max_len.max(span.end - span.start);
-        self.allocations.insert((span.start, object), Allocation {
-            version, eligible, open_writes: 0,
+        let key=(span.start,lifetime);
+        self.allocations.insert(key, Allocation {
+            version, eligible, open_writes: 0, owners:1,
         });
-        self.by_object.insert(object, span.start);
+        self.by_object.insert(object,ObjectRef{key,span});
         Some(version)
     }
 
@@ -233,19 +245,42 @@ impl Registry {
         for key in self.overlapping(span) { self.make_legacy(key); }
     }
 
+    /// One proved native alias shares the original allocation lifetime.
+    /// Ordinary overlapping CPU objects still go through allocate(), which
+    /// invalidates both groups. An alias is never a second generation.
+    #[cfg(any(windows,test))]
+    pub(crate) fn attach_alias_owner(&mut self,object:usize,version:Version,span:Span)->bool{
+        if object==0 || self.lock_tracking_lost || self.by_object.contains_key(&object) ||
+            !self.current(version) || !version.span.contains(span) ||
+            !matches!(version.owner,Ownership::Immutable|Ownership::GpuMutable) ||
+            self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span))){return false;}
+        let key=(version.span.start,version.lifetime);
+        let a=self.allocations.get_mut(&key).expect("current lifetime");
+        if !a.eligible || a.open_writes!=0{return false;}
+        let Some(owners)=a.owners.checked_add(1)else{return false;};
+        a.owners=owners;
+        self.by_object.insert(object,ObjectRef{key,span});
+        true
+    }
+
     pub fn release(&mut self, object: usize) {
-        #[cfg(windows)]
-        if let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
-        if let Some(start) = self.by_object.remove(&object) {
-            if let Some(a)=self.allocations.remove(&(start, object)) {
-                // Buffer object lifetime is not the lifetime of the fed
-                // graphics heap reservation. Its bytes remain in the one
-                // persistent replica; real remap/free events revoke it.
-                if !self.graphics.covered(a.version.span){self.graphics.invalidate(a.version.span);}
-            }
-            // Keep unresolved lock records until their actual close. An old
-            // close must never match a fresh object at the same address.
+        let Some(owner)=self.by_object.remove(&object)else{return;};
+        let key=owner.key;
+        let a=self.allocations.get_mut(&key).expect("indexed allocation");
+        assert!(a.owners>0);
+        a.owners-=1;
+        if a.owners!=0{
+            // A released alias cannot complete an outstanding write.
+            if self.locks.values().any(|w|w.object==object){self.make_legacy(key);}
+            return;
         }
+        #[cfg(windows)]
+        if let Some(book)=self.pieces.as_mut(){book.revoke_lifetime(key.1);}
+        let a=self.allocations.remove(&key).expect("last owner");
+        // Buffer object lifetime is not the lifetime of the fed graphics
+        // reservation. Real remap/free events revoke the persistent replica.
+        if !self.graphics.covered(a.version.span){self.graphics.invalidate(a.version.span);}
+        // Keep unresolved lock records until their actual close.
     }
 
     /// A reused live lock record cannot identify which close belongs to
@@ -298,7 +333,7 @@ impl Registry {
         let preserve=self.pieces.as_ref().is_some_and(|book|book.existing_default(a.version).is_some());
         #[cfg(not(windows))]
         let preserve=false;
-        let exact=if preserve{a.version.span.contains(span)}else{a.version.span==span};
+        let exact=if preserve{self.object_span(object).is_some_and(|own|own.contains(span))}else{a.version.span==span};
         if !a.eligible || mode!=2 || !exact
             || a.open_writes!=0 || self.overlapping(span).as_slice()!=[key] {
             self.invalidate(span);
@@ -306,7 +341,7 @@ impl Registry {
             return;
         }
         #[cfg(windows)]
-        if !preserve && let Some(book)=self.pieces.as_mut(){book.revoke_object(object);}
+        if !preserve && let Some(book)=self.pieces.as_mut(){book.revoke_lifetime(a.version.lifetime);}
         // A known DEFAULT placement stays reserved, but its old version
         // cannot be looked up while the title's CPU write is open.
         let prior_owner=a.version.owner;
@@ -372,11 +407,12 @@ impl Registry {
     #[cfg(windows)]
     pub(crate) fn close_piece_lock(&mut self,lock:usize,old:Version,span:Span,
         arena:Option<crate::host::send::EventStaging>)->Option<bool>{
-        let (current,range,needs)=self.piece_unlock_plan(lock,old.object,Some(span),2)?;
+        let object=self.locks.get(&lock)?.object;
+        let (current,range,needs)=self.piece_unlock_plan(lock,object,Some(span),2)?;
         if current!=old || range!=span{return None;}
         if needs && arena.is_none(){return Some(false);}
-        self.lock_close_fields(lock,old.object,Some(span),2);
-        let next=self.version(old.object)?;
+        self.lock_close_fields(lock,object,Some(span),2);
+        let next=self.version(object)?;
         if next.owner!=old.owner || next.lifetime!=old.lifetime{return None;}
         if !self.pieces.as_mut()?.queue_fill(old,next,span,arena){return None;}
         Some(true)
@@ -422,10 +458,29 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn piece_alias_source(&self,object:usize,len:usize)->Option<u64>{
+        let v=self.version(object)?;
+        let own=self.object_span(object)?;
+        let span=Span::new(own.start,len)?;
+        if !own.contains(span){return None;}
+        let address=self.pieces.as_ref()?.existing_default(v)?;
+        address.checked_add((span.start-v.span.start) as u64)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn attach_piece_alias(&mut self,object:usize,address:u64,len:usize)->Option<(Version,Span)>{
+        let book=self.pieces.as_ref()?;
+        let version=book.writer_version(self,address,len)?;
+        let view=book.view(self,address,len)?;
+        let span=Span::new(view.system,len)?;
+        self.attach_alias_owner(object,version,span).then_some((version,span))
+    }
+
+    #[cfg(windows)]
     pub(crate) fn declare_piece_writer(&mut self,address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
         let old=self.pieces.as_ref()?.writer_version(self,address,len)?;
         if old.owner==Ownership::GpuMutable{return self.piece_view(address,len);}
-        let key=self.key(old.object)?;
+        let key=(old.span.start,old.lifetime);
         if self.allocations[&key].open_writes!=0{return None;}
         let next=Version{owner:Ownership::GpuMutable,generation:self.next(),..old};
         if !self.pieces.as_mut()?.declare_writer(old,next){return None;}
@@ -469,7 +524,7 @@ impl Registry {
     #[cfg(windows)]
     pub(crate) fn queue_piece_fill(&mut self,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
         if !self.current(old) || !matches!(old.owner,Ownership::Immutable|Ownership::GpuMutable){return false;}
-        let Some(key)=self.key(old.object)else{return false;};
+        let key=(old.span.start,old.lifetime);
         if self.allocations[&key].open_writes!=0{return false;}
         let next=Version{generation:self.next(),..old};
         let Some(book)=self.pieces.as_mut()else{return false;};
@@ -502,7 +557,7 @@ impl Registry {
     /// Validate exact identity, ownership and current generation. A snapshot
     /// is not permission to skip synchronization without submission ordering.
     pub fn current(&self, version: Version) -> bool {
-        self.version(version.object) == Some(version)
+        self.allocations.get(&(version.span.start,version.lifetime)).is_some_and(|a|a.version==version)
     }
 }
 
@@ -810,4 +865,40 @@ fn graphics_heap_survives_object_release_but_not_reservation_release(){
     registry.free_memory(heap.start(),heap.len());
     assert!(!registry.graphics.current(&proof));
     assert!(!registry.current(new));
+}
+
+#[cfg(test)]
+mod explicit_alias_tests{
+    use super::*;
+    #[test]
+    fn exact_alias_survives_original_release_and_pointer_reuse(){
+        let mut r=Registry::default();
+        let whole=Span::new(0x10000,4096).unwrap();
+        let sub=Span::new(0x10100,512).unwrap();
+        let old=r.allocate(1,whole,true,true).unwrap();
+        assert!(r.attach_alias_owner(2,old,sub));
+        assert_eq!(r.object_span(2),Some(sub));
+        assert!(!r.attach_alias_owner(3,old,Span::new(0x10fff,2).unwrap()));
+        r.release(1);
+        assert!(r.current(old));
+        assert_eq!(r.version(2),Some(old));
+        let fresh=r.allocate(1,Span::new(0x20000,4096).unwrap(),true,true).unwrap();
+        assert!(r.current(old)&&r.current(fresh));
+        r.release(2);
+        assert!(!r.current(old)&&r.current(fresh));
+    }
+    #[test]
+    fn unknown_overlap_revokes_the_whole_alias_group(){
+        let mut r=Registry::default();
+        let whole=Span::new(0x10000,4096).unwrap();
+        let old=r.allocate(1,whole,true,true).unwrap();
+        assert!(r.attach_alias_owner(2,old,Span::new(0x10100,256).unwrap()));
+        let other=r.allocate(3,Span::new(0x10400,256).unwrap(),true,true).unwrap();
+        assert_eq!(other.owner,Ownership::Legacy);
+        assert_eq!(r.version(1).unwrap().owner,Ownership::Legacy);
+        assert_eq!(r.version(2),r.version(1));
+        assert!(!r.current(old));
+        r.release(1);r.release(2);
+        assert!(r.version(3).is_some());
+    }
 }

@@ -117,7 +117,7 @@ pub(crate) struct Book {
     capacities:BTreeMap<u32,u32>,
     live:BTreeMap<u64,Placement>,
     // placement index only: the registry remains the generation authority.
-    objects:BTreeMap<usize,BTreeSet<u64>>,
+    objects:BTreeMap<u64,BTreeSet<u64>>,
     resting:Vec<(Arc<Piece>,u64)>,
     reader_epoch:u64,
     readers:BTreeMap<u64,Arc<DirectoryReader>>,
@@ -179,7 +179,7 @@ impl Book {
         // retired or already released lease can never alter this book.
         let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false});
         assert!(prior.is_none(),"piece allocator reused live units");
-        assert!(self.objects.entry(version.object).or_default().insert(address));
+        assert!(self.objects.entry(version.lifetime).or_default().insert(address));
         Some(piece)
     }
 
@@ -209,10 +209,10 @@ impl Book {
         let Some(entry)=self.live.get(&piece.address) else{return false;};
         if !Arc::ptr_eq(&entry.piece,&piece) {return false;}
         self.live.remove(&piece.address);
-        let object=piece.version.object;
-        let addresses=self.objects.get_mut(&object).expect("indexed placement");
+        let lifetime=piece.version.lifetime;
+        let addresses=self.objects.get_mut(&lifetime).expect("indexed placement");
         assert!(addresses.remove(&piece.address));
-        if addresses.is_empty(){self.objects.remove(&object);}
+        if addresses.is_empty(){self.objects.remove(&lifetime);}
         let epoch=self.retire_epoch();
         self.resting.push((piece,epoch));
         true
@@ -220,8 +220,8 @@ impl Book {
 
     // Revoke lookup immediately at a registry mutation; queued consumers
     // retain the exact prior placement until their actual fence completes.
-    fn revoke_object(&mut self,object:usize)->usize {
-        let Some(addresses)=self.objects.remove(&object) else{return 0;};
+    fn revoke_lifetime(&mut self,lifetime:u64)->usize {
+        let Some(addresses)=self.objects.remove(&lifetime) else{return 0;};
         let count=addresses.len();
         let epoch=self.retire_epoch();
         for address in addresses {
@@ -484,14 +484,14 @@ pub(crate) mod native {
         }
 
         pub(crate) fn existing_default(&self,version:Version)->Option<u64>{
-            self.book.objects.get(&version.object)?.iter().find_map(|address|{
+            self.book.objects.get(&version.lifetime)?.iter().find_map(|address|{
                 let p=self.book.live.get(address)?;
                 (p.published && p.version==version && self.slots[&p.piece.slot].mapped.is_none()).then_some(*address)
             })
         }
 
         pub(crate) fn prior_default(&self,current:Version)->Option<Version>{
-            self.book.objects.get(&current.object)?.iter().find_map(|address|{
+            self.book.objects.get(&current.lifetime)?.iter().find_map(|address|{
                 let p=self.book.live.get(address)?;
                 (p.published && p.version.lifetime==current.lifetime && p.version.span==current.span
                     && self.slots[&p.piece.slot].mapped.is_none()).then_some(p.version)
@@ -569,7 +569,7 @@ pub(crate) mod native {
         /// fault handler is installed and the Registry version is live.
         pub(crate) unsafe fn make_mapped(&mut self,host:&Host,registry:&Registry,version:Version)->Option<Arc<Piece>> {
             if version.owner!=Ownership::Immutable || !registry.current(version){return None;}
-            if let Some(addresses)=self.book.objects.get(&version.object) {
+            if let Some(addresses)=self.book.objects.get(&version.lifetime) {
                 for address in addresses {
                     let placement=&self.book.live[address];
                     if placement.published && placement.version==version
@@ -634,7 +634,7 @@ pub(crate) mod native {
             self.book.release(piece)
         }
 
-        pub(crate) fn revoke_object(&mut self,object:usize)->usize {self.book.revoke_object(object)}
+        pub(crate) fn revoke_lifetime(&mut self,lifetime:u64)->usize {self.book.revoke_lifetime(lifetime)}
         pub(crate) fn holds(&self,address:u64,len:usize)->bool {self.book.holds(address,len)}
         pub(crate) fn overlaps(&self,address:u64,len:usize)->bool {self.book.overlaps(address,len)}
         pub(crate) fn tail(&self,registry:&Registry,address:u64)->Option<View>{
@@ -919,7 +919,7 @@ mod tests {
         let p=b.reserve(&r,a).unwrap();let q=b.reserve(&r,a).unwrap();let other=b.reserve(&r,z).unwrap();
         assert!(b.publish(&r,&p));assert!(b.publish(&r,&q));assert!(b.publish(&r,&other));
         assert!(p.submitted(5));let address=p.address;
-        assert_eq!(b.revoke_object(1),2);assert_eq!(b.revoke_object(1),0);
+        assert_eq!(b.revoke_lifetime(a.lifetime),2);assert_eq!(b.revoke_lifetime(a.lifetime),0);
         assert!(b.lookup(&r,address,1).is_none());assert!(b.lookup(&r,other.address,1).is_some());
         assert!(b.holds(address,1));assert_eq!(b.settle(5),0);
         drop(p);drop(q);assert_eq!(b.settle(4),1);assert_eq!(b.settle(5),1);
