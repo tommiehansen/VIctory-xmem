@@ -4201,12 +4201,12 @@ impl Host {
 
     #[cfg(test)]
     fn card_before_events(&self,events:Option<send::EventUpload>,allow_inline:bool)->Option<CardPlan>{
-        self.card_before_events_after(events,allow_inline,None)
+        self.card_before_events_after(events,allow_inline,None,false)
     }
 
     /// The caller holds the submission lock. Native copy-only events can
     /// use the reference copy lane; mixed legacy/scatter plans stay direct.
-    fn card_before_events_after(&self, events: Option<send::EventUpload>, allow_inline: bool, prior:Option<u64>) -> Option<CardPlan> {
+    fn card_before_events_after(&self, events: Option<send::EventUpload>, allow_inline: bool, prior:Option<u64>,synchronous:bool) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
@@ -4223,14 +4223,15 @@ impl Host {
         // The copy lane has its own allocator pool and GPU-GPU fence edges.
         #[cfg(test)]
         let prior=prior.filter(|_|DR15_COPY_QUEUE.get());
-        // A separate COPY queue adds an execute, signal and GPU wait for
-        // even one 64-byte update. Use the existing direct inline prelude
-        // for bounded small heap-only uploads when the consumer permits
-        // it. Larger transfers and Pieces retain the reference COPY lane.
-        let small_inline=allow_inline && dirty.is_empty() && piece_uploads.is_empty()
-            && events.as_ref().is_some_and(|u|u.copy_only() && small_event_inline(u.counts().0));
+        // Synchronous submissions have already settled preceding flights.
+        // A separate COPY queue cannot overlap their producer with a
+        // preceding consumer, so avoid its extra execute/signal/wait even
+        // for dense writes. Asynchronous large updates retain the COPY
+        // lane; small inline-safe events avoid its fixed overhead.
+        let direct_inline=allow_inline && dirty.is_empty() && piece_uploads.is_empty()
+            && events.as_ref().is_some_and(|u|u.copy_only() && event_inline(synchronous,u.counts().0));
         let mut extra_copy=None;
-        if !small_inline && (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
+        if !direct_inline && (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
             if let Some(prior)=prior {
                 if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
                     let upload=events.as_ref();
@@ -4961,7 +4962,7 @@ impl Host {
         // A single native-only body with no part boundary can consume its
         // copy prelude in the same queue call; no extra fence or list lifetime.
         let allow_inline = skip_empty_prep && lists.len()==1 && parts.is_empty();
-        let card=self.card_before_events_after(if semantic {semantic_feed::prepare(self)}else{None},allow_inline,Some(*submitted));
+        let card=self.card_before_events_after(if semantic {semantic_feed::prepare(self)}else{None},allow_inline,Some(*submitted),!late);
         if let Some(plan)=card.as_ref().filter(|p|p.inline) {
             let upload=plan.list.1.cast::<ID3D12CommandList>()
                 .unwrap_or_else(|e|fail(format_args!("semantic inline prelude cast failed: {e}")));
@@ -7052,17 +7053,20 @@ impl HostList {
     }
 }
 
-fn small_event_inline(bytes:u64)->bool{bytes!=0 && bytes<=16<<10}
+fn event_inline(synchronous:bool,bytes:u64)->bool{bytes!=0 && (synchronous || bytes<=16<<10)}
 
 #[cfg(test)]
 #[test]
 fn dr15_small_event_queue_cutoff(){
-    assert!(!small_event_inline(0));
-    assert!(small_event_inline(64));
-    assert!(small_event_inline(1024));
-    assert!(small_event_inline(16<<10));
-    assert!(!small_event_inline((16<<10)+1));
-    assert!(!small_event_inline(128<<10));
+    assert!(!event_inline(false,0));
+    assert!(!event_inline(true,0));
+    assert!(event_inline(false,64));
+    assert!(event_inline(false,1024));
+    assert!(event_inline(false,16<<10));
+    assert!(!event_inline(false,(16<<10)+1));
+    assert!(!event_inline(false,128<<10));
+    assert!(event_inline(true,128<<10));
+    assert!(event_inline(true,64<<20));
 }
 
 #[cfg(test)]

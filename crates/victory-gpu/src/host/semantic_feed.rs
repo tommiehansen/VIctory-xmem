@@ -497,8 +497,11 @@ fn dr15_submission_replay_exact() {
         let gpu_interval_us=super::SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
-        let inline=semantic && bytes>0 && !separate && (!copy_queue || super::small_event_inline(bytes));
-        let lane=semantic && bytes>0 && copy_queue && !super::small_event_inline(bytes);
+        // This replay executes synchronously. All inline-safe native heap
+        // updates use the real direct prelude. The async replay below
+        // independently requires the large-update COPY lane per flight.
+        let inline=semantic && bytes>0 && !separate && (!copy_queue || super::event_inline(true,bytes));
+        let lane=semantic && bytes>0 && copy_queue && !super::event_inline(true,bytes);
         assert_eq!(super::DR15_INLINE_UPLOADS.swap(0,Ordering::Relaxed),u64::from(inline),
             "small direct prelude or historical inline control must actually execute");
         assert_eq!(super::DR15_COPY_UPLOADS.swap(0,Ordering::Relaxed),u64::from(lane),
