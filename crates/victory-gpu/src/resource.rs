@@ -5146,6 +5146,92 @@ mod tests {
         }
     }
 
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore="large actual release descriptor sweep and concurrent publishers"]
+    fn pr_buffer_sweep_release_paired(){
+        let _host=crate::host::host().expect("WARP host");
+        let null=std::ptr::null();
+        const N:u32=4096;
+        let mut buffers=[null;2];
+        for b in &mut buffers{
+            assert_eq!(create_committed(null,&PROPERTIES,0,&buffer(u64::from(N)*64),
+                0,null.cast(),&RESOURCE_IIDS[0],b),S_OK);
+        }
+        let base=buffers.map(|b|buffer_bytes(b).unwrap().0 as u64);
+        let heaps=[();2].map(|_|crate::descriptor::canon_heap(N).expect("heap"));
+        let put=|heap:&crate::descriptor::Heap,slot:u32,resource:This|{
+            let desc=[39,1,5768,0,slot*16,0,16,0,1,0];
+            crate::descriptor::create_srv(null,resource,&desc,heap.handle(slot).unwrap());
+        };
+        for heap in heaps {heap.host().expect("host heap");}
+        for mode in ["cold","idle","sparse","overlap","disjoint","dense"]{
+            let measure=|candidate:bool|{
+                let heap=heaps[usize::from(candidate)];
+                for slot in 0..N{put(heap,slot,buffers[0]);}
+                crate::draw::test_buffer_sweep(heap,!candidate,true);
+                let changed=|slot:u32|match mode{
+                    "sparse"=>slot%128==0,
+                    "overlap"=>slot%16==0,
+                    "disjoint"=>slot%16==1,
+                    "dense"=>true,
+                    _=>false,
+                };
+                for slot in 0..N{if changed(slot){put(heap,slot,buffers[1]);}}
+                let (spans,visits,elapsed)=crate::draw::test_buffer_sweep(heap,!candidate,mode=="cold");
+                let mut expected=Vec::new();
+                for side in 0..2{
+                    let mut slots=(0..N).filter(|&s|usize::from(changed(s))==side);
+                    if let Some(first)=slots.next(){
+                        let last=slots.last().unwrap_or(first);
+                        expected.push((base[side]+u64::from(first)*64,base[side]+u64::from(last+1)*64));
+                    }
+                }
+                expected.sort_unstable();
+                assert_eq!(spans,expected,"{mode}");
+                let writes=(0..N).filter(|&s|changed(s)).count();
+                let overlap=(0..N).filter(|&s|changed(s)&&s%16==0).count();
+                let count=if mode=="cold"{N as usize}else{N as usize/16+writes-if candidate{overlap}else{0}};
+                assert_eq!(visits,count,"{mode}");
+                (elapsed,visits)
+            };
+            let _=(measure(false),measure(true));
+            for pair in 0..16{
+                let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+                println!("PR_SWEEP_RELEASE mode={mode} pair={pair} baseline_ns={} candidate_ns={} base_visits={} candidate_visits={}",b.0,c.0,b.1,c.1);
+            }
+        }
+        // Concurrent publishers and real sweep share the original host heap.
+        // Final full pass is the exact authoritative oracle after all writers finish.
+        for candidate in [false,true]{
+            let heap=heaps[usize::from(candidate)];
+            for slot in 0..N{put(heap,slot,buffers[0]);}
+            crate::draw::test_buffer_sweep(heap,!candidate,true);
+            let addr=std::ptr::from_ref(heap) as usize;
+            let ids=buffers.map(|b|b as usize);
+            std::thread::scope(|scope|{
+                for worker in 0..4{
+                    scope.spawn(move||{
+                        let heap=unsafe{&*(addr as *const crate::descriptor::Heap)};
+                        for slot in (worker..N).step_by(4){
+                            let desc=[39,1,5768,0,slot*16,0,16,0,1,0];
+                            crate::descriptor::create_srv(std::ptr::null(),ids[(slot%2) as usize] as This,&desc,heap.handle(slot).unwrap());
+                        }
+                    });
+                }
+                for _ in 0..4{let _=crate::draw::test_buffer_sweep(heap,!candidate,false);}
+            });
+            let (spans,visits,_)=crate::draw::test_buffer_sweep(heap,!candidate,true);
+            let mut expected=vec![(base[0],base[0]+u64::from(N-1)*64),
+                (base[1]+64,base[1]+u64::from(N)*64)];
+            expected.sort_unstable();
+            assert_eq!(spans,expected);
+            assert_eq!(visits,N as usize);
+            println!("PR_SWEEP_CONCURRENT candidate={candidate} final_slots={N} ranges=2");
+        }
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin
