@@ -30,6 +30,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_CBV_ROW_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static TEST_CBV_ROW_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -10331,8 +10337,18 @@ impl<'a> Lower<'a> {
         if let Some(x) = extra {
             addr = self.s.m.bin(c, Bin::Add, addr, x);
         }
+        let mut row_residue = None;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
+            let fast = true;
+            #[cfg(all(test, windows))]
+            let fast = TEST_CBV_ROW_REUSE.get();
+            if fast && count > 1 && extra.is_none() {
+                let (bits, low) = self.s.m.low_bits_of(so, 8);
+                if bits >= 4 {
+                    row_residue = Some(low.wrapping_add(*offset as u32) & 15);
+                }
+            }
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
@@ -10507,6 +10523,28 @@ impl<'a> Lower<'a> {
                                 59,
                                 &[h, ri],
                             );
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    self.s.m.extract(c, row, (byte >> 2) & 3)
+                }
+                None if row_residue.is_some() => {
+                    let byte = row_residue.unwrap() + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => {
+                            #[cfg(all(test, windows))]
+                            TEST_CBV_ROW_HITS.set(TEST_CBV_ROW_HITS.get() + 1);
+                            r
+                        }
+                        None => {
+                            // Use the actual wrapping byte address for each new row.
+                            let off = self.s.m.i32(4 * k);
+                            let a = self.s.m.bin(c, Bin::Add, addr, off);
+                            let four = self.s.m.i32(4);
+                            let ri = self.s.m.bin(c, Bin::LShr, a, four);
+                            let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly,
+                                self.s.t.cbuf_ret, 59, &[h, ri]);
                             rows.insert(byte >> 4, r);
                             r
                         }
