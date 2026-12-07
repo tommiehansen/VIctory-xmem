@@ -4854,35 +4854,14 @@ impl Host {
         }
         // The event only wakes the CPU; the fence is the ownership proof.
         // Reuse the completion query already needed for pooled preludes.
-        let mut completed=unsafe{self.fence.GetCompletedValue()};
+        let completed=unsafe{self.fence.GetCompletedValue()};
         #[cfg(test)]
         let legacy=dr20_fence_oracle::legacy_timing();
         #[cfg(not(test))]
         let legacy=false;
-        if !legacy && completed<*submitted {
-            working(false);
-            #[cfg(test)]
-            dr20_fence_oracle::release_test_gate();
-            loop {
-                if unsafe{self.device.GetDeviceRemovedReason()}.is_err() {
-                    fail(format_args!("device removed before synchronous fence {}",*submitted));
-                }
-                completed=unsafe{self.fence.GetCompletedValue()};
-                if completed>=*submitted {break;}
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            working(true);
-        }
-        // A genuine completed fence proves this submission is done.
-        // MAX is the D3D12 device-removal sentinel, never completion.
-        // Keep the existing device-status query at its original point
-        // on the successful path; do not make a second driver query here.
-        if !legacy && completed==u64::MAX {
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),self.removal_data(runs),last_notes(runs)
-            ));
-        }
+        let completed=if !legacy && !valid_completion(completed,*submitted) {
+            self.recover_sync_completion(completed,*submitted,runs)
+        } else {completed};
         #[cfg(test)]
         dr20_fence_oracle::before_retirement(self,*submitted);
         let _ = &firsts;
@@ -10529,6 +10508,44 @@ fn long_frame() {
     }
 }
 
+// The interval [target, MAX) is precisely the set of valid
+// completed fence values. Unsigned subtraction folds its two bounds
+// into one comparison; the removal sentinel is excluded even at zero.
+#[inline]
+fn valid_completion(completed:u64,target:u64)->bool {
+    completed.wrapping_sub(target)<u64::MAX-target
+}
+
+impl Host {
+    #[cold]
+    #[inline(never)]
+    fn recover_sync_completion(&self,mut completed:u64,target:u64,runs:&[&HostList])->u64 {
+        // The slow path is only reached for a genuine incomplete or
+        // removed fence, not on normal completed submissions.
+        if completed!=u64::MAX {
+            working(false);
+            #[cfg(test)]
+            dr20_fence_oracle::release_test_gate();
+            loop {
+                if unsafe{self.device.GetDeviceRemovedReason()}.is_err() {
+                    fail(format_args!("device removed before synchronous fence {target}"));
+                }
+                completed=unsafe{self.fence.GetCompletedValue()};
+                if completed>=target {break;}
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            working(true);
+        }
+        if completed==u64::MAX {
+            fail(format_args!(
+                "host GPU device removed after a submission of {} lists{}{}",
+                runs.len(),self.removal_data(runs),last_notes(runs)
+            ));
+        }
+        completed
+    }
+}
+
 #[cfg(test)]
 mod dr20_fence_oracle {
     use super::*;
@@ -10585,6 +10602,18 @@ mod dr20_fence_oracle {
     }
 
     #[test]
+    fn completion_interval_excludes_removed_sentinel() {
+        let cases=[0,1,2,127,128,u64::MAX-2,u64::MAX-1,u64::MAX];
+        for target in cases {
+            for completed in cases {
+                assert_eq!(valid_completion(completed,target),
+                    completed>=target && completed!=u64::MAX);
+            }
+        }
+        println!("DR20_FENCE_INTERVAL exact");
+    }
+
+    #[test]
     fn dr20_fence_normal_submission_elapsed() {
         use std::time::Instant;
         let host=host().expect("WARP host");
@@ -10606,6 +10635,7 @@ mod dr20_fence_oracle {
         let rtv=host.rtv(Some(&color),None);
         unsafe{clear.list.ClearRenderTargetView(rtv,&[0.25,0.5,0.75,1.0],None);}
         clear.close();
+        let mut failures=Vec::new();
         for (kind,list) in [("empty",&empty),("clear",&clear)] {
             let run=|legacy| {
                 LEGACY_TIMING.set(legacy);
@@ -10632,7 +10662,8 @@ mod dr20_fence_oracle {
             deltas.sort_by(f64::total_cmp);
             let median=(deltas[7]+deltas[8])/2.0;
             println!("DR20_FENCE_GATE kind={kind} paired_pct={median:+.6}");
-            assert!(median<=0.0,"positive normal-path median {median}");
+            if median>0.0 {failures.push((kind,median));}
         }
+        assert!(failures.is_empty(),"positive normal-path medians {failures:?}");
     }
 }
