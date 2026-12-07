@@ -2009,12 +2009,14 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_with_replication(list,p,compute,None)
+        self.bind_with_replication::<false>(list,p,compute,None)
     }
 
-    fn bind_with_replication(&mut self,list:&HostList,p:&HostPipeline,compute:bool,
+    // Compile the ordinary bind without any capture branches. Only the
+    // narrowly admitted canonical replication dispatch instantiates true.
+    fn bind_with_replication<const CAPTURE:bool>(&mut self,list:&HostList,p:&HostPipeline,compute:bool,
         mut replication:Option<&mut crate::semantic_replication::CanonicalBinding>)->bool {
-        if let Some(binding)=replication.as_deref_mut(){*binding=Default::default();}
+        if CAPTURE && let Some(binding)=replication.as_deref_mut(){*binding=Default::default();}
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2241,7 +2243,7 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                if let Some(binding)=replication.as_deref_mut(){
+                if CAPTURE && let Some(binding)=replication.as_deref_mut(){
                     binding.capture(&t.host,values);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
@@ -2368,7 +2370,8 @@ impl State {
                 }
             }
             if writes {
-                self.root_writes(list, t, compute,replication.as_deref_mut());
+                self.root_writes::<CAPTURE>(list,t,compute,
+                    if CAPTURE{replication.as_deref_mut()}else{None});
             }
         }
         // Depth textures it writes through unordered access: their colour
@@ -2431,7 +2434,7 @@ impl State {
         }
     }
 
-    fn root_writes(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool,
+    fn root_writes<const CAPTURE:bool>(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool,
         mut replication:Option<&mut crate::semantic_replication::CanonicalBinding>) {
         for u in t
             .used
@@ -2447,7 +2450,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, shadow.left(address), self.pipeline);
                 shadow.gpu_writes(list, address, shadow.left(address));
-                if u.slot==1 && shadow.in_place()
+                if CAPTURE && u.slot==1 && shadow.in_place()
                     && let Some(binding)=replication.as_deref_mut()
                     && binding.addresses.is_some_and(|a|a[1]==address) {
                     binding.destination_id=Some(shadow.id());
@@ -4487,8 +4490,8 @@ impl State {
         let canonical=eligible && victory_shader::emit::records()!=0;
         let mut binding=crate::semantic_replication::CanonicalBinding::default();
         let bound=if canonical {
-            self.bind_with_replication(list,p,true,Some(&mut binding))
-                && (!self.planes_due(list) || self.bind_with_replication(list,p,true,Some(&mut binding)))
+            self.bind_with_replication::<true>(list,p,true,Some(&mut binding))
+                && (!self.planes_due(list) || self.bind_with_replication::<true>(list,p,true,Some(&mut binding)))
         } else {
             self.bind(list,p,true) && (!self.planes_due(list) || self.bind(list,p,true))
         };
@@ -6793,6 +6796,7 @@ fn dr39_replication_state_exact() {
     let mut exact=0u64;
     let mut doubled_hits=0u32;
     let mut vector_hits=0u32;
+    let mut uncaptured=0u32;
     let vector=rep::vector_enabled();
     if vector{assert!(rep::vector_kernel(&host.device).is_some(),"vector PSO must compile before timing");}
     let doubling=rep::doubling_enabled();
@@ -6819,12 +6823,16 @@ fn dr39_replication_state_exact() {
         rep::STATE_TEST_ON.set(Some(on));rep::STATE_TEST_HITS.set(0);
         rep::STATE_TEST_DOUBLING_HITS.set(0);
         rep::STATE_TEST_VECTOR_HITS.set(0);
+        rep::STATE_TEST_CAPTURES.set(0);
         rep::STATE_TEST_REFUSAL.set("not attempted");
         let started=std::time::Instant::now();
         state.dispatch(&list,groups,1,1,0);
         assert_eq!(rep::STATE_TEST_HITS.get(),u32::from(expected_hit),
             "actual State activation: {}",rep::STATE_TEST_REFUSAL.get());
         let record=started.elapsed().as_secs_f64()*1e6;
+        assert_eq!(rep::STATE_TEST_CAPTURES.get()!=0,expected_hit,
+            "original/fallback must not capture canonical metadata");
+        uncaptured+=u32::from(rep::STATE_TEST_CAPTURES.get()==0);
         let actual_doubling=rep::STATE_TEST_DOUBLING_HITS.get();
         assert_eq!(actual_doubling,u32::from(doubling&&expected_hit),"actual enhanced copy activation");
         doubled_hits+=actual_doubling;
@@ -6909,7 +6917,9 @@ fn dr39_replication_state_exact() {
             assert_eq!(rep::STATE_TEST_VECTOR_HITS.get(),1);
             assert_eq!(state.host_pipeline,0);assert_eq!(state.host_roots[1],0);
             state.set_view(true,0,src+4096);
+            rep::STATE_TEST_CAPTURES.set(0);
             state.dispatch(&list,255,1,1,0);
+            assert_eq!(rep::STATE_TEST_CAPTURES.get(),0);
             assert_eq!(rep::STATE_TEST_HITS.get(),1);
             assert_eq!(rep::STATE_TEST_VECTOR_HITS.get(),1);
             assert_ne!(state.host_pipeline,0);assert_ne!(state.host_roots[1],0);
@@ -6942,6 +6952,8 @@ fn dr39_replication_state_exact() {
     crate::inplace::title_memory_section_gone(section);
     for a in [src,dst]{assert_ne!(unsafe{VirtualFree(a as *mut _,0,MEM_RELEASE)},0);}
     println!("DR39_REPL_STATE_EXACT words={exact}");
+    assert_eq!(uncaptured,137);
+    println!("DR44_CAPTURE_BYPASS_EXACT calls={uncaptured}");
     if vector{
         assert_eq!(vector_hits,82);
         println!("DR44_REPL_VECTOR_EXACT hits={vector_hits} words={exact}");
