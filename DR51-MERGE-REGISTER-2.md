@@ -41,7 +41,7 @@ All author-owned open upstream PRs, base `a174cc1428e91980f7753230343dc8c157fcdc
 |751|Ready|C|pipeline|4539dc6edf03ae89af6dd4f66eb8e95f9939dbc4|
 |752|Ready|C|shader|fc79de71edda193e583f8d33fd9cbedfd9b0dd16|
 |753|Ready|C|descriptor-ABI|77c1ceb4ca2632bea9c40793f0f640b0ef9ae5d1|
-|754|Ready|C|pipeline|eb6975f1218ada2cccd329e4eb231eb8de8707e6|
+|754|Ready|M|pipeline|bf6003a38f5f8be7a9841f1ccfc19deb6ee25113|
 |755|Draft|C|queue-lifetime|1900b9ad3f0355ea70734a825a0b4cb78fbdf606|
 |756|Ready|C|HWRT|9edf6b104b5a13386aa91f3123bf7e25d6cc5644|
 |758|Ready|C|shader|0a5fc28ff677c5676619fe5f1abb200fae932586|
