@@ -1,0 +1,12 @@
+name: Dev2 DR37 normalized roundtrip census
+on:
+  push:
+    branches: [dev2/dr37-normalized-roundtrip-census-20261207]
+  workflow_dispatch:
+jobs:
+  census:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --example normalized_census
