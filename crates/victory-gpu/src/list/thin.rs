@@ -544,6 +544,26 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const GUEST_QUERY_MARK:u64=after(17);
+const GUEST_QUERY_RESOLVE:u64=after(18);
+
+extern "system" fn guest_begin(this:This,heap:This,kind:u32,index:u32) {
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        front(this).put(GUEST_QUERY_MARK,&[id,u64::from(count),u64::from(index),1]);
+    }
+}
+extern "system" fn guest_end(this:This,heap:This,kind:u32,index:u32) {
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        front(this).put(GUEST_QUERY_MARK,&[id,u64::from(count),u64::from(index),0]);
+    }
+}
+extern "system" fn guest_resolve(this:This,heap:This,kind:u32,first:u32,count:u32,buffer:This,offset:u64) {
+    if let Some((id,_))=crate::query::guest::token(heap,kind) {
+        front(this).put(GUEST_QUERY_RESOLVE,&[id,u64::from(first),u64::from(count),buffer as u64,offset]);
+    } else {resolve_queries(this,heap,kind,first,count,buffer,offset);}
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -875,6 +895,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
+            GUEST_QUERY_MARK => super::guest_query_mark(list,w[0],w[1] as u32,w[2] as u32,w[3]!=0),
+            GUEST_QUERY_RESOLVE => super::guest_query_resolve(list,w[0],w[1] as u32,w[2] as u32,w[3] as This,w[4]),
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling()
@@ -991,7 +1013,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1008,7 +1030,9 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
-    (30, resolve_queries as *const ()),
+    (28, guest_begin as *const ()),
+    (29, guest_end as *const ()),
+    (30, guest_resolve as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
     (36, graphics_table as *const ()),
@@ -1052,7 +1076,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
