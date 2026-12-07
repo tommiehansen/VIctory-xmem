@@ -51,3 +51,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXXVIII Dev checkpoint 5eb009e7](2026-12-07/DR-XXXVIII-DEV-CHECKPOINT-5eb009e7.md) — prior exact timing, production pins and constraints.
 
 - [DR XXXVIII continuation ff2dd417](2026-12-07/DR-XXXVIII-DEV-CHECKPOINT-ff2dd417.md) — byte-identical prior checkpoint.
+
+- [HWRT #756 delivery and #634 qualification](2026-12-07/HWRT-ISSUE-658-a600896a.md) — exact blob `a600896acb8d91f225fb73aae536da43295155da`.
