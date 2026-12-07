@@ -644,6 +644,9 @@ fn dr15_heap_dedup_warp_exact(){
     const CHUNK:usize=4<<20;
     const N:usize=3*CHUNK;
     let enabled=std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1");
+    // Match XMemVirtualAlloc's actual private write-watched reservation
+    // in an additional arm. The original untracked fixture is unchanged.
+    let watched=std::env::var("DR15_WATCHED_HEAP").as_deref()==Ok("1");
     let profile=std::env::var("DR15_DEDUP_PROFILE").as_deref()==Ok("1");
     events::dedup_profile::ON.store(profile,std::sync::atomic::Ordering::Relaxed);
     let report_profile=|scenario:&str|{
@@ -654,7 +657,9 @@ fn dr15_heap_dedup_warp_exact(){
         }
     };
     let host=super::host().expect("WARP device");
-    let base=unsafe{VirtualAlloc(std::ptr::null(),N,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)} as usize;
+    const MEM_WRITE_WATCH:u32=0x20_0000;
+    let flags=MEM_COMMIT|MEM_RESERVE|if watched{MEM_WRITE_WATCH}else{0};
+    let base=unsafe{VirtualAlloc(std::ptr::null(),N,flags,PAGE_READWRITE)} as usize;
     assert_ne!(base,0);
     let mut expected=vec![0x31u8;N];
     unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,N);}
@@ -682,6 +687,7 @@ fn dr15_heap_dedup_warp_exact(){
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
     crate::safecopy::FUSED_EVENT_BYTES.store(0,std::sync::atomic::Ordering::Relaxed);
+    let asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let _=events::dedup_profile::take();
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
     for frame in 0..16usize{
@@ -702,8 +708,18 @@ fn dr15_heap_dedup_warp_exact(){
     }
     report_profile("sparse");
     let fused=crate::safecopy::FUSED_EVENT_BYTES.swap(0,std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(fused,if enabled && std::is_x86_feature_detected!("avx2"){(16*N) as u64}else{0},
-        "the recurring announcement fixture must exercise the actual fused native path when available");
+    if watched{
+        let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-asks_before;
+        if enabled{
+            assert!(std::is_x86_feature_detected!("avx2"));
+            assert_eq!(asks,48,"actual write-watched WARP callback activation");
+            assert_eq!(fused,12*3*4096,"only the actual dirty pages are compared");
+        }else{assert_eq!(asks,0);assert_eq!(fused,0);}
+        println!("DR15_WATCHED_HEAP_ACTIVATION enabled={} asks={asks} compared={fused} exact=1",u8::from(enabled));
+    }else{
+        assert_eq!(fused,if enabled && std::is_x86_feature_detected!("avx2"){(16*N) as u64}else{0},
+            "the recurring announcement fixture must exercise the actual fused native path when available");
+    }
     expected[32]=0x9a;unsafe{(base as *mut u8).add(32).write(0x9a);}
     events::graphics_written(base+32,1,0);
     assert_eq!(consume(&expected),1);
