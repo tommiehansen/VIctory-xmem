@@ -1,5 +1,5 @@
-# PR — DR XXI current delivery and qualification (2026-12-07)
-Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 20% delivery / 35% integration / 35% regression / 10% transfer. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
+# PR — DR XXX current delivery and qualification (2026-12-07)
+Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 30% native admission / 35% regression / 25% integration / 10% transfer. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
 #760–769 published; #755/#760/#762 Draft/hold, #769 Ready/mergeable. No upstream merges.
 - #762 Draft/hold 960b3559: physical 1% lows -17.52%, Submit CPU +3.79%, reply7484873400. CI47840619372 PASS concurrent job p99 -91.07/-79.60%, producer p99 -79.74/-65.44%; no physical causality proven. [Handoff](PR762-REGRESSION-HANDOFF.md). Local adapted source unavailable. No promotion.
@@ -9,9 +9,12 @@ Read [global compact context policy](https://github.com/tommiehansen/VIctory-xme
 
 Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-KYTY-NATIVE-GPU-HANDOFF.md). Credit exact reference commits/authors in Why; verify license, distinguish inspiration/reuse, no imported FPS.
 
+## Native admission #721
+- Accepted Dev2 DR31 handoff, credit chefulano/Gemini. pr/dr30-native-wide-admission-20261207 @86d48fc7e04aacec9abdcf587146e5de77afa665: raw-only expansion to 24 (native textures retain cap8), actual root DWORD budget, single bounded lease with full mirror/record proof revalidation and RAII rollback before cache commit. WARP actual descriptor readback/8–25 bounds fixture; full guest admission and title GPU timing not established. Mixed retained-group snapshot separate; no blind guard removal.
+
 ## Immediate delivery
 - #769 Ready/mergeable c741a002, v27; CI47832040511 48/48 AMD, 2160 WARP; CI47834282577 wrap PASS. [Exact evidence](archive/2026-12-07/DR27-DEV2-SCALAR-CBV-HANDOFF.md).
-- Dev2 Kyty multi-draw: requesting coordination with PR/Dev before draw.rs/list.rs edits; census only, no overlapping production work yet.
+- [Multi-Draw ACK](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR35-DEV-MULTIDRAW-ACK.md) b6098a3a: Dev2 owns execute_indirect/private helper; Dev targets/depth/query; PR compute #721, IA/root/coverage and common lifetime. Separate branches.
 - #768 Ready 5500afb2; standalone 13 exact CI47824593690. Combined v29 original effective-all +0.265298% rejected. DR28 @2fc534ec05f07330fc49d79b76e19eb61813c0ae CI47841887003 PASS 13 exact, unmasked/effective-all -0.430957/-0.287094%; immutable light-probe metadata. Coverage qualified, held lifetime/scheduler not qualified; public body updated, standalone pin unchanged.
 - #753/#754/#747/#757 Ready; prior evidence archived.
 
@@ -25,11 +28,11 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 - Buffer Sweep ec4a40f3/325bdace CI47806208090/47818153611 rejected; max dense +1.7015%. Prior negative gates archived. Material new approach only.
 
 ## Integration and delivered
-- Lifetime #755/#760/#761/#762/#767 combined pr/dr27-lifetime-integration-20261207 @2df62ac5d25b32d42bd513eb32b7bf602f5573ba: all production hunks applied, real owned fence fixtures, exact original resource/fence blobs. CI47838307433 FAIL UAV +0.899091%, alias +0.095000%; separate fence A/B PASS. New pr/dr28-lifetime-barrier-20261207 @c9a5ea499e2bf085ee730f71a3cecf9023275451 removes duplicate buffer classification and owner scans; same-backing alias exact test added; CI47841496979 FAIL global/UAV/alias +0.447236/+0.559466/+0.530893%. No-lane pr/dr29-lifetime-no-lane-20261207 @db46cf842f2f1f2da162778a097180a20f87e770 restores original scheduler + #767 owned fences; CI47843971855 fence paired A/B PASS, exact FAIL sync empty +0.528239%; relay six gates pass; #755/#760 physical holds. Ownership-only #761+#767 pr/dr29-lifetime-ownership-only-20261207 @0afba3e499b18378e5c0158260ec073c69b9406b CI47846006910 running (excludes all held changes). Public heads unchanged.
+- Lifetime all prior failed integrations archived. #761+#767 ownership-only CI47846006910 FAIL global +0.397194%, UAV +0.515519%. New pr/dr30-lifetime-inline-barriers-20261207 @545f51ec42f8950b5647068abae4780a2c0a69d5 uses 33 inline entries, avoids redundant state and buffer classification, original strict gates. Held #755/#760/#762 excluded.
 - #763–766 v26 CI47835407077 4/4 PASS, 4002 WARP exact. v28 #769 overlap CI47837710375 4/5 PASS; canonical wide case4 changed both modes intentionally. DR28 @798544e7d6c6e43ba2ec7d75a58e08d710727caa CI47842192693 3/3 PASS, 1440 exact/arm, other controls identical, case4 toggle neutral, six AMD target/wave pairs no regressions (Navi31 W32 ISA209→76, throughput9280→1998). All five public PRs updated. Order #763→#764→#765→#766→#769, v28.
 - #746/#748/#749/#752 combined v25 CI47816342764 PASS; exact evidence archived.
 - #743/#751 Ready; combined CI47817092512 PASS, exact root/PSO evidence archived.
-- #742/#744/#745 Ready, prior exact pins archived. Combined pr/dr29-draw-compatibility-20261207 @fc1355f9490c5e4ab80927d54dacdbbf516955d8 reconciles IA, borrowed root bindings, epoch publication and UAV proof; all original strict suites, offset oracle isolates actual binding. CI47844709443 IA 15/15 and offset 6/6 PASS, publication 20/21 FAIL SRV mutation +3.5896%. DR29 token pr/dr29-draw-publication-token-20261207 @f38c9b1e0367770aced3f48a87830feadd1c610b removes duplicate bit calculation, CI47846297853 running.
+- #742/#744/#745 compatibility: CI47844709443 IA15/15 offset6/6 PASS, SRV mutation +3.5896%; CI47846297853 graphics mutation +0.630998%. New pr/dr30-root-srv-inline-20261207 @1c35c105b3c573989e7e8157f6ce00b215e2f3e1 two inline owned exact SRV slots + original map fallback, all strict suites. Prior exact pins archived.
 - #742/#750 physical evidence archived.
 
 ## Transfer
