@@ -1,7 +1,7 @@
 # PR — DR XXI current delivery and qualification (2026-12-07)
 Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 25% delivery / 35% regression / 40% integration and maintenance. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
-Lead acknowledged: #760–765 published, #760–764 mergeable. Sample Mask published. Integrate #755, transfer diagnostics only.
+Lead acknowledged: #760–768 published; all mergeable on current upstream base. Integrate #755, transfer diagnostics only.
 - #762 Lane Direct Head Ready/mergeable 960b3559, pin 5a1ee110 CI47823562336, 8 exact, five gates -2.563..-47.9232%. Full pins archived.
 - #767 Queued Fence Ready 3d0007a80bf0f721d24cb3d8c9f38b2ca2b87e6d, exact six blobs pin 158314f6d714bf236754f72ec238a7e78018756c CI47826032000 both jobs SUCCESS, six exact, five gates -48.8436/-16.7354/-4.4629/-47.3371/-23.9187%. Coordinate #755/#760/#762. Real owned fences in fixtures.
 - #761 Barrier Lifetime Ready/mergeable c557250f, pin 7523e86a CI47822047411, 4 exact, global/UAV/alias -0.7148/-1.3618/-0.7182%. Full pins archived.
@@ -12,7 +12,7 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 ## Immediate delivery
 - [Dev2 Scalar CBV qualified HANDOFF](archive/2026-12-07/DR27-DEV2-SCALAR-CBV-HANDOFF.md): a14bf1e4 CI47832040511 all PASS, 2160 WARP exact, 36/48 AMD improved, zero strict regressions; wrap test 8682332d CI47834282577 PASS valid102/paired96. PR-owned; native b512 linear arm, exclusive fallback; coordinate #763–766. All 48 pairs archived.
 - Dev2 Kyty multi-draw: requesting coordination with PR/Dev before draw.rs/list.rs edits; census only, no overlapping production work yet.
-- #768 Sample Mask Ready 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and coverage budget; draw/shader dependency reconciliation pending.
+- #768 Sample Mask Ready/mergeable 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and coverage budget; draw/shader dependency reconciliation pending.
 - #753 Ready/mergeable 77c1ceb4, CI47812868111, #693 dependency, all 34 host/fallback gates and 54 ACO pairs improved, exact WARP; prior archive for full evidence.
 - #754 Ready/mergeable eb6975f1 CI47811977559, 80 pairs, five gates -14.31..-99.53%; exact disk bytes, +32B/Shader; recorder only.
 - #747 Ready/mergeable d0f809eb CI47820134511, seven gates pass (classifier -94.19..-98.43%, ordinary recording -0.251%), exact readback. delacor earlier port RX7800XT exact 16 targets/16 sentinels, 4 rejects, #750 driver fix, reply7482169674. #709 causality unproven.
@@ -28,14 +28,15 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 - Buffer Sweep ec4a40f3 CI47806208090 exact FAIL four gates +0.0984/+0.7674/+0.7661/+0.0879%. Direct pair source 325bdace workflow9ca5df18 CI47818153611 FAIL dense4096 +1.7015%, alternating4096 +0.3742%, alternating_four4096 +1.0444%, alternating_four16384 +0.5255%. Gains idle/sparse/overlap not sufficient; reject, no unchanged rerun.
 
 ## Integration and delivered
+- #763–766 integration pr/dr23-cbv-srv-integration-20261207 @010f7879a291ec1dc2e3818a8d543deca0a9ace9: #764 contains #763, scalar canonical gated count==1, vector/cross ownership retained; exact #765 opt and #766 bitcode blobs; all three fixture suites and distinct cache v26. CI qualification workflow pushed: isolated/combined exact WARP counts and byte-identical DXIL/words, no waiver. Public heads unchanged. #768 overlap still separate.
 - #746/#748/#749/#752 Ready; combined v25 CI47816342764 SUCCESS, isolated/combined DXIL and WARP identical. Exact pins and version constraints in [prior register](archive/2026-12-07/PR-COMPLETION-before-DR27-scalar.md).
 - #743 Device Facts73523428 CI47802340207 and #751 Root Serialization4539dc6e CI47809801379 Ready. Combined 0f40b857b146b64f250fe2287242667eca820e31 CI47817092512 both jobs SUCCESS, original strict PSO suites tested with other change active. Exact bytes/independent roots/zero warm serializations. No whole-stack FPS or all-vs-main performance claim. Public heads unchanged.
 - #742 Shadow IA29dca71c CI47801995781, #744 Root Binding919a0a65 CI47789445849, #745 Root Table600b9116 CI47805209275 Ready; shared draw.rs combined qualification outstanding. #719–729/#730/#732 already delivered.
-- #742 body updated with [delacor RX7800XT](https://github.com/lobomfz/VIctory-xmem/pull/742#issuecomment-7480904789), 240 exact pairs with corrected DLL #750. Warm/mixed/slot31 prep pooled 33→27.35/33.75→28.05/42.95→39.20us; paired deltas -5.30/-6.05/-4.00us. Warm binds64→1. One porch A/B FPS24.96→24.69, 1% low11.8→13.5, Submit9.36→9.05ms; clocks/draw counts differ, no sustained FPS benefit or causal regression established. #750 independent driver full-32-slot shift fix, no duplicate/other-author edit. Thanked tester.
+- #742 physical evidence/reply and #750 independent driver fix preserved in [exact prior register](archive/2026-12-07/PR-COMPLETION-a4fd5144.md); no causal FPS claim.
 
 ## Maintenance
 - Discussion audit all 109 open author PRs 2026-12-07: latest external comments checked against subsequent author replies. All Lead-flagged reports answered. #747 reply7482169674; #452 crosspost7454625490 answered7482808910 linking #658 owner reply7468359118. #756 HWRT owner reconciled/mergeable. #402 parked conflict (prior +1.44/+0.85%, #545 slice merged). Full dependency/source/draft qualification incomplete.
-- Prior external reports #731/#653/#574/#586/#565/#599/#582/#742 answered; missing evidence in #574/#582/#742 bodies added. No extra tester requests. #574 Dev source, #313 closed development, HWRT/DR XV exclusive, other authors untouched. PR-FORMAT.md; I not We. No upstream merges/force pushes/unsupported FPS.
+- External maintenance completed; detailed evidence in prior register. #574 Dev-owned, #313 closed development, HWRT/DR XV exclusive. No extra tester requests, upstream merges, force pushes or unsupported FPS claims.
 
 - #758 Native Carry Chain Ready/mergeable 0a5fc28f; qualified a440e696 CI47815973792, 2296 WARP exact, 12/42 ISA improved, no regressions. [Exact prior evidence](archive/2026-12-07/PR-COMPLETION-before-DR23-DEV2-handoffs.md).
 
