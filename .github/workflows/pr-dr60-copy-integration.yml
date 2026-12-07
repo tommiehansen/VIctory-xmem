@@ -1,0 +1,21 @@
+name: Native Copy upstream integration qualification
+on:
+  push:
+    branches: ['pr/dr60-copy-upstream-integration-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_NATIVE_SEMANTIC_COPY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr36_native_copy_guest_activation -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr45_native_copy_same_list_fallback -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr32_native_copy_recording_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr43_native_copy_guest_paired -- --nocapture --test-threads=1
