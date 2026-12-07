@@ -2,12 +2,13 @@
 layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer Source { uint src[]; };
 layout(set=0,binding=1,std430) writeonly buffer Target { uint dst[]; };
-layout(push_constant) uniform Params { uint count; uint period; uint mode; uint value; } p;
+layout(constant_id=0) const uint mode=0;
+layout(push_constant) uniform Params { uint count; uint period; uint value; } p;
 void main(){
 	uint i=gl_GlobalInvocationID.x;
 	if(i>=p.count) return;
 	uint v=p.value;
-	if(p.mode==1) v=src[i];
-	else if(p.mode==2) v=src[i%p.period];
+	if(mode==1) v=src[i];
+	else if(mode==2) v=src[i%p.period];
 	dst[8+i]=v;
 }
