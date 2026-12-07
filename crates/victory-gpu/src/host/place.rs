@@ -245,7 +245,10 @@ impl HostList {
             offset:to.offset(dst),bytes:dst_len};
         let key = Key {allocation:source.allocation,generation:source.generation,
             offset:source.offset,count,period:rep::PERIOD};
-        let route = rep::route(key,&source,&destination,None);
+        // Only actual placed Shadow buffers can enter the cached-width route.
+        // Keep both current identities and the tracked physical disjointness
+        // proof above; this replaces COM descriptions, not admission.
+        let route = rep::route_placed(key,&source,&destination,|| (from.width(),to.width()));
         if !matches!(route,Route::Native(_)) { return false; }
         let Some(host) = host() else { return false; };
         // Same ordered placed-resource path as the renderer's existing copies.

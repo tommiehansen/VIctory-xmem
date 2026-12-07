@@ -1107,10 +1107,24 @@ void main(uint3 id : SV_DispatchThreadID) {
             assert_eq!(rep::route(Key{generation:2,..key},&source_view,&dst_view,Some(&hit)),Route::Original);
             let alias=view(&dst,1,1,32,u64::from(MAX)*4);
             assert_eq!(rep::route(key,&source_view,&alias,Some(&hit)),Route::Original);
+            // Compare cached immutable widths against the generic COM route;
+            // rejection must not touch the width provider.
+            let widths=|| (unsafe{source.GetDesc()}.Width,unsafe{dst.GetDesc()}.Width);
+            assert_eq!(rep::route_placed(key,&source_view,&dst_view,widths),cold);
+            assert_eq!(rep::route_placed(key,&source_view,&alias,||panic!("alias must reject before COM")),Route::Original);
+            let short=view(&dst,2,1,32,1);
+            assert_eq!(rep::route_placed(key,&source_view,&short,||panic!("short range must reject before COM")),Route::Original);
+            if case>=3 {
+                assert_eq!(rep::route_placed(key,&source_view,&dst_view,|| (0,0)),Route::Original);
+            }
+            println!("DR38_REPL_PLACED_ROUTE case={case} cold={cold:?}");
+            let cached=widths();
             let mut run=|arm: u32, warp:&mut WarpHarness| {
                 let started=std::time::Instant::now();
                 let retained=if arm==2 {Some(&hit)} else {None};
-                let selected=if arm==0 {Route::Original} else {rep::route(key,&source_view,&dst_view,retained)};
+                let selected=if arm==0 {Route::Original} else if arm==1 {
+                    rep::route_placed(key,&source_view,&dst_view,||cached)
+                } else {rep::route(key,&source_view,&dst_view,retained)};
                 unsafe {
                     warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
                     warp.list.CopyBufferRegion(&dst,0,&guard,0,bytes);
@@ -1128,7 +1142,9 @@ void main(uint3 id : SV_DispatchThreadID) {
                     let from=if selected==Route::Warm { &kept } else { &source };
                     unsafe {
                         warp.list.ResourceBarrier(&[transition(from,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        assert_eq!(rep::record(&warp.list,key,&source_view,&dst_view,retained),selected);
+                        // As in production, the already selected immutable views
+                        // need not be revalidated during recording.
+                        rep::record_selected(&warp.list,key,&source_view,&dst_view,retained,selected);
                         warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE),
                             transition(from,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
                     }

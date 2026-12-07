@@ -274,13 +274,24 @@ int main(int argc,char** argv){
 	for(uint32_t count:{63u,1023u,1024u,4097u,16384u,16385u,262143u}) for(uint32_t period:{3u,64u,65u,257u,4096u}){
 		Plan p[2]{}; std::vector<double> total,gpu;
 		bool native=period>=count || count>=16384;
+		// Ineligible cases run the same compute commands. Keep the existing
+		// strict A/B gate and add independent A/A controls, not a waiver.
+		std::vector<double> aa_total,aa_gpu;
 		for(int j=0;j<3;++j){ f.run(2,count,period,0,0,&p[0]); f.run(2,count,period,0,7,&p[1]); }
 		for(int j=0;j<24;++j){
 			Times a{},b{}; if((j+block)%2){ b=f.run(2,count,period,0,7,&p[1]); a=f.run(2,count,period,0,0,&p[0]); }else{ a=f.run(2,count,period,0,0,&p[0]); b=f.run(2,count,period,0,7,&p[1]); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
+			if(!native){
+				Plan control{};
+				Times z=f.run(2,count,period,0,0,&control);
+				require(control.commands==p[0].commands && control.regions==p[0].regions && control.barriers==p[0].barriers,"fallback A/A shape");
+				require(control.commands==p[1].commands && control.regions==p[1].regions && control.barriers==p[1].barriers,"fallback A/B shape");
+				aa_total.push_back((z.total/a.total-1)*100); aa_gpu.push_back(z.gpu-a.gpu);
+			}
 			std::printf("DR32_COLD_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
 		}
 		double t=median(total),g=median(gpu); cold_gate &= t<=0 && g<=0;
+		if(!native) std::printf("DR38_REPL_FALLBACK_AA block=%d count=%u period=%u ab_total_pct=%.6f ab_gpu_us=%.3f aa_total_pct=%.6f aa_gpu_us=%.3f\n",block,count,period,t,g,median(aa_total),median(aa_gpu));
 		std::printf("DR32_COLD_EXACT block=%d count=%u period=%u native=%d commands=%u regions=%u barriers=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,native,p[1].commands,p[1].regions,p[1].barriers,t,g,t<=0&&g<=0?"PASS":"FAIL");
 		checks+=uint64_t(count+guard*2)*54; ++cold_cases;
 	}

@@ -33,14 +33,43 @@ pub(crate) enum Route {
 	Native(u32),
 }
 
+fn extent_valid(view: &View<'_>, bytes: u64) -> bool {
+	view.allocation != 0 && view.generation != 0 && view.offset % 4 == 0
+		&& bytes != 0 && bytes <= view.bytes && view.offset.checked_add(view.bytes).is_some()
+}
+
 fn valid(view: &View<'_>, bytes: u64) -> bool {
-	if view.allocation == 0 || view.generation == 0 || view.offset % 4 != 0
-		|| bytes == 0 || bytes > view.bytes {
-		return false;
-	}
+	if !extent_valid(view, bytes) { return false; }
 	let desc = unsafe { view.resource.GetDesc() };
 	desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-		&& view.offset.checked_add(view.bytes).is_some_and(|end| end <= desc.Width)
+		&& view.offset + view.bytes <= desc.Width
+}
+
+fn cold_identity(key: Key, source: &View<'_>, destination: &View<'_>) -> Option<u32> {
+	if key.count < 16384 || key.count > 262143 || key.period == 0 || key.period >= key.count
+		|| key.allocation != source.allocation || key.generation != source.generation
+		|| key.offset != source.offset || !distinct(source, destination) {
+		return None;
+	}
+	let copies = key.count.div_ceil(key.period);
+	(copies <= 32 && extent_valid(source, u64::from(key.period)*4)
+		&& extent_valid(destination, u64::from(key.count)*4)).then_some(copies)
+}
+
+/// Both shadows were proved current, placed buffers by the caller.
+/// Their immutable width is cached in Shadow; do not query COM descriptions
+/// again on every replication, and never call width for a rejected extent.
+/// The generic backend retains its independent dimension and extent checks.
+pub(crate) fn route_placed(
+	key: Key, source: &View<'_>, destination: &View<'_>,
+	widths: impl FnOnce() -> (u64, u64),
+) -> Route {
+	let Some(copies) = cold_identity(key, source, destination) else { return Route::Original; };
+	let (src, dst) = widths();
+	if source.offset + source.bytes > src || destination.offset + destination.bytes > dst {
+		return Route::Original;
+	}
+	Route::Native(copies)
 }
 
 fn distinct(a: &View<'_>, b: &View<'_>) -> bool {
@@ -71,7 +100,7 @@ pub(crate) fn route(
 	}
 	let bytes = u64::from(key.count)*4;
 	let period_bytes = u64::from(key.period)*4;
-	if !valid(source, period_bytes) || !valid(destination, bytes) || !distinct(source, destination) {
+	if !distinct(source, destination) || !valid(source, period_bytes) || !valid(destination, bytes) {
 		return Route::Original;
 	}
 	if let Some(hit) = hit {
