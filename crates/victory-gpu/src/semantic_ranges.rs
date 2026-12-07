@@ -103,34 +103,36 @@ impl Copies {
 
 /// A common batch contains no overlap. Sort a flat vector only in that case;
 /// use the general last-writer map solely when overlap actually exists.
+#[inline]
 pub(crate) fn final_ranges(mut ranges:Vec<CopyRange>)->Option<Vec<CopyRange>> {
-    if let [r]=ranges.as_slice(){
-        return (r.at<r.end && r.offset.checked_add(r.end-r.at).is_some()).then_some(ranges);
+    let mut previous_end=0;
+    let mut ordered=true;
+    for r in &ranges{
+        if r.at>=r.end || r.offset.checked_add(r.end-r.at).is_none(){return None;}
+        ordered &= previous_end<=r.at;
+        previous_end=r.end;
     }
-    if ranges.is_empty(){return Some(ranges);}
-    if ranges.iter().any(|r|r.at>=r.end || r.offset.checked_add(r.end-r.at).is_none()) {return None;}
-    if !ranges.windows(2).all(|p|p[0].end<=p[1].at) {
-        ranges.sort_unstable_by_key(|r|(r.at,r.source));
-    }
-    if ranges.windows(2).all(|p|p[0].end<=p[1].at) {return Some(ranges);}
-    // Restore announcement order; source indexes are unique per announcement.
-    // Stable sort preserves order for source pieces within one announcement.
+    if ordered{return Some(ranges);}
+    ranges.sort_unstable_by_key(|r|(r.at,r.source));
+    if ranges.windows(2).all(|p|p[0].end<=p[1].at){return Some(ranges);}
+    // Preserve the original ordering of same-source pieces after sorting.
     ranges.sort_by_key(|r|r.source);
-    if ranges.len()<=64 {
-        return Some(small_overlay(&ranges));
-    }
-    let mut overlay=Copies::default();
-    for r in ranges {if !overlay.insert(r) {return None;}}
-    Some(overlay.0.into_values().collect())
+    Some(adaptive_overlay(&ranges))
 }
 
-/// Bounded overlap batches need at most 2*n-1 disjoint pieces.
-/// Keep the ordered intervals in one contiguous allocation rather than
-/// allocating tree nodes and a temporary key list for each announcement.
+/// Keep small live interval sets contiguous even when a long input batch
+/// repeatedly overwrites the same addresses. Promote only on fragmentation,
+/// preserving every already resolved interval and bounding movement cost.
 #[inline(never)]
-fn small_overlay(ranges:&[CopyRange])->Vec<CopyRange>{
-    let mut out:Vec<CopyRange>=Vec::with_capacity(ranges.len()*2);
-    for &next in ranges{
+fn adaptive_overlay(ranges:&[CopyRange])->Vec<CopyRange>{
+    const LIMIT:usize=128;
+    let mut out:Vec<CopyRange>=Vec::with_capacity(ranges.len().saturating_mul(2).min(LIMIT+2));
+    for (index,&next) in ranges.iter().enumerate(){
+        if out.len()>=LIMIT{
+            let mut overlay=Copies(out.into_iter().map(|r|(r.at,r)).collect());
+            for &r in &ranges[index..]{assert!(overlay.insert(r));}
+            return overlay.0.into_values().collect();
+        }
         let first=out.partition_point(|r|r.end<=next.at);
         let last=out.partition_point(|r|r.at<next.end);
         let mut replacement=[next;3];
@@ -148,7 +150,12 @@ fn small_overlay(ranges:&[CopyRange])->Vec<CopyRange>{
             };
             count+=1;
         }
-        out.splice(first..last,replacement[..count].iter().copied());
+        let old_len=out.len();
+        let new_len=old_len-(last-first)+count;
+        if new_len>old_len{out.resize(new_len,next);}
+        out.copy_within(last..old_len,first+count);
+        if new_len<old_len{out.truncate(new_len);}
+        out[first..first+count].copy_from_slice(&replacement[..count]);
     }
     out
 }
@@ -259,6 +266,32 @@ mod tests {
             CopyRange{at:at+20,offset:1044,..outer}
         ]);
         assert!(final_ranges(vec![outer,CopyRange{offset:usize::MAX,..inner}]).is_none());
+    }
+
+    #[test]
+    fn adaptive_overlay_promotes_without_losing_fragmented_history(){
+        let mut input=Vec::new();
+        let mut oracle=Copies::default();
+        for source in 0..192{
+            let at=source*16;
+            let r=CopyRange{at,end:at+12,source,offset:source%7};
+            input.push(r);assert!(oracle.insert(r));
+        }
+        for source in 192..384{
+            let at=(source-192)*16+4;
+            let r=CopyRange{at,end:at+9,source,offset:source%11};
+            input.push(r);assert!(oracle.insert(r));
+        }
+        assert_eq!(final_ranges(input).unwrap(),oracle.iter().copied().collect::<Vec<_>>());
+        // Long, highly overlapping histories stay on the contiguous path.
+        let mut input=Vec::new();
+        let mut oracle=Copies::default();
+        for source in 0..512{
+            let at=source%17;
+            let r=CopyRange{at,end:at+32,source,offset:source%5};
+            input.push(r);assert!(oracle.insert(r));
+        }
+        assert_eq!(final_ranges(input).unwrap(),oracle.iter().copied().collect::<Vec<_>>());
     }
 
     #[test]
