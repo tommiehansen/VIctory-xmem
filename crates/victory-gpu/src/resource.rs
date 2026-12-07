@@ -5161,7 +5161,37 @@ mod tests {
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
         assert_eq!(&system[..64],&[0x43;64]);
         unmap(object,0,empty.as_ptr().cast());
+
+        // Bottom-of-pipe values/query results must land even when the
+        // destination's CPU copy was stale. Reuse the same native
+        // placement and publish the exact bytes for its next consumer.
+        let values=host.new_list().unwrap();
+        let value=0x1234_5678_9abc_def0u64;
+        let low=0x7654_3210u32;
+        assert!(values.defer_native_piece_value(address+128,crate::queue::Written::Value(value),8));
+        assert!(values.defer_native_piece_value(address+132,crate::queue::Written::Value(u64::from(low)),4));
+        assert!(!values.defer_native_piece_value(address+4094,crate::queue::Written::Value(1),4));
+        assert!(values.needs_native_cpu_boundary());
+        values.close();host.execute(&[&values]);
+        assert_eq!(&system[128..132],&value.to_le_bytes()[..4]);
+        assert_eq!(&system[132..136],&low.to_le_bytes());
+        expected[..64].fill(0x43);
+        expected[128..132].copy_from_slice(&value.to_le_bytes()[..4]);
+        expected[132..136].copy_from_slice(&low.to_le_bytes());
+        let current=events::piece_view(address,4096).unwrap();
+        assert!(current.same_view(&view));
+        let consumer=host.new_list().unwrap();
+        current.binding.retain(&consumer);consumer.keep(&back);
+        unsafe{consumer.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+        consumer.close();host.execute(&[&consumer]);
+        unsafe{
+            let mut p=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut p)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4096),expected.as_slice());
+            back.Unmap(0,None);
+        }
         assert_eq!(resource_release(object),0);
+        println!("DR15_NATIVE_DEFERRED_VALUE_EXACT bytes=8 overlap=4 boundary=1");
         println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
     }
 
