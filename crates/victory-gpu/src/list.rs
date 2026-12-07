@@ -1776,8 +1776,6 @@ fn guest_query_resolve(this:This,id:u64,first:u32,count:u32,buffer:This,offset:u
         && offset.checked_add(u64::from(count)*8).is_some_and(|end|end<=size)
     {
         if list.guest_query_resolve(id,first,count,buffer,unsafe {data.add(offset as usize)}) {return;}
-        // Incomplete native queries still publish the conservative result.
-        if count!=0 {list.keep_query_destination(buffer);}
     }
     resolve_queries_legacy(this,std::ptr::null(),1,first,count,buffer,offset);
 }
@@ -1830,15 +1828,18 @@ extern "system" fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u
     // Preserve the guest-visible conservative results and identical
     // deferred entries; only avoid acquiring the list lock per result.
     #[cfg(windows)]
-    if count!=0 && matches!(kind,OCCLUSION|BINARY) {
-        if query_batch_enabled() && let Some(list)=host_list(this) {
+    if count!=0 && let Some(list)=host_list(this) {
+        let owner=crate::query::guest::enabled().then_some(buffer);
+        if matches!(kind,OCCLUSION|BINARY) && query_batch_enabled() {
             // SAFETY: the complete range was checked above.
             let dst=unsafe {data.add(offset as usize)};
             if !dst.is_null() {
-                list.defer_query_values(dst,what,count);
+                list.defer_query_values(dst,what,count,owner);
                 return;
             }
         }
+        // Every query write in an eligible replay needs a live destination.
+        if let Some(buffer)=owner {list.keep_query_destination(buffer);}
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.

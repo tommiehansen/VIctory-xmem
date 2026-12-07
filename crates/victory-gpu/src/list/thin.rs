@@ -60,6 +60,7 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    last_query_buffer: usize,
 }
 
 impl Drop for Front {
@@ -78,6 +79,19 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last_query_buffer=0;
+    }
+
+    // The thin command stream must keep its buffer wrapper alive until the
+    // translated host part has taken ownership or rejected the replay.
+    fn keep_query_buffer(&mut self,buffer:This) {
+        if self.closed || buffer.is_null() || self.last_query_buffer==buffer as usize {return;}
+        let Some(recording)=&self.recording else {return;};
+        let mut inner=held(&recording.inner);
+        if !inner.query_destinations.iter().any(|owner|owner.this()==buffer) {
+            inner.query_destinations.push(crate::resource::Placed::retain(buffer));
+        }
+        self.last_query_buffer=buffer as usize;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -194,6 +208,7 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    query_destinations: Vec<crate::resource::Placed>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The title needs the open back list for a synchronous host API call.
@@ -262,6 +277,9 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                // All query commands have been translated; retained host
+                // parts now independently own their admitted destinations.
+                inner.query_destinations.clear();
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
@@ -562,6 +580,7 @@ extern "system" fn guest_end(this:This,heap:This,kind:u32,index:u32) {
     }
 }
 extern "system" fn guest_resolve(this:This,heap:This,kind:u32,first:u32,count:u32,buffer:This,offset:u64) {
+    if count!=0 && crate::query::guest::enabled() {front(this).keep_query_buffer(buffer);}
     if let Some((id,_))=crate::query::guest::token(heap,kind) {
         front(this).put(GUEST_QUERY_RESOLVE,&[id,u64::from(first),u64::from(count),buffer as u64,offset]);
     } else {resolve_queries(this,heap,kind,first,count,buffer,offset);}
@@ -905,7 +924,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         {
             let mut last_buffer=w[4];
             let mut last_bytes=bytes;
-            let ranges=std::iter::once(first).chain(std::iter::from_fn(||{
+            let ranges=std::iter::once((first,w[4] as This)).chain(std::iter::from_fn(||{
                 if calls%64==63 || stream.get(i)!=Some(&QUERY_HEADER) {return None;}
                 let w=stream.get(i+1..i+7)?;
                 // No intervening command can mutate this buffer's mapping.
@@ -917,9 +936,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 let range=super::query_range_from(w[1] as u32,w[3] as u32,last_bytes,w[5])?;
                 i+=7;
                 calls+=1;
-                Some(range)
+                Some((range,w[4] as This))
             }));
-            host.defer_query_ranges(ranges);
+            if crate::query::guest::enabled() {host.defer_query_ranges::<true>(ranges);}
+            else {host.defer_query_ranges::<false>(ranges);}
             continue;
         }
         if run_plain(op, list, w) {

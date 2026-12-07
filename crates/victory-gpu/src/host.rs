@@ -6274,19 +6274,26 @@ impl HostList {
 
     /// A contiguous resolved occlusion range, with the same individual
     /// writes and ordering as defer_write, under a single list lock.
-    pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32) {
-        Self::append_query_values(&mut self.deferred().writes,dst,what,count);
+    pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32,owner:Option<crate::object::This>) {
+        let mut deferred=self.deferred();
+        if let Some(buffer)=owner {Self::retain_query_destination(&mut deferred,buffer);}
+        Self::append_query_values(&mut deferred.writes,dst,what,count);
     }
 
     /// The translator has verified adjacent commands and their ranges.
     /// Preserve each individual deferred write, including overlaps.
-    pub(crate) fn defer_query_ranges(&self,ranges:impl Iterator<Item=(*mut u8,crate::queue::Written,u32)>) {
+    pub(crate) fn defer_query_ranges<const OWN:bool>(&self,ranges:impl Iterator<Item=((*mut u8,crate::queue::Written,u32),crate::object::This)>) {
         let mut deferred=self.deferred();
         // One contiguous copy for a run of singleton entries. Flush before
         // every wider resolve so overlapping write order is unchanged.
         let mut singles=[(0usize,crate::queue::Written::Value(0),8usize);64];
         let mut used=0usize;
-        for (dst,what,count) in ranges {
+        let mut last_owner=std::ptr::null();
+        for ((dst,what,count),buffer) in ranges {
+            if OWN && buffer!=last_owner {
+                Self::retain_query_destination(&mut deferred,buffer);
+                last_owner=buffer;
+            }
             if count==1 {
                 singles[used]=(dst as usize,what,8);
                 used+=1;
