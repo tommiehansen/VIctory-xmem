@@ -88,17 +88,36 @@ impl Slots {
         if dirty.is_empty() { return self.part::<PARTS>(part); }
         let mask = (part..u64::BITS).step_by(PARTS as usize)
             .fold(0, |mask, bit| mask | (1 << bit));
-        let mut next = dirty.iter_mut().peekable();
-        let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            let active = bits.load(Acquire) & mask;
-            if let Some(&(word, _)) = next.peek().map(|x| &**x) && word == n {
-                next.next().unwrap().1 &= !active;
+        // Dirty words outside the rotating mask cannot duplicate an active
+        // slot. Keep the ordinary part walk without a merge cursor.
+        let mut out = if dirty.iter().all(|&(_, bits)| bits & mask == 0) {
+            self.all(mask)
+        } else {
+            let mut out = Vec::new();
+            let mut at = 0;
+            // Only dirty words need an overlap check. Read every membership
+            // word once, in order, after the complete dirty drain.
+            for (word, bits) in &mut dirty {
+                let end = (*word).min(self.0.len());
+                for n in at..end {
+                    Self::of(n, self.0[n].load(Acquire) & mask, &mut out);
+                }
+                at = end;
+                if at < self.0.len() {
+                    let active = self.0[at].load(Acquire) & mask;
+                    *bits &= !active;
+                    Self::of(at, active, &mut out);
+                    at += 1;
+                }
             }
-            Self::of(n, active, &mut out);
-        }
+            for n in at..self.0.len() {
+                Self::of(n, self.0[n].load(Acquire) & mask, &mut out);
+            }
+            out
+        };
         // Keep the original active-then-dirty order. Removed dirty slots
         // still run; never query membership again after taking the snapshot.
+        out.reserve(dirty.iter().map(|&(_, bits)| bits.count_ones() as usize).sum());
         for (n, bits) in dirty { Self::of(n, bits, &mut out); }
         out
     }
