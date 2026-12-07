@@ -235,7 +235,6 @@ const DEDUP_ENTRIES:usize=8;
 struct LastSent {
     span:Span,
     bytes:Arc<Vec<u8>>,
-    dense:bool,
     revision:u64,
 }
 
@@ -244,7 +243,6 @@ pub(crate) struct DedupTicket {
     revision:u64,
     epoch:u64,
     last:Option<Arc<Vec<u8>>>,
-    prefer_full:bool,
     cached_revision:Option<u64>,
     scratch:Vec<u8>,
 }
@@ -289,10 +287,11 @@ impl DedupTicket {
         bytes.resize(self.span.len(),0);
         #[cfg(windows)]
         if _native && let Some(last)=&self.last{
-            // Retain the proven fused full path for a previously dense
-            // entry or a known competing snapshot reader. The hint never
-            // changes the comparison, exact masks or revision rules.
-            let full=self.prefer_full || Arc::strong_count(last)>2;
+            // A prior dense event does not predict where the next
+            // page differs. The adaptive leaf uses actual late/dense
+            // mismatches within the current capture instead. A known
+            // competing reader still needs a complete replacement.
+            let full=Arc::strong_count(last)>2;
             let masks=if full{
                 crate::safecopy::compare_event(&mut bytes,self.span.start(),last)
             }else{
@@ -330,9 +329,13 @@ fn dedup_mask_runs(masks:&[u16],len:usize)->Vec<(usize,usize)>{
         let mut bits=mask;
         while bits!=0{
             let page=bits.trailing_zeros() as usize;
-            bits&=bits-1;
+            // Consume a complete contiguous changed-page run at once.
+            // A dense 16-page mask requires one iteration, not sixteen.
+            let count=(bits>>page).trailing_ones() as usize;
+            let changed=((1u32<<count)-1)<<page;
+            bits&=!(changed as u16);
             let at=(block*16+page)*4096;
-            let end=(at+4096).min(len);
+            let end=(at+count*4096).min(len);
             debug_assert!(at<end);
             match runs.last_mut(){
                 Some(run) if at-run.1<=64<<10=>run.1=end,
@@ -703,9 +706,8 @@ impl Graphics {
         if !self.unlocked.is_empty(){return None;}
         let entry=self.last_sent.iter().find(|entry|entry.span==span);
         let last=entry.map(|entry|entry.bytes.clone());
-        let prefer_full=entry.is_some_and(|entry|entry.dense);
         let cached_revision=entry.map(|entry|entry.revision);
-        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,prefer_full,cached_revision,
+        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,cached_revision,
             scratch:std::mem::take(&mut self.dedup_scratch)})
     }
 
@@ -754,7 +756,6 @@ impl Graphics {
         if runs.is_empty(){
             debug_assert!(ticket.last.is_some());
             if let Some(entry)=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span){
-                entry.dense=false;
                 entry.revision=self.revision;
             }
             if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
@@ -786,7 +787,6 @@ impl Graphics {
         }
         self.pending_bytes+=total;
         if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
-        let dense=ticket.last.is_some() && total>=ticket.span.len()/2;
         if sparse{
             // The old entry was removed above. Reuse its allocation only
             // when exclusively owned; Arc::make_mut preserves concurrent
@@ -796,13 +796,13 @@ impl Graphics {
             for &(from,to) in &runs{
                 updated[from..to].copy_from_slice(&bytes[from..to]);
             }
-            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,dense,revision:self.revision});
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,revision:self.revision});
             if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
                 self.dedup_scratch=bytes;
             }
             return true;
         }
-        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),dense,revision:self.revision});
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),revision:self.revision});
         // Earlier captures own only their exact changed bytes, never this
         // cache allocation. A competing ticket may still own the old
         // snapshot; in that case do not reuse it.
