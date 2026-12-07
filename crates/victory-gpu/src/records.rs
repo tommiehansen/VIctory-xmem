@@ -558,7 +558,7 @@ fn read_native_record(handle: u64) -> Option<[u32; 8]> {
 
 /// Exact recording-local identity: a reused address with a different
 /// record, resource object or extent must not reuse a descriptor.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct NativeRawKey {
     handle: u64,
     words: [u32; 8],
