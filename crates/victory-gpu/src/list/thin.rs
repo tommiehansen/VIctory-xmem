@@ -846,11 +846,86 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+// No lookahead past a chunk, another opcode, or the abandonment poll.
+#[cfg(not(feature = "diagnostics"))]
+fn indirect_run_count(w: &[u64], rest: &[u64], stride: u32, limit: usize) -> u32 {
+    if w.len() != 6 || w[1] != 1 || w[4] != 0 || w[5] != 0 || !matches!(stride, 16 | 20) {
+        return 0;
+    }
+    let mut count = 1u32;
+    for next in rest.chunks_exact(7).take(limit.min(32).saturating_sub(1)) {
+        if next[0] != (Plain::EXECUTE_INDIRECT as u64 | (6 << 16))
+            || next[1] != w[0] || next[2] != 1 || next[3] != w[2]
+            || next[5] != 0 || next[6] != 0
+            || w[3].checked_add(u64::from(count * stride)) != Some(next[4])
+        {
+            break;
+        }
+        count += 1;
+    }
+    if count >= 8 { count } else { 0 }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn try_indirect_run(list: This, w: &[u64], rest: &[u64], limit: usize) -> Option<u32> {
+    if w.len() != 6 || w[1] != 1 || w[4] != 0 || w[5] != 0 || rest.len() < 7 * 7 || limit < 8 {
+        return None;
+    }
+    let (stride, args) = crate::signature::layout(w[0] as This)?;
+    let [[kind, ..]] = args else { return None };
+    if !matches!((*kind, stride), (0, 16) | (1, 20)) {
+        return None;
+    }
+    let count = indirect_run_count(w, rest, stride, limit);
+    if count == 0 { return None; }
+    let (address, size) = crate::resource::buffer_bytes(w[2] as This)?;
+    if w[3].checked_add(u64::from(count * stride))? > size {
+        return None;
+    }
+    let address = (address as u64).checked_add(w[3])?;
+    let mut ran = None;
+    super::with_state(list, |list, s| {
+        ran = s.execute_indirect_run(list, *kind, stride, address, count);
+    });
+    let ran = ran?;
+    super::count_add(u64::from(count), 0, u64::from(count));
+    if ran != count {
+        super::INDIRECT.fetch_add(u64::from(count - ran), Relaxed);
+    }
+    Some(count)
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+#[test]
+fn dr33_indirect_stream_boundaries() {
+    let first = [7, 1, 9, 0, 0, 0];
+    let mut rest = Vec::new();
+    for i in 1..40 {
+        rest.extend([Plain::EXECUTE_INDIRECT as u64 | (6 << 16), 7, 1, 9, i * 20, 0, 0]);
+    }
+    assert_eq!(indirect_run_count(&first, &rest, 20, 64), 32);
+    assert_eq!(indirect_run_count(&first, &rest, 20, 16), 16);
+    assert_eq!(indirect_run_count(&first, &rest, 20, 7), 0);
+    for column in 0..7 {
+        let mut bad = rest.clone();
+        bad[7 * 7 + column] ^= 1;
+        assert_eq!(indirect_run_count(&first, &bad, 20, 64), 8);
+    }
+    assert_eq!(indirect_run_count(&first, &rest[..48], 20, 64), 0);
+    assert_eq!(indirect_run_count(&first, &rest, 16, 64), 0);
+    println!("DR33_STREAM_EXACT boundaries=12");
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    #[cfg(not(feature = "diagnostics"))]
+    let multi_draw = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_MULTIDRAW").as_deref() == Some(std::ffi::OsStr::new("1")))
+    };
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -869,6 +944,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if multi_draw && op == Plain::EXECUTE_INDIRECT as u64 {
+            if let Some(count) = try_indirect_run(list, w, &stream[i..], 64 - calls as usize % 64) {
+                i += 7 * (count as usize - 1);
+                calls += u64::from(count - 1);
+                continue;
+            }
         }
         if run_plain(op, list, w) {
             continue;
