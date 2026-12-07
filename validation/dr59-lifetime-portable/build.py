@@ -28,7 +28,7 @@ def extract_relay(s):
     a=s.index("fn relay_take_into(")
     b=s.index("\n#[cfg(test)]\nfn relay_flight_count",a)
     return s[a:b]
-subprocess.run(["g++","-std=c++17","-O2","-c",str(root/"gpu.cpp"),"-o",str(out/"gpu.o")],check=True)
+subprocess.run(["g++","-std=c++17","-O2","-fPIE","-c",str(root/"gpu.cpp"),"-o",str(out/"gpu.o")],check=True)
 probe=(root/"probe.rs").read_text()
 for arm,(lane,relay) in pins.items():
     text=probe.replace("/* LANE_SOURCE */",extract_lane(source(lane,"crates/victory-gpu/src/queue/behind.rs"))).replace("/* RELAY_SOURCE */",extract_relay(source(relay,"crates/victory-gpu/src/host.rs")))
