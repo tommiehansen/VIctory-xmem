@@ -4174,6 +4174,18 @@ struct TapMade {
     base_flags: i32,
     layout: Vec<OwnedGeometry>,
 }
+ 
+impl TapMade {
+    fn for_build(base_flags: i32, geometries: &[OwnedGeometry]) -> Self {
+        // a non-updatable build cannot be a refit source; copies retain its flags
+        let layout = if base_flags & FLAG_ALLOW_UPDATE != 0 {
+            title_layout(geometries)
+        } else {
+            Vec::new()
+        };
+        Self { base_flags, layout }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The ledger: console address to host structure in the card's order
@@ -7161,9 +7173,9 @@ impl HwRtManager {
                         COST[10].fetch_add(need, Ordering::Relaxed);
                     }
                 }
-                let layout = title_layout(&req.geometries);
+                let made = TapMade::for_build(base_flags, &req.geometries);
                 let dest =
-                    self.take(req.dest_va, AsKind::Blas, need, None, Some(TapMade { base_flags, layout }), Some(seq));
+                    self.take(req.dest_va, AsKind::Blas, need, None, Some(made), Some(seq));
                 match &dest {
                     Some(dest) => {
                         dest.set_origin(build_origin(req.is_rehydrate, base_flags));
@@ -11302,6 +11314,44 @@ mod tests {
     /// updatable: the title's next update of it is not planned as a refit.
     /// One planned in place while the swap happened finds another structure
     /// there and is not a refit of the old one either.
+    #[test]
+    fn nonupdatable_build_layout_exact_and_paired() {
+        use std::{hint::black_box,time::Instant};
+        for n in [0,1,8,64,256] {
+            let input:Vec<_>=(0..n).map(|i|OwnedGeometry::Triangles{
+                flags:1,transform3x4:8,index_format:1,vertex_format:2,index_count:9,
+                vertex_count:3,index_buffer:i*16,vertex_buffer:24,vertex_stride:12
+            }).collect();
+            for flags in [0,FLAG_ALLOW_UPDATE] {
+                let old=TapMade {base_flags:flags,layout:title_layout(&input)};
+                let new=TapMade::for_build(flags,&input);
+                assert_eq!(old.base_flags,new.base_flags);
+                if flags & FLAG_ALLOW_UPDATE!=0 {assert_eq!(old.layout,new.layout);}
+                else {assert!(new.layout.is_empty());}
+                for refit_flags in [0,FLAG_ALLOW_UPDATE,FLAG_ALLOW_UPDATE|FLAG_ALLOW_COMPACT] {
+                    assert_eq!(refits(&old,refit_flags,&input),refits(&new,refit_flags,&input));
+                    assert_eq!(refits(&old.clone(),refit_flags,&input),refits(&new.clone(),refit_flags,&input));
+                }
+            }
+            if n==0 {continue;}
+            for (scenario,percent) in [("nonupdate",0),("mixed",25),("updatable",100)] {
+                for block in 0..8 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let start=Instant::now();
+                        for i in 0..4096 {
+                            let flags=black_box(if i%100<percent {FLAG_ALLOW_UPDATE} else {0});
+                            let geoms=black_box(&input);
+                            let made=if new {TapMade::for_build(flags,geoms)}
+                                else {TapMade {base_flags:flags,layout:title_layout(geoms)}};
+                            black_box(made);
+                        }
+                        println!("unused_refit_layout,{scenario}-{n},{block},{new},{}",start.elapsed().as_nanos());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn refit_layout_reuses_immutable_keys_and_ignores_only_original_fields() {
         let geometry = OwnedGeometry::Triangles {
