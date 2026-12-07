@@ -317,6 +317,33 @@ fn dr44_vector_index_exact(){
 // complete resource layout, not merely a hash or a store/load count.
 pub(crate) const PERIOD: u32 = 1024;
 
+// Diagnostic only: this branch must never supply production timing gates.
+#[cfg(test)]
+thread_local!{
+    static PROFILE:std::cell::Cell<Option<[u64;10]>>=const{std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+pub(crate) fn profile_reset(on:bool){PROFILE.set(on.then_some([0;10]));}
+#[cfg(test)]
+pub(crate) fn profile_read()->Option<[u64;10]>{PROFILE.get()}
+#[cfg(test)]
+pub(crate) struct ProfileTimer(Option<std::time::Instant>);
+#[cfg(test)]
+pub(crate) fn profile_timer()->ProfileTimer{
+    ProfileTimer(PROFILE.get().is_some().then(std::time::Instant::now))
+}
+#[cfg(test)]
+impl ProfileTimer{
+    pub(crate) fn mark(&mut self,phase:usize){
+        if let Some(start)=self.0{
+            let now=std::time::Instant::now();
+            let elapsed=now.duration_since(start).as_nanos() as u64;
+            PROFILE.with(|p|{if let Some(mut times)=p.get(){times[phase]+=elapsed;p.set(Some(times));}});
+            self.0=Some(now);
+        }
+    }
+}
+
 // Only the synthetic WARP fixture supplies placement availability. Real
 // D3D12 placed resources, physical range tracking, bound descriptors,
 // current shadow identities and the production recorder remain mandatory.
