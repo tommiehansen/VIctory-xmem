@@ -2318,6 +2318,60 @@ mod tests {
     }
 
     #[test]
+    fn raw_row_fusion_requires_exact_data_uses_and_memory_regions() {
+        for case in 0..9 {
+            let Kit { mut m, b, pure, writes, .. } = kit();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let f32t = m.float();
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t,i32t]);
+            let ty = m.func_ty(i32t, vec![i32t,i32t,props]);
+            let annotate = m.function("dx.op.annotateHandle",ty,Some(Attr::ReadNone),false);
+            let ret = m.named_struct("dx.types.ResRet.f32",vec![f32t,f32t,f32t,f32t,i32t]);
+            let ty = m.func_ty(ret,vec![i32t,i32t,i32t,i32t,i8t,i32t]);
+            let load = m.function("dx.op.rawBufferLoad.f32",ty,Some(Attr::ReadOnly),false);
+            let op = m.i32(216);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let kind = m.i32(if case == 6 {0x100b} else {11});
+            let desc = m.aggregate(props,&[kind,zero]);
+            let h = m.call(b,annotate,vec![op,zero,desc]);
+            let h2 = if case == 2 {m.call(b,annotate,vec![op,one,desc])} else {h};
+            let op = m.i32(139);
+            let four = m.i32(4);
+            let u = m.undef(i32t);
+            let single = m.i8(1);
+            let wide = m.i8(3);
+            let (start,end) = match case {
+                4 => (m.i32(12),m.i32(16)),
+                5 => {
+                    let x = m.call(b,pure,vec![zero,one]);
+                    (x,m.bin(b,Bin::Add,x,four))
+                }
+                7 => (four,zero),
+                _ => (zero,four),
+            };
+            let first = m.call(b,load,vec![op,h,start,u,if case==8 {wide} else {single},four]);
+            let a = m.extract(b,first,0);
+            let a = m.cast(b,Cast::Bitcast,a,i32t);
+            if case == 1 { m.call(b,writes,vec![a,zero]); }
+            if case == 3 {
+                let status = m.extract(b,first,4);
+                m.call(b,writes,vec![status,zero]);
+            }
+            let second = m.call(b,load,vec![op,h2,end,u,single,four]);
+            let extracted = m.extract(b,second,0);
+            let v = m.cast(b,Cast::Bitcast,extracted,i32t);
+            m.call(b,writes,vec![a,v]);
+            m.terminate(b,Term::Ret);
+            assert_eq!(m.fuse_raw_rows(),matches!(case,0|8),"case {case}");
+            let V::Inst(i) = extracted else {unreachable!()};
+            assert!(matches!(m.insts[i as usize].op,Op::Extract(src,channel)
+                if (src,channel)==if matches!(case,0|8) {(first,1)} else {(second,0)}));
+        }
+    }
+
+    #[test]
     fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
         for (uav, write, back_edge, different_offset, same) in [
             (false, false, false, false, true),
