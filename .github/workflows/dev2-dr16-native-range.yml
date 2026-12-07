@@ -1,0 +1,33 @@
+name: DR XVI native exact fixed range
+on:
+  push:
+    branches: ['dev2/dr16-native-fixed-range-20261207']
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Exact fixed range baseline native and candidate
+        shell: bash
+        env:
+          VICTORY_NATIVE_ABI_EXPORT: abi
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib native_wide_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
+          test "$(grep -c DR12_ABI_GPU_EXACT abi.log)" = 27
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-range-dxil
+          path: |
+            abi
+            abi.log

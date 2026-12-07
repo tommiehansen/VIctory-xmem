@@ -526,6 +526,10 @@ pub(crate) struct NativeRawPrepared {
     len: u32,
 }
 
+impl NativeRawPrepared {
+    pub(crate) fn len(&self) -> u32 { self.len }
+}
+
 fn read_native_record(handle: u64) -> Option<[u32; 8]> {
     let mut bytes = [0u8; 32];
     crate::host::read_into(handle as *const u8, &mut bytes).then(||

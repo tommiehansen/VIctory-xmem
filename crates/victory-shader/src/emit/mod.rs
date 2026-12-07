@@ -536,6 +536,49 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
 }
 
 pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
+
+// A native fixed wide load's complete byte range is part of the existing
+// UserData identity. No runtime registry and no separate descriptor.
+const NATIVE_RANGE_BASE: u32 = 0x20_0000;
+
+pub fn native_range_word(offset: u32, bytes: u32) -> Option<u32> {
+    if offset > 4092 || offset % 4 != 0 || !matches!(bytes, 8 | 12 | 16) {
+        return None;
+    }
+    Some(NATIVE_RANGE_BASE + offset * 4 + (bytes / 4 - 2))
+}
+
+pub fn native_range_bounds(kind: u32) -> Option<(u32, u32)> {
+    let code = kind.checked_sub(NATIVE_RANGE_BASE)?;
+    if code >= 0x4000 { return None; }
+    let offset = code >> 2;
+    let bytes = (code & 3) * 4 + 8;
+    (native_range_word(offset, bytes) == Some(kind)).then_some((offset, bytes))
+}
+
+pub fn native_range_offset(kind: u32, len: u32) -> Option<u32> {
+    let (offset, bytes) = native_range_bounds(kind)?;
+    Some(if offset.checked_add(bytes)? <= len { offset } else { 0xFFFF_FFF0 })
+}
+
+#[cfg(test)]
+#[test]
+fn native_range_words_keep_whole_access_bounds() {
+    for offset in (0..=4092).step_by(4) {
+        for bytes in [8, 12, 16] {
+            let word = native_range_word(offset, bytes).unwrap();
+            assert_eq!(native_range_bounds(word), Some((offset, bytes)));
+            for len in [0, offset, offset + bytes - 1, offset + bytes, u32::MAX] {
+                assert_eq!(native_range_offset(word, len),
+                    Some(if offset + bytes <= len { offset } else { 0xFFFF_FFF0 }));
+            }
+        }
+    }
+    for (offset, bytes) in [(1, 8), (4096, 8), (0, 4), (0, 20), (u32::MAX, 16)] {
+        assert_eq!(native_range_word(offset, bytes), None);
+    }
+    assert_eq!(native_range_bounds(USER_NATIVE_RAW_SRV), None);
+}
 /// A pinned canonical texture slot, retaining the ordinary texture refresh path.
 pub const USER_NATIVE_TEXTURE_SRV: u32 = 0x10C;
 

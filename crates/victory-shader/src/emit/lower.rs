@@ -44,6 +44,15 @@ fn stays_on_guest_page(bits: u32, residue: u32, offset: i32) -> bool {
 
 thread_local! {
     static NATIVE_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static NATIVE_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn native_range_enabled() -> bool {
+    #[cfg(test)]
+    { return NATIVE_RANGE.get(); }
+    #[cfg(not(test))]
+    { true }
 }
 
 pub(super) fn with_native_fixed<T>(f: impl FnOnce() -> T) -> T {
@@ -18422,11 +18431,23 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    let off = if count > 1 && !uav
-                        && matches!(src, Source::Loaded { load, first: 0 }
-                            if self.native_fixed_descriptor(*load).is_some())
-                    {
-                        self.native_wide_at(h, off, 4 * count)
+                    let fixed = match src {
+                        Source::Loaded { load, first: 0 } if count > 1 && !uav =>
+                            self.native_fixed_descriptor(*load),
+                        _ => None,
+                    };
+                    let off = if let Some((slot, word)) = fixed {
+                        // This shape already excludes dynamic offsets and
+                        // indexed wide loads. The retained native view's
+                        // validated byte extent decides the complete access.
+                        if native_range_enabled()
+                            && let Some(byte) = self.s.m.int_value(off).and_then(|v| u32::try_from(v).ok())
+                            && let Some(kind) = super::native_range_word(byte, 4 * count)
+                        {
+                            self.host_word(RootType::Other(kind), slot, word)
+                        } else {
+                            self.native_wide_at(h, off, 4 * count)
+                        }
                     } else { self.at(h, off, 4 * count) };
                     self.s.op(
                         c,
@@ -21366,7 +21387,17 @@ mod tests {
             let native=super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
             assert!(native.record_ranges.1 < base.record_ranges.1);
             assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
-            for (mode, lowered) in [base,native].into_iter().enumerate() {
+            let mut variants = vec![base];
+            if width > 1 {
+                super::NATIVE_RANGE.set(false);
+                let prior = super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+                super::NATIVE_RANGE.set(true);
+                assert!(prior.user_data.iter().all(|u| !matches!(u.root, RootType::Other(k) if super::super::native_range_bounds(k).is_some())));
+                assert!(native.user_data.iter().any(|u| matches!(u.root, RootType::Other(k) if super::super::native_range_bounds(k) == Some((offset, width * 4)))));
+                variants.push(prior);
+            }
+            variants.push(native);
+            for (mode, lowered) in variants.into_iter().enumerate() {
                 assert_eq!(lowered.wave_size,None,"lane-independent fixture must not require a fixed wave");
                 let mut shader=HostShader {
                     stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
@@ -21390,12 +21421,21 @@ mod tests {
                         (RootType::Table,0)=>0,
                         (RootType::Table,1)=>32,
                         (RootType::Other(k),0) if k==super::super::USER_NATIVE_RAW_SRV=>0,
+                        (RootType::Other(k),0) if super::super::native_range_bounds(k).is_some()=>0,
                         _=>panic!("unexpected ABI root {u:?}"),
                     };
                 }
                 for pattern in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
                     [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
-                    let data = &pattern[..if width == 1 { 2 } else { 4 }];
+                    for words in if width == 1 { vec![2usize] } else { vec![1, 2, 3, 4] } {
+                    let data = &pattern[..words];
+                    for u in &shader.user_data {
+                        if let RootType::Other(kind) = u.root {
+                            if let Some(at) = super::super::native_range_offset(kind, data.len() as u32 * 4) {
+                                constants[u.index as usize] = at;
+                            }
+                        }
+                    }
                     let mut records=vec![0u32;16+data.len()];
                     for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,data.len() as u32*4),
                         (u64::from(RECORDS_SPACE),lanes*width*4)].into_iter().enumerate() {
@@ -21417,7 +21457,8 @@ mod tests {
                         data.get((offset/4) as usize..(offset/4+width) as usize)
                             .map_or_else(|| vec![0; width as usize], |v| v.to_vec())
                     };
-                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode}");
+                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode} len={words}");
+                    }
                 }
                 println!("DR12_ABI_GPU_EXACT structured={structured} width={width} offset={offset} mode={mode}");
             }

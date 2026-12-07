@@ -2014,7 +2014,7 @@ impl State {
 
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
-    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
+    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32, u32)>> {
         use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
@@ -2048,31 +2048,32 @@ impl State {
                     return None;
                 }
                 let address = table.checked_add(u64::from(u.dword) * 4)?;
-                if positions.contains(&(u.slot, u.dword)) { continue; }
+                if positions.iter().any(|&(slot, word, _)| slot == u.slot && word == u.dword) { continue; }
                 let kind = t.used.iter().find(|v| v.root == RootType::Table
                     && v.slot == u.slot && v.table_offset_dwords == u.dword)?.kind;
                 if u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV) {
                     if kind != ResourceType::Srv { return None; }
                     let lease = crate::records::native_texture_snapshot(address)?;
-                    bindings.push((u.slot,u.dword,lease.index()));
+                    bindings.push((u.slot,u.dword,lease.index(),0));
                     textures.push(lease);
                 } else {
-                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
-                    positions.push((u.slot, u.dword));
+                    let snapshot = crate::records::native_raw_snapshot(address, kind)?;
+                    positions.push((u.slot, u.dword, snapshot.len()));
+                    pending.push(snapshot);
                 }
             }
         }
         if !pending.is_empty() {
             let first = list.prepare_native_raw(&pending)?;
-            bindings.extend(positions.into_iter().enumerate().map(|(i,(slot,word))|
-                (slot,word,first+i as u32)));
+            bindings.extend(positions.into_iter().enumerate().map(|(i,(slot,word,len))|
+                (slot,word,first+i as u32,len)));
         }
         list.keep_native_textures(textures);
         Some(bindings)
     }
 
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
-        native: &[(u8, u32, u32)]) -> bool
+        native: &[(u8, u32, u32, u32)]) -> bool
     {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -2251,13 +2252,23 @@ impl State {
                 for u in &t.host.user_data {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV)) {
-                        let Some(&(_, _, index)) = native.iter().find(|&&(slot, word, _)| slot == u.slot && word == u.dword) else {
+                        let Some(&(_, _, index, _)) = native.iter().find(|&&(slot, word, _, _)| slot == u.slot && word == u.dword) else {
                             return false;
                         };
                         values[u.index as usize] = index;
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
+                        if victory_shader::emit::native_range_bounds(kind).is_some() {
+                            let Some(&(_, _, _, len)) = native.iter().find(|&&(slot, word, _, _)| slot == u.slot && word == u.dword) else {
+                                return false;
+                            };
+                            let Some(offset) = victory_shader::emit::native_range_offset(kind, len) else {
+                                return false;
+                            };
+                            values[u.index as usize] = offset;
+                            continue;
+                        }
                         use victory_shader::emit::USER_ROOT_ADDRESS;
                         values[u.index as usize] =
                             if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
