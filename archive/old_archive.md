@@ -5,3 +5,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [PHASES-8-10.md](2026-12-07/PHASES-8-10.md) — blob `52c6ea7423a0c41cc05de79b16bd10cd553e13bc`
 - [DR-XV-SEMANTIC-MEMORY.md](2026-12-07/DR-XV-SEMANTIC-MEMORY.md) — blob `6ab182a70a6b6839cb7a001563c893577454d87d`
 - [HWRT-ISSUE-658.md](2026-12-07/HWRT-ISSUE-658.md) — blob `10c61c0500028c2b12e7ac18c0a3a3de72ad8eb3`
+
+- [Subsequent Dev/Lead delta snapshot](2026-12-07/PHASES-8-10-90d14993.md) — original blob `90d14993107787c466eaeed8eebde170d83be310`; includes lifetime repro and root serialization handoff. Superseded by current register.
