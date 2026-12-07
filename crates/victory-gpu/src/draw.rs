@@ -2302,7 +2302,7 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table::<COMPACT>(list, None, param, compute, false) {
                             return false;
                         }
                         continue;
@@ -2314,7 +2314,7 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table::<COMPACT>(list, Some(address), param, compute, biased) {
                             return false;
                         }
                         continue;
@@ -2371,7 +2371,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav::<COMPACT>(list, address, param, compute, writes) {
                     return false;
                 }
             }
@@ -2983,7 +2983,7 @@ impl State {
     /// must be dropped.
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
-    fn root_uav(
+    fn root_uav<const COMPACT:bool>(
         &mut self,
         list: &HostList,
         address: Option<u64>,
@@ -3024,14 +3024,19 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = (if COMPACT { host.dynamic_single() } else { host.dynamic(1) }) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = if COMPACT && s.in_place() {
+                        // The placed Shadow stores the immutable host-buffer bias.
+                        s.offset(*a)
+                    } else {
+                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        s.gpu(*a) - base
+                    };
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
@@ -3068,7 +3073,7 @@ impl State {
     /// view (no address, no host copy, or an address not on 16 bytes). One
     /// dynamic slot per address per list, given back with the list's
     /// others. False if no slot could be had or no view heap is bound.
-    fn root_srv_table(
+    fn root_srv_table<const COMPACT:bool>(
         &mut self,
         list: &HostList,
         address: Option<u64>,
@@ -3094,7 +3099,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = (if COMPACT { host.dynamic_single() } else { host.dynamic(1) }) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -3103,8 +3108,13 @@ impl State {
                 match &shadow {
                     Some((a, s)) => {
                         // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                        let offset = s.gpu(*a) - base;
+                        let offset = if COMPACT && s.in_place() {
+                            // The placed Shadow stores the immutable host-buffer bias.
+                            s.offset(*a)
+                        } else {
+                            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                            s.gpu(*a) - base
+                        };
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
