@@ -59,3 +59,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT completed #633 and pre-integration checkpoint](2026-12-07/HWRT-ISSUE-658-bbe7098b.md) — byte-identical blob `bbe7098b6eeef498f52f00bbe8d00c72450b938d`; exact diagnostics, integrated pins and qualification details.
 
 - [HWRT pre-CI lean diagnostic checkpoint](2026-12-07/HWRT-ISSUE-658-86f087c8.md) — byte-identical blob `86f087c843363e190a4bdcf405c315c143496dfc`, prior source pins and evidence.
+
+- [HWRT rejected index-word candidate and pre-retirement qualification](2026-12-07/HWRT-ISSUE-658-37872cc5.md) — byte-identical blob `37872cc5bc9b03c2c9357ffa56a8efbad847c201`.
