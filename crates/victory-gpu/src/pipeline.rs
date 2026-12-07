@@ -259,7 +259,7 @@ pub(crate) fn dr36_native_copy_guest_pipeline()->This {
     let container=victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC,&fspx)]);
     assert!(translate(&container).expect("actual guest translation").native_copy);
     let mut p=std::ptr::null();
-    assert_eq!(create_compute_from(&container,&PIPELINE_IIDS[0],&mut p),S_OK);
+    assert_eq!(create_compute_from(&container,&PIPELINE_IIDS[0],&mut p),crate::object::S_OK);
     assert!(host_pipeline_for_dispatch(p).is_some());
     p
 }
