@@ -1,7 +1,7 @@
-name: Dev2 DR32 semantic ownership and cold routing
+name: Dev2 DR33 semantic cold bypass
 on:
   push:
-    branches: ['dev2/dr32-semantic-ownership-20261207']
+    branches: ['dev2/dr33-replication-bypass-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,8 +35,8 @@ jobs:
           ./oracle kernel.spv ${{ matrix.block }} | tee oracle.log
           test "$(grep -c '^DR32_WARM_EXACT ' oracle.log)" -eq 9
           test "$(grep -c '^DR32_WARM_PAIR ' oracle.log)" -eq 216
-          test "$(grep -c '^DR32_POP_EXACT ' oracle.log)" -eq 9
-          test "$(grep -c '^DR32_POP_PAIR ' oracle.log)" -eq 216
+          test "$(grep -c '^DR33_BYPASS_EXACT ' oracle.log)" -eq 9
+          test "$(grep -c '^DR33_BYPASS_PAIR ' oracle.log)" -eq 216
           test "$(grep -c '^DR32_OWNER_EXACT ' oracle.log)" -eq 9
           test "$(grep -c '^DR32_COLD_EXACT ' oracle.log)" -eq 35
           test "$(grep -c '^DR32_COLD_PAIR ' oracle.log)" -eq 840
