@@ -1,7 +1,7 @@
-name: DR XLI direct occlusion fallback
+name: DR XLIII prepared occlusion route
 on:
   push:
-    branches: ['btd/dr41-direct-occlusion-fallback-20261207']
+    branches: ['btd/dr43-occlusion-prepared-route-20261207']
 jobs:
   host:
     runs-on: windows-latest
