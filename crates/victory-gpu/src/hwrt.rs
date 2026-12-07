@@ -1223,6 +1223,34 @@ fn record_sanitize_homogeneous(l: &ID3D12GraphicsCommandList4, root: &ID3D12Root
     }
 }
 
+// The root signature and counters are invariant for a direct batch. A PSO
+// switch does not invalidate root arguments; only geometry addresses and
+// constants vary per dispatch. Preserve original dispatch order.
+fn record_sanitize_direct_batch(l: &ID3D12GraphicsCommandList4, root: &ID3D12RootSignature,
+    clamp: &ID3D12PipelineState, copy: &ID3D12PipelineState, src: u64, dst: u64,
+    counts: u64, tasks: &[SanitizeTask]) {
+    let Some(first) = tasks.first() else { return };
+    let mut kind = first.kind;
+    unsafe {
+        l.SetComputeRootSignature(root);
+        l.SetPipelineState(if kind == 0 { clamp } else { copy });
+        l.SetComputeRootUnorderedAccessView(3, counts);
+        for t in tasks {
+            if kind != t.kind {
+                kind = t.kind;
+                l.SetPipelineState(if kind == 0 { clamp } else { copy });
+            }
+            let va = src + u64::from(t.src);
+            let [x, y] = groups_of(t.count);
+            let params = [t.count, t.limit, (va & 15) as u32, t.mode, x];
+            l.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, va & !15);
+            l.SetComputeRootUnorderedAccessView(2, dst + u64::from(t.dst));
+            l.Dispatch(x, y, 1);
+        }
+    }
+}
+
 static SANITIZE_GRAPH_SAVED: AtomicU64 = AtomicU64::new(0);
 static SANITIZE_GRAPH_ADMITTED: AtomicU64 = AtomicU64::new(0);
 static SANITIZE_GRAPH_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -7490,6 +7518,19 @@ impl HwRtManager {
             SANITIZE_GRAPH_SAVED.fetch_add((graph.tasks.len() - 1) as u64, Ordering::Relaxed);
             return;
         }
+        if graph.tasks.len() > 1 {
+            let Some(l) = list4(list) else { return };
+            let counts = {
+                let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                list.keep(&pool.stats);
+                unsafe { pool.stats.GetGPUVirtualAddress() + SANITIZE_COUNTS_AT }
+            };
+            // Source and destination are already retained by the list, as in
+            // the individual direct path. Keep the same stats owner once.
+            record_sanitize_direct_batch(&l, &self.sanitize_root, &self.clamp_ib_pso, &self.copy_vb_pso,
+                graph.src_base, graph.dst_base, counts, &graph.tasks);
+            return;
+        }
         for t in graph.tasks {
             let pso = if t.kind == 0 { &self.clamp_ib_pso } else { &self.copy_vb_pso };
             self.sanitize(list, pso, graph.src_base + u64::from(t.src), graph.dst_base + u64::from(t.dst), t.count, t.limit, t.mode);
@@ -11393,6 +11434,8 @@ mod tests {
                 if let Some((params, x, y)) = &packed {
                     let pso = if arm == 2 { select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params) } else { &homogeneous };
                     record_sanitize_homogeneous(&l, &hroot, pso, src_va, dst_va, counts_va, params, *x, *y);
+                } else if arm == 2 || arm == 3 {
+                    record_sanitize_direct_batch(&l, &base_root, &clamp, &copy, src_va, dst_va, counts_va, &tasks);
                 } else {
                     for t in &tasks {
                         let va = src_va + u64::from(t.src);
@@ -11442,6 +11485,9 @@ mod tests {
                 (ns, gpu_ns, record_ns)
             };
             run(0, 1); run(2, 1);
+            // Exercise the new direct recorder even for admitted shapes,
+            // including mixed PSO transitions and exact counter readback.
+            run(3, 1);
             for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
                 let times = order.map(|arm| run(arm * 2, 1));
