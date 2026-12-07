@@ -428,6 +428,15 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
     hosted(this, true).and_then(|made| made.1)
 }
 
+/// A coherent depth/twin pair from one hosted lookup. Both Arcs belong to
+/// the same immutable host allocation; never retain a guest pointer here.
+#[cfg(windows)]
+pub(crate) fn depth_twin_pair(this: This) -> Option<(std::sync::Arc<HostTexture>,std::sync::Arc<Twin>)> {
+    if this.is_null() {return None;}
+    let (depth,twin)=hosted(this,true)?;
+    Some((depth,twin?))
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
 pub(crate) fn twin_resource<'a>(

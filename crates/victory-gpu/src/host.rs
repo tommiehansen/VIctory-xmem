@@ -5407,7 +5407,6 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
@@ -5415,6 +5414,19 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
+        self.twin_use_owned(depth,twin,colour,write)
+    }
+
+    /// Depth target only: avoid a second hosted lookup and temporary Arc
+    /// pair. The original twin ownership and state update remains shared.
+    pub(crate) fn depth_target_twin(&self,resource:crate::object::This,write:bool)->bool {
+        let Some((depth,twin))=crate::resource::depth_twin_pair(resource) else {return false;};
+        self.twin_use_owned(depth,twin,false,write)
+    }
+
+    fn twin_use_owned(&self,depth:std::sync::Arc<crate::resource::HostTexture>,
+        twin:std::sync::Arc<crate::resource::Twin>,colour:bool,write:bool)->bool {
+        const UNORDERED_ACCESS:u32=0x8;
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins

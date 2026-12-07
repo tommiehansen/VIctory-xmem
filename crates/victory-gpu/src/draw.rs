@@ -1967,12 +1967,21 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.index_set = direct.is_some().then_some(self.index_stamp);
         }
-        self.settle_draw_targets(list);
+        self.settle_draw_targets_for_pipeline(list,p);
         true
     }
 
     #[inline]
     pub(crate) fn settle_draw_targets(&mut self, list: &HostList) {
+        self.settle_depth_impl(list,false,false);
+    }
+
+    pub(crate) fn settle_draw_targets_for_pipeline(&mut self,list:&HostList,p:&HostPipeline) {
+        self.settle_depth_impl(list,p.depth_readonly,true);
+    }
+
+    #[inline]
+    fn settle_depth_impl(&mut self,list:&HostList,pso_readonly:bool,selected:bool) {
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
         // the depth read state, together with the shader read states
@@ -1991,7 +2000,7 @@ impl State {
         } else {
             DEPTH_WRITE
         };
-        let settled_state = state | 0;
+        let settled_state = state | if pso_readonly {1<<31} else {0};
         if self.settled == (list.epoch(), self.depth, settled_state) {
             return;
         }
@@ -2011,12 +2020,16 @@ impl State {
             // Only a DSV with every existing plane explicitly read-only
             // proves that this draw cannot invalidate the colour twin.
             // Still synchronize prior UAV writes and retain the same owner.
-            if legacy || self.depth_state != DEPTH_READ {
-                list.twin_use(self.depth as This, false, true);
-            } else if crate::resource::depth_and_unordered(self.depth as This) {
-                // A twin is impossible without these immutable creation flags.
-                // Keep the original bind path and normal state/owner settlement.
-                list.twin_use(self.depth as This, false, false);
+            let write=legacy || (!pso_readonly && self.depth_state!=DEPTH_READ);
+            if selected {
+                // The selected PSO is already known, so no additional
+                // lookup. Both writable and read-only twins use one
+                // coherent ownership lookup and original transition path.
+                if write || crate::resource::depth_and_unordered(self.depth as This) {
+                    list.depth_target_twin(self.depth as This,write);
+                }
+            } else if write || crate::resource::depth_and_unordered(self.depth as This) {
+                list.twin_use(self.depth as This,false,write);
             }
             crate::list::ensure_state(list, self.depth as This, state);
         }
