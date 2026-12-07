@@ -505,6 +505,94 @@ mod tests {
         (ns,misses,peak,if hot {made} else {unique.len() as u64})
     }
 
+    // Diagnostic only: fresh caches, identical payloads and list ownership.
+    // Time individual phases separately, not as a replacement for the existing gate.
+    fn cold_profile_arm(h:&crate::host::Host, payload:&[u8], packed:bool)->[u128;3] {
+        const N:usize=32;
+        let list=h.new_list().unwrap();
+        let mut caches:Vec<_>=(0..N).map(|_|ActualCache::new(meshlet_cache::BUDGET)).collect();
+        let mut retained=Vec::with_capacity(N);
+        let mut times=[0u128;3];
+        for (i,c) in caches.iter_mut().enumerate() {
+            let k=key(i);
+            let start=Instant::now();
+            if packed {
+                let admission={
+                    let guard=c.packed.read().unwrap();
+                    assert!(guard.get_packed(&k).is_none());
+                    guard.upload_admission()
+                };
+                let lookup=start.elapsed().as_nanos();
+                let start=Instant::now();
+                let e=upload(&h.device,payload,&c.uploads,admission).unwrap();
+                let alloc=start.elapsed().as_nanos();
+                let start=Instant::now();
+                let (group,charge)=e.cache_charge(payload.len());
+                list.keep(e.buffer());
+                let ret=(e.buffer().clone(),e.gpu_va());
+                {
+                    let mut guard=c.packed.write().unwrap();
+                    guard.note_small_upload(is_small(payload.len()));
+                    guard.insert_packed(k,e,group,charge);
+                }
+                times[2]+=start.elapsed().as_nanos();
+                times[0]+=lookup;times[1]+=alloc;
+                retained.push(ret);
+                assert_eq!(c.packed.read().unwrap().stats().bytes,(payload.len() as u64).next_multiple_of(BLOCK));
+            } else {
+                assert!(c.old.read().unwrap().get(&k).is_none());
+                let lookup=start.elapsed().as_nanos();
+                let start=Instant::now();
+                let (buffer,va,charge)=original(&h.device,payload);
+                let alloc=start.elapsed().as_nanos();
+                let start=Instant::now();
+                list.keep(&buffer);
+                let ret=(buffer.clone(),va);
+                c.old.write().unwrap().insert(k,Arc::new(OldEntry{buffer,va,charge}));
+                times[2]+=start.elapsed().as_nanos();
+                times[0]+=lookup;times[1]+=alloc;
+                retained.push(ret);
+                assert_eq!(charge,(payload.len() as u64).next_multiple_of(BLOCK));
+            }
+        }
+        let bytes=payload.len() as u64;
+        let back=h.read_back_buffer(bytes*N as u64).unwrap();
+        let l=list4(&list).unwrap();
+        for (i,(buffer,va)) in retained.iter().enumerate() {
+            let base=unsafe {buffer.GetGPUVirtualAddress()};
+            unsafe {l.CopyBufferRegion(&back,i as u64*bytes,buffer,*va-base,bytes);}
+        }
+        list.keep(&back);
+        drop(caches);drop(retained);
+        list.close();h.execute(&[&list]);
+        assert!(unsafe {h.device.GetDeviceRemovedReason()}.is_ok());
+        let mut ptr=std::ptr::null_mut();
+        unsafe {back.Map(0,None,Some(&mut ptr)).unwrap();}
+        let got=unsafe {std::slice::from_raw_parts(ptr.cast::<u8>(),payload.len()*N)};
+        for chunk in got.chunks_exact(payload.len()) {assert_eq!(chunk,payload);}
+        unsafe {back.Unmap(0,None);}
+        list.reset();
+        times
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_cold_stage_profile() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for size in [768usize,65536,98304,262144] {
+            let bytes:Vec<u8>=(0..size).map(|i|((i*71+13)&255) as u8).collect();
+            cold_profile_arm(h,&bytes,false);cold_profile_arm(h,&bytes,true);
+            for block in 0..16 {
+                for packed in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let [lookup,allocation,publish]=cold_profile_arm(h,&bytes,packed);
+                    println!("cold_stage,{size},{block},{packed},{lookup},{allocation},{publish}");
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_cold_cache_warp_exact() {
