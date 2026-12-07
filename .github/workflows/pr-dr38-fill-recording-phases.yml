@@ -1,0 +1,15 @@
+name: PR DR38 fill causal recording phases
+on:
+  push:
+    branches: ['pr/dr38-fill-recording-phases-20261207']
+permissions:
+  contents: read
+jobs:
+  phases:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib dr38_native_fill_recording_phases -- --ignored --nocapture --test-threads=1
