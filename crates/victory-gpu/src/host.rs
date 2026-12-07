@@ -5410,7 +5410,6 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
@@ -5418,10 +5417,23 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
-        let side = usize::from(colour);
-        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        self.twin_use_owned(&depth,&twin,colour,write)
+    }
+
+    /// The depth draw already knows its selected PSO; acquire a coherent
+    /// owner pair once instead of repeating hosted() for the same resource.
+    pub(crate) fn twin_use_depth_snapshot(&self,resource:crate::object::This,write:bool)->bool {
+        let Some((depth,Some(twin)))=crate::resource::depth_owners(resource) else {return false;};
+        self.twin_use_owned(&depth,&twin,false,write)
+    }
+
+    fn twin_use_owned(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
+        twin:&std::sync::Arc<crate::resource::Twin>,colour:bool,write:bool)->bool {
+        const UNORDERED_ACCESS:u32=0x8;
+        let side=usize::from(colour);
+        let mut twins=self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
-            .entry(std::sync::Arc::as_ptr(&twin) as usize)
+            .entry(std::sync::Arc::as_ptr(twin) as usize)
             .or_insert_with(|| TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
@@ -5470,7 +5482,7 @@ impl HostList {
         }
         drop(twins);
         if copy {
-            self.twin_copy(&depth, &twin, colour);
+            self.twin_copy(depth, twin, colour);
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
