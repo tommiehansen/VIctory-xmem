@@ -434,6 +434,32 @@ mod tests {
 
     #[test]
     #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_revisit_warp_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for (scenario,budget,size,count) in [
+            ("packed_fits",4u64<<20,768usize,128usize),
+            ("packed_pressure",256u64<<10,4096usize,128usize),
+            ("dedicated_pressure",4u64<<20,65536usize,128usize),
+        ] {
+            let payloads:Vec<Vec<u8>>=(0..count).map(|id|(0..size).map(|j|((id*71+j*31+(id>>8))&255) as u8).collect()).collect();
+            let ops:Vec<_>=(0..count*4).map(|i|CacheStep::Read(i%count)).collect();
+            actual_arm(h,&payloads,&ops,0,budget,false,false);
+            actual_arm(h,&payloads,&ops,0,budget,true,false);
+            for b in 0..16 {
+                for packed in if b%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let r=actual_arm(h,&payloads,&ops,0,budget,packed,false);
+                    assert!(r.1>=count as u64);
+                    if !packed || scenario=="packed_fits" {assert_eq!(r.1,count as u64);}
+                    println!("packed_revisit,{scenario},{b},{packed},{},{},{},{}",r.0,r.1,r.2,r.3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_cache_warp_exact() {
         assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
         let h=host().expect("software D3D12 host");
