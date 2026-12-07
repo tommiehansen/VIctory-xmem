@@ -6822,7 +6822,7 @@ void main() {{
                 let selected=if candidate {
                     list.prepare_native_raw_minimum_owned(record)
                 } else {
-                    list.prepare_native_raw(std::slice::from_ref(&record))
+                    list.dev2_prepare_native_raw_legacy(std::slice::from_ref(&record))
                 }.unwrap();
                 let selected=if let RootType::Other(kind)=p.stages[0].translated().host.user_data[0].root
                     && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
