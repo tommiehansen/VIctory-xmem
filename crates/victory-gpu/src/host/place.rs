@@ -281,7 +281,7 @@ impl HostList {
         }
         // Keep both waits and every admission/lease check. The opt-in
         // enhanced route changes only recording after complete admission.
-        let doubled=rep::doubling_list(&host.device,&self.list);
+        let doubled=if src_id.is_none(){rep::doubling_list(&host.device,&self.list)}else{None};
         unsafe {
             wait_for_all(host,&self.list);
             if let Some(copy_list)=&doubled{
