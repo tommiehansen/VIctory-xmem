@@ -1,7 +1,7 @@
-name: Dev2 DR19 direct scalar source bit
+name: Dev2 DR19 exact direct quad operations
 on:
   push:
-    branches: ['dev2/dr19-dpp-scalar-mask-20261207']
+    branches: ['dev2/dr19-dpp-quad-intrinsic-20261207']
   workflow_dispatch:
 permissions:
   contents: read
