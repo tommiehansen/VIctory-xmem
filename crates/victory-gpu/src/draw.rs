@@ -5731,11 +5731,18 @@ impl State {
         let batch = self.batch.as_mut().filter(|b| b.wrote == 0)?;
         let (at, signature) = batch.table.place_run_if(args.source(), offset, kind, stride, count, native, || {
             let signature = host_signature(kind, stride)?;
-            // Prove the same source identity as each original singleton lookup.
-            for i in 0..count {
-                let address = arguments.checked_add(u64::from(i * stride))?;
-                if crate::shadow::find(address, u64::from(stride))?.id() != args.id() {
-                    return None;
+            // A single current named-buffer proof suffices when every
+            // original lookup would select the same latest entry. Keep the
+            // exact per-record identity checks for all other cases.
+            if crate::shadow::same_named_indirect_run(&args,arguments,stride,count){
+                #[cfg(test)]
+                DR44_RUN_PROOF_HITS.set(DR44_RUN_PROOF_HITS.get()+1);
+            }else{
+                for i in 0..count {
+                    let address = arguments.checked_add(u64::from(i * stride))?;
+                    if crate::shadow::find(address, u64::from(stride))?.id() != args.id() {
+                        return None;
+                    }
                 }
             }
             // Keep the original per-record deferred refreshes and lifetime.
@@ -6766,6 +6773,11 @@ fn dr42_state_fixed_skip_empty_exact(){
     dr37_state_indirect_group(false,false,true);
 }
 
+#[cfg(test)]
+thread_local!{
+    static DR44_RUN_PROOF_HITS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
+
 #[cfg(all(test, not(feature = "diagnostics")))]
 fn dr37_state_indirect_group(native:bool,single_lookup:bool,fixed_empty:bool) {
     use windows::core::s;
@@ -6821,6 +6833,31 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
     let address=args.as_ptr() as u64;
     let owner=address as usize;
     crate::shadow::register(owner,address,args.len() as u64*4);
+    // Real named map and actual shadow. Check every record count and both
+    // endpoints, including overlapping not-yet-materialized title objects.
+    let proof=crate::shadow::find(address,16).unwrap();
+    assert!(!proof.in_place());
+    let mut proof_cases=0;
+    for count in 1..=32u32{
+        assert!(crate::shadow::same_named_indirect_run(&proof,address,16,count));
+        for i in 0..count{
+            assert_eq!(crate::shadow::find(address+u64::from(i)*16,16).unwrap().id(),proof.id());
+        }
+        proof_cases+=1;
+        if count>1{
+            crate::shadow::register(owner+1,address+16,16);
+            assert!(!crate::shadow::same_named_indirect_run(&proof,address,16,count));
+            assert!(crate::shadow::peek(address+16,16).is_none());
+            crate::shadow::unregister(owner+1,address+16);
+            proof_cases+=1;
+        }
+    }
+    assert!(!crate::shadow::same_named_indirect_run(&proof,address,16,0));
+    assert!(!crate::shadow::same_named_indirect_run(&proof,u64::MAX-8,16,2));
+    assert!(!crate::shadow::same_named_indirect_run(&proof,address,16,65));
+    proof_cases+=3;
+    drop(proof);
+    println!("DR44_NAMED_RUN_PROOF_EXACT cases={proof_cases}");
     let made=HostPipeline{compute:false,mesh:false,pso,root,stages:Vec::new(),slots:0,inputs:Vec::new(),
         rects:false,name:"DR34 State fixture".into(),state:String::new()};
     crate::pipeline::with_test_graphics(made,|pipeline|{
@@ -6856,9 +6893,15 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                     assert!(state.window.is_none());
                 }
                 if fixed_empty{assert_eq!(crate::indirect::DR42_FIXED_HITS.get(),u32::from(candidate));}
+                DR44_RUN_PROOF_HITS.set(0);
                 let ran=if candidate&&!single_lookup&&!fixed_empty{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
-                if count<minimum||!candidate||single_lookup||fixed_empty{assert_eq!(ran,None);}
-                else{assert_eq!(ran,Some(count),"real State activation");}
+                if count<minimum||!candidate||single_lookup||fixed_empty{
+                    assert_eq!(ran,None);
+                    assert_eq!(DR44_RUN_PROOF_HITS.get(),0);
+                }else{
+                    assert_eq!(ran,Some(count),"real State activation");
+                    assert_eq!(DR44_RUN_PROOF_HITS.get(),1,"actual named run proof");
+                }
                 if ran.is_none(){
                     for i in 0..count{assert!(state.execute_indirect(&list,(0,16,1),address+16+u64::from(i)*16,None));}
                 }
