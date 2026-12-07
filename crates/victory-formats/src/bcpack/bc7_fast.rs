@@ -182,7 +182,7 @@ fn row_bits(row: [u16; 8]) -> __m128i {
 
 // The caller checks BMI2 at runtime. SSE2 is baseline for x86_64.
 #[target_feature(enable = "bmi2,sse2")]
-pub(super) fn decode_block(
+pub(super) fn decode_block<const PACKED_REFS: bool>(
     i: usize,
     s: &[u8; 32],
     block: &mut [u8],
@@ -191,7 +191,16 @@ pub(super) fn decode_block(
     history: &mut [History; HISTORY],
 ) -> Result<(), Error> {
     let zero = History::default();
-    let (ep_ref, ix_ref) = references(s, true);
+    let (ep_ref, ix_ref) = if PACKED_REFS {
+        let delta = (_pdep_u32(u32::from(s[0]), 0x55)
+            | _pdep_u32(u32::from(s[1]), 0xaa)) as u8;
+        let ix = (_pdep_u32(u32::from(s[2]), 0x55)
+            | _pdep_u32(u32::from(s[3]), 0xaa)) as u8;
+        let delta = (delta >> 1) ^ (delta & 1).wrapping_neg();
+        (usize::from(ix.wrapping_add(delta)), usize::from(ix))
+    } else {
+        references(s, true)
+    };
     let control = &controls[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
     if control.ctrl == 0 {
         return Err(Error("unused BC7 control code"));
