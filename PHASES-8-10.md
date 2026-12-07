@@ -3,7 +3,7 @@ Read [ACTIVE-CHECKPOINT.md](ACTIVE-CHECKPOINT.md). [Archive index](archive/old_a
 
 
 ## User directive — external PR regressions and replies (P0)
-[Full handoff and source comments](EXTERNAL-PR-REVIEW-HANDOFF-20261207.md). Lead assign #721 native admission, #760/#755/#762 regressions; coordinate lifetime stack, preserve correctness, no regression waivers. #763/#764/#767 positive physical evidence/replies, #305 older closed report; audit all remaining comments, update public PRs and report verified fixes. #762 already acknowledged, not resolved. User mandates all regression closure and substantive replies.
+[External review handoff ACK](EXTERNAL-PR-REVIEW-HANDOFF-20261207.md): PR owns #721/#760/#755/#762 regression/admission closure and replies; Dev2 advisory #721 ABI audit, DR corpus/physical evidence. #762 already replied/Draft; exclude from delivery stack. #767/#763/#764/#305 replies pending. Recheck latest threads. Dev/PR acknowledge multi-draw boundaries; no shared production edit until cleared. See global routing.
 
 ## DR XXIII — Lead acknowledged triple review
 Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). Accepted: DR XV/HWRT finish exclusive stacks; Dev one bounded read-only depth-twin candidate after regression closure; Dev2 one guarded specialization or exact kernel fusion after existing gates; PR selective transfer capability/activation diagnostics only, no production routing until evidence and assignment; DR research only. Deferred broad render graph, direct SPIR-V, blanket SDMA, async compute and arbitrary kernels: insufficient representative evidence. Distributed via ACTIVE-CHECKPOINT.md to all owners; Dev2/PR owner registers linked. No duplicate work or FPS promises.
