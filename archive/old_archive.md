@@ -73,3 +73,5 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XLVIII](2026-12-07/PR-COMPLETION-DR48-85232ca8.md) — exact superseded checkpoint 85232ca81c89aab86b5d418ffc051bb454e85f44.
 
 - [DR XLIX](2026-12-07/PR-COMPLETION-DR49-9ee7c027.md) — exact superseded checkpoint 9ee7c0274ee0a1e67ebf102ed9b5f149a92fd7ac.
+
+- [DR XLIX continuation](2026-12-07/PR-COMPLETION-DR49-9ba4832b.md) — exact superseded checkpoint 9ba4832b8a8d8a91ef1b36d0f077547248983d87.
