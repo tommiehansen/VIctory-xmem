@@ -110,7 +110,7 @@ struct Fixture {
 	Times run(uint32_t mode,uint32_t count,uint32_t period,uint32_t value,uint32_t arm,Plan* plan){
 		require(count>0 && count<=max_count && period>0 && period<=max_count && mode<3,"invalid args");
 		const VkDeviceSize bytes=VkDeviceSize(count+2*guard)*4,offset=guard*4;
-		const bool native=arm!=0; require(arm<=4,"arm"); *plan={};
+		const bool native=arm!=0; require(arm<=5,"arm"); *plan={};
 		const auto start=Clock::now(); begin(); vkCmdResetQueryPool(cmd,queries,0,2);
 		vkCmdFillBuffer(cmd,dst.buffer,0,bytes,sentinel);
 		barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
@@ -126,7 +126,7 @@ struct Fixture {
 		}else if(arm>=2){
 			// fanout: read only the already valid prefix, write disjoint suffix regions.
 			// at most 32 regions per command, no dependency between its regions.
-			const uint32_t fanout=arm==2?32:arm==3?4:8;
+			const uint32_t fanout=arm==5?((count>=1024 && count<=16384 && period<=64)?4:32):arm==2?32:arm==3?4:8;
 			uint32_t written=0;
 			while(written<count){
 				uint32_t prefix=written?written:period;
@@ -171,26 +171,27 @@ struct Fixture {
 };
 static double median(std::vector<double> v){ std::sort(v.begin(),v.end()); return (v[v.size()/2-1]+v[v.size()/2])/2; }
 int main(int argc,char** argv){
-	require(argc>=2,"usage: oracle kernel.spv [--amd]"); Fixture f(argv[1],argc>2 && std::strcmp(argv[2],"--amd")==0);
-	uint64_t checks=0; uint32_t cases=0;
-	for(uint32_t period:{3u,64u}){
-		constexpr uint32_t count=4097;
-		Plan plans[5]{}; std::vector<double> total[4],gpu[4];
-		for(int j=0;j<3;++j) for(uint32_t a=0;a<5;++a) f.run(2,count,period,0,a,&plans[a]);
-		for(int j=0;j<40;++j){
-			Times t[5]{};
-			for(uint32_t k=0;k<5;++k){ uint32_t a=(j/5)%2?(j%5+5-k)%5:(j+k)%5; t[a]=f.run(2,count,period,0,a,&plans[a]); }
-			for(int a=1;a<5;++a){
-				total[a-1].push_back((t[a].total/t[0].total-1)*100); gpu[a-1].push_back(t[a].gpu-t[0].gpu);
+	require(argc>=3,"usage: oracle kernel.spv block [--amd]"); int block=atoi(argv[2]); require(block>=0 && block<3,"block"); Fixture f(argv[1],argc>3 && std::strcmp(argv[3],"--amd")==0);
+	uint64_t checks=0; uint32_t cases=0; bool gate=true;
+	std::array<uint32_t,7> counts={63,1023,1024,4097,16384,16385,262143};
+	for(int ci=0;ci<7;++ci){
+		uint32_t count=counts[(ci+block)%7];
+		for(uint32_t mode=0;mode<3;++mode) for(uint32_t variant=0;variant<(mode==1?1u:mode==0?2u:5u);++variant){
+			uint32_t period=mode==2?std::array<uint32_t,5>{3,64,65,257,4096}[variant]:1, value=variant?0x7fc00001u:0;
+			Plan plans[2]{}; std::vector<double> total,gpu,record,wait;
+			for(int j=0;j<3;++j){ f.run(mode,count,period,value,0,&plans[0]); f.run(mode,count,period,value,5,&plans[1]); }
+			for(int j=0;j<24;++j){
+				Times a{},b{};
+				if((j+block)%2){ b=f.run(mode,count,period,value,5,&plans[1]); a=f.run(mode,count,period,value,0,&plans[0]); }
+				else{ a=f.run(mode,count,period,value,0,&plans[0]); b=f.run(mode,count,period,value,5,&plans[1]); }
+				total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu); record.push_back(b.record-a.record); wait.push_back(b.submit_wait-a.submit_wait);
+				std::printf("DR31_SEM_PAIR block=%d mode=%u count=%u period=%u value=%08x pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f record_us=%.3f,%.3f wait_us=%.3f,%.3f\n",block,mode,count,period,value,j,a.total,b.total,a.gpu,b.gpu,a.record,b.record,a.submit_wait,b.submit_wait);
 			}
-			std::printf("DR30_ADAPT_PAIR period=%u pair=%d total_us=%.3f,%.3f,%.3f,%.3f,%.3f gpu_us=%.3f,%.3f,%.3f,%.3f,%.3f\n",period,j,t[0].total,t[1].total,t[2].total,t[3].total,t[4].total,t[0].gpu,t[1].gpu,t[2].gpu,t[3].gpu,t[4].gpu);
+			double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
+			std::printf("DR31_SEM_EXACT block=%d mode=%u count=%u period=%u value=%08x dispatch=1->0 commands=%u regions=%u barriers=%u logical_bytes=%llu total_pct=%.6f gpu_delta_us=%.3f record_delta_us=%.3f wait_delta_us=%.3f strict_gate=%s\n",block,mode,count,period,value,plans[1].commands,plans[1].regions,plans[1].barriers,(unsigned long long)plans[1].bytes,t,g,median(record),median(wait),t<=0&&g<=0?"PASS":"FAIL");
+			checks+=uint64_t(count+guard*2)*54; ++cases;
 		}
-		for(uint32_t a=1;a<5;++a){
-			double t=median(total[a-1]),g=median(gpu[a-1]);
-			std::printf("DR30_ADAPT_EXACT count=%u period=%u fanout=%u commands=%u regions=%u barriers=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",count,period,a==1?1:a==2?32:a==3?4:8,plans[a].commands,plans[a].regions,plans[a].barriers,t,g,t<=0&&g<=0?"PASS":"FAIL");
-		}
-		checks+=uint64_t(count+guard*2)*215; ++cases;
 	}
-	std::printf("DR30_ADAPT_DIAGNOSTIC cases=%u exact_word_checks=%llu physical_amd=%s no_qualification=true\n",cases,(unsigned long long)checks,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
+	std::printf("DR31_SEM_DIAGNOSTIC block=%d cases=%u exact_word_checks=%llu physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,cases,(unsigned long long)checks,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
 	return 0;
 }
