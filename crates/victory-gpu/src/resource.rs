@@ -5222,7 +5222,39 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4096),expected.as_slice());
             back.Unmap(0,None);
         }
-        let prior=current.version;
+        // Prefix scope owns CPU bytes; a wider view needs only the
+        // uncovered suffix from GPU. The actual recorded copy is smaller.
+        let mut prefix=null;
+        assert_eq!(create_at_address(null,address,&buffer(2048),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut prefix),S_OK);
+        let mut prefix_data=std::ptr::null_mut();
+        let prefix_read=[0usize,2048];
+        assert_eq!(map(prefix,0,prefix_read.as_ptr().cast(),&mut prefix_data),S_OK);
+        unsafe{prefix_data.add(64).write_bytes(0x71,32);}
+        let count=events::test_piece_map_readbacks();
+        let bytes=events::test_piece_map_readback_bytes();
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(events::test_piece_map_readbacks()-count,1);
+        assert_eq!(events::test_piece_map_readback_bytes()-bytes,2048);
+        assert_eq!(unsafe{std::slice::from_raw_parts(mapped.add(64),32)},&[0x71;32]);
+        assert_eq!(unsafe{std::slice::from_raw_parts(mapped.add(2048),2048)},&expected[2048..]);
+        unmap(object,0,empty.as_ptr().cast());
+        let prefix_write=[64usize,96];
+        unmap(prefix,0,prefix_write.as_ptr().cast());
+        expected[64..96].fill(0x71);
+        assert_eq!(resource_release(prefix),0);
+        // Closing the covering scope after planning must reject incomplete
+        // readback before modifying any byte, not land uninitialized gaps.
+        let live=events::piece_view(address,4096).unwrap();
+        let stamp=live.binding.read_stamp().unwrap();
+        let scope=unsafe{live.binding.map_scope(live.system,2048,stamp,None)}.unwrap();
+        let gap=live.binding.map_single_gap(live.system,4096,stamp).unwrap();
+        assert_eq!(gap,(2048,4096));
+        drop(scope);
+        let unchanged=system.clone();
+        let partial=vec![0x99u8;4096];
+        assert!(unsafe{live.binding.map_scope_captured(live.system,4096,stamp,Some(partial.as_ptr()),gap)}.is_none());
+        assert_eq!(system,unchanged);
+        let prior=live.version;
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
         unmap(object,0,empty.as_ptr().cast());
         assert_eq!(events::piece_view(address,4096).unwrap().version,prior);

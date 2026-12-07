@@ -384,9 +384,14 @@ pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:u
 
 #[cfg(all(windows,test))]
 static PIECE_MAP_READBACKS:AtomicU64=AtomicU64::new(0);
+#[cfg(all(windows,test))]
+static PIECE_MAP_READBACK_BYTES:AtomicU64=AtomicU64::new(0);
 
 #[cfg(all(windows,test))]
 pub(crate) fn test_piece_map_readbacks()->u64{PIECE_MAP_READBACKS.load(Ordering::Relaxed)}
+
+#[cfg(all(windows,test))]
+pub(crate) fn test_piece_map_readback_bytes()->u64{PIECE_MAP_READBACK_BYTES.load(Ordering::Relaxed)}
 
 /// Explicit synchronized readback only. No ordinary CPU probe may trigger
 /// a GPU wait or turn GPU ownership into immutable CPU ownership.
@@ -469,45 +474,55 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
         }).flatten();
         if let Some(covered)=covered{return Some((view,stamp,Some(covered)));}
     }
-    let back=host.read_back_buffer(len as u64)?;
-    let list=host.new_list().ok()?;
-    view.binding.retain(&list);list.keep(&back);
-    unsafe{list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset,len as u64);}
-    list.close();
-    host.execute(&[&list]);
-    #[cfg(test)]
-    if map{PIECE_MAP_READBACKS.fetch_add(1,Ordering::Relaxed);}
-    if unsafe{host.device.GetDeviceRemovedReason()}.is_err(){return None;}
-    let mut mapped=std::ptr::null_mut();
-    unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}
-    if mapped.is_null(){return None;}
-    let ok=crate::watch::stable_mapping(||{
-        if !private_piece_system(view.system,len) ||
-            !crate::texture::committed(view.system as *const u8,len){return false;}
-        let _guard=crate::watch::piece_readback_writing(view.system,len);
-        let mut copied=false;
-        with_registry(|r|{
-            let Some(current)=r.piece_view(address,len)else{return;};
-            if !current.same_view(&view) || current.version!=view.version ||
-                !r.piece_readback_allowed(current.version) ||
-                current.binding.read_stamp()!=Some(stamp){return;}
-            // A new CPU scope cannot overwrite bytes of another live
-            // alias. For an explicit non-Map readback, refuse overlapping
-            // scopes rather than replacing unannounced CPU writes.
-            if map{
-                lease=unsafe{current.binding.map_scope(current.system,len,stamp,Some(mapped.cast::<u8>()))};
-                if lease.is_none(){return;}
-            }else{
-                if current.binding.has_mapped_overlap(current.system,len){return;}
-                if !unsafe{crate::safecopy::copy_event(view.system as *mut u8,mapped.cast::<u8>(),len)}{return;}
-            }
-            copied=finish(r,&current);
-        });
-        if copied{crate::watch::wrote(view.system,len);}
-        copied
-    }).unwrap_or(false);
-    unsafe{back.Unmap(0,None);}
-    ok.then_some((view,stamp,lease))
+    // A one-gap plan is advisory until landing. Keep the ordinary full
+    // path as a bounded retry if CPU scope coverage changes in flight.
+    let gap=if map{view.binding.map_single_gap(view.system,len,stamp)}else{None};
+    for (from,to) in gap.into_iter().chain(std::iter::once((0,len))){
+        let back=host.read_back_buffer(len as u64)?;
+        let list=host.new_list().ok()?;
+        view.binding.retain(&list);list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,from as u64,view.binding.buffer(),view.offset.checked_add(from as u64)?,(to-from) as u64);}
+        list.close();
+        host.execute(&[&list]);
+        #[cfg(test)]
+        if map{
+            PIECE_MAP_READBACKS.fetch_add(1,Ordering::Relaxed);
+            PIECE_MAP_READBACK_BYTES.fetch_add((to-from) as u64,Ordering::Relaxed);
+        }
+        if unsafe{host.device.GetDeviceRemovedReason()}.is_err(){return None;}
+        let mut mapped=std::ptr::null_mut();
+        unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}
+        if mapped.is_null(){return None;}
+        let ok=crate::watch::stable_mapping(||{
+            if !private_piece_system(view.system,len) ||
+                !crate::texture::committed(view.system as *const u8,len){return false;}
+            let _guard=crate::watch::piece_readback_writing(view.system,len);
+            let mut copied=false;
+            with_registry(|r|{
+                let Some(current)=r.piece_view(address,len)else{return;};
+                if !current.same_view(&view) || current.version!=view.version ||
+                    !r.piece_readback_allowed(current.version) ||
+                    current.binding.read_stamp()!=Some(stamp){return;}
+                // A new CPU scope cannot overwrite bytes of another live
+                // alias. For an explicit non-Map readback, refuse overlapping
+                // scopes rather than replacing unannounced CPU writes.
+                if map{
+                    lease=unsafe{current.binding.map_scope_captured(current.system,len,stamp,Some(mapped.cast::<u8>()),(from,to))};
+                    if lease.is_none(){return;}
+                }else{
+                    if current.binding.has_mapped_overlap(current.system,len){return;}
+                    if !unsafe{crate::safecopy::copy_event(view.system as *mut u8,mapped.cast::<u8>(),len)}{return;}
+                }
+                copied=finish(r,&current);
+            });
+            if copied{crate::watch::wrote(view.system,len);}
+            copied
+        }).unwrap_or(false);
+        unsafe{back.Unmap(0,None);}
+        if ok{return Some((view,stamp,lease));}
+        if from==0 && to==len{return None;}
+    }
+    None
 }
 
 // Wait probes cannot treat an unmapped synthetic address as satisfied.

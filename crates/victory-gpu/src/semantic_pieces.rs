@@ -359,6 +359,27 @@ pub(crate) mod native {
                 .iter().any(|r|r.start<end && start<r.end)
         }
 
+        // Return a single uncovered interval only if all other bytes
+        // are already owned by live CPU scopes at the same writer stamp.
+        // No extra GPU copy commands for a fragmented set of gaps.
+        pub(crate) fn map_single_gap(&self,start:usize,len:usize,stamp:u64)->Option<(usize,usize)>{
+            let end=start.checked_add(len)?;
+            let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|
+                r.start<end && start<r.end && r.stamp!=stamp){return None;}
+            let mut at=start;
+            let mut gap=None;
+            for r in &*mapped{
+                if r.end<=at{continue;}
+                if r.start>=end{break;}
+                if r.start>at && gap.replace((at-start,r.start-start)).is_some(){return None;}
+                at=at.max(r.end.min(end));
+                if at==end{break;}
+            }
+            if at<end && gap.replace((at-start,len)).is_some(){return None;}
+            gap.filter(|&(from,to)|from!=0 || to!=len)
+        }
+
         // A second alias can reuse fully covered CPU bytes without another
         // GPU copy. Validate and extend the lease under the same mutex.
         pub(crate) fn map_scope_covered(&self,start:usize,len:usize,stamp:u64)->Option<MapLease>{
@@ -387,12 +408,33 @@ pub(crate) mod native {
         // mapped view may land GPU bytes only in uncovered gaps.
         // A scope from a different GPU writer stamp cannot be reused.
         pub(crate) unsafe fn map_scope(&self,start:usize,len:usize,stamp:u64,src:Option<*const u8>)->Option<MapLease>{
+            unsafe{self.map_scope_captured(start,len,stamp,src,(0,len))}
+        }
+
+        // The source is valid only inside captured. Revalidate every
+        // uncovered gap before writing any system bytes. If an earlier
+        // scope closed during the GPU copy, the caller retries full readback.
+        pub(crate) unsafe fn map_scope_captured(&self,start:usize,len:usize,stamp:u64,
+            src:Option<*const u8>,captured:(usize,usize))->Option<MapLease>{
             let end=start.checked_add(len)?;
             let range=MapRange{start,end,stamp};
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
             if mapped.iter().any(|r|r.start<end && start<r.end && r.stamp!=stamp){return None;}
             mapped.try_reserve(1).ok()?;
             if let Some(src)=src{
+                let (from,to)=captured;
+                if from>to || to>len{return None;}
+                if captured!=(0,len){
+                    let mut at=start;
+                    for r in &*mapped{
+                        if r.end<=at{continue;}
+                        if r.start>=end{break;}
+                        if r.start>at && (at-start<from || r.start-start>to){return None;}
+                        at=at.max(r.end.min(end));
+                        if at==end{break;}
+                    }
+                    if at<end && (at-start<from || len>to){return None;}
+                }
                 let copy=|from:usize,to:usize|{
                     from==to || unsafe{crate::safecopy::copy_event(from as *mut u8,src.add(from-start),to-from)}
                 };
