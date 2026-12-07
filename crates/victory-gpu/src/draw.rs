@@ -6720,3 +6720,147 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual indexed WARP draw and shadow IA preparation timing"]
+fn pr_shadow_ia_indexed_draw_paired() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32_FLOAT,DXGI_FORMAT_R32G32B32A32_FLOAT,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R16_UINT,DXGI_SAMPLE_DESC};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let buffers=[crate::resource::test_buffer(65536),crate::resource::test_buffer(65536),crate::resource::test_buffer(65536)];
+    let addresses=buffers.map(|b|crate::resource::buffer_bytes(b).unwrap().0 as u64);
+    for side in 0..2 {
+        let color=if side==0{[1.0f32,0.0,0.0,1.0]}else{[0.0,1.0,0.0,1.0]};
+        let verts=[[-1.0f32,-1.0],[3.0,-1.0],[-1.0,3.0]];
+        for (i,p) in verts.into_iter().enumerate() {
+            let at=unsafe{(addresses[side] as *mut f32).add(i*6)};
+            unsafe{
+                std::ptr::copy_nonoverlapping(p.as_ptr(),at,2);
+                std::ptr::copy_nonoverlapping(color.as_ptr(),at.add(2),4);
+            }
+        }
+    }
+    unsafe{std::ptr::copy_nonoverlapping([0u16,1,2].as_ptr(),addresses[2] as *mut u16,3);}
+    const SRC:&str=r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
+struct V{float4 pos:SV_Position;float4 col:COLOR;};
+[RootSignature(RS)]
+V vs(float2 pos:POSITION,float4 col:COLOR){V o;o.pos=float4(pos,0,1);o.col=col;return o;}
+[RootSignature(RS)]
+float4 ps(V v):SV_Target{return v.col;}
+"#;
+    let (root,pso)=unsafe{
+        let compile=|entry:windows::core::PCSTR,profile:windows::core::PCSTR|{
+            let mut blob:Option<ID3DBlob>=None;
+            D3DCompile(SRC.as_ptr().cast(),SRC.len(),s!("pr_ia"),None,None,entry,profile,0,0,&mut blob,None).unwrap();
+            let blob=blob.unwrap();
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(),blob.GetBufferSize()).to_vec()
+        };
+        let vs=compile(s!("vs"),s!("vs_5_1"));
+        let ps=compile(s!("ps"),s!("ps_5_1"));
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,&vs).unwrap();
+        let code=|b:&[u8]|D3D12_SHADER_BYTECODE{pShaderBytecode:b.as_ptr().cast(),BytecodeLength:b.len()};
+        let mut blend=D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask=0xf;
+        let inputs=[
+            D3D12_INPUT_ELEMENT_DESC{SemanticName:s!("POSITION"),Format:DXGI_FORMAT_R32G32_FLOAT,InputSlotClass:D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,..Default::default()},
+            D3D12_INPUT_ELEMENT_DESC{SemanticName:s!("COLOR"),Format:DXGI_FORMAT_R32G32B32A32_FLOAT,AlignedByteOffset:8,InputSlotClass:D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,..Default::default()}
+        ];
+        let mut formats=[DXGI_FORMAT(0);8];formats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        let pso:ID3D12PipelineState=host.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),VS:code(&vs),PS:code(&ps),
+            BlendState:blend,SampleMask:u32::MAX,
+            RasterizerState:D3D12_RASTERIZER_DESC{FillMode:D3D12_FILL_MODE_SOLID,CullMode:D3D12_CULL_MODE_NONE,DepthClipEnable:true.into(),..Default::default()},
+            InputLayout:D3D12_INPUT_LAYOUT_DESC{pInputElementDescs:inputs.as_ptr(),NumElements:2},
+            PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,NumRenderTargets:1,RTVFormats:formats,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let texture=unsafe{
+        let mut made:Option<ID3D12Resource>=None;
+        host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{
+            Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()
+        },D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,MipLevels:1,
+            Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+        },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut made).unwrap();
+        made.unwrap()
+    };
+    const N:usize=64;
+    let rb=host.read_back_buffer((N*1024) as u64).unwrap();
+    let rtv=host.rtv(Some(&texture),None);
+    for case in ["warm","mixed","mutation","reset_state"] {
+        let run=|candidate:bool|{
+            PR_SHADOW_IA_BASELINE.set(!candidate);
+            PR_SHADOW_IA_CALLS.set((0,0));
+            let list=host.new_list().unwrap();
+            let mut state=State::default();
+            state.set_index_buffer(Some(&IndexView{address:addresses[2],size:6,format:DXGI_FORMAT_R16_UINT.0 as u32}));
+            unsafe{
+                list.list.SetGraphicsRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.RSSetViewports(&[D3D12_VIEWPORT{Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0,..Default::default()}]);
+                list.list.RSSetScissorRects(&[RECT{left:0,top:0,right:4,bottom:4}]);
+                list.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+            }
+            let mut ns=0u128;
+            for i in 0..N{
+                let side=match case{"mixed"=>(i/8)%2,"mutation"=>i%2,_=>0};
+                if i==0||case=="mutation"||case=="mixed"&&i%8==0{
+                    state.set_vertex_buffers(0,&[VertexView{address:addresses[side],size:72,stride:24}]);
+                }
+                if case=="reset_state"&&i%8==0{state.vertex_set=None;state.index_set=None;}
+                let began=std::time::Instant::now();
+                assert!(state.prepare_ia(&list,1,true));
+                ns+=began.elapsed().as_nanos();
+                if candidate{
+                    assert!(matches!(&state.vertex_set,Some(VertexBinding::Shadow(_))),"shadow path not admitted");
+                    assert!(matches!(&state.index_set,Some(IndexBinding::Shadow(_))),"index shadow path not admitted");
+                }
+                unsafe{
+                    list.list.DrawIndexedInstanced(3,1,0,0,0);
+                    list.list.ResourceBarrier(&[crate::host::transition(&texture,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&texture),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                    let to=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&rb),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:(i*1024) as u64,
+                            Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}}}};
+                    list.list.CopyTextureRegion(&to,0,0,0,&from,None);
+                    list.list.ResourceBarrier(&[crate::host::transition(&texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                }
+            }
+            let calls=PR_SHADOW_IA_CALLS.get();
+            let expected=if candidate {match case{"warm"=>(1,1),"mixed"=>(8,1),"mutation"=>(N,1),_=>(8,8)}}else{(N,N)};
+            assert_eq!(calls,expected);
+            list.close();host.execute(&[&list]);
+            unsafe{
+                let mut data=std::ptr::null_mut();
+                rb.Map(0,None,Some(&mut data)).unwrap();
+                for i in 0..N{
+                    let side=match case{"mixed"=>(i/8)%2,"mutation"=>i%2,_=>0};
+                    let expected=if side==0{0xff0000ffu32}else{0xff00ff00u32};
+                    for row in 0..4{for col in 0..4{
+                        assert_eq!(data.cast::<u32>().add(i*256+row*64+col).read(),expected,"{case} draw={i}");
+                    }}
+                }
+                rb.Unmap(0,None);
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+            }
+            (ns,calls)
+        };
+        run(false);run(true);
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("PR_SHADOW_IA case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={:?} candidate_calls={:?}",b.0,c.0,b.1,c.1);
+        }
+    }
+    PR_SHADOW_IA_BASELINE.set(false);
+    for b in buffers{crate::object::slot::<extern "system" fn(This)->u32>(b,0x10)(b);}
+}
