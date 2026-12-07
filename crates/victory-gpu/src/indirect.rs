@@ -730,6 +730,27 @@ fn single_source_clamp(ids:&[u64;batch::SOURCES])->Option<&'static Clamp>{
     SINGLE.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_single_source()).ok())).as_ref()
 }
 
+fn batch_aggregate_refusals_source()->String {
+    format!("#define AGGREGATE_REFUSALS 1\n{}",batch::SOURCE)
+}
+
+#[cfg(test)]
+thread_local!{
+    pub(crate) static DR48_AGGREGATE_REFUSALS:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+    pub(crate) static DR48_AGGREGATE_HITS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
+
+fn aggregate_refusals_clamp()->Option<&'static Clamp>{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    #[cfg(test)]
+    let on=DR48_AGGREGATE_REFUSALS.get();
+    #[cfg(not(test))]
+    let on:Option<bool>=None;
+    if !on.unwrap_or_else(||*ON.get_or_init(||std::env::var_os("VICTORY_CLAMP_AGGREGATE_REFUSALS").is_some_and(|v|v=="1"))){return None;}
+    static CLAMP:std::sync::OnceLock<Option<Clamp>>=std::sync::OnceLock::new();
+    CLAMP.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_aggregate_refusals_source()).ok())).as_ref()
+}
+
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
@@ -824,7 +845,11 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
-    let c=if let Some(single)=single_source_clamp(&ids){
+    let c=if let Some(aggregate)=aggregate_refusals_clamp(){
+        #[cfg(test)]
+        DR48_AGGREGATE_HITS.set(DR48_AGGREGATE_HITS.get()+1);
+        aggregate
+    }else if let Some(single)=single_source_clamp(&ids){
         #[cfg(test)]
         DR46_SINGLE_SOURCE_HITS.set(DR46_SINGLE_SOURCE_HITS.get()+1);
         single
@@ -3981,6 +4006,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let b=make_from(&warp.device,&batch_deferred_prefix_source()).unwrap();
         let fixed=make_from(&warp.device,&batch_fixed_skip_empty_source()).unwrap();
         let single=make_from(&warp.device,&batch_single_source()).unwrap();
+        let aggregate=make_from(&warp.device,&batch_aggregate_refusals_source()).unwrap();
         let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
         let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
         let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
@@ -4021,6 +4047,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     assert_eq!(x,y,"seed={seed} count={count} expensive={expensive}");
                     assert_eq!(x,z,"fixed empty groups seed={seed} count={count} expensive={expensive}");
                     assert_eq!(x,run(&single),"single source seed={seed} count={count} expensive={expensive}");
+                    assert_eq!(x,run(&aggregate),"aggregate refusal seed={seed} count={count} expensive={expensive}");
                     exact+=x.len();
                 }
             }
@@ -4028,6 +4055,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         println!("DR40_PREFIX_BUDGET_EXACT words={exact}");
         println!("DR42_FIXED_BUDGET_EXACT words={exact}");
         println!("DR46_SINGLE_BUDGET_EXACT words={exact}");
+        println!("DR48_AGGREGATE_BUDGET_EXACT words={exact}");
         // Independent mixed groups with a one-job tail. The low costs keep
         // group ordering irrelevant, while the last job covers all kinds.
         let mut tail_words=0usize;
@@ -4059,16 +4087,24 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                 };
                 let expected=run(&a);
                 assert_eq!(expected,run(&single),"singleton tail count={count} kind={tail_kind}");
+                assert_eq!(expected,run(&aggregate),"aggregate tail count={count} kind={tail_kind}");
                 tail_words+=expected.len();
             }
         }
         println!("DR47_SINGLETON_TAIL_EXACT words={tail_words}");
+        println!("DR48_AGGREGATE_TAIL_EXACT words={tail_words}");
     }
 
     #[test]
     #[ignore = "fixed dispatch: eliminate all empty trailing groups before barriers"]
     fn dr41_fixed_skip_empty_clamp(){
         dr39_clamp_pair(&batch_fixed_skip_empty_source(),false);
+    }
+
+    #[test]
+    #[ignore = "actual aggregate refusal shader with strict GPU and total timing"]
+    fn dr48_aggregate_refusal_timing(){
+        dr39_clamp_pair(&batch_aggregate_refusals_source(),true);
     }
 
     #[test]

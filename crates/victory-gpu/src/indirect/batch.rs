@@ -248,6 +248,24 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
             }
         }
         group_start = before;
+#if AGGREGATE_REFUSALS
+        // Every job costs at most 2^26 * TIMES (31). The saturated
+        // prefix is monotonic and its addition cannot overflow uint32.
+        // On exhaustion count only the refused suffix; one global
+        // atomic replaces an atomic from every refused lane.
+        if (total > BUDGET - before) {
+            uint refused = 0;
+            uint remaining = BUDGET - before;
+            for (uint k = n; k > 0; --k) {
+                if (fits[k - 1] <= remaining) break;
+                refused += costs[k - 1] > 0 ? 1u : 0u;
+            }
+            if (refused > 0) {
+                uint told;
+                budget.InterlockedAdd(12, refused, told);
+            }
+        }
+#endif
 #if DEFER_PREFIX
         // No per-record prefix stores when the reservation covers every job.
         // On exhaustion, rebuild the identical saturated prefix.
@@ -325,8 +343,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
 #else
     if (cost > 0 && fits[gi] > BUDGET - group_start) {
 #endif
+#if !AGGREGATE_REFUSALS
         uint told;
         budget.InterlockedAdd(12, 1, told);
+#endif
 #else
     if (fits[gi] == 0) {
 #endif

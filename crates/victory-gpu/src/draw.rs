@@ -6749,35 +6749,42 @@ fn builder_burst(nanos: u64) {
 #[test]
 #[ignore = "actual State indirect admission, recording, and rendering"]
 fn dr34_state_multidraw_exact() {
-    dr37_state_indirect_group(true,false,false,false);
+    dr37_state_indirect_group(true,false,false,false,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
 #[test]
 #[ignore = "actual State coalesced recording with unchanged GPU calls"]
 fn dr37_state_coalesced_exact() {
-    dr37_state_indirect_group(false,false,false,false);
+    dr37_state_indirect_group(false,false,false,false,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
 #[test]
 #[ignore = "independent singleton recording with identical GPU commands"]
 fn dr41_state_single_lookup_exact(){
-    dr37_state_indirect_group(false,true,false,false);
+    dr37_state_indirect_group(false,true,false,false,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
 #[test]
 #[ignore = "actual fixed clamp selection with missing indirect dispatch signature"]
 fn dr42_state_fixed_skip_empty_exact(){
-    dr37_state_indirect_group(false,false,true,false);
+    dr37_state_indirect_group(false,false,true,false,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
 #[test]
 #[ignore = "actual one-source clamp selection and unchanged draw calls"]
 fn dr46_state_single_source_exact(){
-    dr37_state_indirect_group(false,false,false,true);
+    dr37_state_indirect_group(false,false,false,true,false);
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+#[test]
+#[ignore = "actual aggregate-refusal clamp activation and exact rendering"]
+fn dr48_state_aggregate_exact(){
+    dr37_state_indirect_group(false,false,false,false,true);
 }
 
 #[cfg(test)]
@@ -6786,7 +6793,7 @@ thread_local!{
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
-fn dr37_state_indirect_group(native:bool,single_lookup:bool,fixed_empty:bool,single_source:bool) {
+fn dr37_state_indirect_group(native:bool,single_lookup:bool,fixed_empty:bool,single_source:bool,aggregate:bool) {
     use windows::core::s;
     use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -6873,6 +6880,10 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
             let minimum=if native{crate::indirect::batch::NATIVE_MIN}else{8};
             let mut run=|candidate:bool|{
                 if single_lookup{crate::indirect::batch::DR41_SINGLE_LOOKUP.set(Some(candidate));}
+                if aggregate{
+                    crate::indirect::DR48_AGGREGATE_REFUSALS.set(Some(candidate));
+                    crate::indirect::DR48_AGGREGATE_HITS.set(0);
+                }
                 if single_source{
                     crate::indirect::DR46_SINGLE_SOURCE.set(Some(candidate));
                     crate::indirect::DR46_SINGLE_SOURCE_HITS.set(0);
@@ -6892,6 +6903,7 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 }
                 assert!(state.execute_indirect(&list,(0,16,1),address,None));
                 if single_source{assert_eq!(crate::indirect::DR46_SINGLE_SOURCE_HITS.get(),u32::from(candidate),"actual one-source clamp");}
+                if aggregate{assert_eq!(crate::indirect::DR48_AGGREGATE_HITS.get(),u32::from(candidate),"actual aggregate clamp");}
                 let started=std::time::Instant::now();
                 if single_lookup{
                     use windows::core::Interface;
@@ -6906,8 +6918,8 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 }
                 if fixed_empty{assert_eq!(crate::indirect::DR42_FIXED_HITS.get(),u32::from(candidate));}
                 DR44_RUN_PROOF_HITS.set(0);
-                let ran=if candidate&&!single_lookup&&!fixed_empty&&!single_source{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
-                if count<minimum||!candidate||single_lookup||fixed_empty||single_source{
+                let ran=if candidate&&!single_lookup&&!fixed_empty&&!single_source&&!aggregate{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
+                if count<minimum||!candidate||single_lookup||fixed_empty||single_source||aggregate{
                     assert_eq!(ran,None);
                     assert_eq!(DR44_RUN_PROOF_HITS.get(),0);
                 }else{
@@ -6944,12 +6956,16 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
             }
             recording.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
             let r=(recording[11]+recording[12])*0.5;let t=(total[11]+total[12])*0.5;
-            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",!single_lookup&&!fixed_empty&&!single_source&&count>=minimum,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
+            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",!single_lookup&&!fixed_empty&&!single_source&&!aggregate&&count>=minimum,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
         }
         println!("DR34_STATE_EXACT pixels={exact}");
     });
     if single_lookup{crate::indirect::batch::DR41_SINGLE_LOOKUP.set(None);}
     if fixed_empty{crate::indirect::DR42_FIXED_CLAMP.set(None);}
+    if aggregate{
+        crate::indirect::DR48_AGGREGATE_REFUSALS.set(None);
+        println!("DR48_STATE_AGGREGATE_EXACT");
+    }
     if single_source{
         crate::indirect::DR46_SINGLE_SOURCE.set(None);
         println!("DR46_STATE_SINGLE_SOURCE_EXACT");
