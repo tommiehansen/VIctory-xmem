@@ -2015,7 +2015,7 @@ impl State {
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
     fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV, native_resource_root, native_raw_minimum};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
         let mut positions = Vec::new();
@@ -2023,8 +2023,7 @@ impl State {
         let mut bindings = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
-            for u in t.host.user_data.iter().filter(|u| matches!(u.root,
-                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV))) {
+            for u in t.host.user_data.iter().filter(|u| native_resource_root(u.root)) {
                 let Root::Table(table) = *self.roots_ref(true).get(usize::from(u.slot))? else {
                     return None;
                 };
@@ -2057,7 +2056,13 @@ impl State {
                     bindings.push((u.slot,u.dword,lease.index()));
                     textures.push(lease);
                 } else {
-                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
+                    let mut prepared = crate::records::native_raw_snapshot(address, kind)?;
+                    if let RootType::Other(root_kind) = u.root
+                        && let Some(minimum) = native_raw_minimum(root_kind)
+                    {
+                        prepared.require_minimum(minimum);
+                    }
+                    pending.push(prepared);
                     positions.push((u.slot, u.dword));
                 }
             }
@@ -2249,8 +2254,7 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
-                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
-                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV)) {
+                    if victory_shader::emit::native_resource_root(u.root) {
                         let Some(&(_, _, index)) = native.iter().find(|&&(slot, word, _)| slot == u.slot && word == u.dword) else {
                             return false;
                         };
