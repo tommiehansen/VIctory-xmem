@@ -1,0 +1,16 @@
+name: HWRT shader dominator chain
+on:
+  push:
+    branches:
+      - hwrt/shader-dominator-chain
+jobs:
+  shader:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib rayquery -- --nocapture
+          cargo test --locked --release -p victory-shader --lib dominator_chain_bench -- --ignored --nocapture --test-threads=1
