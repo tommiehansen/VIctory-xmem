@@ -734,6 +734,9 @@ fn dr15_heap_dedup_warp_exact(){
     let staged_before=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let inplace_before=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let parallel_before=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let serial_before=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let cached_before=send::CACHED_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut mapped_dense=0;
     let mut announce=0u128;
     let mut wall=0u128;
     let mut uploaded=0u64;
@@ -764,8 +767,17 @@ fn dr15_heap_dedup_warp_exact(){
             assert_eq!(inplace,(16*N) as u64,"recurring dense events must use exclusive snapshots");
         }
         let parallel=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-parallel_before;
-        assert_eq!(parallel,uploaded,"all measured dense reservations exceed the bounded parallel staging threshold");
-        println!("DR15_DEDUP_INPLACE_EXACT bytes={inplace} parallel_snapshot_bytes={parallel}");
+        let serial=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-serial_before;
+        mapped_dense=send::CACHED_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-cached_before;
+        if mapped_dense==0{
+            assert_eq!(parallel,uploaded,"all fallback dense reservations exceed the bounded parallel staging threshold");
+            assert_eq!(serial,0);
+        }else{
+            // A directly consumed mapped source replaces, rather than
+            // merely skips counting, the original second staging copy.
+            assert_eq!(mapped_dense+parallel+serial,uploaded,"every dense byte has an actual native source");
+        }
+        println!("DR15_DEDUP_INPLACE_EXACT bytes={inplace} parallel_snapshot_bytes={parallel} cached_snapshot_bytes={mapped_dense} serial_snapshot_bytes={serial}");
     }
     println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
@@ -808,6 +820,14 @@ fn dr15_heap_dedup_warp_exact(){
     report_profile("concurrent");
     println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=concurrent enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
+    if enabled{
+        // Check the actual host's WRITE_BACK support and GPU lease
+        // after all measured intervals, not a synthetic capability flag.
+        let supported=crate::semantic_heap::cached_snapshot_lease_warp_exact();
+        if supported{assert!(mapped_dense>0,"supported cached backing must activate in the measured dense callback");}
+        else{assert_eq!(mapped_dense,0);}
+        println!("DR15_CACHED_SNAPSHOT_ACTIVATION supported={} bytes={mapped_dense}",u8::from(supported));
+    }
     // Only the separate profiling processes run this isolated control.
     // The primary paired replay and its timing workload are unchanged.
     if profile && enabled && std::is_x86_feature_detected!("avx2"){
