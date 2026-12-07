@@ -611,11 +611,19 @@ pub unsafe fn prepare_streamed_piece(object:usize,at:usize,len:usize,_bind:u16)-
     let allowed=CREATING.with(|stack|stack.borrow().last().is_some_and(|c|
         c.object==object && !c.ring && c.streamed.is_none()));
     if !allowed{return None;}
-    let mut version=None;
-    with_registry(|r|{
-        if r.can_admit_streamed(object,span){version=r.allocate(object,span,true,true);}
-    });
-    let version=version?;
+    // Refuse unknown/physical/bound/uncommitted backing before mutating
+    // the ownership registry. A failed native admission must leave the
+    // original title creation path untouched.
+    let version=crate::watch::stable_mapping(||{
+        if !private_piece_system(at,len) || !crate::texture::committed(at as *const u8,len){
+            return None;
+        }
+        let mut version=None;
+        with_registry(|r|{
+            if r.can_admit_streamed(object,span){version=r.allocate(object,span,true,true);}
+        });
+        version
+    }).flatten()?;
     let result=unsafe{make_uploaded_piece(object)};
     if result.is_some(){
         CREATING.with(|stack|stack.borrow_mut().last_mut().expect("creation wrapper").streamed=Some((version,span)));
@@ -1563,6 +1571,17 @@ fn dr15_gpu_written_piece_warp_exact(){
     original_record[0xc..0xe].copy_from_slice(&4u16.to_le_bytes());
     original_record[0xe..0x10].copy_from_slice(&0x88u16.to_le_bytes());
     let mut original_init=[0u8;0x28];
+    // A reserved but uncommitted range cannot publish a synthetic
+    // address or leave a provisional ownership entry on legacy fallback.
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE};
+    let missing=unsafe{VirtualAlloc(std::ptr::null(),65536,MEM_RESERVE,PAGE_READWRITE)} as usize;
+    assert_ne!(missing,0);
+    original_init[0x10..0x18].copy_from_slice(&(missing as u64).to_le_bytes());
+    unsafe{create(original_object,original_init.as_ptr() as usize,None);}
+    assert!(unsafe{prepare_streamed_piece(original_object,missing,4096,0x88)}.is_none());
+    assert!(read_registry(|r|r.version(original_object)).flatten().is_none());
+    unsafe{create(original_object,original_init.as_ptr() as usize,Some(false));}
+    assert_ne!(unsafe{VirtualFree(missing as *mut _,0,MEM_RELEASE)},0);
     original_init[0x10..0x18].copy_from_slice(&(base as u64).to_le_bytes());
     unsafe{create(original_object,original_init.as_ptr() as usize,None);}
     let address=unsafe{prepare_streamed_piece(original_object,base,4096,0x88)}.expect("writable original DEFAULT piece");
