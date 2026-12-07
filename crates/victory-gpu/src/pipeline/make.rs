@@ -38,6 +38,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    // The mask variant is independent of the worker's plain PSO.
+    coverage: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -73,9 +75,28 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            coverage: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
+    }
+
+    fn coverage_pipeline(&self) -> Option<HostPipeline> {
+        let g = self.graphics.as_deref()?;
+        if g.samples.Count != 1 || g.rasterizer.ForcedSampleCount != 0
+            || g.depth.DepthEnable.as_bool() || g.depth.StencilEnable.as_bool()
+            || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
+            || g.topology.0 == 19 {
+            return None;
+        }
+        let mut shaders = self.shaders.clone();
+        let ps = shaders.iter_mut().find(|s| s.stage == "pixel")?;
+        *ps = super::coverage_shader(ps)?;
+        // Build only on the first genuinely masked draw. The ordinary PSO
+        // can still be queued on a worker; never select it merely because
+        // it was the first one ready. The mask root and stage metadata
+        // travel with the distinct shader instance.
+        HostPipeline::new(&shaders,Some(g))
     }
 
     pub(crate) fn without_host() -> Pending {
@@ -409,6 +430,28 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
+}
+
+/// Resolve a distinct coverage PSO before the draw records. No new pending
+/// result can silently select the plain PSO or drop an otherwise ready draw.
+/// Unsupported contracts are explicitly reported and retain legacy behavior;
+/// they are not qualified as corrected by this candidate.
+pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPipeline> {
+    const SAMPLE_ZERO: u64 = 0x0001_0001_0001_0001;
+    if mask == u64::MAX || p.graphics.as_ref().is_some_and(|g|
+        g.samples.Count == 1 && g.rasterizer.ForcedSampleCount == 0
+            && mask & SAMPLE_ZERO == SAMPLE_ZERO) {
+        return ready(p);
+    }
+    let variant = p.coverage.get_or_init(|| {
+        let result = p.coverage_pipeline();
+        if result.is_none() {
+            tracing::warn!(key=%p.key,
+                "partial sample mask unsupported; retaining legacy coverage, not dropping geometry");
+        }
+        result
+    });
+    variant.as_ref().or_else(|| ready(p))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -946,7 +989,8 @@ mod tests {
 #[cfg(test)]
 impl Pending {
     pub(super) fn dr19_ready_graphics(pso: HostPipeline, graphics: GraphicsState) -> Self {
-        let p=Self::new(Vec::new(),Some(Box::new(graphics)));
+        let shaders=pso.stages.iter().map(|s| s.shader.clone()).collect();
+        let p=Self::new(shaders,Some(Box::new(graphics)));
         assert!(p.made.set(Some(pso)).is_ok());
         p.used.store(true,Ordering::Relaxed);
         p
