@@ -891,13 +891,26 @@ fn dr15_gpu_written_piece_warp_exact(){
     let current=piece_view(address,4096).unwrap();
     assert!(current.gpu_owned && current.same_view(&original));
     assert!(piece_readable(address+1024,1).is_none());
+    // Exercise the production same-slot overlapping copy, then a
+    // strided texture readback into the native placement. Padding survives.
+    let copies=host.new_list().unwrap();
+    assert!(copies.place_copy((address+512) as usize,(address+256) as usize,512));
+    let (row_upload,row_data)=host.upload_buffer(512).unwrap();
+    unsafe{row_data.write_bytes(0xaa,512);}
+    let temp=host.uav_buffer(512).unwrap();
+    copies.keep(&row_upload);
+    unsafe{copies.list.CopyBufferRegion(&temp,0,&row_upload,0,512);}
+    assert!(copies.piece_rows(&temp,address+2048,16,2,256,32));
+    copies.close();host.execute(&[&copies]);
     let back=host.read_back_buffer(4096).unwrap();
     let reader=host.new_list().unwrap();
-    current.binding.retain(&reader);reader.keep(&back);
-    unsafe{reader.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+    let from=reader.place_source(address as usize,4096).expect("native texture source");
+    reader.keep(&back);
+    unsafe{reader.list.CopyBufferRegion(&back,0,&from,0,4096);}
     reader.close();host.execute(&[&reader]);
     let mut expected=vec![0x11u8;4096];
-    expected[256..768].fill(0x9a);expected[1024..1280].fill(0x63);
+    expected[256..1024].fill(0x9a);expected[1024..1280].fill(0x63);
+    expected[2048..2064].fill(0xaa);expected[2080..2096].fill(0xaa);
     unsafe{
         let mut data=std::ptr::null_mut();
         back.Map(0,None,Some(&mut data)).unwrap();
