@@ -1,7 +1,7 @@
-name: PR DR29 barrier and queued fence ownership only
+name: PR DR30 inline barrier ownership qualification
 on:
   push:
-    branches: ['pr/dr29-lifetime-ownership-only-20261207']
+    branches: ['pr/dr30-lifetime-inline-barriers-20261207']
   workflow_dispatch:
 permissions:
   contents: read
