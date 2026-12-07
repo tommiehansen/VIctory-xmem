@@ -52,6 +52,9 @@ jobs:
           cargo test --locked -p victory-gpu --release --lib dr46_single_source_clamp -- --ignored --nocapture --test-threads=1 | tee single-clamp.log
           grep 'DR38_CLAMP_EXACT words=354456' single-clamp.log
           test "$(grep -c 'DR38_CLAMP_GATE ' single-clamp.log)" -eq 16
+          cargo test --locked -p victory-gpu --release --lib dr47_singleton_tail_timing -- --ignored --nocapture --test-threads=1 | tee singleton-tail.log
+          grep 'DR38_CLAMP_EXACT words=324408' singleton-tail.log
+          test "$(grep -c 'DR38_CLAMP_GATE ' singleton-tail.log)" -eq 16
           cargo test --locked -p victory-gpu --release --lib dr46_state_single_source_exact -- --ignored --nocapture --test-threads=1 | tee single-source-state.log
           grep 'DR46_STATE_SINGLE_SOURCE_EXACT' single-source-state.log
           grep 'DR34_STATE_EXACT pixels=276480' single-source-state.log
@@ -75,6 +78,7 @@ jobs:
           test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' grouped.log)" -eq 5
           test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' single-state.log)" -eq 5
           test "$(grep -c 'DR38_CLAMP_GATE .*strict=PASS' single-clamp.log)" -eq 16
+          test "$(grep -c 'DR38_CLAMP_GATE .*strict=PASS' singleton-tail.log)" -eq 16
           test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' single-source-state.log)" -eq 5
           # Rejected route is not a production candidate.
       - uses: actions/upload-artifact@v4
@@ -92,6 +96,7 @@ jobs:
             single-state.log
             sparse-run.log
             single-clamp.log
+            singleton-tail.log
             single-source-state.log
             multi-source-fallback.log
             # fixed-clamp and fixed-state evidence is retained in DR42 CI.

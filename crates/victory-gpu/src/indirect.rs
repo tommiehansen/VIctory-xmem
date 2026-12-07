@@ -4069,7 +4069,17 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         dr39_clamp_pair(&batch_fixed_skip_empty_source(),false);
     }
 
+    #[test]
+    #[ignore = "GPU singleton and singleton-tail timing with unchanged exact records"]
+    fn dr47_singleton_tail_timing(){
+        dr47_clamp_pair_counts(&batch_single_source(),true,&[1,65,129,193]);
+    }
+
     fn dr39_clamp_pair(candidate: &str,sized:bool) {
+        dr47_clamp_pair_counts(candidate,sized,&[8,32,128,256]);
+    }
+
+    fn dr47_clamp_pair_counts(candidate:&str,sized:bool,counts:&[u32]) {
         let mut warp=WarpHarness::new().expect("WARP required");
         let a=make_from(&warp.device,batch::SOURCE).unwrap();
         let b=make_from(&warp.device,candidate).unwrap();
@@ -4126,7 +4136,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         // Low-cost draw-only and mixed unaffected dispatch/mesh controls;
         // no budget exhaustion, exact full records plus all budget counters.
         for shape in 0..4 {
-            for count in [8u32,32,128,256] {
+            for &count in counts {
                 let jobs:Vec<(u32,[u32;5])>=(0..count).map(|i|{
                     let kind=if shape==3 {[0,1,2,10][i as usize%4]} else {i%2};
                     let instances=match shape {0=>1,1=>i%9,2=>9+i%8,_=>1};
