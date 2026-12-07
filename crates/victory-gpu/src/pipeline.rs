@@ -1276,6 +1276,11 @@ pub(crate) fn dr19_register_test_coverage(plain: &Arc<Shader>, masked: Arc<Shade
 }
 
 #[cfg(all(test,windows))]
+pub(crate) fn dr19_register_test_multisample(plain:&Arc<Shader>,masked:Arc<Shader>) {
+    assert!(coverage_cell(plain,true).set(Some(masked)).is_ok());
+}
+
+#[cfg(all(test,windows))]
 pub(crate) fn dr19_with_test_graphics<R>(
     pso:host::HostPipeline, graphics:host::GraphicsState, f:impl FnOnce(This)->R
 )->R {
