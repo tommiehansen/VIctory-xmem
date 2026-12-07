@@ -1,6 +1,6 @@
 # DR XV active checkpoint — 2026-12-06
 Owner: Semantic GPU Memory. One fork-only draft #14; no upstream publication, merge or ready status before authorization.
-Branch dev/dr15-semantic-memory-20261206. HEAD 7a45649172433487f7a6e653e7f6a4479787698b (117 commits, 48 files). Reconcile live HEAD/CI before edits.
+Branch dev/dr15-semantic-memory-20261206. HEAD 303c0f9a8519977d0722c899ed5b83bda1c8e1cb (122 commits, 48 files). Reconcile live HEAD/CI before edits.
 
 ## Mandatory strategy — fifth independent review
 Primary reference iceboerg00/larp-amd 52b27468d8b3126c0d89d449e978b2af69a61d94 (4.5.1). GitHub compare confirms 138 ahead, zero behind a02f9164. Older reference and Mandy #149–152 are historical/compatibility sources, not architectural targets.
@@ -64,3 +64,12 @@ Next: integrate the current reference copyback owner (card-written item block, c
 - Remaining: late DirectStorage write ownership/capture, native writable original admission and CBV alignment, CPU access and noncoherent ordinary copy handoff, indirect/RT consumer completion, full installation and title replay. Full title transaction remains disabled; no FPS claim; strict performance gate not passed. Do not promote.
 
 - 7a456491: direct DirectStorage producer write lifecycle preserves published DEFAULT placement; native writes excluded from CPU reads until exact capture, retries reopen guards without revoking the placement, full declared range captured even on short/failed reads. Ordinary destinations retain prior path. Native-only serialization is conservative; contention impact requires qualification. Combined native WARP test extended to cover storage retry and exact post-submit bytes. [CI47721229699](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47721229699) pending at inspection. Bound/physical page destination compatibility and concurrent title workloads still require validation. cc341bbe native now PASS. No title installation or gate relaxation.
+
+
+### DR XV continuation: native consumers and queue scheduling (2026-12-07)
+- 00cbafda: fix E0616 private footprint field in native texture copies; CI47721927399 portable/native PASS, combined exact 4096-byte GPU writer, alias, overlapping copy, pitched row readback and DirectStorage retry oracle. Replay correctness exact, strict FAIL (dense GPU interval +21.67%).
+- ec3eb96f: native indirect args/count, GPU rebase for unaligned root CBVs, GPU-only BVH destinations. CI47722102637 portable PASS, native running, replay correctness exact but strict FAIL (sparse wall +14.68%, GPU interval +20.54%).
+- d32a1db0: exact native indirect clamp/CBV WARP oracle, retain ordinary indirect shadow without COM clone, declare RT writer pages writable in the existing directory; CI47722354010 portable PASS, native/replay running. Page-level writer permissions and RT shader execution still need full validation; CPU-visible BVH results refused.
+- 06358c31: full 55-site handler assembly and installation function, aligned complete constant-view records, exact write-only CPU locks. Launcher deliberately still does not select full native installer, pending strict qualification. CI47722652356 pending.
+- 303c0f9a: small (1–16 KiB) heap-only, inline-safe events use existing direct prelude; preserve COPY lane for larger transfers/Pieces and 128 KiB async tests. Production scheduling policy is adaptive; no new flag, no relaxed performance gate. Latest CI pending registration.
+- Remaining: qualification of all new commits, writable original admission and partial CBV padding, CPU readback for GPU-written buffers/noncoherent ordinary copy destinations, bound/physical storage routes and actual title execution. No ready or upstream publication; no title FPS evidence.
