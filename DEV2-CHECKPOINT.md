@@ -26,3 +26,28 @@ Separate compile-only branch dev2/dr16-aco-qualification-20261207, b9c53076, CI4
 
 ### Compiler-only qualification continuation (2026-12-07)
 CI47721334627 job146309444406: exact dxil-spirv and RADV build/provenance succeeded; all four artifact downloads returned HTTP401 (signed storage redirect authentication), no shader compilation evidence. Artifact16017782678 diagnostic only. Verified all four source artifact IDs, exact source heads and nonexpired metadata independently. Corrective CI-only pin 00fedacdde0786750d7665db5a9f910414819bca: send GitHub credentials as nonredirected headers, strip on cross-host redirect, require all four verified input sets rather than partial acceptance. CI47722120889 queued; expected 26 shader variants × 3 targets × 2 requested waves = 156 executable-stat rows, require actual wave matches (unsupported mesh wave sizes must be recorded separately, never counted as passes). PR/Lead: all six production handoffs unchanged; no source branch edits or duplicate PR qualification. No measured GPU time/FPS or final ACO claim until verified logs.
+
+## DR XVI final ACO handoff — 2026-12-07
+[CI 47722120889](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47722120889) PASS, job 146311933106, compile-only pin `00fedacdde0786750d7665db5a9f910414819bca`, [artifact 16017509100](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47722120889/artifacts/16017509100). All four exact WARP input sets verified. Parsed 156 unique executable-stat rows, 78 exact matched baseline/candidate pairs, navi31/gfx1200/gfx1201, actual Wave32/64; no missing pairs. Pinned XMEM dxil-spirv b540c8a + RADV fec8830 DRM shim. Static compiler evidence only, not GPU elapsed. All 156 rows zero spills/scratch; all pairs unchanged allocated SGPR/VGPR/LDS and subgroups per SIMD.
+
+| A5 (54 pairs, native prior → candidate) | Baseline → candidate | Absolute change | Change (%) |
+|---|---|---:|---:|
+| Instructions | Matched width/offset/target/wave | -5 to -1 | -3.85 to -0.84% |
+| Code size (B) | Matched width/offset/target/wave | -36 to -16 | -4.74 to -2.68% |
+| ACO latency estimate | Matched width/offset/target/wave | -6 to -2 | -0.55 to -0.19% |
+| ACO inverse throughput estimate | Matched width/offset/target/wave | -128 to -12 | -2.86 to -0.28% |
+
+A5 54/54 improved each listed metric. A3 (6 pairs) and A6 (6 pairs): selected-stage final ISA instruction count, code size, latency and inverse throughput unchanged in every pair; DXIL/handle/row reductions do not establish final shader acceleration. A3 pixel-stage ISA not included in this matrix.
+
+| A2 case / wave (identical on all three targets) | Baseline | Candidate | Absolute | Change (%) |
+|---|---:|---:|---:|---:|
+| Conditional W32 instructions | 19 | 31 | +12 | +63.16% |
+| Conditional W64 instructions | 30 | 41 | +11 | +36.67% |
+| Conditional W32 inverse throughput | 18 | 22 | +4 | +22.22% |
+| Conditional W64 inverse throughput | 23 | 34 | +11 | +47.83% |
+| Dynamic W32 instructions | 19 | 24 | +5 | +26.32% |
+| Dynamic W64 instructions | 30 | 30 | 0 | 0% |
+| Dynamic W32 inverse throughput | 18 | 16 | -2 | -11.11% |
+| Dynamic W64 inverse throughput | 23 | 24 | +1 | +4.35% |
+
+A2 conditional code size +53.57/+33.33%, latency +42.00/+18.31% (W32/W64); dynamic code size +17.86/0%, latency +30.00/-5.63%. LDS allocation remains 1024 B in these fixtures despite smaller DXIL reservation. **PR: do not infer A2 performance qualification from WARP correctness or reserve counts; investigate/redesign conditional cost, and demonstrate net gain before promotion.** A3/A6 require representative benefit beyond these neutral final-ISA fixtures. A5 positive but small scoped static gain; no unmeasured FPS claim. All production pins remain PR-owned; Dev #2 compiler-only assignment completed. No new production changes or upstream merge.
