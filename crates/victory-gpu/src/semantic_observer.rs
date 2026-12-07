@@ -412,7 +412,8 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
     unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}
     if mapped.is_null(){return None;}
     let ok=crate::watch::stable_mapping(||{
-        if !private_piece_system(view.system,len){return false;}
+        if !private_piece_system(view.system,len) ||
+            !crate::texture::committed(view.system as *const u8,len){return false;}
         let _guard=crate::watch::piece_readback_writing(view.system,len);
         let mut copied=false;
         with_registry(|r|{
