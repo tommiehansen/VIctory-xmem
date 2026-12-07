@@ -1167,6 +1167,10 @@ struct Resource {
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    // Optional direct CPU readback for exact linear water/region targets.
+    // No native buffer or mapping is allocated for ordinary textures.
+    pub(crate) direct_readback:std::sync::OnceLock<Option<crate::semantic_copyback::DirectTexture>>,
+    pub(crate) direct_written:std::sync::atomic::AtomicBool,
     /// The bytes the host gives it.
     bytes: u64,
     /// Whether its contents come from title memory ([`fills`]): counted in
@@ -3042,6 +3046,8 @@ impl HostTexture {
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            direct_readback:Default::default(),
+            direct_written:Default::default(),
             bytes,
             filled: false,
             base: 0,

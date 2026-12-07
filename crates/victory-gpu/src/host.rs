@@ -1626,7 +1626,7 @@ fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
 type Note = (String, Option<(u64, u64)>);
 
 type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>, bool)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -4965,6 +4965,9 @@ impl Host {
                 }
             }
             lists.push(list.list.cast().ok());
+            if let Some(after)=list.direct_readback_after(self,&mut pooled){
+                lists.push(Some(after));
+            }
         }
         if !skip_empty_prep {batch.fill();}
         stage.next("submit: the last refreshes");
@@ -5671,11 +5674,13 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted,wanted,copy,crate::semantic_copyback::write_state(wanted)));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                let state=o.get_mut();
+                state.3|=crate::semantic_copyback::write_state(wanted);
+                let before=std::mem::replace(&mut state.1,wanted);
                 if before != wanted {
                     self.changed_something();
                 }
@@ -5710,11 +5715,13 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy.clone()));
+                v.insert((wanted,wanted,copy.clone(),crate::semantic_copyback::write_state(wanted)));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                let state=o.get_mut();
+                state.3|=crate::semantic_copyback::write_state(wanted);
+                let before=std::mem::replace(&mut state.1,wanted);
                 (before != wanted).then_some(before)
             }
         };
@@ -5977,6 +5984,38 @@ impl HostList {
         }
     }
 
+    // The title can ask for a direct mapping after the producer closed.
+    // Use the existing per-list state book at actual submission, not a
+    // recording-time pointer snapshot. The postlude stays inside that
+    // body's partition and restores its exact final resource states.
+    fn direct_readback_after(&self,host:&Host,pooled:&mut Vec<Pooled>)->Option<ID3D12CommandList>{
+        if !crate::semantic_copyback::direct_active(){return None;}
+        let states=self.states.lock().unwrap_or_else(|e|e.into_inner());
+        let mut work=states.values().filter_map(|(_,last,copy,wrote)|{
+            if !*wrote{return None;}
+            Some((*last,copy,copy.direct_readback.get()?.as_ref()?))
+        }).peekable();
+        work.peek()?;
+        let taken=take_prelude(host).unwrap_or_else(||fail(format_args!("no direct readback postlude")));
+        let result=unsafe{(||->windows::core::Result<()>{
+            taken.list.Reset(&taken.allocator.0,None)?;
+            for (last,copy,readback) in work{
+                if last!=0x800{
+                    taken.list.ResourceBarrier(&[transition(&copy.texture,D3D12_RESOURCE_STATES(last as i32),D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                readback.record(&taken.list,&copy.texture);
+                if last!=0x800{
+                    taken.list.ResourceBarrier(&[transition(&copy.texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATES(last as i32))]);
+                }
+            }
+            taken.list.Close()
+        })()};
+        if let Err(e)=result{fail(format_args!("direct readback postlude failed: {e}"));}
+        let out=taken.list.cast().ok();
+        pooled.push(taken);
+        out
+    }
+
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
@@ -6101,7 +6140,11 @@ impl HostList {
                 })
             })
             .collect();
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+        let track_direct=crate::semantic_observer::pieces_open();
+        barriers.extend(states.iter().filter_map(|(key, (first,last,copy,wrote))| {
+            if track_direct && *wrote && !copy.direct_written.load(Ordering::Relaxed){
+                copy.direct_written.store(true,Ordering::Release);
+            }
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)

@@ -3,7 +3,8 @@
 //! copyback/buffers.rs. The title owns the item; the recorded list owns
 //! the native source and destination until its real completion/reset.
 use std::collections::BTreeMap;
-use std::sync::{Arc,Mutex};
+use std::sync::{Arc,Mutex,OnceLock};
+use std::sync::atomic::{AtomicBool,Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use crate::{host,resource,list,object::This};
 
@@ -51,6 +52,97 @@ fn same(a:&D3D12_PLACED_SUBRESOURCE_FOOTPRINT,b:&D3D12_PLACED_SUBRESOURCE_FOOTPR
     a.Offset==b.Offset && a.Footprint.Format==b.Footprint.Format &&
     a.Footprint.Width==b.Footprint.Width && a.Footprint.Height==b.Footprint.Height &&
     a.Footprint.Depth==b.Footprint.Depth && a.Footprint.RowPitch==b.Footprint.RowPitch
+}
+
+// GPL-3.0-or-later: LARP copyback/buffers.rs, texture_buffer/Kept.
+// The existing HostTexture owns the mapping; recorded lists already hold
+// that exact texture through their fences. No parallel resource registry.
+pub(crate) struct DirectTexture{
+    buffer:ID3D12Resource,
+    footprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    data:usize,
+    ready:OnceLock<bool>,
+}
+
+static DIRECT_ACTIVE:AtomicBool=AtomicBool::new(false);
+
+pub(crate) fn direct_active()->bool{DIRECT_ACTIVE.load(Ordering::Acquire)}
+
+// These are the write states in the existing HostList state book. Depth
+// targets are not admitted by direct_texture_buffer.
+pub(crate) fn write_state(state:u32)->bool{state&(0x4|0x8|0x400|0x1000)!=0}
+
+impl DirectTexture{
+    fn new(copy:&resource::HostTexture,layout:&victory_formats::texture::Layout,title_size:usize)->Option<Self>{
+        let d=unsafe{copy.texture.GetDesc()};
+        if copy.base!=0 || d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            d.MipLevels!=1 || d.DepthOrArraySize!=1 || d.SampleDesc.Count!=1 ||
+            d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0!=0 ||
+            layout.desc.swizzle.0!=0 || layout.slices!=1 || layout.mips.len()!=1{
+            return None;
+        }
+        let mip=&layout.mips[0];
+        if mip.offset!=0{return None;}
+        let pitch=mip.pitch.checked_mul(layout.desc.element_bytes)?;
+        let (fp,bytes)=footprint(copy,0,pitch)?;
+        if fp.Offset!=0 || fp.Footprint.Depth!=1{return None;}
+        let size=bytes.max(title_size as u64);
+        let buffer=host::host()?.read_back_buffer(size)?;
+        let mut data=std::ptr::null_mut();
+        unsafe{
+            buffer.Map(0,None,Some(&mut data)).ok()?;
+            if data.is_null(){return None;}
+            std::ptr::write_bytes(data.cast::<u8>(),0,usize::try_from(size).ok()?);
+        }
+        Some(Self{buffer,footprint:fp,data:data as usize,ready:OnceLock::new()})
+    }
+
+    /// The caller orders this after the producer and keeps the containing
+    /// HostTexture alive until the submission's fence has passed.
+    pub(crate) unsafe fn record(&self,list:&ID3D12GraphicsCommandList,source:&ID3D12Resource){
+        unsafe{
+            let to=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&self.buffer),
+                Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:self.footprint}};
+            let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(source),
+                Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+            list.CopyTextureRegion(&to,0,0,0,&from,None);
+        }
+        #[cfg(test)]
+        DIRECT_COPIES.fetch_add(1,Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) static DIRECT_COPIES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+/// Exact linear GPU target, mapped for the lifetime of its existing host
+/// copy. Reject other layouts before handing any pointer to the title.
+/// The caller uses the title's existing producer/consumer fences.
+pub fn direct_texture_buffer(resource:usize)->Option<usize>{
+    if !crate::semantic_observer::pieces_open(){return None;}
+    let this=resource as This;
+    if !resource::is_resource(this) || resource::title_fills(this){return None;}
+    let (layout,_,size)=resource::title_texture(this)?;
+    let copy=resource::host_copy(this)?;
+    let direct=copy.direct_readback.get_or_init(||DirectTexture::new(&copy,&layout,size)).as_ref()?;
+    DIRECT_ACTIVE.store(true,Ordering::Release);
+    // Initial request after an earlier submitted writer must see it.
+    // If the writer is recorded but not submitted, its actual submission
+    // sees the now-published mapping even if it closed before this request.
+    let ready=*direct.ready.get_or_init(||{
+        crate::queue::before_sync();
+        if !copy.direct_written.load(Ordering::Acquire){return true;}
+        let Some(host)=host::host()else{return false;};
+        let Ok(list)=host.new_list()else{return false;};
+        list.settle(&copy,0x800);
+        list.keep(&direct.buffer);
+        unsafe{direct.record(&list.list,&copy.texture);}
+        list.close();host.execute(&[&list]);
+        unsafe{host.device.GetDeviceRemovedReason()}.is_ok()
+    });
+    ready.then_some(direct.data)
 }
 
 /// Allocate an item's committed mapped readback buffer, with exact layout.
