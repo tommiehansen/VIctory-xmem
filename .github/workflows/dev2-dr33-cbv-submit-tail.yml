@@ -17,8 +17,8 @@ jobs:
           set -euo pipefail
           cargo test --locked -p victory-shader --release --lib dr33_cbv_submit_tail -- --ignored --nocapture --test-threads=1 | tee cbv.log
           grep 'DR33_CBV_SUBMIT_EXACT' cbv.log
-          test "$(grep -c '^DR33_CBV_PAIR ' cbv.log)" -eq 256
-          test "$(grep -c '^DR33_CBV_TAIL ' cbv.log)" -eq 32
+          test "$(grep -c 'DR33_CBV_PAIR case=' cbv.log)" -eq 256
+          test "$(grep -c 'DR33_CBV_TAIL case=' cbv.log)" -eq 32
       - uses: actions/upload-artifact@v4
         if: always()
         with:
