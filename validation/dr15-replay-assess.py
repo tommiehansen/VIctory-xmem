@@ -13,6 +13,8 @@ ORDER = ("baseline", "semantic", "semantic", "baseline",
 SCENARIOS = ("clean", "sparse", "dense", "burst")
 FIELDS = ("wall_ns", "prep_us", "announce_ns", "gpu_interval_us", "pack_us")
 COUNTS = ("logical_bytes", "ranges", "raw_bytes", "raw_runs", "scatter_words")
+ANNOUNCE_COUNTS = (0, 1, 1, 16)
+RAW_FIELDS = ("raw_announce_ns", "announce_calls")
 
 def percentile(values, numerator):
 	values = sorted(values)
@@ -60,14 +62,19 @@ def load_block(path, mode):
 		if kind not in range(4) or frame not in range(16, 272) or frame % 4 != kind or frame in seen:
 			raise ValueError(f"{path}: invalid/duplicate frame {frame}")
 		seen.add(frame)
-		groups[SCENARIOS[kind]].append({k: int(fields[k]) for k in FIELDS})
+		row = {k: int(fields[k]) for k in FIELDS + RAW_FIELDS}
+		if row["announce_calls"] != ANNOUNCE_COUNTS[kind]:
+			raise ValueError(f"{path}: wrong announcement count for frame {frame}")
+		if row["raw_announce_ns"] < 0 or row["announce_ns"] != (row["raw_announce_ns"] if row["announce_calls"] else 0):
+			raise ValueError(f"{path}: inconsistent actual/raw announcement time for frame {frame}")
+		groups[SCENARIOS[kind]].append(row)
 	if exact != 1 or len(summaries) != 4 or len(seen) != 256 or any(len(rows) != 64 for rows in groups.values()):
 		raise ValueError(f"{path}: incomplete correctness evidence: {len(seen)} frames, {exact} exact markers")
 	for kind, rows in groups.items():
 		summary = summaries[kind]
 		if int(summary["frames"]) != len(rows):
 			raise ValueError(f"{path}: mismatched frame count for {kind}")
-		for k in FIELDS:
+		for k in FIELDS + RAW_FIELDS:
 			if int(summary[k]) != sum(r[k] for r in rows):
 				raise ValueError(f"{path}: inconsistent {kind}/{k}")
 		counts = {k: int(summary[k]) for k in COUNTS}
@@ -116,7 +123,13 @@ def report(blocks):
 			lines.append(f"| {kind} | {name} (us) | {b/scale:.3f} | {c/scale:.3f} | {(c-b)/scale:+.3f} | {pct} | {status} |")
 	decision = ("regression" if "regression" in statuses else
 	            "inconclusive" if "inconclusive" in statuses else "non-regressed")
-	lines.extend(["", f"**Measured performance assessment: {decision}.**",
+	# Keep the raw empty-loop timer visible, including the previous paired
+	# classification. It measures no title write or callback in either arm;
+	# every nonempty announcement retains the original measured interval.
+	b, c, timer_status = assess([block["clean"] for block in blocks], "raw_announce_ns")
+	lines.extend(["", f"Clean empty-loop timer (0 announcements in every frame): {b:.1f} -> {c:.1f} ns; raw paired classification: {timer_status}.",
+	              "This timer-only control is not production announcement work. All actual announcement costs and other performance gates remain mandatory.",
+	              f"**Measured performance assessment: {decision}.**",
 	              "Exact readback is a separate correctness gate. Inconclusive performance is not promotion evidence."])
 	return "\n".join(lines) + "\n", decision
 
@@ -145,16 +158,31 @@ class TestAssessment(unittest.TestCase):
 	def test_complete_frame_evidence_and_native_counts(self):
 		lines = []
 		for i in range(16, 272):
-			lines.append(f"DR15_SAMPLE mode=baseline scenario={i%4} frame={i} " + " ".join(f"{k}=1" for k in FIELDS))
-		for kind in SCENARIOS:
+			count = ANNOUNCE_COUNTS[i % 4]
+			row = {k: 1 for k in FIELDS}
+			row.update(announce_ns=int(count != 0), raw_announce_ns=1, announce_calls=count)
+			lines.append(f"DR15_SAMPLE mode=baseline scenario={i%4} frame={i} " + " ".join(f"{k}={v}" for k, v in row.items()))
+		for i, kind in enumerate(SCENARIOS):
+			count = ANNOUNCE_COUNTS[i]
+			row = {k: 64 for k in FIELDS}
+			row.update(announce_ns=64 * int(count != 0), raw_announce_ns=64, announce_calls=64 * count)
 			lines.append(f"DR15_REPLAY mode=baseline scenario={kind} frames=64 exact=1 " +
-			             " ".join(f"{k}=64" for k in FIELDS) + " " +
+			             " ".join(f"{k}={v}" for k, v in row.items()) + " " +
 			             " ".join(f"{k}=0" for k in COUNTS))
 		lines.append("DR15_REPLAY_EXACT mode=baseline frames=256 warmup=16 bytes=1048576")
 		with tempfile.TemporaryDirectory() as tmp:
 			path = pathlib.Path(tmp) / "block.log"
 			path.write_text("\n".join(lines), encoding="utf-8")
 			self.assertEqual(sum(map(len, load_block(path, "baseline").values())), 256)
+			# Reject both a fabricated zero for actual work and an omitted
+			# or misclassified clean producer. Raw timing is always retained.
+			for index, before, after in ((1, "announce_ns=1", "announce_ns=0"),
+			                             (0, "announce_calls=0", "announce_calls=1")):
+				bad = list(lines)
+				bad[index] = bad[index].replace(before, after, 1)
+				path.write_text("\n".join(bad), encoding="utf-8")
+				with self.assertRaises(ValueError):
+					load_block(path, "baseline")
 			path.write_text("\n".join(lines[:-1]), encoding="utf-8")
 			with self.assertRaises(ValueError):
 				load_block(path, "baseline")

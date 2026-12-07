@@ -683,7 +683,7 @@ fn dr15_submission_replay_exact() {
     assert!(shadow.device_local_copy(),"both paths require default-heap destinations");
     let back=host.read_back_buffer(n as u64).expect("readback");
     let list=host.new_list().expect("consumer list");
-    let mut metrics=[[0u64;11];4];
+    let mut metrics=[[0u64;13];4];
     let mut samples:[Vec<u64>;4]=std::array::from_fn(|_|Vec::with_capacity(frames/4));
     // Keep runner stdout out of the replay loop; CI log backpressure can
     // perturb the following submission even outside its timed interval.
@@ -711,13 +711,20 @@ fn dr15_submission_replay_exact() {
         super::DR15_EMPTY_DEFERRED_SKIPPED.store(0,Ordering::Relaxed);
         let stamp_start=if timed {super::stamps::replay_begin()}else{0};
         let begin=std::time::Instant::now();
+        let mut announce_calls=0u64;
         for (at,len) in ranges {
+            announce_calls+=1;
             let value=(frame+64) as u8;
             expected[at..at+len].fill(value);
             unsafe {std::ptr::write_bytes((base+at) as *mut u8,value,len);}
             if semantic {events::graphics_written(base+at,len,0);}
         }
-        let announce_ns=begin.elapsed().as_nanos() as u64;
+        let raw_announce_ns=begin.elapsed().as_nanos() as u64;
+        assert_eq!(announce_calls,match kind {0=>0,1|2=>1,3 if frame==3=>32,_=>16});
+        // Clean has no announcement or title write to time. Preserve
+        // the measured empty interval separately; do not ascribe clock
+        // resolution/scheduling jitter to a nonexistent production call.
+        let announce_ns=if announce_calls==0{0}else{raw_announce_ns};
         if frame==0 {
             // Warm-up only: the aside-discovered view is the sole semantic
             // marker; do not mask it with keep() on the persistent resource.
@@ -791,16 +798,17 @@ fn dr15_submission_replay_exact() {
             let m=&mut metrics[kind];
             m[0]+=1;m[1]+=announce_ns;m[2]+=prep_us;m[3]+=wall_ns;m[4]+=bytes;m[5]+=runs;
             m[6]+=gpu_interval_us;m[7]+=raw_bytes;m[8]+=raw_runs;m[9]+=scatter_words;m[10]+=pack_us;
+            m[11]+=raw_announce_ns;m[12]+=announce_calls;
             samples[kind].push(wall_ns);
-            trace.push((kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us));
+            trace.push((kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us,raw_announce_ns,announce_calls));
         }
         list.reset();
     }
     for (frame,kind,upload,consumer,gap,wait,[pre_queue,body_queue,signal]) in gpu_trace {
         println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait} pre_queue_cpu_ns={pre_queue} body_queue_cpu_ns={body_queue} signal_cpu_ns={signal} separate={}",u8::from(separate));
     }
-    for (kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us) in trace {
-        println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us}");
+    for (kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us,raw_announce_ns,announce_calls) in trace {
+        println!("DR15_SAMPLE mode={mode} scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us} raw_announce_ns={raw_announce_ns} announce_calls={announce_calls}");
     }
     for (i,(kind,m)) in ["clean","sparse","dense","burst"].iter().zip(metrics).enumerate() {
         assert_eq!(m[0],(frames/4) as u64);
@@ -813,8 +821,8 @@ fn dr15_submission_replay_exact() {
             let runs=if *kind=="sparse" {m[0]}else{16*m[0]};
             assert_eq!((m[4],m[5],m[7],m[8],m[9]),(64*runs,runs,64*runs,runs,0));
         }
-        println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
-            m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
+        println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} raw_announce_ns={} announce_calls={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
+            m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12]);
     }
     if semantic && forced_separate.is_none() && !timing_control{
         assert_eq!(policy_counts,[0,0,(frames*3/4) as u64],
