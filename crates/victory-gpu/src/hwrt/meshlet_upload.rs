@@ -143,8 +143,13 @@ impl Drop for MeshletUpload {
 }
 
 // Keep the original large allocation path and bypass the cursor lock.
-fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
-    let buffer = if uploads.skip_zero && width == bytes.len() as u64 {
+#[inline(always)]
+fn skip_zero_admitted(supported: bool, below_pressure: bool, width: u64, len: usize) -> bool {
+    supported && below_pressure && width >= BLOCK && width == len as u64
+}
+
+fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads, below_pressure: bool) -> windows::core::Result<MeshletUpload> {
+    let buffer = if skip_zero_admitted(uploads.skip_zero, below_pressure, width, bytes.len()) {
         // Every visible byte is initialized before publication; padded uploads retain zeroing.
         let mut res: Option<ID3D12Resource> = None;
         let created = unsafe {
@@ -188,13 +193,13 @@ pub(super) fn is_small(bytes: usize) -> bool {
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads, (small_started, medium_pressure): (bool, bool)) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK {
-        if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width, uploads); }
+        if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width, uploads, !medium_pressure); }
         return upload_medium(device, bytes, width, uploads);
     }
     // A cold cache keeps the first small upload dedicated. Concurrent
     // misses may each use that path; charge and lifetime remain exact.
     if !small_started {
-        return dedicated(device, bytes, width, uploads);
+        return dedicated(device, bytes, width, uploads, false);
     }
     let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
@@ -211,7 +216,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
         }
         Err(_) => {
             drop(current);
-            dedicated(device, bytes, width, uploads)
+            dedicated(device, bytes, width, uploads, false)
         }
     }
 }
@@ -223,7 +228,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
 fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     if !uploads.seen_medium.load(Ordering::Relaxed)
         && !uploads.seen_medium.swap(true, Ordering::Relaxed) {
-        return dedicated(device, bytes, width, uploads);
+        return dedicated(device, bytes, width, uploads, false);
     }
     let mut current = uploads.medium.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
@@ -238,7 +243,7 @@ fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &Mesh
         }
         Err(_) => {
             drop(current);
-            dedicated(device, bytes, width, uploads)
+            dedicated(device, bytes, width, uploads, false)
         }
     }
 }
@@ -312,6 +317,20 @@ mod tests {
         unsafe { back.Unmap(0, None); }
         list.reset();
         (elapsed, blocks.len(), blocks.values().sum())
+    }
+
+    #[test]
+    fn zero_skip_admission_preserves_original_small_padded_and_pressure_routes() {
+        for width in [256u64,768,65536,98304,262144] {
+            for supported in [false,true] {
+                for below_pressure in [false,true] {
+                    for len in [width as usize,width as usize-2] {
+                        assert_eq!(skip_zero_admitted(supported,below_pressure,width,len),
+                            supported && below_pressure && width>=BLOCK && len as u64==width);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
