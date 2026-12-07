@@ -1,5 +1,6 @@
 // isolated Vulkan execution oracle; no production integration
 #include <vulkan/vulkan.h>
+#include "fanout_plan.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -190,15 +191,20 @@ struct Fixture {
 			// fanout: read only the already valid prefix, write disjoint suffix regions.
 			// at most 32 regions per command, no dependency between its regions.
 			const uint32_t fanout=arm==7?((count<=16384 && period<=64)?4:32):arm==5?((count>=1024 && count<=16384 && period<=64)?4:32):arm==2?32:arm==3?4:8;
+			// Only replace the wide fanout policy. Keep the separately
+			// qualified narrow path, warm reuse, and original fallback.
+			const auto balanced=(arm==7 && fanout==32)
+				?replication::balanced_fanout((count+period-1)/period):replication::FanoutPlan{};
 			uint32_t written=0;
 			while(written<count){
 				uint32_t prefix=written?written:period;
+				const uint32_t limit=balanced.commands?balanced.limits[operations]:fanout;
 				if(written){
 					barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
 					++barriers;
 				}
 				std::array<VkBufferCopy,32> parts{}; uint32_t used=0, next=written;
-				while(next<count && used<fanout){
+				while(next<count && used<limit){
 					uint32_t chunk=std::min(prefix,count-next);
 					parts[used++]={written?offset:0,offset+VkDeviceSize(next)*4,VkDeviceSize(chunk)*4};
 					require(!written || next>=written,"fanout alias");
@@ -208,6 +214,7 @@ struct Fixture {
 				vkCmdCopyBuffer(cmd,written?dst.buffer:src.buffer,dst.buffer,used,parts.data());
 				++operations; regions+=used; written=next;
 			}
+			if(balanced.commands) require(operations==balanced.commands && regions==balanced.regions && barriers+1==operations,"exact balanced fanout");
 		}else{
 			uint32_t written=std::min(count,period); copy(src.buffer,dst.buffer,0,offset,VkDeviceSize(written)*4); operations=1; regions=1;
 			while(written<count){
