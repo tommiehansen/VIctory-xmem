@@ -55,6 +55,16 @@ jobs:
           grep 'DR34_STATE_EXACT pixels=276480' fixed-state.log
           test "$(grep -c 'DR34_STATE_GATE count=' fixed-state.log)" -eq 5
           cargo check --locked -p victory-gpu --features diagnostics
+          # Qualification, not just executable success. Read independent
+          # candidate logs even when another route fails its strict gates.
+          test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' state.log)" -eq 5
+          test "$(grep -c 'DR33_DRAW_GATE .*strict=PASS' draw.log)" -eq 8
+          test "$(grep -c 'DR33_DRAW_GATE .*strict=PASS' native-large.log)" -eq 8
+          test "$(grep -c 'DR37_GROUPED_GATE .*strict=PASS' draw.log)" -eq 8
+          test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' grouped.log)" -eq 5
+          test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' single-state.log)" -eq 5
+          test "$(grep -c 'DR38_CLAMP_GATE .*strict=PASS' fixed-clamp.log)" -eq 16
+          test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' fixed-state.log)" -eq 5
       - uses: actions/upload-artifact@v4
         if: always()
         with:
