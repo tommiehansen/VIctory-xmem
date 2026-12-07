@@ -4972,6 +4972,11 @@ impl Host {
         let mut prev_part = 0usize;
         let mut merged_joints = 0usize;
         let mut pooled = Vec::new();
+        // Submit pending HWRT reuse and compaction before the title lists.
+        crate::hwrt::reuse_step();
+        if let Some(interlude) = hwrt_interlude(&mut pooled) {
+            lists.push(Some(interlude));
+        }
         for (i, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air);
             let joint_before = if merge_joints && part_idx < parts.len() && parts[part_idx] == i {
