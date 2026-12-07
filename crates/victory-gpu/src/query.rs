@@ -308,7 +308,7 @@ pub(crate) mod fused {
         pub(crate) unsafe fn produce(self, list: &HostList, mut draw: impl FnMut(u32)) -> Resolved {
             list.keep(&self.heap);
             list.keep(&self.result);
-            let mut query=0;
+            let mut query=0u32;
             for group in 0..self.plan.groups {
                 let selected=self.plan.selected(group);
                 if selected {unsafe {list.list.BeginQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,query);}}
@@ -343,7 +343,7 @@ pub(crate) mod fused {
                 return;
             }
             list.keep(&self.result);
-            let mut query=0;
+            let mut query=0u32;
             let mut predicated=false;
             for group in 0..self.plan.groups {
                 if self.plan.selected(group) {
