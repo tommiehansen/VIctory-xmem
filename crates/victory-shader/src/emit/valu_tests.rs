@@ -2956,11 +2956,13 @@ fn dr22_vector_cbv_exact() {
     let texel=[[0.0;4];1];
     let mut checked=0;
     for fast in [false,true] {
-        lower::TEST_VECTOR_CBV_FUSION.set(fast);
+        lower::TEST_VECTOR_CBV_FUSION.set(true);
+        lower::TEST_CROSS_ROW_FUSION.set(fast);
         for (case,&(count,offset,mode,raw)) in DR22_VECTOR_CBV_CASES.iter().enumerate() {
             lower::TEST_VECTOR_CBV_HITS.set(0);
             let shader=dr22_vector_cbv_shader(case);
-            let hits=if !fast || mode!=0 {0} else {count-((offset+4*(count-1))/16+1)};
+            let hits=if mode!=0 || (!fast && raw && offset+4*(count-1)>=16) {0}
+                else {count-((offset+4*(count-1))/16+1)};
             assert_eq!(lower::TEST_VECTOR_CBV_HITS.get(),hits,"activation {case}");
             let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
             for input in (0..16u32).chain([0x10000000,0x10000001])
@@ -2990,6 +2992,7 @@ fn dr22_vector_cbv_exact() {
         }
     }
     lower::TEST_VECTOR_CBV_FUSION.set(true);
+    lower::TEST_CROSS_ROW_FUSION.set(true);
     assert_eq!(checked,1386);
     println!("DR22_VECTOR_CBV_EXACT count={checked}");
 }
@@ -3001,7 +3004,8 @@ fn dr22_vector_cbv_export() {
     std::fs::create_dir_all(&dir).unwrap();
     for case in 0..DR22_VECTOR_CBV_CASES.len() {
         for mode in [0,1] {
-            lower::TEST_VECTOR_CBV_FUSION.set(mode==1);
+            lower::TEST_VECTOR_CBV_FUSION.set(true);
+            lower::TEST_CROSS_ROW_FUSION.set(mode==1);
             let shader=dr22_vector_cbv_shader(case);
             let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
             std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
@@ -3010,4 +3014,5 @@ fn dr22_vector_cbv_export() {
         }
     }
     lower::TEST_VECTOR_CBV_FUSION.set(true);
+    lower::TEST_CROSS_ROW_FUSION.set(true);
 }
