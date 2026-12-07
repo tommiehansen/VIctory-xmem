@@ -71,6 +71,19 @@ fn capture_mixed_snapshot(table:u64,bytes:usize,storage:&mut [std::mem::MaybeUni
 
 // Read only from the immutable, initialized capture. No guest-memory
 // syscall or unchecked address dereference is needed for these bytes.
+#[cfg(test)]
+thread_local! {
+    static DR42_MIXED_PHASE:std::cell::Cell<Option<[u64;8]>>=const{std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+fn dr42_mixed_phase(i:usize,start:&mut Option<std::time::Instant>){
+    if let Some(at)=start.as_mut(){
+        let now=std::time::Instant::now();
+        DR42_MIXED_PHASE.with(|p|if let Some(mut v)=p.get(){v[i]+=now.duration_since(*at).as_nanos() as u64;p.set(Some(v));});
+        *at=now;
+    }
+}
+
 fn mixed_captured_words(snapshot:&[u8],at:u64)->Option<[u32;8]>{
     let offset=usize::try_from(at.checked_sub(snapshot.as_ptr() as u64)?).ok()?;
     if offset%32!=0{return None;}
@@ -376,7 +389,11 @@ void main() {{output.Store(0,{}.Load(0));output.Store(4,residual.Load(offset-409
             Some((v,s))=>(&native,v.as_slice(),Some(s)),
             None=>(&baseline,&[][..],None),
         };
+        #[cfg(test)]
+        let mut bind_phase=DR42_MIXED_PHASE.with(|p|p.get().map(|_|std::time::Instant::now()));
         assert!(state.bind_native_with_snapshot(&list,p,true,indices,mixed));
+        #[cfg(test)]
+        dr42_mixed_phase(7,&mut bind_phase);
         DR36_MIXED_ASIDE.set(None);
         unsafe{
             list.list.SetComputeRootShaderResourceView(1,buffer.GetGPUVirtualAddress());
@@ -411,6 +428,15 @@ void main() {{output.Store(0,{}.Load(0));output.Store(4,residual.Load(offset-409
             let (b,c)=if pair%2==0{(measure(control),measure(arm))}
                 else{let c=measure(arm);(measure(control),c)};
             println!("DR36_MIXED_BIND arm={arm} pair={pair} baseline_record_ns={} candidate_record_ns={} baseline_total_ns={} candidate_total_ns={}",b.0,c.0,b.1,c.1);
+        }
+    }
+    // Separate instrumented sample block, never used in strict gate results.
+    for arm in [0u8,1,2,3,4,5,6]{
+        for sample in 0..32{
+            DR42_MIXED_PHASE.set(Some([0;8]));
+            let (record,total)=run(arm);
+            let phases=DR42_MIXED_PHASE.replace(None).unwrap();
+            println!("DR42_MIXED_PHASE arm={arm} sample={sample} record={record} total={total} phases={phases:?}");
         }
     }
     println!("DR36_MIXED_FULL_BIND_EXACT");
@@ -2682,6 +2708,8 @@ impl State {
     {
         use victory_shader::emit::{RECORDS_SPACE,USER_NATIVE_RAW_SRV};
         const REACH:u64=0xE000_0000;
+        #[cfg(test)]
+        let mut phase=DR42_MIXED_PHASE.with(|p|p.get().map(|_|std::time::Instant::now()));
         let slot=translated.mixed_snapshot?;
         let group=original.groups.iter().find(|g|g.slot==slot)?;
         if !group.indexed.is_empty()||!group.uavs.is_empty()||group.max_dword>=256{return None;}
@@ -2696,8 +2724,12 @@ impl State {
         if table%32!=0||heap.samplers()||u64::from(heap.index(table)?)+u64::from(records)>u64::from(heap.count()){return None;}
         if !crate::um::cpu_ask(table,bytes as u64,"record table") &&
             table.checked_sub(u64::from(RECORDS_SPACE)).and_then(|at|at.checked_add(bytes as u64)).is_some_and(|end|end<=REACH){return None;}
+        #[cfg(test)]
+        dr42_mixed_phase(0,&mut phase);
         let mut storage=[std::mem::MaybeUninit::uninit();MIXED_SNAPSHOT_MAX];
         let snapshot=capture_mixed_snapshot(table,bytes,&mut storage)?;
+        #[cfg(test)]
+        dr42_mixed_phase(1,&mut phase);
         let count=translated.native_bindings.len();
         if count==0||count>8{return None;}
         let mut requests=[(0u64,ResourceType::Srv);8];
@@ -2708,15 +2740,25 @@ impl State {
         }
         let requests=&requests[..count];
         let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind,mixed_captured_words(snapshot,at)?)).collect::<Option<Vec<_>>>()?;
+        #[cfg(test)]
+        dr42_mixed_phase(2,&mut phase);
         let keys=crate::records::native_raw_key_read(&prepared,|at|mixed_captured_words(snapshot,at))?;
+        #[cfg(test)]
+        dr42_mixed_phase(3,&mut phase);
         let lease=crate::records::native_raw_publish_mixed(&prepared)?;
+        #[cfg(test)]
+        dr42_mixed_phase(4,&mut phase);
         if !requests.iter().zip(&keys).all(|(&(at,kind),key)|mixed_captured_words(snapshot,at).and_then(|words|proof(at,kind,words)).as_ref()==Some(key)){return None;}
+        #[cfg(test)]
+        dr42_mixed_phase(5,&mut phase);
         let indices=(0..requests.len()).map(|i|lease.index().checked_add(i as u32)).collect::<Option<Vec<_>>>()?;
         // Reserve the legacy GPU-visible snapshot only after the entire raw
         // lease is proven. All earlier failures drop the uncommitted lease.
         let (source,offset)=reserve(bytes)?;
         unsafe{std::ptr::copy_nonoverlapping(snapshot.as_ptr(),source as *mut u8,bytes);}
         list.retain_mixed_native_lease(lease);
+        #[cfg(test)]
+        dr42_mixed_phase(6,&mut phase);
         Some((indices,MixedNativeSnapshot{group,table,source,offset}))
     }
 
