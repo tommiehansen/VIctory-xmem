@@ -692,6 +692,7 @@ struct Lower<'a> {
     /// Whether a wave may have unlaunched lanes (`group % wave != 0` or a
     /// counted dispatch trimming the final group).
     maybe_partial_wave: bool,
+    counted_dispatch: bool,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -2744,6 +2745,7 @@ impl<'a> Lower<'a> {
             exchange,
             all_lanes_map,
             maybe_partial_wave,
+            counted_dispatch: false,
             clane: None,
             pair: None,
             halves,
@@ -3387,6 +3389,7 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool, exits: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        self.counted_dispatch = counted;
         if counted {
             self.maybe_partial_wave = true;
             // Before anything else, so that wave counts, reads of the first
@@ -13345,7 +13348,7 @@ impl<'a> Lower<'a> {
         let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
             return Err("a DPP operand");
         };
-        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
+        let mut x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
         // Quad permutations and DPP8 stay in groups the pixel layout shares.
         let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
         let mesh_quad = self.s.mesh.is_some() && quad;
@@ -13443,12 +13446,34 @@ impl<'a> Lower<'a> {
         let source_checked = source_checked && TEST_DPP_EXEC_FIX.get();
         if source_checked {
             let active = self.active_guard(guard).unwrap_or_else(|| self.s.m.bool(true));
-            let valid = self.lane_active(active, safe_src);
-            inside = Some(match inside {
-                Some(ok) => self.s.m.bin(c, Bin::And, ok, valid),
-                None => valid,
-            });
-            safe_src = self.s.m.select(c, inside.unwrap(), safe_src, lane);
+            // In a complete subgroup that reaches this instruction together,
+            // source validity is exactly its guest guard, not a reconstructed ballot.
+            // DPP8 may cross a quad; prove the actual selector stays within it.
+            let span = match dpp {
+                Dpp::Lanes { sel, .. } if (0..8).all(|p| ((sel >> (3*p)) & 4) == (p & 4)) => 4,
+                Dpp::Lanes { .. } => 8,
+                _ => 4,
+            };
+            let complete = !self.counted_dispatch && self.partial_active.is_none()
+                && self.all_lane_block(self.cur_ir) && self.s.wave_size == Some(32)
+                && self.s.threads.is_some_and(|t| t.iter().product::<u32>() % span == 0);
+            if complete && inside.is_none() && (zero || dpp8) {
+                // Inactive source values must be zero before the lane shuffle.
+                let z = k(self, 0);
+                x = self.s.m.select(c, active, x, z);
+            } else if complete && inside.is_none() {
+                let bit = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
+                let read = self.read_lane(bit, safe_src);
+                let z = k(self, 0);
+                inside = Some(self.s.m.cmp(c, pred::NE, read, z));
+            } else {
+                let valid = self.lane_active(active, safe_src);
+                inside = Some(match inside {
+                    Some(ok) => self.s.m.bin(c, Bin::And, ok, valid),
+                    None => valid,
+                });
+                safe_src = self.s.m.select(c, inside.unwrap(), safe_src, lane);
+            }
         }
         let mut r = if mesh_quad {
             self.quad_pick(x, src)
