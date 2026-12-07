@@ -4591,6 +4591,14 @@ impl State {
             || destination.offset(*dst) & 15 != 0 {
             return false;
         }
+        // These are mandatory cold-route checks anyway. Reject a known
+        // short bound view or identical host resource before locking the
+        // physical map and requesting either placed shadow again.
+        if source.left(*src) < u64::from(crate::semantic_replication::PERIOD)*4
+            || destination.left(*dst) < u64::from(groups)*64*4
+            || source.source() == destination.source() {
+            return false;
+        }
         list.native_replication_in_place(*src, *dst, groups, source.id(), destination.id())
     }
 
