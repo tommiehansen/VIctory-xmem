@@ -298,10 +298,10 @@ fn dr60_guest_depth_scissors_actual_state() {
         let mut fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();let mut size=0u64;
         unsafe{host.device.GetCopyableFootprints(&target.GetDesc(),0,1,0,Some(&mut fp),None,None,Some(&mut size));}
         let read=host.read_back_buffer(size).unwrap();
-        let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&read),
+        let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(&read)},
             Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:fp}};
-        let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(target),
+        let from=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(target)},
             Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
         unsafe{
