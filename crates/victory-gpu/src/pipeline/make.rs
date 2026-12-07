@@ -133,17 +133,17 @@ impl Pending {
 
     }
 
-    // Only the active sample bits count. All four pixel lanes must have
-    // the same mask before a uniform D3D12 PSO mask is equivalent.
+    // Only samples enabled by the existing static mask can contribute.
+    // Differences in statically disabled bits do not require a shader variant.
     fn uniform_mask(&self,mask:u64)->Option<u32> {
         let g=self.graphics.as_deref()?;
         if !matches!(g.samples.Count,2|4|8|16) || g.rasterizer.ForcedSampleCount!=0 {
             return None;
         }
-        let active=(1u32<<g.samples.Count)-1;
+        let active=((1u32<<g.samples.Count)-1) & g.sample_mask;
         let first=mask as u32 & active;
         if (1..4).all(|lane| ((mask>>(16*lane)) as u32 & active)==first) {
-            Some(g.sample_mask & first)
+            Some(first)
         } else { None }
     }
 

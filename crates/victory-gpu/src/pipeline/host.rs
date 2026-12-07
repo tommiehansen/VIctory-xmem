@@ -1932,7 +1932,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 
     #[test]
     fn dr19_sample_mask_actual_coverage_oracle_msaa() {
-        dr19_mask_msaa_fixture(0xd,false);
+        dr19_mask_msaa_fixture(0xd,false,false);
     }
 
     #[test]
@@ -1940,11 +1940,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         // With only one static sample enabled at a time, a resolved pixel
         // identifies that sample, not merely a popcount.
         for sample in 0..4 {
-            dr19_mask_msaa_fixture(1<<sample,true);
+            dr19_mask_msaa_fixture(1<<sample,true,false);
         }
     }
 
-    fn dr19_mask_msaa_fixture(static_mask:u32,nonuniform:bool) {
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_msaa_static_equivalence() {
+        for sample in 0..4 {
+            dr19_mask_msaa_fixture(1<<sample,false,true);
+        }
+    }
+
+    fn dr19_mask_msaa_fixture(static_mask:u32,nonuniform:bool,vary_inactive:bool) {
         let host=host().expect("WARP host");
         let device=&host.device;
         let dxc=dxc().expect("Windows SDK dxc");
@@ -2024,7 +2031,11 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         let readback=readback.unwrap();
         crate::pipeline::dr19_with_test_graphics(p,g,|pipeline| {
             for bits in (0u32..16).chain([15,5,0,15]) {
-                let lanes=if nonuniform {[bits,bits^15,((bits<<1)|(bits>>3))&15,bits^5]} else {[bits;4]};
+                let lanes=if nonuniform {
+                    [bits,bits^15,((bits<<1)|(bits>>3))&15,bits^5]
+                } else if vary_inactive {
+                    [bits,bits^(15&!static_mask),bits^(5&!static_mask),bits^(10&!static_mask)]
+                } else {[bits;4]};
                 let mask=lanes.into_iter().enumerate().fold(0u64,|m,(i,l)|m|(u64::from(l)<<(16*i)));
                 let rtv=host.rtv(Some(&color),None);
                 crate::list::dr19_record_mask_probe(pipeline,mask,|list,state| {
@@ -2090,7 +2101,13 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 }
                 let full=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
                 assert!(std::ptr::eq(ordinary,full));
-                println!("DR19_MASK_MSAA_EXACT bits={bits:#x} static={static_mask:#x} nonuniform={nonuniform}");
+                if vary_inactive {
+                    // The sample-frequency shader must remain unmodified.
+                    assert!(selected.stages[1].translated().host.user_data.is_empty());
+                    assert!(std::ptr::eq(selected,crate::pipeline::host_pipeline_for_draw_mask(
+                        pipeline,&Bound::default(),u64::from(bits)*0x0001_0001_0001_0001).unwrap()));
+                }
+                println!("DR19_MASK_MSAA_EXACT bits={bits:#x} static={static_mask:#x} nonuniform={nonuniform} inactive_equivalence={vary_inactive}");
             }
         });
     }
