@@ -23,6 +23,7 @@ jobs:
           cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee draw.log
           cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee state.log
           grep 'DR34_STATE_EXACT' state.log
+          grep 'DR44_NAMED_RUN_PROOF_EXACT cases=66' state.log
           test "$(grep -c 'DR34_STATE_PAIR count=' state.log)" -eq 120
           test "$(grep -c 'DR34_STATE_GATE count=' state.log)" -eq 5
           grep 'DR33_DRAW_EXACT' draw.log
@@ -34,6 +35,7 @@ jobs:
           test "$(grep -c 'DR37_GROUPED_GATE ' draw.log)" -eq 8
           cargo test --locked -p victory-gpu --release --lib dr37_state_coalesced_exact -- --ignored --nocapture --test-threads=1 | tee grouped.log
           grep 'DR34_STATE_EXACT pixels=276480' grouped.log
+          grep 'DR44_NAMED_RUN_PROOF_EXACT cases=66' grouped.log
           test "$(grep -c 'DR34_STATE_GATE count=' grouped.log)" -eq 5
           cargo test --locked -p victory-gpu --release --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
           # Rejected DR38/39 variants remain in source and archived CI evidence.
