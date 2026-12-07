@@ -56,6 +56,8 @@ pub(crate) fn route(
 	key: Key, source: &View<'_>, destination: &View<'_>,
 	retained: Option<&Retained<'_>>,
 ) -> Route {
+	// No cold cache population, and no work to validate an ineligible small miss.
+	if retained.is_none() && key.count < 16384 { return Route::Original; }
 	if key.count == 0 || key.count > 262143 || key.period == 0 || key.period >= key.count
 		|| key.allocation != source.allocation || key.generation != source.generation
 		|| key.offset != source.offset {
