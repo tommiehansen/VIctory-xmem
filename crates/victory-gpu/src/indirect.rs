@@ -1000,7 +1000,6 @@ void main() {
         }
     }
 
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn semantic_sync_worker(device: &ID3D12Device) -> (ID3D12RootSignature, ID3D12PipelineState) {
         let worker=compile_cs(device, r#"
 #define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
