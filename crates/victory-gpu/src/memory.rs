@@ -1750,7 +1750,7 @@ pub(crate) fn ready(
             if use_==(Use::Builds{back:true}){return None;}
             let view=crate::semantic_observer::piece_tail(at)?;
             if view.read_only || !m.map(at/PAGE){return None;}
-            let written=crate::semantic_observer::declare_piece_writer(at,view.len)?;
+            let written=crate::semantic_observer::declare_piece_writer(list,at,view.len)?;
             if !m.open_piece_pages(at,view.len){return None;}
             written.binding.retain(list);
         }

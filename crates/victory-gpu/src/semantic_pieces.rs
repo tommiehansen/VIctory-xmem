@@ -65,6 +65,28 @@ pub(crate) struct Piece {
     first:u32,
     units:u32,
     last_fence:AtomicU64,
+    write_stamp:AtomicU64,
+    pending_writers:AtomicU64,
+}
+
+pub(crate) struct PieceWriter{
+    piece:Arc<Piece>,
+    pending:std::sync::atomic::AtomicBool,
+}
+
+impl PieceWriter{
+    pub(crate) fn identity(&self)->usize{Arc::as_ptr(&self.piece) as usize}
+    pub(crate) fn submitted(&self){
+        self.piece.write_stamp.fetch_add(1,Ordering::AcqRel);
+        if self.pending.swap(false,Ordering::AcqRel){
+            self.piece.pending_writers.fetch_sub(1,Ordering::AcqRel);
+        }
+    }
+}
+impl Drop for PieceWriter{
+    fn drop(&mut self){
+        if *self.pending.get_mut(){self.piece.pending_writers.fetch_sub(1,Ordering::AcqRel);}
+    }
 }
 
 impl Piece {
@@ -174,7 +196,7 @@ impl Book {
             Some((slot,take_units(free,units)?))
         })?;
         let address=self.base+u64::from(slot)*LARGE+u64::from(first)*UNIT+PAD;
-        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0)});
+        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0)});
         // Track the exact reservation before publication so a foreign,
         // retired or already released lease can never alter this book.
         let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false});
@@ -308,6 +330,16 @@ pub(crate) mod native {
         pub(crate) fn same_placement(&self,other:&Self)->bool {Arc::ptr_eq(&self.piece,&other.piece)}
         pub(crate) fn buffer(&self)->&ID3D12Resource {&self.buffer}
         pub(crate) fn retain(&self,list:&HostList){list.keep_piece(&self.piece,&self.buffer);}
+        pub(crate) fn writer(&self)->PieceWriter{
+            self.piece.pending_writers.fetch_add(1,Ordering::AcqRel);
+            self.piece.write_stamp.fetch_add(1,Ordering::AcqRel);
+            PieceWriter{piece:self.piece.clone(),pending:std::sync::atomic::AtomicBool::new(true)}
+        }
+        pub(crate) fn read_stamp(&self)->Option<u64>{
+            let stamp=self.piece.write_stamp.load(Ordering::Acquire);
+            (self.piece.pending_writers.load(Ordering::Acquire)==0 &&
+                self.piece.write_stamp.load(Ordering::Acquire)==stamp).then_some(stamp)
+        }
     }
 
     /// exact descriptor/root view; COM identity alone does not identify a piece.
@@ -321,6 +353,7 @@ pub(crate) mod native {
         pub(crate) read_only:bool,
         pub(crate) gpu_owned:bool,
         pub(crate) cpu_current:bool,
+        pub(crate) version:Version,
     }
     impl View {
         pub(crate) fn same_view(&self,other:&Self)->bool {
@@ -651,7 +684,8 @@ pub(crate) mod native {
             Some(View{binding:Binding::new(piece,&slot.buffer),offset,
                 gpu:slot.gpu.checked_add(offset)?,system:piece.version.span.start().checked_add(relative)?,
                 len,read_only:slot.mapped.is_some(),gpu_owned:self.book.live.get(&piece.address)?.version.owner==Ownership::GpuMutable,
-                cpu_current:registry.piece_cpu_readable(self.book.live.get(&piece.address)?.version)})
+                cpu_current:registry.piece_cpu_readable(self.book.live.get(&piece.address)?.version),
+                version:self.book.live.get(&piece.address)?.version})
         }
 
         pub(crate) fn maintain(&mut self,host:&Host) {

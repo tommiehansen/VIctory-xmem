@@ -330,11 +330,64 @@ pub(crate) fn piece_readable(address:u64,len:usize)->Option<u64>{
 }
 
 #[cfg(windows)]
-pub(crate) fn declare_piece_writer(address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
+pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
     if !pieces_open(){return None;}
     let mut result=None;
-    with_registry(|r|result=r.declare_piece_writer(address,len));
-    result
+    // Register the pending GPU writer before releasing ownership authority.
+    with_registry(|r|result=r.declare_piece_writer(address,len).map(|view|{
+        let writer=view.binding.writer();
+        (view,writer)
+    }));
+    let (view,writer)=result?;
+    view.binding.retain(list);
+    list.keep_piece_writer(writer);
+    Some(view)
+}
+
+/// Explicit synchronized readback only. No ordinary CPU probe may trigger
+/// a GPU wait or turn GPU ownership into immutable CPU ownership.
+/// The caller owns a live, CPU-accessible title allocation and its access
+/// ordering (Map/lock contract); unsubmitted writers are refused.
+#[cfg(windows)]
+pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
+    if len==0 || !pieces_open(){return None;}
+    let host=crate::host::host()?;
+    crate::queue::before_sync();
+    let (view,stamp)=read_registry(|r|{
+        let view=r.piece_view(address,len)?;
+        if !r.piece_readback_allowed(view.version){return None;}
+        let stamp=view.binding.read_stamp()?;
+        Some((view,stamp))
+    }).flatten()?;
+    if view.cpu_current{return Some(view.system);}
+    if !view.gpu_owned || view.read_only{return None;}
+    let back=host.read_back_buffer(len as u64)?;
+    let list=host.new_list().ok()?;
+    view.binding.retain(&list);list.keep(&back);
+    unsafe{list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset,len as u64);}
+    list.close();
+    host.execute(&[&list]);
+    if unsafe{host.device.GetDeviceRemovedReason()}.is_err(){return None;}
+    let mut mapped=std::ptr::null_mut();
+    unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}
+    if mapped.is_null(){return None;}
+    let ok=crate::watch::stable_mapping(||{
+        if crate::inplace::semantic_aliased(view.system,len){return false;}
+        let _guard=crate::watch::piece_readback_writing(view.system,len);
+        let mut copied=false;
+        with_registry(|r|{
+            let Some(current)=r.piece_view(address,len)else{return;};
+            if !current.same_view(&view) || current.version!=view.version ||
+                !r.piece_readback_allowed(current.version) ||
+                current.binding.read_stamp()!=Some(stamp){return;}
+            unsafe{std::ptr::copy_nonoverlapping(mapped.cast::<u8>(),view.system as *mut u8,len);}
+            copied=true;
+        });
+        if copied{crate::watch::wrote(view.system,len);}
+        copied
+    }).unwrap_or(false);
+    unsafe{back.Unmap(0,None);}
+    ok.then_some(view.system)
 }
 
 #[cfg(windows)]
@@ -944,10 +997,12 @@ fn dr15_gpu_written_piece_warp_exact(){
     let address=unsafe{make_uploaded_piece(1)}.expect("DEFAULT piece");
     let original=piece_view(address,4096).unwrap();
     assert_eq!(piece_readable(address,4096),Some(base as u64));
-    let owned=declare_piece_writer(address+256,512).expect("exact native writer");
+    let writer=host.new_list().unwrap();
+    let owned=declare_piece_writer(&writer,address+256,512).expect("exact native writer");
     assert!(owned.gpu_owned && !owned.read_only);
     assert!(piece_readable(address,1).is_none());
-    assert!(declare_piece_writer(address+4090,7).is_none());
+    assert!(declare_piece_writer(&writer,address+4090,7).is_none());
+    assert!(unsafe{readback_piece(address,4096)}.is_none(),"unsubmitted writer must not land old bytes");
     assert!(piece_view(address,4096).unwrap().same_view(&original));
     // Exercise the real shared creation wrapper for a native alias.
     let mut alias=[0u8;0x40];
@@ -968,7 +1023,6 @@ fn dr15_gpu_written_piece_warp_exact(){
     assert!(piece_view(address,4096).unwrap().same_view(&original));
     let (upload,into)=host.upload_buffer(512).unwrap();
     unsafe{into.write_bytes(0x9a,512);}
-    let writer=host.new_list().unwrap();
     owned.binding.retain(&writer);writer.keep(&upload);
     unsafe{writer.list.CopyBufferRegion(owned.binding.buffer(),owned.offset,&upload,0,512);}
     writer.close();host.execute(&[&writer]);
@@ -1011,6 +1065,9 @@ fn dr15_gpu_written_piece_warp_exact(){
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),4096),expected.as_slice());
         back.Unmap(0,None);
     }
+    assert_eq!(unsafe{readback_piece(address,4096)},Some(base));
+    assert_eq!(system,expected);
+    assert!(piece_readable(address,1).is_none(),"readback is not CPU ownership");
     unsafe{buffer_releasing(object);}
     assert!(piece_view(address,1).is_none());
     println!("DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096");

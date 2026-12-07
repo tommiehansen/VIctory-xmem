@@ -2464,6 +2464,7 @@ struct Deferred {
     // Lazily allocated only for direct native piece bindings.
     piece_leases:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::native::Binding>>>,
     piece_directory_reader:Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,
+    piece_writers:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::PieceWriter>>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4924,6 +4925,9 @@ impl Host {
                         if !binding.submitted(required) {fail(format_args!("invalid piece submission fence"));}
                     }
                 }
+                if let Some(writers)=&deferred.piece_writers{
+                    for writer in writers.values(){writer.submitted();}
+                }
                 for (copy, written) in &deferred.copied_into {
                     copy.gpu_written.submit(*written);
                 }
@@ -6762,6 +6766,11 @@ impl HostList {
         d.piece_leases.get_or_insert_with(Default::default)
             .entry(std::sync::Arc::as_ptr(piece) as usize)
             .or_insert_with(||crate::semantic_pieces::native::Binding::new(piece,buffer));
+    }
+
+    pub(crate) fn keep_piece_writer(&self,writer:crate::semantic_pieces::PieceWriter){
+        self.deferred().piece_writers.get_or_insert_with(Default::default)
+            .entry(writer.identity()).or_insert(writer);
     }
 
     pub(crate) fn mark_semantic_use(&self) {

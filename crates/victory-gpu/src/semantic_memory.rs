@@ -483,9 +483,9 @@ impl Registry {
     #[cfg(windows)]
     pub(crate) fn declare_piece_writer(&mut self,address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
         let old=self.pieces.as_ref()?.writer_version(self,address,len)?;
-        if old.owner==Ownership::GpuMutable{return self.piece_view(address,len);}
         let key=(old.span.start,old.lifetime);
-        if self.allocations[&key].open_writes!=0{return None;}
+        if self.allocations[&key].open_writes!=0 || self.allocations[&key].storage_write{return None;}
+        if old.owner==Ownership::GpuMutable{return self.piece_view(address,len);}
         let next=Version{owner:Ownership::GpuMutable,generation:self.next(),..old};
         if !self.pieces.as_mut()?.declare_writer(old,next){return None;}
         self.allocations.get_mut(&key)?.version=next;
@@ -557,6 +557,12 @@ impl Registry {
             a.storage_write=false;
             if !ok{self.make_legacy(key);}
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn piece_readback_allowed(&self,v:Version)->bool{
+        self.allocations.get(&(v.span.start(),v.lifetime)).is_some_and(|a|
+            a.version==v && a.eligible && a.open_writes==0 && !a.storage_write)
     }
 
     #[cfg(windows)]

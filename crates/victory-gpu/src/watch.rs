@@ -2665,6 +2665,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     kernel_writing_inner(at,len)
 }
 
+pub(crate) fn piece_readback_writing(at:usize,len:usize)->KernelWrite{kernel_writing_inner(at,len)}
+
 fn kernel_writing_inner(at:usize,len:usize)->KernelWrite{
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut made = 0;

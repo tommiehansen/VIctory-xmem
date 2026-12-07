@@ -248,7 +248,7 @@ impl HostList {
             (from.buffer.clone(),from.offset(src as u64))
         };
         let (to,into)=if native_dst{
-            let view=pieces::declare_piece_writer(dst as u64,len).expect("exact native copy destination");
+            let view=pieces::declare_piece_writer(self,dst as u64,len).expect("exact native copy destination");
             view.binding.retain(self);
             (view.binding.buffer().clone(),view.offset)
         }else{
@@ -291,7 +291,7 @@ impl HostList {
         let Some(bytes)=rows.checked_sub(1).and_then(|n|n.checked_mul(pitch)).and_then(|n|n.checked_add(row))else{return false;};
         let Ok(bytes)=usize::try_from(bytes)else{return false;};
         if row==0 || source_pitch<row || pitch<row{return false;}
-        let Some(to)=crate::semantic_observer::declare_piece_writer(address,bytes)else{return false;};
+        let Some(to)=crate::semantic_observer::declare_piece_writer(self,address,bytes)else{return false;};
         self.keep(from);to.binding.retain(self);
         unsafe{
             self.list.ResourceBarrier(&[transition(from,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);

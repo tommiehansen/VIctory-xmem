@@ -2492,7 +2492,7 @@ impl State {
             };
             if crate::semantic_observer::piece_overlaps(address,1){
                 let view=crate::semantic_observer::piece_tail(address).expect("live native root UAV");
-                let written=crate::semantic_observer::declare_piece_writer(address,view.len)
+                let written=crate::semantic_observer::declare_piece_writer(list,address,view.len)
                     .expect("exact native root write");
                 written.binding.retain(list);
                 continue;
@@ -3082,7 +3082,7 @@ impl State {
                 }
             };
             let view=if writes{
-                let Some(written)=crate::semantic_observer::declare_piece_writer(a,view.len)else{return false;};
+                let Some(written)=crate::semantic_observer::declare_piece_writer(list,a,view.len)else{return false;};
                 written
             }else{view};
             view.binding.retain(list);
@@ -6310,7 +6310,7 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
             let len=usize::try_from(len).unwrap_or(usize::MAX);
             if crate::semantic_observer::piece_overlaps(address,len.max(1)){
                 let native=if kind==ResourceType::Uav && STORES.get(){
-                    crate::semantic_observer::declare_piece_writer(address,len)
+                    crate::semantic_observer::declare_piece_writer(list,address,len)
                 }else{crate::semantic_observer::piece_view(address,len)};
                 let native=native.expect("exact native table view");
                 native.binding.retain(list);
