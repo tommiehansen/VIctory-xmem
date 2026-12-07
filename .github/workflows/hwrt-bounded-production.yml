@@ -1,0 +1,17 @@
+name: HWRT bounded cache production oracle
+on:
+  push:
+    branches:
+      - hwrt/issue-658-bounded-production-oracle
+jobs:
+  warp:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib bounded_production_warp -- --ignored --nocapture --test-threads=1
