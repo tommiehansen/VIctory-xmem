@@ -628,7 +628,7 @@ const EXTERNAL: u64 = after(17);
 /// ([`super::external`]); gives it back if the list is not written down.
 /// (After VIctory-NVIDIA PR #3706, as ported by MJ26 365fad515.)
 pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
-    if !on() || super::host_list(this).is_some() {
+    if !on() || super::host_list_held(this).is_some() {
         return Err(work);
     }
     let front = front(this);
