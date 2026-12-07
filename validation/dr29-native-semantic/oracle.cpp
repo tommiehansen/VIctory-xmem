@@ -20,6 +20,7 @@ static uint32_t source_word(uint32_t i){ return (i*0x9e3779b9u)^0x7fc00001u; }
 struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; };
 struct Params { uint32_t count,period,value; };
 struct Times { double total,record,submit_wait,gpu; };
+struct Plan { uint32_t commands=0, regions=0, barriers=0; uint64_t bytes=0; };
 struct Fixture {
 	VkInstance instance{};
 	VkPhysicalDevice physical{};
@@ -106,14 +107,15 @@ struct Fixture {
 		for(auto b:{src,dst,staging}){ vkDestroyBuffer(device,b.buffer,nullptr); vkFreeMemory(device,b.memory,nullptr); }
 		vkDestroyQueryPool(device,queries,nullptr); vkDestroyFence(device,fence,nullptr); vkDestroyCommandPool(device,pool,nullptr); vkDestroyDevice(device,nullptr); vkDestroyInstance(instance,nullptr);
 	}
-	Times run(uint32_t mode,uint32_t count,uint32_t period,uint32_t value,bool native,uint32_t* op_count){
+	Times run(uint32_t mode,uint32_t count,uint32_t period,uint32_t value,uint32_t arm,Plan* plan){
 		require(count>0 && count<=max_count && period>0 && period<=max_count && mode<3,"invalid args");
 		const VkDeviceSize bytes=VkDeviceSize(count+2*guard)*4,offset=guard*4;
+		const bool native=arm!=0; require(arm<=2,"arm"); *plan={};
 		const auto start=Clock::now(); begin(); vkCmdResetQueryPool(cmd,queries,0,2);
 		vkCmdFillBuffer(cmd,dst.buffer,0,bytes,sentinel);
 		barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,0);
-		uint32_t operations=0;
+		uint32_t operations=0, regions=0, barriers=0;
 		if(!native){
 			Params p{count,period,value}; vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline[mode]); vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
 			vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p); vkCmdDispatch(cmd,(count+63)/64,1,1); operations=1;
@@ -121,12 +123,34 @@ struct Fixture {
 			vkCmdFillBuffer(cmd,dst.buffer,offset,VkDeviceSize(count)*4,value); operations=1;
 		}else if(mode==1){
 			copy(src.buffer,dst.buffer,0,offset,VkDeviceSize(count)*4); operations=1;
+		}else if(arm==2){
+			// fanout: read only the already valid prefix, write disjoint suffix regions.
+			// at most 32 regions per command, no dependency between its regions.
+			constexpr uint32_t fanout=32;
+			uint32_t written=0;
+			while(written<count){
+				uint32_t prefix=written?written:period;
+				if(written){
+					barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
+					++barriers;
+				}
+				std::array<VkBufferCopy,fanout> parts{}; uint32_t used=0, next=written;
+				while(next<count && used<fanout){
+					uint32_t chunk=std::min(prefix,count-next);
+					parts[used++]={written?offset:0,offset+VkDeviceSize(next)*4,VkDeviceSize(chunk)*4};
+					require(!written || next>=written,"fanout alias");
+					next+=chunk;
+				}
+				require(used>0,"empty fanout");
+				vkCmdCopyBuffer(cmd,written?dst.buffer:src.buffer,dst.buffer,used,parts.data());
+				++operations; regions+=used; written=next;
+			}
 		}else{
-			uint32_t written=std::min(count,period); copy(src.buffer,dst.buffer,0,offset,VkDeviceSize(written)*4); operations=1;
+			uint32_t written=std::min(count,period); copy(src.buffer,dst.buffer,0,offset,VkDeviceSize(written)*4); operations=1; regions=1;
 			while(written<count){
 				// every range is disjoint; explicit producer/consumer dependency
 				barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
-				uint32_t chunk=std::min(written,count-written); copy(dst.buffer,dst.buffer,offset,offset+VkDeviceSize(written)*4,VkDeviceSize(chunk)*4); written+=chunk; ++operations;
+				uint32_t chunk=std::min(written,count-written); copy(dst.buffer,dst.buffer,offset,offset+VkDeviceSize(written)*4,VkDeviceSize(chunk)*4); written+=chunk; ++operations; ++regions; ++barriers;
 			}
 		}
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,1);
@@ -142,30 +166,28 @@ struct Fixture {
 			if(i>=guard && i<guard+count){ uint32_t j=i-guard; expected=mode==0?value:source_word(mode==1?j:j%period); }
 			if(mapped[i]!=expected){ std::fprintf(stderr,"DR29_MISMATCH mode=%u count=%u period=%u native=%d word=%u got=%08x expected=%08x\n",mode,count,period,native,i,mapped[i],expected); std::exit(3); }
 		}
-		*op_count=operations; return {us(start,end),us(start,recorded),us(recorded,completed),gpu};
+		*plan={operations,regions?regions:operations,barriers,uint64_t(count)*4}; return {us(start,end),us(start,recorded),us(recorded,completed),gpu};
 	}
 };
 static double median(std::vector<double> v){ std::sort(v.begin(),v.end()); return (v[v.size()/2-1]+v[v.size()/2])/2; }
 int main(int argc,char** argv){
 	require(argc>=2,"usage: oracle kernel.spv [--amd]"); Fixture f(argv[1],argc>2 && std::strcmp(argv[2],"--amd")==0);
-	bool qualified=true; uint64_t checks=0; uint32_t cases=0;
-	for(uint32_t count:{63u,4097u,262143u}) for(uint32_t mode=0;mode<3;++mode) for(uint32_t variant=0;variant<(mode==1?1u:mode==0?2u:3u);++variant){
-		uint32_t period=mode==2?std::array<uint32_t,3>{3,64,257}[variant]:1, value=variant?0x7fc00001u:0;
-		uint32_t a_ops=0,b_ops=0;
-		for(int j=0;j<2;++j){ f.run(mode,count,period,value,false,&a_ops); f.run(mode,count,period,value,true,&b_ops); }
-		std::vector<double> total,gpu,record,wait;
-		for(int j=0;j<12;++j){
-			Times a{},b{};
-			if(j%2){ b=f.run(mode,count,period,value,true,&b_ops); a=f.run(mode,count,period,value,false,&a_ops); }
-			else{ a=f.run(mode,count,period,value,false,&a_ops); b=f.run(mode,count,period,value,true,&b_ops); }
-			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu); record.push_back(b.record-a.record); wait.push_back(b.submit_wait-a.submit_wait);
-			std::printf("DR29_PAIR mode=%u count=%u period=%u value=%08x pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f record_us=%.3f,%.3f wait_us=%.3f,%.3f\n",mode,count,period,value,j,a.total,b.total,a.gpu,b.gpu,a.record,b.record,a.submit_wait,b.submit_wait);
+	bool gate=true; uint64_t checks=0; uint32_t cases=0;
+	for(uint32_t count:{63u,4097u,262143u}) for(uint32_t period:{3u,64u,257u}){
+		Plan plans[3]{}; std::vector<double> total[2],gpu[2];
+		for(int j=0;j<3;++j) for(uint32_t a=0;a<3;++a) f.run(2,count,period,0,a,&plans[a]);
+		for(int j=0;j<24;++j){
+			Times t[3]{};
+			for(uint32_t k=0;k<3;++k){ uint32_t a=(j+k)%3; t[a]=f.run(2,count,period,0,a,&plans[a]); }
+			for(int a=1;a<3;++a){
+				total[a-1].push_back((t[a].total/t[0].total-1)*100); gpu[a-1].push_back(t[a].gpu-t[0].gpu);
+			}
+			std::printf("DR30_REP_PAIR count=%u period=%u pair=%d total_us=%.3f,%.3f,%.3f gpu_us=%.3f,%.3f,%.3f record_us=%.3f,%.3f,%.3f wait_us=%.3f,%.3f,%.3f\n",count,period,j,t[0].total,t[1].total,t[2].total,t[0].gpu,t[1].gpu,t[2].gpu,t[0].record,t[1].record,t[2].record,t[0].submit_wait,t[1].submit_wait,t[2].submit_wait);
 		}
-		checks+=uint64_t(count+guard*2)*28; ++cases;
-		const double med=median(total); qualified &= med<=0;
-		std::printf("DR29_EXACT mode=%u count=%u period=%u value=%08x dispatch=1->0 native_commands=%u logical_read_bytes=%llu logical_write_bytes=%llu median_total_pct=%.6f median_gpu_delta_us=%.3f median_record_delta_us=%.3f median_wait_delta_us=%.3f\n",mode,count,period,value,b_ops,(unsigned long long)(mode?uint64_t(count)*4:0),(unsigned long long)count*4,med,median(gpu),median(record),median(wait));
+		double a=median(total[0]),b=median(total[1]),ga=median(gpu[0]),gb=median(gpu[1]); gate &= b<=0 && gb<=0;
+		std::printf("DR30_REP_EXACT count=%u period=%u old_commands=%u old_regions=%u old_barriers=%u new_commands=%u new_regions=%u new_barriers=%u logical_read_write_bytes=%llu old_total_pct=%.6f new_total_pct=%.6f old_gpu_delta_us=%.3f new_gpu_delta_us=%.3f\n",count,period,plans[1].commands,plans[1].regions,plans[1].barriers,plans[2].commands,plans[2].regions,plans[2].barriers,(unsigned long long)plans[2].bytes,a,b,ga,gb);
+		checks+=uint64_t(count+guard*2)*81; ++cases;
 	}
-	std::printf("DR29_DIAGNOSTIC cases=%u exact_word_checks=%llu timing_gate=%s physical_amd=%s native_driver_isa_unmeasured=true\n",cases,(unsigned long long)checks,qualified?"PASS":"FAIL",f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
-	// retain negative evidence; this is a diagnostic, not a production qualification
+	std::printf("DR30_REP_DIAGNOSTIC cases=%u exact_word_checks=%llu strict_total_and_gpu_gate=%s physical_amd=%s\n",cases,(unsigned long long)checks,gate?"PASS":"FAIL",f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
 	return 0;
 }
