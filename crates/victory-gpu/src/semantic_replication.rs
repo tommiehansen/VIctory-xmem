@@ -61,20 +61,25 @@ pub(crate) fn route(
 		|| key.offset != source.offset {
 		return Route::Original;
 	}
+	// A cold small/high-fanout miss must not even query resource descriptions.
+	let copies = key.count.div_ceil(key.period);
+	let hit = retained.filter(|hit| hit.key == key);
+	if hit.is_none() && (key.count < 16384 || copies > 32) {
+		return Route::Original;
+	}
 	let bytes = u64::from(key.count)*4;
 	let period_bytes = u64::from(key.period)*4;
 	if !valid(source, period_bytes) || !valid(destination, bytes) || !distinct(source, destination) {
 		return Route::Original;
 	}
-	if let Some(hit) = retained {
-		if hit.key == key && valid(&hit.view, bytes) && distinct(&hit.view, destination)
+	if let Some(hit) = hit {
+		if valid(&hit.view, bytes) && distinct(&hit.view, destination)
 			&& distinct(&hit.view, source) {
 			return Route::Warm;
 		}
 	}
 	// D3D12 has no multi-region buffer copy. Do not copy thousands of tiny
 	// regions, and do not route Fill or Copy (separate owners).
-	let copies = key.count.div_ceil(key.period);
 	if key.count >= 16384 && copies <= 32 {
 		Route::Native(copies)
 	} else {
