@@ -319,6 +319,40 @@ impl std::ops::DerefMut for SnapshotBytes{
     }
 }
 
+// The actual WARP consumer reads the old mapping after the CPU cache
+// has already been updated. A GPU source lease must force copy-on-write.
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) fn cached_snapshot_lease_warp_exact()->bool{
+    const N:usize=1<<20;
+    let Some(mut bytes)=SnapshotBytes::mapped(N)else{return false;};
+    bytes.resize(N,0x31);
+    assert!(bytes.writable());
+    let source=bytes.mapped_source(0,N).expect("initialized mapped snapshot");
+    assert!(!bytes.writable());
+    let host=crate::host::host().expect("WARP device");
+    let back=host.read_back_buffer(N as u64).unwrap();
+    let list=host.new_list().unwrap();
+    list.keep(&back);
+    unsafe{source.copy_range_to(&list.list,&back,0,0,N);}
+    list.close();
+    bytes[0]=0x77;
+    bytes[N-1]=0x99;
+    assert!(!bytes.is_mapped());
+    assert_eq!((bytes[0],bytes[N-1]),(0x77,0x99));
+    host.execute(&[&list]);
+    unsafe{
+        let mut data=std::ptr::null_mut();
+        back.Map(0,None,Some(&mut data)).unwrap();
+        assert!(!data.is_null());
+        assert!(std::slice::from_raw_parts(data.cast::<u8>(),N).iter().all(|&b|b==0x31));
+        back.Unmap(0,None);
+        source.finished();
+    }
+    list.reset();
+    println!("DR15_CACHED_SNAPSHOT_LEASE_EXACT bytes={N}");
+    true
+}
+
 enum Payload {
     Cpu(CaptureBytes),
     // Dense event and comparison cache share a single immutable allocation.
