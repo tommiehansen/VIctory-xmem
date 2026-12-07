@@ -326,6 +326,7 @@ thread_local! {
     pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_DEFERRED:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+    pub(crate) static STATE_TEST_ROOT_RESOLVES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_DEFERRED_FALLBACK:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_CAPTURES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_VECTOR_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

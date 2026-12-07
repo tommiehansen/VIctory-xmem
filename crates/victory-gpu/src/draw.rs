@@ -2204,22 +2204,27 @@ impl State {
                         &mut more
                     }
                 };
+                // The exact deferred vector stage has only two canonical
+                // address pairs. Resolve each logical root once, then split
+                // the same 64-bit address into its two submitted words.
+                // All other stages keep their original per-word binding.
+                let mut resolved_roots=[None;2];
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::USER_ROOT_ADDRESS;
                         values[u.index as usize] =
                             if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
-                                self.root_word(
-                                    list,
-                                    compute,
-                                    kind == USER_ROOT_ADDRESS,
-                                    u.slot,
-                                    t.used.iter().any(|v| {
-                                        v.slot == u.slot
-                                            && v.root == RootType::Descriptor
-                                            && v.kind == ResourceType::Uav
-                                    }),
-                                )
+                                let writable=t.used.iter().any(|v| {
+                                    v.slot == u.slot
+                                        && v.root == RootType::Descriptor
+                                        && v.kind == ResourceType::Uav
+                                });
+                                if defer_guest && let Some(slot)=resolved_roots.get_mut(usize::from(u.slot)) {
+                                    let address=*slot.get_or_insert_with(||self.root_address(list,compute,u.slot,writable));
+                                    if kind==USER_ROOT_ADDRESS{address as u32}else{(address>>32) as u32}
+                                }else{
+                                    self.root_word(list,compute,kind==USER_ROOT_ADDRESS,u.slot,writable)
+                                }
                             } else {
                                 self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
                             };
@@ -2428,9 +2433,17 @@ impl State {
         slot: u8,
         writable: bool,
     ) -> u32 {
+        let address=self.root_address(list,compute,slot,writable);
+        if low{address as u32}else{(address>>32) as u32}
+    }
+
+    #[inline]
+    fn root_address(&mut self,list:&HostList,compute:bool,slot:u8,writable:bool)->u64 {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return 0;
         };
+        #[cfg(test)]
+        crate::semantic_replication::STATE_TEST_ROOT_RESOLVES.set(crate::semantic_replication::STATE_TEST_ROOT_RESOLVES.get()+1);
         let cpu = crate::um::cpu_ask(address, 4, "root buffer");
         if cpu && writable {
             crate::um::cpu_pointer(address, 1, "writable pointer in root constants");
@@ -2450,11 +2463,7 @@ impl State {
                 })
             })
         };
-        if low {
-            address as u32
-        } else {
-            (address >> 32) as u32
-        }
+        address
     }
 
     fn root_writes<const CAPTURE:bool>(&self, list: &HostList, t: &crate::pipeline::Translated, compute: bool,
@@ -6894,6 +6903,7 @@ fn dr39_replication_state_exact() {
         rep::STATE_TEST_VECTOR_HITS.set(0);
         rep::STATE_TEST_CAPTURES.set(0);
         rep::STATE_TEST_DEFERRED.set(0);
+        rep::STATE_TEST_ROOT_RESOLVES.set(0);
         rep::STATE_TEST_REFUSAL.set("not attempted");
         let started=std::time::Instant::now();
         state.dispatch(&list,groups,1,1,0);
@@ -6911,6 +6921,7 @@ fn dr39_replication_state_exact() {
         vector_hits+=actual_vector;
         if actual_vector!=0{
             assert_eq!(rep::STATE_TEST_DEFERRED.get(),1,"guest root commands must be deferred");
+            assert_eq!(rep::STATE_TEST_ROOT_RESOLVES.get(),2,"each canonical root resolves once");
             assert_eq!(state.host_heaps,[0;2],"vector must not bind unused guest heaps");
             assert_eq!(state.host_pipeline,0);
             assert_eq!(state.host_roots[1],0);
@@ -7037,6 +7048,7 @@ fn dr39_replication_state_exact() {
             state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
             rep::STATE_TEST_ON.set(Some(true));rep::STATE_TEST_HITS.set(0);
             rep::STATE_TEST_DEFERRED.set(0);rep::STATE_TEST_DEFERRED_FALLBACK.set(0);
+            rep::STATE_TEST_ROOT_RESOLVES.set(0);
             state.dispatch(&list,256,1,1,0);
             assert_eq!(rep::STATE_TEST_HITS.get(),1);
             state.set_view(true,0,src+4096);
@@ -7044,6 +7056,7 @@ fn dr39_replication_state_exact() {
             assert_eq!(rep::STATE_TEST_HITS.get(),1);
             assert_eq!(rep::STATE_TEST_DEFERRED.get(),2);
             assert_eq!(rep::STATE_TEST_DEFERRED_FALLBACK.get(),1);
+            assert_eq!(rep::STATE_TEST_ROOT_RESOLVES.get(),4,"refused route retains resolved root words");
             assert_eq!(state.host_heaps,state.heaps,"refused replacement restores guest heaps");
             unsafe{
                 list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
