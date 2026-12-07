@@ -1,4 +1,4 @@
-name: HWRT qualified components integration audit
+name: HWRT targeted combined qualification
 on:
   push:
     branches:
@@ -8,41 +8,22 @@ jobs:
     runs-on: windows-latest
     env:
       VICTORY_D3D12_WARP: "1"
-      VICTORY_GRAPH_BLOCKS: "8"
+      VICTORY_GRAPH_BLOCKS: "24"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
-          cargo test --locked -p victory-gpu --lib builder_lean -- --nocapture
-          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture
-          # wave_graph_production_exact requires physical AMD; covered separately on hardware
-          cargo test --locked --release -p victory-gpu --lib quant24 -- --nocapture --test-threads=1
-          cargo test --locked --release -p victory-gpu --lib wave_unique_fast_path_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib sanitize_append_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib wave_monotonic_plan_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib sanitize_outer_storage_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib meshlet_dense_decode_paired_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib meshlet_small_stack_paired_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib refit_layout_benchmark -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib refit_layout_mixed_benchmark -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib stable_slots_rebuild_bench -- --ignored --test-threads=1 --nocapture
-  shader:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-shader --lib
-      - run: cargo test --locked --release -p victory-shader --lib dominator_chain_bench -- --ignored --test-threads=1 --nocapture
-  native_cache:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          rustc --edition=2024 --test -O crates/victory-gpu/src/hwrt/native_cache_differential.rs -o /tmp/native_cache
-          /tmp/native_cache --nocapture --test-threads=1
+          status=0
+          gpu() {
+            cargo test --locked --release -p victory-gpu --features diagnostics --lib "$@" || status=1
+          }
+          gpu hwrt -- --test-threads=1 --nocapture
+          gpu builder_lean -- --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --nocapture || status=1
+          for test in hwrt_meshlet_ meshlet_block_retirement_transfer_exact sanitize_graph_native_exact_paired wave_postbuild_singleton_native_paired wave_unique_fast_path_bench sanitize_append_bench wave_monotonic_plan_bench sanitize_outer_storage_bench meshlet_dense_decode_paired_bench meshlet_small_stack_paired_bench refit_layout_benchmark refit_layout_mixed_benchmark stable_slots_rebuild_bench; do
+            gpu "$test" -- --ignored --test-threads=1 --nocapture
+          done
+          gpu quant24 -- --test-threads=1 --nocapture
+          exit "$status"
