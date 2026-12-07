@@ -2,7 +2,7 @@ name: HWRT integrated meshlet and lean qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-compact-integrated
+      - hwrt/remap-adaptive-integrated
 jobs:
   integration:
     runs-on: windows-latest
