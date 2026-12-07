@@ -222,6 +222,12 @@ fn native_fill_program(programs: &[victory_shader::NativeProgram]) -> bool {
 
 #[cfg(all(test,windows))]
 pub(crate) fn dr36_native_fill_guest_pipeline()->This {
+    // The title initializes this before constructing a pending pipeline.
+    // Without DIR, prepared::pipeline refuses with Error::empty (HRESULT 0).
+    let cache=std::env::temp_dir().join(format!("victory-dr40-fill-{}",std::process::id()));
+    std::fs::create_dir_all(&cache).expect("fixture pipeline cache");
+    library::use_pipeline_cache(cache);
+    assert!(library::folder().is_some());
     let words=[0x8F04_8803u32,0x3404_0082,0x4A04_0404,0x7E02_0202,0xDC70_8000,0x0000_0102,0xBF81_0000];
     let code=words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
     let mut packet=[0u8;28];
