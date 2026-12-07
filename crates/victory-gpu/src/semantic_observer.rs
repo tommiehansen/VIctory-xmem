@@ -532,6 +532,53 @@ pub fn has_piece_fill_targets(at:usize,len:usize)->bool{
         read_registry(|r|!r.piece_fill_targets(span).is_empty()).unwrap_or(false))
 }
 
+#[cfg(windows)]
+pub(crate) struct NativeCpuFillPlan{
+    span:Span,
+    fills:Vec<(Version,Span,crate::host::send::StagedCapture)>,
+}
+
+// The readback buffer is already complete and mapped. Reserve and capture
+// exact intersections outside the registry/mapping locks.
+#[cfg(windows)]
+pub(crate) fn prepare_native_cpu_copy(host:&crate::host::Host,at:usize,len:usize,source:usize)->Option<NativeCpuFillPlan>{
+    let span=Span::new(at,len)?;
+    if !crate::safecopy::on(){return None;}
+    let targets=read_registry(|r|r.native_cpu_copy_targets(span)).flatten()?;
+    let mut fills=Vec::with_capacity(targets.len());
+    if !targets.is_empty(){
+        let size=targets.iter().try_fold(0usize,|sum,(_,range)|
+            sum.checked_add(range.len().checked_next_multiple_of(16)?))?;
+        let mut arena=crate::host::send::EventStaging::reserve_piece(host,size)?;
+        for (old,range) in targets{
+            let src=source.checked_add(range.start()-at)?;
+            let capture=arena.capture(src,range.len()).ok().flatten()?;
+            fills.push((old,range,capture));
+        }
+    }
+    Some(NativeCpuFillPlan{span,fills})
+}
+
+// Caller holds the recording-time destination ticket and stable_mapping.
+// Keep guard/watch work outside the registry, then commit the CPU write
+// and every exact native fill together without reacquiring mapping locks.
+#[cfg(windows)]
+pub(crate) fn land_native_cpu_copy(plan:NativeCpuFillPlan,source:usize)->bool{
+    let span=plan.span;
+    let native=!plan.fills.is_empty();
+    if native && !private_piece_system(span.start(),span.len()){return false;}
+    let _guard=crate::watch::piece_readback_writing(span.start(),span.len());
+    let mut landed=false;
+    with_registry(|r|{
+        landed=r.land_native_cpu_copy(span,plan.fills,||unsafe{
+            crate::safecopy::copy_event(span.start() as *mut u8,source as *const u8,span.len())
+        });
+        if landed && native{PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+    });
+    if landed{crate::watch::wrote(span.start(),span.len());}
+    landed
+}
+
 /// Port of larp-amd pieces::filled. The caller has completed the known
 /// title write; only exact intersections of existing DEFAULT pieces go up.
 /// A false result must not be treated as a successful title fill.
