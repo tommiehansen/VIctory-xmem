@@ -4819,16 +4819,22 @@ impl Host {
             image_fence::sending(*submitted);
             self.queue.ExecuteCommandLists(&lists);
             self.card_sent();
-            let waited = self
-                .queue
-                .Signal(&self.fence, *submitted)
-                .and_then(|()| {
-                    #[cfg(test)]
-                    if dr20_fence_oracle::inject() {
-                        return Err(windows::core::Error::empty());
-                    }
-                    self.fence.SetEventOnCompletion(*submitted, self.event)
-                });
+            // A failed signal cannot prove completion. Never publish
+            // FINISHED or recycle an allocator after it.
+            if let Err(e)=self.queue.Signal(&self.fence,*submitted) {
+                fail(format_args!("host synchronous submission signal failed ({e})"));
+            }
+            let waited = {
+                #[cfg(test)]
+                let injected=dr20_fence_oracle::inject();
+                #[cfg(not(test))]
+                let injected=false;
+                if injected {
+                    Err(windows::core::Error::empty())
+                } else {
+                    self.fence.SetEventOnCompletion(*submitted,self.event)
+                }
+            };
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -4836,21 +4842,43 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    WaitForSingleObject(self.event, INFINITE);
+                    let result=WaitForSingleObject(self.event, INFINITE);
+                    if result.0!=0 {
+                        tracing::warn!(status=result.0,"host submission event wait failed; verifying fence");
+                    }
                     stood(sent_at);
                     working(true);
                 }
-                Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                Err(e) => tracing::warn!(error = %e, "host submission event registration failed; verifying fence"),
             }
         }
-        // The oracle observes the actual fallthrough into completion,
-        // then safely releases the blocked queue before any retirement.
+        // The event only wakes the CPU; the fence is the ownership proof.
+        // Reuse the completion query already needed for pooled preludes.
+        let mut completed=unsafe{self.fence.GetCompletedValue()};
+        if completed<*submitted {
+            working(false);
+            #[cfg(test)]
+            dr20_fence_oracle::release_test_gate();
+            loop {
+                if unsafe{self.device.GetDeviceRemovedReason()}.is_err() {
+                    fail(format_args!("device removed before synchronous fence {}",*submitted));
+                }
+                completed=unsafe{self.fence.GetCompletedValue()};
+                if completed>=*submitted {break;}
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            working(true);
+        }
+        if completed==u64::MAX || unsafe{self.device.GetDeviceRemovedReason()}.is_err() {
+            fail(format_args!(
+                "host GPU device removed after a submission of {} lists{}{}",
+                runs.len(),self.removal_data(runs),last_notes(runs)
+            ));
+        }
         #[cfg(test)]
         dr20_fence_oracle::before_retirement(self,*submitted);
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        preludes_sent(pooled, *submitted, completed);
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -4891,15 +4919,6 @@ impl Host {
                 ?pipelines,
                 "slow host submission"
             );
-        }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
         }
         submitting(3, runs.len());
         stage.next("submit: telling the title");
@@ -10504,19 +10523,27 @@ mod dr20_fence_oracle {
         static PREMATURE: Cell<bool> = const {Cell::new(false)};
     }
     pub(super) fn inject()->bool {BLOCK.with(|b|b.borrow().is_some())}
+    pub(super) fn release_test_gate() {
+        BLOCK.with(|b| {
+            if let Some(gate)=b.borrow().as_ref() {
+                unsafe {gate.Signal(1).unwrap();}
+                println!("DR20_FENCE_FALLBACK actual pending fence");
+            }
+        });
+    }
     pub(super) fn before_retirement(host:&Host,target:u64) {
         let Some(block)=BLOCK.with(|b|b.borrow_mut().take()) else {return;};
         let completed=unsafe{host.fence.GetCompletedValue()};
         PREMATURE.set(completed<target || completed==u64::MAX);
         println!("DR20_FENCE_BEFORE_RETIRE completed={completed} target={target}");
-        // Release the test gate, then prove real completion before allowing
-        // existing resource retirement to run. No use-after-free induced.
-        unsafe {
-            block.Signal(1).unwrap();
-            host.fence.SetEventOnCompletion(target,host.event).unwrap();
-            assert_eq!(WaitForSingleObject(host.event,INFINITE).0,0);
-            let completed=host.fence.GetCompletedValue();
-            assert!(completed>=target && completed!=u64::MAX);
+        // In the corrected path the fallback has already completed.
+        // Preserve safe cleanup even if a future regression reaches here early.
+        if PREMATURE.get() {
+            unsafe {
+                block.Signal(1).unwrap();
+                host.fence.SetEventOnCompletion(target,host.event).unwrap();
+                assert_eq!(WaitForSingleObject(host.event,INFINITE).0,0);
+            }
         }
     }
 
@@ -10533,5 +10560,10 @@ mod dr20_fence_oracle {
         host.execute(&[&list]);
         assert!(!inject(),"oracle reached retirement observation");
         assert!(!PREMATURE.get(),"failed event registration fell through to retirement before GPU completion");
+        let normal=host.new_list().unwrap();
+        normal.close();
+        host.execute(&[&normal]);
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        println!("DR20_FENCE_NORMAL exact");
     }
 }
