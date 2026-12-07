@@ -65,12 +65,14 @@ pub(crate) const WIDE: u32 = 64;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
+/// Opt-in local reuse of marked explicit mip-gather dimensions.
+pub(crate) const GATHER_DIMS: u32 = 512;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | GATHER_DIMS;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
 /// The established passes. WIDE and DOM_LOADS can be compared separately.
-pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | GATHER_DIMS);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -447,7 +449,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | GATHER_DIMS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -1176,6 +1178,7 @@ impl Module {
             flags
         }));
 
+        let mut gather_dims: HashMap<(V, V), V> = HashMap::new();
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -1272,6 +1275,7 @@ impl Module {
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             scratch.read.clear_fast();
+            gather_dims.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 scratch.joins.clear();
@@ -1330,6 +1334,21 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
+                // Keep getDimensions out of global CSE. A marked gather
+                // query may share only an identical handle and explicit mip
+                // in the same DXIL block, before any memory side effect.
+                if passes & GATHER_DIMS != 0 && self.gather_dimensions.contains(&i)
+                    && let Op::Call(f, args) = &self.insts[i as usize].op
+                    && scratch.func_flags[*f as usize] & FUNC_GET_DIMENSIONS != 0
+                    && let [_, handle, mip] = args.as_slice()
+                {
+                    if let Some(&first) = gather_dims.get(&(*handle, *mip)) {
+                        scratch.repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    gather_dims.insert((*handle, *mip), V::Inst(i));
+                }
                 let across = if passes & REUSE != 0 && class == Effect::Pure {
                     self.key_hash(&scratch.func_flags, i, false, 0)
                         .map(|h| (h, false, 0))
@@ -1367,6 +1386,7 @@ impl Module {
                 if class == Effect::Writes {
                     region = self.blocks.len() + i as usize;
                     scratch.read.clear_fast();
+                    gather_dims.clear();
                 }
                 body[kept_len] = i;
                 kept_len += 1;
