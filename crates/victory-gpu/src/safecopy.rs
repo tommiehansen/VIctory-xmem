@@ -882,9 +882,12 @@ mod tests {
         let src=Pages::new(48*4096);
         let old=vec![0x31u8;src.1];
         unsafe{src.0.write_bytes(0x31,src.1);}
-        for page in (0..16).chain([16,32]){
+        for page in (0..16).chain([16]){
             unsafe{src.0.add(page*4096+4095).write(0x92);}
         }
+        // Third group has an early mismatch. A late mismatch here
+        // legitimately selects full capture for its following page.
+        unsafe{src.0.add(32*4096+32).write(0x92);}
         let mut full=vec![0u8;src.1];
         let mut sparse=vec![0xAAu8;src.1];
         let expected=compare_event(&mut full,src.0 as usize,&old).unwrap();
