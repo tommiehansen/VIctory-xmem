@@ -101,6 +101,17 @@ pub(crate) unsafe fn record(
 	source: &View<'_>, destination: &View<'_>, retained: Option<&Retained<'_>>,
 ) -> Route {
 	let route = route(key, source, destination, retained);
+	unsafe { record_selected(list,key,source,destination,retained,route) };
+	route
+}
+
+/// Record a previously admitted immutable route. The caller must retain
+/// the exact views and uphold the same safety contract as record().
+pub(crate) unsafe fn record_selected(
+	list: &ID3D12GraphicsCommandList, key: Key,
+	source: &View<'_>, destination: &View<'_>, retained: Option<&Retained<'_>>,
+	route: Route,
+) {
 	match route {
 		Route::Original => {}
 		Route::Warm => {
