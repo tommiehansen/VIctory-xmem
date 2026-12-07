@@ -13,4 +13,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo test --locked -p victory-gpu --release --lib dr46_guest_binary -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr46_guest_binary -- --nocapture --test-threads=1
+        env:
+          VICTORY_NATIVE_BINARY_QUERY: '0'
       - run: cargo test --locked -p victory-gpu --release --lib every_recording_method_is_written_down -- --nocapture --test-threads=1
