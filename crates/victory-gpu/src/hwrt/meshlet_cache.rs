@@ -175,7 +175,7 @@ pub(super) struct Stats {
 
 pub(super) struct MeshletCache<T> {
     // One pointer per map slot, as in the original Arc<DecodedIb> table.
-    map: AddressMap<Key, Entry<T>>,
+    map: AddressMap<Key, Entry<T>, DirectHashBuilder>,
     budget: u64,
     track_at: u64,
     tracking: bool,
@@ -202,8 +202,10 @@ pub(super) struct MeshletCache<T> {
 
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
+        let groups=Groups::new();
+        let map=AddressMap::new_with_hasher(indexed,groups.rest.hasher().separate());
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, small_started: false, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
+            map, budget, track_at: 0, tracking: true, small_started: false, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups, bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, bypassed: 0, last_sweep: 0,
         }
