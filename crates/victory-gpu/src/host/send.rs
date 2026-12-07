@@ -1145,11 +1145,15 @@ impl EventUpload {
             // write-combined stores before signaling worker completion.
             // Neither the registry lock nor live title memory is involved.
             #[cfg(test)]
-            PARALLEL_SNAPSHOT_BYTES.fetch_add(reserved_bytes as u64,Ordering::Relaxed);
+            {
+                let actual=work.iter().map(|w|w.len()).sum::<usize>();
+                assert_eq!((work.len(),actual),(reserved_count,reserved_bytes));
+                PARALLEL_SNAPSHOT_BYTES.fetch_add(actual as u64,Ordering::Relaxed);
+            }
             crate::shadow::wide_each(work.len(),move |i|work[i].finish());
         }else if reserved_count!=0{
             for write in &mut captured.writes{
-                if let Some(work)=write.take_reserved_snapshot(){work.finish();}
+                write.finish_reserved_snapshot();
             }
         }
         let proof=captured.proof;

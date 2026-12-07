@@ -232,6 +232,18 @@ impl Capture {
         0
     }
 
+    // Serial reservations need neither an extra Arc lease nor a work item.
+    #[cfg(windows)]
+    pub(crate) fn finish_reserved_snapshot(&mut self){
+        if let Payload::Shared{bytes,from,to,reserved}=&mut self.payload{
+            if let Some(staged)=reserved.take(){
+                // The detached event owns this exclusive reservation.
+                unsafe{staged.write_snapshot(&bytes[*from..*to]);}
+                self.payload=Payload::Staged(staged);
+            }
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn take_reserved_snapshot(&mut self)->Option<ReservedSnapshot>{
         let Payload::Shared{bytes,from,to,reserved}=&mut self.payload else{return None;};
