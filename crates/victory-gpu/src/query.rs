@@ -144,7 +144,7 @@ pub(crate) fn has_resolved_answers(this: This, kind: u32) -> bool {
 pub(crate) fn dr61_test_resolved_heap() -> This {
     let desc=Desc {kind:HEAP_OCCLUSION,count:1,nodes:0};
     let mut result=std::ptr::null();
-    assert_eq!(create(std::ptr::null(),&desc,&HEAP_IIDS[0],&mut result),S_OK);
+    assert_eq!(create(std::ptr::null(),&desc,&HEAP_IIDS[0],&mut result),crate::object::S_OK);
     let (_answers,at)=resolved(result,OCCLUSION,0,1).unwrap();
     crate::queue::Written::Own(37).write(at[0] as *mut u8,8);
     result
