@@ -1298,9 +1298,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    // True iff a recorded twin write needs publication. Set and cleared
-    // under the twins lock; the false read is the no-work linearization.
-    twins_pending: std::sync::atomic::AtomicBool,
+    // Zero: no pending write; a retained twin identity: exactly one writer;
+    // usize::MAX: multiple writers. Updated only under the twins lock.
+    twins_pending: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     twin_publications: std::sync::atomic::AtomicU32,
     /// Depth planes used, since the last draw or dispatch was prepared,
@@ -5254,7 +5254,7 @@ impl HostList {
         {
             let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
             twins.clear();
-            self.twins_pending.store(false, Ordering::Release);
+            self.twins_pending.store(0, Ordering::Release);
         }
         self.plane_late
             .lock()
@@ -5422,6 +5422,18 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_impl::<true>(resource,colour,write)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_baseline_twin_use(&self,resource:crate::object::This,colour:bool,write:bool)->bool {
+        self.twin_use_impl::<false>(resource,colour,write)
+    }
+
+    #[inline]
+    fn twin_use_impl<const TRACK:bool>(
+        &self,resource:crate::object::This,colour:bool,write:bool,
+    )->bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
@@ -5432,8 +5444,9 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let key=std::sync::Arc::as_ptr(&twin) as usize;
         let u = twins
-            .entry(std::sync::Arc::as_ptr(&twin) as usize)
+            .entry(key)
             .or_insert_with(|| TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
@@ -5456,8 +5469,15 @@ impl HostList {
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
             (true, true) => {
+                if TRACK && !u.writing {
+                    let pending=self.twins_pending.load(Ordering::Relaxed);
+                    if pending==0 {
+                        self.twins_pending.store(key,Ordering::Release);
+                    } else if pending!=key && pending!=usize::MAX {
+                        self.twins_pending.store(usize::MAX,Ordering::Release);
+                    }
+                }
                 u.writing = true;
-                self.twins_pending.store(true, Ordering::Release);
             }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
@@ -5644,20 +5664,27 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
-        // Most draws and dispatches don't write a depth twin. Avoid both
-        // the mutex and the entire accumulated map scan in that case.
-        if !self.twins_pending.load(Ordering::Acquire) {
-            return;
-        }
-        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if self.twins_pending.load(Ordering::Acquire)==0 { return; }
+        let mut twins=self.twins.lock().unwrap_or_else(|e|e.into_inner());
+        let pending=self.twins_pending.load(Ordering::Relaxed);
+        if pending==0 { return; }
         #[cfg(test)]
-        self.twin_publications.fetch_add(1, Ordering::Relaxed);
-        for u in twins.values_mut().filter(|u| u.writing) {
-            u.writing = false;
-            u.behind[0] = Some(true);
-            self.changed_something();
+        self.twin_publications.fetch_add(1,Ordering::Relaxed);
+        let mut publish=|u:&mut TwinUse| {
+            if u.writing {
+                u.writing=false;
+                u.behind[0]=Some(true);
+                self.changed_something();
+            }
+        };
+        if pending==usize::MAX {
+            for u in twins.values_mut() { publish(u); }
+        } else if twins.len()==1 {
+            publish(twins.values_mut().next().expect("pending twin"));
+        } else {
+            publish(twins.get_mut(&pending).expect("retained pending twin"));
         }
-        self.twins_pending.store(false, Ordering::Release);
+        self.twins_pending.store(0,Ordering::Release);
     }
 
     #[cfg(test)]
@@ -5670,14 +5697,14 @@ impl HostList {
             u.behind[0] = Some(true);
             self.changed_something();
         }
-        self.twins_pending.store(false,Ordering::Release);
+        
     }
 
     #[cfg(test)]
     pub(crate) fn test_twin_publications(&self) -> (bool, u32, Vec<(bool, [Option<bool>; 2])>) {
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         (
-            self.twins_pending.load(Ordering::Acquire),
+            self.twins_pending.load(Ordering::Acquire)!=0,
             self.twin_publications.load(Ordering::Relaxed),
             twins.values().map(|u| (u.writing, u.behind)).collect(),
         )
