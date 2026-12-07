@@ -549,6 +549,8 @@ struct LastSent {
     span:Span,
     bytes:Arc<SnapshotBytes>,
     revision:u64,
+    #[cfg(windows)]
+    watch_cut:Option<u64>,
 }
 
 pub(crate) struct DedupTicket {
@@ -561,6 +563,8 @@ pub(crate) struct DedupTicket {
     detached:bool,
     #[cfg(windows)]
     mapped_candidate:bool,
+    #[cfg(windows)]
+    watch_cut:Option<u64>,
 }
 
 pub(crate) struct DedupCapture {
@@ -604,13 +608,27 @@ impl DedupTicket {
     }
 
     fn capture_impl(mut self,mut read:impl FnMut(usize,&mut[u8])->bool,_native:bool)->Option<DedupCapture>{
+        // A fresh kernel cut precedes the snapshot. Writes during a
+        // later capture remain dirty for its successor. Unsupported or
+        // contended watch queries use the exact full compare; no cut is
+        // retained from a failed query.
+        #[cfg(windows)]
+        let watched=if _native && (self.detached || self.last.is_none()){
+            self.watch_cut.and_then(|prior|crate::watch::semantic_event_cut(self.span.start(),self.span.end(),prior))
+        }else{None};
+        #[cfg(windows)]
+        {self.watch_cut=watched.as_ref().map(|(cut,_)|*cut);}
         // A detached cache entry is represented in the registry only by
         // its empty generation marker. The original bytes are exclusively
         // owned by this ticket. Faults discard them and use normal fallback.
         #[cfg(windows)]
         if self.detached{
             let mut bytes=std::mem::take(&mut self.scratch);
-            let masks=crate::safecopy::compare_event_inplace(&mut bytes,self.span.start())?;
+            let masks=if let Some((_,dirty))=watched{
+                crate::safecopy::compare_event_inplace_watched(&mut bytes,self.span.start(),&dirty)?
+            }else{
+                crate::safecopy::compare_event_inplace(&mut bytes,self.span.start())?
+            };
             let runs=dedup_mask_runs(&masks,bytes.len());
             return Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false});
         }
@@ -1197,10 +1215,13 @@ impl Graphics {
         if entry.is_some_and(|entry|entry.bytes.is_empty()){return None;}
         let last=entry.map(|entry|entry.bytes.clone());
         let cached_revision=entry.map(|entry|entry.revision);
+        #[cfg(windows)]
+        let watch_cut=entry.map_or(Some(0),|entry|entry.watch_cut);
         let epoch=proof.epoch;
         let scratch=self.take_dedup_scratch(span.len());
         Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false,
-            #[cfg(windows)] mapped_candidate:self.staging.is_some()})
+            #[cfg(windows)] mapped_candidate:self.staging.is_some(),
+            #[cfg(windows)] watch_cut})
     }
 
     #[cfg(any(windows,test))]
@@ -1300,6 +1321,8 @@ impl Graphics {
             debug_assert!(ticket.last.is_some());
             if let Some(entry)=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span){
                 entry.revision=self.revision;
+                #[cfg(windows)]
+                {entry.watch_cut=ticket.watch_cut;}
                 if ticket.detached{
                     entry.bytes=Arc::new(bytes);
                     return true;
@@ -1317,7 +1340,7 @@ impl Graphics {
                 payload:Payload::Shared{bytes:snapshot.clone(),from,to,#[cfg(windows)] reserved:None}});
             self.pending_bytes+=retained;
             if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
-            self.last_sent.push_back(LastSent{span:ticket.span,bytes:snapshot,revision:self.revision});
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:snapshot,revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut});
             if let Some(old)=ticket.last.and_then(|last|Arc::try_unwrap(last).ok()){
                 self.recycle_dedup_scratch(old);
             }
@@ -1376,11 +1399,11 @@ impl Graphics {
                 }else{&bytes[from..to]};
                 updated[from..to].copy_from_slice(payload_bytes);
             }
-            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,revision:self.revision});
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut});
             self.recycle_dedup_scratch(bytes);
             return true;
         }
-        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),revision:self.revision});
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),revision:self.revision,#[cfg(windows)] watch_cut:ticket.watch_cut});
         // Earlier captures own only their exact changed bytes, never this
         // cache allocation. A competing ticket may still own the old
         // snapshot; in that case do not reuse it.
