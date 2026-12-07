@@ -146,8 +146,8 @@ impl Drop for MeshletUpload {
     }
 }
 
-// Keep the original large allocation path and bypass the cursor lock.
-#[inline(always)]
+// Retain the previous size-specific predicate as a regression oracle.
+#[cfg(test)]
 fn skip_zero_admitted(supported: bool, below_pressure: bool, width: u64, len: usize) -> bool {
     supported && below_pressure && width >= BLOCK && width == len as u64
 }
@@ -155,11 +155,16 @@ fn skip_zero_admitted(supported: bool, below_pressure: bool, width: u64, len: us
 // Only an entirely overwritten visible resource can omit initialization.
 // Preserve the zeroed allocation for padding, pressure and old devices.
 #[inline(always)]
-fn small_skip_zero_admitted(supported:bool,below_pressure:bool,width:u64,len:usize)->bool {
-    supported && below_pressure && width>=256 && width<BLOCK && width==len as u64
+fn cold_skip_zero_admitted(supported:bool,below_pressure:bool,width:u64,len:usize)->bool {
+    supported && below_pressure && width>=256 && width==len as u64
 }
 
-#[inline]
+#[cfg(test)]
+fn small_skip_zero_admitted(supported:bool,below_pressure:bool,width:u64,len:usize)->bool {
+    width<BLOCK && cold_skip_zero_admitted(supported,below_pressure,width,len)
+}
+
+#[cfg(all(test, feature="diagnostics"))]
 fn try_unzeroed_small(device:&ID3D12Device,width:u64)->Option<ID3D12Resource> {
     let mut res:Option<ID3D12Resource>=None;
     let created=unsafe {
@@ -176,18 +181,29 @@ fn try_unzeroed_small(device:&ID3D12Device,width:u64)->Option<ID3D12Resource> {
     }
 }
 
-// Declare write-only access; every visible byte of an unzeroed resource
-// is initialized before its address or ownership token is published.
+// Use a single committed-resource call site for small and medium cold
+// uploads. Only a rejected initialization flag needs the original retry.
 #[inline]
-fn dedicated_small(device:&ID3D12Device,bytes:&[u8],width:u64,skip_zero:bool)->windows::core::Result<MeshletUpload> {
-    let buffer=match if skip_zero {try_unzeroed_small(device,width)} else {None} {
-        Some(buffer)=>buffer,
-        None=>create_cpu_buffer(device,D3D12_HEAP_TYPE_UPLOAD,width,D3D12_RESOURCE_STATE_GENERIC_READ)?,
+fn dedicated(device:&ID3D12Device,bytes:&[u8],width:u64,skip_zero:bool)->windows::core::Result<MeshletUpload> {
+    let mut res:Option<ID3D12Resource>=None;
+    let flags=if skip_zero {D3D12_HEAP_FLAG_CREATE_NOT_ZEROED} else {D3D12_HEAP_FLAG_NONE};
+    let created=unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type:D3D12_HEAP_TYPE_UPLOAD,..Default::default() },
+            flags,&buffer_desc(width,D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_GENERIC_READ,None,&mut res,
+        )
+    };
+    let buffer=match (created,res) {
+        (Ok(()),Some(buffer))=>buffer,
+        (Err(err),_) if !skip_zero=>return Err(err),
+        (Ok(()),None) if !skip_zero=>return Err(windows::core::Error::empty()),
+        _=>retry_initialized(device,width)?,
     };
     let gpu_va=unsafe {
         let mut ptr=std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: 0, End: 0 };
-        let written = D3D12_RANGE { Begin: 0, End: bytes.len() };
+        let read=D3D12_RANGE { Begin:0,End:0 };
+        let written=D3D12_RANGE { Begin:0,End:bytes.len() };
         buffer.Map(0,Some(&read),Some(&mut ptr))?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
         buffer.Unmap(0,Some(&written));
@@ -196,36 +212,10 @@ fn dedicated_small(device:&ID3D12Device,bytes:&[u8],width:u64,skip_zero:bool)->w
     Ok(MeshletUpload {buffer:Some(buffer),gpu_va,block:None})
 }
 
-fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads, below_pressure: bool) -> windows::core::Result<MeshletUpload> {
-    let buffer = if skip_zero_admitted(uploads.skip_zero, below_pressure, width, bytes.len()) {
-        // Every visible byte is initialized before publication; padded uploads retain zeroing.
-        let mut res: Option<ID3D12Resource> = None;
-        let created = unsafe {
-            device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-                &buffer_desc(width, D3D12_RESOURCE_FLAG_NONE),
-                D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut res,
-            )
-        };
-        match (created, res) {
-            (Ok(()), Some(buffer)) => buffer,
-            _ => create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?,
-        }
-    } else {
-        create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?
-    };
-    let gpu_va = unsafe {
-        let mut ptr = std::ptr::null_mut();
-        // the upload is write-only; report the exact CPU access range
-        let read = D3D12_RANGE { Begin: 0, End: 0 };
-        let written = D3D12_RANGE { Begin: 0, End: bytes.len() };
-        buffer.Map(0, Some(&read), Some(&mut ptr))?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-        buffer.Unmap(0, Some(&written));
-        buffer.GetGPUVirtualAddress()
-    };
-    Ok(MeshletUpload { buffer:Some(buffer), gpu_va, block:None })
+#[cold]
+#[inline(never)]
+fn retry_initialized(device:&ID3D12Device,width:u64)->windows::core::Result<ID3D12Resource> {
+    create_cpu_buffer(device,D3D12_HEAP_TYPE_UPLOAD,width,D3D12_RESOURCE_STATE_GENERIC_READ)
 }
 
 #[inline(always)]
@@ -242,15 +232,14 @@ pub(super) fn is_small(bytes: usize) -> bool {
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads, (small_started, medium_pressure): (bool, bool)) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width < BLOCK {
-        // Keep the original first committed upload on the direct path.
-        // Concurrent first misses still own independent allocations.
-        if !small_started {
-            return dedicated_small(device,bytes,width,small_skip_zero_admitted(uploads.skip_zero,!medium_pressure,width,bytes.len()));
-        }
-        return upload_small_packed(device, bytes, width, uploads);
+        if small_started {return upload_small_packed(device,bytes,width,uploads);}
+    } else if medium_pressure && width<=MEDIUM_MAX {
+        return upload_medium(device,bytes,width,uploads);
     }
-    if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width, uploads, !medium_pressure); }
-    upload_medium(device, bytes, width, uploads)
+    // Both dedicated size classes use the same full-overwrite proof.
+    // Width is already rounded to at least 256; the packed routes
+    // and pressure fallback never request an uninitialized resource.
+    dedicated(device,bytes,width,cold_skip_zero_admitted(uploads.skip_zero,!medium_pressure,width,bytes.len()))
 }
 
 #[inline(never)]
@@ -270,7 +259,7 @@ fn upload_small_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads:
         }
         Err(_) => {
             drop(current);
-            dedicated_small(device, bytes, width, false)
+            dedicated(device,bytes,width,false)
         }
     }
 }
@@ -282,7 +271,7 @@ fn upload_small_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads:
 fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     if !uploads.seen_medium.load(Ordering::Relaxed)
         && !uploads.seen_medium.swap(true, Ordering::Relaxed) {
-        return dedicated(device, bytes, width, uploads, false);
+        return dedicated(device,bytes,width,false);
     }
     let mut current = uploads.medium.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
@@ -297,7 +286,7 @@ fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &Mesh
         }
         Err(_) => {
             drop(current);
-            dedicated(device, bytes, width, uploads, false)
+            dedicated(device,bytes,width,false)
         }
     }
 }
@@ -395,6 +384,9 @@ mod tests {
                 for below_pressure in [false,true] {
                     assert_eq!(small_skip_zero_admitted(supported,below_pressure,width,len),
                         supported && below_pressure && len>=256 && len<BLOCK as usize && len%256==0);
+                    assert_eq!(cold_skip_zero_admitted(supported,below_pressure,width,len),
+                        small_skip_zero_admitted(supported,below_pressure,width,len)
+                        || skip_zero_admitted(supported,below_pressure,width,len));
                 }
             }
         }
