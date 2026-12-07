@@ -3513,6 +3513,13 @@ impl HostHeap {
         };
     }
 
+    #[cfg(test)]
+    pub(crate) fn dr17_descriptor_bytes(&self, index: u32) -> [u8;32] {
+        let mut bytes=[0u8;32];
+        assert!(crate::host::read_into(self.cpu(index).ptr as *const u8,&mut bytes));
+        bytes
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
