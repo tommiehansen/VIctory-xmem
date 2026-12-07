@@ -543,6 +543,9 @@ const NATIVE_MINIMUM_BASE: u32 = 0x20_0000;
 /// Native heap indices are bounded by the host. This bit carries the
 /// whole-access out-of-bounds result without adding a root word.
 pub const NATIVE_MINIMUM_OOB: u32 = 1 << 31;
+/// All admitted fixed offsets are below this bit. A flagged view is
+/// shorter than its minimum end (at most 4108 bytes).
+pub const NATIVE_MINIMUM_SENTINEL_BIT: u32 = 1 << 13;
 
 pub fn native_minimum_index(index: u32, len: u32, end: u32) -> Option<u32> {
     if index & NATIVE_MINIMUM_OOB != 0 { return None; }
@@ -4032,5 +4035,26 @@ mod barycentric_tests {
         // Round-trips through container::signature without shift overflow.
         assert!(!super::container::signature(&zw, false).is_empty());
         assert!(!super::container::signature(&xw, false).is_empty());
+    }
+}
+
+
+#[test]
+fn native_minimum_sentinel_stays_beyond_flagged_extent() {
+    for width in [8u32,12,16] {
+        for off in (0..=4108-width).step_by(4) {
+            let end=off+width;
+            if native_minimum_kind(end).is_none() { continue; }
+            for len in [0,end-1,end,end+4,u32::MAX] {
+                for index in [0,1,17,0x7fff_ffff] {
+                    let packed=native_minimum_index(index,len,end).unwrap();
+                    let at=off|((packed>>18)&NATIVE_MINIMUM_SENTINEL_BIT);
+                    assert_eq!(packed & !NATIVE_MINIMUM_OOB,index);
+                    if len<end {
+                        assert!(at>=len && at.checked_add(width).is_some());
+                    } else { assert_eq!(at,off); }
+                }
+            }
+        }
     }
 }
