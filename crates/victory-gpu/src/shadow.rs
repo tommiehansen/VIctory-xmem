@@ -2066,7 +2066,7 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 pub(crate) fn dr17_register_shadow(
-    buffer: ID3D12Resource, heap: Option<ID3D12Heap>,
+    buffer: ID3D12Resource, heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
     start: u64, len: u64, bias: u64,
 ) -> Arc<Shadow> {
     use windows::core::Interface;
