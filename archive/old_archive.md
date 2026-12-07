@@ -39,3 +39,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT completed singleton WARP qualification](2026-12-07/HWRT-ISSUE-658-8a9272f4.md) — exact blob `8a9272f4a7855c1b4d19cf4f607af91e39cc235e`.
 
 - [HWRT original 26/26 timing closure](2026-12-07/HWRT-ISSUE-658-07a8604b.md) — byte-identical blob `07a8604bd65d280520c032205898444590b35ca1`; two additional blocked singleton gates still fail.
+
+- [HWRT unified committed allocation pre-qualification](2026-12-07/HWRT-ISSUE-658-81f0d248.md) — exact blob `81f0d248655f800229b6a049ebb1114e95a40f06`.
