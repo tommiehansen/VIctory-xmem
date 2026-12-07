@@ -1639,11 +1639,11 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
-    hosted_for(this, make, None)
+    hosted_for(this, make, None, Clone::clone)
 }
 
 #[cfg(windows)]
-fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>) -> Option<Made> {
+fn hosted_for<T>(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>,project:impl FnOnce(&Made)->T) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1764,7 +1764,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
-    made.clone()
+    made.as_ref().map(project)
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -3112,6 +3112,18 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// The same borrowed resource and use stamp as host_resource, but no
+/// temporary owner pair needs to be cloned just to form a DSV.
+#[cfg(windows)]
+pub(crate) fn depth_binding<'a>(this:This)->Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    if this.is_null() {return None;}
+    hosted_for(this,true,None,|(host,_)| {
+        // Same contract as host_resource: the caller uses the live
+        // title resource's copy at once, with its use stamped under lock.
+        unsafe {&*std::ptr::from_ref(&host.texture)}
+    })
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {
@@ -3202,7 +3214,7 @@ pub(crate) fn in_existing_heap(
         _ => return None,
     };
     let new = std::cell::Cell::new(false);
-    hosted_for(this, true, Some((first, &new))).map(|v| (v.0, new.get()))
+    hosted_for(this, true, Some((first, &new)),|v| (v.0.clone(),new.get()))
 }
 
 /// A title texture's host copy if it is made; not made here.
