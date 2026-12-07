@@ -1,0 +1,20 @@
+name: PR DR42 relay reuse
+on:
+  push:
+    branches: ['pr/dr42-relay-reuse-batches-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_exact_and_elapsed -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr42_relay_reused_batch_exact_and_elapsed -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib flights_land_in_the_order_they_were_sent
+      - run: cargo test --locked -p victory-gpu --release --lib parts_in_one_call_run_in_order_on_the_card
