@@ -6809,7 +6809,7 @@ impl HwRtManager {
             blas_table: Mutex::new(CachedBlasTable::default()),
             named_blas_table: Mutex::new(NamedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new_packed(freed_index_on(), meshlet_cache::BUDGET)),
-            meshlet_uploads: MeshletUploads::default(),
+            meshlet_uploads: MeshletUploads::new(device),
             validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
@@ -8557,7 +8557,7 @@ impl HwRtManager {
         let admission = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get_packed(&key) {
-                list.keep(entry.upload.buffer());
+                list.keep_hwrt_resource(entry.upload.buffer());
                 return Ok((entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone()));
             }
             cache.upload_admission()
@@ -8569,7 +8569,7 @@ impl HwRtManager {
         let upload = meshlet_upload::upload(&self.device, &bytes, &self.meshlet_uploads, admission).map_err(|_| NO_MEMORY)?;
         let (group, charge) = upload.cache_charge(bytes.len());
         let entry = DecodedIb { upload, icount: decoded.icount, max_index: decoded.max_index };
-        list.keep(entry.upload.buffer());
+        list.keep_hwrt_resource(entry.upload.buffer());
         let ret = (entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone());
         let evicted = {
             let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
