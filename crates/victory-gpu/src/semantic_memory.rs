@@ -130,11 +130,16 @@ impl Registry {
     // Adapt Mandy's ordered overlap search. Overlapping aliases are kept,
     // so the maximum live allocation length bounds the backward search.
     // This runs on lifecycle events, never as a refresh-discovery pass.
-    fn overlapping(&self, span: Span) -> Vec<(usize, u64)> {
-        let low = span.start.saturating_sub(self.max_len);
-        self.allocations.range((low, 0)..(span.end, 0))
-            .filter(|(_, a)| a.version.span.overlaps(span))
-            .map(|(&key, _)| key).collect()
+    fn overlapping_keys(&self,span:Span)->impl Iterator<Item=(usize,u64)>+'_{
+        let low=span.start.saturating_sub(self.max_len);
+        self.allocations.range((low,0)..(span.end,0))
+            .filter(move |(_,a)|a.version.span.overlaps(span))
+            .map(|(&key,_)|key)
+    }
+
+    // Only mutation paths need to detach the keys from the registry.
+    fn overlapping(&self,span:Span)->Vec<(usize,u64)>{
+        self.overlapping_keys(span).collect()
     }
 
     fn make_legacy(&mut self, key: (usize, u64)) {
@@ -206,7 +211,8 @@ impl Registry {
     /// contract before setting eligible. Unknown/borrowed/GPU-write classes
     /// stay Legacy. An alias permanently invalidates both current lifetimes.
     pub(crate) fn can_admit_streamed(&self,object:usize,span:Span)->bool{
-        object!=0 && !self.lock_tracking_lost && self.overlapping(span).iter().all(|key|Some(*key)==self.key(object))
+        let own=self.key(object);
+        object!=0 && !self.lock_tracking_lost && self.overlapping_keys(span).all(|key|Some(key)==own)
             && !self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span)))
     }
 
@@ -343,7 +349,7 @@ impl Registry {
         let preserve=false;
         let exact=if preserve{self.object_span(object).is_some_and(|own|own.contains(span))}else{a.version.span==span};
         if !a.eligible || !(mode==2 || (preserve && matches!(mode,3..=5))) || !exact
-            || a.open_writes!=0 || self.overlapping(span).as_slice()!=[key] {
+            || a.open_writes!=0 || !self.overlapping_keys(span).eq(std::iter::once(key)) {
             self.invalidate(span);
             self.make_legacy(key);
             return;
@@ -411,7 +417,7 @@ impl Registry {
             !self.object_span(object).is_some_and(|s|s.contains(span)){return false;}
         if matches!(mode,4|5) && self.object_span(object)!=Some(span){return false;}
         let Some(key)=self.key(object)else{return false;};
-        if self.overlapping(span).as_slice()!=[key] ||
+        if !self.overlapping_keys(span).eq(std::iter::once(key)) ||
             !self.pieces.as_ref().is_some_and(|b|b.existing_default(version).is_some()){return false;}
         if mode==1{
             self.allocations.get_mut(&key).unwrap().open_writes=1;
@@ -625,7 +631,7 @@ impl Registry {
     #[cfg(windows)]
     pub(crate) fn has_published_piece_overlap(&self,span:Span)->bool{
         let Some(book)=self.pieces.as_ref()else{return false;};
-        self.overlapping(span).into_iter().any(|key|
+        self.overlapping_keys(span).any(|key|
             book.has_published_lifetime(self.allocations[&key].version.lifetime))
     }
 
@@ -636,7 +642,7 @@ impl Registry {
     pub(crate) fn native_cpu_copy_targets(&self,span:Span)->Option<Vec<(Version,Span)>>{
         let mut targets=Vec::new();
         let Some(book)=self.pieces.as_ref()else{return Some(targets);};
-        for key in self.overlapping(span){
+        for key in self.overlapping_keys(span){
             let a=self.allocations[&key];
             let v=a.version;
             if !book.has_published_lifetime(v.lifetime){continue;}
