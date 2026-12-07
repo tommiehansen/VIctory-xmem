@@ -685,6 +685,10 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
     true
 }
 
+fn batch_deferred_prefix_source() -> String {
+    format!("#define DEFER_PREFIX 1\n{}", batch::SOURCE)
+}
+
 fn batch_vector_source() -> String {
     format!("#define VECTOR_ARGUMENT_CLAMP 1\n#define VECTOR_LONG_ONLY 0\n{}", batch::SOURCE)
 }
@@ -703,7 +707,9 @@ fn batch_clamp() -> Option<&'static Clamp> {
     CLAMP
         .get_or_init(|| {
             let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| {
-                let source = if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="long") {
+                let source = if std::env::var_os("VICTORY_CLAMP_DEFER_PREFIX").is_some_and(|v| v=="1") {
+                    batch_deferred_prefix_source()
+                } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="long") {
                     batch_vector_long_source()
                 } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
                     batch_vector_source()
@@ -3491,7 +3497,9 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         unsafe{for i in 0..32u32 { for (v,(dx,dy)) in [(0f32,0f32),(8.,0.),(0.,8.)].into_iter().enumerate(){ let p=vertex_ptr.add((i as usize*3+v)*12).cast::<u32>(); p.write(((i%8*8) as f32+dx).to_bits());p.add(1).write(((i/8*8) as f32+dy).to_bits());p.add(2).write(i); } }}
         let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(32*3*2);
         unsafe{for i in 0..96u16{indices_ptr.cast::<u16>().add(i as usize).write(i);}}
-        let pass=if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v|v=="long") {
+        let pass=if std::env::var_os("VICTORY_CLAMP_DEFER_PREFIX").is_some_and(|v|v=="1") {
+            make_from(&warp.device,&batch_deferred_prefix_source())
+        } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v|v=="long") {
             make_from(&warp.device,&batch_vector_long_source())
         } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
             make_from(&warp.device,&batch_vector_source())
@@ -3888,6 +3896,63 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
     #[ignore = "long-batch vector clamp, actual sized dispatch and unchanged small fallback"]
     fn dr39_vector_long_clamp() {
         dr39_clamp_pair(&batch_vector_long_source(),true);
+    }
+
+    #[test]
+    #[ignore = "deferred prefix exact original timing shapes"]
+    fn dr40_deferred_prefix_clamp() {
+        dr39_clamp_pair(&batch_deferred_prefix_source(),true);
+    }
+
+    #[test]
+    #[ignore = "single group exact budget exhaustion and diagnostics"]
+    fn dr40_deferred_prefix_budget() {
+        let mut warp=WarpHarness::new().expect("WARP required");
+        let a=make_from(&warp.device,batch::SOURCE).unwrap();
+        let b=make_from(&warp.device,&batch_deferred_prefix_source()).unwrap();
+        let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
+        let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
+        let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
+        let (back,back_ptr,_)=warp.shared_buffer(64<<10);
+        let dst=warp.default_uav(64<<10);
+        let mut exact=0;
+        for seed in [0u32,1,(1<<27)-1,1<<27] {
+            for count in [1u32,8,32,64] {
+                for expensive in [false,true] {
+                    let jobs:Vec<_>=(0..count).map(|j|{
+                        let kind=[0u32,1,2,10][j as usize%4];
+                        let words=if expensive && kind<=1 {[1<<22,16,1,4,5]} else {[j%7,1,1,4,5]};
+                        unsafe{std::ptr::copy_nonoverlapping(words.as_ptr(),src_ptr.add(j as usize*32).cast::<u32>(),5);}
+                        kind
+                    }).collect();
+                    let mut run=|pass:&Clamp|{
+                        unsafe {
+                            std::ptr::write_bytes(budget_ptr,0,256);
+                            budget_ptr.cast::<u32>().write_volatile(seed);
+                        }
+                        let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
+                        for (j,kind) in jobs.iter().enumerate(){table.place(7,j as u64*32,*kind).unwrap();}
+                        batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                        unsafe {
+                            warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            warp.list.CopyBufferRegion(&back,0,&dst,0,u64::from(count*32));
+                            warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                        }
+                        warp.submit_and_wait();
+                        let mut out=Vec::new();
+                        for (j,kind) in jobs.iter().enumerate(){
+                            out.extend_from_slice(unsafe{std::slice::from_raw_parts(back_ptr.add(j*32).cast::<u32>(),batch::words(*kind).unwrap() as usize)});
+                        }
+                        out.extend_from_slice(unsafe{std::slice::from_raw_parts(budget_ptr.cast::<u32>(),5)});
+                        out
+                    };
+                    let x=run(&a);let y=run(&b);
+                    assert_eq!(x,y,"seed={seed} count={count} expensive={expensive}");
+                    exact+=x.len();
+                }
+            }
+        }
+        println!("DR40_PREFIX_BUDGET_EXACT words={exact}");
     }
 
     fn dr39_clamp_pair(candidate: &str,sized:bool) {
