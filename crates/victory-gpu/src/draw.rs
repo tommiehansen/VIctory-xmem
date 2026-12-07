@@ -1685,6 +1685,9 @@ impl State {
         if kind == victory_shader::emit::USER_PIXEL_MASK {
             return self.quad_sample_zero();
         }
+        if kind == victory_shader::emit::USER_PIXEL_SAMPLES {
+            return (self.sample_mask.unwrap_or(u64::MAX) >> (32*(dword&1))) as u32;
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
