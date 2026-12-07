@@ -83,6 +83,14 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_item_readback_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-item-warp.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-item-warp.log -Pattern 'DR15_NATIVE_ITEM_READBACK_EXACT mips=2 bytes=320' -Quiet)) { exit 1 }
+      - name: Native Piece GPU ownership exact WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_gpu_written_piece_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-owner.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-piece-owner.log -Pattern 'DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096' -Quiet)) { exit 1 }
       - name: WARP mixed semantic and legacy texture submission
         env:
           VICTORY_D3D12_WARP: '1'

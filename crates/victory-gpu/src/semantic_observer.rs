@@ -822,3 +822,53 @@ fn dr15_queued_piece_upload_warp_exact(){
     maintain_pieces(host);
     println!("DR15_QUEUED_PIECES_WARP_EXACT uploads=6 bytes={bytes}");
 }
+
+#[cfg(all(test,windows,feature="diagnostics"))]
+#[test]
+#[ignore = "requires WARP"]
+fn dr15_gpu_written_piece_warp_exact(){
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=crate::host::host().expect("WARP");
+    hooked();
+    assert!(unsafe{open_pieces(1<<36,1)});
+    let mut system=vec![0x11u8;4096];
+    let base=system.as_ptr() as usize;
+    with_registry(|r|{r.allocate(1,Span::new(base,system.len()).unwrap(),true,true).unwrap();});
+    let address=unsafe{make_uploaded_piece(1)}.expect("DEFAULT piece");
+    let original=piece_view(address,4096).unwrap();
+    assert_eq!(piece_readable(address,4096),Some(base as u64));
+    let owned=declare_piece_writer(address+256,512).expect("exact native writer");
+    assert!(owned.gpu_owned && !owned.read_only);
+    assert!(piece_readable(address,1).is_none());
+    assert!(declare_piece_writer(address+4090,7).is_none());
+    assert!(piece_view(address,4096).unwrap().same_view(&original));
+    let (upload,into)=host.upload_buffer(512).unwrap();
+    unsafe{into.write_bytes(0x9a,512);}
+    let writer=host.new_list().unwrap();
+    owned.binding.retain(&writer);writer.keep(&upload);
+    unsafe{writer.list.CopyBufferRegion(owned.binding.buffer(),owned.offset,&upload,0,512);}
+    writer.close();host.execute(&[&writer]);
+    // The title's exact announced fill affects a disjoint range, not
+    // the GPU-owned bytes and not ownership of the remaining CPU copy.
+    system[1024..1280].fill(0x63);
+    assert!(unsafe{fill_piece_memory(base+1024,256)});
+    let current=piece_view(address,4096).unwrap();
+    assert!(current.gpu_owned && current.same_view(&original));
+    assert!(piece_readable(address+1024,1).is_none());
+    let back=host.read_back_buffer(4096).unwrap();
+    let reader=host.new_list().unwrap();
+    current.binding.retain(&reader);reader.keep(&back);
+    unsafe{reader.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+    reader.close();host.execute(&[&reader]);
+    let mut expected=vec![0x11u8;4096];
+    expected[256..768].fill(0x9a);expected[1024..1280].fill(0x63);
+    unsafe{
+        let mut data=std::ptr::null_mut();
+        back.Map(0,None,Some(&mut data)).unwrap();
+        assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),4096),expected.as_slice());
+        back.Unmap(0,None);
+    }
+    with_registry(|r|r.release(1));
+    assert!(piece_view(address,1).is_none());
+    println!("DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096");
+}
