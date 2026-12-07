@@ -4794,6 +4794,28 @@ mod tests {
         assert!(s64.guards[0][3].is_some() && s64.guards[0][3] == s64.guards[0][4]);
     }
 
+    // Independent ReVIctory #14 minimal kill/WQM case.
+    // XMEM represents the equivalent quad continuation as Structured::helped.
+    #[test]
+    fn dr19_external_killed_lanes_live_quad() {
+        for wqm in [true, false] {
+            let widen = if wqm { 0xBE81_094C } else { 0xBE81_034C };
+            let p = build(&[
+                0xBECC_037E, // s_mov_b32 s76, exec_lo
+                0x7C28_10F2, // v_cmpx_gt_f32 exec_lo, 1.0, v8
+                0x8A4C_7E4C, // s_andn2_b32 s76, s76, exec_lo
+                0xBF84_0003, // s_cbranch_scc0 -> end
+                widen,
+                0xBEFE_0301, // s_mov_b32 exec_lo, s1
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ], false);
+            let s = structure(&p).unwrap();
+            assert_eq!(s.helped.contains(&0), wqm, "external WQM case {wqm}");
+            println!("DR19_HELPER_STRUCTURE_EXACT wqm={wqm}");
+        }
+    }
+
     #[test]
     fn kept_wqm_with_empty_helped_uses_fresh_bdd_state() {
         // Program contains `s_wqm_b32 s20, s18` (forcing `needs_wqm_check`) and a branch
