@@ -4682,10 +4682,13 @@ impl State {
     }
 
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, ALPHA, DEPTH, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        if role == Role::ResolveCheckerboard {
+            return self.ambient_checkerboard(list, t);
+        }
         if role == Role::ScreenHits {
             return false;
         }
@@ -4742,7 +4745,7 @@ impl State {
             );
         }
         let at = match role {
-            Role::Resolve | Role::ResolveCheckerboard => crate::ambient::resolve_light_at(role),
+            Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Alpha => ALPHA,
@@ -4750,15 +4753,8 @@ impl State {
             Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
             _ => unreachable!(),
         };
-        let checkerboard = role == Role::ResolveCheckerboard;
-        let image = if checkerboard {
-            self.checkerboard_view(t, ResourceType::Uav, at)
-        } else {
-            self.table_view(t, ResourceType::Uav, at)
-        };
-        let depth = if checkerboard {
-            self.checkerboard_view(t, ResourceType::Srv, DEPTH)
-        } else if crate::ambient::is_resolve(role) {
+        let image = self.table_view(t, ResourceType::Uav, at);
+        let depth = if role == Role::Resolve {
             self.table_view(t, ResourceType::Srv, DEPTH)
         } else {
             image
@@ -4767,18 +4763,13 @@ impl State {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
-        let format = if crate::ambient::is_resolve(role) || role == Role::Reflected {
+        let format = if matches!(role, Role::Resolve | Role::Reflected) {
             42
         } else {
             26
         };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format
-            || (checkerboard && (of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                || seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                || of.DepthOrArraySize != 1 || seen.DepthOrArraySize != 1
-                || of.SampleDesc.Count != 1 || seen.SampleDesc.Count != 1
-                || image.ptr == depth.ptr))
             || (seen.Width, seen.Height) != (of.Width, of.Height)
             || volume != matches!(role, Role::Air | Role::Alpha)
         {
@@ -4800,6 +4791,28 @@ impl State {
                 depth_size: [seen.Width as u32, seen.Height],
             },
         )
+    }
+
+    #[inline(never)]
+    fn ambient_checkerboard(&self, list: &HostList, t: &crate::pipeline::Translated) -> bool {
+        use crate::ambient::{DEPTH, LIGHT_CB, Role, Views};
+        let (Some((of, image)), Some((seen, depth))) = (
+            self.checkerboard_view(t, ResourceType::Uav, LIGHT_CB),
+            self.checkerboard_view(t, ResourceType::Srv, DEPTH),
+        ) else { return false; };
+        if of.Format.0 != 42
+            || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || of.DepthOrArraySize != 1 || seen.DepthOrArraySize != 1
+            || of.SampleDesc.Count != 1 || seen.SampleDesc.Count != 1
+            || image.ptr == depth.ptr
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+        { return false; }
+        crate::ambient::after(list, Role::ResolveCheckerboard, &Views {
+            image, depth, size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+        })
     }
 
     fn bound_reflection(
