@@ -12,9 +12,9 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 ## Immediate delivery
 - #769 Scalar CBV Ready/mergeable c741a00220bdf09548b0feee7d3427ba16fe89b8, production a14bf1e4ea3fac21b4a21a24b3623e2f7b2603c1, tests 8682332d08bc7c2b3030a9f726585e74a88fd715; CI47832040511 48/48 AMD, 2160 WARP; CI47834282577 wrap PASS. Cache v27. [All evidence](archive/2026-12-07/DR27-DEV2-SCALAR-CBV-HANDOFF.md).
 - Dev2 Kyty multi-draw: requesting coordination with PR/Dev before draw.rs/list.rs edits; census only, no overlapping production work yet.
-- #768 Sample Mask Ready/mergeable 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and budget. Combined #768 + v28 + lifetime v29 @99336124722493d8f3924642fc15085597b4734a on pr/dr27-sample-mask-integration-20261207; CI47838955416 FAIL effective-all +0.265298%, exact coverage passed. #742/#744/#745 shared draw review outstanding.
+- #768 Sample Mask Ready/mergeable 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and budget. Combined #768 + v28 + lifetime v29 @99336124722493d8f3924642fc15085597b4734a on pr/dr27-sample-mask-integration-20261207; CI47838955416 FAIL effective-all +0.265298%, exact coverage passed. DR28 pr/dr28-sample-mask-hotpath-20261207 @2fc534ec05f07330fc49d79b76e19eb61813c0ae caches immutable light-probe presence, retains legacy control, exact variant metadata oracle; strict coverage CI pending. #742/#744/#745 draw review outstanding.
 - #753 Ready/mergeable; prior evidence archived.
-- #754 Ready/mergeable eb6975f1 CI47811977559, 80 pairs, five gates -14.31..-99.53%; exact disk bytes, +32B/Shader; recorder only.
+- #754 Ready/mergeable CI47811977559; prior evidence archived.
 - #747 Ready/mergeable CI47820134511; external report and exact evidence archived.
 - #757 Ready/mergeable CI47817880858; timeout evidence archived.
 
