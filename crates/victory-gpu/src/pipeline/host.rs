@@ -2626,7 +2626,7 @@ mod tests {
     }
 
     #[test]
-    fn dr38_fused_visibility_runtime() {
+    fn dr38_fused_sparse_predicate() {
         use crate::query::fused::{Certificate,Plan,Recording};
         let host = host().expect("WARP host");
         let device = &host.device;
@@ -2852,15 +2852,18 @@ mod tests {
                 stamp_read.Unmap(0, None);
                 stat_read.Map(0, None, Some(&mut ptr)).unwrap();
                 vertices = *ptr.cast::<u64>();
-                let objects = if native && !stale_consumer { (0..count).filter(|i| group_visible(i/width)).count() as u32 } else { count };
+                let objects = if native && !stale_consumer { (0..count).filter(|i| prior[(i/width) as usize]!=0 || group_visible(i/width)).count() as u32 } else { count };
                 assert_eq!(vertices, u64::from(objects) * u64::from(instances) * 3);
                 stat_read.Unmap(0, None);
                 if native {
                     query_read.Map(0, None, Some(&mut ptr)).unwrap();
-                    for (i, &v) in std::slice::from_raw_parts(ptr.cast::<u64>(), queries as usize).iter().enumerate() {
-                        assert_eq!(v, u64::from(group_visible(i as u32)));
+                    let mut groups=prior.iter().enumerate().filter(|(_,v)|**v==0);
+                    for &v in std::slice::from_raw_parts(ptr.cast::<u64>(),queries as usize) {
+                        let (i,_)=groups.next().unwrap();
+                        assert_eq!(v,u64::from(group_visible(i as u32)));
                         observed.push(v);
                     }
+                    assert!(groups.next().is_none());
                     query_read.Unmap(0, None);
                 }
                 pixel_read.Map(0, None, Some(&mut ptr)).unwrap();
@@ -2915,6 +2918,7 @@ mod tests {
                     };
                     assert_eq!(a.4,0);
                     assert!(b.3<=a.3);
+                    if b.4>0 {assert_eq!(b.4 as usize,prior.iter().filter(|&&v|v==0).count());}
                     if !same || prior.iter().all(|&v|v!=0) {assert_eq!(b.4,0);}
                     if pair%4==0 {
                         let aa=record(false,count,instances,hidden,pattern,&prior,same,false);
@@ -2923,7 +2927,7 @@ mod tests {
                     }
                     total_delta.push((b.0 as f64/a.0 as f64-1.0)*100.0);
                     gpu_delta.push((b.1+b.2) as i128-(a.1+a.2) as i128);
-                    println!("DR38_FUSED_PAIR count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} pair={pair} total_ns={}/{} query_ns={}/{} draw_ns={}/{} vertices={}/{} queries={}",a.0,b.0,a.1,b.1,a.2,b.2,a.3,b.3,b.4);
+                    println!("DR38_SPARSE_PAIR count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} pair={pair} total_ns={}/{} query_ns={}/{} draw_ns={}/{} vertices={}/{} queries={}",a.0,b.0,a.1,b.1,a.2,b.2,a.3,b.3,b.4);
                 }
                 total_delta.sort_by(f64::total_cmp);
                 gpu_delta.sort();
@@ -2931,7 +2935,7 @@ mod tests {
                 let gpu=(gpu_delta[7]+gpu_delta[8])/2;
                 aa_delta.sort_by(f64::total_cmp);
                 let aa=(aa_delta[1]+aa_delta[2])/2.0;
-                println!("DR38_FUSED_GATE count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} total_pct={total:+.6} gpu_delta_ns={gpu} aa_pct={aa:+.6} exact");
+                println!("DR38_SPARSE_GATE count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} total_pct={total:+.6} gpu_delta_ns={gpu} aa_pct={aa:+.6} exact");
                 if total>0.0||gpu>0 {regressions.push((count,prev,hidden,pattern,same,total,gpu));}
             }
         }

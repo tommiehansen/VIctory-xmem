@@ -230,6 +230,8 @@ pub(crate) mod fused {
         count: u32,
         width: u32,
         groups: u32,
+        selected: [u64;4],
+        queries: u32,
     }
 
     impl Plan {
@@ -245,12 +247,24 @@ pub(crate) mod fused {
             }
             let groups=count.div_ceil(width);
             if retired.len()!=groups as usize {return None;}
-            let hidden = retired.iter().enumerate().filter(|(_,v)|**v==0)
-                .map(|(i,_)|(count-i as u32*width).min(width) as u64).sum::<u64>();
+            let mut selected=[0u64;4];
+            let mut hidden=0u64;
+            let mut queries=0u32;
+            for (i,&value) in retired.iter().enumerate() {
+                if value==0 {
+                    selected[i/64]|=1u64<<(i%64);
+                    hidden+=u64::from((count-i as u32*width).min(width));
+                    queries+=1;
+                }
+            }
             // Coarse fixed floor, not a guarantee of performance. The pass
             // itself must already exist in both paths.
             if hidden* u64::from(instances)*3 < 8192 {return None;}
-            Some(Self {certificate:current,count,width,groups})
+            Some(Self {certificate:current,count,width,groups,selected,queries})
+        }
+
+        fn selected(&self,group:u32)->bool {
+            self.selected[(group/64) as usize] & (1u64<<(group%64)) != 0
         }
     }
 
@@ -271,13 +285,13 @@ pub(crate) mod fused {
         pub(crate) fn new(device: &ID3D12Device, plan: Plan) -> Option<Self> {
             let mut heap:Option<ID3D12QueryHeap>=None;
             unsafe {device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
-                Type:D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count:plan.groups, NodeMask:0,
+                Type:D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count:plan.queries, NodeMask:0,
             },&mut heap).ok()?;}
             let mut result:Option<ID3D12Resource>=None;
             unsafe {device.CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
                 D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
-                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:u64::from(plan.groups)*8,
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:u64::from(plan.queries)*8,
                     Height:1,DepthOrArraySize:1,MipLevels:1,
                     SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},
                     Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
@@ -294,15 +308,20 @@ pub(crate) mod fused {
         pub(crate) unsafe fn produce(self, list: &HostList, mut draw: impl FnMut(u32)) -> Resolved {
             list.keep(&self.heap);
             list.keep(&self.result);
+            let mut query=0;
             for group in 0..self.plan.groups {
-                unsafe {list.list.BeginQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,group);}
+                let selected=self.plan.selected(group);
+                if selected {unsafe {list.list.BeginQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,query);}}
                 for index in group*self.plan.width..((group+1)*self.plan.width).min(self.plan.count) {
                     draw(index);
                 }
-                unsafe {list.list.EndQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,group);}
+                if selected {
+                    unsafe {list.list.EndQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,query);}
+                    query+=1;
+                }
             }
             unsafe {
-                list.list.ResolveQueryData(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,0,self.plan.groups,&self.result,0);
+                list.list.ResolveQueryData(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,0,self.plan.queries,&self.result,0);
                 list.list.ResourceBarrier(&[crate::host::transition(&self.result,
                     D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PREDICATION)]);
             }
@@ -324,17 +343,26 @@ pub(crate) mod fused {
                 return;
             }
             list.keep(&self.result);
+            let mut query=0;
+            let mut predicated=false;
             for group in 0..self.plan.groups {
-                unsafe {list.list.SetPredication(&self.result,u64::from(group)*8,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+                if self.plan.selected(group) {
+                    unsafe {list.list.SetPredication(&self.result,u64::from(query)*8,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+                    query+=1;
+                    predicated=true;
+                } else if predicated {
+                    unsafe {list.list.SetPredication(None::<&ID3D12Resource>,0,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+                    predicated=false;
+                }
                 for index in group*self.plan.width..((group+1)*self.plan.width).min(self.plan.count) {
                     draw(index);
                 }
             }
-            unsafe {list.list.SetPredication(None::<&ID3D12Resource>,0,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+            if predicated {unsafe {list.list.SetPredication(None::<&ID3D12Resource>,0,D3D12_PREDICATION_OP_EQUAL_ZERO);}}
         }
 
         #[cfg(test)]
         pub(crate) fn result(&self)->&ID3D12Resource {&self.result}
-        pub(crate) fn groups(&self)->u32 {self.plan.groups}
+        pub(crate) fn groups(&self)->u32 {self.plan.queries}
     }
 }

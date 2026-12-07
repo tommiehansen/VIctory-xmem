@@ -1,0 +1,14 @@
+name: DR XXXVIII sparse fresh visibility
+on:
+  push:
+    branches: ['btd/dr38-fused-sparse-predicate-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr38_fused_sparse_predicate -- --nocapture --test-threads=1
