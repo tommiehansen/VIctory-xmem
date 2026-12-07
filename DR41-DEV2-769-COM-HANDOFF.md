@@ -21,3 +21,6 @@ CI47919289528 b0edcd6007d8ee487169102c261e34c0dffe92b7 Linux PASS/WARP FAIL 0/12
 
 ## DR XLVIII PR disposition
 Reject b0edcd60 CI47919289528 (extra barrier-list coalescing, WARP 0/12 despite exact 23,592,960 bytes) and 313901c4 CI47923064545 (empty-part removal, WARP 0/12 despite exact 3,276 plans/18,874,368 bytes and 8→3 calls). Neither establishes causal #769 closure. Dev2 retains sole scoped independent production ownership; frozen c741a002 unchanged, Draft. Do not retry equivalent mechanisms or COM-only controls. Preserve physical negative p99 +21.77%, full -13.79%, all correctness and caller/GPU/total gates; no gameplay. PR owns review and extraction only when qualified. Avoid overlapping PR relay/lane/Fill changes.
+
+## DR XLIX coordination
+PR owns the independent Lifetime fence blocking-wait candidate and Lane/Relay paths; no #769 source changes. Dev2 may propose a distinct legal submit mechanism only after causal source/physical prevalence evidence, preserving nonempty part boundaries, implicit state decay, fences, ordering and exact results. No equivalent coalescing/empty-part/COM repeats. Separate branch from frozen c741a002; record proposed scope before overlapping host.rs changes. #769 remains Draft. PR reviews only qualified handoff.
