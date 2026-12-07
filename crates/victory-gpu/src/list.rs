@@ -2636,6 +2636,17 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(all(test,windows))]
+pub(crate) fn dr46_thin_guest_list()->(This,This) {
+    let null=std::ptr::null();
+    let mut allocator=null;
+    assert_eq!(create_allocator(null,0,&ALLOCATOR_IIDS[0],&mut allocator),S_OK);
+    let mut list=null;
+    assert_eq!(create_list(null,0,0,allocator,null,&LIST_IIDS[1],&mut list),S_OK);
+    assert!(host_list(list).is_none());
+    (list,allocator)
+}
+
+#[cfg(all(test,windows))]
 pub(crate) fn dr46_direct_guest_list()->This {
     let mut list=std::ptr::null();
     assert_eq!(object::hand_out(LIST,boxed(0,std::ptr::null(),false),&LIST_IIDS[1],&LIST_IIDS,&mut list),S_OK);
