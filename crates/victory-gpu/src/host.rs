@@ -2452,6 +2452,15 @@ enum Step {
     Placed(place::Placed),
 }
 
+// Native deferred writes keep the original placement and system mapping
+// alive/proved until completion. Never dereference a synthetic address.
+struct NativeValueWrite {
+    address:u64,
+    view:crate::semantic_pieces::native::View,
+    ticket:crate::texback::RawWrite,
+    what:crate::queue::Written,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2465,6 +2474,7 @@ struct Deferred {
     piece_directory_reader:Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,
     piece_writers:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::PieceWriter>>>,
     native_cpu_copies:Vec<(ID3D12Resource,crate::texback::RawWrite)>,
+    native_values:Vec<NativeValueWrite>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -3406,6 +3416,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
             }),
         );
         written.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
+        written.extend(deferred.native_values.iter().map(|w|w.ticket.range()));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -3991,6 +4002,33 @@ fn read_backs(list: &HostList) {
                 }
                 buffer.Unmap(0, None);
             }
+        }
+    }
+    // Preserve the existing ordering: readbacks first, then values at
+    // the completed command boundary. Native values publish an exact
+    // CPU write and queued Piece update together.
+    for write in &deferred.native_values {
+        if !write.ticket.valid(){continue;}
+        let (at,end)=write.ticket.range();
+        let len=end-at;
+        let Some(current)=crate::semantic_observer::piece_view(write.address,len)else{continue;};
+        if !current.same_view(&write.view) || current.version.lifetime!=write.view.version.lifetime{
+            continue;
+        }
+        let raw=write.what.value_at(at).to_le_bytes();
+        let bytes=&raw[..len];
+        let plan=crate::semantic_observer::prepare_native_piece_value(
+            host().expect("native deferred value host"),write.address,&write.view,bytes);
+        let landed=crate::watch::stable_mapping(||write.ticket.with_live(||{
+            if !crate::texture::committed(at as *const u8,len) || crate::inplace::semantic_aliased(at,len){
+                return false;
+            }
+            plan.is_some_and(|p|crate::semantic_observer::land_native_cpu_copy(p,bytes.as_ptr() as usize))
+        }));
+        match landed{
+            Some(Some(true))|Some(None)=>{},
+            None if !write.ticket.valid()=>{},
+            _=>fail(format_args!("native deferred value lost its exact placement or mapping")),
         }
     }
 }
@@ -5017,7 +5055,7 @@ impl Host {
                 if native_no_landing{
                     native_no_landing=deferred.writes.is_empty() && deferred.backs.is_empty()
                         && deferred.after_gpu.is_empty() && deferred.texture_backs.is_empty()
-                        && deferred.native_cpu_copies.is_empty();
+                        && deferred.native_cpu_copies.is_empty() && deferred.native_values.is_empty();
                 }
                 if let Some(reader)=&deferred.piece_directory_reader {
                     piece_uses=true;
@@ -5189,6 +5227,7 @@ impl Host {
                 let deferred=list.deferred();
                 texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 texture_back_ranges.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
+                texture_back_ranges.extend(deferred.native_values.iter().map(|w|w.ticket.range()));
             }
             let writes = runs
                 .iter()
@@ -5353,7 +5392,10 @@ impl Host {
         // written when it is done. The wait for such a one is only for
         // order and for what the card still holds.
         #[cfg(feature = "diagnostics")]
-        if native_no_landing || runs.iter().all(|l| l.deferred().writes.is_empty()) {
+        if native_no_landing || runs.iter().all(|l| {
+            let d=l.deferred();
+            d.writes.is_empty() && d.native_values.is_empty()
+        }) {
             use crate::copystat::{C, add};
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
@@ -6442,6 +6484,7 @@ impl HostList {
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.native_cpu_copies.is_empty()
+                && deferred.native_values.is_empty()
                 && deferred.texture_backs.is_empty())
             {
                 return false;
@@ -6638,7 +6681,20 @@ impl HostList {
         self.deferred().native_cpu_copies.push((buffer,ticket));
     }
 
-    pub(crate) fn needs_native_cpu_boundary(&self)->bool{!self.deferred().native_cpu_copies.is_empty()}
+    pub(crate) fn needs_native_cpu_boundary(&self)->bool{
+        let d=self.deferred();
+        !d.native_cpu_copies.is_empty() || !d.native_values.is_empty()
+    }
+
+    pub(crate) fn defer_native_piece_value(&self,address:u64,what:crate::queue::Written,bytes:usize)->bool{
+        if !matches!(bytes,4|8){return false;}
+        let Some(view)=crate::semantic_observer::piece_view(address,bytes)else{return false;};
+        if view.read_only{return false;}
+        let Some(ticket)=crate::texback::RawWrite::new(view.system,bytes)else{return false;};
+        view.binding.retain(self);
+        self.deferred().native_values.push(NativeValueWrite{address,view,ticket,what});
+        true
+    }
 
     pub(crate) fn defer_read_back(
         &self,
