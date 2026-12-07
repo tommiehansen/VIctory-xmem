@@ -689,6 +689,105 @@ mod tests {
         (ns,misses,peak,if hot {made} else {unique.len() as u64})
     }
 
+    // The existing timing gates remain untouched. Reproduce the cold miss
+    // path separately, retaining the actual list-owned resource through GPU
+    // execution, and locate the cost within its preparation/retirement stages.
+    #[test]
+    #[ignore="requires WARP device; cold cache stage diagnosis only"]
+    fn meshlet_cold_cache_stage_diagnostics() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for size in [768usize,65536] {
+            let bytes:Vec<u8>=(0..size).map(|i|((i*73+11)&255) as u8).collect();
+            let sample=|packed:bool| {
+                let mut sums=[0u128;11];
+                for _ in 0..16 {
+                    let started=Instant::now();
+                    let list=h.new_list().unwrap();
+                    let mut cache=ActualCache::new(&h.device,meshlet_cache::BUDGET);
+                    let setup=Instant::now();
+                    let k=key(0);
+                    let (buffer,va,lookup,uploaded,retained,published)=if packed {
+                        let admission={
+                            let guard=cache.packed.read().unwrap();
+                            assert!(guard.get_packed(&k).is_none());
+                            guard.upload_admission()
+                        };
+                        let lookup=Instant::now();
+                        let e=upload(&h.device,&bytes,&cache.uploads,admission).unwrap();
+                        let (group,charge)=e.cache_charge(bytes.len());
+                        let uploaded=Instant::now();
+                        list.keep_hwrt_resource(e.buffer());
+                        let ret=(e.buffer().clone(),e.gpu_va());
+                        let retained=Instant::now();
+                        {
+                            let mut guard=cache.packed.write().unwrap();
+                            guard.note_small_upload(is_small(bytes.len()));
+                            guard.insert_packed(k,e,group,charge);
+                        }
+                        cache.misses+=1;
+                        let published=Instant::now();
+                        (ret.0,ret.1,lookup,uploaded,retained,published)
+                    } else {
+                        assert!(cache.old.read().unwrap().get(&k).is_none());
+                        let lookup=Instant::now();
+                        let (buffer,va,charge)=original(&h.device,&bytes);
+                        let uploaded=Instant::now();
+                        list.keep(&buffer);
+                        let ret=(buffer.clone(),va);
+                        let retained=Instant::now();
+                        cache.old.write().unwrap().insert(k,Arc::new(OldEntry{buffer,va,charge}));
+                        cache.misses+=1;cache.made+=1;cache.charged+=charge;cache.peak=cache.peak.max(cache.charged);
+                        let published=Instant::now();
+                        (ret.0,ret.1,lookup,uploaded,retained,published)
+                    };
+                    assert_eq!(cache.misses,1);
+                    let peak=if packed {cache.packed.read().unwrap().stats().peak} else {cache.peak};
+                    assert_eq!(peak,(size as u64).next_multiple_of(BLOCK));
+                    let back=h.read_back_buffer(size as u64).unwrap();
+                    let l=list4(&list).unwrap();
+                    let base=unsafe {buffer.GetGPUVirtualAddress()};
+                    assert_eq!(va,base);
+                    unsafe {l.CopyBufferRegion(&back,0,&buffer,va-base,size as u64);}
+                    list.keep(&back);
+                    let recorded=Instant::now();
+                    drop(buffer);
+                    drop(cache);
+                    let retired=Instant::now();
+                    list.close();
+                    h.execute(&[&list]);
+                    let executed=Instant::now();
+                    assert!(unsafe {h.device.GetDeviceRemovedReason()}.is_ok());
+                    let mut ptr=std::ptr::null_mut();
+                    unsafe {back.Map(0,None,Some(&mut ptr)).unwrap();}
+                    assert!(!ptr.is_null());
+                    assert_eq!(unsafe {std::slice::from_raw_parts(ptr.cast::<u8>(),size)},bytes.as_slice());
+                    unsafe {back.Unmap(0,None);}
+                    list.reset();
+                    let ended=Instant::now();
+                    for (i,(a,b)) in [
+                        (started,setup),(setup,lookup),(lookup,uploaded),(uploaded,retained),
+                        (retained,published),(setup,published),(published,recorded),
+                        (recorded,retired),(retired,executed),(executed,ended),(started,ended)
+                    ].into_iter().enumerate() {sums[i]+=(b-a).as_nanos();}
+                }
+                sums
+            };
+            sample(false);sample(true);
+            for block in 0..32 {
+                for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    // Independent identical-path control, not a timing gate.
+                    let aa=sample(false);
+                    let ab=sample(candidate);
+                    for (mode,t) in [("aa",aa),("ab",ab)] {
+                        println!("cache_stage,{size},{mode},{block},{candidate},{},{},{},{},{},{},{},{},{},{},{}",t[0],t[1],t[2],t[3],t[4],t[5],t[6],t[7],t[8],t[9],t[10]);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_cold_cache_warp_exact() {
