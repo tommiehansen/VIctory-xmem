@@ -178,7 +178,7 @@ pub(crate) fn doubling_list(device:&ID3D12Device,list:&ID3D12GraphicsCommandList
     if !*SUPPORTED.get_or_init(||{
         let mut options=D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         unsafe{device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,
-            (&raw mut options).cast(),size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32)}.is_ok()
+            (&raw mut options).cast(),std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32)}.is_ok()
             && options.EnhancedBarriersSupported.as_bool()
     }){return None;}
     list.cast().ok()
