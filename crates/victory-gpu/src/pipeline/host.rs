@@ -2253,7 +2253,16 @@ float main(uint sample_id : SV_SampleIndex) : SV_Target {
         });
     }
 
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_legacy_fallback() {
+        dr20_mask_msaa_fixture(0xd,false,false,true);
+    }
+
     fn dr19_mask_msaa_fixture(static_mask:u32,nonuniform:bool,vary_inactive:bool) {
+        dr20_mask_msaa_fixture(static_mask,nonuniform,vary_inactive,false);
+    }
+
+    fn dr20_mask_msaa_fixture(static_mask:u32,nonuniform:bool,vary_inactive:bool,fallback:bool) {
         let host=host().expect("WARP host");
         let device=&host.device;
         let dxc=dxc().expect("Windows SDK dxc");
@@ -2332,7 +2341,14 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         }
         let readback=readback.unwrap();
         crate::pipeline::dr19_with_test_graphics(p,g,|pipeline| {
-            for bits in (0u32..16).chain([15,5,0,15]) {
+            let cases:Vec<u32>=if fallback {
+                // Refuse the exact zero-coverage variant before recording.
+                // The fallback must render identically to the original PSO,
+                // not pretend the rejected mask was implemented.
+                crate::pipeline::dr20_verify_coverage_fallback(pipeline,0);
+                vec![0,15,0]
+            } else {(0u32..16).chain([15,5,0,15]).collect()};
+            for bits in cases {
                 let lanes=if nonuniform {
                     [bits,bits^15,((bits<<1)|(bits>>3))&15,bits^5]
                 } else if vary_inactive {
@@ -2380,7 +2396,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 });
                 let expected:[u32;16]=std::array::from_fn(|i| {
                     let lane=i%2+2*((i/4)%2);
-                    let covered=lanes[lane]&static_mask;
+                    let covered=if fallback {static_mask} else {lanes[lane]&static_mask};
                     (if nonuniform {covered.count_ones() as f32/4.0} else {covered as f32/4.0}).to_bits()
                 });
                 let mut ptr=std::ptr::null_mut();
@@ -2399,7 +2415,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                     assert!(selected.stages[1].translated().host.user_data.iter().any(|u|
                         u.root==victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES)));
                 } else {
-                    assert_eq!(std::ptr::eq(ordinary,selected),bits&static_mask==static_mask);
+                    assert_eq!(std::ptr::eq(ordinary,selected),fallback || bits&static_mask==static_mask);
                 }
                 let full=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
                 assert!(std::ptr::eq(ordinary,full));
