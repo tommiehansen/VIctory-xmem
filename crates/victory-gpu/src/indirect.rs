@@ -381,6 +381,8 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                 )
             };
             tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
+            #[cfg(test)]
+            eprintln!("argument clamp compiler: {}",String::from_utf8_lossy(text));
         }
         return Err(e);
     }

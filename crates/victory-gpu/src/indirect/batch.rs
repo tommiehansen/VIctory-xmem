@@ -35,9 +35,11 @@ pub(crate) const SOURCE: &str = r#"
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
 #endif
 ByteAddressBuffer src0 : register(t0);
+#if !COMPACT_SOURCE_ROOT
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
+#endif
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
@@ -86,7 +88,7 @@ uint4 load_record(uint source, uint at, uint words) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
-#if SKIP_EMPTY_GROUPS
+#if SKIP_EMPTY_GROUPS || SINGLETON_GROUP
     , uint3 group : SV_GroupID
 #endif
 ) {
@@ -174,9 +176,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
     // and no group synchronization. Reserve exactly the original saturated
     // prefix, including all five budget counters, before writing the record.
     // The branch is group-uniform; inactive lanes perform no work here.
-    uint group_first = id.x - gi;
-    if (count > group_first && count - group_first == 1u) {
-        if (!active) return;
+    uint group_first = group.x * 64u;
+    [branch] if (count > group_first && count - group_first == 1u) {
+        // Only lane zero runs the singleton; no group-sync instruction
+        // is reachable from this branch.
+        if (gi == 0) {
         uint before = 0;
         uint total = min(BUDGET + 1u, cost);
         if (total > 0) {
@@ -202,8 +206,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
             if (kind > 1) record[2] = 0;
         }
         for (uint s = 0; s < words; s++) dst_args.Store(job.z + s * 4, record[s]);
-        return;
-    }
+        }
+    } else {
 #endif
 #if SINGLETON_GROUP
     if (gi == 0) {
@@ -345,6 +349,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
 #else
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
+    }
+#endif
+#if SINGLETON_GROUP && PREFIX
     }
 #endif
 }
