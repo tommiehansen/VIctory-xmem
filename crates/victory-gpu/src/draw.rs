@@ -2014,8 +2014,16 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, !PSO_READONLY);
-            crate::list::ensure_state(list, self.depth as This, state);
+            #[cfg(test)]
+            let legacy=DR42_PSO_LEGACY.get();
+            #[cfg(not(test))]
+            let legacy=false;
+            if legacy {
+                list.twin_use(self.depth as This,false,!PSO_READONLY);
+            } else {
+                list.twin_use_depth_snapshot(self.depth as This,!PSO_READONLY);
+            }
+            crate::list::ensure_state(list,self.depth as This,state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
     }
@@ -6619,4 +6627,9 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DR42_PSO_LEGACY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
 }
