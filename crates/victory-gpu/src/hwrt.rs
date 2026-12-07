@@ -995,8 +995,12 @@ ByteAddressBuffer g_src : register(t0);
 RWByteAddressBuffer g_dst : register(u0);
 RWByteAddressBuffer g_counts : register(u1);
 
+#ifdef SANITIZE_GRAPH_U16
+uint index16_at(uint at) {
+#else
 uint index_at(uint at, uint mode) {
     if (mode == 1) return g_src.Load(at);
+#endif
     uint w = g_src.Load(at & ~3u);
     return (at & 2u) != 0 ? (w >> 16) : (w & 0xFFFFu);
 }
@@ -1005,21 +1009,24 @@ uint index_at(uint at, uint mode) {
 [numthreads(64, 1, 1)]
 void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint4 a = words[gid.y];
+#ifndef SANITIZE_GRAPH_U16
+    uint4 b = words[7];
+#endif
     uint t = gid.x * 64 + gi;
     if (t >= a.z) return;
         uint3 p;
-        uint was;
 #ifdef SANITIZE_GRAPH_U16
+        uint was;
         // Mode is proven by graph admission, so no format or vertex branch.
         uint at = a.x + t * 6u;
-        p = uint3(index_at(at, 0), index_at(at + 2u, 0), index_at(at + 4u, 0));
+        p = uint3(index16_at(at), index16_at(at + 2u), index16_at(at + 4u));
         if (p.x >= a.w || p.y >= a.w || p.z >= a.w) {
             p = uint3(0, 0, 0);
             g_counts.InterlockedAdd(0, 1, was);
         }
 #else
-        uint4 b = words[7];
         uint cls = 0;
+        uint was;
         if (b.x == 0) {
             uint step = b.y == 1 ? 4 : 2;
             uint at = a.x + t * 3 * step;
