@@ -572,6 +572,15 @@ impl Asking {
         Asking(first, last)
     }
 
+    // Optional event acceleration must not stall a producer behind a
+    // refresh asking. A competing holder simply keeps the full compare.
+    fn try_hold(first:usize,last:usize)->Option<Asking>{
+        let mut held=ASKING.0.try_lock().ok()?;
+        if held.iter().any(|&(a,b)|a<last && first<b){return None;}
+        held.push((first,last));
+        Some(Asking(first,last))
+    }
+
     /// Everything: an asking for a whole submission.
     fn hold_all() -> Asking {
         Asking::hold(0, usize::MAX)
@@ -653,6 +662,35 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         Some(pages)
     })
+}
+
+/// Fresh exact 4 KiB dirty masks for an immutable event snapshot.
+/// Share the existing reset authority and page journal; another refresh
+/// may have reset the kernel's bits since the snapshot. Its journal
+/// records must therefore participate in the proof. A failed or standing
+/// asking supplies no proof, and the caller compares every byte.
+pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
+    if start>=end || start%PAGE!=0 || end%PAGE!=0 || refused_as_view(start,end){return None;}
+    let (first,last)=(start/PAGE,end/PAGE);
+    let _asking=Asking::try_hold(first,last)?;
+    // Do not change the answer to an existing ahead asking, even if it
+    // was made for a different CPU copy of the same memory.
+    {
+        let j=journal();
+        if j.kept || j.ahead.ranges.iter().any(|&(a,b)|a<last && first<b){return None;}
+    }
+    let written=kernel_written(first,last)?;
+    let j=journal();
+    let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);
+    let cut=next_asking();
+    for &(page,parts) in &written{held.note(page,parts,cut);}
+    let masks=(first..last).map(|page|{
+        let shard=held.shard(page);
+        if prior==0{WHOLE}
+        else if shard.written.get(&page).is_some_and(|&w|w>prior){shard.parts_since(page,prior)}
+        else{0}
+    }).collect();
+    Some((cut,masks))
 }
 
 /// Ranges of one submission closer than this are asked about together:
