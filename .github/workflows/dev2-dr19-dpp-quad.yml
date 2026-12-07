@@ -1,7 +1,7 @@
-name: Dev2 DR19 DPP quad baseline
+name: Dev2 DR19 DPP8 source baseline
 on:
   push:
-    branches: ['dev2/dr19-dpp-quad-baseline-20261207']
+    branches: ['dev2/dr19-dpp8-quad-baseline-20261207']
 permissions:
   contents: read
 jobs:
@@ -13,4 +13,4 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p victory-shader --lib dr19_dpp_quad_exec_baseline -- --ignored --nocapture --test-threads=1
+          cargo test --locked -p victory-shader --lib dr19_dpp8_quad_exec_baseline -- --ignored --nocapture --test-threads=1
