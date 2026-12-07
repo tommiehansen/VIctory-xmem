@@ -1,7 +1,7 @@
 name: PR DR40 fill guest activation
 on:
   push:
-    branches: ['pr/dr40-fill-guest-cache-init-20261207']
+    branches: ['pr/dr42-fill-guest-um-20261207']
 permissions:
   contents: read
 jobs:
