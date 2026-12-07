@@ -983,6 +983,31 @@ fn record_sanitize_homogeneous(l: &ID3D12GraphicsCommandList4, root: &ID3D12Root
     }
 }
 
+fn record_sanitize_direct_batch(l: &ID3D12GraphicsCommandList4, root: &ID3D12RootSignature,
+    clamp: &ID3D12PipelineState, copy: &ID3D12PipelineState, src: u64, dst: u64,
+    counts: u64, tasks: &[SanitizeTask]) {
+    let Some(first) = tasks.first() else { return };
+    let mut kind = first.kind;
+    unsafe {
+        l.SetComputeRootSignature(root);
+        l.SetPipelineState(if kind == 0 { clamp } else { copy });
+        l.SetComputeRootUnorderedAccessView(3, counts);
+        for t in tasks {
+            if kind != t.kind {
+                kind = t.kind;
+                l.SetPipelineState(if kind == 0 { clamp } else { copy });
+            }
+            let va = src + u64::from(t.src);
+            let [x, y] = groups_of(t.count);
+            let params = [t.count, t.limit, (va & 15) as u32, t.mode, x];
+            l.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, va & !15);
+            l.SetComputeRootUnorderedAccessView(2, dst + u64::from(t.dst));
+            l.Dispatch(x, y, 1);
+        }
+    }
+}
+
 static SANITIZE_GRAPH_SAVED: AtomicU64 = AtomicU64::new(0);
 static SANITIZE_GRAPH_ADMITTED: AtomicU64 = AtomicU64::new(0);
 static SANITIZE_GRAPH_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -7096,6 +7121,19 @@ impl HwRtManager {
             SANITIZE_GRAPH_SAVED.fetch_add((graph.tasks.len() - 1) as u64, Ordering::Relaxed);
             return;
         }
+        if graph.tasks.len() > 1 {
+            let Some(l) = list4(list) else { return };
+            let counts = {
+                let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                list.keep(&pool.stats);
+                unsafe { pool.stats.GetGPUVirtualAddress() + SANITIZE_COUNTS_AT }
+            };
+            // Source and destination are already retained by the list, as in
+            // the individual direct path. Keep the same stats owner once.
+            record_sanitize_direct_batch(&l, &self.sanitize_root, &self.clamp_ib_pso, &self.copy_vb_pso,
+                graph.src_base, graph.dst_base, counts, &graph.tasks);
+            return;
+        }
         for t in graph.tasks {
             let pso = if t.kind == 0 { &self.clamp_ib_pso } else { &self.copy_vb_pso };
             self.sanitize(list, pso, graph.src_base + u64::from(t.src), graph.dst_base + u64::from(t.dst), t.count, t.limit, t.mode);
@@ -10670,7 +10708,7 @@ mod tests {
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
-            let run = |graph: bool| {
+            let run = |arm: u32, repeats: u32| {
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
                 let l = list4(&list).unwrap();
@@ -10683,8 +10721,11 @@ mod tests {
                 }
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
-                if graph && let Some((params, x, y)) = &admitted {
+                for repeat in 0..repeats {
+                if arm == 1 && let Some((params, x, y)) = &admitted {
                     record_sanitize_homogeneous(&l, &hroot, &homogeneous, src_va, dst_va, counts_va, params, *x, *y);
+                } else if arm == 2 {
+                    record_sanitize_direct_batch(&l, &base_root, &clamp, &copy, src_va, dst_va, counts_va, &tasks);
                 } else {
                     for t in &tasks {
                         let va = src_va + u64::from(t.src);
@@ -10701,6 +10742,10 @@ mod tests {
                         }
                     }
                 }
+                if repeat + 1 < repeats {
+                    unsafe { l.ResourceBarrier(&[uav_barrier()]); }
+                }
+                }
                 let record_ns = record_start.elapsed().as_nanos();
                 unsafe {
                     l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -10714,7 +10759,7 @@ mod tests {
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(host.log_messages(), None);
                 assert_eq!(unsafe { std::slice::from_raw_parts(rb_ptr, bytes as usize) }, expected.as_slice());
-                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts.map(|n| n * repeats));
                 let mut ptr = std::ptr::null_mut();
                 let gpu_ns = unsafe {
                     time_rb.Map(0, None, Some(&mut ptr)).unwrap();
@@ -10727,14 +10772,26 @@ mod tests {
                 list.reset();
                 (ns, gpu_ns, record_ns)
             };
-            run(false); run(true);
+            run(0, 1); run(1, 1); run(2, 1);
             for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let times = order.map(|arm| run(arm == 1));
+                let times = order.map(|arm| run(arm, 1));
                 let ns = times.map(|t| t.0);
                 let gpu_ns = times.map(|t| t.1);
                 let record_ns = times.map(|t| t.2);
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
+            }
+            // All direct paths, including mixed PSO and large dispatch stress.
+            let repeats = if max_count > 128 { 8 } else { 32 };
+            for block in 0..24 {
+                for aa in [true, false] {
+                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let times = order.map(|arm| run(if aa || arm == 0 { 0 } else { 2 }, repeats));
+                    let ns = times.map(|t| t.0);
+                    let gpu_ns = times.map(|t| t.1);
+                    let record_ns = times.map(|t| t.2);
+                    println!("SANITIZE_DIRECT_BATCH tasks={n} case={case} aa={aa} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                }
             }
         }
         }
