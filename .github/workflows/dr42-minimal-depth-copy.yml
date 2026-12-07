@@ -1,7 +1,7 @@
-name: DR L Depth Twin direct twin entry
+name: DR LII Depth Twin direct twin entry
 on:
   push:
-    branches: ['btd/dr50-depth-twin-entry-20261207']
+    branches: ['btd/dr52-depth-state-only-prelude-20261207']
 jobs:
   full:
     runs-on: windows-latest
