@@ -2626,8 +2626,8 @@ mod tests {
     }
 
     #[test]
-    fn dr38_fused_sparse_predicate() {
-        use crate::query::fused::{Certificate,Plan,Recording};
+    fn dr39_fused_pair_runtime() {
+        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair};
         let host = host().expect("WARP host");
         let device = &host.device;
         let frequency = host.dr35_timestamp_frequency();
@@ -2721,15 +2721,13 @@ mod tests {
         // The group result is an OR of fresh per-object proxy coverage, consumed on GPU.
         // No CPU visibility history or intervening submission/fence wait.
         let record = |enabled: bool, count: u32, instances: u32, hidden: u32, pattern: u32,
-                      prior: &[u64], same_state: bool, stale_consumer: bool| {
+                      prior: &[u64], retired:&RetiredGroups, same_state: bool, stale_consumer: bool| {
             let start = std::time::Instant::now();
             let width=8u32;
             let cert=Certificate {generation:1,conservative:true,side_effect_free:true};
             let previous=Certificate {generation:if same_state {1}else{2},..cert};
             let consumer_cert=Certificate {generation:if stale_consumer {2}else{1},..cert};
-            let recording=Plan::admit(enabled,cert,previous,count,width,instances,prior)
-                .and_then(|plan|Recording::new(device,plan));
-            let native=recording.is_some();
+            let plan=Plan::admit(enabled,cert,previous,count,width,instances,retired);
             let hidden_at = |i: u32| match pattern {
                 0 => i < hidden,
                 1 => (i*17)%count < hidden,
@@ -2753,29 +2751,23 @@ mod tests {
                 producer.list.OMSetStencilRef(if hidden_at(index) {38}else{37});
                 producer.list.DrawInstanced(3,1,0,0);
             };
-            let resolved=match recording {
-                Some(recording)=>Some(unsafe {recording.produce(&producer,produce)}),
-                None=>{for index in 0..count {produce(index);}None}
+            let between=||{
+                unsafe {producer.list.EndQuery(&timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);}
+                producer.close();
+                unsafe {
+                    consumer.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                    bind(&consumer,rtv);
+                    consumer.list.BeginQuery(&stats,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
+                }
             };
-            let queries=resolved.as_ref().map_or(0,|r|r.groups());
-            unsafe {
-                producer.list.EndQuery(&timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-            }
-            producer.close();
-            unsafe {
-                consumer.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                bind(&consumer,rtv);
-                consumer.list.BeginQuery(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
-            }
             let consume=|index|unsafe {
                 consumer.list.RSSetScissorRects(&[scissor(index)]);
                 consumer.list.OMSetStencilRef(if hidden_at(index) {38}else{37});
                 consumer.list.DrawInstanced(3,instances,0,0);
             };
-            match &resolved {
-                Some(r)=>unsafe {r.consume(&consumer,consumer_cert,consume)},
-                None=>{for index in 0..count {consume(index);}}
-            }
+            let resolved=unsafe {record_pair(device,&producer,&consumer,plan,count,consumer_cert,produce,between,consume)};
+            let native=resolved.is_some();
+            let queries=resolved.as_ref().map_or(0,|r|r.groups());
             unsafe {
                 consumer.list.EndQuery(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
                 consumer.list.EndQuery(&timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 2);
@@ -2900,34 +2892,38 @@ mod tests {
                 (count/2,count/2,2,false)
             ] {
                 let seed=vec![0u64;count.div_ceil(8) as usize];
-                let calibration=record(true,count,instances,prev,if same {pattern}else{0},&seed,true,false);
+                let seed_summary=RetiredGroups::new(count,8,&seed).unwrap();
+                let calibration=record(true,count,instances,prev,if same {pattern}else{0},&seed,&seed_summary,true,false);
                 assert_eq!(calibration.4,count.div_ceil(8));
                 let prior=calibration.5;
-                let stale=record(true,count,instances,hidden,pattern,&prior,same,true);
+                let retire_start=std::time::Instant::now();
+                let retired=RetiredGroups::new(count,8,&prior).unwrap();
+                println!("DR39_RETIRED_SUMMARY count={count} prev={prev} ns={}",retire_start.elapsed().as_nanos());
+                let stale=record(true,count,instances,hidden,pattern,&prior,&retired,same,true);
                 assert_eq!(stale.3,u64::from(count)*u64::from(instances)*3);
                 let mut total_delta=Vec::new();
                 let mut gpu_delta=Vec::new();
                 let mut aa_delta=Vec::new();
                 for pair in 0..16 {
                     let (a,b)=if pair%2==0 {
-                        (record(false,count,instances,hidden,pattern,&prior,same,false),
-                         record(true,count,instances,hidden,pattern,&prior,same,false))
+                        (record(false,count,instances,hidden,pattern,&prior,&retired,same,false),
+                         record(true,count,instances,hidden,pattern,&prior,&retired,same,false))
                     } else {
-                        let b=record(true,count,instances,hidden,pattern,&prior,same,false);
-                        (record(false,count,instances,hidden,pattern,&prior,same,false),b)
+                        let b=record(true,count,instances,hidden,pattern,&prior,&retired,same,false);
+                        (record(false,count,instances,hidden,pattern,&prior,&retired,same,false),b)
                     };
                     assert_eq!(a.4,0);
                     assert!(b.3<=a.3);
                     if b.4>0 {assert_eq!(b.4 as usize,prior.iter().filter(|&&v|v==0).count());}
                     if !same || prior.iter().all(|&v|v!=0) {assert_eq!(b.4,0);}
                     if pair%4==0 {
-                        let aa=record(false,count,instances,hidden,pattern,&prior,same,false);
-                        let ab=record(false,count,instances,hidden,pattern,&prior,same,false);
+                        let aa=record(false,count,instances,hidden,pattern,&prior,&retired,same,false);
+                        let ab=record(false,count,instances,hidden,pattern,&prior,&retired,same,false);
                         aa_delta.push((ab.0 as f64/aa.0 as f64-1.0)*100.0);
                     }
                     total_delta.push((b.0 as f64/a.0 as f64-1.0)*100.0);
                     gpu_delta.push((b.1+b.2) as i128-(a.1+a.2) as i128);
-                    println!("DR38_SPARSE_PAIR count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} pair={pair} total_ns={}/{} query_ns={}/{} draw_ns={}/{} vertices={}/{} queries={}",a.0,b.0,a.1,b.1,a.2,b.2,a.3,b.3,b.4);
+                    println!("DR39_PAIR count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} pair={pair} total_ns={}/{} query_ns={}/{} draw_ns={}/{} vertices={}/{} queries={}",a.0,b.0,a.1,b.1,a.2,b.2,a.3,b.3,b.4);
                 }
                 total_delta.sort_by(f64::total_cmp);
                 gpu_delta.sort();
@@ -2935,7 +2931,7 @@ mod tests {
                 let gpu=(gpu_delta[7]+gpu_delta[8])/2;
                 aa_delta.sort_by(f64::total_cmp);
                 let aa=(aa_delta[1]+aa_delta[2])/2.0;
-                println!("DR38_SPARSE_GATE count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} total_pct={total:+.6} gpu_delta_ns={gpu} aa_pct={aa:+.6} exact");
+                println!("DR39_GATE count={count} prev={prev} hidden={hidden} pattern={pattern} same={same} total_pct={total:+.6} gpu_delta_ns={gpu} aa_pct={aa:+.6} exact");
                 if total>0.0||gpu>0 {regressions.push((count,prev,hidden,pattern,same,total,gpu));}
             }
         }

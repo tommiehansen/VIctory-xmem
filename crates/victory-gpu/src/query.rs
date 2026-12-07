@@ -234,33 +234,46 @@ pub(crate) mod fused {
         queries: u32,
     }
 
-    impl Plan {
-        /// No native objects, locks, GPU calls or allocations on rejection.
-        /// The caller supplies retired visibility results and current proof.
-        /// A lower bound on expected avoided IA work is a scheduling hint;
-        /// every actual suppression still requires a fresh query.
-        pub(crate) fn admit(enabled: bool, current: Certificate, prior: Certificate,
-            count: u32, width: u32, instances: u32, retired: &[u64]) -> Option<Self> {
-            if !enabled || current!=prior || current.generation==0 || !current.conservative ||
-                !current.side_effect_free || count==0 || count>256 || width==0 || width>8 {
-                return None;
-            }
+    /// Summarized once from retired results; no per-draw history scan.
+    pub(crate) struct RetiredGroups {
+        count:u32,
+        width:u32,
+        groups:u32,
+        selected:[u64;4],
+        hidden:u64,
+        queries:u32,
+    }
+
+    impl RetiredGroups {
+        pub(crate) fn new(count:u32,width:u32,values:&[u64])->Option<Self> {
+            if count==0 || count>256 || width==0 || width>8 {return None;}
             let groups=count.div_ceil(width);
-            if retired.len()!=groups as usize {return None;}
+            if values.len()!=groups as usize {return None;}
             let mut selected=[0u64;4];
             let mut hidden=0u64;
             let mut queries=0u32;
-            for (i,&value) in retired.iter().enumerate() {
+            for (i,&value) in values.iter().enumerate() {
                 if value==0 {
                     selected[i/64]|=1u64<<(i%64);
                     hidden+=u64::from((count-i as u32*width).min(width));
                     queries+=1;
                 }
             }
-            // Coarse fixed floor, not a guarantee of performance. The pass
-            // itself must already exist in both paths.
-            if hidden* u64::from(instances)*3 < 8192 {return None;}
-            Some(Self {certificate:current,count,width,groups,selected,queries})
+            Some(Self {count,width,groups,selected,hidden,queries})
+        }
+    }
+
+    impl Plan {
+        /// No allocation or history scan on the rejected path.
+        pub(crate) fn admit(enabled:bool,current:Certificate,prior:Certificate,
+            count:u32,width:u32,instances:u32,retired:&RetiredGroups)->Option<Self> {
+            if !enabled || current!=prior || current.generation==0 || !current.conservative ||
+                !current.side_effect_free || retired.count!=count || retired.width!=width ||
+                retired.hidden*u64::from(instances)*3<8192 {
+                return None;
+            }
+            Some(Self {certificate:current,count,width,groups:retired.groups,
+                selected:retired.selected,queries:retired.queries})
         }
 
         fn selected(&self,group:u32)->bool {
@@ -327,6 +340,29 @@ pub(crate) mod fused {
             }
             Resolved {plan:self.plan,result:self.result}
         }
+    }
+
+    /// Ordered mandatory producer and consumer recording. Rejection, failed
+    /// allocation, or invalidated consumer proof executes the original draws.
+    /// # Safety
+    /// Caller proves the producer/consumer coverage and side-effect contract,
+    /// no nested predication, and ordered submission with no intervening reset.
+    /// The intermediate callback records only the ordinary pass boundary.
+    pub(crate) unsafe fn record_pair(device:&ID3D12Device,producer:&HostList,consumer:&HostList,
+        plan:Option<Plan>,count:u32,consumer_certificate:Certificate,
+        mut producer_draw:impl FnMut(u32),between:impl FnOnce(),mut consumer_draw:impl FnMut(u32))
+        ->Option<Resolved> {
+        let recording=plan.filter(|p|p.count==count).and_then(|p|Recording::new(device,p));
+        let resolved=match recording {
+            Some(r)=>Some(unsafe {r.produce(producer,&mut producer_draw)}),
+            None=>{for i in 0..count {producer_draw(i);}None}
+        };
+        between();
+        match &resolved {
+            Some(r)=>unsafe {r.consume(consumer,consumer_certificate,&mut consumer_draw)},
+            None=>{for i in 0..count {consumer_draw(i);}}
+        }
+        resolved
     }
 
     impl Resolved {
