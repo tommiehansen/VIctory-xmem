@@ -1615,8 +1615,25 @@ fn dr15_multi_piece_fill_warp_exact(){
     system[3840..4096].fill(0xd3);
     unsafe{unlocking(record);}
     with_registry(|r|r.release(4));
+    // A cross-placement short read must seed the GPU-owned suffix
+    // while preserving the adjacent CPU-current placement and identity.
+    let writer=host.new_list().unwrap();
+    let gpu_a=declare_piece_writer(&writer,a+4032,64).unwrap();
+    let (source,data)=host.upload_buffer(64).unwrap();
+    unsafe{data.write_bytes(0x47,64);}
+    writer.keep(&source);
+    unsafe{writer.list.CopyBufferRegion(gpu_a.binding.buffer(),gpu_a.offset,&source,0,64);}
+    writer.close();host.execute(&[&writer]);
+    assert_eq!(&system[4032..4096],&[0xd3;64]);
+    let short=begin_piece_storage(base+4032,128).unwrap().expect("mixed ownership storage");
+    assert_eq!(&system[4032..4096],&[0x47;64]);
+    assert_eq!(&system[4096..4160],&[0xc8;64]);
+    system[4032..4040].fill(0x52);
+    assert!(short.finish());
     let new_a=piece_view(a,4096).unwrap();
-    assert!(new_a.same_view(&old_a));
+    let new_b=piece_view(b,4096).unwrap();
+    assert!(new_a.gpu_owned && new_a.same_view(&old_a));
+    assert!(new_b.cpu_current && new_b.same_view(&old_b));
     let expected=system.clone();
     system.fill(0x99);
     let back=host.read_back_buffer(N as u64).unwrap();
