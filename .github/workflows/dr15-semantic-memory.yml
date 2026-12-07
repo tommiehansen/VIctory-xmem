@@ -319,6 +319,24 @@ jobs:
             if (@(Select-String -Path $log -Pattern 'DR15_SAMPLE mode=semantic').Count -ne 256) { exit 1 }
           }
           Remove-Item Env:DR15_REPLAY_BLOCKING -ErrorAction SilentlyContinue
+      - name: Isolate native idle publication scan ABBA and BAAB
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_MODE = 'semantic'
+          $blocks = @('0','1','1','0','1','0','0','1')
+          try {
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:DR15_REPLAY_IDLE_PROOF = $blocks[$i]
+              $log = "dr15-idle-proof-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not (Select-String -Path $log -Pattern "DR15_IDLE_PROOF_CONTROL mode=semantic enabled=$($blocks[$i]) frames=256 exact=1" -Quiet)) { exit 1 }
+              if (@(Select-String -Path $log -Pattern 'DR15_SAMPLE mode=semantic').Count -ne 256) { exit 1 }
+            }
+          } finally {
+            Remove-Item Env:DR15_REPLAY_IDLE_PROOF -ErrorAction SilentlyContinue
+          }
       - name: Separate queue timestamps and CPU fence wait (diagnostic ABBA)
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -414,6 +432,7 @@ jobs:
             dr15-watched-*.log
             dr15-watched-warp/**
             dr15-fence-*.log
+            dr15-idle-proof-*.log
             dr15-timing-*.log
             dr15-replay-assessment.md
             dr15-queue-*.log

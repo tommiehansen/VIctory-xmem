@@ -339,7 +339,9 @@ fn dr15_graphics_replica_warp_exact() {
     landing.defer_write((&mut written as *mut u64).cast(),crate::queue::Written::Value(0x1234),8);
     landing.close();
     assert!(landing.deferred().copies.is_empty());
+    super::DR15_IDLE_EFFECTS_SKIPPED.set(0);
     host.execute(&[&landing]);
+    assert_eq!(super::DR15_IDLE_EFFECTS_SKIPPED.replace(0),0,"nonempty completion work must retain the ordered scan");
     assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed),1);
     assert_eq!(result.as_slice(),&expected[..16]);
     assert_eq!(written,0x1234);
@@ -869,6 +871,12 @@ fn dr15_submission_replay_exact() {
         _=>panic!("invalid native fence control"),
     };
     super::DR15_BLOCKING_FENCE.set(blocking);
+    let idle_proof=match std::env::var("DR15_REPLAY_IDLE_PROOF").as_deref(){
+        Ok("0")=>false,
+        Ok("1")|Err(_)=>true,
+        _=>panic!("invalid idle proof control"),
+    };
+    super::DR15_REUSE_IDLE_PROOF.set(idle_proof);
     let forced_separate=std::env::var("DR15_REPLAY_SEPARATE").ok().map(|value|{
         assert!(value=="0" || value=="1");
         value=="1"
@@ -976,6 +984,7 @@ fn dr15_submission_replay_exact() {
         // Full host submission path, including real legacy refresh planning,
         // CardPlan/event preparation, queue execution and consumer fence.
         let clock_watch_before=super::DR15_CLOCK_WATCH_STARTS.load(Ordering::Relaxed);
+        super::DR15_IDLE_EFFECTS_SKIPPED.set(0);
         host.execute(&[&list]);
         let clock_watch_after=super::DR15_CLOCK_WATCH_STARTS.load(Ordering::Relaxed);
         if semantic {
@@ -985,6 +994,8 @@ fn dr15_submission_replay_exact() {
             assert_eq!(clock_watch_after,1,"legacy path must retain its clock waiter");
         }
         let wall_ns=begin.elapsed().as_nanos() as u64;
+        assert_eq!(super::DR15_IDLE_EFFECTS_SKIPPED.replace(0),usize::from(semantic && idle_proof),
+            "exact idle proof must activate only on native recordings without publication effects");
         if timed {
             let (upload,consumer,gap,wait)=super::stamps::replay_end(stamp_start);
             if frame>=WARM {gpu_trace.push((frame,kind,upload,consumer,gap,wait,super::stamps::replay_cpu()));}
@@ -1070,6 +1081,7 @@ fn dr15_submission_replay_exact() {
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12]);
     }
     println!("DR15_FENCE_CONTROL mode={mode} blocking={} frames={frames}",u8::from(blocking));
+    println!("DR15_IDLE_PROOF_CONTROL mode={mode} enabled={} frames={frames} exact=1",u8::from(idle_proof));
     if semantic && forced_separate.is_none() && !timing_control{
         assert_eq!(policy_counts,[0,0,(frames*3/4) as u64],
             "strict replay must execute the synchronous direct decay policy");

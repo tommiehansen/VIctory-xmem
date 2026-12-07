@@ -2553,6 +2553,18 @@ struct Deferred {
 }
 
 impl Deferred {
+    // Exactly the work performed or inspected by the second submit scan.
+    // Keep every nonempty obligation on the original ordered path.
+    fn no_submit_effects(&self)->bool{
+        self.placed_writes.is_empty() && self.page_writes.is_empty()
+            && self.writes.is_empty() && self.backs.is_empty()
+            && self.after_gpu.is_empty() && self.texture_backs.is_empty()
+            && self.native_cpu_copies.is_empty() && self.native_values.is_empty()
+            && self.piece_directory_reader.is_none() && self.piece_leases.is_none()
+            && self.piece_writers.is_none() && self.copied_into.is_empty()
+            && self.grown_copies.is_empty()
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -4972,6 +4984,11 @@ impl Host {
         // semantic consumer with no legacy CPU preparation needs neither a
         // global write-watch asking nor an empty refresh-front pass.
         let mut recorded_semantic=false;
+        // Closed native-only recordings cannot acquire deferred publication
+        // work in their prelude. Reuse this scan for the empty-effects case.
+        let mut native_idle_effects=!late;
+        #[cfg(test)]
+        {native_idle_effects &= DR15_REUSE_IDLE_PROOF.get();}
         let skip_empty_prep={
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
             let mut native=false;
@@ -4979,11 +4996,15 @@ impl Host {
             for list in runs {
                 let d=list.deferred();
                 recorded_semantic |= d.semantic_uses;
-                native |= d.semantic_uses || d.piece_leases.is_some() || d.piece_directory_reader.is_some();
+                let marked=d.semantic_uses || d.piece_leases.is_some() || d.piece_directory_reader.is_some();
+                native |= marked;
                 legacy |= !d.copies.is_empty() || !d.placed_views.is_empty()
                     || !d.placed_view_copies.is_empty();
                 #[cfg(feature="diagnostics")]
                 {legacy |= !d.semantic_audit_reads.is_empty();}
+                if native_idle_effects{
+                    native_idle_effects=marked && !legacy && d.no_submit_effects();
+                }
                 for step in &d.copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
@@ -5034,6 +5055,9 @@ impl Host {
         // preparation; their empty write/landing proof cannot gain work here.
         let mut native_no_placed=skip_empty_prep && !late;
         let mut native_no_landing=native_no_placed;
+        let reuse_idle_proof=skip_empty_prep && native_idle_effects;
+        #[cfg(test)]
+        if reuse_idle_proof {DR15_IDLE_EFFECTS_SKIPPED.set(runs.len());}
         for list in runs {
             let uploads=if skip_empty_prep {
                 // No CPU steps or audit reads. Avoid empty instrumentation,
@@ -5048,7 +5072,7 @@ impl Host {
             }
             // These writes run in the body, after this list's uploads and
             // placed-view copies. The next list's prelude can see them.
-            {
+            if !reuse_idle_proof {
                 let deferred = list.deferred();
                 if native_no_placed{
                     native_no_placed=deferred.placed_writes.is_empty() && deferred.page_writes.is_empty();
@@ -7363,6 +7387,11 @@ fn dr15_small_event_queue_cutoff(){
     assert!(!event_separate(false,128<<10,1));
 }
 
+#[cfg(test)]
+thread_local! {
+    static DR15_REUSE_IDLE_PROOF:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
+    static DR15_IDLE_EFFECTS_SKIPPED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
 #[cfg(test)]
 static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
