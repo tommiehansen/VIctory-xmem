@@ -19752,6 +19752,124 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
+
+    fn dr19_fixed_handle_fixture(distinct: bool, enabled: bool, records: bool) -> Lowered {
+        use super::super::shader::{RECORDS_HERE,CARRY_RANGES_HERE};
+        let old=super::TEST_FIXED_RECORD_HANDLE.replace(enabled);
+        let old_records=RECORDS_HERE.replace(Some(u32::from(records)));
+        let old_ranges=CARRY_RANGES_HERE.replace(Some(true));
+        let offset=if distinct {32}else{0};
+        let words=[
+            0xBE820300,0xBE830380,0xBE840301,0xBE850380,
+            0xF4080201,0xFA000000, // first SRV record
+            0xF4080301,0xFA000000|offset, // second descriptor producer
+            0xF4080402,0xFA000000, // UAV record
+            0xBF8CC07F,
+            0xE0300000,0x80020200, // v2 = first buffer dword
+            0xE0300004,0x80030300, // v3 = second buffer dword
+            0xBF8C0F70,
+            0xE0700000,0x80040200,
+            0xE0700004,0x80040300,
+            S_ENDPGM,
+        ];
+        let used=|slot,word,kind| UsedResource {
+            kind,root:RootType::Table,table_offset_dwords:word,lower_bound:0,
+            stride:1,dwords:4,user_data:slot,slot,
+        };
+        let mut uses=vec![used(0,0,ResourceType::Srv),used(1,0,ResourceType::Uav)];
+        if distinct { uses.push(used(0,8,ResourceType::Srv)); }
+        let result=lower_group_with_lds(&words,vec![root(RootType::Table,0,0),root(RootType::Table,1,1)],
+            uses,false,[1,1,1],0);
+        CARRY_RANGES_HERE.set(old_ranges);
+        RECORDS_HERE.set(old_records);
+        super::TEST_FIXED_RECORD_HANDLE.set(old);
+        result.unwrap()
+    }
+
+    #[test]
+    fn dr19_fixed_handle_compile_exact_fallback() {
+        let base=dr19_fixed_handle_fixture(false,false,true);
+        let candidate=dr19_fixed_handle_fixture(false,true,true);
+        assert!(candidate.record_ranges.1 < base.record_ranges.1,
+            "record address constructions: {:?} -> {:?}",base.record_ranges,candidate.record_ranges);
+        for records in [false,true] {
+            let b=dr19_fixed_handle_fixture(true,false,records);
+            let c=dr19_fixed_handle_fixture(true,true,records);
+            assert_eq!(b.dxil,c.dxil,"distinct records must be byte-identical fallback");
+        }
+        let b=dr19_fixed_handle_fixture(false,false,false);
+        let c=dr19_fixed_handle_fixture(false,true,false);
+        assert_eq!(b.dxil,c.dxil,"record mode off unchanged");
+        println!("DR19_FIXED_HANDLE_RANGE {:?} -> {:?}",base.record_ranges,candidate.record_ranges);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "actual translated WARP resource access oracle"]
+    fn dr19_fixed_handle_gpu_exact() {
+        use super::super::{HostShader,host::{Host,Dispatch,Root,View,Stride},
+            shader::{RECORDS_SPACE,RECORD_TAG,RECORDS_CHUNKS,record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&out {std::fs::create_dir_all(dir).unwrap();}
+        for distinct in [false,true] {
+            for mode in [0u32,1] {
+                let lowered=dr19_fixed_handle_fixture(distinct,mode==1,true);
+                assert_eq!(lowered.wave_size,None);
+                let mut shader=HostShader {
+                    stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+                    samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
+                    root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![],half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                if let Some(dir)=&out {
+                    let stem=format!("fixed-handle-{}-{mode}",u32::from(distinct));
+                    std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+                }
+                let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    constants[u.index as usize]=match (u.root,u.slot) {
+                        (RootType::Table,0)=>0,(RootType::Table,1)=>64,
+                        _=>panic!("unexpected root {u:?}"),
+                    };
+                }
+                for pattern in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
+                    [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
+                    for invalid in [false,true] {
+                        let mut records=vec![0u32;28];
+                        for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+96,8),
+                            (u64::from(RECORDS_SPACE)+104,8),(u64::from(RECORDS_SPACE),8)].into_iter().enumerate() {
+                            let key=(n as u32+7,11);
+                            let (tail,high)=record_range_words(key.0,key.1,address,len);
+                            records[n*8..n*8+4].copy_from_slice(&[RECORD_TAG,key.0,key.1,(1<<31)|high]);
+                            records[n*8+4..n*8+8].copy_from_slice(&tail);
+                        }
+                        if invalid {records[0]=0;}
+                        records[24..].copy_from_slice(&pattern);
+                        let mut views:Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
+                        views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                        views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(2);
+                        let got=host.dispatch(&root,&pso,&Dispatch {
+                            roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]
+                        }).unwrap();
+                        let expected=vec![if invalid {0}else{pattern[0]},
+                            if distinct {pattern[3]}else if invalid {0}else{pattern[1]}];
+                        assert_eq!(got,vec![expected],"distinct={distinct} mode={mode} invalid={invalid}");
+                    }
+                }
+                println!("DR19_FIXED_HANDLE_GPU_EXACT distinct={distinct} mode={mode}");
+            }
+        }
+    }
+
     fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
@@ -19777,6 +19895,13 @@ mod tests {
         wave64: bool,
         threads: [u32; 3],
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_group_with_lds(words, layout, used, wave64, threads, 512)
+    }
+
+    fn lower_group_with_lds(
+        words: &[u32], layout: Vec<RootParam>, used: Vec<UsedResource>,
+        wave64: bool, threads: [u32;3], lds_bytes: u32,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19787,7 +19912,7 @@ mod tests {
             used,
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
-                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                rsrc2: ((lds_bytes / 512) << 15) | sgprs.max(2) << 1,
                 threads,
             }),
             code,
