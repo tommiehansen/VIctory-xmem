@@ -158,6 +158,8 @@ impl std::ops::Deref for CaptureBytes {
 // 64-byte CPU snapshot or carry both representations in each queue entry.
 enum Payload {
     Cpu(CaptureBytes),
+    // Dense event and comparison cache share a single immutable allocation.
+    Shared{bytes:Arc<Vec<u8>>,from:usize,to:usize},
     #[cfg(windows)]
     Staged(crate::host::send::StagedCapture),
 }
@@ -174,14 +176,25 @@ impl Capture {
     pub(crate) fn len(&self)->usize {
         match &self.payload {
             Payload::Cpu(bytes)=>bytes.len(),
+            Payload::Shared{from,to,..}=>to-from,
             #[cfg(windows)]
             Payload::Staged(s)=>s.len(),
+        }
+    }
+
+    // Charge the complete allocation, including unused capacity, rather
+    // than only the logical upload range. A shared capture has one run.
+    fn retained_bytes(&self)->usize{
+        match &self.payload{
+            Payload::Shared{bytes,..}=>bytes.capacity(),
+            _=>self.len(),
         }
     }
 
     pub(crate) fn cpu_bytes(&self)->Option<&[u8]> {
         match &self.payload {
             Payload::Cpu(bytes)=>Some(bytes),
+            Payload::Shared{bytes,from,to}=>Some(&bytes[*from..*to]),
             #[cfg(windows)]
             Payload::Staged(_)=>None,
         }
@@ -190,7 +203,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn staged(&self)->Option<&crate::host::send::StagedCapture> {
         match &self.payload {
-            Payload::Cpu(_)=>None,
+            Payload::Cpu(_)|Payload::Shared{..}=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -198,7 +211,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn into_staged(self)->Option<crate::host::send::StagedCapture> {
         match self.payload {
-            Payload::Cpu(_)=>None,
+            Payload::Cpu(_)|Payload::Shared{..}=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -777,7 +790,12 @@ impl Graphics {
         if !self.unlocked.is_empty(){return false;}
         let base=proof.span.start();
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
-        if self.pending_bytes.checked_add(total).is_none_or(|v|v>MAX_PENDING) ||
+        // Only a fully materialized, dense, single-run capture is shared.
+        // Sparse deltas retain their compact staged/CPU payload path.
+        let share=!sparse && runs.len()==1 && total>=bytes.len()/2
+            && bytes.capacity()<=DEDUP_MAX;
+        let retained=if share{bytes.capacity()}else{total};
+        if self.pending_bytes.checked_add(retained).is_none_or(|v|v>MAX_PENDING) ||
             self.pending.len().checked_add(runs.len()).is_none_or(|v|v>MAX_EVENTS) ||
             self.pending.try_reserve(runs.len()).is_err(){return false;}
         self.changed();
@@ -794,6 +812,22 @@ impl Graphics {
             return true;
         }
         self.forget_sent(ticket.span);
+        if share{
+            let (from,to)=runs[0];
+            let snapshot=Arc::new(bytes);
+            self.pending.push_back(Capture{revision:self.revision,initial_full:false,
+                offset:ticket.span.start()-base+from,
+                payload:Payload::Shared{bytes:snapshot.clone(),from,to}});
+            self.pending_bytes+=retained;
+            if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:snapshot,revision:self.revision});
+            if let Some(old)=ticket.last.and_then(|last|Arc::try_unwrap(last).ok()){
+                self.recycle_dedup_scratch(old);
+            }
+            // Final-range overlay stages only bytes actually consumed.
+            // Earlier revisions retain their Arc and cannot be mutated.
+            return true;
+        }
         #[cfg(windows)]
         if self.pending.is_empty(){
             if let Some(arena)=&mut self.staging{arena.rewind_if_idle();}
@@ -1044,7 +1078,7 @@ impl Graphics {
             writes.try_reserve_exact(count).map_err(|_|())?;
             for _ in 0..count {
                 let w=self.pending.pop_front().expect("counted capture");
-                self.pending_bytes-=w.len();
+                self.pending_bytes-=w.retained_bytes();
                 writes.push(w);
             }
             writes
@@ -1222,6 +1256,39 @@ mod tests {
         let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(next.runs.is_empty());
         assert!(g.publish_dedup(next));
+    }
+
+    #[test]
+    fn dense_shared_snapshot_charges_capacity_and_retains_historical_bytes(){
+        let n=DEDUP_MIN;
+        let span=s(100,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let mut live=vec![7u8;n];
+        // An oversized recycled scratch buffer is charged in full.
+        g.recycle_dedup_scratch(vec![0u8;2*n]);
+        let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        let cap=first.bytes.capacity();
+        assert_eq!(cap,2*n);
+        assert!(g.publish_dedup(first));
+        let first_cut=Boundary::at(g.revision());
+        assert_eq!(g.pending_bytes,cap);
+        let Payload::Shared{bytes,..}=&g.pending.front().unwrap().payload else{panic!("dense snapshot not shared")};
+        assert!(Arc::ptr_eq(bytes,&g.last_sent.front().unwrap().bytes));
+        live[..n/2].fill(9);
+        let second=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        let second_cap=second.bytes.capacity();
+        assert!(g.publish_dedup(second));
+        assert_eq!(g.pending_bytes,cap+second_cap);
+        let old=g.take_at(&proof,Some(first_cut)).unwrap();
+        assert_eq!(g.pending_bytes,second_cap);
+        assert!(old.writes[0].cpu_bytes().unwrap().iter().all(|&b|b==7));
+        let delta=g.take(&proof).unwrap();
+        assert_eq!(g.pending_bytes,0);
+        assert_eq!(delta.writes[0].len(),n/2);
+        assert_eq!(delta.writes[0].cpu_bytes().unwrap(),&live[..n/2]);
+        assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live.as_slice());
     }
 
     #[test]
