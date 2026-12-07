@@ -697,7 +697,14 @@ impl Graphics {
             self.submitted_revision=target;
             return Ok(None);
         }
-        let count=self.pending.iter().take_while(|w|w.revision<=target).count();
+        // Capture revisions are appended in nondecreasing order, including
+        // multiple clipped intervals from one announcement. The common full
+        // drain needs no counting walk; an older cut only needs a binary search.
+        let count=if self.pending.back().is_some_and(|w|w.revision<=target){
+            self.pending.len()
+        }else{
+            self.pending.partition_point(|w|w.revision<=target)
+        };
         let mut writes=Vec::new();
         writes.try_reserve_exact(count).map_err(|_|())?;
         for _ in 0..count {
@@ -812,6 +819,38 @@ mod tests {
         assert!(g.take_at(&p,Some(old)).is_err());
         g.note_boundary(new);g.note_boundary(old);g.note_boundary(old.merge(new));
         assert_eq!(g.boundary_stats(),[3,2,1,2]);
+    }
+
+    #[test]
+    fn pending_drain_preserves_repeated_revisions_and_older_cuts() {
+        let mut g=fixture();
+        let p=g.begin(s(100,100),true,false,|_,b|{b.fill(0);true}).unwrap();
+        assert_eq!(g.take(&p).unwrap().writes.len(),2);
+        // Repeated partial drains and appends exercise deque wraparound;
+        // every announcement crosses the excluded GPU-owned interval.
+        for round in 0..16u8 {
+            for i in 1..=4u8 {
+                assert!(g.announced(s(120,30),|_,b|{b.fill(round*4+i);true}));
+            }
+            let cut=Boundary::at(g.revision()-2);
+            let earlier=g.take_at(&p,Some(cut)).unwrap();
+            assert_eq!(earlier.writes.len(),4);
+            for (i,w) in earlier.writes.iter().enumerate(){
+                assert_eq!((w.offset,w.len()),(if i%2==0{20}else{40},10));
+                assert_eq!(w.cpu_bytes().unwrap(),&[round*4+1+(i/2) as u8;10]);
+                assert_eq!(w.revision,cut.last-1+(i/2) as u64);
+            }
+            assert_eq!(g.pending_bytes,40);
+            assert!(g.take_at(&p,Some(cut)).unwrap().writes.is_empty());
+            let later=g.take(&p).unwrap();
+            assert_eq!(later.writes.len(),4);
+            for (i,w) in later.writes.iter().enumerate(){
+                assert_eq!((w.offset,w.len()),(if i%2==0{20}else{40},10));
+                assert_eq!(w.cpu_bytes().unwrap(),&[round*4+3+(i/2) as u8;10]);
+                assert_eq!(w.revision,cut.last+1+(i/2) as u64);
+            }
+            assert_eq!(g.pending_bytes,0);
+        }
     }
 
     #[test]
