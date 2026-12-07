@@ -247,7 +247,6 @@ impl HostList {
         // All fallible preparation finished before command-list effects.
         before();
         record_native_fill_owned(host,self,&to.buffer,descriptors,value,false,Some((&to,dst)));
-        to.gpu_writes(self,dst,len);
         self.changed_something();
         true
     }
@@ -439,8 +438,24 @@ fn record_native_fill_owned(host: &Host, list: &HostList, dst: &ID3D12Resource,
     {
         let mut deferred = list.deferred();
         if let Some((shadow,address)) = placed {
-            // Complete placed extent already proved by the caller.
-            deferred.refresh(shadow,address as usize,len as usize);
+            // The caller proved the complete placed extent, so the refresh
+            // and GPU-write keys are identical. Publish both under one guard.
+            // Residency hints are idempotent bit sets; request them once.
+            let address = address as usize;
+            let len = len as usize;
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            let fresh = deferred.refreshed.insert(key);
+            let written = deferred.gpu_written.insert(key);
+            if fresh || written {
+                crate::um::lazy::want(address, len);
+                crate::um::heat_from(address, len);
+            }
+            if fresh {
+                deferred.hold_placed(shadow.clone());
+            }
+            if written {
+                deferred.placed_writes.push((address, address + len));
+            }
         }
         deferred.native_fill_slots.push(slot);
     }
