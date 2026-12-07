@@ -137,6 +137,7 @@ struct Fixture {
 				for(;slot<pattern_slots;++slot) if(pattern_valid[slot] && pattern_value[slot]==value) break;
 				if(slot==pattern_slots){
 					slot=pattern_next++%pattern_slots;
+					++operations;
 					vkCmdFillBuffer(cmd,patterns.buffer,VkDeviceSize(slot)*pattern_words*4,VkDeviceSize(pattern_words)*4,value);
 					barrier(patterns.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VkDeviceSize(pattern_words)*pattern_slots*4);
 					pattern_valid[slot]=true; pattern_value[slot]=value; ++pattern_misses;
@@ -145,7 +146,7 @@ struct Fixture {
 			}else{
 				vkCmdFillBuffer(cmd,dst.buffer,offset,VkDeviceSize(count)*4,value);
 			}
-			operations=1;
+			++operations;
 		}else if(mode==1){
 			copy(src.buffer,dst.buffer,0,offset,VkDeviceSize(count)*4); operations=1;
 		}else{
@@ -190,8 +191,9 @@ int main(int argc,char** argv){
 	if(mode==0 && !changed){
 		uint32_t ops=0;
 		for(uint32_t value:{0x13579bdfu,0x2468ace0u,0x12345678u,0x13579bdfu,0x13579bdfu}){
-			auto t=f.run(0,63,1,value,true,&ops); require(ops==1,"pattern dispatch eliminated");
-			std::printf("DR60_PATTERN value=%08x total_us=%.3f gpu_us=%.3f\n",value,t.total,t.gpu);
+			const auto hits=f.pattern_hits;
+			auto t=f.run(0,63,1,value,true,&ops); require(ops==(f.pattern_hits>hits?1u:2u),"pattern transfer operation count");
+			std::printf("DR60_PATTERN value=%08x operations=%u total_us=%.3f gpu_us=%.3f\n",value,ops,t.total,t.gpu);
 		}
 		require(f.pattern_hits==1 && f.pattern_misses==4,"pattern hit/miss/eviction");
 		std::printf("DR60_PATTERN_EXACT hits=1 misses=4 slots=2\n");
