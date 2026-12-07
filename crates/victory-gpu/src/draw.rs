@@ -2017,6 +2017,10 @@ impl State {
     }
 
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_inner::<false>(list,p,compute)
+    }
+
+    fn bind_inner<const COMPACT:bool>(&mut self,list:&HostList,p:&HostPipeline,compute:bool)->bool {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2048,15 +2052,24 @@ impl State {
                 }
             }
             let view_heap = canon.host.heap.clone();
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            list.keep(&view_heap);
-            heaps.push(Some(view_heap));
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
+            if COMPACT {
+                // A view heap and at most one sampler heap; retain the
+                // same COM owners and submit the same ordered slice.
+                let heaps=[Some(view_heap),sampler_heap];
+                let count=1+usize::from(heaps[1].is_some());
+                for heap in heaps[..count].iter().flatten() {list.keep(heap);}
+                unsafe {l.SetDescriptorHeaps(&heaps[..count]);}
+            } else {
+                let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+                list.keep(&view_heap);
+                heaps.push(Some(view_heap));
+                if let Some(h) = sampler_heap {
+                    list.keep(&h);
+                    heaps.push(Some(h));
+                }
+                // SAFETY: an open list and shader-visible heaps.
+                unsafe { l.SetDescriptorHeaps(&heaps) };
             }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -2093,7 +2106,9 @@ impl State {
             let t = stage.translated();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
-            let made = self.record_tables(list, canon, &t.tables, compute);
+            let made = if COMPACT && t.tables.groups.is_empty() {
+                Few::default()
+            } else {self.record_tables(list, canon, &t.tables, compute)};
             WRITE_PAGES.set(false);
             #[cfg(feature = "diagnostics")]
             {
@@ -4506,7 +4521,23 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
-        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        // Small dispatches still run the original compute shader. Only
+        // the identified exact copy's empty-table and heap binding work
+        // is compacted; no native copy or root/state shortcuts.
+        let compact_fallback=!cfg!(feature="diagnostics") && flags==0 && y==1 && z==1
+            && x>0 && x<256 && p.stages.len()==1
+            && p.stages[0].translated().native_copy
+            && p.stages[0].translated().tables.groups.is_empty()
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && Self::native_copy_enabled();
+        let bound = if compact_fallback {
+            #[cfg(test)]
+            DR55_COMPACT_COPY_FALLBACK.set(DR55_COMPACT_COPY_FALLBACK.get()+1);
+            self.bind_inner::<true>(list,p,true)
+                && (!self.planes_due(list)||self.bind_inner::<true>(list,p,true))
+        } else {
+            self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true))
+        };
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
@@ -6669,6 +6700,7 @@ fn builder_burst(nanos: u64) {
 thread_local! {
     static DR36_NATIVE_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static DR45_EARLY_COPY_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR55_COMPACT_COPY_FALLBACK:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static DR43_FORCE_TRANSFER_FALLBACK:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 
@@ -6695,10 +6727,12 @@ fn dr43_native_copy_guest_paired(){
             state.set_view(true,0,src.address+64);
             state.set_view(true,1,dst.address+128);
             let before=DR36_NATIVE_ACTIVATIONS.get();
+            let compact_before=DR55_COMPACT_COPY_FALLBACK.get();
             let began=std::time::Instant::now();
             state.dispatch_now(&list,groups,1,1,0);
             let dispatch=began.elapsed().as_nanos();
             assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(native&&groups>=256));
+            assert_eq!(DR55_COMPACT_COPY_FALLBACK.get()-compact_before,usize::from(native&&groups<256));
             list.close();
             let record=began.elapsed().as_nanos();
             host.execute(&[&list]);
