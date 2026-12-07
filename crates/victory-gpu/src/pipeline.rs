@@ -469,7 +469,9 @@ pub(crate) fn with_replication_fixture<R>(native:&victory_shader::NativeProgram,
     if let Ok(mut v)=emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref()){
         v.validate(&mut h.dxil).expect("DXIL validation");
     }
-    assert_eq!(h.root_srvs,vec![0]);assert_eq!(h.root_uavs,vec![1]);
+    assert_ne!(emit::records(),0);
+    assert!(h.root_srvs.is_empty() && h.root_uavs.is_empty());
+    println!("DR40_REPL_CANON_METADATA {:?}",h.user_data);
     let translated=Translated {
         tables:crate::draw::TablePlan::new(&native.used,&h.root_indexed_views),
         host:h,threads:Some([64,1,1]),used:native.used.clone(),
