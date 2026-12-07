@@ -6261,6 +6261,19 @@ impl HostList {
         Self::append_query_values(&mut self.deferred().writes,dst,what,count);
     }
 
+    /// Append the validated same-buffer singleton stream in one reserve
+    /// and one deferred lock. Each resolve remains a separate ordered write.
+    pub(crate) fn defer_query_singleton_stream(&self,base:*mut u8,commands:&[u64]) {
+        debug_assert_eq!(commands.len()%7,0);
+        let mut deferred=self.deferred();
+        let base=base as usize;
+        deferred.writes.extend(commands.chunks_exact(7).map(|cmd|{
+            debug_assert_eq!(cmd[4] as u32,1);
+            let value=if cmd[2] as u32==0 {1<<20}else{1};
+            (base+cmd[6] as usize,crate::queue::Written::Value(value),8)
+        }));
+    }
+
     /// The translator has verified adjacent commands and their ranges.
     /// Preserve each individual deferred write, including overlaps.
     pub(crate) fn defer_query_ranges(&self,ranges:impl Iterator<Item=(*mut u8,crate::queue::Written,u32)>) {

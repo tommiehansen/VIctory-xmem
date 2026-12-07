@@ -903,6 +903,29 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             && let Some(bytes)=crate::resource::buffer_bytes(w[4] as This)
             && let Some(first)=super::query_range_from(w[1] as u32,w[3] as u32,bytes,w[5])
         {
+            // A same-buffer singleton run has fixed-width validated
+            // commands. Reserve and append it directly, without rebuilding
+            // a temporary range tuple and stack array for every resolve.
+            if first.2==1 {
+                let max=bytes.1-8; // the first range already proved size>=8
+                let mut end=i;
+                let mut n=1u64;
+                let limit=63-calls%64;
+                while n<=limit {
+                    let Some(cmd)=stream.get(end..end+7) else {break;};
+                    if cmd[0]!=QUERY_HEADER || cmd[5]!=w[4] ||
+                        cmd[4] as u32!=1 || !matches!(cmd[2] as u32,0|1) ||
+                        cmd[6]>max {break;}
+                    end+=7;
+                    n+=1;
+                }
+                if n>1 {
+                    host.defer_query_singleton_stream(bytes.0,&stream[i-7..end]);
+                    i=end;
+                    calls+=n-1;
+                    continue;
+                }
+            }
             let mut last_buffer=w[4];
             let mut last_bytes=bytes;
             let ranges=std::iter::once(first).chain(std::iter::from_fn(||{

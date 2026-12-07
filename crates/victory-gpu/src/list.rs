@@ -3047,6 +3047,53 @@ mod tests {
         assert!(failures.is_empty(),"positive medians {failures:?}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dr51_guest_binary_singleton_stream_exact() {
+        let host=crate::host::host().expect("WARP host");
+        let (list,allocator)=dr46_thin_guest_list();
+        let a=crate::resource::test_buffer(512);
+        let b=crate::resource::test_buffer(512);
+        let (aa,_)=crate::resource::buffer_bytes(a).unwrap();
+        let (bb,_)=crate::resource::buffer_bytes(b).unwrap();
+        let null=std::ptr::null();
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        for legacy in [true,false] {
+            DR42_QUERY_LEGACY.store(legacy,std::sync::atomic::Ordering::Release);
+            let mut expected=[[0xa5u8;512];2];
+            unsafe {aa.write_bytes(0xa5,512);bb.write_bytes(0xa5,512);}
+            for i in 0..257usize {
+                let which=(i/31)%2;
+                let buffer=if which==0 {a}else{b};
+                let offset=(i*17%63)*8;
+                let kind=(i%2) as u32;
+                resolve(list,null,kind,0,1,buffer,offset as u64);
+                let value=if kind==0 {1u64<<20}else{1};
+                expected[which][offset..offset+8].copy_from_slice(&value.to_le_bytes());
+                if i%29==0 {
+                    resolve(list,null,kind,0,1,buffer,u64::MAX-7);
+                    resolve(list,null,kind,0,0,buffer,0);
+                }
+            }
+            assert_eq!(close(list),S_OK);
+            let translated=thin::submitted(&[list]);
+            translated[0].wait();
+            assert!(unsafe {std::slice::from_raw_parts(aa,512)}.iter().all(|&x|x==0xa5));
+            assert!(unsafe {std::slice::from_raw_parts(bb,512)}.iter().all(|&x|x==0xa5));
+            host.execute(&[host_list(translated[0].back()).unwrap()]);
+            assert_eq!(unsafe {std::slice::from_raw_parts(aa,512)},&expected[0]);
+            assert_eq!(unsafe {std::slice::from_raw_parts(bb,512)},&expected[1]);
+            drop(translated);
+            assert_eq!(reset(list,allocator,null),S_OK);
+        }
+        DR42_QUERY_LEGACY.store(false,std::sync::atomic::Ordering::Release);
+        for o in [a,b,list,allocator] {assert_eq!(release(o),0);}
+        println!("DR51_SINGLETON_STREAM mixed buffers, offsets, invalid/zero and abandonment boundaries exact");
+    }
+
     /// An offset near `u64::MAX` must not overflow and write outside the
     /// query destination buffer.
     #[test]
