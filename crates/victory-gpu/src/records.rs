@@ -589,13 +589,16 @@ pub(crate) fn native_raw_null_index(p: &NativeRawPrepared) -> Option<u32> {
     native_raw_valid(p).then_some(index)
 }
 
+#[inline]
+pub(crate) fn native_raw_key_one(p: &NativeRawPrepared) -> Option<NativeRawKey> {
+    if !native_raw_valid(p) { return None; }
+    Some(NativeRawKey { handle: p.handle, words: p.words,
+        buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
+}
+
 pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
     if prepared.is_empty() || prepared.len() > 8 { return None; }
-    prepared.iter().map(|p| {
-        if !native_raw_valid(p) { return None; }
-        Some(NativeRawKey { handle: p.handle, words: p.words,
-            buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
-    }).collect()
+    prepared.iter().map(native_raw_key_one).collect()
 }
 
 /// Publish a complete table after native_raw_key verified its snapshots.
@@ -699,14 +702,17 @@ mod native_record_tests {
         let list = host.new_list().unwrap();
         assert_eq!(native_raw_null_index(&p), None);
         let real_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(native_raw_key_one(&p).as_ref(), real_key.first());
         let real = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap(), real);
         p.require_minimum(16);
         assert_eq!(native_raw_key(std::slice::from_ref(&p)).unwrap(), real_key);
         assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), real);
         p.require_minimum(20);
         let null_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(native_raw_key_one(&p).as_ref(), null_key.first());
         assert_ne!(null_key, real_key);
-        let null = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
+        let null = list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap();
         assert_ne!(null, real);
         assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), null);
         let permanent = native_raw_null_index(&p);
