@@ -588,6 +588,21 @@ pub(crate) unsafe fn map_piece_snapshot(address:u64,len:usize,
     unsafe{readback_piece_inner(address,len,None,Some(expected))}
 }
 
+// CPU-only fills can advance the generation while an alias is mapped.
+// The original placement, system view, ownership and GPU writer stamp
+// must remain exact. A generation advance by itself does not invalidate
+// an already exposed CPU pointer to that same allocation.
+#[cfg(windows)]
+fn mapped_view_compatible(current:&crate::semantic_pieces::native::View,
+    expected:&crate::semantic_pieces::native::View,stamp:u64)->bool{
+    current.same_view(expected) && current.system==expected.system &&
+        current.version.lifetime==expected.version.lifetime &&
+        current.version.span==expected.version.span &&
+        current.version.owner==expected.version.owner &&
+        current.version.generation>=expected.version.generation &&
+        current.binding.read_stamp()==Some(stamp)
+}
+
 #[cfg(windows)]
 pub(crate) fn mapped_piece_current(address:u64,len:usize,
     expected:&crate::semantic_pieces::native::View,stamp:u64)->bool{
@@ -595,8 +610,8 @@ pub(crate) fn mapped_piece_current(address:u64,len:usize,
         if !private_piece_system(expected.system,len) ||
             !crate::texture::committed(expected.system as *const u8,len){return false;}
         read_registry(|r|r.piece_view(address,len).is_some_and(|view|
-            view.same_view(expected) && view.version==expected.version &&
-            view.binding.read_stamp()==Some(stamp) && r.piece_readback_allowed(view.version))).unwrap_or(false)
+            mapped_view_compatible(&view,expected,stamp) &&
+                r.piece_readback_allowed(view.version))).unwrap_or(false)
     }).unwrap_or(false)
 }
 
@@ -610,7 +625,12 @@ pub(crate) fn unmap_piece_written(address:u64,len:usize,
     if from>=to || to>len || expected.read_only{return None;}
     let span=Span::new(expected.system.checked_add(from)?,to-from)?;
     let host=crate::host::host()?;
-    let needs=read_registry(|r|r.piece_fill_needs_staging(expected.version,span)).flatten()?;
+    let needs=read_registry(|r|{
+        let view=r.piece_view(address,len)?;
+        if !mapped_view_compatible(&view,expected,stamp) ||
+            !r.piece_readback_allowed(view.version){return None;}
+        r.piece_fill_needs_staging(view.version,span)
+    }).flatten()?;
     let mut arena=if needs{Some(crate::host::send::EventStaging::reserve_piece(host,span.len())?)}else{None};
     for _ in 0..2{
         let mut result=None;
@@ -620,8 +640,8 @@ pub(crate) fn unmap_piece_written(address:u64,len:usize,
                 !crate::texture::committed(expected.system as *const u8,len){return;}
             with_registry(|r|{
                 let Some(view)=r.piece_view(address,len)else{return;};
-                if !view.same_view(expected) || view.version!=expected.version ||
-                    view.binding.read_stamp()!=Some(stamp) || !r.piece_readback_allowed(view.version){return;}
+                if !mapped_view_compatible(&view,expected,stamp) ||
+                    !r.piece_readback_allowed(view.version){return;}
                 if r.queue_piece_fill(span,view.version,span,arena.take()){
                     PIECE_UPLOADS_PENDING.store(true,Ordering::Release);
                     result=r.piece_view(address,len);
