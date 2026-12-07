@@ -659,6 +659,22 @@ pub(crate) fn native_raw_publish_borrowed_one(prepared: &NativeRawPrepared) -> O
     Some(lease)
 }
 
+/// One typed null raw descriptor for the lifetime of the canonical heap.
+/// Allocate only on the first actually out-of-bounds minimum binding;
+/// a failed allocation leaves the normal fallback and future retry intact.
+pub(crate) fn native_raw_null_index() -> Option<u32> {
+    static SLOT: OnceLock<u32> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(&slot) = SLOT.get() { return Some(slot); }
+    let _init = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&slot) = SLOT.get() { return Some(slot); }
+    let heap = canon().host;
+    let slot = heap.dynamic(1)?;
+    heap.null_raw_at(slot);
+    let _ = SLOT.set(slot);
+    Some(slot)
+}
+
 /// Validate the complete carried record, not just its tag or slot hint.
 /// Only exact read-only placed buffer views are admitted initially.
 fn native_record_range(words: [u32; 8], start: u64, len: u64) -> Option<(u64, u32)> {
@@ -724,9 +740,12 @@ mod native_record_tests {
         let real = list.prepare_native_raw_minimum_owned(p.clone()).unwrap();
         assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), real);
         assert_eq!(list.prepare_native_raw_minimum_owned(p.clone()).unwrap(), real);
-        use victory_shader::emit::{native_minimum_index,NATIVE_MINIMUM_OOB};
-        assert_eq!(native_minimum_index(real,p.len(),16),Some(real));
-        assert_eq!(native_minimum_index(real,p.len(),20),Some(real|NATIVE_MINIMUM_OOB));
+        use victory_shader::emit::native_minimum_needs_null;
+        assert!(!native_minimum_needs_null(p.len(),16));
+        assert!(native_minimum_needs_null(p.len(),20));
+        let null = native_raw_null_index().unwrap();
+        assert_ne!(null, real);
+        assert_eq!(native_raw_null_index(),Some(null));
         assert_eq!(native_raw_key(std::slice::from_ref(&p)).unwrap(),real_key);
         assert_eq!(list.prepare_native_raw_minimum_owned(p.clone()).unwrap(),real);
         let mut other_slot=[0u64;4];
