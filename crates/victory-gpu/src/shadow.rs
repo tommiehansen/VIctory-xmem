@@ -128,6 +128,7 @@ struct DirtyQueue<T> {
 }
 
 enum DirtyDrain<T> {
+    Single(std::sync::Weak<T>),
     Queue(Vec<(u64, std::sync::Weak<T>)>),
     Scan,
     Probe,
@@ -181,6 +182,8 @@ impl<T> DirtyQueue<T> {
             return DirtyDrain::Scan;
         }
         match self.mode.load(Ordering::SeqCst) {
+            // Keep the queue allocation for the common single-dirty epoch.
+            Self::QUEUE if pending.len() == 1 => DirtyDrain::Single(pending.pop().unwrap().1),
             Self::QUEUE => DirtyDrain::Queue(std::mem::take(&mut *pending)),
             Self::PROBE => {
                 self.mode.store(Self::QUEUE, Ordering::SeqCst);
@@ -338,6 +341,21 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut probe = false;
     if event {
         match DIRTY_CARDED.begin_drain() {
+        DirtyDrain::Single(weak) => {
+            if let Some(shadow) = weak.upgrade() {
+                if let Some(card) = &shadow.card {
+                    let ranges = drain_dirty(&card.touched, &card.dirty);
+                    if !ranges.is_empty() {
+                        out.push((shadow, ranges));
+                    }
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(started) = census {
+                event_dirty_census_record(true,1,out.len(),DIRTY_CARDED.registered.load(Ordering::Relaxed),started);
+            }
+            return out;
+        }
         DirtyDrain::Queue(mut pending) => {
             // A publisher racing a dense scan can leave a stale pending
             // entry; deduplicate identities before taking their ranges.
@@ -2490,9 +2508,8 @@ mod adaptive_upload_tests {
         q.after_scan(1,256,true);
         // A sparse notification is retained after a probe has visited it.
         q.publish(&copies[0], &Arc::downgrade(&copies[0]), || 0);
-        let DirtyDrain::Queue(queued)=q.begin_drain() else { panic!("queue expected"); };
-        assert_eq!(queued.len(),1);
-        assert!(Arc::ptr_eq(&queued[0].1.upgrade().unwrap(),&copies[0]));
+        let DirtyDrain::Single(queued)=q.begin_drain() else { panic!("single expected"); };
+        assert!(Arc::ptr_eq(&queued.upgrade().unwrap(),&copies[0]));
         assert!(copies[0].swap(false, Ordering::SeqCst));
         // Crossing the threshold returns to the original full scan.
         for (i,c) in copies[..32].iter().enumerate() {
@@ -2509,9 +2526,8 @@ mod adaptive_upload_tests {
         // A publication after the probe's visit must survive into the queue.
         q.publish(&copies[1], &Arc::downgrade(&copies[1]), || 1);
         q.after_scan(1,256,true);
-        let DirtyDrain::Queue(queued)=q.begin_drain() else { panic!("queue expected"); };
-        assert_eq!(queued.len(),1);
-        assert!(Arc::ptr_eq(&queued[0].1.upgrade().unwrap(),&copies[1]));
+        let DirtyDrain::Single(queued)=q.begin_drain() else { panic!("single expected"); };
+        assert!(Arc::ptr_eq(&queued.upgrade().unwrap(),&copies[1]));
         assert!(copies[1].swap(false,Ordering::AcqRel));
         q.registered.store(64,Ordering::Relaxed);
         assert!(matches!(q.begin_drain(), DirtyDrain::Scan));
@@ -2547,9 +2563,32 @@ mod adaptive_upload_tests {
             q.publish(&copy.touched,&Arc::downgrade(&copy),|| 0);
         }
         q.after_scan(1,256,true);
-        let DirtyDrain::Queue(queued)=q.begin_drain() else { panic!("queue expected"); };
-        assert_eq!(queued.len(),1);
+        let DirtyDrain::Single(queued)=q.begin_drain() else { panic!("single expected"); };
+        assert!(Arc::ptr_eq(&queued.upgrade().unwrap(), &copy));
         assert_eq!(drain_dirty(&copy.touched,&copy.ranges),vec![(64,128)]);
+    }
+
+    #[test]
+    fn adaptive_single_pending_retains_allocation() {
+        let q = DirtyQueue::<AtomicBool>::new();
+        q.registered.store(256, Ordering::Relaxed);
+        q.after_scan(1,256,false);
+        assert!(matches!(q.begin_drain(),DirtyDrain::Probe));
+        q.after_scan(1,256,true);
+        let copy = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(&copy);
+        let mut capacity = 0;
+        for i in 0..256 {
+            q.publish(&copy,&weak,|| i);
+            let DirtyDrain::Single(queued) = q.begin_drain() else { panic!("single expected"); };
+            assert!(queued.ptr_eq(&weak));
+            assert!(copy.swap(false,Ordering::AcqRel));
+            let pending = q.pending.lock().unwrap();
+            assert!(pending.is_empty());
+            if i == 0 { capacity = pending.capacity(); }
+            assert!(capacity > 0);
+            assert_eq!(pending.capacity(), capacity);
+        }
     }
 
     #[test]
