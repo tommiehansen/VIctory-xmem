@@ -511,6 +511,9 @@ pub(crate) fn visit_event_sparse(
     Some(())
 }
 
+#[cfg(test)]
+pub(crate) static INPLACE_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
 /// Update only a detached exclusive snapshot; any failure discards it.
 pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     if !sparse_event_supported(src,bytes.len()){return None;}
@@ -523,7 +526,10 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
         masks.push(mask as u16);
     }
     #[cfg(test)]
-    FUSED_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+    {
+        FUSED_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+        INPLACE_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+    }
     Some(masks)
 }
 
@@ -979,7 +985,8 @@ mod tests {
 
     #[test]
     fn dr15_inplace_snapshot_exact_every_vector_boundary(){
-        if !std::is_x86_feature_detected!("avx2") || !on(){return;}
+        if !std::is_x86_feature_detected!("avx2"){return;}
+        assert!(on());
         let n=19*4096;
         let prior=vec![7u8;n];
         for at in [0usize,31,32,63,64,95,96,127,128,191,2047,2048,4031,4032,4095]{
@@ -996,6 +1003,20 @@ mod tests {
         assert_eq!(compare_event_inplace(&mut actual,live.as_ptr() as usize),
             compare_event(&mut full,live.as_ptr() as usize,&prior));
         assert_eq!(actual,live);
+        // Fault after earlier pages were already modified: the whole
+        // detached snapshot must be discarded, not used as a new proof.
+        let src=Pages::new(n);
+        unsafe{src.0.write_bytes(9,n);}
+        let mut protection=0;
+        unsafe{
+            assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+            let mut failed=prior.clone();
+            assert!(compare_event_inplace(&mut failed,src.0 as usize).is_none());
+            assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
+        }
+        let mut retry=prior.clone();
+        assert_eq!(compare_event_inplace(&mut retry,src.0 as usize).unwrap(),[0xffff,7]);
+        assert!(retry.iter().all(|&b|b==9));
     }
 
     #[test]

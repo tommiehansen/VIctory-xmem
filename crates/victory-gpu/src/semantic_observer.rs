@@ -1067,8 +1067,10 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                 // until actual announcement publication.
                 #[cfg(all(test,feature="diagnostics"))]
                 let timer=dedup_profile::start();
+                // Install/check the fault handler outside the registry lock.
+                let inplace_supported=std::is_x86_feature_detected!("avx2") && crate::safecopy::on();
                 let ticket=REGISTRY.get().and_then(|registry|{
-                    registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.dedup_native_ticket(span)
+                    registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.dedup_native_ticket(span,inplace_supported)
                 });
                 #[cfg(all(test,feature="diagnostics"))]
                 dedup_profile::end(0,timer);

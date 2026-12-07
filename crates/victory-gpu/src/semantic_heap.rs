@@ -900,9 +900,9 @@ impl Graphics {
     }
 
     #[cfg(windows)]
-    pub(crate) fn dedup_native_ticket(&mut self,span:Span)->Option<DedupTicket>{
+    pub(crate) fn dedup_native_ticket(&mut self,span:Span,inplace_supported:bool)->Option<DedupTicket>{
         let ticket=self.dedup_ticket(span)?;
-        if span.len()%4096==0 && std::is_x86_feature_detected!("avx2") && crate::safecopy::on(){
+        if inplace_supported && span.len()%4096==0{
             Some(self.detach_dedup_ticket(ticket))
         }else{Some(ticket)}
     }
