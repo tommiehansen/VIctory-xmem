@@ -5223,8 +5223,21 @@ impl Host {
         let blocking_fence=false;
         #[cfg(test)]
         let blocking_fence=shared_clock && DR15_BLOCKING_FENCE.get();
+        // Arm the real completion event before dispatch on the native-only
+        // synchronous path. The target is reserved by the submission lock;
+        // it cannot complete before its Signal. This avoids registering a
+        // kernel wake after the queue has already begun the consumer.
+        // Keep all registration time inside the existing measured interval.
+        let early_event=shared_clock && !blocking_fence;
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
+            if early_event{
+                if let Err(e)=self.fence.SetEventOnCompletion(*submitted,self.event){
+                    fail(format_args!("native completion event registration failed ({e})"));
+                }
+                #[cfg(test)]
+                DR15_EARLY_EVENTS.fetch_add(1,Ordering::Relaxed);
+            }
             image_fence::sending(*submitted);
             #[cfg(all(test,feature="diagnostics"))]
             let queue_start=stamps::replay_on().then(std::time::Instant::now);
@@ -5237,7 +5250,7 @@ impl Host {
             let signalled=self.queue.Signal(&self.fence,*submitted);
             let clock_value=signalled.as_ref().ok().map(|_|*submitted);
             let waited=signalled.and_then(|()|{
-                if blocking_fence {Ok(())}
+                if blocking_fence || early_event {Ok(())}
                 else {self.fence.SetEventOnCompletion(*submitted,self.event)}
             });
             #[cfg(all(test,feature="diagnostics"))]
@@ -7295,6 +7308,8 @@ static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::A
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_EARLY_EVENTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_BLOCKING_WAITS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
