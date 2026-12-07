@@ -170,7 +170,7 @@ struct Fixture {
 		for(auto b:{args[0],args[1],indices,predicate,readback}) destroy(b);
 		vkDestroyQueryPool(dev,queries,nullptr); vkDestroyFence(dev,fence,nullptr); vkDestroyCommandPool(dev,pool,nullptr); vkDestroyDevice(dev,nullptr); vkDestroyInstance(instance,nullptr);
 	}
-	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130,bool alias_test=false){
+	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130,bool alias_test=false,bool adaptive=false,bool mixed=false){
 		require(cap>=1 && cap<=max_batch && run_length>=1 && run_length<=n,"invalid batch/run length");
 		// guard all shaders observing DrawIndex; unsafe arm is an explicit negative control only
 		uint32_t actual=draw_id && !unsafe_control?1:cap;
@@ -180,16 +180,18 @@ struct Fixture {
 		if(indexed) vkCmdBindIndexBuffer(cmd,indices.b,0,VK_INDEX_TYPE_UINT16);
 		uint32_t calls=0,stride=indexed?sizeof(VkDrawIndexedIndirectCommand):sizeof(VkDrawIndirectCommand);
 		auto emit=[&](uint32_t first,uint32_t end,VkBuffer arg_buffer){
-			while(first<end){ uint32_t count=std::min(actual,end-first); require(first+count<=n,"draw bounds");
+			while(first<end){ uint32_t count=adaptive && end-first<8?1:std::min(actual,end-first); require(first+count<=n,"draw bounds");
 				if(indexed) vkCmdDrawIndexedIndirect(cmd,arg_buffer,VkDeviceSize(first)*stride,count,stride);
 				else vkCmdDrawIndirect(cmd,arg_buffer,VkDeviceSize(first)*stride,count,stride);
 				++calls; first+=count;
 			}
 		};
-		uint32_t epoch=0;
+		uint32_t epoch=0,run_index=0;
+		const std::array<uint32_t,12> schedule={1,3,7,8,9,16,24,31,32,33,63,64};
 		auto emit_runs=[&](uint32_t first,uint32_t end){
 			while(first<end){
-				uint32_t next=std::min(first+run_length,end);
+				uint32_t span=mixed?schedule[(run_index++)%schedule.size()]:run_length;
+				uint32_t next=std::min(first+span,end);
 				// a real state rebind separates synthetic compatible runs
 				vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[draw_id]);
 				VkBuffer selected=alias_test && (epoch++%2)?alias[indexed]:args[indexed].b;
@@ -212,10 +214,20 @@ struct Fixture {
 			if(memcmp(pixel,expected,4)!=0){ std::fprintf(stderr,"DR29_DRAW_MISMATCH x=%u y=%u indexed=%d predicated=%d cap=%u id=%d got=%u,%u,%u,%u expected=%u,%u,%u,%u\n",x,y,indexed,predicated,cap,draw_id,pixel[0],pixel[1],pixel[2],pixel[3],expected[0],expected[1],expected[2],expected[3]); std::exit(3); }
 			if(pixel[2]!=165) ++changed;
 		}
-		auto blocks=[&](uint32_t c){
-			uint32_t full=c/run_length, tail=c%run_length;
-			return full*((run_length+actual-1)/actual)+(tail+actual-1)/actual;
-		}; require(calls==(predicated?blocks(98)+blocks(32):blocks(n)),"actual draw count");
+		uint32_t oracle_index=0;
+		auto blocks=[&](uint32_t remaining){
+			uint32_t count=0;
+			while(remaining){
+				uint32_t length=std::min(remaining,mixed?schedule[oracle_index++%schedule.size()]:run_length);
+				uint32_t tail=length%actual;
+				count+=length/actual+(adaptive && tail<8?tail:((tail+actual-1)/actual));
+				remaining-=length;
+			}
+			return count;
+		};
+		uint32_t expected_calls=predicated?blocks(98):blocks(n);
+		if(predicated) expected_calls+=blocks(32);
+		require(calls==expected_calls,"actual draw count");
 		if(unsafe_control){ require(changed>0,"DrawIndex negative control did not activate"); std::printf("DR29_DRAW_ID_NEGATIVE changed_pixels=%u calls=%u\n",changed,calls); }
 		return {us(start,finished),us(start,recorded),submission[0],submission[1],us(done,finished),gpu,calls};
 	}
@@ -233,22 +245,22 @@ int main(int argc,char** argv){
 	bool gate=true;
 	for(int ci=0;ci<4;++ci){
 		int id=(ci+block)%4,indexed=id/2,predicated=id%2;
-		std::array<uint32_t,9> lengths={1,2,3,4,8,16,24,32,64};
-		for(int j=0;j<9;++j){
-			uint32_t length=lengths[(j+ci+block)%9]; for(int w=0;w<2;++w){ f.run(indexed,predicated,1,false,false,length); f.run(indexed,predicated,32,false,false,length); }
+		std::array<uint32_t,13> lengths={1,2,3,4,7,8,9,16,24,32,33,64,130};
+		for(int j=0;j<13;++j){
+			uint32_t length=lengths[(j+ci+block)%13]; bool mixed=length==130; for(int w=0;w<2;++w){ f.run(indexed,predicated,1,false,false,length,true,false,mixed); f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
 			std::vector<double> total,record,enqueue,wait,gpu;
 			uint32_t calls=0;
 			for(int pair=0;pair<24;++pair){
 				Timing a{},b{};
-				if((pair+block)%2){ b=f.run(indexed,predicated,32,false,false,length); a=f.run(indexed,predicated,1,false,false,length); }
-				else{ a=f.run(indexed,predicated,1,false,false,length); b=f.run(indexed,predicated,32,false,false,length); }
+				if((pair+block)%2){ b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); }
+				else{ a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
 				calls=b.calls; total.push_back((b.total/a.total-1)*100); record.push_back(b.record-a.record); enqueue.push_back(b.enqueue-a.enqueue); wait.push_back(b.wait-a.wait); gpu.push_back(b.gpu-a.gpu);
-				std::printf("DR30_DRAW_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
+				std::printf("DR31_DRAW_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
 			}
-			double t=median(total),g=median(gpu); if(length>1) gate &= t<=0 && g<=0;
-			std::printf("DR30_DRAW_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
+			double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
+			std::printf("DR31_DRAW_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
 		}
 	}
-	std::printf("DR30_DRAW_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
+	std::printf("DR31_DRAW_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
 	return 0;
 }
