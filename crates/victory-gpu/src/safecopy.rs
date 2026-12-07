@@ -316,115 +316,6 @@ std::arch::global_asm!(
     "mov rax, 0x8000000000000000",
     "vzeroupper",
     "ret",
-    // Sustained dense events: after the first exact mismatch, move
-    // four 128-byte chunks per branch. No source byte is read twice,
-    // no nonvolatile register is touched, and all loads are in the fault interval.
-    ".globl victory_event_dense_tail",
-    ".globl victory_event_dense_tail_at",
-    ".globl victory_event_dense_tail_after",
-    ".globl victory_event_dense_tail_failed",
-    "victory_event_dense_tail:",
-    "xor r10d, r10d",
-    "xor r11d, r11d",
-    ".Ldr15_dt_page:",
-    "mov eax, 32",
-    ".Ldr15_dt_scan:",
-    "victory_event_dense_tail_at:",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
-    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
-    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
-    "vpxor ymm4, ymm0, ymmword ptr [rcx]",
-    "vpxor ymm5, ymm1, ymmword ptr [rcx + 32]",
-    "vpor ymm4, ymm4, ymm5",
-    "vpxor ymm5, ymm2, ymmword ptr [rcx + 64]",
-    "vpor ymm4, ymm4, ymm5",
-    "vpxor ymm5, ymm3, ymmword ptr [rcx + 96]",
-    "vpor ymm4, ymm4, ymm5",
-    "vptest ymm4, ymm4",
-    "jnz .Ldr15_dt_changed",
-    "add rcx, 128",
-    "add rdx, 128",
-    "dec eax",
-    "jnz .Ldr15_dt_scan",
-    "jmp .Ldr15_dt_next",
-    ".Ldr15_dt_changed:",
-    "bts r10, r11",
-    "vmovdqu ymmword ptr [rcx], ymm0",
-    "vmovdqu ymmword ptr [rcx + 32], ymm1",
-    "vmovdqu ymmword ptr [rcx + 64], ymm2",
-    "vmovdqu ymmword ptr [rcx + 96], ymm3",
-    "add rcx, 128",
-    "add rdx, 128",
-    "dec eax",
-    "jz .Ldr15_dt_next",
-    "cmp eax, 4",
-    "jb .Ldr15_dt_tail",
-    ".Ldr15_dt_bulk:",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
-    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
-    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
-    "vmovdqu ymmword ptr [rcx], ymm0",
-    "vmovdqu ymmword ptr [rcx + 32], ymm1",
-    "vmovdqu ymmword ptr [rcx + 64], ymm2",
-    "vmovdqu ymmword ptr [rcx + 96], ymm3",
-    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
-    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
-    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
-    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
-    "vmovdqu ymmword ptr [rcx + 128], ymm0",
-    "vmovdqu ymmword ptr [rcx + 160], ymm1",
-    "vmovdqu ymmword ptr [rcx + 192], ymm2",
-    "vmovdqu ymmword ptr [rcx + 224], ymm3",
-    "vmovdqu ymm0, ymmword ptr [rdx + 256]",
-    "vmovdqu ymm1, ymmword ptr [rdx + 288]",
-    "vmovdqu ymm2, ymmword ptr [rdx + 320]",
-    "vmovdqu ymm3, ymmword ptr [rdx + 352]",
-    "vmovdqu ymmword ptr [rcx + 256], ymm0",
-    "vmovdqu ymmword ptr [rcx + 288], ymm1",
-    "vmovdqu ymmword ptr [rcx + 320], ymm2",
-    "vmovdqu ymmword ptr [rcx + 352], ymm3",
-    "vmovdqu ymm0, ymmword ptr [rdx + 384]",
-    "vmovdqu ymm1, ymmword ptr [rdx + 416]",
-    "vmovdqu ymm2, ymmword ptr [rdx + 448]",
-    "vmovdqu ymm3, ymmword ptr [rdx + 480]",
-    "vmovdqu ymmword ptr [rcx + 384], ymm0",
-    "vmovdqu ymmword ptr [rcx + 416], ymm1",
-    "vmovdqu ymmword ptr [rcx + 448], ymm2",
-    "vmovdqu ymmword ptr [rcx + 480], ymm3",
-    "add rcx, 512",
-    "add rdx, 512",
-    "sub eax, 4",
-    "cmp eax, 4",
-    "jae .Ldr15_dt_bulk",
-    "test eax, eax",
-    "jz .Ldr15_dt_next",
-    ".Ldr15_dt_tail:",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
-    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
-    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
-    "vmovdqu ymmword ptr [rcx], ymm0",
-    "vmovdqu ymmword ptr [rcx + 32], ymm1",
-    "vmovdqu ymmword ptr [rcx + 64], ymm2",
-    "vmovdqu ymmword ptr [rcx + 96], ymm3",
-    "add rcx, 128",
-    "add rdx, 128",
-    "dec eax",
-    "jnz .Ldr15_dt_tail",
-    ".Ldr15_dt_next:",
-    "inc r11",
-    "cmp r11, r8",
-    "jb .Ldr15_dt_page",
-    "victory_event_dense_tail_after:",
-    "mov rax, r10",
-    "vzeroupper",
-    "ret",
-    "victory_event_dense_tail_failed:",
-    "mov rax, 0x8000000000000000",
-    "vzeroupper",
-    "ret",
     ".globl victory_wc_lines",
     ".globl victory_wc_at",
     ".globl victory_wc_after",
@@ -508,10 +399,6 @@ unsafe extern "system" {
     fn victory_event_inplace_at();
     fn victory_event_inplace_after();
     fn victory_event_inplace_failed();
-    fn victory_event_dense_tail(dst:*mut u8,src:*const u8,pages:usize)->u64;
-    fn victory_event_dense_tail_at();
-    fn victory_event_dense_tail_after();
-    fn victory_event_dense_tail_failed();
     fn victory_wc_lines(dst: *mut u8, src: *const u8, lines: usize) -> u32;
     fn victory_wc_at();
     fn victory_wc_after();
@@ -636,26 +523,12 @@ pub(crate) static INPLACE_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::at
 
 /// Update only a detached exclusive snapshot; any failure discards it.
 pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
-    compare_event_inplace_impl::<false>(bytes,src)
-}
-
-pub(crate) fn compare_event_inplace_dense(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
-    compare_event_inplace_impl::<true>(bytes,src)
-}
-
-#[cfg(test)]
-pub(crate) static DENSE_TAIL_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-
-fn compare_event_inplace_impl<const DENSE:bool>(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     if !sparse_event_supported(src,bytes.len()){return None;}
     let mut masks=Vec::new();
     masks.try_reserve_exact(bytes.len().div_ceil(64<<10)).ok()?;
     for at in (0..bytes.len()).step_by(64<<10){
         let pages=(bytes.len()-at).min(64<<10)/4096;
-        let mask=unsafe{
-            if DENSE{victory_event_dense_tail(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)}
-            else{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)}
-        };
+        let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
         if mask>>63!=0{return None;}
         masks.push(mask as u16);
     }
@@ -663,7 +536,6 @@ fn compare_event_inplace_impl<const DENSE:bool>(bytes:&mut[u8],src:usize)->Optio
     {
         FUSED_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
         INPLACE_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
-        if DENSE{DENSE_TAIL_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);}
     }
     Some(masks)
 }
@@ -705,9 +577,6 @@ pub(crate) fn compare_event_inplace_watched(bytes:&mut[u8],src:usize,dirty:&[u16
 }
 
 pub(crate) fn event_failure(at:usize)->Option<usize> {
-    if (victory_event_dense_tail_at as *const () as usize..victory_event_dense_tail_after as *const () as usize).contains(&at){
-        return Some(victory_event_dense_tail_failed as *const () as usize);
-    }
     if (victory_event_inplace_at as *const () as usize..victory_event_inplace_after as *const () as usize).contains(&at){
         return Some(victory_event_inplace_failed as *const () as usize);
     }
@@ -1166,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn dr15_dense_tail_snapshot_exact_and_fault_safe(){
+    fn dr15_inplace_snapshot_dense_exact_and_fault_safe(){
         if !std::is_x86_feature_detected!("avx2"){return;}
         assert!(on());
         let n=19*4096;
@@ -1174,16 +1043,15 @@ mod tests {
         for page in [0usize,15,16,18]{
             for at in (0..4096).step_by(4){
                 let mut live=prior.clone();live[page*4096+at]=9;
-                let mut old=prior.clone();let mut new=prior.clone();
-                assert_eq!(compare_event_inplace_dense(&mut new,live.as_ptr() as usize),
-                    compare_event_inplace(&mut old,live.as_ptr() as usize));
-                assert_eq!(new,live);assert_eq!(new,old);
+                let mut new=prior.clone();
+                let mut expected=vec![0u16;2];expected[page/16]=1u16<<(page%16);
+                assert_eq!(compare_event_inplace(&mut new,live.as_ptr() as usize).unwrap(),expected);
+                assert_eq!(new,live);
             }
         }
         let mut live=prior.clone();live[..n/2].fill(9);
-        let mut old=prior.clone();let mut new=prior.clone();
-        assert_eq!(compare_event_inplace_dense(&mut new,live.as_ptr() as usize),
-            compare_event_inplace(&mut old,live.as_ptr() as usize));
+        let mut new=prior.clone();
+        assert_eq!(compare_event_inplace(&mut new,live.as_ptr() as usize).unwrap(),[0x03ff,0]);
         assert_eq!(new,live);
         let src=Pages::new(n);
         unsafe{src.0.write_bytes(9,n);}
@@ -1191,26 +1059,26 @@ mod tests {
         unsafe{
             assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
             let mut failed=prior.clone();
-            assert!(compare_event_inplace_dense(&mut failed,src.0 as usize).is_none());
+            assert!(compare_event_inplace(&mut failed,src.0 as usize).is_none());
             assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
         }
         let mut retry=prior;
-        assert_eq!(compare_event_inplace_dense(&mut retry,src.0 as usize).unwrap(),[0xffff,7]);
+        assert_eq!(compare_event_inplace(&mut retry,src.0 as usize).unwrap(),[0xffff,7]);
         assert!(retry.iter().all(|&b|b==9));
-        // An unaligned source can fault inside the batched tail, after
+        // An unaligned source can fault inside the copy tail, after
         // earlier bytes were already stored. Its whole snapshot is discarded.
         let crossing=Pages::new(8192);
         unsafe{
             crossing.0.write_bytes(9,8192);
             assert_ne!(VirtualProtect(crossing.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
             let mut failed=vec![7u8;4096];
-            assert!(compare_event_inplace_dense(&mut failed,crossing.0.add(256) as usize).is_none());
+            assert!(compare_event_inplace(&mut failed,crossing.0.add(256) as usize).is_none());
             assert_ne!(VirtualProtect(crossing.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
             let mut exact=vec![7u8;4096];
-            assert_eq!(compare_event_inplace_dense(&mut exact,crossing.0.add(256) as usize).unwrap(),[1]);
+            assert_eq!(compare_event_inplace(&mut exact,crossing.0.add(256) as usize).unwrap(),[1]);
             assert!(exact.iter().all(|&b|b==9));
         }
-        println!("DR15_DENSE_TAIL_EXACT cases=4096 fault_retry=1 tail_fault=1");
+        println!("DR15_INPLACE_DENSE_EXACT cases=4096 fault_retry=1 tail_fault=1");
     }
 
     #[test]

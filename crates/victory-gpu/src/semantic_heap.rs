@@ -641,8 +641,6 @@ impl DedupTicket {
             let mut bytes=std::mem::take(&mut self.scratch);
             let masks=if let Some((_,dirty))=watched{
                 crate::safecopy::compare_event_inplace_watched(&mut bytes,self.span.start(),&dirty)?
-            }else if self.watch_dense_streak>=2{
-                crate::safecopy::compare_event_inplace_dense(&mut bytes,self.span.start())?
             }else{
                 crate::safecopy::compare_event_inplace(&mut bytes,self.span.start())?
             };
@@ -1317,9 +1315,7 @@ impl Graphics {
         let base=proof.span.start();
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
         #[cfg(windows)]
-        // Exact previous density is useful even without kernel watch support.
-        // It chooses only the compare leaf, never which bytes are captured.
-        let watch_dense_streak=if ticket.last.is_some() && total>=ticket.span.len().div_ceil(2){
+        let watch_dense_streak=if ticket.watch_cut.is_some() && ticket.last.is_some() && total>=ticket.span.len().div_ceil(2){
             ticket.watch_dense_streak.saturating_add(1).min(2)
         }else{0};
         debug_assert!(!compact || (sparse && total==bytes.len()));

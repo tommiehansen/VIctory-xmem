@@ -752,7 +752,6 @@ fn dr15_heap_dedup_warp_exact(){
     let staged_before=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let inplace_before=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let dense_asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
-    let dense_tail_before=crate::safecopy::DENSE_TAIL_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let parallel_before=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let serial_before=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let cached_before=send::CACHED_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -789,8 +788,6 @@ fn dr15_heap_dedup_warp_exact(){
             // second warm update can omit half of each chunk.
             let compared=if watched{(16*N-N/2) as u64}else{(16*N) as u64};
             assert_eq!(inplace,compared,"recurring dense events must compare exactly the selected exclusive pages");
-            let dense_tail=crate::safecopy::DENSE_TAIL_BYTES.load(std::sync::atomic::Ordering::Relaxed)-dense_tail_before;
-            assert_eq!(dense_tail,(14*N) as u64,"actual sustained dense producer must activate the batched exact tail");
             if watched{
                 let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-dense_asks_before;
                 assert_eq!(asks,6,"sustained 50%-100% updates must stop repeated kernel queries");
