@@ -17,6 +17,35 @@ static void require(bool b,const char* s){ if(!b){ std::fprintf(stderr,"%s\n",s)
 static double us(Clock::time_point a,Clock::time_point b){ return std::chrono::duration<double,std::micro>(b-a).count(); }
 struct Buffer { VkBuffer b{}; VkDeviceMemory m{}; };
 struct Timing { double total,record,enqueue,wait,readback,gpu; uint32_t calls; };
+struct Record {
+	uint64_t owner, generation, alias_epoch, state, predicate_epoch, list_epoch, offset;
+	uint32_t stride;
+	bool immutable, draw_id, counted, hazard;
+};
+static bool compatible(const Record& a,const Record& b){
+	return a.immutable && b.immutable && !a.draw_id && !b.draw_id && !a.counted && !b.counted && !a.hazard && !b.hazard
+		&& a.owner==b.owner && a.generation==b.generation && a.alias_epoch==b.alias_epoch && a.state==b.state
+		&& a.predicate_epoch==b.predicate_epoch && a.list_epoch==b.list_epoch && a.stride==b.stride
+		&& a.stride>0 && a.offset<=UINT64_MAX-a.stride && a.offset+a.stride==b.offset;
+}
+static void guard_oracle(){
+	Record a{1,1,1,1,1,1,0,16,true,false,false,false}, b=a; b.offset=16;
+	require(compatible(a,b),"positive adjacency");
+	for(int i=0;i<12;++i){
+		Record x=b;
+		switch(i){
+			case 0: ++x.owner; break; case 1: ++x.generation; break;
+			case 2: ++x.alias_epoch; break; case 3: ++x.state; break;
+			case 4: ++x.predicate_epoch; break; case 5: ++x.list_epoch; break;
+			case 6: ++x.offset; break; case 7: ++x.stride; break;
+			case 8: x.immutable=false; break; case 9: x.draw_id=true; break;
+			case 10: x.counted=true; break; case 11: x.hazard=true; break;
+		}
+		require(!compatible(a,x),"guard failed");
+	}
+	a.offset=UINT64_MAX-7; b.offset=8; require(!compatible(a,b),"overflow guard");
+	std::printf("DR30_DRAW_GUARDS positive=1 negative=13\n");
+}
 struct Fixture {
 	VkInstance instance{};
 	VkPhysicalDevice physical{};
@@ -131,8 +160,8 @@ struct Fixture {
 		for(auto b:{args[0],args[1],indices,predicate,readback}) destroy(b);
 		vkDestroyQueryPool(dev,queries,nullptr); vkDestroyFence(dev,fence,nullptr); vkDestroyCommandPool(dev,pool,nullptr); vkDestroyDevice(dev,nullptr); vkDestroyInstance(instance,nullptr);
 	}
-	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false){
-		require(cap>=1 && cap<=max_batch,"invalid batch");
+	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130){
+		require(cap>=1 && cap<=max_batch && run_length>=1 && run_length<=n,"invalid batch/run length");
 		// guard all shaders observing DrawIndex; unsafe arm is an explicit negative control only
 		uint32_t actual=draw_id && !unsafe_control?1:cap;
 		auto start=Clock::now(); begin(); vkCmdResetQueryPool(cmd,queries,0,2);
@@ -147,8 +176,16 @@ struct Fixture {
 				++calls; first+=count;
 			}
 		};
+		auto emit_runs=[&](uint32_t first,uint32_t end){
+			while(first<end){
+				uint32_t next=std::min(first+run_length,end);
+				// a real state rebind separates synthetic compatible runs
+				vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[draw_id]);
+				emit(first,next); first=next;
+			}
+		};
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,0);
-		if(predicated){ emit(0,98); VkConditionalRenderingBeginInfoEXT p{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT}; p.buffer=predicate.b; begin_conditional(cmd,&p); emit(98,n); end_conditional(cmd); } else emit(0,n);
+		if(predicated){ emit_runs(0,98); VkConditionalRenderingBeginInfoEXT p{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT}; p.buffer=predicate.b; begin_conditional(cmd,&p); emit_runs(98,n); end_conditional(cmd); } else emit_runs(0,n);
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,1); vkCmdEndRenderPass(cmd);
 		VkBufferImageCopy copy{}; copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; copy.imageExtent={width,height,1}; vkCmdCopyImageToBuffer(cmd,image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.b,1,&copy);
 		VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}; b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask=VK_ACCESS_HOST_READ_BIT; b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED; b.buffer=readback.b; b.size=width*height*4; vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&b,0,nullptr);
@@ -163,7 +200,10 @@ struct Fixture {
 			if(memcmp(pixel,expected,4)!=0){ std::fprintf(stderr,"DR29_DRAW_MISMATCH x=%u y=%u indexed=%d predicated=%d cap=%u id=%d got=%u,%u,%u,%u expected=%u,%u,%u,%u\n",x,y,indexed,predicated,cap,draw_id,pixel[0],pixel[1],pixel[2],pixel[3],expected[0],expected[1],expected[2],expected[3]); std::exit(3); }
 			if(pixel[2]!=165) ++changed;
 		}
-		auto blocks=[&](uint32_t c){ return (c+actual-1)/actual; }; require(calls==(predicated?blocks(98)+blocks(32):blocks(n)),"actual draw count");
+		auto blocks=[&](uint32_t c){
+			uint32_t full=c/run_length, tail=c%run_length;
+			return full*((run_length+actual-1)/actual)+(tail+actual-1)/actual;
+		}; require(calls==(predicated?blocks(98)+blocks(32):blocks(n)),"actual draw count");
 		if(unsafe_control){ require(changed>0,"DrawIndex negative control did not activate"); std::printf("DR29_DRAW_ID_NEGATIVE changed_pixels=%u calls=%u\n",changed,calls); }
 		return {us(start,finished),us(start,recorded),submission[0],submission[1],us(done,finished),gpu,calls};
 	}
@@ -171,25 +211,27 @@ struct Fixture {
 static double median(std::vector<double> v){ std::sort(v.begin(),v.end()); return (v[v.size()/2-1]+v[v.size()/2])/2; }
 int main(int argc,char** argv){
 	require(argc>=5,"usage: oracle vs.spv vs_drawid.spv fs.spv block [--amd]"); int block=atoi(argv[4]); require(block>=0 && block<3,"invalid block");
-	Fixture f(argv[1],argv[2],argv[3],argc>5 && strcmp(argv[5],"--amd")==0);
-	for(int i=0;i<2;++i) for(int p=0;p<2;++p){ auto guarded=f.run(i,p,64,true,false); require(guarded.calls==n,"DrawIndex guard"); f.run(i,p,64,true,true); }
+	guard_oracle(); Fixture f(argv[1],argv[2],argv[3],argc>5 && strcmp(argv[5],"--amd")==0);
+	for(int i=0;i<2;++i) for(int p=0;p<2;++p){ auto guarded=f.run(i,p,32,true,false); require(guarded.calls==n,"DrawIndex guard"); f.run(i,p,32,true,true); }
+	bool gate=true;
 	for(int ci=0;ci<4;++ci){
 		int id=(ci+block)%4,indexed=id/2,predicated=id%2;
-		std::array<uint32_t,7> caps={1,2,4,8,16,32,64};
-		for(int j=0;j<7;++j){
-			uint32_t cap=caps[(j+ci+block)%7]; for(int w=0;w<2;++w){ f.run(indexed,predicated,1); f.run(indexed,predicated,cap); }
+		std::array<uint32_t,9> lengths={1,2,3,4,8,16,24,32,64};
+		for(int j=0;j<9;++j){
+			uint32_t length=lengths[(j+ci+block)%9]; for(int w=0;w<2;++w){ f.run(indexed,predicated,1,false,false,length); f.run(indexed,predicated,32,false,false,length); }
 			std::vector<double> total,record,enqueue,wait,gpu;
 			uint32_t calls=0;
-			for(int pair=0;pair<16;++pair){
+			for(int pair=0;pair<24;++pair){
 				Timing a{},b{};
-				if((pair+block)%2){ b=f.run(indexed,predicated,cap); a=f.run(indexed,predicated,1); }
-				else{ a=f.run(indexed,predicated,1); b=f.run(indexed,predicated,cap); }
+				if((pair+block)%2){ b=f.run(indexed,predicated,32,false,false,length); a=f.run(indexed,predicated,1,false,false,length); }
+				else{ a=f.run(indexed,predicated,1,false,false,length); b=f.run(indexed,predicated,32,false,false,length); }
 				calls=b.calls; total.push_back((b.total/a.total-1)*100); record.push_back(b.record-a.record); enqueue.push_back(b.enqueue-a.enqueue); wait.push_back(b.wait-a.wait); gpu.push_back(b.gpu-a.gpu);
-				std::printf("DR29_DRAW_PAIR block=%d case=%d cap=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f readback_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,cap,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.readback,b.readback,a.gpu,b.gpu);
+				std::printf("DR30_DRAW_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
 			}
-			std::printf("DR29_DRAW_EXACT block=%d case=%d cap=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,cap,calls,width*height*36,median(total),median(record),median(enqueue),median(wait),median(gpu));
+			double t=median(total),g=median(gpu); if(length>1) gate &= t<=0 && g<=0;
+			std::printf("DR30_DRAW_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
 		}
 	}
-	std::printf("DR29_DRAW_DIAGNOSTIC block=%d physical_amd=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
+	std::printf("DR30_DRAW_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
 	return 0;
 }
