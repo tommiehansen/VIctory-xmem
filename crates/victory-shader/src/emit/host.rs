@@ -1772,7 +1772,7 @@ impl Host {
                 let cycles=|| -> Result<u64,String> {
                     let mut value=0u64;
                     if QueryThreadCycleTime(thread,&mut value)==0 {
-                        return Err(err(windows::core::Error::from_win32()));
+                        return Err(err(windows::core::Error::from_thread()));
                     }
                     Ok(value)
                 };
