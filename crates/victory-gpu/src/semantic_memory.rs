@@ -679,6 +679,32 @@ impl Registry {
         true
     }
 
+    // Capture every intersection of a multi-Piece title fill before
+    // publishing any generation. The caller holds stable_mapping and
+    // the registry lock; an unreadable later span cannot partially commit.
+    #[cfg(windows)]
+    pub(crate) fn queue_piece_fill_batch(&mut self,span:Span,targets:&[(Version,Span)],
+        mut arena:crate::host::send::EventStaging)->bool{
+        if targets.len()<2 || self.native_cpu_copy_targets(span).as_deref()!=Some(targets){return false;}
+        let Some(bytes)=targets.iter().try_fold(0usize,|sum,(_,range)|sum.checked_add(range.len()))else{return false;};
+        let Some(book)=self.pieces.as_mut()else{return false;};
+        if !book.reserve_fill_batch(bytes,targets.len()){return false;}
+        let mut captured=Vec::new();
+        if captured.try_reserve_exact(targets.len()).is_err(){return false;}
+        for &(old,range) in targets{
+            let Some(source)=arena.capture(range.start(),range.len()).ok().flatten()else{return false;};
+            captured.push((old,range,source));
+        }
+        // Every target and capacity was preflighted in the same lock.
+        for (old,range,source) in captured{
+            let next=Version{generation:self.next(),..old};
+            assert!(self.pieces.as_mut().expect("preflighted book")
+                .queue_fill_captured(old,next,range,source),"preflighted title fill batch");
+            self.allocations.get_mut(&(old.span.start(),old.lifetime)).expect("live fill target").version=next;
+        }
+        true
+    }
+
     #[cfg(windows)]
     pub(crate) fn piece_fill_needs_staging(&self,old:Version,span:Span)->Option<bool>{
         if !self.current(old) || !old.span.contains(span){return None;}
