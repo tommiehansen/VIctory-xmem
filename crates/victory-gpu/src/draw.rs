@@ -1455,21 +1455,23 @@ impl State {
         #[cfg(not(test))]
         let legacy=false;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = if legacy {
+            let depth_uav=crate::resource::depth_and_unordered(record.resource);
+            // Ordinary depth never needs a retained binding snapshot.
+            let texture = if legacy || !depth_uav {
                 crate::resource::host_resource(record.resource)?
             } else {
                 let (owner,twin)=crate::resource::depth_owners(record.resource)?;
                 // SAFETY: identical resource-held lifetime to host_resource;
                 // stable depth owners additionally remain held until settlement.
                 let texture=unsafe {&*std::ptr::from_ref(&owner.texture)};
-                if crate::resource::stable_depth_owner(record.resource,&owner) {
+                if twin.is_some() && crate::resource::stable_depth_owner(record.resource,&owner) {
                     self.depth_bound_owner=Some((list.epoch(),owner,twin));
                 }
                 texture
             };
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            if crate::resource::depth_and_unordered(record.resource) {
+            if depth_uav {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
