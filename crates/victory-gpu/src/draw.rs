@@ -1269,14 +1269,40 @@ fn heap_buffer_pass(
         }
     }
     if indexed.is_none() {
-        for (shadow, from, to) in ranges.ranges() {
-            views += 1;
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let span = spans
-                .entry(key)
-                .or_insert_with(|| (shadow.clone(), *from, *to));
-            span.1 = span.1.min(*from);
-            span.2 = span.2.max(*to);
+        if baseline {
+            for (shadow, from, to) in ranges.ranges() {
+                views += 1;
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+                span.1 = span.1.min(*from);
+                span.2 = span.2.max(*to);
+            }
+        } else {
+            // Consecutive views of the same copy need only one hash lookup.
+            // Keep the first-seen copy order and merge separated runs in the
+            // original map. No persistent cache or change to retained ranges.
+            let mut run: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
+            let mut merge = |shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64| {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let span = spans.entry(key).or_insert_with(|| (shadow.clone(), from, to));
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
+            };
+            for (shadow, from, to) in ranges.ranges() {
+                views += 1;
+                if let Some((prior, low, high)) = &mut run
+                    && std::sync::Arc::ptr_eq(prior, shadow)
+                {
+                    *low = (*low).min(*from);
+                    *high = (*high).max(*to);
+                    continue;
+                }
+                if let Some((prior, low, high)) = run.take() {
+                    merge(prior, low, high);
+                }
+                run = Some((shadow, *from, *to));
+            }
+            if let Some((prior, low, high)) = run { merge(prior, low, high); }
         }
     }
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
