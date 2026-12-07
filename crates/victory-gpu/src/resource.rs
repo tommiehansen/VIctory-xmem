@@ -4109,7 +4109,7 @@ fn reap_dead_targets() {
                         })
                         && t.through
                             .as_ref()
-                            .is_none_or(|b| crate::host::references(b) == 1);
+                            .is_none_or(|b| crate::host::references(&b.buffer) == 1);
                     if !twin_sole {
                         continue;
                     }
