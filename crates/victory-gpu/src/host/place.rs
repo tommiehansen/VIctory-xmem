@@ -232,8 +232,7 @@ impl HostList {
         let (Some(dst_end), Some(src_end)) = (dst.checked_add(len), src.checked_add(len)) else { return false; };
         if dst < src_end && src < dst_end { return false; }
         if !crate::um::placeable(dst, len) || !crate::um::placeable(src, len) { return false; }
-        let Some(to) = crate::shadow::peek(dst, len).filter(|s| s.in_place()) else { return false; };
-        let Some(from) = crate::shadow::peek(src, len).filter(|s| s.in_place()) else { return false; };
+        let Some((to, from)) = crate::shadow::peek_placed_copy_pair(dst, src, len) else { return false; };
         if from.source() == to.source() || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
             || from.left(src) < len || to.left(dst) < len { return false; }
         let Some(host) = host() else { return false; };
@@ -242,8 +241,13 @@ impl HostList {
         // All refusals occur before recording or binder maintenance.
         before();
         // Refresh retains the actual placed owners through retirement.
-        from.refresh(self, src, len);
-        to.refresh(self, dst, len);
+        {
+            // Both complete ranges were proved above. Preserve the refresh
+            // order and owners under a single deferred-state acquisition.
+            let mut deferred = self.deferred();
+            deferred.refresh(&from, src as usize, len as usize);
+            deferred.refresh(&to, dst as usize, len as usize);
+        }
         // refresh() retains both placed Shadow owners (and their heap and
         // buffer COM objects) until reset, so no duplicate COM pair is needed.
         record_native_copy_commands(host,self,&to.buffer,to_at,&from.buffer,from_at,len);

@@ -1616,6 +1616,24 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     card_reads(found, address, len)
 }
 
+// Resolve the two copy operands against one registry snapshot, keeping
+// the ordinary peek selection and lazy visibility operations.
+pub(crate) fn peek_placed_copy_pair(dst: u64, src: u64, len: u64) -> Option<(Arc<Shadow>, Arc<Shadow>)> {
+    let dst_end = dst.checked_add(len.max(1))?;
+    let src_end = src.checked_add(len.max(1))?;
+    let (to, from) = {
+        let map = buffers_read();
+        let find = |address, end| map.range(..=(address, usize::MAX))
+            .rev().take(64).find(|(_, e)| e.end >= end)
+            .and_then(|(_, e)| e.shadow.clone())
+            .filter(|s| s.in_place());
+        (find(dst, dst_end)?, find(src, src_end))
+    };
+    let to = card_reads(Some(to), dst, len)?;
+    let from = card_reads(from, src, len)?;
+    Some((to, from))
+}
+
 fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = found(address, len) {
         return Some(shadow);

@@ -4493,7 +4493,10 @@ impl State {
                 list.twins_written();
             }){
                 #[cfg(test)]
-                DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);
+                {
+                    DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);
+                    DR45_EARLY_COPY_ACTIVATIONS.set(DR45_EARLY_COPY_ACTIVATIONS.get()+1);
+                }
                 self.copied();
                 self.buffers_written();
                 DISPATCHED.fetch_add(1,Ordering::Relaxed);
@@ -6665,6 +6668,7 @@ fn builder_burst(nanos: u64) {
 #[cfg(test)]
 thread_local! {
     static DR36_NATIVE_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR45_EARLY_COPY_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static DR43_FORCE_TRANSFER_FALLBACK:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 
@@ -6765,4 +6769,50 @@ fn dr36_native_copy_guest_activation() {
         println!("DR36_GUEST_COPY_EXACT groups={groups} native={}",groups==256);
     }
     crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+}
+
+#[test]
+fn dr45_native_copy_same_list_fallback() {
+    let _turn = crate::indirect::tests::warp_turn();
+    let host = crate::host::host().expect("WARP host");
+    let p = crate::pipeline::dr36_native_copy_guest_pipeline();
+    let heap = crate::records::canon().heap();
+    let src = crate::shadow::dr36_placed_fixture(65536 + 256);
+    let dst = crate::shadow::dr36_placed_fixture(2 * 65536 + 512);
+    let words = (2 * 65536 + 512) / 4;
+    unsafe {
+        for (i, v) in std::slice::from_raw_parts_mut(src.data.cast::<u32>(), 16448).iter_mut().enumerate() {
+            *v = (i as u32).wrapping_mul(2654435761);
+        }
+        std::slice::from_raw_parts_mut(dst.data.cast::<u32>(), words).fill(0x5a5a5a5a);
+    }
+    let list = host.new_list().unwrap();
+    let mut state = State::default();
+    state.set_pipeline(p);
+    state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+    state.set_view(true, 0, src.address + 64);
+    let before = DR36_NATIVE_ACTIVATIONS.get();
+    let early = DR45_EARLY_COPY_ACTIVATIONS.get();
+    // Alternate native and translated work without resetting the host binding caches.
+    for (offset, groups) in [(128u64, 256u32), (65664, 1), (65920, 256)] {
+        state.set_view(true, 1, dst.address + offset);
+        state.dispatch_now(&list, groups, 1, 1, 0);
+    }
+    assert_eq!(DR36_NATIVE_ACTIVATIONS.get() - before, 2);
+    assert_eq!(DR45_EARLY_COPY_ACTIVATIONS.get() - early, 2);
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        let input = std::slice::from_raw_parts(src.data.cast::<u32>(), 16448);
+        let output = std::slice::from_raw_parts(dst.data.cast::<u32>(), words);
+        let mut expected = vec![0x5a5a5a5a; words];
+        for (offset, n) in [(32usize, 16384usize), (16416, 64), (16480, 16384)] {
+            expected[offset..offset+n].copy_from_slice(&input[16..16+n]);
+        }
+        assert_eq!(output, expected.as_slice());
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    list.reset();
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+    println!("DR45_COPY_SAME_LIST_EXACT early=2 fallback=1");
 }
