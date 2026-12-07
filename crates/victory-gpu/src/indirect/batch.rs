@@ -462,3 +462,46 @@ pub(crate) fn line(frames: f64) {
         );
     }
 }
+
+#[cfg(test)]
+mod dr33_tests {
+    use super::*;
+    #[test]
+    fn dr33_run_table_matches_singletons() {
+        for kind in [0u32, 1] {
+            let stride = words(kind).unwrap()*4;
+            for count in [8u32, 9, 16, 24, 31, 32] {
+                let mut a = vec![0xfeedfaceu32; TABLE as usize / 4];
+                let mut b = a.clone();
+                let mut original = unsafe { Table::new(a.as_mut_ptr().cast(), 4096, [7, 9, 0, 0]) };
+                let mut run = unsafe { Table::new(b.as_mut_ptr().cast(), 4096, [7, 9, 0, 0]) };
+                for table in [&mut original, &mut run] {
+                    assert_eq!(table.place(9, 0, kind), Some(4096));
+                }
+                for i in 0..count {
+                    assert_eq!(original.place(7, 64+u64::from(i*stride), kind), Some(4096+u64::from((i+1)*SLOT)));
+                }
+                assert_eq!(run.place_run(7,64,kind,stride,count),Some(4096+u64::from(SLOT)));
+                assert_eq!(a,b,"same clamp jobs, budget order and counters");
+                // Duplicate keys, partial fit and bad ranges must be rejected transactionally.
+                let before=b.clone();
+                for (id,off,k,s,n) in [
+                    (7,64,kind,stride,count),(8,64,kind,stride,count),
+                    (7,65,kind,stride,count),(7,u64::from(u32::MAX)-3,kind,stride,count),
+                    (7,4096,kind,stride,7),(7,4096,kind,stride,33),
+                    (7,4096,kind,stride+4,count),(7,4096,2,12,count)] {
+                    assert_eq!(run.place_run(id,off,k,s,n),None);
+                    assert_eq!(b,before);
+                }
+                for i in (count+1)..(JOBS-4) {
+                    let off=8192+u64::from(i*stride);
+                    assert!(run.place(7,off,kind).is_some());
+                }
+                let before=b.clone();
+                assert_eq!(run.place_run(7,16384,kind,stride,8),None);
+                assert_eq!(b,before);
+            }
+        }
+        println!("DR33_CLAMP_TABLE_EXACT cases=12");
+    }
+}
