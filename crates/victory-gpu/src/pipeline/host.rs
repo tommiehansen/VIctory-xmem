@@ -1798,6 +1798,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                     host.execute(&[&write]);
                 }
                 crate::draw::DR24_TWIN_LEGACY.set(legacy);
+                crate::host::DR38_LAYOUT_LEGACY.set(legacy);
                 let before=count_copies();
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
@@ -1904,6 +1905,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                     }
                 }
                 crate::draw::DR24_TWIN_LEGACY.set(false);
+                crate::host::DR38_LAYOUT_LEGACY.set(false);
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {

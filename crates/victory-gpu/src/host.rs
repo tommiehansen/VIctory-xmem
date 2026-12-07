@@ -1999,24 +1999,21 @@ fn record_twin_copy(
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
-    }
+    // The twin and this buffer are created for this exact immutable depth
+    // description. No host lookup, allocation or layout query at submission.
+    let rows = &twin.stencil_rows;
+    #[cfg(test)]
+    let old_rows = if DR38_LAYOUT_LEGACY.get() || option_env!("VICTORY_DR35_COMPILE_ARM")==Some("baseline") {
+        let Some(host) = host() else { return };
+        let of = unsafe { depth.GetDesc() };
+        let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+        let mut old = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
+        unsafe { host.device.GetCopyableFootprints(&of,planes,planes,0,Some(old.as_mut_ptr()),None,None,None); }
+        Some(old)
+    } else {None};
+    #[cfg(test)]
+    let rows = old_rows.as_deref().unwrap_or(rows.as_ref());
+    let planes = rows.len() as u32;
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -10483,4 +10480,9 @@ fn long_frame() {
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DR38_LAYOUT_LEGACY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
