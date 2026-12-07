@@ -2,7 +2,7 @@ name: HWRT unused layout qualification
 on:
   push:
     branches:
-      - hwrt/refit-skip-unused-layout
+      - hwrt/refit-compact-title-key
 jobs:
   windows:
     runs-on: windows-latest
@@ -11,3 +11,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
       - run: cargo test --locked --release -p victory-gpu --lib nonupdatable_build_layout_exact_and_paired -- --nocapture --test-threads=1
+      - run: cargo test --locked --release -p victory-gpu --lib compact_title_key_matches_legacy_and_paired -- --nocapture --test-threads=1
