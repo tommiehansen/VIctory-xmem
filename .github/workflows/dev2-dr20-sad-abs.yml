@@ -1,7 +1,7 @@
-name: Dev2 DR20 canonical SAD exact and AMD ISA
+name: Dev2 DR21 SAD opposing deltas exact and AMD ISA
 on:
   push:
-    branches: ['dev2/dr20-sad-abs-20261207']
+    branches: ['dev2/dr21-sad-max-delta-20261207']
   workflow_dispatch:
 permissions:
   contents: read
