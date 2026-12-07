@@ -954,8 +954,6 @@ fn dr15_submission_replay_exact() {
         let _=crate::shadow::card_stats();
         for v in &send::STATS {v.store(0,Ordering::Relaxed);}
         send::STAGED_BYTES.store(0,Ordering::Relaxed);
-        send::INLINE_EVENT_BYTES.store(0,Ordering::Relaxed);
-        send::PACKED_EVENT_BYTES.store(0,Ordering::Relaxed);
         super::SUBMISSION_US[0].store(0,Ordering::Relaxed);
         super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
         super::DR15_EMPTY_PREP_SKIPPED.store(0,Ordering::Relaxed);
@@ -1047,13 +1045,8 @@ fn dr15_submission_replay_exact() {
             assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
         }
         if semantic {
-            // Preserve event-time immutable capture and actual GPU-source
-            // activation separately. Only the exact small values may use
-            // packed CPU records; initial/dense bytes remain mapped.
-            let inline_bytes=if kind==1 || kind==3{announce_calls*64}else{0};
-            assert_eq!(send::INLINE_EVENT_BYTES.swap(0,Ordering::Relaxed),inline_bytes);
-            assert_eq!(send::PACKED_EVENT_BYTES.swap(0,Ordering::Relaxed),inline_bytes);
-            assert_eq!(send::STAGED_BYTES.swap(0,Ordering::Relaxed),bytes-inline_bytes);
+            assert_eq!(send::STAGED_BYTES.swap(0,Ordering::Relaxed),bytes,
+                "initial fill and every announced byte in this bounded replay must use event-time upload memory");
             assert_eq!(send::DIRECT_CAPTURE_BYTES.swap(0,Ordering::Relaxed),bytes,
                 "readable mapped event payloads must avoid kernel copies");
         }
@@ -1076,11 +1069,11 @@ fn dr15_submission_replay_exact() {
         list.reset();
     }
     // Untimed actual production capture, after every original replay
-    // sample. Three immutable small announcements resolve to one native
-    // copy, even if the title overwrites its memory after announcing.
+    // sample. Three immutable small announcements retain only final
+    // destination bytes, even if title memory changes after announcing.
     if semantic && mib==1{
-        let before_inline=send::INLINE_EVENT_BYTES.load(Ordering::Relaxed);
-        let before_packed=send::PACKED_EVENT_BYTES.load(Ordering::Relaxed);
+        let before_direct=send::DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed);
+        let before_staged=send::STAGED_BYTES.load(Ordering::Relaxed);
         let _=crate::shadow::card_stats();
         for (from,to,value) in [(256usize,320usize,0x81u8),(320,384,0x82),(272,336,0x83)]{
             unsafe{std::ptr::write_bytes((base+from) as *mut u8,value,to-from);}
@@ -1093,15 +1086,15 @@ fn dr15_submission_replay_exact() {
         unsafe{packed.list.CopyBufferRegion(&back,0,&shadow.buffer,0,n as u64);}
         packed.close();host.execute(&[&packed]);
         let [uploaded,runs,_,_]=crate::shadow::card_stats();
-        assert_eq!((uploaded,runs),(128,1),"one packed final range, not three announcements");
-        assert_eq!(send::INLINE_EVENT_BYTES.load(Ordering::Relaxed)-before_inline,192);
-        assert_eq!(send::PACKED_EVENT_BYTES.load(Ordering::Relaxed)-before_packed,128);
+        assert_eq!((uploaded,runs),(128,3),"disjoint final staged ranges, no obsolete bytes");
+        assert_eq!(send::DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed)-before_direct,192);
+        assert_eq!(send::STAGED_BYTES.load(Ordering::Relaxed)-before_staged,128);
         unsafe{
             let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
             assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),n),expected.as_slice());
             back.Unmap(0,None);
         }
-        println!("DR15_INLINE_OVERLAY_EXACT captured=192 packed=128 regions=1");
+        println!("DR15_STAGED_OVERLAY_EXACT captured=192 uploaded=128 regions=3");
     }
     for (frame,kind,upload,consumer,gap,wait,[pre_queue,body_queue,signal]) in gpu_trace {
         println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait} pre_queue_cpu_ns={pre_queue} body_queue_cpu_ns={body_queue} signal_cpu_ns={signal} separate={}",u8::from(separate));
