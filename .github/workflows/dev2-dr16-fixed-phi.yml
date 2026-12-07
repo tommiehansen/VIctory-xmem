@@ -24,11 +24,12 @@ jobs:
       - name: Same input paired descriptor phi
         shell: bash
         env:
-          VICTORY_PHI_EXPORT: phi
+          VICTORY_PHI_EXPORT: ${{ github.workspace }}/phi
         run: |
           set -o pipefail
           cargo test --locked -p victory-shader --lib computed_fixed_table_phi_paired_exact -- --nocapture --test-threads=1 | tee paired.log
           grep -q 'DR16_COMPUTED_PHI_EXACT lanes=32 handles=1->0' paired.log
+          test "$(find phi -name '*.dxil' | wc -l)" = 2
       - uses: actions/upload-artifact@v4
         if: always()
         with:
