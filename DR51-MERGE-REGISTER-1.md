@@ -13,7 +13,7 @@ All author-owned open upstream PRs, base `a174cc1428e91980f7753230343dc8c157fcdc
 |351|Ready|C|other|c3c3f663743d0f71e29bad1c478f78ac86a3cb43|
 |352|Ready|C|other|8dfee4322d34abd25b89ccbdd56e68b80a900dc3|
 |356|Draft|C|other|283362df6df59432f650da185e20d779d1be8b97|
-|381|Ready|C|other|2acc8591fbe7bbd5be4d278fef55aaceaef997ab|
+|381|Ready|M|other|628694f5f22b78aa0cdebb4342be27452703c955|
 |402|Draft|C|shader|e4391d3a3c2238e6c074910755b58f537f2eec22|
 |408|Draft|C|texture-memory|fd5767fbe8951517566311563c73815bba63a7c3|
 |429|Ready|C|HWRT|8afe8afa07f1965c52bfe3fef7e5b9a91442a120|
@@ -23,7 +23,7 @@ All author-owned open upstream PRs, base `a174cc1428e91980f7753230343dc8c157fcdc
 |568|Ready|C|other|53e7ddcad63790036ff190fdc6dfe2f7c273b6d3|
 |574|Draft|C|Dev|e622fd4b02dfea9e86b87dd5eca1868b0777da36|
 |579|Ready|C|other|19c66a600cb95147ecf9f718705e8c0a6adcb638|
-|580|Ready|C|other|e35ac10e4f886f4ac8a616302357727c8d96a0a7|
+|580|Ready|M|other|de8eeb5ef7083d6d7dad57755ef435456f927f51|
 |581|Ready|C|other|3aebe86a6d004b667d0a92ba2c5e505424a2ebf1|
 |582|Ready|C|other|07ce1a9ebad83012fa882c5e6fb5070b5dd1496d|
 |584|Draft|C|shader|8103eb819b46406db45dbf31678e9848da3b7635|
@@ -42,7 +42,7 @@ All author-owned open upstream PRs, base `a174cc1428e91980f7753230343dc8c157fcdc
 |630|Draft|C|Lead-review-memory|9f1d386c5c2e73b8021cacdf3261f1b2424b14a8|
 |633|Ready|C|HWRT|3420c344bb918a9fcd0411b4e1e047f5d10d1cac|
 |634|Ready|C|HWRT|6f66a7fcae4bd74585477a00cc7ab700a90e6971|
-|645|Ready|C|other|29a9c75f9d57397d43852fec1aecf39c75c71e6a|
+|645|Ready|M|other|8f757814dd7c28bf3f1f8ce202d6493a74006544|
 |646|Ready|C|shader|60c334c8371cb1c86ead7f93e102dee4fc4b77d5|
 |647|Ready|C|shader|ef0dd14ba96acd360f07a04ee57be4beda12ad93|
 |648|Draft|C|shader|25d0a843488ac92f368a63801d7bd944f748c94c|
