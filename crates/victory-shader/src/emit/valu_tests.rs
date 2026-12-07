@@ -2958,9 +2958,12 @@ fn dr21_cbv_rows_exact() {
         lower::TEST_CBV_ROW_REUSE.set(fast);
         for (case,&(count,offset,mode)) in DR21_CBV_CASES.iter().enumerate() {
             lower::TEST_CBV_ROW_HITS.set(0);
+            lower::TEST_CBV_ROW_SOURCE_HITS.set(0);
             let shader=dr21_cbv_rows_shader(case);
             let expected_hits=if fast && mode==0 { count-((offset+4*(count-1))/16+1) } else {0};
             assert_eq!(lower::TEST_CBV_ROW_HITS.get(),expected_hits,"row activation case={case}");
+            let sources = if fast && mode==0 { count-expected_hits } else { 0 };
+            assert_eq!(lower::TEST_CBV_ROW_SOURCE_HITS.get(),sources,"independent source activation case={case}");
             let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
             for input in (0..16u32).chain([0x10000000,0x10000001]) {
                 let value=if mode==1 {(input&15)*4} else {input};
