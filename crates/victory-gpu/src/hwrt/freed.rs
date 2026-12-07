@@ -463,7 +463,14 @@ impl<K: AddressKey, V> Partitions<K, V> {
         let mut keys = Vec::new();
         let spans = Spans::One((lo, hi));
         for slot in shards_in(direct_mask(self.base, &spans)) {
-            keys.extend(self.direct[slot].keys().copied().filter(inside));
+            let first = self.base.saturating_add((slot as u64) << BLOCK_SHIFT);
+            let last = first | ((1 << BLOCK_SHIFT) - 1);
+            // a complete direct shard needs no per-key range checks
+            if lo <= first && last < hi {
+                keys.extend(self.direct[slot].keys().copied());
+            } else {
+                keys.extend(self.direct[slot].keys().copied().filter(inside));
+            }
         }
         let first = lo >> BAND_SHIFT;
         let last = (hi - 1) >> BAND_SHIFT;
@@ -841,6 +848,53 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_shard_keys_exact_and_paired() {
+        use std::{hint::black_box, time::Instant};
+        let block = 1u64 << BLOCK_SHIFT;
+        let mut parts = Partitions::<u64, u64>::new(1);
+        let base = parts.base;
+        for i in 0..65536u64 {
+            let addr = base + (i % 8) * block + (i / 8) * 256;
+            parts.insert(addr, addr);
+        }
+        let original = |(lo, hi): Span| {
+            let mut keys = Vec::new();
+            for slot in shards_in(direct_mask(base, &Spans::One((lo, hi)))) {
+                keys.extend(parts.direct[slot].keys().copied().filter(|k| lo <= *k && *k < hi));
+            }
+            keys
+        };
+        for (scenario, span) in [
+            ("partial_two", (base + 256, base + block + 4096)),
+            ("full_four", (base, base + 4 * block)),
+            ("mixed", (base + 256, base + 7 * block + 4096)),
+            ("full_eight", (base, base + 8 * block)),
+        ] {
+            assert_eq!(parts.keys_in(span), original(span));
+            for b in 0..8 {
+                for new in if b % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                    let start = Instant::now();
+                    for _ in 0..32 {
+                        let span = black_box(span);
+                        black_box(if new { parts.keys_in(span) } else { original(span) });
+                    }
+                    println!("full_shard_keys,{scenario},{b},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+        // overflow and the final addressable band use the same membership rules
+        let mut all = AddressMap::new(true);
+        for i in 0..2048u64 { all.insert(base + i * 256, i); }
+        for k in [base + block, base + 33 * block, u64::MAX - 1, u64::MAX] { all.insert(k, k); }
+        for span in [(base, base + 40 * block), (base + block - 1, base + 34 * block), (u64::MAX-4096,u64::MAX)] {
+            let mut expected:Vec<_> = all.iter().filter_map(|(&k,_)| (span.0<=k && k<span.1).then_some(k)).collect();
+            let mut actual = all.keys_in(span);
+            expected.sort_unstable(); actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn hot_index_paths_match_flat_after_churn_and_eviction() {
