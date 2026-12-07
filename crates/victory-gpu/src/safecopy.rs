@@ -126,30 +126,39 @@ std::arch::global_asm!(
     ".globl victory_event_sparse_failed",
     "victory_event_sparse:",
     "xor r10d, r10d",
-    "xor r11d, r11d",
-    "vmovq xmm5, r9",
+    // Keep the 1..16 page count in the high half of r11; its low
+    // half is the page index (BTS uses only its low six bits).
+    "shl r9, 32",
+    "mov r11, r9",
     ".Ldr15_spage:",
     "btr r10, 34",
-    "mov eax, 64",
+    "mov eax, 32",
     ".Ldr15_scan:",
     "victory_event_sparse_at:",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
-    "vpxor ymm2, ymm0, ymmword ptr [r8]",
-    "vpxor ymm3, ymm1, ymmword ptr [r8 + 32]",
-    "vpor ymm2, ymm2, ymm3",
-    "vptest ymm2, ymm2",
+    // Retain all four live vectors; only one branch per 128 bytes.
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vpxor ymm4, ymm0, ymmword ptr [r8]",
+    "vpxor ymm5, ymm1, ymmword ptr [r8 + 32]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm2, ymmword ptr [r8 + 64]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm3, ymmword ptr [r8 + 96]",
+    "vpor ymm4, ymm4, ymm5",
+    "vptest ymm4, ymm4",
     "jnz .Ldr15_changed",
-    "add rcx, 64",
-    "add rdx, 64",
-    "add r8, 64",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r8, 128",
     "dec eax",
     "jnz .Ldr15_scan",
     "jmp .Ldr15_next",
     ".Ldr15_changed:",
     "bts r10, r11",
     // Bits 32/33/34 are internal late-mismatch/full-loop hints.
-    "cmp eax, 32",
+    "cmp eax, 16",
     "ja .Ldr15_early",
     "bt r10, 32",
     "jnc .Ldr15_firstlate",
@@ -159,26 +168,30 @@ std::arch::global_asm!(
     "bts r10, 34",
     ".Ldr15_early:",
     "mov r9d, eax",
-    "sub r9d, 64",
-    "shl r9d, 6",
+    "sub r9d, 32",
+    "shl r9d, 7",
     "movsxd r9, r9d",
     "test r9, r9",
     "jz .Ldr15_store",
     ".Ldr15_prefix:",
-    "vmovdqu ymm2, ymmword ptr [r8 + r9]",
-    "vmovdqu ymm3, ymmword ptr [r8 + r9 + 32]",
-    "vmovdqu ymmword ptr [rcx + r9], ymm2",
-    "vmovdqu ymmword ptr [rcx + r9 + 32], ymm3",
+    "vmovdqu ymm4, ymmword ptr [r8 + r9]",
+    "vmovdqu ymm5, ymmword ptr [r8 + r9 + 32]",
+    "vmovdqu ymmword ptr [rcx + r9], ymm4",
+    "vmovdqu ymmword ptr [rcx + r9 + 32], ymm5",
     "add r9, 64",
     "jnz .Ldr15_prefix",
     ".Ldr15_store:",
     "vmovdqu ymmword ptr [rcx], ymm0",
     "vmovdqu ymmword ptr [rcx + 32], ymm1",
-    "add rcx, 64",
-    "add rdx, 64",
-    "add r8, 64",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r8, 128",
     "dec eax",
     "jz .Ldr15_next",
+    // The existing tail loop counts 64-byte pairs.
+    "shl eax, 1",
     ".Ldr15_tail:",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
@@ -191,8 +204,9 @@ std::arch::global_asm!(
     "jnz .Ldr15_tail",
     ".Ldr15_next:",
     "inc r11",
-    "vmovq r9, xmm5",
-    "cmp r11, r9",
+    "mov r9, r11",
+    "shr r9, 32",
+    "cmp r11d, r9d",
     "jae .Ldr15_done",
     "bt r10, 33",
     "jc .Ldr15_fullpage",
@@ -848,6 +862,26 @@ mod tests {
         }
         assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
         assert_eq!(out,old);
+    }
+
+    #[test]
+    fn dr15_sparse_quad_scan_exact_every_vector_boundary(){
+        if !std::is_x86_feature_detected!("avx2"){return;}
+        assert!(on());
+        let src=Pages::new(19*4096);
+        let old=vec![0x31u8;src.1];
+        let mut sparse=vec![0xAAu8;src.1];
+        for at in [0usize,31,32,63,64,95,96,127,128,191,2047,2048,4031,4032,4095]{
+            unsafe{src.0.write_bytes(0x31,src.1);}
+            sparse.fill(0xAA);
+            let page=17usize;
+            unsafe{src.0.add(page*4096+at).write(0x92);}
+            assert_eq!(compare_event_sparse(&mut sparse,src.0 as usize,&old),Some(vec![0,2]));
+            let mut expected=vec![0x31u8;4096];
+            expected[at]=0x92;
+            assert_eq!(&sparse[page*4096..(page+1)*4096],expected.as_slice());
+            assert!(sparse[..page*4096].iter().all(|&b|b==0xAA));
+        }
     }
 
     #[test]
