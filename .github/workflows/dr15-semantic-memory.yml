@@ -193,6 +193,8 @@ jobs:
       - run: rustup show
       - name: Warmed native replay ABBA and BAAB (optimized diagnostics build)
         shell: pwsh
+        env:
+          DR15_REPLAY_FRAMES: '1024'
         run: |
           $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic')
           for ($i=0; $i -lt $blocks.Length; $i++) {
@@ -200,7 +202,7 @@ jobs:
             $log = "dr15-replay-$i.log"
             cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=256 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
             if (@(Select-String -Path $log -Pattern 'DR15_REPLAY mode=.* exact=1').Count -ne 4) { exit 1 }
           }
       - name: Assess paired replay regression evidence

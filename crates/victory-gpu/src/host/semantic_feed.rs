@@ -670,7 +670,11 @@ fn dr15_submission_replay_exact() {
     let stride=n/16;
     let dense=(2*stride).min(1<<20);
     const WARM:usize=16;
-    let frames=if mib==1 {256}else{32};
+    let frames=if let Some(value)=std::env::var_os("DR15_REPLAY_FRAMES") {
+        assert_eq!(mib,1);
+        assert!(value=="1024");
+        1024
+    }else if mib==1 {256}else{32};
     const MEM_WRITE_WATCH:u32=0x20_0000;
     let base=unsafe {VirtualAlloc(std::ptr::null(),n,MEM_COMMIT|MEM_RESERVE|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
     assert_ne!(base,0);

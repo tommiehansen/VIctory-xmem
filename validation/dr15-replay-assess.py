@@ -11,6 +11,8 @@ import unittest
 ORDER = ("baseline", "semantic", "semantic", "baseline",
          "semantic", "baseline", "baseline", "semantic")
 SCENARIOS = ("clean", "sparse", "dense", "burst")
+PRIMARY_FRAMES = 1024
+WARM = 16
 FIELDS = ("wall_ns", "prep_us", "announce_ns", "gpu_interval_us", "pack_us")
 COUNTS = ("logical_bytes", "ranges", "raw_bytes", "raw_runs", "scatter_words")
 ANNOUNCE_COUNTS = (0, 1, 1, 16)
@@ -41,7 +43,7 @@ def load_block(path, mode):
 	for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
 		if "DR15_REPLAY_EXACT mode=" in line:
 			fields = dict(re.findall(r"(\w+)=([\w.]+)", line))
-			if fields != {"mode": mode, "frames": "256", "warmup": "16", "bytes": "1048576"}:
+			if fields != {"mode": mode, "frames": str(PRIMARY_FRAMES), "warmup": str(WARM), "bytes": "1048576"}:
 				raise ValueError(f"{path}: invalid exact marker")
 			exact += 1
 			continue
@@ -59,7 +61,7 @@ def load_block(path, mode):
 			raise ValueError(f"{path}: unexpected sample: {line}")
 		kind = int(fields["scenario"])
 		frame = int(fields["frame"])
-		if kind not in range(4) or frame not in range(16, 272) or frame % 4 != kind or frame in seen:
+		if kind not in range(4) or frame not in range(WARM, WARM + PRIMARY_FRAMES) or frame % 4 != kind or frame in seen:
 			raise ValueError(f"{path}: invalid/duplicate frame {frame}")
 		seen.add(frame)
 		row = {k: int(fields[k]) for k in FIELDS + RAW_FIELDS}
@@ -68,7 +70,7 @@ def load_block(path, mode):
 		if row["raw_announce_ns"] < 0 or row["announce_ns"] != (row["raw_announce_ns"] if row["announce_calls"] else 0):
 			raise ValueError(f"{path}: inconsistent actual/raw announcement time for frame {frame}")
 		groups[SCENARIOS[kind]].append(row)
-	if exact != 1 or len(summaries) != 4 or len(seen) != 256 or any(len(rows) != 64 for rows in groups.values()):
+	if exact != 1 or len(summaries) != 4 or len(seen) != PRIMARY_FRAMES or any(len(rows) != PRIMARY_FRAMES // 4 for rows in groups.values()):
 		raise ValueError(f"{path}: incomplete correctness evidence: {len(seen)} frames, {exact} exact markers")
 	for kind, rows in groups.items():
 		summary = summaries[kind]
@@ -103,7 +105,7 @@ def assess(blocks, name):
 
 def report(blocks):
 	lines = ["## DR XV native replay regression assessment",
-	         "256 measured frames per mode/scenario, eight isolated ABBA/BAAB blocks.",
+	         f"{PRIMARY_FRAMES} measured frames per mode/scenario, eight isolated ABBA/BAAB blocks.",
 	         "Wall includes WARP completion wait; it is not game FPS or GPU timestamp.",
 	         "",
 	         "| Scenario | Metric | Baseline | Candidate | Absolute | Change | Assessment |",
@@ -157,23 +159,24 @@ class TestAssessment(unittest.TestCase):
 
 	def test_complete_frame_evidence_and_native_counts(self):
 		lines = []
-		for i in range(16, 272):
+		for i in range(WARM, WARM + PRIMARY_FRAMES):
 			count = ANNOUNCE_COUNTS[i % 4]
 			row = {k: 1 for k in FIELDS}
 			row.update(announce_ns=int(count != 0), raw_announce_ns=1, announce_calls=count)
 			lines.append(f"DR15_SAMPLE mode=baseline scenario={i%4} frame={i} " + " ".join(f"{k}={v}" for k, v in row.items()))
 		for i, kind in enumerate(SCENARIOS):
 			count = ANNOUNCE_COUNTS[i]
-			row = {k: 64 for k in FIELDS}
-			row.update(announce_ns=64 * int(count != 0), raw_announce_ns=64, announce_calls=64 * count)
-			lines.append(f"DR15_REPLAY mode=baseline scenario={kind} frames=64 exact=1 " +
+			frames = PRIMARY_FRAMES // 4
+			row = {k: frames for k in FIELDS}
+			row.update(announce_ns=frames * int(count != 0), raw_announce_ns=frames, announce_calls=frames * count)
+			lines.append(f"DR15_REPLAY mode=baseline scenario={kind} frames={frames} exact=1 " +
 			             " ".join(f"{k}={v}" for k, v in row.items()) + " " +
 			             " ".join(f"{k}=0" for k in COUNTS))
-		lines.append("DR15_REPLAY_EXACT mode=baseline frames=256 warmup=16 bytes=1048576")
+		lines.append(f"DR15_REPLAY_EXACT mode=baseline frames={PRIMARY_FRAMES} warmup={WARM} bytes=1048576")
 		with tempfile.TemporaryDirectory() as tmp:
 			path = pathlib.Path(tmp) / "block.log"
 			path.write_text("\n".join(lines), encoding="utf-8")
-			self.assertEqual(sum(map(len, load_block(path, "baseline").values())), 256)
+			self.assertEqual(sum(map(len, load_block(path, "baseline").values())), PRIMARY_FRAMES)
 			# Reject both a fabricated zero for actual work and an omitted
 			# or misclassified clean producer. Raw timing is always retained.
 			for index, before, after in ((1, "announce_ns=1", "announce_ns=0"),
