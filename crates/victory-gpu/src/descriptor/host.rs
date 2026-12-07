@@ -5689,6 +5689,50 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[cfg(feature="diagnostics")]
+    #[test]
+    #[ignore="requires WARP and isolated process"]
+    fn dr15_native_padded_cbv_warp_exact(){
+        use crate::semantic_observer as pieces;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=host().expect("WARP");
+        pieces::hooked();
+        assert!(unsafe{pieces::open_pieces(1<<36,1)});
+        // Guard bytes following the title's logical extent must never be
+        // read by staging, even though the D3D12 CBV rounds to 512.
+        let mut system=vec![0xb9u8;512];
+        system[..272].fill(0x71);
+        let address=unsafe{pieces::test_allocate_piece(1,&system[..272])}.unwrap();
+        let other=vec![0xce;256];
+        let neighbour=unsafe{pieces::test_allocate_piece(2,&other)}.unwrap();
+        let heap=HostHeap::new(false,2).expect("CBV and raw twin heap");
+        let Some(Some(SlotResource::Piece(view)))=make_descriptor(
+            &View::Constant(address,272),heap.cpu(0),Some(heap.cpu(1)),false)
+            else{panic!("native padded CBV descriptor")};
+        assert_eq!(view.cbv_capacity,512);
+        assert!(pieces::piece_view(address,273).is_none());
+        assert!(make_descriptor(&View::Constant(address,273),heap.cpu(0),Some(heap.cpu(1)),false).is_none());
+        let next=pieces::piece_view(neighbour,256).unwrap();
+        let list=host.new_list().unwrap();
+        let back=host.read_back_buffer(768).unwrap();
+        view.binding.retain(&list);next.binding.retain(&list);list.keep(&back);
+        unsafe{
+            list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset,512);
+            list.list.CopyBufferRegion(&back,512,next.binding.buffer(),next.offset,256);
+        }
+        list.close();host.execute(&[&list]);
+        unsafe{
+            let mut mapped=std::ptr::null_mut();back.Map(0,None,Some(&mut mapped)).unwrap();
+            let bytes=std::slice::from_raw_parts(mapped.cast::<u8>(),768);
+            assert_eq!(&bytes[..272],&[0x71;272]);
+            assert_eq!(&bytes[272..512],&[0;240]);
+            assert_eq!(&bytes[512..],&[0xce;256]);
+            back.Unmap(0,None);
+        }
+        assert!(system[272..].iter().all(|&b|b==0xb9));
+        println!("DR15_NATIVE_PADDED_CBV_EXACT bytes=768");
+    }
+
     #[test]
     fn made_lock_padding_preserves_stripes_and_small_heap_layout() {
         let small = Made::new(2048);
