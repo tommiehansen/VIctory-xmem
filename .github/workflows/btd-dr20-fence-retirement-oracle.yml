@@ -10,4 +10,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-gpu --release --lib failed_event_registration_must_not_reach_retirement -- --nocapture --test-threads=1
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_fence_oracle -- --nocapture --test-threads=1

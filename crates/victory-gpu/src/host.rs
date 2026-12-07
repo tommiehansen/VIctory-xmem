@@ -4855,7 +4855,11 @@ impl Host {
         // The event only wakes the CPU; the fence is the ownership proof.
         // Reuse the completion query already needed for pooled preludes.
         let mut completed=unsafe{self.fence.GetCompletedValue()};
-        if completed<*submitted {
+        #[cfg(test)]
+        let legacy=dr20_fence_oracle::legacy_timing();
+        #[cfg(not(test))]
+        let legacy=false;
+        if !legacy && completed<*submitted {
             working(false);
             #[cfg(test)]
             dr20_fence_oracle::release_test_gate();
@@ -4869,7 +4873,7 @@ impl Host {
             }
             working(true);
         }
-        if completed==u64::MAX || unsafe{self.device.GetDeviceRemovedReason()}.is_err() {
+        if !legacy && (completed==u64::MAX || unsafe{self.device.GetDeviceRemovedReason()}.is_err()) {
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
                 runs.len(),self.removal_data(runs),last_notes(runs)
@@ -4919,6 +4923,10 @@ impl Host {
                 ?pipelines,
                 "slow host submission"
             );
+        }
+        #[cfg(test)]
+        if legacy && unsafe {self.device.GetDeviceRemovedReason()}.is_err() {
+            fail(format_args!("device removed on legacy timing arm"));
         }
         submitting(3, runs.len());
         stage.next("submit: telling the title");
@@ -10521,7 +10529,9 @@ mod dr20_fence_oracle {
     thread_local! {
         static BLOCK: RefCell<Option<ID3D12Fence>> = const {RefCell::new(None)};
         static PREMATURE: Cell<bool> = const {Cell::new(false)};
+        static LEGACY_TIMING: Cell<bool> = const {Cell::new(false)};
     }
+    pub(super) fn legacy_timing()->bool {LEGACY_TIMING.get()}
     pub(super) fn inject()->bool {BLOCK.with(|b|b.borrow().is_some())}
     pub(super) fn release_test_gate() {
         BLOCK.with(|b| {
@@ -10565,5 +10575,57 @@ mod dr20_fence_oracle {
         host.execute(&[&normal]);
         assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
         println!("DR20_FENCE_NORMAL exact");
+    }
+
+    #[test]
+    fn dr20_fence_normal_submission_elapsed() {
+        use std::time::Instant;
+        let host=host().expect("WARP host");
+        let empty=host.new_list().unwrap();
+        empty.close();
+        let mut color:Option<ID3D12Resource>=None;
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:16,Height:16,
+                    DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();
+        }
+        let color=color.unwrap();
+        let clear=host.new_list().unwrap();
+        let rtv=host.rtv(Some(&color),None);
+        unsafe{clear.list.ClearRenderTargetView(rtv,&[0.25,0.5,0.75,1.0],None);}
+        clear.close();
+        for (kind,list) in [("empty",&empty),("clear",&clear)] {
+            let run=|legacy| {
+                LEGACY_TIMING.set(legacy);
+                let start=Instant::now();
+                for _ in 0..16 {host.execute(&[list]);}
+                let ns=start.elapsed().as_nanos();
+                LEGACY_TIMING.set(false);
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                ns
+            };
+            run(true);
+            run(false);
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (baseline,candidate)=if pair%2==0 {
+                    (run(true),run(false))
+                } else {
+                    let candidate=run(false);
+                    (run(true),candidate)
+                };
+                deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                println!("DR20_FENCE_PAIR kind={kind} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR20_FENCE_GATE kind={kind} paired_pct={median:+.6}");
+            assert!(median<=0.0,"positive normal-path median {median}");
+        }
     }
 }
