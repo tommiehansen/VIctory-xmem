@@ -33,3 +33,5 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [PR register before DR28 overlap qualification](2026-12-07/PR-COMPLETION-d666c3ed.md) — blob `d666c3edfc826923ad2aca1b732c50fbc2a097e4`.
 
 - [DR29 prior exact register](2026-12-07/PR-COMPLETION-01f2dfc3.md) — blob `01f2dfc3a11829c0f55d8f3ef57acdbbe6bbacef`.
+
+- [DR29 prior register](2026-12-07/PR-COMPLETION-738aacea.md) — blob `738aacea0bcaffab4ebcd33470ce153f3aa4bc56`.
