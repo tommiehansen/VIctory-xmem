@@ -2017,6 +2017,25 @@ impl State {
         self.settled = (list.epoch(), self.depth, settled_state);
     }
 
+    // Test-only rehearsal of the future PSO-aware settled key. Do not
+    // alter production target preparation before depth-twin qualification.
+    #[cfg(test)]
+    pub(crate) fn dr30_settle_pso_test(&mut self, list: &HostList, can_write: bool) -> bool {
+        assert_eq!(self.depth_state, DEPTH_WRITE);
+        assert_ne!(self.depth, 0);
+        const WRITE_KEY: u32 = 1 << 31;
+        let key = DEPTH_WRITE | if can_write { WRITE_KEY } else { 0 };
+        if self.settled == (list.epoch(), self.depth, key) {
+            return false;
+        }
+        for &t in &self.targets {
+            crate::list::ensure_state(list, t as This, 0x4);
+        }
+        list.bind_depth_target(self.depth as This, DEPTH_WRITE, can_write);
+        self.settled = (list.epoch(), self.depth, key);
+        true
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the

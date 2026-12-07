@@ -1897,6 +1897,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     #[test]
     fn dr27_pso_ownership_actual_draws() {
+        dr30_pso_ownership_fixture(false);
+    }
+
+    #[test]
+    fn dr30_pso_transition_actual_draws() {
+        dr30_pso_ownership_fixture(true);
+    }
+
+    fn dr30_pso_ownership_fixture(transition_only: bool) {
         use crate::object::{This,slot};
         let host=host().expect("WARP host");
         let device=&host.device;
@@ -1914,6 +1923,9 @@ void main(uint3 id : SV_DispatchThreadID) {
             (45,"stencil_disabled",true),(45,"stencil_mask_zero",true),
             (45,"stencil_keep",true),(45,"stencil_write",false),
         ] {
+            if transition_only && !matches!(kind,"depth_mask_zero"|"stencil_keep") {
+                continue;
+            }
             let flags=0u32;
             let twin_expected=true;
             let resource=crate::resource::dr24_test_depth(format,if twin_expected {6}else{2});
@@ -1954,7 +1966,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
             g.targets.NumRenderTargets=1;
             g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
-            let desc=D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+            let mut desc=D3D12_GRAPHICS_PIPELINE_STATE_DESC{
                 pRootSignature:unsafe{std::mem::transmute_copy(&root)},
                 VS:code(&vs),PS:code(&ps),BlendState:g.blend,SampleMask:g.sample_mask,
                 RasterizerState:g.rasterizer,DepthStencilState:g.depth,
@@ -1963,6 +1975,15 @@ void main(uint3 id : SV_DispatchThreadID) {
                 SampleDesc:g.samples,..Default::default()
             };
             let pso:ID3D12PipelineState=unsafe{device.CreateGraphicsPipelineState(&desc).unwrap()};
+            let write_pso=if transition_only {
+                if format==40 {
+                    desc.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;
+                } else {
+                    desc.DepthStencilState.FrontFace.StencilPassOp=D3D12_STENCIL_OP_REPLACE;
+                    desc.DepthStencilState.BackFace.StencilPassOp=D3D12_STENCIL_OP_REPLACE;
+                }
+                Some(unsafe{device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc).unwrap()})
+            } else {None};
             let mut color:Option<ID3D12Resource>=None;
             unsafe{device.CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
@@ -2010,6 +2031,71 @@ void main(uint3 id : SV_DispatchThreadID) {
             init.close();
             host.execute(&[&init]);
             };
+            if let Some(write_pso)=&write_pso {
+                for legacy in [true,false] {
+                    initialize();
+                    crate::draw::DR24_TWIN_LEGACY.set(legacy);
+                    let before=count_copies();
+                    let list=host.new_list().unwrap();
+                    let mut state=crate::draw::State::default();
+                    state.set_targets(&list,&[],handle);
+                    unsafe {
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,Some(&dsv));
+                        list.list.RSSetViewports(&[D3D12_VIEWPORT{Width:64.0,Height:64.0,MaxDepth:1.0,..Default::default()}]);
+                        list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:64,bottom:64}]);
+                        list.list.SetGraphicsRootSignature(&root);
+                        list.list.SetPipelineState(&pso);
+                        list.list.OMSetStencilRef(91);
+                        list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    }
+                    if legacy {
+                        state.settle_draw_targets(&list);
+                    } else {
+                        assert!(state.dr30_settle_pso_test(&list,false));
+                        assert!(!state.dr30_settle_pso_test(&list,false));
+                    }
+                    unsafe {list.list.DrawInstanced(3,1,0,0);}
+                    let epoch=list.epoch();
+                    // Change only the actual PSO. Neither DSV nor resource
+                    // state/epoch changes before the next target preparation.
+                    unsafe {list.list.SetPipelineState(write_pso);}
+                    assert_eq!(list.epoch(),epoch);
+                    if legacy {
+                        state.settle_draw_targets(&list);
+                    } else {
+                        assert!(state.dr30_settle_pso_test(&list,true));
+                        assert!(!state.dr30_settle_pso_test(&list,true));
+                    }
+                    unsafe {list.list.DrawInstanced(3,1,0,0);}
+                    // The writer must publish the new depth/stencil bytes.
+                    let t=twin.as_ref().unwrap();
+                    let (read,fp)=twin_read.as_ref().unwrap();
+                    assert!(list.twin_use(resource,true,false));
+                    list.settle(&t.colour,0x800);
+                    copy_out(&list,&t.colour.texture,read,*fp);
+                    list.settle(&t.colour,8);
+                    list.close();
+                    host.execute(&[&list]);
+                    assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
+                    assert_eq!(count_copies()-before,1);
+                    let bytes=if format==40 {4}else{1};
+                    let expected:&[u8]=if format==40 {&[0,0,0,63]}else{&[91]};
+                    let mut ptr=std::ptr::null_mut();
+                    unsafe {
+                        read.Map(0,None,Some(&mut ptr)).unwrap();
+                        for y in 0..64usize {
+                            let row=std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize+y*fp.Footprint.RowPitch as usize),64*bytes);
+                            assert!(row.chunks_exact(bytes).all(|p|p==expected));
+                        }
+                        read.Unmap(0,None);
+                    }
+                    crate::draw::DR24_TWIN_LEGACY.set(false);
+                    println!("DR30_PSO_SWITCH format={format} legacy={legacy} unchanged_epoch_before_switch=true copies=1 exact=4096");
+                }
+                assert_eq!(slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
+                continue;
+            }
             let profile=std::cell::Cell::new(false);
             let phases=std::cell::Cell::new([0u128;4]);
             let run=|legacy:bool,split:bool| {
