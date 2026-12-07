@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -13,3 +14,40 @@ jobs:
       - run: |
           cd validation/dr32-cbv-audit
           python3 -m unittest -v test_audit.py
+  actual-fixtures:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dr19-dpp-quad-dxil
+          run-id: 47832040511
+          github-token: ${{ github.token }}
+          path: exported
+      - name: Disassemble and census the pinned exported fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) {
+            $cmd = Get-Command dxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $dxc = Get-Item $cmd.Source }
+          }
+          if (-not $dxc) { throw 'DXC unavailable' }
+          $files = @(Get-ChildItem exported -Recurse -Filter 'dpp-quad-*.dxil')
+          if ($files.Count -ne 16) { throw "Expected 16 fixture modules, got $($files.Count)" }
+          foreach ($file in $files | Sort-Object Name) {
+            $out = "$($file.FullName).ll"
+            & $dxc.FullName -dumpbin $file.FullName | Set-Content -Encoding utf8 $out
+            if ($LASTEXITCODE -ne 0) { throw 'DXIL disassembly failed' }
+            $json = python validation/dr32-cbv-audit/audit.py $out
+            if ($LASTEXITCODE -ne 0) { throw 'Audit failed' }
+            $j = $json | ConvertFrom-Json
+            if ($j.loads -lt 1) { throw "No recognized CBV load in $($file.Name)" }
+            Write-Output "DR32_CBV_FIXTURE file=$($file.Name) loads=$($j.loads) duplicate_rows=$($j.candidate_redundant_rows) disassembly_sha=$($j.sha256)"
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr32-cbv-fixture-disassembly
+          path: exported/**/*.ll
