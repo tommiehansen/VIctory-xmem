@@ -1,0 +1,20 @@
+name: PR full depth clear paired execution
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-720-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib full_depth_clear_eliminates_dead_twin_copy -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_depth_clear_actual_paired -- --ignored --nocapture --test-threads=1 | tee depth.log
+          test "$(grep -c 'PR_DEPTH_CLEAR prior_read=' depth.log)" = 64
