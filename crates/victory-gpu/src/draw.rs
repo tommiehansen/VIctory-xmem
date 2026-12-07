@@ -2455,6 +2455,13 @@ impl State {
             else {
                 continue;
             };
+            if crate::semantic_observer::piece_overlaps(address,1){
+                let view=crate::semantic_observer::piece_tail(address).expect("live native root UAV");
+                let written=crate::semantic_observer::declare_piece_writer(address,view.len)
+                    .expect("exact native root write");
+                written.binding.retain(list);
+                continue;
+            }
             crate::um::cpu_pointer(address, 1, "writable root address");
             if let Some(shadow) = crate::shadow::find(address, 1) {
                 #[cfg(feature = "diagnostics")]
@@ -2994,7 +3001,6 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
-        if address.is_some_and(|a|crate::semantic_observer::piece_overlaps(a,1)){return false;}
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -3024,6 +3030,31 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        if let Some(a)=address.filter(|&a|crate::semantic_observer::piece_overlaps(a,1)){
+            let Some(view)=crate::semantic_observer::piece_tail(a)else{return false;};
+            let bias=view.offset&15;
+            let offset=view.offset-bias;
+            let len=view.len as u64+bias;
+            if view.read_only || !offset.is_multiple_of(crate::descriptor::host::RAW_ALIGN) || len<4{return false;}
+            let index=match self.root_uav_slots.get(&key){
+                Some((index,_))=>*index,
+                None=>{
+                    let Some(index)=host.dynamic(1)else{return false;};
+                    self.dynamic.push((key.0,index,1));
+                    self.root_uav_slots.insert(key,(index,None));
+                    host.raw_uav_at(index,view.binding.buffer(),offset,len);
+                    index
+                }
+            };
+            let view=if writes{
+                let Some(written)=crate::semantic_observer::declare_piece_writer(a,view.len)else{return false;};
+                written
+            }else{view};
+            view.binding.retain(list);
+            let handle=host.gpu_handle(index);
+            unsafe{if compute{list.list.SetComputeRootDescriptorTable(param,handle);}else{list.list.SetGraphicsRootDescriptorTable(param,handle);}}
+            return true;
+        }
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -6221,6 +6252,19 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_deref().unwrap_or(view);
+    if crate::semantic_observer::pieces_open(){
+        if let Some((address,len))=crate::descriptor::host::buffer_range(view){
+            let len=usize::try_from(len).unwrap_or(usize::MAX);
+            if crate::semantic_observer::piece_overlaps(address,len.max(1)){
+                let native=if kind==ResourceType::Uav && STORES.get(){
+                    crate::semantic_observer::declare_piece_writer(address,len)
+                }else{crate::semantic_observer::piece_view(address,len)};
+                let native=native.expect("exact native table view");
+                native.binding.retain(list);
+                return;
+            }
+        }
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {

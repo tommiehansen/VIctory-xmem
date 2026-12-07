@@ -4533,6 +4533,45 @@ fn piece_srv(address:u64,len:u64,mut desc:D3D12_SHADER_RESOURCE_VIEW_DESC,at:D3D
     Some(Some(SlotResource::Piece(Box::new(view))))
 }
 
+// Exact native DEFAULT UAV: the descriptor names the same placement as
+// SRV/vertex/root consumers. It never creates an ordinary shadow.
+fn piece_uav(address:u64,len:u64,mut desc:D3D12_UNORDERED_ACCESS_VIEW_DESC,at:D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin:Option<D3D12_CPU_DESCRIPTOR_HANDLE>)->Option<Kept>{
+    if desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER{return None;}
+    let own=unsafe{desc.Anonymous.Buffer};
+    let unit=if own.StructureByteStride>0{u64::from(own.StructureByteStride)}
+        else if own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0!=0{4}
+        else{crate::resource::element(desc.Format.0 as u32)?.0};
+    if unit==0{return None;}
+    let first=own.FirstElement.checked_mul(unit)?;
+    let bytes=u64::from(own.NumElements).checked_mul(unit)?;
+    if bytes==0 || first.checked_add(bytes)?>len{return None;}
+    let view=crate::semantic_observer::piece_view(address.checked_add(first)?,usize::try_from(bytes).ok()?)?;
+    if view.read_only{return None;}
+    let buffer=view.binding.buffer();
+    if desc.Format==DXGI_FORMAT_UNKNOWN && view.offset.is_multiple_of(RAW_ALIGN) && bytes.is_multiple_of(4){
+        desc.Format=DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer=D3D12_BUFFER_UAV{FirstElement:view.offset/4,NumElements:u32::try_from(bytes/4).ok()?,
+            StructureByteStride:0,CounterOffsetInBytes:0,Flags:D3D12_BUFFER_UAV_FLAG_RAW};
+    }else{
+        if !view.offset.is_multiple_of(unit){return None;}
+        desc.Anonymous.Buffer.FirstElement=view.offset/unit;
+        desc.Anonymous.Buffer.CounterOffsetInBytes=0;
+    }
+    let own=unsafe{desc.Anonymous.Buffer};
+    let d=unsafe{buffer.GetDesc()};
+    if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0==0 ||
+        !buffer_view_ok(desc.Format,own.FirstElement,own.NumElements,own.StructureByteStride,
+            own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0!=0,d.Width){return None;}
+    let host=host()?;
+    unsafe{host.device.CreateUnorderedAccessView(buffer,None::<&ID3D12Resource>,Some(&desc),at);}
+    if let Some(twin)=twin{
+        if let Some(format)=half_format(desc.Format.0 as u32){desc.Format=DXGI_FORMAT(format as i32);}
+        unsafe{host.device.CreateUnorderedAccessView(buffer,None::<&ID3D12Resource>,Some(&desc),twin);}
+    }
+    Some(Some(SlotResource::Piece(Box::new(view))))
+}
+
 /// An unordered access view of title buffer memory at `address` (`len`
 /// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
 /// written by shaders (upload memory).
@@ -4545,8 +4584,9 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    // immutable pieces cannot be reinterpreted as UAVs, including GPU_UPLOAD.
-    if crate::semantic_observer::piece_overlaps(address,usize::try_from(len).unwrap_or(usize::MAX).max(1)){return None;}
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(len).unwrap_or(usize::MAX).max(1)){
+        return piece_uav(address,len,desc,at,twin);
+    }
     if let Some(kept) = mirrored_uav(address, desc, at, twin) {
         return Some(kept);
     }
