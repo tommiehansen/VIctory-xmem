@@ -1174,8 +1174,21 @@ thread_local! {
     static DR34_QUEUE: std::cell::RefCell<Option<(usize,ID3D12CommandQueue,ID3D12Fence,u64)>> = const { std::cell::RefCell::new(None) };
     pub(crate) static DR34_GPU_US: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     pub(crate) static DR33_BATCH: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    // Test-only controlled prefix submissions, never used by the renderer.
+    pub(crate) static DR37_BACKLOG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static DR37_OBSERVED_BACKLOG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     // recording, ExecuteCommandLists, signal+fence wait, close-to-fence
     pub(crate) static DR33_SUBMIT_TIMES: std::cell::Cell<[f64;4]> = const { std::cell::Cell::new([0.0;4]) };
+}
+
+#[cfg(test)]
+struct Dr37Gate(ID3D12Fence);
+#[cfg(test)]
+impl Drop for Dr37Gate {
+    fn drop(&mut self) {
+        // Release a queued wait even if a diagnostic exits early.
+        let _=unsafe { self.0.Signal(1) };
+    }
 }
 
 /// Bindings for [`Host::dispatch`]: root arguments, the view heap in order,
@@ -1655,16 +1668,58 @@ impl Host {
             list.Close().map_err(err)?;
             let recorded = started.elapsed().as_secs_f64()*1e6;
             let command: ID3D12CommandList = list.cast().map_err(err)?;
+            let depth=DR37_BACKLOG.get();
+            assert!(depth<=8);
+            DR37_OBSERVED_BACKLOG.set(0);
+            let prefix=if depth!=0 {
+                assert!(persistent);
+                // Each independently submitted list does the same real copy.
+                // A GPU-side gate holds exactly depth lists pending until
+                // the measured ExecuteCommandLists returns.
+                let bytes=64u64<<10;
+                let source=make(D3D12_HEAP_TYPE_UPLOAD,&buffer(bytes,D3D12_RESOURCE_FLAG_NONE),D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                let dest=make(D3D12_HEAP_TYPE_DEFAULT,&buffer(bytes*u64::from(depth),D3D12_RESOURCE_FLAG_NONE),D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let mut mapped=std::ptr::null_mut();
+                source.Map(0,None,Some(&mut mapped)).map_err(err)?;
+                std::ptr::write_bytes(mapped.cast::<u8>(),0x5a,bytes as usize);
+                source.Unmap(0,None);
+                let mut held=Vec::new();
+                for i in 0..depth {
+                    let allocator:ID3D12CommandAllocator=dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
+                    let work:ID3D12GraphicsCommandList=dev.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None::<&ID3D12PipelineState>).map_err(err)?;
+                    work.CopyBufferRegion(&dest,u64::from(i)*bytes,&source,0,bytes);
+                    work.Close().map_err(err)?;
+                    let command:ID3D12CommandList=work.cast().map_err(err)?;
+                    held.push((allocator,work,command));
+                }
+                let gate=Dr37Gate(dev.CreateFence(0,D3D12_FENCE_FLAG_NONE).map_err(err)?);
+                let done:ID3D12Fence=dev.CreateFence(0,D3D12_FENCE_FLAG_NONE).map_err(err)?;
+                queue.Wait(&gate.0,1).map_err(err)?;
+                for (i,(_,_,cmd)) in held.iter().enumerate() {
+                    queue.ExecuteCommandLists(&[Some(cmd.clone())]);
+                    queue.Signal(&done,(i+1) as u64).map_err(err)?;
+                }
+                assert_eq!(done.GetCompletedValue(),0,"prefix cannot complete before release");
+                DR37_OBSERVED_BACKLOG.set(depth);
+                Some((gate,done,held,source,dest))
+            } else { None };
             let submitting = std::time::Instant::now();
             queue.ExecuteCommandLists(&[Some(command)]);
             let submit = submitting.elapsed().as_secs_f64()*1e6;
             let waiting = std::time::Instant::now();
+            if let Some((gate,done,..))=&prefix {
+                assert_eq!(done.GetCompletedValue(),0,"exact pending queue depth during submit");
+                gate.0.Signal(1).map_err(err)?;
+            }
             queue.Signal(&fence, ticket).map_err(err)?;
             while fence.GetCompletedValue() < ticket {
                 if let Err(e) = dev.GetDeviceRemovedReason() {
                     return Err(format!("device removed: {}", err(e)));
                 }
                 std::thread::yield_now();
+            }
+            if let Some((_,done,..))=&prefix {
+                assert_eq!(done.GetCompletedValue(),u64::from(depth),"all prefix lists completed before target fence");
             }
             DR33_SUBMIT_TIMES.set([recorded, submit, waiting.elapsed().as_secs_f64()*1e6,
                 submitting.elapsed().as_secs_f64()*1e6]);
