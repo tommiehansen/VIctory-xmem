@@ -2857,6 +2857,27 @@ mod dr20_barrier_lifetime {
     }
 
     #[test]
+    fn dr20_barrier_same_backing_endpoint_exact() {
+        let target=crate::resource::dr20_test_uav_texture();
+        let copy=crate::resource::host_copy(target).unwrap();
+        let before=std::sync::Arc::strong_count(&copy);
+        let mut recorded=boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_mut(&mut *recorded).cast();
+        let list=host_list(this).unwrap();
+        let mut owners=BarrierOwners::default();
+        let alias=Barrier{kind:1,flags:0,first:target,second:target as u64,last:0};
+        let native=host_barrier(list,&alias,&mut owners).unwrap();
+        assert_eq!(native.first as u64,native.second);
+        assert!(owners.first.is_some() && owners.second.is_none() && owners.rest.is_empty());
+        assert_eq!(std::sync::Arc::strong_count(&copy),before+1);
+        owners.finish(list);
+        assert_eq!(std::sync::Arc::strong_count(&copy),before+1);
+        drop(recorded);
+        assert_eq!(std::sync::Arc::strong_count(&copy),before);
+        assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(target,0x10)(target),0);
+    }
+
+    #[test]
     fn dr20_barrier_full_record_submit_elapsed() {
         let host=crate::host::host().expect("WARP host");
         let a=crate::resource::dr20_test_uav_texture();
