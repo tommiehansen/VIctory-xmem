@@ -3396,6 +3396,11 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
+        #[cfg(test)]
+        DR17_NULL_VIEWS.with(|views| {
+            let (_,uav)=views.get();
+            views.set((Some(index),uav));
+        });
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3459,6 +3464,11 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
+        #[cfg(test)]
+        DR17_NULL_VIEWS.with(|views| {
+            let (srv,_)=views.get();
+            views.set((srv,Some(index)));
+        });
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3511,13 +3521,6 @@ impl HostHeap {
             host.device
                 .CopyDescriptorsSimple(1, self.cpu(to), from, kind)
         };
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dr17_descriptor_bytes(&self, index: u32) -> [u8;32] {
-        let mut bytes=[0u8;32];
-        assert!(crate::host::read_into(self.cpu(index).ptr as *const u8,&mut bytes));
-        bytes
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -6790,4 +6793,15 @@ mod tests {
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR17_NULL_VIEWS: std::cell::Cell<(Option<u32>,Option<u32>)> =
+        const { std::cell::Cell::new((None,None)) };
+}
+
+#[cfg(test)]
+pub(crate) fn dr17_take_null_views() -> (Option<u32>,Option<u32>) {
+    DR17_NULL_VIEWS.with(|views| views.replace((None,None)))
 }
