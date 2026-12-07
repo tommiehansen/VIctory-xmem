@@ -154,11 +154,8 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
 pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// Everything recorded so far is done, and seen, before what follows.
-///
-/// # Safety
-/// An open list.
-pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+// Select the interface once for a sequence of full dependencies.
+fn enhanced_wait_list(host: &Host, list: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -172,9 +169,14 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
     });
+    if enhanced { list.cast::<ID3D12GraphicsCommandList7>().ok() } else { None }
+}
+
+/// Record the identical full dependency on the selected interface.
+unsafe fn record_full_wait(list: &ID3D12GraphicsCommandList, enhanced: Option<&ID3D12GraphicsCommandList7>) {
     // SAFETY: the caller's.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if let Some(list) = enhanced {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -211,6 +213,15 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
         };
         list.ResourceBarrier(&[alias, uav]);
     }
+}
+
+/// Everything recorded so far is done, and seen, before what follows.
+///
+/// # Safety
+/// An open list.
+pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    let enhanced = enhanced_wait_list(host, list);
+    unsafe { record_full_wait(list, enhanced.as_ref()) };
 }
 
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
@@ -287,8 +298,11 @@ impl HostList {
         // enhanced route changes only recording after complete admission.
         #[cfg(test)]
         let doubled=if src_id.is_none() && vector.is_none(){rep::doubling_list(&host.device,&self.list)}else{None};
+        // Both dependencies use the same open list and capability. Keep both
+        // barriers, but acquire the enhanced interface only once per pair.
+        let enhanced = enhanced_wait_list(host, &self.list);
         unsafe {
-            wait_for_all(host,&self.list);
+            record_full_wait(&self.list, enhanced.as_ref());
             if let Some(kernel)=vector{
                 rep::record_vector(&self.list,kernel,groups,from.gpu(src),to.gpu(dst));
                 #[cfg(test)]
@@ -303,7 +317,7 @@ impl HostList {
                 #[cfg(not(test))]
                 rep::record_selected(&self.list,key,&source,&destination,None,route);
             }
-            wait_for_all(host,&self.list);
+            record_full_wait(&self.list, enhanced.as_ref());
         }
         self.changed_something();
         #[cfg(test)]
