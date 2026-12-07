@@ -670,7 +670,39 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// records must therefore participate in the proof. A failed or standing
 /// asking supplies no proof, and the caller compares every byte.
 pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
-    if start>=end || start%PAGE!=0 || end%PAGE!=0 || refused_as_view(start,end){return None;}
+    if start>=end || start%PAGE!=0 || end%PAGE!=0{return None;}
+    stable_mapping(||semantic_event_cut_inner(start,end,prior)).flatten()
+}
+
+// GetWriteWatch alone proves a reservation has dirty bits, not that the
+// skipped pages are still committed and readable. Reject incomplete,
+// aliased, lazy, protected and kernel-owned regions before using a cut.
+// The caller's immutable event contract and registry epoch still govern
+// publication after the mapping gate is released.
+fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery,MEMORY_BASIC_INFORMATION,MEM_COMMIT,MEM_PRIVATE,PAGE_READWRITE,
+    };
+    if refused_as_view(start,end) || crate::um::lazy::touches(start,end-start) ||
+        crate::inplace::shown_bytes(start,end-start).is_some(){return None;}
+    let mut at=start;
+    let mut allocation=None;
+    while at<end{
+        let mut info:MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
+        if unsafe{VirtualQuery(at as *const _,&mut info,size_of_val(&info))}==0 ||
+            info.State!=MEM_COMMIT || info.Type!=MEM_PRIVATE || info.Protect!=PAGE_READWRITE{return None;}
+        let base=info.AllocationBase as usize;
+        if allocation.is_some_and(|old|old!=base){return None;}
+        allocation=Some(base);
+        let next=(info.BaseAddress as usize).checked_add(info.RegionSize)?;
+        if next<=at{return None;}
+        at=next;
+    }
+    {
+        let g=GUARDS.try_read().ok()?;
+        let (first,last)=(start/BLOCK,end.div_ceil(BLOCK));
+        if g.kernel.iter().chain(&g.changing).any(|&(a,b)|a<last && first<b){return None;}
+    }
     let (first,last)=(start/PAGE,end/PAGE);
     let _asking=Asking::try_hold(first,last)?;
     // Do not change the answer to an existing ahead asking, even if it
