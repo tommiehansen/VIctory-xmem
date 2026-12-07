@@ -337,7 +337,7 @@ pub(crate) fn dr36_native_fill_guest_pipeline()->This {
     let programs=victory_shader::native_programs(&fspx).expect("FSPX guest metadata");
     assert!(native_fill_program(&programs));
     let container=victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC,&fspx)]);
-    assert!(translate(&container).expect("actual guest translation").native_fill);
+    assert!(translate(&container,false).expect("actual guest translation").native_fill);
     let mut p=std::ptr::null();
     assert_eq!(create_compute_from(&container,&PIPELINE_IIDS[0],&mut p),crate::object::S_OK);
     assert!(make::now(&pipeline(p).host),"DR39_GUEST_PIPELINE_BUILD_REFUSED");
