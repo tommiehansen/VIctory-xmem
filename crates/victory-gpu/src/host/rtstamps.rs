@@ -249,6 +249,15 @@ pub(crate) fn before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
     start(list)
 }
 
+/// Stamps around the host's own structure work recorded into `list` until
+/// the scope is dropped (one pair for all of it), under `label`.
+pub(crate) fn host_build<'a>(list: &'a ID3D12GraphicsCommandList, label: &'static str) -> Option<Scope<'a>> {
+    if !stamped(mode(), Kind::HostBuild) {
+        return None;
+    }
+    start(list).map(|pair| Scope(Some((list, pair, label, 1, Kind::HostBuild)), None))
+}
+
 fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
     let ring = ring()?;
     let pair = with_open(list.as_raw() as usize, |o| {
@@ -278,7 +287,7 @@ fn end(list: &ID3D12GraphicsCommandList, pair: usize) -> bool {
 }
 
 pub(crate) struct Scope<'a>(
-    Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64)>,
+    Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64, Kind)>,
     #[allow(dead_code)] Option<super::tiles::Scope>,
 );
 
@@ -330,7 +339,7 @@ pub(crate) fn sample<'a>(
         return None;
     }
     let list = get();
-    start(list).map(|pair| Scope(Some((list, pair, label, 32)), None))
+    start(list).map(|pair| Scope(Some((list, pair, label, 32, Kind::Other)), None))
 }
 
 /// The second stamp of the dispatch just recorded. `groups`: the thread
