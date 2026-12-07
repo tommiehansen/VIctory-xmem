@@ -5685,6 +5685,7 @@ impl State {
         use crate::indirect::batch::SLOT;
         if !(8..=32).contains(&count)
             || !matches!((kind, stride), (0, 16) | (1, 20))
+            || self.batch.as_ref().is_none_or(|b| b.wrote != 0)
             || self.depth != 0 || self.topology == RECTANGLES
             || !list.used(usize::MAX - 0x78)
             || crate::pipeline::fixed_triangle(self.pipeline as This)
@@ -6120,13 +6121,15 @@ mod thread_tests {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static COMMON: [std::sync::OnceLock<ID3D12CommandSignature>; 4] =
-        [const { std::sync::OnceLock::new() }; 4];
+    static COMMON: [std::sync::OnceLock<ID3D12CommandSignature>; 6] =
+        [const { std::sync::OnceLock::new() }; 6];
     let slot = match (kind, stride) {
         (0, 16) => COMMON.first(),
         (1, 20) => COMMON.get(1),
         (2, 12) => COMMON.get(2),
         (10, 12) => COMMON.get(3),
+        (0, 32) => COMMON.get(4),
+        (1, 32) => COMMON.get(5),
         _ => None,
     };
     if let Some(signature) = slot.and_then(|s| s.get()) {
