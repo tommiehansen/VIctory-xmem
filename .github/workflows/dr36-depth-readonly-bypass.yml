@@ -1,0 +1,18 @@
+name: DR XXXVI readonly DSV immutable no-twin bypass
+on:
+  push:
+    branches: ['btd/dr36-depth-readonly-bypass-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo test --locked -p victory-gpu --release --lib dr24_readonly_depth_twin_actual_draws -- --nocapture --test-threads=1
+      - if: always()
+        run: python tools/dr35_depth_binary_ab.py

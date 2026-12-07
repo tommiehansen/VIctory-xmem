@@ -495,6 +495,8 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    // Immutable creation flags; not a cached host pointer or twin owner.
+    depth_twin_possible: bool,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1445,11 +1447,13 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_twin_possible = false;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            if crate::resource::depth_and_unordered(record.resource) {
+            self.depth_twin_possible = crate::resource::depth_and_unordered(record.resource);
+            if self.depth_twin_possible {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
@@ -2011,7 +2015,15 @@ impl State {
             // Only a DSV with every existing plane explicitly read-only
             // proves that this draw cannot invalidate the colour twin.
             // Still synchronize prior UAV writes and retain the same owner.
-            list.twin_use(self.depth as This, false, legacy || self.depth_state != DEPTH_READ);
+            if legacy || self.depth_state != DEPTH_READ {
+                // All writable DSVs keep the original ownership path.
+                list.twin_use(self.depth as This, false, true);
+            } else if self.depth_twin_possible {
+                // The resource has a live host depth view. Creation flags
+                // prove that no twin exists without both depth and UAV.
+                // Do not skip the following normal state/owner settlement.
+                list.twin_use(self.depth as This, false, false);
+            }
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
