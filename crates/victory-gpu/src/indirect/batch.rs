@@ -43,6 +43,9 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 #if PREFIX
 groupshared uint group_start;
+#if DEFER_PREFIX
+groupshared uint group_all_fit;
+#endif
 #endif
 groupshared uint largest_asked;
 groupshared uint all_asked;
@@ -165,7 +168,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint c = costs[j];
             biggest = max(biggest, c);
             total = min(BUDGET + 1u, total + c);
+#if !DEFER_PREFIX
             fits[j] = total;
+#endif
         }
         uint before = 0;
         if (total > 0) {
@@ -179,6 +184,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
         group_start = before;
+#if DEFER_PREFIX
+        // No per-record prefix stores when the reservation covers every job.
+        // On exhaustion, rebuild the identical saturated prefix.
+        group_all_fit = total <= BUDGET - before ? 1u : 0u;
+        if (group_all_fit == 0) {
+            uint prefix = 0;
+            for (uint j = 0; j < n; j++) {
+                prefix = min(BUDGET + 1u, prefix + costs[j]);
+                fits[j] = prefix;
+            }
+        }
+#endif
         if (biggest >= (1u << 22)) {
             uint told;
             budget.InterlockedMax(16, biggest, told);
@@ -236,7 +253,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
 #if PREFIX
+#if DEFER_PREFIX
+    bool refused = false;
+    [branch] if (group_all_fit == 0)
+        refused = cost > 0 && fits[gi] > BUDGET - group_start;
+    if (refused) {
+#else
     if (cost > 0 && fits[gi] > BUDGET - group_start) {
+#endif
         uint told;
         budget.InterlockedAdd(12, 1, told);
 #else
