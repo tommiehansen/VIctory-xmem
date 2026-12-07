@@ -483,15 +483,21 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 // Compare the values actually sent to D3D12, not float PartialEq:
 // distinct signed zeros and NaN payloads must not be collapsed.
 fn same_viewports(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
-    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a,b)| {
-        let words = |v: &D3D12_VIEWPORT| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits);
-        words(a) == words(b)
-    })
+    // All six fields are f32; size checks exclude padding.
+    const _: () = assert!(size_of::<D3D12_VIEWPORT>() == 6*size_of::<u32>());
+    if a.is_empty() || a.len()!=b.len() {return false;}
+    unsafe {
+        std::slice::from_raw_parts(a.as_ptr().cast::<u32>(),a.len()*6)
+            == std::slice::from_raw_parts(b.as_ptr().cast::<u32>(),b.len()*6)
+    }
 }
 fn same_scissors(a: &[RECT], b: &[RECT]) -> bool {
-    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a,b)| {
-        (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
-    })
+    const _: () = assert!(size_of::<RECT>() == 4*size_of::<i32>());
+    if a.is_empty() || a.len()!=b.len() {return false;}
+    unsafe {
+        std::slice::from_raw_parts(a.as_ptr().cast::<i32>(),a.len()*4)
+            == std::slice::from_raw_parts(b.as_ptr().cast::<i32>(),b.len()*4)
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -1533,22 +1539,26 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
-        if same_viewports(&self.viewports, viewports) {
-            return;
+        if self.viewports.len()==viewports.len() && !viewports.is_empty() {
+            if same_viewports(&self.viewports,viewports) {return;}
+            self.viewports.copy_from_slice(viewports);
+        } else {
+            self.viewports.clear();
+            self.viewports.extend_from_slice(viewports);
         }
-        self.viewports.clear();
-        self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
         #[cfg(test)]
         { self.raster_publications[1] += 1; }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if same_scissors(&self.scissors, rects) {
-            return;
+        if self.scissors.len()==rects.len() && !rects.is_empty() {
+            if same_scissors(&self.scissors,rects) {return;}
+            self.scissors.copy_from_slice(rects);
+        } else {
+            self.scissors.clear();
+            self.scissors.extend_from_slice(rects);
         }
-        self.scissors.clear();
-        self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
         #[cfg(test)]
         { self.raster_publications[2] += 1; }
