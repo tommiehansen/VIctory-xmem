@@ -1,7 +1,7 @@
-name: PRC packed FP16 exact ACO
+name: BTD static packed FP16 exact ACO
 on:
   push:
-    branches: ['prc/fp16-packed-scale-aco-20261206']
+    branches: ['btd/dr18-fp16-static-aco-20261207']
     paths:
       - 'tools/offline-aco/**'
       - '.github/workflows/btd-relative-aco.yml'
@@ -27,11 +27,11 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, time, urllib.request
-          url='https://api.github.com/repos/tommiehansen/VIctory-xmem/actions/runs/47602177480'
+          url='https://api.github.com/repos/tommiehansen/VIctory-xmem/actions/runs/47733607913'
           for i in range(60):
               req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
               with urllib.request.urlopen(req,timeout=30) as f: r=json.load(f)
-              assert r['head_sha']=='f3e3a3d440f111eb33b7f6fe539b1ff7512fc3ac'
+              assert r['head_sha']=='0e300bf112cded194412fbdd095f51a38946a13c'
               if r['status']=='completed':
                   assert r['conclusion']=='success',r['conclusion']
                   break
@@ -40,9 +40,9 @@ jobs:
           PY
       - uses: actions/download-artifact@v4
         with:
-          name: fp16-scale-exact
+          name: static-fp16-validation
           repository: tommiehansen/VIctory-xmem
-          run-id: 47602177480
+          run-id: 47733607913
           github-token: ${{ github.token }}
           path: compute-input/fp16
       - name: Verify pinned FP16 exports
@@ -51,12 +51,13 @@ jobs:
           set -euxo pipefail
           mkdir -p offline-export
           for arm in 0 1; do
-            cp "$(find compute-input/fp16 -name scale-chain-$arm.dxil -print -quit)" "offline-export/fp16-$arm.dxil"
+            cp "$(find compute-input/fp16 -name static-scale-chain-$arm.dxil -print -quit)" "offline-export/fp16-$arm.dxil"
           done
           log="$(find compute-input/fp16 -name fp16.log -print -quit)"
-          test "$(grep -c 'PACKED_SCALE_CHAIN_EXACT arm=' "$log")" -eq 2
+          test "$(grep -c 'STATIC_FP16_EXACT arm=' "$log")" -eq 2
+          test "$(grep -c 'STATIC_FP16_FALLBACK name=' "$log")" -eq 6
           cp "$log" offline-export/fp16-exact.txt
-          printf '%s\n' '586 f3e3a3d440f111eb33b7f6fe539b1ff7512fc3ac 47602177480' > offline-export/production-revision.txt
+          printf '%s\n' '586 0e300bf112cded194412fbdd095f51a38946a13c 47733607913' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
@@ -129,5 +130,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: packed-fp16-aco-evidence
+          name: static-fp16-aco-evidence
           path: offline-export/
