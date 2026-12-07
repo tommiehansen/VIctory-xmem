@@ -6749,10 +6749,10 @@ fn dev2_minimum_lease_bind_paired() {
     let _canon=crate::records::canon();
     let (source,ptr)=host.upload_buffer(32).unwrap();
     unsafe {for i in 0..8 {ptr.cast::<u32>().add(i).write((i as u32+1)*17);}}
-    let mut records=[[0u64;4];2];
-    let [a,b]=&mut records;
-    let prepared=[crate::records::dev2_minimum_prepared(&source,a,16),
-        crate::records::dev2_minimum_prepared(&source,b,32)];
+    const N:usize=256;
+    let mut records=vec![[0u64;4];N];
+    let prepared:Vec<_>=records.iter_mut().enumerate().map(|(i,slot)|
+        crate::records::dev2_minimum_prepared(&source,slot,if i%2==0 {16}else{32})).collect();
     let heap_desc=[1u64 | (1 << 32),1,0,0];
     let mut heap=std::ptr::null();
     assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
@@ -6799,8 +6799,7 @@ void main() {{
         }
     };
     let pipelines:[Vec<_>;2]=[false,true].map(|candidate|[0,12,16].map(|offset|make(candidate,offset)).into());
-    const N:usize=256;
-    for mode in [0,1,2] {
+    for mode in [0,1,2,3] {
         let measure=|candidate:bool| {
             let list=host.new_list().unwrap();
             let out=host.uav_buffer((N*256) as u64).unwrap();
@@ -6815,8 +6814,8 @@ void main() {{
             for i in 0..N {
                 let kind=if mode==0 {0}else{i%3};
                 let offset=[0u32,12,16][kind];
-                let idx=if mode==2 {i%2}else{0};
-                let len=if idx==0 {16}else{32};
+                let idx=match mode {2=>i%2,3=>i,_=>0};
+                let len=prepared[idx].len();
                 let p=&pipelines[usize::from(candidate)][kind];
                 let begin=std::time::Instant::now();
                 let record=prepared[idx].clone();
@@ -6858,7 +6857,7 @@ void main() {{
             (cold,elapsed,submit)
         };
         let _=(measure(false),measure(true));
-        for pair in 0..16 {
+        for pair in 0..32 {
             let (base,cand)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
             println!("DEV2_A5_MINIMUM_LEASE mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} bind_base_ns={} bind_candidate_ns={} submit_base_ns={} submit_candidate_ns={}",base.0,cand.0,base.1,cand.1,base.2,cand.2);
         }
