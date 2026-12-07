@@ -1,10 +1,16 @@
-name: Dev2 DR19 DPP structurised branch baseline
+name: Dev2 DR19 DPP structurised branch source validity
 on:
   push:
-    branches: ['dev2/dr19-dpp-quad-branch-baseline-20261207']
+    branches: ['dev2/dr19-dpp-quad-branch-fix-20261207']
 permissions:
   contents: read
 jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
   baseline:
     runs-on: windows-latest
     steps:
@@ -13,4 +19,6 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p victory-shader --lib dr19_dpp_quad_branch_baseline -- --ignored --nocapture --test-threads=1
+          cargo test --locked -p victory-shader --lib dr19_dpp_quad_branch_baseline -- --ignored --nocapture --test-threads=1 | tee branch.log
+          grep 'DR19_DPP_BRANCH_MODE fix=false mismatches=9' branch.log
+          grep 'DR19_DPP_BRANCH_MODE fix=true mismatches=0' branch.log
