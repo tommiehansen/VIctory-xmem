@@ -58,3 +58,4 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [Pre-DR XXXVIII register](2026-12-07/PR-COMPLETION-0ad29270.md) — blob `0ad2927002edc3a91da11ac29c7a33e4dc66d194`.
 - [DR XXXVIII exact checkpoint](2026-12-07/PR-COMPLETION-DR38-794a39fd.md) — blob `794a39fded04c37a7927ebdfb1abf64057b203fb`.
 - [DR XXXIX exact checkpoint](2026-12-07/PR-COMPLETION-DR39-c70104c3.md) — blob `c70104c3be481f73426a78b4dd1f404fd24307cb`.
+- [DR XL exact checkpoint](2026-12-07/PR-COMPLETION-DR40-c7fd19cc.md) — blob `c7fd19ccb8d051fc129315ece1b8bbe3dee3c68f`.
