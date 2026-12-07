@@ -588,6 +588,9 @@ fn export_format_fits(
 #[cfg(test)]
 thread_local! {
     static TEST_WAVE32_BALLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    // Test only: lower using fixed physical 32 proof, then omit the
+    // WaveSize attribute so WARP can run a 32-thread group.
+    static TEST_WAVE32_PORTABLE_ORACLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct Lower<'a> {
@@ -3529,6 +3532,12 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        if TEST_WAVE32_PORTABLE_ORACLE.get() {
+            assert_eq!(wave_size,Some(32));
+            assert_eq!(self.s.threads,Some([32,1,1]));
+            self.s.wave_size=None;
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -19765,8 +19774,8 @@ mod tests {
             // v_permlanex16_b32 v1,v0,s0,s1 (FI=0).
             words.extend([0xD7780001,0x00040100]);
         } else {
-            // Restrict EXEC to v0 < s0, read the first enabled lane, restore.
-            words.extend([0x7D880000,0xBE943C6A,0x7E180500,
+            // Restrict EXEC to v0 > s0, read first enabled lane, restore.
+            words.extend([0x7D820000,0xBE943C6A,0x7E180500,
                 0xBEFE0314,0x7E02020C]);
         }
         words.extend([0x34060082,0xE0701000,0x80020103,S_ENDPGM]);
@@ -19831,6 +19840,66 @@ mod tests {
                 std::fs::write(dir.join(format!("{stem}.dxil")),lowered.dxil).unwrap();
                 std::fs::write(dir.join(format!("{stem}.words")),words.to_string()).unwrap();
                 println!("DR19_WAVE32_EXPORT case={case} mode={mode}");
+            }
+        }
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "portable 32-thread WARP oracle; physical WaveSize32 execution remains separate"]
+    fn dr19_wave32_ballot_portable_exact() {
+        use super::super::{HostShader,host::{Host,Dispatch,Root,View}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        for case in 0..2 {
+            let inputs=if case==0 {
+                vec![[0x76543210,0xfedcba98,0,0],[0x89abcdef,0x01234567,0,0],
+                     [0x11111111,0xf0f0f0f0,0,0]]
+            } else {
+                vec![[0,0,0,0],[1,0,0,0],[15,0,0,0],[30,0,0,0],[31,0,0,0],[32,0,0,0]]
+            };
+            let mut reference=Vec::new();
+            for mode in 0..2 {
+                super::TEST_WAVE32_PORTABLE_ORACLE.set(true);
+                let lowered=dr19_ballot_fixture(case,mode==1,false);
+                super::TEST_WAVE32_PORTABLE_ORACLE.set(false);
+                assert_eq!(lowered.wave_size,Some(32));
+                let mut shader=HostShader {
+                    stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+                    samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
+                    root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![],half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                for (n,inp) in inputs.iter().enumerate() {
+                    let mut ud=vec![0u32;shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        ud[u.index as usize]=match (u.root,u.slot) {
+                            (RootType::Constants,0)=>inp[u.dword as usize],
+                            (RootType::Table,1)=>0,
+                            _=>panic!("unexpected root {u:?}"),
+                        };
+                    }
+                    let got=host.dispatch(&root,&pso,&Dispatch {
+                        roots:vec![(0,Root::Constants(ud))],views:&[View::RawUav(32)],
+                        samplers:&[],groups:[1,1,1],
+                    }).unwrap();
+                    let expected:Vec<u32>=(0..32).map(|lane| {
+                        if case==0 {
+                            let sel=u64::from(inp[0])|(u64::from(inp[1])<<32);
+                            ((lane&!15)^16)|((sel>>(4*(lane&15))) as u32 &15)
+                        } else if inp[0]<31 {inp[0]+1}else{0}
+                    }).collect();
+                    assert_eq!(got,vec![expected],"portable case={case} mode={mode} input={inp:?}");
+                    if mode==0 {reference.push(got);}else{assert_eq!(got,reference[n]);}
+                }
+                println!("DR19_WAVE32_PORTABLE_EXACT case={case} mode={mode}");
             }
         }
     }
