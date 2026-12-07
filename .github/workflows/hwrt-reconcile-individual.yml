@@ -1,10 +1,10 @@
-name: HWRT cutover runtime matrix
+name: HWRT exact published heads current-main qualification
 on:
   push:
     branches:
       - hwrt/reconcile-audit-a174cc14
 permissions:
-  contents: write
+  contents: read
 jobs:
   qualify:
     name: HWRT PR ${{ matrix.pr }}
@@ -15,29 +15,29 @@ jobs:
       matrix:
         include:
           - pr: "429"
-            ref: 8afe8afa07f1965c52bfe3fef7e5b9a91442a120
+            ref: e87baf38630821b742c7e0db97caaeaec2c3d915
           - pr: "452"
-            ref: 515fc8c26faaa0eadf1eae44315d0cb92000bf9f
+            ref: 139bd0cd7837ce7f6ad35124e96fdc229efe559a
           - pr: "595"
-            ref: 7c0d123490ea53a0d79f5c96563165bc79f09b37
+            ref: c511a0a87da044ff14dd4fac125a30b6e2a0c3f6
           - pr: "602"
-            ref: 76bdb8db49ceedbf94498aabf4c3572dac92f752
+            ref: 4a81cd84f3444c70828af9ea23a334df0b921a08
           - pr: "633"
-            ref: 3420c344bb918a9fcd0411b4e1e047f5d10d1cac
+            ref: 9736bcd5dc71edbd637067dda4ee1e5d889867cf
           - pr: "634"
-            ref: 6f66a7fcae4bd74585477a00cc7ab700a90e6971
+            ref: 2024aaf265fea33152f40992527debe52452e90b
+          - pr: "691"
+            ref: e6f13947fe984f48ece345c4341dc6abc3ac85ec
           - pr: "713"
-            ref: 5df6b4afa7390a3387a633bf236d9036b884c5e7
+            ref: 47a8af08a834df20f4656b24a2b5abc8ee5d55b0
           - pr: "714"
-            ref: 75104b9d601963c3576554dc4291ec433b9439f3
+            ref: fc421cd859258e32adc9400c59ae684329f5daf2
           - pr: "756"
-            ref: 9edf6b104b5a13386aa91f3123bf7e25d6cc5644
+            ref: 8366dc639d0097da88f24f9dc1fce0603d56ef8c
     env:
-      OLD_BASE: 8c4e6633098326b94873f86140974306824b0cce
-      NEW_BASE: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
-      RESOLUTION: b6d86cbe903f32c6bab04381eccf1471c92329ba
-      RESOLUTION_OLD: 3420c344bb918a9fcd0411b4e1e047f5d10d1cac
-      OLD_HEAD: ${{ matrix.ref }}
+      NEW_BASE: 732f275cd49c9050313eb57a9622a4fa906c0879
+      OLD_CUTOVER: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
+      HEAD_PIN: ${{ matrix.ref }}
       PR_NUMBER: ${{ matrix.pr }}
       VICTORY_D3D12_WARP: "1"
     steps:
@@ -45,81 +45,35 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
           fetch-depth: 0
-      - name: Reconcile exact feature delta
-        id: reconcile
+          persist-credentials: false
+      - name: Integrate exact current upstream without changing public refs
+        id: integration
         shell: bash
         run: |
           set -euo pipefail
-          git config user.name "HWRT reconciliation"
+          git config user.name "HWRT qualification"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config core.autocrlf false
-          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git refs/heads/main
+          test "$(git rev-parse HEAD)" = "$HEAD_PIN"
+          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git "$NEW_BASE"
           test "$(git rev-parse FETCH_HEAD)" = "$NEW_BASE"
-          git cat-file -e "$RESOLUTION^{commit}"
-          mkdir -p "$RUNNER_TEMP/hwrt"
-          audit="$RUNNER_TEMP/hwrt"
-          resolved=(
-            crates/victory-gpu/src/descriptor/host.rs
-            crates/victory-gpu/src/draw.rs
-            crates/victory-gpu/src/host.rs
-            crates/victory-gpu/src/host/rtstamps.rs
-            crates/victory-gpu/src/list.rs
-            crates/victory-gpu/src/list/thin.rs
-            crates/victory-gpu/src/pipeline.rs
-            crates/victory-gpu/src/pool.rs
-            crates/victory-gpu/src/shader_cache.rs
-            crates/victory-shader/src/emit/lower.rs
-            crates/victory-shader/src/structure.rs
-            run.conf.default
-          )
-          excludes=(':!docs/SETTINGS.md')
-          for file in "${resolved[@]}"; do excludes+=(":!$file"); done
-          git diff --binary --full-index "$OLD_BASE" "$OLD_HEAD" -- . "${excludes[@]}" > "$audit/feature.patch"
-          git checkout --detach "$NEW_BASE"
-          git apply --3way --index "$audit/feature.patch"
-          for file in "${resolved[@]}"; do
-            if git diff --quiet "$OLD_BASE" "$OLD_HEAD" -- "$file"; then
-              echo "UNCHANGED $file"
-              continue
-            fi
-            git checkout "$RESOLUTION" -- "$file"
-            if [[ "$file" == crates/victory-shader/src/structure.rs ]] &&
-               [[ "$(git rev-parse "$OLD_HEAD:$file")" == 92eb2ef5560c15cc67fcc378f7b18d6da29caa56 ]] &&
-               [[ "$(git rev-parse "$RESOLUTION_OLD:$file")" == 541af9f4ae43acb1d1672aa617780017abb655d6 ]]; then
-              echo "VERIFIED TEST REORDER ONLY $file"
-              for name in sat_under_atoms_and_implies_atom_handle_deep_diamonds sat_with_substituted_joins_separates_then_and_else_lanes sat_with_within_any_rules_out_lanes_outside_every_edge sat_with_refuses_rather_than_guesses; do
-                grep -F "fn $name(" "$file"
-              done
-            elif ! git diff --quiet "$RESOLUTION_OLD" "$OLD_HEAD" -- "$file"; then
-              echo "VARIANT $file"
-              git diff --binary --full-index "$RESOLUTION_OLD" "$OLD_HEAD" -- "$file" > "$audit/variant.patch"
-              git apply --3way --index "$audit/variant.patch"
-            else
-              echo "IDENTICAL $file"
-            fi
-          done
-          git checkout "$RESOLUTION" -- crates/victory-gpu/src/host/rtstamps/tally.rs crates/victory-shader/src/ir.rs
-          test ! -e docs/HWRT.md
-          { printf '# Hardware ray tracing settings\n\n'; git show "$OLD_HEAD:docs/SETTINGS.md" | awk '/^### Hardware ray tracing \(experimental\)/ {p=1} p && /^### / && !/^### Hardware ray tracing \(experimental\)/ {exit} p {print}'; } > docs/HWRT.md
-          grep -q 'VICTORY_HW_RT_LIFT' docs/HWRT.md
-          python -c "from pathlib import Path; paths=['crates/victory-shader/src/emit/rayquery.rs','docs/HWRT.md']; [(p.write_bytes(p.read_bytes().rstrip(bytes([10,13]))+bytes([10]))) for p in map(Path,paths)]"
-          git add docs/HWRT.md crates/victory-shader/src/emit/rayquery.rs
-          git diff --cached --check
-          git diff --cached --stat
-          tree=$(git write-tree)
-          candidate=$(printf 'Reconcile HWRT PR #%s against current main\n' "$PR_NUMBER" | git commit-tree "$tree" -p "$OLD_HEAD" -p "$NEW_BASE")
-          git checkout --detach "$candidate"
-          git merge-base --is-ancestor "$OLD_HEAD" HEAD
+          git merge-base --is-ancestor "$OLD_CUTOVER" "$HEAD_PIN"
+          git merge --no-ff --no-edit "$NEW_BASE"
           git merge-base --is-ancestor "$NEW_BASE" HEAD
+          git diff "$HEAD_PIN" HEAD --stat
+          git diff "$NEW_BASE" HEAD --check
+          git diff "$NEW_BASE" HEAD --stat
+          git rev-parse HEAD HEAD^{tree}
           test -z "$(git status --porcelain)"
-          echo "CANDIDATE $candidate" | tee "$audit/candidate.txt"
-          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-b5ee9dfe-v4"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Production compilation and exact tests
+      - name: Production compilation
+        shell: bash
+        run: cargo check --locked --release --workspace --all-targets
+      - name: Exact runtime tests
+        if: always() && steps.integration.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
-          cargo check --locked --release --workspace --all-targets
           tests() {
             local log
             log=$(mktemp)
@@ -127,24 +81,21 @@ jobs:
             grep -E 'test result: ok\. [1-9][0-9]* passed' "$log" >/dev/null
             rm "$log"
           }
-          tests -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1
-          tests -p victory-hle --lib xboxbvh -- --test-threads=1
+          if [[ "$PR_NUMBER" != 691 ]]; then
+            tests -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1
+            tests -p victory-hle --lib xboxbvh -- --test-threads=1
+          fi
           if [[ "$PR_NUMBER" == 595 || "$PR_NUMBER" == 714 ]]; then
             tests -p victory-gpu --features diagnostics --lib builder_lean -- --test-threads=1
           fi
           if [[ "$PR_NUMBER" == 429 ]]; then
             tests -p victory-gpu --features diagnostics --lib freed -- --test-threads=1
           fi
+          tests -p victory-shader --lib rayquery -- --test-threads=1
       - name: Full shader qualification
-        if: always() && steps.reconcile.outcome == 'success'
+        if: always() && steps.integration.outcome == 'success'
         shell: bash
         run: cargo test --locked --release -p victory-shader --lib -- --test-threads=1
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: hwrt-reconcile-${{ matrix.pr }}
-          path: ${{ runner.temp }}/hwrt/
-          if-no-files-found: warn
   baseline:
     name: Current upstream WARP control
     runs-on: windows-latest
@@ -153,11 +104,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
+          repository: lobomfz/VIctory-xmem
+          ref: 732f275cd49c9050313eb57a9622a4fa906c0879
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Current-main full shader suite
+      - name: Current-main all-targets
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = b5ee9dfe45797078b6494f318ad55d2b1bafe21c
+          test "$(git rev-parse HEAD)" = "732f275cd49c9050313eb57a9622a4fa906c0879"
+          cargo check --locked --release --workspace --all-targets
+      - name: Current-main full shader suite
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "732f275cd49c9050313eb57a9622a4fa906c0879"
           cargo test --locked --release -p victory-shader --lib -- --test-threads=1
