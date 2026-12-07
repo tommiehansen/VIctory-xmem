@@ -1,7 +1,7 @@
-name: DR XLVII standalone PSO borrowed binding
+name: DR XLVIII PSO bound depth owner
 on:
   push:
-    branches: ['btd/dr47-pso-borrowed-binding-20261207']
+    branches: ['btd/dr48-pso-bound-owner-20261207']
 jobs:
   host:
     runs-on: windows-latest

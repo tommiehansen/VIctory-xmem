@@ -493,6 +493,8 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    // Stable committed DSV owner, refreshed at bind and replay.
+    depth_owners: Option<crate::resource::DepthOwners>,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -1444,14 +1446,20 @@ impl State {
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
+        self.depth_owners = None;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             #[cfg(test)]
             let legacy=DR42_PSO_LEGACY.get();
             #[cfg(not(test))]
             let legacy=false;
-            let texture=if legacy {crate::resource::host_resource(record.resource)}
-                else {crate::resource::depth_binding(record.resource)}?;
+            let texture=if legacy {
+                crate::resource::host_resource(record.resource)?
+            } else {
+                let (texture,owners)=crate::resource::depth_binding(record.resource)?;
+                self.depth_owners=owners;
+                texture
+            };
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
@@ -2027,7 +2035,11 @@ impl State {
                 list.twin_use(self.depth as This,false,!PSO_READONLY);
                 crate::list::ensure_state(list,self.depth as This,state);
             } else {
-                list.settle_pso_depth(self.depth as This,state,!PSO_READONLY);
+                if let Some((depth,twin))=&self.depth_owners {
+                    list.settle_bound_depth(depth,twin.as_ref(),state,!PSO_READONLY);
+                } else {
+                    list.settle_pso_depth(self.depth as This,state,!PSO_READONLY);
+                }
             }
         }
         self.settled = (list.epoch(), self.depth, settled_state);

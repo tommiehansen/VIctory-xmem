@@ -5334,10 +5334,15 @@ impl HostList {
     // Already legalized against this exact host owner's immutable flags.
     #[inline]
     fn move_copy_legal(&self,copy:std::sync::Arc<crate::resource::HostTexture>,wanted:u32)->Option<u32> {
+        self.move_copy_legal_owner(std::borrow::Cow::Owned(copy),wanted)
+    }
+
+    #[inline]
+    fn move_copy_legal_owner(&self,copy:std::borrow::Cow<'_,std::sync::Arc<crate::resource::HostTexture>>,wanted:u32)->Option<u32> {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        match states.entry(std::sync::Arc::as_ptr(copy.as_ref()) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted, wanted, copy.into_owned()));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -5431,14 +5436,26 @@ impl HostList {
     /// Both the twin map and the state table retain the original owners.
     pub(crate) fn settle_pso_depth(&self,resource:crate::object::This,wanted:u32,write:bool) {
         let Some((depth,twin))=crate::resource::depth_owners(resource) else {return;};
+        self.settle_depth_owner(std::borrow::Cow::Owned(depth),twin.as_ref(),wanted,write);
+    }
+
+    // Same state machine, using the strong owner of the actual DSV.
+    pub(crate) fn settle_bound_depth(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
+        twin:Option<&std::sync::Arc<crate::resource::Twin>>,wanted:u32,write:bool) {
+        self.settle_depth_owner(std::borrow::Cow::Borrowed(depth),twin,wanted,write);
+    }
+
+    #[inline]
+    fn settle_depth_owner(&self,depth:std::borrow::Cow<'_,std::sync::Arc<crate::resource::HostTexture>>,
+        twin:Option<&std::sync::Arc<crate::resource::Twin>>,wanted:u32,write:bool) {
         if let Some(twin)=twin {
-            self.twin_use_owned::<false>(&depth,&twin,write);
+            self.twin_use_owned::<false>(depth.as_ref(),twin,write);
         }
         // Legalize once; depth settlement cannot request RTV/UAV bits.
         let wanted=legal_depth_for(depth.flags(),wanted);
-        // Same list-owned Arc retention as transition().
+        // The state table retains the owner; clone only on vacant entry.
         let texture:&'static ID3D12Resource=unsafe {&*std::ptr::from_ref(&depth.texture)};
-        if let Some(before)=self.move_copy_legal(depth,wanted) {
+        if let Some(before)=self.move_copy_legal_owner(depth,wanted) {
             let barrier=transition(texture,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(wanted as i32));
             unsafe {self.list.barriers(&[barrier]);}
         }
