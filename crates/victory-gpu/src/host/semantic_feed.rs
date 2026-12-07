@@ -548,8 +548,14 @@ fn dr15_submission_replay_exact() {
     let mode=std::env::var("DR15_REPLAY_MODE").expect("baseline or semantic");
     assert!(mode=="baseline" || mode=="semantic");
     let semantic=mode=="semantic";
-    let separate=std::env::var("DR15_REPLAY_SEPARATE").as_deref()==Ok("1");
-    super::DR15_SEPARATE_UPLOAD.set(separate);
+    let forced_separate=std::env::var("DR15_REPLAY_SEPARATE").ok().map(|value|{
+        assert!(value=="0" || value=="1");
+        value=="1"
+    });
+    let separate=forced_separate.unwrap_or(false);
+    // Keep historical diagnostic controls and the production default
+    // distinct; the strict replay must exercise the real policy.
+    super::DR15_SEPARATE_UPLOAD.set(forced_separate);
     // Historical timestamp pairs use the direct queue clock. The strict
     // uninstrumented replay qualifies the actual copy-lane default.
     let copy_queue=std::env::var_os("DR15_REPLAY_SEPARATE").is_none()
@@ -592,6 +598,7 @@ fn dr15_submission_replay_exact() {
     let timed=std::env::var("DR15_REPLAY_TIMESTAMPS").as_deref()==Ok("1");
     if timed {super::stamps::replay_enable();}
     let mut gpu_trace=Vec::with_capacity(frames);
+    let mut policy_counts=[0u64;3];
     for frame in 0..WARM+frames {
         let kind=frame%4;
         let ranges:Vec<(usize,usize)>=match kind {
@@ -652,12 +659,16 @@ fn dr15_submission_replay_exact() {
         // This replay executes synchronously. All inline-safe native heap
         // updates use the real direct prelude. The async replay below
         // independently requires the large-update COPY lane per flight.
-        let inline=semantic && bytes>0 && !separate && (!copy_queue || super::event_inline(true,bytes));
-        let lane=semantic && bytes>0 && copy_queue && !super::event_inline(true,bytes);
+        let separate_event=super::event_separate(true,bytes,runs);
+        let inline=semantic && bytes>0 && !separate_event && (!copy_queue || super::event_inline(true,bytes));
+        let lane=semantic && bytes>0 && copy_queue && !separate_event && !super::event_inline(true,bytes);
         assert_eq!(super::DR15_INLINE_UPLOADS.swap(0,Ordering::Relaxed),u64::from(inline),
             "small direct prelude or historical inline control must actually execute");
         assert_eq!(super::DR15_COPY_UPLOADS.swap(0,Ordering::Relaxed),u64::from(lane),
             "large reference copy-lane path must actually execute");
+        if semantic && frame>=WARM && bytes>0{
+            policy_counts[if inline{0}else if lane{1}else{2}]+=1;
+        }
         if semantic && frame==3 {
             assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
         }
@@ -704,6 +715,7 @@ fn dr15_submission_replay_exact() {
         println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
     }
+    println!("DR15_REPLAY_POLICY mode={mode} inline={} copy_lane={} separate={}",policy_counts[0],policy_counts[1],policy_counts[2]);
     println!("DR15_REPLAY_EXACT mode={mode} frames={frames} warmup={WARM} bytes={n}");
 }
 

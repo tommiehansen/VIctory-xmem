@@ -4252,10 +4252,13 @@ impl Host {
         // preceding consumer, so avoid its extra execute/signal/wait even
         // for dense writes. Asynchronous large updates retain the COPY
         // lane; small inline-safe events avoid its fixed overhead.
-        let direct_inline=allow_inline && dirty.is_empty() && piece_uploads.is_empty()
-            && events.as_ref().is_some_and(|u|u.copy_only() && event_inline(synchronous,u.counts().0));
+        let direct=if allow_inline && dirty.is_empty() && piece_uploads.is_empty(){
+            events.as_ref().filter(|u|u.copy_only()).map(send::EventUpload::counts)
+        }else{None};
+        let separate=direct.is_some_and(|(bytes,runs)|event_separate(synchronous,bytes,runs));
+        let direct_inline=!separate && direct.is_some_and(|(bytes,_)|event_inline(synchronous,bytes));
         let mut extra_copy=None;
-        if !direct_inline && (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
+        if !direct_inline && !separate && (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
             if let Some(prior)=prior {
                 if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
                     let upload=events.as_ref();
@@ -4302,10 +4305,7 @@ impl Host {
         }
         // Only a copy-only semantic destination may share the consumer call.
         // Legacy scatter and mixed shadow sends retain their decay boundary.
-        let inline = allow_inline && dirty.is_empty() && piece_uploads.is_empty()
-            && events.as_ref().is_some_and(send::EventUpload::copy_only);
-        #[cfg(test)]
-        let inline = inline && !DR15_SEPARATE_UPLOAD.get();
+        let inline=direct.is_some() && !separate;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if dirty.is_empty() { None } else { send::take(self, &dirty) };
@@ -7087,6 +7087,16 @@ impl HostList {
 
 fn event_inline(synchronous:bool,bytes:u64)->bool{bytes!=0 && (synchronous || bytes<=16<<10)}
 
+// A synchronous single cache-line update needs neither a COPY queue
+// fence edge nor an explicit inline COPY_DEST -> COMMON barrier.
+// Keep the original implicit buffer decay boundary. Larger/batched
+// and asynchronous uploads retain the existing scheduling policy.
+fn event_separate(synchronous:bool,bytes:u64,runs:u64)->bool{
+    #[cfg(test)]
+    if let Some(separate)=DR15_SEPARATE_UPLOAD.get(){return separate;}
+    synchronous && (1..=64).contains(&bytes) && runs==1
+}
+
 #[cfg(test)]
 #[test]
 fn dr15_small_event_queue_cutoff(){
@@ -7099,6 +7109,11 @@ fn dr15_small_event_queue_cutoff(){
     assert!(!event_inline(false,128<<10));
     assert!(event_inline(true,128<<10));
     assert!(event_inline(true,64<<20));
+    assert!(event_separate(true,64,1));
+    assert!(!event_separate(false,64,1));
+    assert!(!event_separate(true,65,1));
+    assert!(!event_separate(true,64,2));
+    assert!(!event_separate(true,0,1));
 }
 
 #[cfg(test)]
@@ -7106,7 +7121,7 @@ static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::A
 #[cfg(test)]
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
-thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
+thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)}; }
 #[cfg(test)]
 thread_local! { static DR15_COPY_QUEUE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)}; }
 #[cfg(test)]
