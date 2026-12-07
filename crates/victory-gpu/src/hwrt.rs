@@ -933,6 +933,33 @@ fn sanitize_destinations_overlap(a_base: u64, a: SanitizeTask, b_base: u64, b: S
 }
 
 fn pack_homogeneous_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
+    if tasks.is_empty() || tasks.len() > 7 { return None; }
+    let first = tasks[0];
+    let mut groups = 0u32;
+    let mut useful = 0u32;
+    let mut params = [0; 32];
+    let mut ends = [0u64; 7];
+    for (i,t) in tasks.iter().enumerate() {
+        if (t.kind,t.mode) != (first.kind,first.mode) { return None; }
+        let g=t.groups();
+        useful=useful.checked_add(g)?;
+        if useful>65535 { return None; }
+        groups=groups.max(g);
+        let start=u64::from(t.dst);
+        let end=start+u64::from(t.count)*12;
+        if tasks[..i].iter().zip(&ends[..i]).any(|(other,&other_end)|
+            start<other_end && u64::from(other.dst)<end) { return None; }
+        ends[i]=end;
+        params[i*4..i*4+4].copy_from_slice(&[t.src,t.dst,t.count,t.limit]);
+    }
+    if groups*tasks.len() as u32>useful+useful/4 { return None; }
+    params[28]=first.kind;
+    params[29]=first.mode;
+    Some((params,groups,tasks.len() as u32))
+}
+
+#[cfg(test)]
+fn pack_homogeneous_graph_original(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
     pack_sanitize_graph(tasks)?;
     let first = *tasks.first()?;
     if !tasks.iter().all(|t| (t.kind, t.mode) == (first.kind, first.mode)) { return None; }
@@ -948,6 +975,7 @@ fn pack_homogeneous_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32
     params[29] = first.mode;
     Some((params, groups, tasks.len() as u32))
 }
+
 
 struct SanitizeGraph {
     src: ID3D12Resource,
@@ -7121,7 +7149,7 @@ impl HwRtManager {
             if src_base < dst_base.checked_add(*dst_size)? && *dst_base < src_base.checked_add(src_size)? { return None; }
             let task = SanitizeTask::checked(src.checked_sub(src_base)?, dst.checked_sub(*dst_base)?,
                 src_size, *dst_size, count, limit, mode, kind)?;
-            Some((shadow.buffer.clone(), buffer.clone(), src_base, *dst_base, task))
+            Some((shadow.buffer.as_raw(), buffer.as_raw(), src_base, *dst_base, task))
         })();
         let Some((source, dest, src_base, dst_base, task)) = candidate else {
             self.flush_sanitize_graph(list, work);
@@ -7139,24 +7167,25 @@ impl HwRtManager {
             self.flush_sanitize_graph(list, work);
         }
         if let Some(i) = work.sanitize_graphs.iter().position(|g|
-            g.src.as_raw() == source.as_raw() && g.dst.as_raw() == dest.as_raw()
+            g.src.as_raw() == source && g.dst.as_raw() == dest
                 && g.src_base == src_base && g.dst_base == dst_base
                 && g.tasks.first().is_some_and(|t| (t.kind, t.mode) == (task.kind, task.mode)))
         {
             let graph = &mut work.sanitize_graphs[i];
             if graph.tasks.len() < 7 {
+                // Each checked task has at most two groups and the
+                // global overlap check above excludes every prior write.
+                // Seven tasks cannot exceed the dispatch limit.
                 graph.tasks.push(task);
-                // Partial groups may grow into an admissible group; final
-                // minimum count and padding are checked only at recording.
-                if pack_sanitize_graph(&graph.tasks).is_some() { return; }
-                graph.tasks.pop();
+                return;
             }
             self.record_graph(list, work.sanitize_graphs.swap_remove(i));
         }
         if work.sanitize_graphs.len() == 8 {
             self.flush_sanitize_graph(list, work);
         }
-        work.sanitize_graphs.push(SanitizeGraph { src: source, dst: dest, src_base, dst_base, tasks: vec![task] });
+        work.sanitize_graphs.push(SanitizeGraph { src: shadow.expect("validated shadow").buffer.clone(),
+            dst: work.piece.as_ref().expect("validated scratch").0.clone(), src_base, dst_base, tasks: vec![task] });
     }
 
     /// An empty geometry in the place of one of the title's (NaN vertices or
@@ -10735,6 +10764,44 @@ mod tests {
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
         }
+        }
+    }
+
+    #[test]
+    fn sanitize_single_pass_matches_original() {
+        let mut seed=53u64;
+        for len in 0..=8 {
+            for mode in 0..6 {
+                for _ in 0..128 {
+                    let tasks:Vec<_>=(0..len).map(|i|{
+                        seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let count=match mode {0=>65,1=>1,2=>(seed%128+1) as u32,3=>u32::MAX,_=>64};
+                        SanitizeTask {src:i*2048,dst:if mode==4 {(seed%8) as u32*128} else {i*2048},count,limit:12,
+                            mode:if mode==5 {i%2} else {0},kind:0}
+                    }).collect();
+                    assert_eq!(pack_homogeneous_graph(&tasks),pack_homogeneous_graph_original(&tasks));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired sanitation admission benchmark"]
+    fn sanitize_single_pass_bench() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario,n) in [("five",5),("seven",7),("mixed",7),("overlap",7)] {
+            let tasks:Vec<_>=(0..n).map(|i|SanitizeTask{src:i*2048,dst:if scenario=="overlap" {0} else {i*2048},
+                count:65,limit:12,mode:if scenario=="mixed" {i%2} else {0},kind:0}).collect();
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let start=Instant::now();
+                    for _ in 0..65536 {
+                        let t=black_box(&tasks);
+                        black_box(if new {pack_homogeneous_graph(t)} else {pack_homogeneous_graph_original(t)});
+                    }
+                    println!("sanitize_admission,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
         }
     }
 
