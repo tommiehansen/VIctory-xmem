@@ -544,6 +544,18 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const QUERY_OBSERVATION: u64 = after(17);
+
+fn certified_depth_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    !cfg!(feature="diagnostics") && *ON.get_or_init(||crate::switch::on("VICTORY_CERTIFIED_DEPTH_DRAWS"))
+}
+
+extern "system" fn query_observation(this:This,_heap:This,_kind:u32,_index:u32) {
+    // The base query mark is a no-op; still remember every observation
+    // boundary for the complete-recording admission proof.
+    if certified_depth_on() {front(this).put(QUERY_OBSERVATION,&[]);}
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -851,7 +863,15 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let ops=crate::guest_draw::Ops {
+        reset:RESET,close:CLOSE,scissors:SCISSORS,draw:Plain::DRAW as u64,
+        allowed:&[SCISSORS,VIEWPORTS,TARGETS,HEAPS,CLEAR_DSV,
+            Plain::DRAW as u64,Plain::TOPOLOGY as u64,Plain::SET_PIPELINE as u64,
+            Plain::STENCIL_REF as u64],
+    };
+    let certified=certified_depth_on() && crate::guest_draw::complete(stream,&ops);
     while i < stream.len() {
+        let start=i;
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
@@ -869,6 +889,25 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        if certified && op==SCISSORS && !skip {
+            use crate::certified_draw::Rect;
+            const EMPTY:Rect=Rect{left:0,top:0,right:0,bottom:0};
+            let mut rects=[EMPTY;32];
+            let (n,end)=crate::guest_draw::scissor_run(stream,start,&ops,&mut rects);
+            if n>1 && !left() {
+                let mut merged=None;
+                super::with_state(list,|host,s|{
+                    merged=s.certified_depth_scissors(host,&rects[..n]);
+                });
+                if merged.is_some() {
+                    super::count_add(n as u64,0,0);
+                    calls+=(2*n-1) as u64;
+                    i=end;
+                    skip=left();
+                    continue;
+                }
+            }
         }
         if run_plain(op, list, w) {
             continue;
@@ -991,7 +1030,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1008,6 +1047,8 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, query_observation as *const ()),
+    (29, query_observation as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1052,7 +1093,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

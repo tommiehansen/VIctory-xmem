@@ -215,3 +215,112 @@ fn native_triangle_selects_its_target_variant_on_each_draw() {
     slot::<Release>(heap, 0x10)(heap);
     slot::<Release>(pipeline, 0x10)(pipeline);
 }
+
+#[test]
+fn dr60_guest_depth_scissors_actual_state() {
+    use victory_shader::native::{header, primitive_header as prim};
+    use crate::certified_draw::Rect;
+    let cache = tempfile::tempdir().unwrap();
+    crate::pipeline::use_pipeline_cache(cache.path().into());
+    let host = crate::host::host().expect("a D3D12 device");
+    let mut regs = [0u32; 128];
+    regs[prim::VS_OUT_CONFIG / 4] = 0x80;
+    regs[prim::POS_FORMAT / 4] = 4;
+    regs[(header::CB_COLOR_CONTROL + prim::STATE_SHIFT) / 4] = 0xcc0010;
+    regs[(header::DB_DEPTH_CONTROL + prim::STATE_SHIFT) / 4] = 0x16;
+    // GFX10 merged-stage procedural triangle, one primitive indexing
+    // vertices 0,1,2. Derive a full-screen triangle from the vertex ID.
+    let primitive: &[u32] = &[
+        0xbefc03ff, 0x1003, 0xbf900009, // m0 = 3 vertices + 1 primitive, alloc
+        0x36040a81, 0x36060a82, // v2 = v5 & 1, v3 = v5 & 2
+        0x7e040d02, 0x7e060d03, // convert to float
+        0x100804ff, 0x40800000, 0x060808f3, // x = 4 * x - 1
+        0x100a06ff, 0x40000000, 0x060a0af3, // y = 2 * y - 1
+        0x7e0c02f0, 0x7e0e02f2, // z = .5, w = 1
+        0x7e1202ff, 0x00200400, // v9 = triangle indices
+        0xf8000941, 9, 0xf80008cf, 0x07060504, 0xbf810000,
+    ];
+    let meta = |n: usize| {
+        let mut words = [0u32; 12];
+        words[..5].copy_from_slice(&[2, 36, n as u32, 0x440, 0x43]);
+        words
+    };
+    let vs_meta = meta(primitive.len());
+    let mut desc = [0usize; 17];
+    desc[1..3].copy_from_slice(&[regs.as_ptr() as usize, size_of_val(&regs)]);
+    desc[13..17].copy_from_slice(&[
+        primitive.as_ptr() as usize,
+        size_of_val(primitive),
+        vs_meta.as_ptr() as usize,
+        size_of_val(&vs_meta),
+    ]);
+    let null = std::ptr::null();
+    let mut pipeline = null;
+    assert_eq!(
+        crate::device::native_graphics(
+            desc.as_ptr() as usize,
+            123,
+            &crate::object::IUNKNOWN,
+            &mut pipeline
+        ),
+        S_OK
+    );
+
+    assert!(crate::pipeline::certified_depth_triangle(pipeline));
+    let heap_desc=[1u64|(1<<32),1,0,0];
+    let mut heap=null;
+    assert_eq!(crate::descriptor::create_heap(null,heap_desc.as_ptr().cast(),
+        &crate::object::IUNKNOWN,&mut heap),S_OK);
+    let rects:Vec<_>=(0..16).map(|i|Rect{left:i%4,top:i/4,right:i%4+1,bottom:i/4+1}).collect();
+    let win=|r:Rect|RECT{left:r.left,top:r.top,right:r.right,bottom:r.bottom};
+    for merged in [false,true] {
+        let list=host.new_list().unwrap();
+        let mut state=crate::draw::State::default();
+        state.set_heaps(&[heap]);state.set_pipeline(pipeline);state.set_topology(&list,4);
+        state.set_viewports(&list,&[D3D12_VIEWPORT{Width:4.0,Height:4.0,MaxDepth:1.0,..Default::default()}]);
+        let desc=ResourceDesc{flags:2,..texture(4,4,40,1)};
+        let mut resource=null;
+        assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x10,null.cast(),&RESOURCE_IIDS[0],&mut resource),S_OK);
+        let mut slot_words=[0u64;16];let handle=slot_words.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(null,resource,null.cast(),handle);
+        state.set_targets(&list,&[],handle);
+        let target=host_resource(resource).unwrap();
+        let dsv=host.dsv(target,None);
+        unsafe{list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAG_DEPTH,1.0,0,None);}
+        state.set_scissors(&list,&[win(rects[0])]);state.draw(&list,3,1,0,0);
+        if merged {
+            let n=state.certified_depth_scissors(&list,&rects[1..]).expect("guest certified state activation");
+            assert!(n<15);
+            println!("DR60_GUEST_DEPTH draws=15->{n} actual");
+        } else {
+            for &rect in &rects[1..] {state.set_scissors(&list,&[win(rect)]);state.draw(&list,3,1,0,0);}
+        }
+        let mut fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();let mut size=0u64;
+        unsafe{host.device.GetCopyableFootprints(&target.GetDesc(),0,1,0,Some(&mut fp),None,None,Some(&mut size));}
+        let read=host.read_back_buffer(size).unwrap();
+        let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&read),
+            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:fp}};
+        let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(target),
+            Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+        unsafe{
+            list.list.ResourceBarrier(&[crate::host::transition(target,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyTextureRegion(&dst,0,0,0,&from,None);
+        }
+        list.close();host.execute(&[&list]);
+        let mut ptr=std::ptr::null_mut();
+        unsafe{
+            read.Map(0,None,Some(&mut ptr)).unwrap();
+            for y in 0..4usize {for x in 0..4usize {
+                let v=ptr.cast::<u8>().add(fp.Offset as usize+y*fp.Footprint.RowPitch as usize+x*4).cast::<f32>().read_unaligned();
+                assert_eq!(v,0.5,"depth pixel {x},{y}, merged={merged}");
+            }}
+            read.Unmap(0,None);
+        }
+        drop(state);drop(list);
+        slot::<Release>(resource,0x10)(resource);
+    }
+    slot::<Release>(heap,0x10)(heap);slot::<Release>(pipeline,0x10)(pipeline);
+    println!("DR60_GUEST_DEPTH 32 exact depth pixels");
+}

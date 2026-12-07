@@ -561,6 +561,18 @@ pub(crate) fn fixed_triangle(this: This) -> bool {
             .is_some_and(|n| n.fixed_triangle)
 }
 
+// The primitive translator accepted only deterministic per-vertex
+// arithmetic, fixed connectivity, no memory/user operands or wave effects.
+// Without a pixel stage this is a depth-only, per-sample operation.
+#[cfg(windows)]
+pub(crate) fn certified_depth_triangle(this: This) -> bool {
+    if this.is_null() {return false;}
+    let p=pipeline(this);
+    p.native.as_ref().is_some_and(|n| n.fixed_triangle &&
+        n.state.target_mask==0 && n.state.depth_control&7==6) &&
+        p.shaders.len()==1 && p.shaders[0].stage=="vertex"
+}
+
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_draw<'a>(
     this: This,

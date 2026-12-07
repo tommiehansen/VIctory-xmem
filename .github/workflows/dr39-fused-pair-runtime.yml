@@ -1,7 +1,7 @@
 name: DR LII fused stencil state elimination
 on:
   push:
-    branches: ['btd/dr59-certified-draw-20261207']
+    branches: ['btd/dr60-certified-guest-depth-20261207']
 jobs:
   host:
     runs-on: windows-latest
@@ -12,6 +12,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --release --lib dr60_ -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr59_ -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr52_stencil_run_exact -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr40_selected_ranges_exact -- --nocapture --test-threads=1
