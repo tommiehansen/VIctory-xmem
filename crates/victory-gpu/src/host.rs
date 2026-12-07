@@ -6472,6 +6472,36 @@ impl HostList {
         Some(index)
     }
 
+    #[cfg(test)]
+    pub(crate) fn dev2_prepare_native_raw_legacy(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let key = crate::records::native_raw_key(prepared);
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
+        let key = key?;
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let mut deferred = self.deferred();
+        // A separate control retains the native shader and all admission,
+        // validation, allocation and retirement work, but bypasses reuse.
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cache = *CACHE.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_CACHE").as_deref() != Ok("0"));
+        let hit = if cache { deferred.native_raw_cache.get(&key).copied() } else { None };
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,
+            if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
+        if let Some(index) = hit { return Some(index); }
+        let lease = crate::records::native_raw_publish(prepared)?;
+        let index = lease.index();
+        deferred.native_raw.push(lease);
+        // Keep the cache bounded even for long recordings with unique tables.
+        if cache && deferred.native_raw_cache.len() < 1024 {
+            deferred.native_raw_cache.insert(key, index);
+        }
+        Some(index)
+    }
+
     pub(crate) fn prepare_native_raw_minimum_owned(&self, prepared: crate::records::NativeRawPrepared) -> Option<u32> {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
