@@ -203,3 +203,131 @@ pub(crate) fn dr35_admit(enabled: bool, capacity: u32, producer: Dr35VisibilityP
         producer.index < capacity && producer.side_effect_free && producer.conservative)
         .then_some(u64::from(producer.index) * 8)
 }
+
+/// Bounded native visibility recording. The caller must prove that the
+/// producer's coverage is a conservative superset of every consumer draw,
+/// that intervening state/content cannot invalidate that proof, and that
+/// skipped draws have no other observable effects. Guest query semantics
+/// are not silently changed. Historical visibility is an admission hint,
+/// never a predicate value.
+#[cfg(windows)]
+pub(crate) mod fused {
+    use crate::host::HostList;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    /// Exact caller-owned content/state generation. A different generation
+    /// rejects the plan; this is not a hash of mutable scene data.
+    #[derive(Clone,Copy,PartialEq,Eq)]
+    pub(crate) struct Certificate {
+        pub generation: u64,
+        pub conservative: bool,
+        pub side_effect_free: bool,
+    }
+
+    pub(crate) struct Plan {
+        certificate: Certificate,
+        count: u32,
+        width: u32,
+        groups: u32,
+    }
+
+    impl Plan {
+        /// No native objects, locks, GPU calls or allocations on rejection.
+        /// The caller supplies retired visibility results and current proof.
+        /// A lower bound on expected avoided IA work is a scheduling hint;
+        /// every actual suppression still requires a fresh query.
+        pub(crate) fn admit(enabled: bool, current: Certificate, prior: Certificate,
+            count: u32, width: u32, instances: u32, retired: &[u64]) -> Option<Self> {
+            if !enabled || current!=prior || current.generation==0 || !current.conservative ||
+                !current.side_effect_free || count==0 || count>256 || width==0 || width>8 {
+                return None;
+            }
+            let groups=count.div_ceil(width);
+            if retired.len()!=groups as usize {return None;}
+            let hidden = retired.iter().enumerate().filter(|(_,v)|**v==0)
+                .map(|(i,_)|(count-i as u32*width).min(width) as u64).sum::<u64>();
+            // Coarse fixed floor, not a guarantee of performance. The pass
+            // itself must already exist in both paths.
+            if hidden* u64::from(instances)*3 < 8192 {return None;}
+            Some(Self {certificate:current,count,width,groups})
+        }
+    }
+
+    /// One recording owns its native heap and predicate buffer. No pooling
+    /// or reuse until retirement is needed for correctness.
+    pub(crate) struct Recording {
+        plan: Plan,
+        heap: ID3D12QueryHeap,
+        result: ID3D12Resource,
+    }
+
+    pub(crate) struct Resolved {
+        plan: Plan,
+        result: ID3D12Resource,
+    }
+
+    impl Recording {
+        pub(crate) fn new(device: &ID3D12Device, plan: Plan) -> Option<Self> {
+            let mut heap:Option<ID3D12QueryHeap>=None;
+            unsafe {device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type:D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count:plan.groups, NodeMask:0,
+            },&mut heap).ok()?;}
+            let mut result:Option<ID3D12Resource>=None;
+            unsafe {device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:u64::from(plan.groups)*8,
+                    Height:1,DepthOrArraySize:1,MipLevels:1,
+                    SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},
+                    Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut result).ok()?;}
+            Some(Self {plan,heap:heap?,result:result?})
+        }
+
+        /// Wrap the already required producer draws, never add a proxy pass.
+        /// This method consumes the recording; every query is initialized in
+        /// this recording before it is resolved.
+        pub(crate) fn produce(self, list: &HostList, mut draw: impl FnMut(u32)) -> Resolved {
+            list.keep(&self.heap);
+            list.keep(&self.result);
+            for group in 0..self.plan.groups {
+                unsafe {list.list.BeginQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,group);}
+                for index in group*self.plan.width..((group+1)*self.plan.width).min(self.plan.count) {
+                    draw(index);
+                }
+                unsafe {list.list.EndQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,group);}
+            }
+            unsafe {
+                list.list.ResolveQueryData(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,0,self.plan.groups,&self.result,0);
+                list.list.ResourceBarrier(&[crate::host::transition(&self.result,
+                    D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PREDICATION)]);
+            }
+            Resolved {plan:self.plan,result:self.result}
+        }
+    }
+
+    impl Resolved {
+        /// Must be recorded after the producer in the same ordered GPU
+        /// submission. A changed certificate takes the original draw path.
+        /// No CPU visibility read, no fence wait, no previous zero culling.
+        pub(crate) fn consume(&self,list: &HostList,current: Certificate,mut draw: impl FnMut(u32)) {
+            if current!=self.plan.certificate {
+                for index in 0..self.plan.count {draw(index);}
+                return;
+            }
+            list.keep(&self.result);
+            for group in 0..self.plan.groups {
+                unsafe {list.list.SetPredication(&self.result,u64::from(group)*8,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+                for index in group*self.plan.width..((group+1)*self.plan.width).min(self.plan.count) {
+                    draw(index);
+                }
+            }
+            unsafe {list.list.SetPredication(None::<&ID3D12Resource>,0,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+        }
+
+        #[cfg(test)]
+        pub(crate) fn result(&self)->&ID3D12Resource {&self.result}
+        pub(crate) fn groups(&self)->u32 {self.plan.groups}
+    }
+}
