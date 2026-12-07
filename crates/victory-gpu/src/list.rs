@@ -1672,7 +1672,9 @@ fn read_back(
     };
     list.ran(crate::waits::COPIES);
     if native {
-        list.piece_rows(buffer, data, row as usize, rows as usize, row.max(1).next_multiple_of(256) as usize, pitch as usize);
+        if !list.piece_rows(&buffer,data as u64,row,rows,row.max(1).next_multiple_of(256),pitch) {
+            crate::host::fail(format_args!("native texture readback destination refused"));
+        }
     } else {
         list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     }
@@ -2802,6 +2804,7 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     count_value_wait(this, address);
+    #[cfg(windows)]
     let (address,native_lifetime)=crate::semantic_observer::native_value_address(address,if wide{8}else{4})
         .unwrap_or_else(|()|crate::host::fail(format_args!("native value wait has no exact placement")))
         .unwrap_or((address,0));
