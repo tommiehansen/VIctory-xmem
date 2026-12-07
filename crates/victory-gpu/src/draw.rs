@@ -247,6 +247,155 @@ void main() { output.Store(0,native_data.Load(0)); output.Store(4,residual.Load(
     println!("DR34_MIXED_RUNTIME_EXACT admitted=1 warm_fallback=1 transactional_failures=3");
 }
 
+#[cfg(test)]
+thread_local! {
+    static DR36_MIXED_ASIDE:std::cell::Cell<Option<(usize,usize,u32)>>=const{std::cell::Cell::new(None)};
+}
+
+#[test]
+fn dr36_mixed_full_bind() {
+    use victory_shader::emit::USER_NATIVE_RAW_SRV;
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let _=crate::records::canon();
+    let heap=crate::descriptor::canon_heap(4).expect("CPU title heap");
+    let table=heap.start;
+    let mut state=State::default();
+    state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+    state.set_table(true,2,table);
+    let used=[
+        UsedResource {kind:ResourceType::Srv,root:RootType::Table,
+            table_offset_dwords:0,lower_bound:0,stride:0,dwords:8,user_data:0,slot:2},
+        UsedResource {kind:ResourceType::Srv,root:RootType::Table,
+            table_offset_dwords:16,lower_bound:0,stride:0,dwords:8,user_data:0,slot:2},
+    ];
+    let original=TablePlan::new(&used,&[]);
+    let variant=TablePlan::new(&used,&[]).with_native_sources(&used,
+        [(RootType::Other(USER_NATIVE_RAW_SRV),2,0),(RootType::Table,2,16)].into_iter(),&[])
+        .unwrap().with_mixed_snapshot(Some(2));
+    let (buffer,data)=host.shared_buffer(4096).unwrap();
+    let (snapshot,copy)=host.shared_buffer(4096).unwrap();
+    let (out,readback)=host.shared_buffer(4096).unwrap();
+    let start=0x32_2100_0000u64;
+    let resource:[u32;14]=std::array::from_fn(|k|match k{0=>1,1|13=>0,_=>0x3a00+k as u32});
+    let mut desc=[0u32;16];
+    (desc[1],desc[2],desc[6],desc[8])=(1,0x1688,32,1);
+    (desc[10],desc[11])=(start as u32,(start>>32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(),&resource,&desc,table);
+    let header=unsafe{(table as *const [u32;4]).read()};
+    let (tail,high)=victory_shader::emit::record_range_words(header[1],header[2],start,128);
+    crate::descriptor::put_record_range(table,tail);
+    crate::descriptor::put_record(table,[crate::descriptor::VIEW_TAG,header[1],header[2],crate::records::BUFFER|high]);
+    // Residual CPU bytes are retained exactly, including unused holes.
+    unsafe {
+        (table as *mut u32).add(17).write(0x731a4d25);
+        data.cast::<u32>().write(0x72100001);
+    }
+    let resolve=|at,kind|crate::records::native_raw_snapshot_with(at,kind,|a,n|
+        (a==start&&n==128).then(||(buffer.clone(),0)));
+    let proof=|at,kind|crate::records::native_raw_proof_with(at,kind,|a,n|
+        (a==start&&n==128).then(||(buffer.as_raw() as usize,0)));
+    let reserve=|n| {
+        assert_eq!(n,96);
+        Some((copy as u64,0x1000))
+    };
+    use crate::pipeline::host::Stage;
+    let build=|native:bool| {
+        let plan=if native {TablePlan::new(&used,&[]).with_native_sources(&used,
+            [(RootType::Other(USER_NATIVE_RAW_SRV),2,0),(RootType::Table,2,16)].into_iter(),&[])
+            .unwrap().with_mixed_snapshot(Some(2))}
+            else{TablePlan::new(&used,&[])};
+        let shader=crate::pipeline::prc_mixed_fixture_shader(plan,used.to_vec(),native);
+        let source=format!(r#"
+#define RS "RootConstants(num32BitConstants=2,b0), SRV(t0), SRV(t1), UAV(u0){}"
+cbuffer Payload:register(b0) {{uint index;uint offset;}}
+ByteAddressBuffer generic_data:register(t0);
+ByteAddressBuffer residual:register(t1);
+ByteAddressBuffer native_data:register(t2);
+RWByteAddressBuffer output:register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {{output.Store(0,{}.Load(0));output.Store(4,residual.Load(offset-4096+68));output.Store(8,index);}}
+"#,if native{", DescriptorTable(SRV(t2))"}else{""},if native{"native_data"}else{"generic_data"});
+        let (root,pso)=unsafe{
+            let mut code:Option<ID3DBlob>=None;
+            D3DCompile(source.as_ptr().cast(),source.len(),s!("dr36-mixed"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+            let code=code.unwrap();
+            let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+            let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},..Default::default()
+            }).unwrap();
+            (root,pso)
+        };
+        HostPipeline{compute:true,mesh:false,pso,root,
+            stages:vec![Stage{shader,user_data:Some((0,2)),constant_payload:None,root_cbvs:Vec::new(),
+                root_srvs:Vec::new(),root_uavs:Vec::new(),page_param:None}],
+            slots:0,inputs:Vec::new(),rects:false,name:format!("mixed-{native}"),state:String::new()}
+    };
+    let baseline=build(false);
+    let native=build(true);
+    let run=|arm:u8|{
+        let list=host.new_list().unwrap();
+        let mut state=State::default();
+        state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+        state.set_table(true,2,table);
+        state.set_constants(true,3,&[0],0);
+        DR36_MIXED_ASIDE.set(Some((copy as usize,4096,0x1000)));
+        if arm==3 {assert!(state.bind_native_with_snapshot(&list,&baseline,true,&[],None));}
+        let began=std::time::Instant::now();
+        let admitted=if arm==0{None}else{
+            state.native_mixed_plans(&list,&baseline.stages[0].translated().tables,false,
+                &native.stages[0].translated().tables,
+                |a,k|if arm==2{None}else{resolve(a,k)},proof,reserve)
+        };
+        assert_eq!(admitted.is_some(),arm==1);
+        let (p,indices,mixed)=match &admitted{
+            Some((v,s))=>(&native,v.as_slice(),Some(s)),
+            None=>(&baseline,&[][..],None),
+        };
+        assert!(state.bind_native_with_snapshot(&list,p,true,indices,mixed));
+        DR36_MIXED_ASIDE.set(None);
+        unsafe{
+            list.list.SetComputeRootShaderResourceView(1,buffer.GetGPUVirtualAddress());
+            list.list.SetComputeRootShaderResourceView(2,snapshot.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(3,out.GetGPUVirtualAddress());
+            if let Some(&slot)=indices.first(){
+                list.list.SetComputeRootDescriptorTable(4,crate::records::canon().host.gpu_handle(slot));
+            }
+            list.list.Dispatch(1,1,1);
+        }
+        let record=began.elapsed().as_nanos();
+        list.close();host.execute(&[&list]);
+        let total=began.elapsed().as_nanos();
+        unsafe{
+            assert_eq!(std::slice::from_raw_parts(readback.cast::<u32>(),3),
+                [0x72100001,0x731a4d25,indices.first().copied().unwrap_or(0)]);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        (record,total)
+    };
+    for arm in 0..4{let _=run(arm);}
+    // Each arm records and executes the same payload. Timings include
+    // runtime admission, actual State binding, dispatch and completion.
+    for arm in [1u8,2,3] {
+        let measure=|a| {
+            let mut sum=(0u128,0u128);
+            for _ in 0..16 {let (r,t)=run(a);sum.0+=r;sum.1+=t;}
+            sum
+        };
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(measure(0),measure(arm))}
+                else{let c=measure(arm);(measure(0),c)};
+            println!("DR36_MIXED_BIND arm={arm} pair={pair} baseline_record_ns={} candidate_record_ns={} baseline_total_ns={} candidate_total_ns={}",b.0,c.0,b.1,c.1);
+        }
+    }
+    println!("DR36_MIXED_FULL_BIND_EXACT");
+}
+
 struct MixedNativeSnapshot<'a> {
     group:&'a TableGroup,
     table:u64,
@@ -3533,6 +3682,11 @@ impl State {
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
         let bytes = n as usize * 32;
+        #[cfg(test)]
+        let fixture=DR36_MIXED_ASIDE.get();
+        #[cfg(test)]
+        let to=match fixture {Some((to,capacity,_)) if bytes<=capacity=>to,Some(_)=>return None,None=>crate::records::aside(bytes)?};
+        #[cfg(not(test))]
         let to = crate::records::aside(bytes)?;
         unsafe { std::ptr::copy_nonoverlapping(table as *const u8, to as *mut u8, bytes) };
         for &k in uncovered {
@@ -3557,6 +3711,8 @@ impl State {
             };
             unsafe { record.write(words) };
         }
+        #[cfg(test)]
+        if let Some((_,_,offset))=fixture {return Some(offset);}
         Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
     }
 
