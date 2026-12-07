@@ -1,0 +1,33 @@
+name: Dev2 DR33 production multi-draw
+on:
+  push:
+    branches: ['dev2/dr33-multidraw-runtime-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib dr33_ -- --nocapture --test-threads=1 | tee runtime.log
+          grep 'DR33_STREAM_EXACT' runtime.log
+          grep 'DR33_CLAMP_TABLE_EXACT' runtime.log
+          cargo test --locked -p victory-gpu --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
+          cargo check --locked -p victory-gpu --features diagnostics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr33-production-multidraw
+          path: runtime.log
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu
