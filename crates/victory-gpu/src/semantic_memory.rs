@@ -1127,6 +1127,24 @@ mod explicit_alias_tests{
         assert!(!r.current(old)&&r.current(fresh));
     }
     #[test]
+    fn static_offset_alias_has_distinct_bounded_lock_span(){
+        let mut r=Registry::default();
+        let whole=Span::new(0x10000,4096).unwrap();
+        let old=r.allocate(1,whole,true,true).unwrap();
+        let logical=Span::new(0x10100,256).unwrap();
+        let lock=Span::new(0x10300,256).unwrap();
+        assert!(r.attach_alias_owner_with_lock(2,old,logical,lock));
+        assert_eq!(r.object_span(2),Some(logical));
+        assert_eq!(r.object_lock_span(2),Some(lock));
+        assert!(!r.attach_alias_owner_with_lock(3,old,logical,Span::new(0x10f80,256).unwrap()));
+        assert!(!r.attach_alias_owner_with_lock(4,old,logical,Span::new(0x10300,128).unwrap()));
+        r.release(1);
+        assert!(r.current(old));
+        assert_eq!(r.object_lock_span(2),Some(lock));
+        r.release(2);
+        assert!(!r.current(old));
+    }
+    #[test]
     fn unknown_overlap_revokes_the_whole_alias_group(){
         let mut r=Registry::default();
         let whole=Span::new(0x10000,4096).unwrap();

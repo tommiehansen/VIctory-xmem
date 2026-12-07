@@ -84,7 +84,7 @@ pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
         let kind=flags&0x1f80;
         let offset=if flags&0x2040!=0{get::<u32>(object+0x14) as usize}else{0};
         if size==0 || memory==0 || matches!(kind,0x980|0x1600) ||
-            (!native_alias && offset!=0) || (bind&3!=0 && !size.is_multiple_of(16))
+            (!native_alias && flags&0x2040!=0) || (bind&3!=0 && !size.is_multiple_of(16))
             // Constant records retain the title's 16-byte size. The
             // native allocation owns its separately zeroed 256-byte tail.
             || (bind&4!=0 && (!size.is_multiple_of(16) || (native_alias && !memory.is_multiple_of(256)))){
