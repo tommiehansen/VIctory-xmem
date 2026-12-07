@@ -2,7 +2,7 @@ name: HWRT meshlet public-parent isolated qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-original-singleton-allocation
+      - hwrt/issue-658-earlier-medium-packing
 jobs:
   integration:
     runs-on: windows-latest
