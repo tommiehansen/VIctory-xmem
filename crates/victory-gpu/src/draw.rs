@@ -1045,6 +1045,31 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SWEEP_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_SWEEP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_buffer_sweep(
+    heap: &crate::descriptor::Heap, baseline: bool, full: bool,
+) -> (Vec<(u64,u64)>,usize,u128) {
+    let host = heap.host().expect("host heap");
+    {
+        let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+        kept.passes = if full { 0 } else { HEAP_ROUND as u64 };
+    }
+    TEST_SWEEP_BASELINE.set(baseline);
+    let began = std::time::Instant::now();
+    let spans = heap_buffer_pass(heap, host, crate::frame::current());
+    let ns = began.elapsed().as_nanos();
+    TEST_SWEEP_BASELINE.set(false);
+    let mut spans: Vec<_> = spans.into_iter().map(|(_, from, to)| (from,to)).collect();
+    spans.sort_unstable();
+    (spans,TEST_SWEEP_VISITS.get(),ns)
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -1080,7 +1105,19 @@ fn heap_buffer_pass(
     } else if indexed.is_none() {
         ranges.forget_part(part, parts_count);
     }
+    #[cfg(not(test))]
     let slots = host.buffer_sweep_slots::<{ HEAP_ROUND as u32 }>(all, part);
+    #[cfg(test)]
+    let slots = if TEST_SWEEP_BASELINE.get() {
+        let changed = host.buffer_changes();
+        if all { host.buffer_slots() } else {
+            let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+            slots.extend(changed);
+            slots
+        }
+    } else { host.buffer_sweep_slots::<{ HEAP_ROUND as u32 }>(all, part) };
+    #[cfg(test)]
+    TEST_SWEEP_VISITS.set(slots.len());
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.

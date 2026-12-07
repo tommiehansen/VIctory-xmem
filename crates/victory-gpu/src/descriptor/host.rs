@@ -72,25 +72,34 @@ impl Slots {
         self.all(mask)
     }
 
-    /// Drain the dirty set and enumerate the active rotating part in a
-    /// single walk. A dirty slot remains due even if it is now inactive.
-    /// The first pass rebuilds the range map, so inactive dirty slots are
-    /// ignored there, as in the original full pass.
+    /// Drain dirty words before reading membership, preserving the original
+    /// publication boundary. With no changes, retain the original part walk.
     fn sweep<const PARTS: u32>(&self, changed: &Self, all: bool, part: u32) -> Vec<u32> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
-        assert_eq!(self.0.len(), changed.0.len());
-        let mask = if all { u64::MAX } else {
-            (part..u64::BITS).step_by(PARTS as usize).fold(0, |mask, bit| mask | (1 << bit))
-        };
-        let mut out = Vec::new();
-        for (n, (active, dirty)) in self.0.iter().zip(&changed.0).enumerate() {
-            // Drain before observing active membership. A write published
-            // after this exchange remains dirty for the next sweep.
-            let dirty = if dirty.load(Acquire) != 0 { dirty.swap(0, AcqRel) } else { 0 };
-            let active = active.load(Acquire) & mask;
-            Self::of(n, if all { active } else { active | dirty }, &mut out);
+        let mut dirty = Vec::new();
+        for (n, bits) in changed.0.iter().enumerate() {
+            if bits.load(Acquire) != 0 {
+                let bits = bits.swap(0, AcqRel);
+                if !all && bits != 0 { dirty.push((n, bits)); }
+            }
         }
+        if all { return self.all(u64::MAX); }
+        if dirty.is_empty() { return self.part::<PARTS>(part); }
+        let mask = (part..u64::BITS).step_by(PARTS as usize)
+            .fold(0, |mask, bit| mask | (1 << bit));
+        let mut next = dirty.iter_mut().peekable();
+        let mut out = Vec::new();
+        for (n, bits) in self.0.iter().enumerate() {
+            let active = bits.load(Acquire) & mask;
+            if let Some(&(word, _)) = next.peek().map(|x| &**x) && word == n {
+                next.next().unwrap().1 &= !active;
+            }
+            Self::of(n, active, &mut out);
+        }
+        // Keep the original active-then-dirty order. Removed dirty slots
+        // still run; never query membership again after taking the snapshot.
+        for (n, bits) in dirty { Self::of(n, bits, &mut out); }
         out
     }
 
@@ -6845,7 +6854,10 @@ mod dr14_buffer_sweep_tests {
             let mut old = baseline(&active, &before, all, part);
             old.sort_unstable();
             old.dedup();
-            let new = active.sweep::<16>(&after, all, part);
+            let mut new = active.sweep::<16>(&after, all, part);
+            let visits = new.len();
+            new.sort_unstable();
+            assert_eq!(visits, old.len());
             assert_eq!(old, new);
             assert!(before.take().is_empty());
             assert!(after.take().is_empty());
@@ -6855,11 +6867,55 @@ mod dr14_buffer_sweep_tests {
             active.remove(slot);
             before.put(slot);
             after.put(slot);
-            assert_eq!(active.sweep::<16>(&after, false, 0), {
-                let mut old = baseline(&active, &before, false, 0);
-                old.sort_unstable(); old.dedup(); old
-            });
+            let mut new = active.sweep::<16>(&after, false, 0);
+            new.sort_unstable();
+            let mut old = baseline(&active, &before, false, 0);
+            old.sort_unstable(); old.dedup();
+            assert_eq!(new, old);
         }
+    }
+
+    #[test]
+    fn dr14_buffer_sweep_concurrent_publication() {
+        use std::sync::{Barrier, atomic::{AtomicU64, Ordering::Relaxed}};
+        let active = Slots::new(65536);
+        let dirty = Slots::new(65536);
+        let start = Barrier::new(5);
+        let end = Barrier::new(5);
+        // Every writer owns disjoint slots. A racing exchange must either
+        // observe the publication or leave it dirty for the next sweep.
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let (active, dirty, start, end) = (&active, &dirty, &start, &end);
+                scope.spawn(move || {
+                    for round in 0..64 {
+                        start.wait();
+                        for i in 0..128 {
+                            let slot = (worker * 16384 + i * 64 + round) as u32;
+                            if round % 2 == 0 { active.put(slot); }
+                            else { active.remove(slot); }
+                            dirty.put(slot);
+                        }
+                        end.wait();
+                    }
+                });
+            }
+            let checked = AtomicU64::new(0);
+            for round in 0..64 {
+                start.wait();
+                let mut due = active.sweep::<16>(&dirty, false, 0);
+                end.wait();
+                due.extend(active.sweep::<16>(&dirty, false, 0));
+                due.sort_unstable(); due.dedup();
+                for worker in 0..4 { for i in 0..128 {
+                    let slot = (worker*16384+i*64+round) as u32;
+                    assert!(due.binary_search(&slot).is_ok(), "lost {slot}");
+                    checked.fetch_add(1, Relaxed);
+                }}
+            }
+            assert_eq!(checked.load(Relaxed), 32768);
+            println!("DR14_SWEEP_PUBLICATION exact=32768");
+        });
     }
 
     #[test]
@@ -6890,7 +6946,9 @@ mod dr14_buffer_sweep_tests {
             };
             let (_, mut reference) = run(false);
             reference.sort_unstable(); reference.dedup();
-            assert_eq!(run(true).1, reference);
+            let mut actual = run(true).1;
+            actual.sort_unstable();
+            assert_eq!(actual, reference);
             for block in 0..12 {
                 for candidate in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
                     let (ns, mut out) = run(candidate);

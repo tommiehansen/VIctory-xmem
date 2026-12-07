@@ -10,5 +10,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
-      - run: cargo test --locked -p victory-gpu --lib dr14_buffer_sweep_union_exact -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib dr14_buffer_sweep_ -- --nocapture --test-threads=1
+        env:
+          VICTORY_D3D12_WARP: '1'
       - run: cargo test --locked -p victory-gpu --release --lib dr14_buffer_sweep_union_benchmark -- --ignored --nocapture --test-threads=1

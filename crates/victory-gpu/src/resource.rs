@@ -5103,6 +5103,49 @@ mod tests {
         assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dr14_buffer_sweep_real_resources() {
+        let _host = crate::host::host().expect("WARP host");
+        let null = std::ptr::null();
+        let mut buffers = [null; 2];
+        for b in &mut buffers {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &buffer(65536),
+                0, null.cast(), &RESOURCE_IIDS[0], b), S_OK);
+        }
+        let base = buffers.map(|b| buffer_bytes(b).unwrap().0 as u64);
+        let heaps = [();2].map(|_| crate::descriptor::canon_heap(256).expect("heap"));
+        let put = |heap: &crate::descriptor::Heap, slot: u32, resource: This, first: u32| {
+            let desc = [39,1,5768,0,first,0,16,0,1,0];
+            crate::descriptor::create_srv(null,resource,&desc,heap.handle(slot).unwrap());
+        };
+        for (arm,heap) in heaps.iter().enumerate() {
+            heap.host().expect("host heap");
+            for slot in 0..256 { put(heap,slot,buffers[0],slot*16); }
+            let (spans,visits,_) = crate::draw::test_buffer_sweep(heap,arm==0,true);
+            assert_eq!(spans,vec![(base[0],base[0]+16384)]);
+            assert_eq!(visits,256);
+        }
+        for block in 0..12 {
+            for arm in if block%2==0 {[0,1,1,0]} else {[1,0,0,1]} {
+                let heap=heaps[arm];
+                // Reset active values before each measurement. Drain those
+                // writes with a full pass, then mutate every rotating slot.
+                for slot in 0..256 { put(heap,slot,buffers[0],slot*16); }
+                crate::draw::test_buffer_sweep(heap,arm==0,true);
+                for slot in (0..256).step_by(16) {
+                    put(heap,slot,buffers[1],slot*16);
+                }
+                let (spans,visits,ns)=crate::draw::test_buffer_sweep(heap,arm==0,false);
+                let mut expected=vec![(base[0]+64,base[0]+16384),(base[1],base[1]+15424)];
+                expected.sort_unstable();
+                assert_eq!(spans,expected);
+                assert_eq!(visits,if arm==0 {32} else {16});
+                println!("DR14_REAL_SWEEP block={block} candidate={} ns={ns} visits={visits} ranges=2",arm==1);
+            }
+        }
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin
