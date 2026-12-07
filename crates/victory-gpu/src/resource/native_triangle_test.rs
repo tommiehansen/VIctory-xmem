@@ -295,9 +295,13 @@ fn dr60_guest_depth_scissors_actual_state() {
         } else {
             for &rect in &rects[1..] {state.set_scissors(&list,&[win(rect)]);state.draw(&list,3,1,0,0);}
         }
-        let mut fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();let mut size=0u64;
-        unsafe{host.device.GetCopyableFootprints(&target.GetDesc(),0,1,0,Some(&mut fp),None,None,Some(&mut size));}
-        let read=host.read_back_buffer(size).unwrap();
+        // Depth/stencil copy footprints use the plane's format family.
+        // Match the explicit aligned footprint used by the depth twin tests.
+        let format=unsafe{target.GetDesc()}.Format;
+        assert!(matches!(format.0,39|40|41),"D32 family: {format:?}");
+        let fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:0,
+            Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT(39),Width:4,Height:4,Depth:1,RowPitch:256}};
+        let read=host.read_back_buffer(1024).expect("4x4 aligned depth readback");
         let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(&read)},
             Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:fp}};
