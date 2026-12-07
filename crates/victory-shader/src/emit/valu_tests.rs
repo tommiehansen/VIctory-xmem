@@ -2936,3 +2936,122 @@ fn dr19_signed_bfe_export() {
     }
     lower::TEST_SIGNED_BFE.set(true);
 }
+
+
+
+#[test]
+#[ignore = "exact alignbit/alignbyte shift oracle on WARP"]
+fn dr20_align_shift_exact() {
+    let inputs: Vec<[u32;4]> = (0..256u32).map(|sh| {
+        let a = 0x9e37_79b9u32.wrapping_mul(sh+1).rotate_left(sh&31);
+        let b = if sh&1 == 0 { !a } else { a.rotate_right(11) };
+        [a,b,sh,0]
+    }).chain([0,1,u32::MAX,0x8000_0000].into_iter().flat_map(|a|
+        (0..32).map(move |sh| [a,!a,sh,0]))).collect();
+    let mut ran = 0;
+    for fast in [false,true] {
+        lower::TEST_ALIGN_SHIFT.set(fast);
+        for opcode in [0x14e,0x14f] {
+            let shader = build_valu_cs(&vop3(opcode,0,vgpr(1),vgpr(2),vgpr(3)));
+            run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+                let sh = if opcode==0x14e {inp[2]&31} else {(inp[2]&3)*8};
+                let want = (((u64::from(inp[0])<<32)|u64::from(inp[1]))>>sh) as u32;
+                assert_eq!(got,want,"opcode={opcode:x} fast={fast} {inp:?}");
+                ran+=1;
+            });
+        }
+    }
+    lower::TEST_ALIGN_SHIFT.set(true);
+    assert_eq!(ran,1536);
+    println!("DR20_ALIGN_EXACT count={ran}");
+}
+
+#[test]
+#[ignore = "paired dynamic and literal align exports"]
+fn dr20_align_shift_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let bodies = [
+        vop3(0x14e,0,vgpr(1),vgpr(2),vgpr(3)),
+        vop3(0x14f,0,vgpr(1),vgpr(2),vgpr(3)),
+        vop3(0x14e,0,vgpr(1),vgpr(2),128),
+        vop3(0x14e,0,vgpr(1),vgpr(2),159),
+        vop3(0x14a,0,vgpr(1),vgpr(2),vgpr(3)),
+    ];
+    for (case,body) in bodies.iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_ALIGN_SHIFT.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR20_ALIGN_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_ALIGN_SHIFT.set(true);
+}
+
+
+
+#[test]
+#[ignore = "all dynamic byte selector values on WARP"]
+fn dr20_dynamic_perm_exact() {
+    let inputs: Vec<[u32;4]> = (0..256u32).flat_map(|sel| {
+        [0x807f_8001u32,0x7f80_7fff,0,u32::MAX].into_iter().map(move |a|
+            [a,!a,sel | ((255-sel)<<8) | (((sel+73)&255)<<16) | (((sel+157)&255)<<24),0])
+    }).collect();
+    let mut ran = 0;
+    for fast in [false,true] {
+        lower::TEST_DYNAMIC_PERM.set(fast);
+        let shader=build_valu_cs(&vop3(0x344,0,vgpr(1),vgpr(2),vgpr(3)));
+        run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+            let mut want=0;
+            for i in 0..4 {
+                let sel=(inp[2]>>(8*i))&255;
+                let byte=match sel {
+                    0..=3 => (inp[1]>>(8*sel))&255,
+                    4..=7 => (inp[0]>>(8*(sel-4)))&255,
+                    8..=11 => {
+                        let word=if sel<10 {inp[1]}else{inp[0]};
+                        if word & (1u32<<(15+16*(sel&1))) != 0 {255}else{0}
+                    }
+                    12 => 0,
+                    _ => 255,
+                };
+                want |= byte<<(8*i);
+            }
+            assert_eq!(got,want,"fast={fast} {inp:?}");
+            ran+=1;
+        });
+    }
+    lower::TEST_DYNAMIC_PERM.set(true);
+    assert_eq!(ran,2048);
+    println!("DR20_PERM_EXACT count={ran}");
+}
+
+#[test]
+#[ignore = "paired dynamic and literal permutation exports"]
+fn dr20_dynamic_perm_export() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut chain=vop3(0x344,5,vgpr(1),vgpr(2),vgpr(3)).to_vec();
+    chain.extend(vop3(0x344,0,vgpr(5),vgpr(1),vgpr(4)));
+    let bodies=[
+        vop3(0x344,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x344,0,vgpr(1),vgpr(2),sgpr(2)).to_vec(),
+        chain,
+        vop3(0x344,0,vgpr(1),vgpr(2),128).to_vec(),
+        vop3(0x14a,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+    ];
+    for (case,body) in bodies.iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_DYNAMIC_PERM.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR20_PERM_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_DYNAMIC_PERM.set(true);
+}
