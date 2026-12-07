@@ -1,7 +1,7 @@
-name: PR DR29 root publication token compatibility
+name: PR DR30 inline SRV mutation compatibility
 on:
   push:
-    branches: ['pr/dr29-draw-publication-token-20261207']
+    branches: ['pr/dr30-root-srv-inline-20261207']
 permissions:
   contents: read
 jobs:
@@ -86,6 +86,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib dr30_root_srv_inline_exact -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_root_uav_slot_proof -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_root_table_empty_proof -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_root_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee root.log
