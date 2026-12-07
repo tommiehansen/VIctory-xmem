@@ -664,6 +664,16 @@ impl Graphics {
         if self.poisoned { 0 } else { self.proof.as_ref().map_or(0, |p| p.epoch) }
     }
 
+    // A nonzero cut is safe to publish only after the actual drain
+    // validated ownership and waited for every pending producer.
+    pub(crate) fn clean_cut(&self)->u64 {
+        if self.published_epoch()==0 || self.submitted_revision!=self.revision
+            || !self.pending.is_empty(){return 0;}
+        #[cfg(windows)]
+        if !self.unlocked.is_empty(){return 0;}
+        self.submitted_revision
+    }
+
     pub(crate) fn current(&self, proof: &HeapProof) -> bool {
         !self.poisoned && self.proof.as_ref()==Some(proof)
     }
@@ -819,6 +829,24 @@ mod tests {
         assert!(g.take_at(&p,Some(old)).is_err());
         g.note_boundary(new);g.note_boundary(old);g.note_boundary(old.merge(new));
         assert_eq!(g.boundary_stats(),[3,2,1,2]);
+    }
+
+    #[test]
+    fn clean_cut_requires_current_drained_revision_and_valid_ownership() {
+        let mut g=fixture();
+        let p=g.begin(s(100,100),true,false,|_,b|{b.fill(1);true}).unwrap();
+        assert_eq!(g.clean_cut(),0);
+        g.take(&p).unwrap();
+        let first=g.revision();
+        assert_eq!(g.clean_cut(),first);
+        assert!(g.announced(s(110,10),|_,b|{b.fill(2);true}));
+        assert_eq!(g.clean_cut(),0);
+        assert!(g.take_at(&p,Some(Boundary::at(first))).unwrap().writes.is_empty());
+        assert_eq!(g.clean_cut(),0);
+        g.take(&p).unwrap();
+        assert_eq!(g.clean_cut(),g.revision());
+        g.cards_own(&[(130,145)]);
+        assert_eq!(g.clean_cut(),0);
     }
 
     #[test]

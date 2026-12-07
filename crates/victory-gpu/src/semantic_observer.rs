@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static GRAPHICS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static GRAPHICS_REVISION: AtomicU64 = AtomicU64::new(0);
+// A published fully drained cut, not another ownership map. Every
+// registry mutator invalidates it under the same lock before changing state.
+#[cfg(windows)]
+static GRAPHICS_CLEAN_CUT:AtomicU64=AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 #[cfg(windows)]
@@ -28,6 +32,10 @@ fn with_registry(f: impl FnOnce(&mut Registry)) {
     if !active() { return; }
     let mut registry = REGISTRY.get().expect("activated registry")
         .lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    if GRAPHICS_CLEAN_CUT.load(Ordering::Relaxed)!=0 {
+        GRAPHICS_CLEAN_CUT.store(0,Ordering::Release);
+    }
     f(&mut registry);
     GRAPHICS_EPOCH.store(registry.graphics.published_epoch(), Ordering::Release);
     GRAPHICS_REVISION.store(registry.graphics.revision(),Ordering::Release);
@@ -1066,12 +1074,27 @@ pub(crate) fn install_graphics_staging(proof:&crate::semantic_heap::HeapProof,ar
     with_registry(|r|r.graphics.install_staging(proof,arena));
 }
 
+// Only the singleton replica's immutable admitted proof may use this
+// shortcut. The host submission lock serializes drains and GPU publication.
+// A successful load linearizes the no-work cut before any overlapping
+// registry mutation; an in-progress producer clears the cut before mutation.
+// Exact historical cuts other than this already-drained revision must use
+// the original locked path, including every validation and producer wait.
+#[cfg(windows)]
+pub(crate) fn replica_clean_cut(proof:&crate::semantic_heap::HeapProof)->bool {
+    let cut=GRAPHICS_CLEAN_CUT.load(Ordering::Acquire);
+    cut!=0 && SUBMISSION_BOUNDARY.with(Cell::get).is_none_or(|b|b.exact(cut))
+        && graphics_current(proof)
+}
+
 #[cfg(windows)]
 pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<Option<crate::semantic_heap::Captured>,()> {
     if !active(){return Err(());}
     let boundary=SUBMISSION_BOUNDARY.with(Cell::get);
     let mut registry=REGISTRY.get().ok_or(())?.lock().unwrap_or_else(|e|e.into_inner());
     let result=registry.graphics.take_upload_at(proof,boundary);
+    let cut=if result.is_ok(){registry.graphics.clean_cut()}else{0};
+    GRAPHICS_CLEAN_CUT.store(cut,Ordering::Release);
     // Taking an existing revision does not change the published event
     // revision or Piece directory. Avoid cache-line writes on every
     // clean submission. A failed unfinished capture can poison the proof.

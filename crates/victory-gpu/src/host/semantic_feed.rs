@@ -170,6 +170,7 @@ pub(crate) fn gpu_write(address:usize,len:usize) {
 /// no stale legacy destination can replace this replica.
 pub(super) fn prepare(host:&Host)->Option<send::EventUpload> {
     let replica=REPLICA.get()?;
+    if crate::semantic_observer::replica_clean_cut(&replica.proof){return None;}
     let captured=crate::semantic_observer::take_graphics(&replica.proof)
         .unwrap_or_else(|_|fail(format_args!("semantic graphics proof or original submission boundary invalidated after admission")));
     let captured=captured?;
@@ -226,10 +227,17 @@ fn dr15_graphics_replica_warp_exact() {
     assert!(!bound.asked_ahead());
     assert_eq!(bound.update(base,N),0);
     let first=host.card_before().expect("initial captured CPU bytes");
+    let clean_boundary=events::submission_boundary();
+    assert!(events::replica_clean_cut(&replica.proof));
+    assert!(events::with_submission_boundary(clean_boundary,||
+        events::replica_clean_cut(&replica.proof)));
+    assert!(!events::with_submission_boundary(Boundary::default(),||
+        events::replica_clean_cut(&replica.proof)));
     assert!(host.card_before().is_none(),"clean submission must not upload");
     title[1024..4096].fill(0x79);
     events::graphics_written(base+1024,3072,0);
     let early_boundary=events::submission_boundary();
+    assert!(!events::replica_clean_cut(&replica.proof));
     let mut early_expected=title.clone();early_expected[2048..3072].copy_from_slice(&gpu_seed);
     title[1536..3584].fill(0xab);
     events::graphics_written(base+1536,2048,5);
@@ -253,6 +261,9 @@ fn dr15_graphics_replica_warp_exact() {
         host.queue.ExecuteCommandLists(&[Some(el.cast().unwrap())]);
     }
     let second=host.card_before().expect("event update");
+    assert!(events::replica_clean_cut(&replica.proof));
+    assert!(!events::with_submission_boundary(early_boundary,||
+        events::replica_clean_cut(&replica.proof)));
     let (a,l)=host.make_prelude().expect("consumer list");
     unsafe {
         a.Reset().unwrap();l.Reset(&a,None).unwrap();
@@ -322,6 +333,8 @@ fn dr15_graphics_replica_warp_exact() {
     // Independent check must find the late write; it may never repair it.
     assert!(!events::check_graphics(span));
     assert!(!events::graphics_current(&replica.proof));
+    assert!(!events::replica_clean_cut(&replica.proof));
+    println!("DR15_CLEAN_CUT_EXACT drained=1 pending_rejected=1 historical_rejected=1 poisoned_rejected=1");
     println!("DR15_GRAPHICS_REPLICA_WARP_EXACT bytes={N} gpu_owned=1024 clean_uploads=0");
 }
 
