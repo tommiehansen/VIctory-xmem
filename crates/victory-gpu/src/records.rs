@@ -41,6 +41,9 @@ pub(crate) struct Canon {
     free: Mutex<Vec<u32>>,
     next: AtomicU32,
     cursor: AtomicU32,
+    // These reserved slots deliberately sit outside HostHeap::kept.
+    // Publication here is paired with the existing UM-owned mirror.
+    mirrors: [Mutex<Option<(usize,u64)>>; victory_shader::emit::RECORDS_CHUNKS as usize],
 }
 
 unsafe impl Send for Canon {}
@@ -469,6 +472,7 @@ impl Canon {
             free: Mutex::new(Vec::new()),
             next: AtomicU32::new(1),
             cursor: AtomicU32::new(1),
+            mirrors: std::array::from_fn(|_|Mutex::new(None)),
         }
     }
 
@@ -478,6 +482,10 @@ impl Canon {
         if first == 0 || chunk >= victory_shader::emit::RECORDS_CHUNKS {
             return;
         }
+        use windows::core::Interface;
+        let mut published=self.mirrors[chunk as usize].lock().unwrap_or_else(|e|e.into_inner());
+        // UM keeps these mirrors alive for the process. Do not retain another
+        // COM reference on every dispatch just to check the descriptor identity.
         self.host.raw_at(first + chunk, buffer, 0, bytes);
         self.host.raw_uav_at(
             first + victory_shader::emit::RECORDS_CHUNKS + chunk,
@@ -485,6 +493,24 @@ impl Canon {
             0,
             bytes,
         );
+        *published=Some((buffer.as_raw() as usize,bytes));
+    }
+
+    pub(crate) fn matches_mirror(&self,chunk:usize,buffer:&ID3D12Resource,end:u64)->bool {
+        use windows::core::Interface;
+        self.mirrors.get(chunk).is_some_and(|slot|{
+            slot.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|(identity,bytes)|
+                identity==buffer.as_raw() as usize && end<=bytes)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_replication_fixture(&self,chunk:usize){
+        let first=victory_shader::emit::records();
+        let mut slot=self.mirrors[chunk].lock().unwrap_or_else(|e|e.into_inner());
+        self.host.null_raw_at(first+chunk as u32);
+        self.host.null_raw_uav_at(first+victory_shader::emit::RECORDS_CHUNKS+chunk as u32);
+        *slot=None;
     }
 
     pub(crate) fn heap(&self) -> &'static Heap {
