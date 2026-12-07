@@ -1707,6 +1707,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     // A successful host allocation may reuse an old address. XMem records
     // its fresh reservation proof after this notification.
     crate::semantic_observer::remapped(at, len);
+    crate::texback::raw_memory_replaced(at,len);
     if len == 0 {
         return;
     }
@@ -2967,6 +2968,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // Invalidate before the actual free, including whole-allocation
+    // releases whose caller supplies a zero size.
+    if crate::texback::raw_writes_tracked(){
+        let end=if len==0{allocation_end(at,at)}else{at.saturating_add(len)};
+        if end>at{crate::texback::raw_memory_replaced(at,end-at);}
+        else{crate::texback::raw_unknown_free();}
+    }
     crate::semantic_observer::freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
