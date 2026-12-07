@@ -92,7 +92,7 @@ impl Pending {
             let g = self.graphics.as_deref()?;
             if self.coverage_mode || g.inputs.len() != g.names.len()
                 || g.samples.Count != 1 || g.rasterizer.ForcedSampleCount != 0
-                || g.depth.DepthEnable.as_bool() || g.depth.StencilEnable.as_bool()
+                || (g.depth.DepthEnable.as_bool() && g.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT) || g.depth.StencilEnable.as_bool()
                 || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
                 || g.topology.0 == 19 || !self.shaders.iter().any(|s|s.stage=="pixel") {
                 return None;
@@ -120,7 +120,7 @@ impl Pending {
     fn coverage_pipeline(&self) -> Option<HostPipeline> {
         let g = self.graphics.as_deref()?;
         if g.samples.Count != 1 || g.rasterizer.ForcedSampleCount != 0
-            || g.depth.DepthEnable.as_bool() || g.depth.StencilEnable.as_bool()
+            || (g.depth.DepthEnable.as_bool() && g.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT) || g.depth.StencilEnable.as_bool()
             || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
             || g.topology.0 == 19 {
             return None;
