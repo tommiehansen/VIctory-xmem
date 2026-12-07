@@ -1030,6 +1030,29 @@ pub(crate) fn test_graphics_written_serial(at:usize,len:usize){
     with_registry(|r|{assert!(r.graphics.announced(span,read_exact));});
 }
 
+// Diagnostic only. The strict replay/dedup runs never enable this;
+// the separately invoked fixture measures the real callback phases.
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) mod dedup_profile{
+    use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+    pub(crate) static ON:AtomicBool=AtomicBool::new(false);
+    static NS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+    static COUNT:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+    pub(crate) fn start()->Option<std::time::Instant>{
+        ON.load(Ordering::Relaxed).then(std::time::Instant::now)
+    }
+    pub(crate) fn end(phase:usize,start:Option<std::time::Instant>){
+        if let Some(start)=start{
+            NS[phase].fetch_add(start.elapsed().as_nanos() as u64,Ordering::Relaxed);
+            COUNT[phase].fetch_add(1,Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn take()->([u64;5],[u64;5]){
+        (NS.each_ref().map(|n|n.swap(0,Ordering::Relaxed)),
+         COUNT.each_ref().map(|n|n.swap(0,Ordering::Relaxed)))
+    }
+}
+
 pub fn graphics_written(at:usize,len:usize,_event:u8) {
     if !graphics_on() { return; }
     if let Some(span)=Span::new(at,len) {
@@ -1042,17 +1065,28 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                 // Taking cache scratch changes no published ownership,
                 // epoch or revision. Preserve a valid clean consumer cut
                 // until actual announcement publication.
+                #[cfg(all(test,feature="diagnostics"))]
+                let timer=dedup_profile::start();
                 let ticket=REGISTRY.get().and_then(|registry|{
                     registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.dedup_ticket(span)
                 });
+                #[cfg(all(test,feature="diagnostics"))]
+                dedup_profile::end(0,timer);
                 // The snapshot is ordinary owned memory, not a mapped
                 // upload resource. Reuse the fault-safe direct copy with
                 // the same exact kernel fallback as ordinary staging.
-                if let Some(capture)=ticket.and_then(|ticket|ticket.capture_native(|at,bytes|{
+                #[cfg(all(test,feature="diagnostics"))]
+                let timer=dedup_profile::start();
+                let captured=ticket.and_then(|ticket|ticket.capture_native(|at,bytes|{
                     (crate::safecopy::on() && unsafe{
                         crate::safecopy::copy_event(bytes.as_mut_ptr(),at as *const u8,bytes.len())
                     }) || read_exact(at,bytes)
-                })){
+                }));
+                #[cfg(all(test,feature="diagnostics"))]
+                dedup_profile::end(1,timer);
+                if let Some(capture)=captured{
+                    #[cfg(all(test,feature="diagnostics"))]
+                    let timer=dedup_profile::start();
                     let mut capture=Some(capture);
                     let mut published=false;
                     with_registry(|r|{
@@ -1067,9 +1101,13 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                         let capture=capture.into_full();
                         with_registry(|r|published=r.graphics.publish_dedup(capture));
                     }
+                    #[cfg(all(test,feature="diagnostics"))]
+                    dedup_profile::end(2,timer);
                     if published{return;}
                 }
             }
+            #[cfg(all(test,feature="diagnostics"))]
+            let timer=dedup_profile::start();
             // Same dedicated-upload threshold as larp-amd staging.rs.
             // Allocation is outside the announcement lock.
             let arena=if len>4<<20 && crate::host::semantic_feed::overlaps(at as u64,len as u64){
@@ -1077,6 +1115,10 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
             }else{None};
             let mut owed=None;
             with_registry(|r|{owed=r.graphics.announced_staged(span,arena,read_exact);});
+            #[cfg(all(test,feature="diagnostics"))]
+            dedup_profile::end(3,timer);
+            #[cfg(all(test,feature="diagnostics"))]
+            let timer=dedup_profile::start();
             // Reserved bytes and their queue position are immutable; the
             // worker performs no registry operation until readiness is
             // published, so an overlapping producer/drain can wait safely.
@@ -1085,6 +1127,8 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                     with_registry(|r|r.graphics.invalidate(span));
                 }
             }
+            #[cfg(all(test,feature="diagnostics"))]
+            dedup_profile::end(4,timer);
         }
         #[cfg(not(windows))]
         with_registry(|r| { r.graphics.announced(span,read_exact); });
