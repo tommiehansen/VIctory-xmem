@@ -227,7 +227,7 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 impl HostList {
     // Shader-equivalent fill of an already owned range. The CPU never
     // writes the destination early; descriptor heaps live through retirement.
-    pub(crate) fn native_fill_in_place(&self, dst: u64, len: u64, value: u32) -> bool {
+    pub(crate) fn native_fill_in_place(&self,dst:u64,len:u64,value:u32,before:impl FnOnce())->bool{
         if len < 64 << 10 || len > 8 << 20 || (dst | len) & 3 != 0
             || dst.checked_add(len).is_none() || !crate::um::placeable(dst,len) { return false; }
         let Some(to)=crate::shadow::peek(dst,len).filter(|s|s.in_place()) else { return false; };
@@ -235,6 +235,7 @@ impl HostList {
         let Some(host)=host() else { return false; };
         let Some(descriptors)=native_fill_descriptors(host,&to.buffer,to.offset(dst),len) else { return false; };
         // All fallible preparation finished before command-list effects.
+        before();
         to.refresh(self,dst,len);
         record_native_fill(host,self,&to.buffer,descriptors,value,false);
         to.gpu_writes(self,dst,len);
