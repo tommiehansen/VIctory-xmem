@@ -11,6 +11,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo test --locked --release -p victory-shader --lib static_packed_fp16_exponent_oracle -- --nocapture
+      - run: cargo test --locked --release -p victory-shader --lib static_packed_fp16_range_oracle -- --nocapture
       - name: Exact production translation and WARP execution
         shell: bash
         run: |
@@ -30,6 +31,16 @@ jobs:
           test "$(grep -c 'STATIC_FP16_NONCANCELLING literal=' fp16-noncancelling.log)" = 12
           test "$(find fp16-export -name 'static-scale-*-*.dxil' | wc -l)" = 14
 
+      - name: Variable-exponent material-like scales
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_FP16_EXPORT="$(cygpath -w "$PWD/fp16-export")"
+          cargo test --locked --release -p victory-shader --lib static_packed_fp16_variable_material_scale -- --nocapture --test-threads=1 2>&1 | tee fp16-variable.log
+          test "$(grep -c 'STATIC_FP16_VARIABLE arm=' fp16-variable.log)" = 2
+          test "$(grep -c 'STATIC_FP16_VARIABLE_FALLBACK exact=3' fp16-variable.log)" = 1
+          test -s fp16-export/range-scale-chain-0.dxil
+          test -s fp16-export/range-scale-chain-1.dxil
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -38,3 +49,4 @@ jobs:
             fp16-export/
             fp16.log
             fp16-noncancelling.log
+            fp16-variable.log
