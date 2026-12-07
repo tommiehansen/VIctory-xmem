@@ -2698,7 +2698,15 @@ impl State {
                 // The initial lookup chose the sampler heap. Reuse it only
                 // when every entry remains inside it and cannot enter the
                 // earlier resource heap's range.
-                if !baseline && group.entries.len() > 1
+                if !baseline && group.max_dword == 0
+                    && let (Some(host), Some(index)) = (heap.host(), heap.index(table))
+                {
+                    #[cfg(test)]
+                    DR18_SAMPLER_HOISTED.set(true);
+                    for u in &group.entries {
+                        Self::table_entry_at(list, u, host, index, table);
+                    }
+                } else if !baseline && group.entries.len() > 1
                     && let Some(last) = table.checked_add(u64::from(group.max_dword) * 4)
                     && heap.index(last).is_some()
                     && (self.heaps[0] == 0 || {
