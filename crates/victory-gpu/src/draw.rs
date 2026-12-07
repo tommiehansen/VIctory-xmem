@@ -2018,6 +2018,7 @@ impl State {
         use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV, native_resource_root, native_raw_minimum};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
+        let mut has_minimum = false;
         let mut positions = Vec::new();
         let mut textures = Vec::new();
         let mut bindings = Vec::new();
@@ -2060,6 +2061,7 @@ impl State {
                     if let RootType::Other(root_kind) = u.root
                         && let Some(minimum) = native_raw_minimum(root_kind)
                     {
+                        has_minimum = true;
                         if prepared.require_minimum(minimum)
                             && let Some(index) = crate::records::native_raw_null_index(&prepared)
                         {
@@ -2073,7 +2075,11 @@ impl State {
             }
         }
         if !pending.is_empty() {
-            let first = list.prepare_native_raw(&pending)?;
+            let first = if has_minimum {
+                list.prepare_native_raw_minimum(&pending)?
+            } else {
+                list.prepare_native_raw(&pending)?
+            };
             bindings.extend(positions.into_iter().enumerate().map(|(i,(slot,word))|
                 (slot,word,first+i as u32)));
         }
@@ -6815,7 +6821,11 @@ void main() {{
                     && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
                     && record.require_minimum(minimum)
                 { selected=crate::records::native_raw_null_index(&record); }
-                let selected=selected.or_else(|| list.prepare_native_raw(std::slice::from_ref(&record))).unwrap();
+                let selected=selected.or_else(|| if candidate {
+                    list.prepare_native_raw_minimum(std::slice::from_ref(&record))
+                } else {
+                    list.prepare_native_raw(std::slice::from_ref(&record))
+                }).unwrap();
                 assert!(state.bind_native(&list,p,true,&[(2,0,selected)]));
                 let ns=begin.elapsed().as_nanos();
                 if i==0 {cold=ns;} else {elapsed+=ns;}
