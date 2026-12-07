@@ -5096,6 +5096,10 @@ mod tests {
         assert!(!is_buffer_resource(null));
         assert_eq!(events::native_wait_value(address+256,8,view.version.lifetime,false),None);
         assert_eq!(events::native_wait_value(address+256,8,view.version.lifetime,true),None);
+        // A later recorded GPU writer must not prevent a queue from
+        // observing the previous submitted value. No system writeback.
+        assert_eq!(events::native_queue_wait_value(address+256,8,view.version.lifetime),Some(0x3131_3131_3131_3131));
+        assert_eq!(&system[256..264],&[0x31;8]);
         let mut mapped=std::ptr::null_mut();
         let read=[0usize,4096];
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
