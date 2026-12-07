@@ -38,3 +38,10 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXX native qualification](2026-12-07/DR30-NATIVE-QUALIFICATION.md) — 2592 draw pairs, 216 replication sets, exact controls and negative gates.
 
 - [DR XXX checkpoint e1a4e245](2026-12-07/DEV2-CHECKPOINT-DR30-e1a4e245.md) — byte-identical prior checkpoint incl Lead #721 routing.
+
+- [DR XXXI draw job 146718139128](2026-12-07/DR31-draw-146718139128.md) — all paired measurements, exact results and negative gates.
+- [DR XXXI draw job 146718139773](2026-12-07/DR31-draw-146718139773.md) — all paired measurements, exact results and negative gates.
+- [DR XXXI draw job 146718140342](2026-12-07/DR31-draw-146718140342.md) — all paired measurements, exact results and negative gates.
+- [DR XXXI semantic job 146718510712](2026-12-07/DR31-semantic-146718510712.md) — all paired measurements, exact results and negative gates.
+- [DR XXXI semantic job 146718510991](2026-12-07/DR31-semantic-146718510991.md) — all paired measurements, exact results and negative gates.
+- [DR XXXI semantic job 146718511108](2026-12-07/DR31-semantic-146718511108.md) — all paired measurements, exact results and negative gates.
