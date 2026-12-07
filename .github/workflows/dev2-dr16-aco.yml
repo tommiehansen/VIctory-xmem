@@ -92,8 +92,47 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tools/dr16-aco-inputs.py")
+          s = p.read_text()
+          a, b = s.index("pins = {"), s.index("\nclass ArtifactRedirect")
+          s = s[:a] + 'pins = {"allocation": (47726936501, "dc5049bd15953b3d6667f65bcc1e33177b015d1d", "mesh-allocation-dxil", 7)}\n' + s[b:]
+          p.write_text(s)
+          p = Path("tools/dr16-aco.sh")
+          s = p.read_text()
+          assert '("conditional","dynamic")' in s
+          p.write_text(s.replace('("conditional","dynamic")', '("conditional","dynamic","whole_pass")'))
+          PY
           python3 tools/dr16-aco-inputs.py
           bash tools/dr16-aco.sh
+          python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path("dr16-inputs/allocation")
+          for case in ("conditional", "dynamic"):
+              assert (root / f"allocation-{case}-0.dxil").read_bytes() == (root / f"allocation-{case}-1.dxil").read_bytes()
+          rows = json.loads(pathlib.Path("offline-export/dr16-stats.json").read_text())
+          keyed = {(r["case"], r["target"], r["wave"], r["mode"]): r["stats"] for r in rows}
+          assert len(keyed) == len(rows) == 36
+          worse = []
+          improved = 0
+          metrics = ["Instructions","Code size","VGPRs","SGPRs","LDS size","Scratch size","Spilled VGPRs","Spilled SGPRs","Latency","Inverse Throughput"]
+          for case in ("conditional", "dynamic", "whole_pass"):
+              for target in ("navi31", "gfx1200", "gfx1201"):
+                  for wave in (32, 64):
+                      old, new = (keyed[case,target,wave,m] for m in ("0","1"))
+                      if case != "whole_pass":
+                          assert old == new, (case,target,wave,old,new)
+                      for metric in metrics:
+                          if float(new[metric]) > float(old[metric]):
+                              worse.append((case,target,wave,metric,old[metric],new[metric]))
+                      if float(new["Subgroups per SIMD"]) < float(old["Subgroups per SIMD"]):
+                          worse.append((case,target,wave,"Subgroups per SIMD",old["Subgroups per SIMD"],new["Subgroups per SIMD"]))
+                      if case == "whole_pass" and float(new["Instructions"]) < float(old["Instructions"]):
+                          improved += 1
+          print("DR16_A2_GUARD_GATE regressions=", worse, "improved_instruction_pairs=", improved, flush=True)
+          assert not worse and improved == 6, "whole-pass qualification did not meet strict gate"
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
