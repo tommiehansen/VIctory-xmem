@@ -101,7 +101,7 @@ impl Pending {
         self.coverage.get_or_init(|| {
             let g = self.graphics.as_deref()?;
             if self.coverage_mode || g.inputs.len() != g.names.len()
-                || g.samples.Count != 1 || g.rasterizer.ForcedSampleCount != 0
+                || !matches!(g.samples.Count,1|2|4|8|16) || g.rasterizer.ForcedSampleCount != 0
                 || (g.depth.DepthEnable.as_bool() && g.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT) || g.depth.StencilEnable.as_bool()
                 || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
                 || g.topology.0 == 19 || !self.shaders.iter().any(|s|s.stage=="pixel") {
@@ -110,7 +110,8 @@ impl Pending {
             let state=Self::owned_graphics(g);
             let mut child=Pending::new(self.shaders.clone(),Some(Box::new(state)));
             child.coverage_mode=true;
-            child.key=blake3::derive_key("victory coverage pending v1",self.key.as_bytes())
+            let form=if g.samples.Count==1 {"victory coverage pending v1"} else {"victory nonuniform samples pending v1"};
+            child.key=blake3::derive_key(form,self.key.as_bytes())
                 .iter().take(16).map(|b|format!("{b:02x}")).collect();
             Some(Arc::new(child))
         }).as_ref()
@@ -169,7 +170,7 @@ impl Pending {
 
     fn coverage_pipeline(&self) -> Option<HostPipeline> {
         let g = self.graphics.as_deref()?;
-        if g.samples.Count != 1 || g.rasterizer.ForcedSampleCount != 0
+        if !matches!(g.samples.Count,1|2|4|8|16) || g.rasterizer.ForcedSampleCount != 0
             || (g.depth.DepthEnable.as_bool() && g.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT) || g.depth.StencilEnable.as_bool()
             || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
             || g.topology.0 == 19 {
@@ -177,7 +178,7 @@ impl Pending {
         }
         let mut shaders = self.shaders.clone();
         let ps = shaders.iter_mut().find(|s| s.stage == "pixel")?;
-        *ps = super::coverage_shader(ps)?;
+        *ps = super::coverage_shader(ps,g.samples.Count!=1)?;
         // This runs on the normal guarded worker, using the distinct
         // crash key and immutable mask shader.
         HostPipeline::new(&shaders,Some(g))
