@@ -717,7 +717,11 @@ pub(crate) fn native_raw_publish_mixed(prepared:&[NativeRawPrepared])->Option<Na
     if prepared.len()>8{return None;}
     let mut selected=[prepared.first()?;8];
     for (dst,p) in selected.iter_mut().zip(prepared){*dst=p;}
-    native_raw_publish_impl::<true>(&selected[..prepared.len()])
+    native_raw_publish_mixed_selected(&selected[..prepared.len()])
+}
+
+pub(crate) fn native_raw_publish_mixed_selected(prepared:&[&NativeRawPrepared])->Option<NativeRawLease>{
+    native_raw_publish_impl::<true>(prepared)
 }
 
 fn native_raw_publish_impl<const RESERVED:bool>(prepared:&[&NativeRawPrepared])->Option<NativeRawLease>{
