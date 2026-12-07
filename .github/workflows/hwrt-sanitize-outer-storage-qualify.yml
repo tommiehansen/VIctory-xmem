@@ -8,6 +8,7 @@ jobs:
     runs-on: windows-latest
     env:
       VICTORY_D3D12_WARP: "1"
+      VICTORY_GRAPH_BLOCKS: "8"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
