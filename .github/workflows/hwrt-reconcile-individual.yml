@@ -1,63 +1,29 @@
-name: HWRT cutover foundation qualification
+name: HWRT cutover foundation exact source tests
 on:
   push:
     branches:
       - hwrt/reconcile-audit-a174cc14
-permissions:
-  contents: write
 jobs:
   qualify:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [all-targets, shader, rayquery]
     env:
-      OLD_BASE: 8c4e6633098326b94873f86140974306824b0cce
-      OLD_HEAD: cc2c7fd3a65d69f25dbfef71908c493e299fcd16
-      NEW_BASE: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
-      RESOLUTION: 790fd64e4e47115fb849f38fb26400a869bae812
+      CANDIDATE: 78655ee89e9ed3b90ac374ad7707137c88af14cb
       VICTORY_D3D12_WARP: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.OLD_HEAD }}
-          fetch-depth: 0
-      - name: Reconcile foundation only
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "HWRT reconciliation"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config core.autocrlf false
-          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git refs/heads/main
-          test "$(git rev-parse FETCH_HEAD)" = "$NEW_BASE"
-          git cat-file -e "$RESOLUTION^{commit}"
-          for file in crates/victory-shader/src/emit/lower.rs crates/victory-shader/src/structure.rs; do
-            test "$(git rev-parse "$OLD_HEAD:$file")" = "$(git rev-parse "3420c344bb918a9fcd0411b4e1e047f5d10d1cac:$file")"
-          done
-          git diff --binary --full-index "$OLD_BASE" "$OLD_HEAD" -- . ':!crates/victory-shader/src/emit/lower.rs' ':!crates/victory-shader/src/structure.rs' ':!docs/SETTINGS.md' > "$RUNNER_TEMP/hwrt-foundation.patch"
-          git checkout --detach "$NEW_BASE"
-          git apply --3way --index "$RUNNER_TEMP/hwrt-foundation.patch"
-          git checkout "$RESOLUTION" -- crates/victory-shader/src/emit/lower.rs crates/victory-shader/src/structure.rs
-          test ! -e docs/HWRT.md
-          git show "$OLD_HEAD:docs/SETTINGS.md" | awk '/^### Hardware ray tracing \(experimental\)/ {p=1} p && /^### / && !/^### Hardware ray tracing \(experimental\)/ {exit} p {print}' > docs/HWRT.md
-          grep -q 'VICTORY_HW_RT_LIFT' docs/HWRT.md
-          python -c "from pathlib import Path; paths=['crates/victory-shader/src/emit/rayquery.rs','docs/HWRT.md']; [(p.write_bytes(p.read_bytes().rstrip(bytes([10,13]))+bytes([10]))) for p in map(Path,paths)]"
-          git add docs/HWRT.md crates/victory-shader/src/emit/rayquery.rs
-          git diff --cached --check
-          git diff --cached --stat
-          tree=$(git write-tree)
-          candidate=$(printf 'Reconcile HWRT shader lift against current main\n' | git commit-tree "$tree" -p "$OLD_HEAD" -p "$NEW_BASE")
-          git checkout --detach "$candidate"
-          git merge-base --is-ancestor "$OLD_HEAD" HEAD
-          git merge-base --is-ancestor "$NEW_BASE" HEAD
-          test -z "$(git status --porcelain)"
-          echo "CANDIDATE $candidate"
-          git push origin "$candidate:refs/heads/hwrt/reconcile-691-b5ee9dfe"
+          ref: ${{ env.CANDIDATE }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Exact shader correctness
-        shell: bash
+      - shell: bash
         run: |
           set -euo pipefail
-          cargo check --locked --release --workspace --all-targets
-          cargo test --locked --release -p victory-shader --lib -- --test-threads=1 2>&1 | tee shader.log
-          grep -E 'test result: ok\. [1-9][0-9]* passed' shader.log
-          cargo test --locked --release -p victory-shader --lib rayquery -- --test-threads=1 2>&1 | tee rayquery.log
-          grep -E 'test result: ok\. [1-9][0-9]* passed' rayquery.log
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          case "${{ matrix.suite }}" in
+            all-targets) cargo check --locked --release --workspace --all-targets ;;
+            shader) cargo test --locked --release -p victory-shader --lib -- --test-threads=1 2>&1 | tee shader.log; grep -E 'test result: ok\. [1-9][0-9]* passed' shader.log ;;
+            rayquery) cargo test --locked --release -p victory-shader --lib rayquery -- --test-threads=1 2>&1 | tee rayquery.log; grep -E 'test result: ok\. [1-9][0-9]* passed' rayquery.log ;;
+          esac
