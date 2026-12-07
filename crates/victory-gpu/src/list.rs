@@ -2375,6 +2375,9 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_native(&self)->bool{self.native_lifetime!=0}
+
     // Only the queue worker's readiness check may settle a GPU-owned
     // native value. Never do so while recording or joining lists.
     #[cfg(windows)]
