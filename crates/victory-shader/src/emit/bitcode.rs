@@ -655,6 +655,20 @@ impl Module {
         }
     }
 
+    pub(crate) fn defined_in_either(&self, value: V, a: usize, b: usize) -> bool {
+        match value {
+            V::Const(_) => true,
+            V::Inst(i) => [a,b].into_iter().any(|b| {
+                self.blocks[b].body.contains(&i) || self.blocks[b].phis.contains(&i)
+            }),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn direct_conditional_target(&self, block: usize, target: usize) -> bool {
+        matches!(self.blocks[block].term, Some(Term::CondBr(_, a, b)) if a != b && (a == target || b == target))
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
