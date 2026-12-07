@@ -209,9 +209,17 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader, self.source))
     }
+    fn convert_parts(&self, input: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+        if let [prefix, container] = input && prefix.len() == 32 {
+            self.ran.store(true, Ordering::Relaxed);
+            let shader = (self.translate)(container).map_err(anyhow::Error::msg)?;
+            return Ok(encode(&shader, self.source));
+        }
+        self.convert(&input.concat())
+    }
 }
 
-fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
+fn shader_key_prefix(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
     let mut key = *build;
     if victory_shader::emit::shadow_mask::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::shadow_mask::REVISION, build);
@@ -231,7 +239,7 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
     }
-    [&key[..], container].concat()
+    key
 }
 
 pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
@@ -243,8 +251,8 @@ pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
         source: SOURCE,
         ran: AtomicBool::new(false),
     };
-    let input = shader_input(build, container);
-    let path = cache.path_for(&victory_pipeline::CacheKey::new(&key, &input));
+    let prefix = shader_key_prefix(build, container);
+    let path = cache.path_for(&victory_pipeline::CacheKey::new_parts(&key, &[&prefix, container]));
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
@@ -284,7 +292,19 @@ fn cached_by(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = shader_input(build, container);
+    cached_by_mode::<false>(cache, build, source, container, translate)
+}
+
+fn cached_by_mode<const LEGACY: bool>(
+    cache: &Cache,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let prefix = shader_key_prefix(build, container);
+    let parts: [&[u8]; 2] = [&prefix, container];
+    let input = if LEGACY { Some(parts.concat()) } else { None };
     let converter = Translate {
         translate,
         source,
@@ -292,9 +312,11 @@ fn cached_by(
     };
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = if let Some(input) = &input {
+            cache.get_or_convert(&converter, input)
+        } else {
+            cache.get_or_convert_parts(&converter, &parts)
+        }.map_err(|e| format!("{e:#}"))?;
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
@@ -561,6 +583,72 @@ mod tests {
             }],
             half_views: vec![(0, 8), (4, 0)],
         }
+    }
+
+    #[test]
+    fn segmented_shader_cache_exact_and_elapsed() {
+        use std::{hint::black_box,time::Instant};
+        let build = [7u8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let mut failures = Vec::new();
+        for size in [64usize,4096,65536,1048576] {
+            let container: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let runs = AtomicU64::new(0);
+            let translate = |input: &[u8]| {
+                assert_eq!(input,container.as_slice());
+                runs.fetch_add(1,Ordering::Relaxed);
+                Ok(shader())
+            };
+            let run = |legacy| if legacy {
+                cached_by_mode::<true>(&cache,&build,SOURCE,&container,translate)
+            } else {
+                cached_by_mode::<false>(&cache,&build,SOURCE,&container,translate)
+            };
+            // Both paths share the same exact file; candidate converts
+            // directly from the original borrowed shader bytes.
+            assert_eq!(run(false),Ok(shader()));
+            assert_eq!(run(true),Ok(shader()));
+            assert_eq!(runs.load(Ordering::Relaxed),1);
+            let files = walk(dir.path());
+            let conv = Translate {translate,source:SOURCE,ran:AtomicBool::new(false)};
+            let prefix = shader_key_prefix(&build,&container);
+            let input = [prefix.as_slice(),container.as_slice()].concat();
+            let path = cache.path_for(&victory_pipeline::CacheKey::new(&conv,&input));
+            assert!(files.contains(&path));
+            assert_eq!(std::fs::read(&path).unwrap(),encode(&shader(),SOURCE));
+            for cold in [false,true] {
+                let mut deltas = Vec::new();
+                // Unmeasured removal before each cold sample.
+                let measure = |legacy| {
+                    let mut elapsed = 0u128;
+                    for _ in 0..16 {
+                        if cold { let _ = std::fs::remove_file(&path); }
+                        let start = Instant::now();
+                        let result = black_box(run(legacy)).unwrap();
+                        elapsed += start.elapsed().as_nanos();
+                        assert_eq!(result,shader());
+                    }
+                    elapsed
+                };
+                for pair in 0..16 {
+                    let (baseline,candidate) = if pair%2==0 {
+                        (measure(true),measure(false))
+                    } else {
+                        let candidate=measure(false);
+                        (measure(true),candidate)
+                    };
+                    let delta = (candidate as f64/baseline as f64-1.0)*100.0;
+                    deltas.push(delta);
+                    println!("DR20_CACHE_PAIR size={size} cold={cold} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+                }
+                deltas.sort_by(f64::total_cmp);
+                let median = (deltas[7]+deltas[8])/2.0;
+                println!("DR20_CACHE_MEDIAN size={size} cold={cold} paired_pct={median:.6}");
+                if median > 0.0 { failures.push((size,cold,median)); }
+            }
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
     }
 
     #[test]

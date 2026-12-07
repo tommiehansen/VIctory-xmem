@@ -21,6 +21,18 @@ impl CacheKey {
         CacheKey(h.finalize())
     }
 
+    /// Same key as hashing the concatenation, without allocating it.
+    pub fn new_parts(converter: &dyn Converter, input: &[&[u8]]) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(converter.id().as_bytes());
+        h.update(&[0]);
+        h.update(&converter.version().to_le_bytes());
+        for part in input {
+            h.update(part);
+        }
+        CacheKey(h.finalize())
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
@@ -49,13 +61,27 @@ impl Cache {
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
+        self.get_or_convert_key(converter, key, || converter.convert(input))
+    }
+
+    /// Convert borrowed segments without copying them on cache hits.
+    pub fn get_or_convert_parts(
+        &self, converter: &dyn Converter, input: &[&[u8]],
+    ) -> Result<PathBuf> {
+        let key = CacheKey::new_parts(converter, input);
+        self.get_or_convert_key(converter, key, || converter.convert_parts(input))
+    }
+
+    fn get_or_convert_key(
+        &self, converter: &dyn Converter, key: CacheKey,
+        convert: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<PathBuf> {
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
-        let output = converter
-            .convert(input)
+        let output = convert()
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -119,6 +145,26 @@ mod tests {
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
             self.runs.fetch_add(1, Ordering::Relaxed);
             Ok(input.to_ascii_uppercase())
+        }
+    }
+
+    #[test]
+    fn segmented_keys_match_legacy_and_share_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 3, runs: AtomicUsize::new(0) };
+        let prefix = [7u8; 32];
+        for n in [0,1,31,32,63,64,65,991,992,993,1023,1024,1025,4096,65536] {
+            let bytes: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            let parts = [prefix.as_slice(), bytes.as_slice()];
+            let joined = parts.concat();
+            assert_eq!(CacheKey::new(&conv,&joined), CacheKey::new_parts(&conv,&parts));
+            let runs = conv.runs.load(Ordering::Relaxed);
+            let first = cache.get_or_convert_parts(&conv,&parts).unwrap();
+            let second = cache.get_or_convert(&conv,&joined).unwrap();
+            assert_eq!(first,second);
+            assert_eq!(std::fs::read(first).unwrap(),joined.to_ascii_uppercase());
+            assert_eq!(conv.runs.load(Ordering::Relaxed),runs+1);
         }
     }
 

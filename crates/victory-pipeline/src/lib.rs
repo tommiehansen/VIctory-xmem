@@ -20,4 +20,12 @@ pub trait Converter: Send + Sync {
     /// Bump whenever the output for a given input changes.
     fn version(&self) -> u32;
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
+
+    /// Convert the concatenation of borrowed input segments.
+    fn convert_parts(&self, input: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+        match input {
+            [part] => self.convert(part),
+            _ => self.convert(&input.concat()),
+        }
+    }
 }

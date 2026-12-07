@@ -1,0 +1,20 @@
+name: DR XX segmented shader cache
+on:
+  push:
+    branches: ['btd/dr20-segmented-shader-cache-20261207']
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-pipeline --release
+  cache:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-pipeline --release
+      - run: cargo test --locked -p victory-gpu --release --lib shader_cache::tests -- --nocapture --test-threads=1
