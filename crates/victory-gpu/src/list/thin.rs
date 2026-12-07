@@ -877,7 +877,6 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     let cache_sync = adjacent_cache_sync();
-    let mut prior_full = false;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -886,10 +885,6 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
-        // Every other packet, skipped work and every replay boundary
-        // discard the proof. No state persists across external calls.
-        let covered = prior_full && op == Plain::SYNC as u64 && cache_sync_after_wait(w);
-        prior_full = false;
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -902,8 +897,22 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             continue;
         }
         if cache_sync && op == Plain::SYNC as u64 && w.len() == 4 {
-            let issued = super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], covered);
-            prior_full = issued && full_partial_flush(w);
+            let issued = super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], false);
+            // Look ahead only after an issued full wait, not on every replay packet.
+            // Consume exactly the adjacent cache sync; preserve the call budget.
+            if issued && full_partial_flush(w)
+                && let Some(next) = stream.get(i..i + 5)
+                && next[0] == ((4u64 << 16) | Plain::SYNC as u64)
+                && cache_sync_after_wait(&next[1..])
+            {
+                i += 5;
+                calls += 1;
+                if calls % 64 == 0 { skip = left(); }
+                #[cfg(feature = "diagnostics")]
+                if !skip {
+                    super::sync_recorded(list, next[1] as u32, next[2] as u32, next[3], next[4], true);
+                }
+            }
             continue;
         }
         if run_plain(op, list, w) {
