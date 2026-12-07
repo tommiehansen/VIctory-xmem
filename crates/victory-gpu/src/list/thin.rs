@@ -902,8 +902,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             continue;
         }
         if cache_sync && op == Plain::SYNC as u64 && w.len() == 4 {
-            super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], covered);
-            prior_full = !covered && full_partial_flush(w);
+            let issued = super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], covered);
+            prior_full = issued && full_partial_flush(w);
             continue;
         }
         if run_plain(op, list, w) {
