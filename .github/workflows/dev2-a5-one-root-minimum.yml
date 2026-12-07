@@ -1,7 +1,7 @@
-name: Dev2 A5 bounded sentinel address
+name: Dev2 A5 high bit address
 on:
   push:
-    branches: ['dev2/audit-a5-bounded-sentinel-20261207']
+    branches: ['dev2/dr20-a5-high-bit-address-20261207']
 permissions:
   contents: read
 jobs:
