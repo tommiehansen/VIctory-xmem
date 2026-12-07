@@ -6728,6 +6728,21 @@ fn dr43_native_copy_guest_paired(){
         let t=(total[7]+total[8])/2.0;
         println!("DR43_TRANSFER_GUEST_GATE mode=copy groups={groups} record_pct={r:+.6} total_pct={t:+.6}");
         if r>0.0||t>0.0{failures.push((groups,r,t));}
+        // Independent same-route control; never changes the strict A/B gate.
+        if groups == 1 {
+            let mut aa_record = Vec::new();
+            let mut aa_total = Vec::new();
+            for _ in 0..16 {
+                let a = run(false);
+                let b = run(false);
+                aa_record.push((b.1 as f64/a.1 as f64-1.0)*100.0);
+                aa_total.push((b.2 as f64/a.2 as f64-1.0)*100.0);
+            }
+            aa_record.sort_by(f64::total_cmp);
+            aa_total.sort_by(f64::total_cmp);
+            println!("DR47_TRANSFER_AA mode=copy groups=1 record_pct={:+.6} total_pct={:+.6}",
+                (aa_record[7]+aa_record[8])/2.0,(aa_total[7]+aa_total[8])/2.0);
+        }
     }
     crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
     assert!(failures.is_empty(),"positive medians: {failures:?}");

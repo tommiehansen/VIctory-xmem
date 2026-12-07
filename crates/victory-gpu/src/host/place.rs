@@ -158,7 +158,7 @@ pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] =
 ///
 /// # Safety
 /// An open list.
-pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+fn all_barrier_interface(host: &Host, list: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -172,9 +172,19 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
     });
+    enhanced.then(|| list.cast::<ID3D12GraphicsCommandList7>().ok()).flatten()
+}
+
+pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    let interface = all_barrier_interface(host,list);
     // SAFETY: the caller's.
+    unsafe { wait_for_all_with(list,interface.as_ref()); }
+}
+
+unsafe fn wait_for_all_with(list: &ID3D12GraphicsCommandList, enhanced: Option<&ID3D12GraphicsCommandList7>) {
+    // SAFETY: the caller's; the interface belongs to this same list.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if let Some(list) = enhanced {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -398,10 +408,11 @@ fn record_native_copy(host: &Host, list: &HostList, dst: &ID3D12Resource, dst_at
 
 fn record_native_copy_commands(host:&Host,list:&HostList,dst:&ID3D12Resource,dst_at:u64,
     src:&ID3D12Resource,src_at:u64,len:u64){
+    let interface = all_barrier_interface(host,&list.list);
     unsafe {
-        wait_for_all(host, &list.list);
+        wait_for_all_with(&list.list,interface.as_ref());
         list.list.CopyBufferRegion(dst,dst_at,src,src_at,len);
-        wait_for_all(host, &list.list);
+        wait_for_all_with(&list.list,interface.as_ref());
     }
 }
 
