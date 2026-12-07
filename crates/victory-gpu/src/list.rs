@@ -1662,7 +1662,37 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn query_begin(this:This,heap:This,kind:u32,index:u32) {
+    #[cfg(windows)]
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        guest_query_mark(this,id,count,index,true);
+    }
+    #[cfg(not(windows))]
+    let _=(this,heap,kind,index);
+}
+extern "system" fn query_end(this:This,heap:This,kind:u32,index:u32) {
+    #[cfg(windows)]
+    if crate::query::guest::enabled() && kind==1 {
+        let (id,count)=crate::query::guest::token(heap,kind).unwrap_or((0,0));
+        guest_query_mark(this,id,count,index,false);
+    }
+    #[cfg(not(windows))]
+    let _=(this,heap,kind,index);
+}
+#[cfg(windows)]
+fn guest_query_mark(this:This,id:u64,count:u32,index:u32,begin:bool) {
+    if list_type(this)==0 && let Some(list)=host_list(this) {list.guest_query_mark(id,count,index,begin);}
+}
+#[cfg(windows)]
+fn guest_query_resolve(this:This,id:u64,first:u32,count:u32,buffer:This,offset:u64) {
+    if id!=0 && list_type(this)==0 && let Some(list)=host_list(this)
+        && let Some((data,size))=crate::resource::buffer_bytes(buffer)
+        && offset.checked_add(u64::from(count)*8).is_some_and(|end|end<=size)
+        && list.guest_query_resolve(id,first,count,unsafe {data.add(offset as usize)})
+    {return;}
+    resolve_queries_legacy(this,std::ptr::null(),1,first,count,buffer,offset);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1680,6 +1710,15 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(windows)]
+    if let Some((id,_))=crate::query::guest::token(_heap,kind) {
+        guest_query_resolve(this,id,_first,count,buffer,offset);
+        return;
+    }
+    resolve_queries_legacy(this,_heap,kind,_first,count,buffer,offset);
+}
+
+fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u32,count:u32,buffer:This,offset:u64) {
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2528,8 +2567,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, query_begin as *const ()),             // 0xe0 BeginQuery
+    (29, query_end as *const ()),             // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
@@ -2646,6 +2685,65 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr46_guest_binary_thin_retirement() {
+        assert!(crate::query::guest::enabled());
+        let host=crate::host::host().expect("WARP host");
+        let null=std::ptr::null();
+        let heap=crate::query::guest::test_heap(4);
+        let mut allocator=null;
+        assert_eq!(create_allocator(null,0,&ALLOCATOR_IIDS[0],&mut allocator),S_OK);
+        let mut list=null;
+        assert_eq!(create_list(null,0,0,allocator,null,&LIST_IIDS[1],&mut list),S_OK);
+        let buffer=crate::resource::test_buffer(128);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+        let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        let run=|| {
+            assert_eq!(close(list),S_OK);
+            let translated=thin::submitted(&[list]);
+            translated[0].wait();
+            assert!(unsafe {std::slice::from_raw_parts(data,128)}.iter().all(|b|*b==0xa5));
+            host.execute(&[host_list(translated[0].back()).expect("translated")]);
+            drop(translated);
+            assert_eq!(reset(list,allocator,null),S_OK);
+        };
+        unsafe {data.write_bytes(0xa5,128);}
+        begin(list,heap,1,0);end(list,heap,1,0);
+        resolve(list,heap,1,0,1,buffer,8);
+        resolve(list,heap,1,1,1,buffer,16); // incomplete fallback
+        resolve(list,heap,1,1,1,buffer,24);
+        resolve(list,heap,1,0,1,buffer,24); // earlier fallback overwritten
+        resolve(list,heap,1,0,1,buffer,32);
+        resolve(list,heap,1,1,1,buffer,32); // later fallback overwrites
+        resolve(list,heap,1,0,1,buffer,u64::MAX-7);
+        run();
+        for (i,v) in [0u64,1,0,1].into_iter().enumerate() {
+            assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
+        }
+        assert!(unsafe {std::slice::from_raw_parts(data.add(40),88)}.iter().all(|b|*b==0xa5));
+        unsafe {data.write_bytes(0xa5,128);}
+        resolve(list,heap,1,0,1,buffer,8); // new recording, no producer
+        begin(list,heap,1,0);begin(list,heap,1,1);end(list,heap,1,1);
+        resolve(list,heap,1,1,1,buffer,16); // invalid nested producer
+        run();
+        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},1);
+        assert_eq!(unsafe {data.add(16).cast::<u64>().read_unaligned()},1);
+        unsafe {data.write_bytes(0xa5,128);}
+        begin(list,heap,1,2);end(list,heap,1,2);
+        resolve(list,heap,1,2,1,buffer,8);
+        assert_eq!(release(heap),0); // captured identity, not a dereferenced guest pointer
+        run();
+        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},0);
+        for o in [buffer,list,allocator] {assert_eq!(release(o),0);}
+        println!("DR46_GUEST_BINARY thin retire, ordered overlap, generation and invalid fallback exact");
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
