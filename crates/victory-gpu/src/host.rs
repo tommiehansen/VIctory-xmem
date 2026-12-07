@@ -2048,7 +2048,14 @@ fn record_twin_copy(
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
     unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
+        // This private buffer is created in COMMON and every transfer
+        // explicitly returns it there, including consecutive lists in
+        // one ExecuteCommandLists. COPY_DEST promotion is legal for
+        // buffers; keep the two real dependencies after the writes/reads.
+        // https://learn.microsoft.com/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12#common-state-promotion
+        if !twin_copy_pair_enabled() {
+            list.ResourceBarrier(&[transition(through, common, dest)]);
+        }
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
             list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);

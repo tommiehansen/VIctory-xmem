@@ -1,7 +1,7 @@
 name: DR LIII Depth Twin direct twin entry
 on:
   push:
-    branches: ['btd/dr53-depth-copy-pair-20261207']
+    branches: ['btd/dr54-depth-stencil-promotion-20261207']
 jobs:
   full:
     runs-on: windows-latest
