@@ -15,6 +15,7 @@ fn at()->&'static At{AT.get().expect("Pieces title table prepared")}
 pub static GRAPHICS_ROOT:AtomicUsize=AtomicUsize::new(0);
 pub static COMPUTE_ROOT:AtomicUsize=AtomicUsize::new(0);
 pub static BVH_GEOMETRY:AtomicUsize=AtomicUsize::new(0);
+pub static UAV_ALIAS:AtomicUsize=AtomicUsize::new(0);
 pub static FILLS:[AtomicUsize;3]=[const{AtomicUsize::new(0)};3];
 
 /// # Safety
@@ -76,15 +77,26 @@ pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
     unsafe{
         let bind=get::<u16>(object+0xe);
         let flags=get::<u16>(object+0x10);
-        let system=get::<u64>(initial+0x10);
-        let Some(size)=get::<u32>(object+8).checked_mul(u32::from(get::<u16>(object+0xc)&0xfff))else{return original(buf,init,c,d);};
-        if size==0 || system==0 || bind&(0x80|0x100|4)!=0 || flags&0x1f80==0x980
+        let memory=get::<u64>(initial+0x10);
+        let native_alias=victory_gpu::semantic_observer::holds_piece(memory,1);
+        let fallback=||if native_alias{0}else{original(buf,init,c,d)};
+        let Some(size)=get::<u32>(object+8).checked_mul(u32::from(get::<u16>(object+0xc)&0xfff))else{return fallback();};
+        if size==0 || memory==0 || bind&4!=0 || flags&0x1f80==0x980
             || (bind&3!=0 && !size.is_multiple_of(16)){
-            return original(buf,init,c,d);
+            return fallback();
         }
-        let piece=crate::pager_front::with_streamed(system as usize,size as usize,||
-            victory_gpu::semantic_observer::prepare_streamed_piece(object,system as usize,size as usize,bind)).flatten();
-        let Some(gpu)=piece else{return original(buf,init,c,d);};
+        let (gpu,system)=if native_alias{
+            let Some(system)=victory_gpu::semantic_observer::prepare_piece_alias(object,memory,size as usize)else{return 0;};
+            (memory,system as u64)
+        }else{
+            // Writable original allocations require the complete CPU
+            // handoff and all direct copy consumers before admission.
+            if bind&(0x80|0x100)!=0{return fallback();}
+            let piece=crate::pager_front::with_streamed(memory as usize,size as usize,||
+                victory_gpu::semantic_observer::prepare_streamed_piece(object,memory as usize,size as usize,bind)).flatten();
+            let Some(gpu)=piece else{return fallback();};
+            (gpu,memory)
+        };
         let p=&a.p;
         let mut desc=[0u8;64];
         desc[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -205,6 +217,50 @@ pub extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, ow
         put::<u64>(out + 0x28, 0);
     }
     0
+}
+
+/// Reference compute-graph alias creation. Native source aliases use the
+/// exact synthetic address so the shared CREATE handler can attach the
+/// same allocation lifetime. Ordinary sources retain the original ABI.
+pub extern "system" fn uav_alias(slot:usize,key:u64,source:usize)->u64{
+    let original:extern "system" fn(usize,u64,usize)->u64=unsafe{std::mem::transmute(UAV_ALIAS.load(Ordering::Acquire))};
+    if slot==0 || source==0{return original(slot,key,source);}
+    let a=at();let c=&a.p.calls;
+    unsafe{
+        let size=get::<u32>(source+0x28);
+        let buffer=get::<usize>(source+0x10);
+        if buffer==0{return original(slot,key,source);}
+        let gpu=get::<u64>(buffer+0x38);
+        if !victory_gpu::semantic_observer::holds_piece(gpu,1){return original(slot,key,source);}
+        if size==0 || !size.is_multiple_of(2){return 0;}
+        let Some(memory)=victory_gpu::semantic_observer::piece_alias_source(buffer,size as usize)else{return 0;};
+        let mut init=[0u8;0x28];
+        init[0x10..0x18].copy_from_slice(&memory.to_le_bytes());
+        init[0x18..0x20].copy_from_slice(&u64::from(size).to_le_bytes());
+        let bits:extern "system" fn(u64)->u64=std::mem::transmute(a.f(c.bits_per_element));
+        let stride=(bits(0x39) as u32)>>3;
+        let new_rw:extern "system" fn(u64,u64,u64,*const u8,u64,u64,u64,u64,u64)->usize=
+            std::mem::transmute(a.f(c.new_rw));
+        let made=new_rw(u64::from(size>>1),u64::from(stride),0,init.as_ptr(),0x88,0,0xff,0x39,0);
+        put::<usize>(slot+0x10,made);
+        let views_release:extern "system" fn(usize)->u64=std::mem::transmute(a.f(c.alias_views_release));
+        let counted=&*((slot+8) as *const std::sync::atomic::AtomicU32);
+        if made==0{
+            put::<u64>(slot,0);counted.swap(0,Ordering::SeqCst);
+            views_release(slot+0x18);put::<usize>(slot+0x10,0);
+            return 0;
+        }
+        let make_views:extern "system" fn(usize,usize)->u64=std::mem::transmute(a.f(c.alias_make_views));
+        make_views(slot+0x18,made);
+        if get::<u64>(slot+0x18)==0 || get::<u64>(slot+0x20)==0{
+            views_release(slot+0x18);
+            let release:extern "system" fn(usize)->u64=std::mem::transmute(a.f(c.buffer_release));
+            release(made);put::<u64>(slot,0);counted.swap(0,Ordering::SeqCst);
+            put::<usize>(slot+0x10,0);return 0;
+        }
+        put::<u64>(slot,key);counted.swap(1,Ordering::SeqCst);
+        1
+    }
 }
 
 /// The title's `tex_lock`.

@@ -3696,9 +3696,10 @@ pub(crate) extern "system" fn create_at_address(
     );
     #[cfg(windows)]
     if crate::semantic_observer::piece_overlaps(address,usize::try_from(desc.width).unwrap_or(usize::MAX).max(1)) {
-        if desc.dimension!=BUFFER || desc.flags & 4 !=0 {return E_INVALIDARG;}
+        if desc.dimension!=BUFFER {return E_INVALIDARG;}
         let Ok(len)=usize::try_from(desc.width) else{return E_INVALIDARG;};
         let Some(view)=crate::semantic_observer::piece_view(address,len) else{return E_INVALIDARG;};
+        if desc.flags & 4 !=0 && view.read_only{return E_INVALIDARG;}
         return hand_out_at(desc,Backing::Piece{address,view},clear,iid,out);
     }
     hand_out_at(desc, Backing::Address(address as *mut u8), clear, iid, out)

@@ -861,6 +861,23 @@ fn dr15_gpu_written_piece_warp_exact(){
     assert!(piece_readable(address,1).is_none());
     assert!(declare_piece_writer(address+4090,7).is_none());
     assert!(piece_view(address,4096).unwrap().same_view(&original));
+    // Exercise the real shared creation wrapper for a native alias.
+    let mut alias=[0u8;0x40];
+    let object=alias.as_mut_ptr() as usize;
+    alias[8..12].copy_from_slice(&128u32.to_le_bytes());
+    alias[0xc..0xe].copy_from_slice(&4u16.to_le_bytes());
+    alias[0xe..0x10].copy_from_slice(&0x88u16.to_le_bytes());
+    let mut init=[0u8;0x28];
+    init[0x10..0x18].copy_from_slice(&(address+256).to_le_bytes());
+    unsafe{create(object,init.as_ptr() as usize,None);}
+    assert_eq!(prepare_piece_alias(object,address+256,512),Some(base+256));
+    alias[0x18..0x20].copy_from_slice(&((base+256) as u64).to_le_bytes());
+    alias[0x38..0x40].copy_from_slice(&(address+256).to_le_bytes());
+    unsafe{create(object,init.as_ptr() as usize,Some(true));}
+    assert_eq!(piece_alias_source(object,512),Some(address+256));
+    assert_eq!(piece_alias_source(object,513),None);
+    with_registry(|r|r.release(1));
+    assert!(piece_view(address,4096).unwrap().same_view(&original));
     let (upload,into)=host.upload_buffer(512).unwrap();
     unsafe{into.write_bytes(0x9a,512);}
     let writer=host.new_list().unwrap();
@@ -887,7 +904,7 @@ fn dr15_gpu_written_piece_warp_exact(){
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),4096),expected.as_slice());
         back.Unmap(0,None);
     }
-    with_registry(|r|r.release(1));
+    unsafe{buffer_releasing(object);}
     assert!(piece_view(address,1).is_none());
     println!("DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096");
 }
