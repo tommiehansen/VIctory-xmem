@@ -10623,14 +10623,12 @@ mod tests {
         sanitize_graph_compare(false);
     }
 
-    #[cfg(feature="diagnostics")]
     #[test]
     #[ignore="paired exact GPU index-read benchmark"]
     fn sanitize_index_words_native_exact_paired() {
         sanitize_graph_compare(true);
     }
 
-    #[cfg(feature="diagnostics")]
     fn sanitize_graph_compare(incremental:bool) {
         let host = crate::host::host().expect("native D3D12 device");
         let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
