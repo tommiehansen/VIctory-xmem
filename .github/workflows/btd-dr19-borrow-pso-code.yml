@@ -1,0 +1,26 @@
+name: DR XIX borrow immutable PSO bytecode
+on:
+  push:
+    branches: ['btd/dr19-borrow-pso-code-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - name: Actual sampler compute PSO creation and execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr19_borrow_pso_code_actual -- --nocapture --test-threads=1 2>&1 | tee pso-code.log
+          test "$(grep -c 'DR19_PSO_CODE_EXACT baseline=' pso-code.log)" = 2
+          test "$(grep -c 'DR19_PSO_CODE block=' pso-code.log)" = 32
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pso-code
+          path: pso-code.log
