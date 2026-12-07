@@ -3432,6 +3432,30 @@ impl HostHeap {
         self.keep(index, Some(buffer.clone()));
     }
 
+    // Common single-slot clear allocation. Same lock, cursor, occupancy,
+    // free count and stride initialization as dynamic(1); on a miss use
+    // the original allocator without changing its state.
+    pub(crate) fn dynamic_fill(&self)->Option<u32>{
+        #[cfg(not(feature="diagnostics"))]
+        if !self.sampler && self.dynamic!=0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut guard=self.next.lock().unwrap_or_else(|e|e.into_inner());
+            let (next,taken)=&mut *guard;
+            let cursor=*next as usize;
+            if self.free.load(Relaxed)>=1 && self.too_long.load(Relaxed)>1
+                && taken.get(cursor)==Some(&false)
+            {
+                taken[cursor]=true;
+                self.free.fetch_sub(1,Relaxed);
+                *next=if cursor+1==self.dynamic as usize {0} else {(cursor+1) as u32};
+                let index=self.count+cursor as u32;
+                self.table_word(index,0);
+                return Some(index);
+            }
+        }
+        self.dynamic(1)
+    }
+
     /// CPU-only staging descriptor for an immediate native clear recording.
     /// The caller must not run another descriptor writer before recording.
     pub(crate) fn fill_staging(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {

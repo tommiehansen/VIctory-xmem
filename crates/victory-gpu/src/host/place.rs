@@ -241,10 +241,9 @@ impl HostList {
         if len < 64 << 10 || len > 8 << 20 || (dst | len) & 3 != 0
             || dst.checked_add(len).is_none() || !crate::um::placeable(dst,len) { return false; }
         let Some(to)=crate::shadow::peek(dst,len).filter(|s|s.in_place()) else { return false; };
-        if to.offset_in(dst).is_none() || to.left(dst)<len { return false; }
+        let Some(at)=to.native_buffer_offset(dst,len,true) else {return false;};
         let Some(host)=host() else { return false; };
-        let Some(width)=to.native_buffer_width(true) else {return false;};
-        let Some(descriptors)=native_fill_descriptors_owned(&to.buffer,to.offset(dst),len,width) else { return false; };
+        let Some(descriptors)=native_fill_reserve(&to.buffer,at,len) else {return false;};
         // All fallible preparation finished before command-list effects.
         before();
         record_native_fill_owned(host,self,&to.buffer,descriptors,value,false,Some((&to,dst)));
@@ -407,11 +406,17 @@ fn native_fill_descriptors(_host: &Host, dst: &ID3D12Resource, at: u64, len: u64
 }
 
 fn native_fill_descriptors_owned(dst:&ID3D12Resource,at:u64,len:u64,width:u64)->Option<FillPrepared>{
-    if len==0 || (at|len)&3!=0 || at.checked_add(len)? > width {return None;}
+    if len==0 || at.checked_add(len)? > width {return None;}
+    native_fill_reserve(dst,at,len)
+}
+
+// Caller has proved the complete immutable buffer extent.
+fn native_fill_reserve(dst:&ID3D12Resource,at:u64,len:u64)->Option<FillPrepared>{
+    if len==0 || (at|len)&3!=0 {return None;}
     u32::try_from(len/4).ok()?;
     let heap=crate::records::canon().host;
     let cpu=heap.fill_staging()?;
-    let index=heap.dynamic(1)?;
+    let index=heap.dynamic_fill()?;
     Some(FillPrepared {slot:FillSlot {heap,index,_resource:dst.clone()},cpu,at,len})
 }
 

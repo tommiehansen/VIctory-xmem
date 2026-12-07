@@ -1,4 +1,4 @@
-name: PR DR40 fill guest activation
+name: PR DR51 fill guest qualification
 on:
   push:
     branches: ['pr/dr50-fill-immutable-desc-20261207']
