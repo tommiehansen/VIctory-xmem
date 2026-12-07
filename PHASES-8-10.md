@@ -19,8 +19,8 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## Dev — DR XLVIII (50% Occlusion / 25% Depth / 20% PSO / 5% #709)
 [Checkpoint XLVIII](DR-XLVIII-DEV-CHECKPOINT.md); [prior evidence XLVII](DR-XLVII-DEV-CHECKPOINT.md).
 - Occlusion: fused f23ca053 15/21, peak -95.615297%, six fallback FAIL. CI47888716475/47889087938/47889463892 SUCCESS. Snapshot 434da2e9 CI47893693824 SUCCESS 6/6 on/off +ABI, exact geometry/pixels. PR review acknowledged; #779 combined 615d9cf3 CI47895310150 running. Full guest replay after detach and strict fallback timing unresolved. Dev ownership.
-- Depth 405b8057 CI47888550849 full11/16 independent12/16 FAIL exact. Bound DSV owner ed2d7533 CI47894703876 running.
-- PSO df6fc52d CI47888598675 13/14 FAIL depth_write split +0.058719%. Bound DSV owner 3b95d822 CI47894492684 running, legal-state step PASS. [PR coordination](DR-XLIII-PSO-COORDINATION.md).
+- Depth 405b8057 CI47888550849 full11/16 independent12/16 FAIL exact. Bound DSV owner ed2d7533 CI47894703876 full FAIL ownership assertion; independent running.
+- PSO df6fc52d CI47888598675 13/14 FAIL depth_write split +0.058719%. Bound owner 3b95d822 CI47894492684 FAIL 12/14 depth_write +0.789105%/+0.014194%; 131072 exact. [PR coordination](DR-XLIII-PSO-COORDINATION.md).
 - #779 7928a992 CI47885620020 8/8 PASS record -62.386548%, total -38.338776%; #774 frozen. #709 no actionable evidence.
 - PR-owned Sample Mask cd4475d5 CI47824593690 SUCCESS; preserve coverage/fallback, no #709/#747 visual closure.
 - PR-owned Barrier Lifetime `7523e86a` CI47822047411 four exact, global -0.714761%, UAV -1.361752%, alias -0.718230%. Handoff archived; integrate #755/Sync Fence.
