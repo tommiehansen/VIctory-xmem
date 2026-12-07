@@ -163,3 +163,44 @@ fn quant24_cpu_exact_and_paired() {
     }
 
 }
+
+#[path="quant24_cpu_previous.rs"] mod quant24_cpu_previous;
+
+#[test]
+fn quant24_incremental_vector_paired() {
+    use std::{time::Instant,hint::black_box};
+    let mut seed=0x9e3779b97f4a7c15u64;
+    let mut input=vec![0u8;65543*8];
+    for b in &mut input {seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;*b=seed as u8;}
+    let headers=[
+        ("plain",[1.0,-32.0,12.5],[0.001,0.0007,-0.01]),
+        ("exceptional",[f32::NAN,0.0,f32::INFINITY],[1.0,2.0,0.0]),
+        ("mixed",[0.0,-1e10,0.0],[0.001,1300.0,-0.01]),
+    ];
+    for (scenario,bias,scale) in headers {
+        for count in [128,129,1027,65543] {
+            for swizzle in [0,1,2,255] {
+                let (mut a,mut b)=(vec![7u8;3],vec![7u8;3]);
+                let x=quant24_cpu_previous::auto(&input,count,8,bias,scale,swizzle,&mut a);
+                let y=quant24_cpu::auto(&input,count,8,bias,scale,swizzle,&mut b);
+                assert_eq!(a,b);
+                assert_eq!(x.0.map(f32::to_bits),y.0.map(f32::to_bits));
+                assert_eq!(x.1,y.1);
+            }
+            let repeats=(262144/count).max(4);
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let mut out=Vec::with_capacity(count*12);
+                    let start=Instant::now();
+                    for i in 0..repeats {
+                        out.clear();
+                        let result=if new {quant24_cpu::auto(black_box(&input),count,8,bias,scale,(i%3) as u32,&mut out)}
+                            else {quant24_cpu_previous::auto(black_box(&input),count,8,bias,scale,(i%3) as u32,&mut out)};
+                        black_box((&out,result));
+                    }
+                    println!("quant24_incremental,{scenario},{count},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+    }
+}
