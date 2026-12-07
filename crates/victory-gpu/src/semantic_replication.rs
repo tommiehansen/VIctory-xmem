@@ -163,6 +163,58 @@ pub(crate) unsafe fn record_selected(
 	}
 }
 
+// Enhanced barriers permit disjoint self-copy of a buffer. Never use
+// this route with legacy-only support or different/unproven backing.
+// https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#self-resource-copy
+pub(crate) fn doubling_enabled()->bool{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_REPLICATION_DOUBLING").is_some_and(|v|v=="1"))
+}
+
+pub(crate) fn doubling_list(device:&ID3D12Device,list:&ID3D12GraphicsCommandList)->Option<ID3D12GraphicsCommandList7>{
+    use windows::core::Interface;
+    if !doubling_enabled(){return None;}
+    static SUPPORTED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if !*SUPPORTED.get_or_init(||{
+        let mut options=D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        unsafe{device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut options).cast(),size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32)}.is_ok()
+            && options.EnhancedBarriersSupported.as_bool()
+    }){return None;}
+    list.cast().ok()
+}
+
+// The caller has already proved source/destination physical disjointness,
+// contiguous destination mapping, exact resource extent, leases, and waits.
+// Each doubling reads only the prefix produced by the preceding copy.
+pub(crate) unsafe fn record_doubled(list:&ID3D12GraphicsCommandList7,key:Key,source:&View<'_>,destination:&View<'_>){
+    let period=u64::from(key.period)*4;
+    let bytes=u64::from(key.count)*4;
+    debug_assert!(period>0 && period<bytes);
+    unsafe{list.CopyBufferRegion(destination.resource,destination.offset,source.resource,source.offset,period);}
+    let mut written=period;
+    while written<bytes{
+        let sync=[D3D12_GLOBAL_BARRIER{
+            SyncBefore:D3D12_BARRIER_SYNC_COPY,
+            SyncAfter:D3D12_BARRIER_SYNC_COPY,
+            AccessBefore:D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter:D3D12_BARRIER_ACCESS_COPY_SOURCE|D3D12_BARRIER_ACCESS_COPY_DEST,
+        }];
+        let chunk=written.min(bytes-written);
+        unsafe{
+            list.Barrier(&[D3D12_BARRIER_GROUP{
+                Type:D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers:1,
+                Anonymous:D3D12_BARRIER_GROUP_0{pGlobalBarriers:sync.as_ptr()},
+            }]);
+            list.CopyBufferRegion(destination.resource,destination.offset+written,
+                destination.resource,destination.offset,chunk);
+        }
+        written+=chunk;
+    }
+    debug_assert_eq!(written,bytes);
+}
+
 // A full-group, fixed-period kernel. Match every instruction and the
 // complete resource layout, not merely a hash or a store/load count.
 pub(crate) const PERIOD: u32 = 1024;
@@ -175,6 +227,7 @@ thread_local! {
     pub(crate) static STATE_TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static STATE_TEST_DOUBLING_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_REFUSAL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("not attempted") };
     pub(crate) static STATE_TEST_CANON: std::cell::Cell<Option<[(u64,u64,u64);2]>> = const { std::cell::Cell::new(None) };
 }
