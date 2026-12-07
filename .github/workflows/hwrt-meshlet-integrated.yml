@@ -2,7 +2,7 @@ name: HWRT native cold cache differential
 on:
   push:
     branches:
-      - hwrt/issue-658-dedicated-admission
+      - hwrt/issue-658-stable-group-accounting
 jobs:
   native:
     runs-on: ubuntu-latest
