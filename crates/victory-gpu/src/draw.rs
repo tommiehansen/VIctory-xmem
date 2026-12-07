@@ -2709,7 +2709,7 @@ impl State {
         let requests=&requests[..count];
         let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind,mixed_captured_words(snapshot,at)?)).collect::<Option<Vec<_>>>()?;
         let keys=crate::records::native_raw_key_read(&prepared,|at|mixed_captured_words(snapshot,at))?;
-        let lease=crate::records::native_raw_publish(&prepared)?;
+        let lease=crate::records::native_raw_publish_mixed(&prepared)?;
         if !requests.iter().zip(&keys).all(|(&(at,kind),key)|mixed_captured_words(snapshot,at).and_then(|words|proof(at,kind,words)).as_ref()==Some(key)){return None;}
         let indices=(0..requests.len()).map(|i|lease.index().checked_add(i as u32)).collect::<Option<Vec<_>>>()?;
         // Reserve the legacy GPU-visible snapshot only after the entire raw
