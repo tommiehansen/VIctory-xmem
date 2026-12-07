@@ -1,7 +1,7 @@
 name: DR LIII Depth Twin direct twin entry
 on:
   push:
-    branches: ['btd/dr55-depth-legal-mask-20261207']
+    branches: ['btd/dr56-depth-binding-metadata-20261207']
 jobs:
   full:
     runs-on: windows-latest
