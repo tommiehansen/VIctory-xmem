@@ -494,10 +494,10 @@ fn decode_title_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Result<MeshletIb, &'static str> {
-    decode_title_meshlet_ib_impl::<true>(ib_va, icount, flip_winding, stage)
+    decode_title_meshlet_ib_impl::<true,true>(ib_va, icount, flip_winding, stage)
 }
 
-fn decode_title_meshlet_ib_impl<const FAST: bool>(
+fn decode_title_meshlet_ib_impl<const FAST: bool,const SMALL:bool>(
     ib_va: u64,
     icount: u32,
     flip_winding: bool,
@@ -521,9 +521,21 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
     if u64::from(packed_off) + u64::from(tris) * 4 > 1 << 32 {
         return Err("meshlet indices: more triangles than 32-bit offsets reach");
     }
-    let packed = read_title(ib + u64::from(packed_off), u64::from(tris) * 4)
-        .ok_or("meshlet indices: packed triangles unreadable")?;
-    let packed_at = |t: usize| word_at(&packed, t * 4);
+    let packed_addr=ib+u64::from(packed_off);
+    let mut packed_stack=[0u8;64];
+    let packed_heap;
+    let packed:&[u8]=if SMALL && tris<=16 {
+        let dst=&mut packed_stack[..tris as usize*4];
+        if packed_addr==0 || !crate::host::read_into(packed_addr as *const u8,dst) {
+            return Err("meshlet indices: packed triangles unreadable");
+        }
+        dst
+    } else {
+        packed_heap=read_title(packed_addr,u64::from(tris)*4)
+            .ok_or("meshlet indices: packed triangles unreadable")?;
+        &packed_heap
+    };
+    let packed_at = |t: usize| word_at(packed, t * 4);
     let id_of = |packed: u32| (packed >> 21) & 0x7FF;
 
     // The meshlet headers the triangles name: in one read up to the last
@@ -547,7 +559,9 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
         Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
     };
     // The three vertex-index offsets of each triangle.
-    let mut offs: Vec<[u32; 3]> = Vec::with_capacity(tris as usize);
+    let small=SMALL && tris<=16;
+    let mut stack_offs=[[0u32;3];16];
+    let mut heap_offs:Vec<[u32;3]>=Vec::with_capacity(if small {0} else {tris as usize});
     let (mut lo, mut hi) = (u32::MAX, 0u32);
     for t in 0..tris as usize {
         let p = packed_at(t);
@@ -558,8 +572,9 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
             lo = lo.min(o & 0x7FFF_FFFC);
             hi = hi.max(o & 0x7FFF_FFFC);
         }
-        offs.push(tri);
+        if small {stack_offs[t]=tri;} else {heap_offs.push(tri);}
     }
+    let offs:&[[u32;3]]=if small {&stack_offs[..tris as usize]} else {&heap_offs};
     // The words they lie in: in one read while they are close (a buffer as
     // the title makes it), else each on its own.
     const ONE_READ: u32 = 1 << 20;
@@ -10270,7 +10285,7 @@ mod tests {
         let mut stage = vec![0xEEu8; 3];
         let d = decode_title_meshlet_ib(ib.as_ptr() as u64, icount, flip, &mut stage).expect("decoded");
         let mut reference=vec![0xEEu8;3];
-        let old=decode_title_meshlet_ib_impl::<false>(ib.as_ptr() as u64,icount,flip,&mut reference).expect("reference decoded");
+        let old=decode_title_meshlet_ib_impl::<false,false>(ib.as_ptr() as u64,icount,flip,&mut reference).expect("reference decoded");
         assert_eq!(d,old);
         assert_eq!(stage,reference);
         assert_eq!(d.at, 16, "aligned in the stage, after what was there");
@@ -10379,18 +10394,22 @@ mod tests {
 
     #[test]
     fn meshlet_dense_decode_differential() {
-        for tris in [1,16,63,64,65,256,4096] {
+        for tris in [1,2,7,15,16,17,63,64,65,256,4096] {
             for distributed in [false,true] {
                 let ib=meshlet_dense_fixture(tris,distributed);
                 for flip in [false,true] {
                     for prefix in [0,3,15,16,31] {
                         let mut a=vec![0xEE;prefix];
                         let mut b=a.clone();
+                        let mut c=a.clone();
                         let addr=ib.as_ptr() as u64;
-                        let old=decode_title_meshlet_ib_impl::<false>(addr,tris*3,flip,&mut a);
+                        let old=decode_title_meshlet_ib_impl::<false,false>(addr,tris*3,flip,&mut a);
+                        let prior=decode_title_meshlet_ib_impl::<true,false>(addr,tris*3,flip,&mut c);
                         let new=decode_title_meshlet_ib(addr,tris*3,flip,&mut b);
                         assert_eq!(old,new);
+                        assert_eq!(old,prior);
                         assert_eq!(a,b);
+                        assert_eq!(a,c);
                     }
                 }
             }
@@ -10411,8 +10430,8 @@ mod tests {
                     let start=Instant::now();
                     for i in 0..reps {
                         stage.clear();
-                        let d=if fast { decode_title_meshlet_ib_impl::<true>(black_box(addr),tris*3,i&1!=0,&mut stage) }
-                            else { decode_title_meshlet_ib_impl::<false>(black_box(addr),tris*3,i&1!=0,&mut stage) };
+                        let d=if fast { decode_title_meshlet_ib_impl::<true,true>(black_box(addr),tris*3,i&1!=0,&mut stage) }
+                            else { decode_title_meshlet_ib_impl::<false,false>(black_box(addr),tris*3,i&1!=0,&mut stage) };
                         black_box(d.unwrap());
                         black_box(&stage);
                     }
@@ -10422,6 +10441,37 @@ mod tests {
                 for block in 0..16 {
                     for fast in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
                         println!("meshlet_dense,{tris}_{distributed},{block},{fast},{}",arm(fast));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired incremental small decoder benchmark"]
+    fn meshlet_small_stack_paired_bench() {
+        use std::{hint::black_box,time::Instant};
+        for tris in [1u32,2,7,16,17,64,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                let addr=ib.as_ptr() as u64;
+                let reps=(65536/tris).clamp(16,2048);
+                let arm=|new:bool| {
+                    let mut stage=Vec::with_capacity(tris as usize*6+16);
+                    let start=Instant::now();
+                    for i in 0..reps {
+                        stage.clear();
+                        let d=if new {decode_title_meshlet_ib_impl::<true,true>(black_box(addr),tris*3,i&1!=0,&mut stage)}
+                            else {decode_title_meshlet_ib_impl::<true,false>(black_box(addr),tris*3,i&1!=0,&mut stage)};
+                        black_box(d.unwrap());
+                        black_box(&stage);
+                    }
+                    start.elapsed().as_nanos()
+                };
+                arm(false);arm(true);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("meshlet_small,{tris}_{distributed},{block},{new},{}",arm(new));
                     }
                 }
             }
