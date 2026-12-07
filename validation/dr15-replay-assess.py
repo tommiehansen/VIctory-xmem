@@ -190,6 +190,33 @@ class TestAssessment(unittest.TestCase):
 			with self.assertRaises(ValueError):
 				load_block(path, "baseline")
 
+class TestDedupAssessment(unittest.TestCase):
+	def test_complete_dedup_evidence_and_regression(self):
+		def evidence(mode):
+			enabled = int(mode == "semantic")
+			n = 16*12*(1<<20)
+			upload = 147456 if enabled else n
+			lines = [f"DR15_HEAP_DEDUP_EXACT enabled={enabled} frames=16 announced={n} uploaded={upload} announce_ns=100 wall_ns=200 fused_bytes=0",
+			         f"DR15_HEAP_DEDUP_DENSITY_EXACT enabled={enabled} bytes=4194304"]
+			for kind in ("dense", "concurrent"):
+				lines.append(f"DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario={kind} enabled={enabled} frames=16 announced={n} uploaded={n} announce_ns=100 wall_ns=200")
+			return lines
+		with tempfile.TemporaryDirectory() as tmp:
+			blocks = []
+			for i, mode in enumerate(ORDER):
+				path = pathlib.Path(tmp) / f"dr15-dedup-{i}.log"
+				lines = evidence(mode)
+				path.write_text("\n".join(lines), encoding="utf-8")
+				blocks.append(load_dedup(path, mode))
+			self.assertEqual(dedup_report(blocks)[1], "non-regressed")
+			for mode, block in zip(ORDER, blocks):
+				if mode == "semantic":
+					block["dense"][0]["announce_ns"] += 1
+			self.assertEqual(dedup_report(blocks)[1], "regression")
+			path.write_text("\n".join(lines[:-1]), encoding="utf-8")
+			with self.assertRaises(ValueError):
+				load_dedup(path, mode)
+
 def aa_report(blocks):
 	# A/A uses the same executable, route and workload in every arm.
 	# Label processes by their fixed ABBA/BAAB positions only. Environmental
@@ -270,7 +297,7 @@ def main():
 	p.add_argument("--dedup", action="store_true")
 	args = p.parse_args()
 	if args.self_test:
-		suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAssessment)
+		suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in (TestAssessment, TestDedupAssessment))
 		return 0 if unittest.TextTestRunner().run(suite).wasSuccessful() else 1
 	if args.aa_control:
 		blocks = [load_block(args.logs / f"dr15-control-{i}.log", "baseline") for i in range(len(ORDER))]
