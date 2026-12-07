@@ -542,8 +542,9 @@ pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
 const NATIVE_MINIMUM_BASE: u32 = 0x20_0000;
 
 pub fn native_minimum_kind(end: u32) -> Option<u32> {
-    (end >= 8 && end <= 4108 && end.is_multiple_of(4))
-        .then_some(NATIVE_MINIMUM_BASE + end)
+    if end >= 8 && end <= 4108 && end.is_multiple_of(4) {
+        Some(NATIVE_MINIMUM_BASE + end)
+    } else { None }
 }
 
 #[inline]
