@@ -460,6 +460,37 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
     ok.then_some((view,stamp))
 }
 
+// Wait probes cannot treat an unmapped synthetic address as satisfied.
+// Recording/joining probes never wait for the GPU. Only the queue worker's
+// readiness check may perform the existing synchronized native readback.
+#[cfg(windows)]
+pub(crate) fn native_wait_value(address:u64,len:usize,lifetime:u64,synchronous:bool)->Option<u64>{
+    if !matches!(len,4|8) || lifetime==0{return None;}
+    let initial=piece_view(address,len)?;
+    if initial.version.lifetime!=lifetime{return None;}
+    let (view,stamp)=if synchronous{
+        unsafe{readback_piece_inner(address,len,None,Some(&initial))}?
+    }else{
+        if !initial.cpu_current{return None;}
+        let stamp=initial.binding.read_stamp()?;
+        (initial,stamp)
+    };
+    crate::watch::stable_mapping(||{
+        if !private_piece_system(view.system,len) ||
+            !crate::texture::committed(view.system as *const u8,len){return None;}
+        read_registry(|r|{
+            let current=r.piece_view(address,len)?;
+            if !current.same_view(&view) || current.version!=view.version ||
+                current.version.lifetime!=lifetime ||
+                current.binding.read_stamp()!=Some(stamp) || !r.piece_readback_allowed(current.version){
+                return None;
+            }
+            let mut raw=[0u8;8];
+            read_exact(current.system,&mut raw[..len]).then(||u64::from_le_bytes(raw))
+        }).flatten()
+    }).flatten()
+}
+
 // A scoped D3D12 Map is not the title's exclusive lock. Retain the exact
 // placement and GPU-writer stamp until an explicit Unmap announces bytes.
 // The caller must order CPU access against GPU work, as with D3D12 Map.
