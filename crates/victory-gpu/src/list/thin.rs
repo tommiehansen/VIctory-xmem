@@ -312,8 +312,14 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            // Flights retain the replay owner independently of this front.
-            unsafe { (*(inner.back as *mut List)).replay=None; }
+            // Flights retain detached bodies independently of this front.
+            // Any host parts still on this back were never detached (or
+            // were synchronously executed); their CPU destination leases
+            // must not persist in the idle translator pool.
+            let back=unsafe {&mut *(inner.back as *mut List)};
+            back.replay=None;
+            if let Some(host)=&back.host {host.release_query_destinations();}
+            for part in &back.earlier {part.host.release_query_destinations();}
             held(&BACKS).push(inner.back);
         }
     }
@@ -916,7 +922,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         // command, a stream boundary or a non-occlusion resolve.
         const QUERY_HEADER:u64=Plain::RESOLVE_QUERIES as u64 | (6<<16);
         if op==Plain::RESOLVE_QUERIES as u64 && len==6
-            && calls%64!=63 && stream.get(i)==Some(&QUERY_HEADER)
+            && w[3] as u32!=0 && calls%64!=63 && stream.get(i)==Some(&QUERY_HEADER)
             && super::query_batch_enabled()
             && let Some(host)=super::host_list(list)
             && let Some(bytes)=crate::resource::buffer_bytes(w[4] as This)
@@ -927,6 +933,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             let ranges=std::iter::once((first,w[4] as This)).chain(std::iter::from_fn(||{
                 if calls%64==63 || stream.get(i)!=Some(&QUERY_HEADER) {return None;}
                 let w=stream.get(i+1..i+7)?;
+                if w[3] as u32==0 {return None;}
                 // No intervening command can mutate this buffer's mapping.
                 // Recheck identity before using the validated range metadata.
                 if w[4]!=last_buffer {

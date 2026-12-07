@@ -192,15 +192,42 @@ pub(crate) enum Detached {
         owner: std::sync::Arc<Replay>,
         part: usize,
     },
+    // The flight has landed and all ordered writes are published. Retain
+    // the GPU body through the normal device-safety lag, not a replay lease.
+    Retired {
+        body: std::sync::Arc<ReplayBody>,
+        part: usize,
+    },
 }
 
 // A closed native recording owns every part and the descriptor/upload
 // storage used by all of them. The front and each flight retain this owner.
 #[cfg(windows)]
 pub(crate) struct Replay {
+    body: std::sync::Arc<ReplayBody>,
+}
+
+#[cfg(windows)]
+pub(crate) struct ReplayBody {
     parts: Vec<Part>,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    state: std::sync::Mutex<crate::draw::State>,
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for Replay {
+    type Target=ReplayBody;
+    fn deref(&self)->&ReplayBody {&self.body}
+}
+
+#[cfg(windows)]
+impl Drop for Replay {
+    fn drop(&mut self) {
+        // Only the front and live flights own replay leases. Descriptor
+        // slots can return after the last such lease; GPU objects, uploads
+        // and destination storage remain in the body through the safety lag.
+        self.body.state.lock().unwrap_or_else(|e|e.into_inner()).tables_done();
+    }
 }
 
 #[cfg(windows)]
@@ -209,6 +236,7 @@ impl Detached {
         match self {
             Self::Owned {host,..} => host,
             Self::Shared {owner,part} => &owner.parts[*part].host,
+            Self::Retired {body,part} => &body.parts[*part].host,
         }
     }
 
@@ -217,6 +245,12 @@ impl Detached {
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
     pub(crate) fn release_tables(&mut self) {
         if let Self::Owned {_state,..}=self { _state.tables_done(); }
+    }
+
+    pub(crate) fn retire_replay_lease(&mut self) {
+        if let Self::Shared {owner,part}=self {
+            *self=Self::Retired {body:owner.body.clone(),part:*part};
+        }
     }
 }
 
@@ -448,11 +482,11 @@ fn reusable(list:&mut List)->Option<std::sync::Arc<Replay>> {
     let mut parts=std::mem::take(&mut list.earlier);
     parts.push(Part {waits:std::mem::take(&mut list.gate),host});
     for part in &parts {part.host.mark_reusable();}
-    let replay=std::sync::Arc::new(Replay {
+    let replay=std::sync::Arc::new(Replay {body:std::sync::Arc::new(ReplayBody {
         parts,
         _uploads:std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e|e.into_inner())),
-        _state:std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner())),
-    });
+        state:std::sync::Mutex::new(std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner()))),
+    })});
     list.replay=Some(replay.clone());
     Some(replay)
 }
@@ -1771,6 +1805,7 @@ fn guest_query_mark(this:This,id:u64,count:u32,index:u32,begin:bool) {
 }
 #[cfg(windows)]
 fn guest_query_resolve(this:This,id:u64,first:u32,count:u32,buffer:This,offset:u64) {
+    if count==0 {return;}
     if id!=0 && list_type(this)==0 && let Some(list)=host_list(this)
         && let Some((data,size))=crate::resource::buffer_bytes(buffer)
         && offset.checked_add(u64::from(count)*8).is_some_and(|end|end<=size)
@@ -1809,6 +1844,7 @@ extern "system" fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    if count==0 {return;}
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };

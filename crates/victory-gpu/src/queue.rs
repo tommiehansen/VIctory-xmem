@@ -856,8 +856,9 @@ mod tests {
             assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
         }
         assert!(unsafe {std::slice::from_raw_parts(data.add(40),88)}.iter().all(|v|*v==0xa5));
+        if enabled {crate::host::dr52_wait_query_retirement(buffer);}
         for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
-        println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence retirement exact");
+        println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence and safety-lag retirement exact");
     }
 
     #[cfg(windows)]
@@ -893,8 +894,9 @@ mod tests {
         assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},0);
         assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|b|*b==0xa5));
         assert!(unsafe {std::slice::from_raw_parts(data.add(16),16)}.iter().all(|b|*b==0xa5));
+        crate::host::dr52_wait_query_retirement(buffer);
         for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
-        println!("DR50_GUEST_DUPLICATE two retired submissions, early release exact");
+        println!("DR50_GUEST_DUPLICATE two retired submissions, early release and safety-lag retirement exact");
     }
 
     #[cfg(windows)]

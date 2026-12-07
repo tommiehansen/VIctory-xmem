@@ -3488,6 +3488,29 @@ fn land() {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn dr52_wait_query_retirement(buffer:crate::object::This) {
+    let host=host().expect("WARP host");
+    // Run enough real queue flights to advance the existing device-safety
+    // lag; never bypass it or manually discard a not-yet-landed recording.
+    for _ in 0..=BURY_LAG {
+        let list=host.new_list().unwrap();
+        list.close();
+        host.execute_late(vec![crate::list::Detached::Owned {
+            host:list,_uploads:Vec::new(),_state:Default::default()
+        }],vec![0]);
+    }
+    settle_for_fence();
+    let release=crate::object::slot::<extern "system" fn(crate::object::This)->u32>(buffer,0x10);
+    for _ in 0..1000 {
+        land();
+        crate::object::add_ref(buffer);
+        if release(buffer)==1 {return;}
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("query destination did not retire after the GPU safety lag");
+}
+
 /// The thread that, whenever flights have landed ([`relay_worker`] pokes
 /// it), resets their lists and looks at what queues stand at: both take locks
 /// that a thread waiting for a landing may hold, so the landing thread
@@ -4304,6 +4327,11 @@ impl Host {
             };
         }
         drop(native_queries);
+        // Every ordered write in these positively completed flights is
+        // published. Keep their GPU bodies, but not their replay leases.
+        for (lists,_) in &mut landed {
+            for detached in lists {detached.retire_replay_lease();}
+        }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             if let Some(at) = landed_at {
@@ -6239,6 +6267,13 @@ impl HostList {
 
     pub(crate) fn keep_query_destination(&self,buffer:crate::object::This) {
         Self::retain_query_destination(&mut self.deferred(),buffer);
+    }
+
+    pub(crate) fn release_query_destinations(&self) {
+        // Only an abandoned or synchronously completed recording without a
+        // detached flight reaches this path. Never release a live body here.
+        let owners=std::mem::take(&mut self.deferred().query_destinations);
+        drop(owners);
     }
 
     pub(crate) fn has_native_query(&self)->bool {
