@@ -185,17 +185,29 @@ fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
 }
 
+/// Count the disjoint runs once, without re-searching them for each request.
+fn plan_counts(requests: &[Request], runs: &[Run]) -> [u64; 4] {
+    let mut counts = [0; 4];
+    for run in runs {
+        if run.keep {
+            counts[0] += run.len as u64;
+        } else {
+            for r in &requests[run.start..run.start + run.len] {
+                counts[if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }] += 1;
+            }
+        }
+    }
+    counts
+}
+
 /// The build requests of one tapped call, in the title's order: the runs
 /// to give the title's export, kept or between [`skipping`]'s marks.
 pub fn plan(requests: &[Request]) -> Vec<Run> {
     let (runs, lost) = with(|l| l.plan(requests));
-    let kept: usize = runs.iter().filter(|r| r.keep).map(|r| r.len).sum();
-    count(0, kept as u64);
-    for (i, r) in requests.iter().enumerate() {
-        if runs.iter().any(|run| run.keep && (run.start..run.start + run.len).contains(&i)) {
-            continue;
+    for (i, n) in plan_counts(requests, &runs).into_iter().enumerate() {
+        if n != 0 {
+            count(i, n);
         }
-        count(if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }, 1);
     }
     if runs.len() > 1 {
         count(9, 1);
@@ -307,6 +319,46 @@ mod tests {
 
     fn tlas(dest: u64, asks: bool) -> Request {
         Request { dest, source: dest, is_tlas: true, is_update: false, asks }
+    }
+
+    #[test]
+    fn linear_plan_counts_match_the_original_scan() {
+        fn check(requests: &[Request], runs: &[Run]) {
+            let mut reference = [0u64; 4];
+            reference[0] = runs.iter().filter(|r| r.keep).map(|r| r.len as u64).sum();
+            for (i, r) in requests.iter().enumerate() {
+                if !runs.iter().any(|run| run.keep && (run.start..run.start + run.len).contains(&i)) {
+                    reference[if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }] += 1;
+                }
+            }
+            assert_eq!(plan_counts(requests, runs), reference);
+        }
+        // Every combination of request category and kept/skipped verdict.
+        for len in 0..=6usize {
+            for mut mask in 0..6usize.pow(len as u32) {
+                let mut requests = Vec::new();
+                let mut runs: Vec<Run> = Vec::new();
+                for i in 0..len {
+                    let v = mask % 6;
+                    mask /= 6;
+                    let va = i as u64 * 256 + 256;
+                    requests.push(match v % 3 {
+                        0 => blas(va, true),
+                        1 => update(va, va, true),
+                        _ => tlas(va, true),
+                    });
+                    let keep = v >= 3;
+                    match runs.last_mut() {
+                        Some(run) if run.keep == keep => run.len += 1,
+                        _ => runs.push(Run { start: i, len: 1, keep }),
+                    }
+                }
+                check(&requests, &runs);
+            }
+        }
+        let requests: Vec<_> = (0..1024).map(|i| blas((i + 1) * 256, i % 2 == 0)).collect();
+        let (runs, _) = Lean::default().plan(&requests);
+        check(&requests, &runs);
     }
 
     #[test]
