@@ -360,17 +360,6 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
-// Only committed, non-UAV depth textures have a fixed backing here:
-// not title-filled, not mip-grown, not a placed alias or idle eviction.
-// Do not cache replaceable or unusual resource classes.
-#[cfg(windows)]
-pub(crate) fn fixed_depth_without_twin(this: This) -> bool {
-    if this.is_null() { return false; }
-    let r = resource(this);
-    r.desc.dimension != BUFFER && r.desc.flags & 6 == 2
-        && matches!(&r.backing, Backing::Committed(_))
-}
-
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the
@@ -1644,28 +1633,6 @@ pub(crate) fn host_waits(this: This) -> bool {
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
     hosted_for(this, make, None)
-}
-
-// A depth target and its twin must come from the same publication.
-#[cfg(windows)]
-pub(crate) fn depth_pair(this: This) -> Option<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() { return None; }
-    let r = resource(this);
-    if r.desc.dimension == BUFFER { return None; }
-    // A bound DSV almost always has its backing already published.
-    // Preserve the publication lock and touch, without entering creation.
-    {
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pair) = made.as_ref() {
-            let now = crate::host::moment();
-            if r.host.used.load(Relaxed) != now {
-                r.host.used.store(now, Relaxed);
-            }
-            return Some(pair.clone());
-        }
-    }
-    hosted(this, true)
 }
 
 #[cfg(windows)]

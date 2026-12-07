@@ -1643,33 +1643,35 @@ mod tests {
             };
             initialize();
             if !twin_expected {
+                // Both arms now use the original list-owned depth transition.
+                // Keep the real owner-lifetime check after abandoning the
+                // unsuccessful cached-binding experiment.
+                for legacy in [true,false] {
+                    crate::draw::DR24_TWIN_LEGACY.set(legacy);
+                    let first=host.new_list().unwrap();
+                    let mut state=crate::draw::State::default();
+                    let refs=Arc::strong_count(&depth);
+                    state.set_targets(&first,&[],handle);
+                    assert_eq!(Arc::strong_count(&depth),refs);
+                    state.settle_draw_targets(&first);
+                    assert_eq!(Arc::strong_count(&depth),refs+1);
+                    first.changed_something();
+                    state.settle_draw_targets(&first);
+                    assert_eq!(Arc::strong_count(&depth),refs+1);
+                    first.close();
+                    host.execute(&[&first]);
+                    let next=host.new_list().unwrap();
+                    state.replay(&next);
+                    state.settle_draw_targets(&next);
+                    assert_eq!(Arc::strong_count(&depth),refs+2);
+                    next.close();
+                    host.execute(&[&next]);
+                    state.reset(std::ptr::null());
+                    drop(next);
+                    drop(first);
+                }
                 crate::draw::DR24_TWIN_LEGACY.set(false);
-                assert!(crate::resource::fixed_depth_without_twin(resource));
-                let first=host.new_list().unwrap();
-                let mut state=crate::draw::State::default();
-                state.set_targets(&first,&[],handle);
-                assert_eq!(state.dr30_cached_depth(),Some(Arc::as_ptr(&depth)));
-                let refs=Arc::strong_count(&depth);
-                state.settle_draw_targets(&first);
-                assert!(state.dr30_cached_depth().is_none());
-                assert_eq!(Arc::strong_count(&depth),refs);
-                first.changed_something();
-                state.settle_draw_targets(&first);
-                assert_eq!(Arc::strong_count(&depth),refs);
-                first.close();
-                host.execute(&[&first]);
-                let next=host.new_list().unwrap();
-                state.replay(&next);
-                assert_eq!(state.dr30_cached_depth(),Some(Arc::as_ptr(&depth)));
-                let refs=Arc::strong_count(&depth);
-                state.settle_draw_targets(&next);
-                assert!(state.dr30_cached_depth().is_none());
-                assert_eq!(Arc::strong_count(&depth),refs);
-                next.close();
-                host.execute(&[&next]);
-                state.reset(std::ptr::null());
-                assert!(state.dr30_cached_depth().is_none());
-                println!("DR31_NO_TWIN_TRANSFER exact bind/replay/epoch/reset without extra retained Arc");
+                println!("DR32_NO_TWIN_ORIGINAL exact list ownership bind/replay/epoch/reset");
                 initialize();
             }
             // The extra D32 controls deliberately share the exact backing

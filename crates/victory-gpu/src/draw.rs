@@ -493,9 +493,6 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
-    // The exact committed non-UAV depth backing named by the bound DSV.
-    // Replaced on every bind/replay, released on reset.
-    depth_copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -1448,40 +1445,23 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let record = crate::descriptor::dsv_record(depth);
-        #[cfg(test)]
-        let legacy = DR24_TWIN_LEGACY.get();
-        #[cfg(not(test))]
-        let legacy = false;
-        let depth_copy = record.as_ref().and_then(|record| {
-            if !legacy && crate::resource::fixed_depth_without_twin(record.resource) {
-                crate::resource::host_copy(record.resource)
-            } else {
-                None
-            }
-        });
-        let dsv = record.and_then(|record| {
-            let texture = match depth_copy.as_ref() {
-                Some(copy) => &copy.texture,
-                None => crate::resource::host_resource(record.resource)?,
-            };
+        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+            let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            let desc = record.depth_desc();
-            self.depth_state = depth_state(texture, desc.as_ref());
+            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record, desc))
+            Some((texture, record))
         });
         let now = (
             keys,
             dsv.as_ref()
-                .map(|(texture, record, _)| (texture.as_raw() as usize, record.key())),
+                .map(|(texture, record)| (texture.as_raw() as usize, record.key())),
         );
         if self.host_targets.as_ref() == Some(&now) {
-            self.depth_copy = depth_copy;
             return;
         }
         // Tests can construct a native pipeline directly through the device entry point.
@@ -1503,13 +1483,8 @@ impl State {
             self.native_targets
                 .targets
                 .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format))));
-            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v, desc)| {
-                #[cfg(test)]
-                if DR24_TWIN_LEGACY.get() {
-                    return format(Some(r), v.depth_desc().map(|d| d.Format));
-                }
-                let _ = v;
-                format(Some(r), desc.map(|d| d.Format))
+            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v)| {
+                format(Some(r), v.depth_desc().map(|d| d.Format))
             });
             self.native_targets.samples = samples.unwrap_or(1);
         }
@@ -1518,15 +1493,7 @@ impl State {
             .iter()
             .map(|(texture, desc)| host.rtv(*texture, desc.as_ref()))
             .collect();
-        let dsv = dsv.map(|(texture, record, desc)| {
-            #[cfg(test)]
-            if DR24_TWIN_LEGACY.get() {
-                return host.dsv(texture, record.depth_desc().as_ref());
-            }
-            let _ = record;
-            host.dsv(texture, desc.as_ref())
-        });
-        self.depth_copy = depth_copy;
+        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2040,24 +2007,10 @@ impl State {
             // Only a DSV with every existing plane explicitly read-only
             // proves that this draw cannot invalidate the colour twin.
             // Still synchronize prior UAV writes and retain the same owner.
-            if legacy {
-                list.twin_use(self.depth as This, false, true);
-                crate::list::ensure_state(list, self.depth as This, state);
-            } else if let Some(copy) = self.depth_copy.take() {
-                // Transfer the exact bound owner into the list's states.
-                // No duplicate retained Arc during submission; later epoch
-                // changes use the ordinary transition for this fixed resource.
-                list.bind_cached_depth(copy, state);
-            } else {
-                list.bind_depth_target(self.depth as This, state, self.depth_state != DEPTH_READ);
-            }
+            list.twin_use(self.depth as This, false, legacy || self.depth_state != DEPTH_READ);
+            crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dr30_cached_depth(&self) -> Option<*const crate::resource::HostTexture> {
-        self.depth_copy.as_ref().map(std::sync::Arc::as_ptr)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
