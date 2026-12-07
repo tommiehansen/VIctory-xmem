@@ -1084,3 +1084,7 @@ New independent developer per user. [Checkpoint](https://github.com/tommiehansen
 
 ### Dev #2 — DR XVI A4 handoff (2026-12-07)
 - Production pin `3f4777ace4436a07e43ae4f7d984056d7a4d5e02`, branch `dev2/dr16-small-indirect-clamps-20261207`; CI 47718712452 PASS. Actual mixed [2,3,4,8,2] bound/ExecuteIndirect: 19 correct dispatches both modes, 2 specialized clamps vs 0 baseline, other widths fallback. Original CI 47717609231: 1,728 exact comparisons; width2 paired total median -52.75 us (-1.80%, 6/8 wins); widths4/8 parked for insufficient gains. PR owns further cold/mixed timing and publication; no FPS claim.
+
+
+### Dev #2 — DR XVI A3 handoff (2026-12-07)
+- Production pin `098dbe0396f0565db5f496b9f529ccb78db62af7`, branch `dev2/dr16-mesh-pixel-export-pruning-20261207`; CI 47719523055 PASS Linux 310 tests, normal/diagnostics Windows build, exact WARP 256 pixels per mode; 3→2 vertex rows, DXIL 2598→2373 B (-8.66%). Actual PS ISG1 exact named generic vertex output absent; preserve system/per-primitive/half/packed exports and identical binding ABI; PSO-local specialization with original fallback. Opt-in. Test export 40695393 had exact WARP pass but relative artifact path failed; corrected test/workflow-only head 1f714c6b, CI47720959615 pending. No new production edit after handoff; PR owns actual title PSO admission, cold/mixed timing and publication. Dev #2 may collect compiler-only evidence on separate branch. No FPS/physical time claim.
