@@ -2463,6 +2463,9 @@ struct Deferred {
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    // Native query destination storage stays alive with the recorded body.
+    query_destinations: Vec<crate::resource::Placed>,
+    external_query_destination: bool,
     /// Textures read back (texture to buffer copies), done once the list
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
@@ -6218,10 +6221,24 @@ impl HostList {
     }
 
     // Native query writes remain individual and in the original order.
-    pub(crate) fn defer_native_query_words(&self,dst:*mut u8,first:u64,count:u32) {
+    pub(crate) fn defer_native_query_words(&self,buffer:crate::object::This,dst:*mut u8,first:u64,count:u32) {
         let mut deferred=self.deferred();
+        Self::retain_query_destination(&mut deferred,buffer);
         deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,
             crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
+    }
+
+    fn retain_query_destination(deferred:&mut Deferred,buffer:crate::object::This) {
+        if deferred.query_destinations.iter().any(|owner|owner.this()==buffer) {return;}
+        if let Some(owner)=crate::resource::Placed::for_query_destination(buffer) {
+            deferred.query_destinations.push(owner);
+        } else {
+            deferred.external_query_destination=true;
+        }
+    }
+
+    pub(crate) fn keep_query_destination(&self,buffer:crate::object::This) {
+        Self::retain_query_destination(&mut self.deferred(),buffer);
     }
 
     pub(crate) fn has_native_query(&self)->bool {
@@ -6230,7 +6247,7 @@ impl HostList {
 
     pub(crate) fn replay_safe(&self)->bool {
         let d=self.deferred();
-        !self.arena_uses.load(Ordering::Acquire) && d.after_gpu.is_empty()
+        !self.arena_uses.load(Ordering::Acquire) && d.after_gpu.is_empty() && !d.external_query_destination
             && !d.copies.iter().any(|s|matches!(s,Step::Run(_)|Step::Host(..)))
     }
 
@@ -6244,10 +6261,10 @@ impl HostList {
         state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
     }
 
-    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,dst:*mut u8)->bool {
+    pub(crate) fn guest_query_resolve(&self,id:u64,first:u32,count:u32,buffer:crate::object::This,dst:*mut u8)->bool {
         if dst.is_null() {return false;}
         self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).as_mut()
-            .is_some_and(|state|state.resolve(self,id,first,count,dst))
+            .is_some_and(|state|state.resolve(self,id,first,count,buffer,dst))
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

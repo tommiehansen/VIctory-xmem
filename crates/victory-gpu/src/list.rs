@@ -1774,8 +1774,11 @@ fn guest_query_resolve(this:This,id:u64,first:u32,count:u32,buffer:This,offset:u
     if id!=0 && list_type(this)==0 && let Some(list)=host_list(this)
         && let Some((data,size))=crate::resource::buffer_bytes(buffer)
         && offset.checked_add(u64::from(count)*8).is_some_and(|end|end<=size)
-        && list.guest_query_resolve(id,first,count,unsafe {data.add(offset as usize)})
-    {return;}
+    {
+        if list.guest_query_resolve(id,first,count,buffer,unsafe {data.add(offset as usize)}) {return;}
+        // Incomplete native queries still publish the conservative result.
+        if count!=0 {list.keep_query_destination(buffer);}
+    }
     resolve_queries_legacy(this,std::ptr::null(),1,first,count,buffer,offset);
 }
 

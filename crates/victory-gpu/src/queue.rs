@@ -919,7 +919,7 @@ mod tests {
         resolve(list,heap,1,1,1,buffer,24);
         resolve(list,heap,1,3,1,buffer,8);
         assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
-        for _ in 0..3 {
+        for occurrence in 0..3 {
             unsafe {data.write_bytes(0xa5,64);}
             dr50_submit_wait(list);
             for (offset,expected) in [(8,1u64),(16,0),(24,0)] {
@@ -927,9 +927,14 @@ mod tests {
             }
             assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|b|*b==0xa5));
             assert!(unsafe {std::slice::from_raw_parts(data.add(32),32)}.iter().all(|b|*b==0xa5));
+            if occurrence==0 {
+                // Both translated parts must own the destination after the
+                // title releases its reference, including subsequent replays.
+                assert_eq!(release(buffer),2);
+            }
         }
-        for o in [list,heap,buffer,allocator] {assert_eq!(release(o),0);}
-        println!("DR51_GUEST_SPLIT_REPLAY three exact native wait/overlap executions");
+        for o in [list,heap,allocator] {assert_eq!(release(o),0);}
+        println!("DR51_GUEST_SPLIT_REPLAY three exact native wait/overlap executions, early destination release");
     }
 
     #[test]
