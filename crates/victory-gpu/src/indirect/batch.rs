@@ -78,7 +78,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[0] = 0;
                 record[1] = 0;
             }
+#if SMALL_INSTANCE_CLAMP
+            // Valid vertex count is strictly below 2^23, so 0..8 instances
+            // cannot exceed 2^26. The original quotient is at least eight.
+            [branch] if (record[1] > 8u)
+                record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
+#else
             record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
+#endif
             cost = record[0] * record[1];
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);

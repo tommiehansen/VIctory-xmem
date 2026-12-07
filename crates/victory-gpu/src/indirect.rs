@@ -685,12 +685,21 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
     true
 }
 
+fn batch_small_instance_source() -> String {
+    format!("#define SMALL_INSTANCE_CLAMP 1\n{}", batch::SOURCE)
+}
+
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| {
+                let source = if std::env::var_os("VICTORY_CLAMP_SMALL_INSTANCE").is_some_and(|v| v=="1") {
+                    batch_small_instance_source()
+                } else { batch::SOURCE.to_owned() };
+                make_from(&h.device, &source)
+            });
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -3842,6 +3851,117 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
             assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
         }
+    }
+
+    #[test]
+    #[ignore = "matched real clamp shader exactness and separate GPU timestamps"]
+    fn dr38_small_instance_clamp() {
+        let mut warp=WarpHarness::new().expect("WARP required");
+        let a=make_from(&warp.device,batch::SOURCE).unwrap();
+        let b=make_from(&warp.device,&batch_small_instance_source()).unwrap();
+        let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
+        let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
+        let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
+        let (back,back_ptr,_)=warp.shared_buffer(64<<10);
+        let dst=warp.default_uav(64<<10);
+        let (stamp_back,stamp_ptr,_)=warp.shared_buffer(16);
+        let stamps:ID3D12QueryHeap=unsafe {
+            let mut out=None;
+            warp.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+            },&mut out).unwrap(); out.unwrap()
+        };
+        let frequency=unsafe{warp.queue.GetTimestampFrequency().unwrap()} as f64;
+        let mut exact=0usize;
+        // Exact boundaries around the shortcut, division, and budget;
+        // separate one-record runs avoid scheduling-dependent budget order.
+        for kind in [0u32,1] {
+            for vertices in [0u32,1,3,1024,1<<22,(1<<23)-1,1<<23,u32::MAX] {
+                for instances in [0u32,1,7,8,9,16,1<<26,(1<<26)+1,u32::MAX] {
+                    unsafe {
+                        for (i,w) in [vertices,instances,3,4,5].into_iter().enumerate() {
+                            src_ptr.cast::<u32>().add(i).write_volatile(w);
+                        }
+                    }
+                    let mut results=Vec::new();
+                    for pass in [&a,&b] {
+                        unsafe {std::ptr::write_bytes(budget_ptr,0,256);}
+                        let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
+                        table.place(7,0,kind).unwrap();
+                        batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                        unsafe {
+                            warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            warp.list.CopyBufferRegion(&back,0,&dst,0,u64::from(batch::words(kind).unwrap()*4));
+                            warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                        }
+                        warp.submit_and_wait();
+                        let words=unsafe{std::slice::from_raw_parts(back_ptr.cast::<u32>(),batch::words(kind).unwrap() as usize).to_vec()};
+                        let budget=unsafe{std::slice::from_raw_parts(budget_ptr.cast::<u32>(),3).to_vec()};
+                        results.push((words,budget));
+                    }
+                    assert_eq!(results[0],results[1],"kind={kind} vertices={vertices} instances={instances}");
+                    exact+=results[0].0.len()+3;
+                }
+            }
+        }
+        // Low-cost draw-only and mixed unaffected dispatch/mesh controls;
+        // no budget exhaustion, exact full records plus all budget counters.
+        for shape in 0..4 {
+            for count in [8u32,32,128,256] {
+                let jobs:Vec<(u32,[u32;5])>=(0..count).map(|i|{
+                    let kind=if shape==3 {[0,1,2,10][i as usize%4]} else {i%2};
+                    let instances=match shape {0=>1,1=>i%9,2=>9+i%8,_=>1};
+                    (kind,[3+i%5,instances,1,4,5])
+                }).collect();
+                for (i,(_,words)) in jobs.iter().enumerate() {
+                    unsafe{std::ptr::copy_nonoverlapping(words.as_ptr(),src_ptr.add(i*32).cast::<u32>(),5);}
+                }
+                let run=|warp:&mut WarpHarness,pass:&Clamp|{
+                    unsafe{std::ptr::write_bytes(budget_ptr,0,256);}
+                    let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
+                    for (i,(kind,_)) in jobs.iter().enumerate(){table.place(7,i as u64*32,*kind).unwrap();}
+                    let started=std::time::Instant::now();
+                    unsafe{warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);}
+                    batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                    unsafe{
+                        warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                        warp.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
+                        warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        warp.list.CopyBufferRegion(&back,0,&dst,0,u64::from(count*32));
+                        warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                    }
+                    warp.submit_and_wait();
+                    let total=started.elapsed().as_secs_f64()*1e6;
+                    let stamp=|i:usize|unsafe{stamp_ptr.cast::<u64>().add(i).read_volatile()};
+                    let gpu=(stamp(1)-stamp(0)) as f64*1e6/frequency;
+                    let mut output=Vec::new();
+                    for (i,(kind,_)) in jobs.iter().enumerate(){
+                        output.extend_from_slice(unsafe{std::slice::from_raw_parts(back_ptr.add(i*32).cast::<u32>(),batch::words(*kind).unwrap() as usize)});
+                    }
+                    output.extend_from_slice(unsafe{std::slice::from_raw_parts(budget_ptr.cast::<u32>(),3)});
+                    (output,total,gpu)
+                };
+                for _ in 0..3{assert_eq!(run(&mut warp,&a).0,run(&mut warp,&b).0);}
+                let mut total=Vec::new();let mut gpu=Vec::new();
+                // Three independent blocks of balanced AB/BA plus exact AA.
+                for block in 0..3 {
+                    let mut t=Vec::new();let mut g=Vec::new();let mut aa=Vec::new();
+                    for pair in 0..16 {
+                        let (x,y)=if pair%2==0{(run(&mut warp,&a),run(&mut warp,&b))}else{let y=run(&mut warp,&b);(run(&mut warp,&a),y)};
+                        let z=run(&mut warp,&a);
+                        assert_eq!(x.0,y.0);assert_eq!(x.0,z.0);
+                        exact+=x.0.len();
+                        t.push((y.1/x.1-1.0)*100.0);g.push(y.2-x.2);aa.push(z.2-x.2);
+                    }
+                    let median=|v:&mut Vec<f64>|{v.sort_by(f64::total_cmp);(v[7]+v[8])*0.5};
+                    let (tm,gm,am)=(median(&mut t),median(&mut g),median(&mut aa));
+                    total.push(tm);gpu.push(gm);
+                    println!("DR38_CLAMP_BLOCK shape={shape} count={count} block={block} total_pct={tm:.6} gpu_delta_us={gm:.3} aa_gpu_delta_us={am:.3} strict={}",if tm<=0.0&&gm<=0.0{"PASS"}else{"FAIL"});
+                }
+                println!("DR38_CLAMP_GATE shape={shape} count={count} strict={}",if total.iter().all(|v|*v<=0.0)&&gpu.iter().all(|v|*v<=0.0){"PASS"}else{"FAIL"});
+            }
+        }
+        println!("DR38_CLAMP_EXACT words={exact}");
     }
 
     /// Two batches through a host list, twice (the second recording finds
