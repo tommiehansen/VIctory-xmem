@@ -448,6 +448,7 @@ struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
     wrote: u8,
+    checked_epoch: u64,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -5652,8 +5653,13 @@ impl State {
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
-            self.batch = None;
+        let same_epoch=self.batch.as_ref().is_some_and(|b|b.table.single_lookup && b.checked_epoch==list.epoch());
+        if !same_epoch {
+            if list.first_use(BATCH_USE) {
+                self.batch = None;
+            } else if let Some(b)=&mut self.batch {
+                b.checked_epoch=list.epoch();
+            }
         }
         let (id, offset) = (args.source(), args.offset(arguments));
         if let Some(b) = &mut self.batch
@@ -5666,11 +5672,13 @@ impl State {
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        table.single_lookup=crate::indirect::batch::single_lookup_enabled();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
             scratch: scratch.clone(),
             wrote: 0,
+            checked_epoch:list.epoch(),
         });
         Some((scratch, at))
     }
@@ -6707,18 +6715,25 @@ fn builder_burst(nanos: u64) {
 #[test]
 #[ignore = "actual State indirect admission, recording, and rendering"]
 fn dr34_state_multidraw_exact() {
-    dr37_state_indirect_group(true);
+    dr37_state_indirect_group(true,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
 #[test]
 #[ignore = "actual State coalesced recording with unchanged GPU calls"]
 fn dr37_state_coalesced_exact() {
-    dr37_state_indirect_group(false);
+    dr37_state_indirect_group(false,false);
 }
 
 #[cfg(all(test, not(feature = "diagnostics")))]
-fn dr37_state_indirect_group(native:bool) {
+#[test]
+#[ignore = "independent singleton recording with identical GPU commands"]
+fn dr41_state_single_lookup_exact(){
+    dr37_state_indirect_group(false,true);
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+fn dr37_state_indirect_group(native:bool,single_lookup:bool) {
     use windows::core::s;
     use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -6779,6 +6794,7 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
         for count in [3u32,8,16,24,32]{
             let minimum=if native{crate::indirect::batch::NATIVE_MIN}else{8};
             let mut run=|candidate:bool|{
+                if single_lookup{crate::indirect::batch::DR41_SINGLE_LOOKUP.set(Some(candidate));}
                 let list=host.new_list().unwrap();
                 let mut state=State::default();state.set_pipeline(pipeline);state.topology=3;
                 unsafe{
@@ -6790,8 +6806,9 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 }
                 assert!(state.execute_indirect(&list,(0,16,1),address,None));
                 let started=std::time::Instant::now();
-                let ran=if candidate{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
-                if count<minimum||!candidate{assert_eq!(ran,None);}
+                if single_lookup{assert_eq!(state.batch.as_ref().unwrap().table.single_lookup,candidate);}
+                let ran=if candidate&&!single_lookup{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
+                if count<minimum||!candidate||single_lookup{assert_eq!(ran,None);}
                 else{assert_eq!(ran,Some(count),"real State activation");}
                 if ran.is_none(){
                     for i in 0..count{assert!(state.execute_indirect(&list,(0,16,1),address+16+u64::from(i)*16,None));}
@@ -6823,10 +6840,11 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
             }
             recording.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
             let r=(recording[11]+recording[12])*0.5;let t=(total[11]+total[12])*0.5;
-            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",count>=minimum,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
+            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",!single_lookup&&count>=minimum,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
         }
         println!("DR34_STATE_EXACT pixels={exact}");
     });
+    if single_lookup{crate::indirect::batch::DR41_SINGLE_LOOKUP.set(None);}
     crate::shadow::unregister(owner,address);
     drop(args);
 }
