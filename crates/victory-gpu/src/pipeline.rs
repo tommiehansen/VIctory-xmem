@@ -1258,6 +1258,31 @@ mod tests {
     }
 }
 
+#[cfg(all(test,windows))]
+pub(crate) fn prc_mixed_fixture_shader(tables:crate::draw::TablePlan,
+    used:Vec<victory_shader::UsedResource>,native:bool)->Arc<Shader> {
+    use victory_shader::{RootType,emit::{HostShader,UserData,USER_NATIVE_RAW_SRV}};
+    let user_data=vec![
+        UserData{index:0,slot:if native{2}else{3},root:if native{RootType::Other(USER_NATIVE_RAW_SRV)}else{RootType::Constants},dword:0},
+        UserData{index:1,slot:2,root:RootType::Table,dword:16},
+    ];
+    Arc::new(Shader {
+        stage:"compute",hash:format!("mixed-fixture-{native}"),container:Vec::new(),
+        material_fields:None,ambient:None,probe:None,bake:false,
+        translated:OnceLock::from(Some(Translated {
+            constant_span:None,
+            host:HostShader {
+                stage:victory_shader::native::HwStage::Cs,dxil:Vec::new(),
+                user_data,samplers:Vec::new(),static_samplers:Vec::new(),
+                root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                root_indexed_views:Vec::new(),half_views:Vec::new(),
+            },
+            threads:Some([1,1,1]),used,tables,stores:false,stores_by_address:false,
+        })),
+        native_raw:OnceLock::new(),
+    })
+}
+
 #[cfg(all(test, windows))]
 pub(crate) fn prc_fixture_constant_shader(span: bool) -> Arc<Shader> {
     use victory_shader::{RootType, emit::{HostShader, UserData}};
