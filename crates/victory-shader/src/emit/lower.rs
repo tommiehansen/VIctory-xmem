@@ -2173,6 +2173,11 @@ thread_local! {
 #[cfg(all(test, windows))]
 pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_DPP_QUAD_PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Override the detected wave width for the current translation worker.
 /// `None` follows the host, including an adapter first opened by that worker.
 pub fn set_thread_max_wave(lanes: Option<u32>) {
@@ -3524,6 +3529,12 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(all(test, windows))]
+        if TEST_DPP_QUAD_PORTABLE.get() {
+            assert_eq!(wave_size, Some(32));
+            assert_eq!(self.s.threads, Some([4, 1, 1]));
+            self.s.wave_size = None;
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
