@@ -1,0 +1,14 @@
+name: HWRT natural loop prefilter qualification
+on:
+  push:
+    branches:
+      - hwrt/rayquery-backedge-prefilter
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+      - run: cargo test --locked --release -p victory-shader --lib natural_loop_prefilter_bench -- --ignored --test-threads=1 --nocapture
+      - run: cargo test --locked --release -p victory-shader --lib dominator_chain_bench -- --ignored --test-threads=1 --nocapture
