@@ -1,7 +1,7 @@
-name: PR DR28 barrier classification and owner closure
+name: PR DR29 lifetime without held lane scheduler
 on:
   push:
-    branches: ['pr/dr28-lifetime-barrier-20261207']
+    branches: ['pr/dr29-lifetime-no-lane-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,7 +22,6 @@ jobs:
       - run: cargo test --locked -p victory-gpu --release --lib dr20_fence_oracle -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr20_barrier_lifetime -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib queue::behind::tests -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr20_queued_fence_lifetime -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_fence_lifetime -- --nocapture --test-threads=1
   paired-timing:
