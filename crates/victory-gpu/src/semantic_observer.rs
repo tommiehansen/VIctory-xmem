@@ -664,6 +664,22 @@ pub(crate) fn prepare_native_cpu_copy(host:&crate::host::Host,at:usize,len:usize
     Some(NativeCpuFillPlan{span,fills})
 }
 
+// A deferred native query/value write must still target the placement
+// retained at recording time. A recycled CPU address alone is not proof.
+#[cfg(windows)]
+pub(crate) fn prepare_native_piece_value(host:&crate::host::Host,address:u64,
+    expected:&crate::semantic_pieces::native::View,source:&[u8])
+    ->Option<NativeCpuFillPlan>{
+    if source.len()!=expected.len || expected.read_only{return None;}
+    let current=piece_view(address,source.len())?;
+    if !current.same_view(expected) || current.version.lifetime!=expected.version.lifetime ||
+        current.system!=expected.system{return None;}
+    let plan=prepare_native_cpu_copy(host,current.system,source.len(),source.as_ptr() as usize)?;
+    if plan.fills.len()!=1 || plan.fills[0].0.lifetime!=expected.version.lifetime ||
+        plan.fills[0].1!=plan.span{return None;}
+    Some(plan)
+}
+
 // Caller holds the recording-time destination ticket and stable_mapping.
 // Keep guard/watch work outside the registry, then commit the CPU write
 // and every exact native fill together without reacquiring mapping locks.
