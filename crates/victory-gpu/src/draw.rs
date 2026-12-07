@@ -6736,7 +6736,7 @@ fn builder_burst(nanos: u64) {
 #[cfg(test)]
 #[test]
 #[ignore = "actual native host binding and D3D12 dispatch"]
-fn pr_native_range_bind_paired() {
+fn dev2_single_root_null_range_paired() {
     use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
     use windows::core::s;
     use crate::pipeline::host::Stage;
@@ -6744,20 +6744,21 @@ fn pr_native_range_bind_paired() {
     let canon=crate::records::canon();
     let (source,ptr)=host.upload_buffer(32).unwrap();
     unsafe {for i in 0..8 {ptr.cast::<u32>().add(i).write((i as u32+1)*17);}}
-    let first=canon.host.dynamic(2).unwrap();
+    let first=canon.host.dynamic(3).unwrap();
     canon.host.raw_at(first,&source,0,16);
     canon.host.raw_at(first+1,&source,0,32);
+    canon.host.null_raw_at(first+2);
     let heap_desc=[1u64 | (1 << 32),1,0,0];
     let mut heap=std::ptr::null();
     assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
         &crate::object::IUNKNOWN,&mut heap),crate::object::S_OK);
     let make=|candidate:bool,offset:u32| {
-        let address=if candidate {"bound_offset".to_owned()}else{
+        let address=if candidate {offset.to_string()}else{
             format!("({offset}+8<=length?{offset}:0xfffffff0)")
         };
         let hlsl=format!(r#"
-#define RS "RootConstants(num32BitConstants=2,b0), DescriptorTable(SRV(t0)), UAV(u0)"
-cbuffer C : register(b0) {{ uint slot; uint bound_offset; }};
+#define RS "RootConstants(num32BitConstants=1,b0), DescriptorTable(SRV(t0)), UAV(u0)"
+cbuffer C : register(b0) {{ uint slot; }};
 ByteAddressBuffer input : register(t0);
 RWByteAddressBuffer output : register(u0);
 [RootSignature(RS)]
@@ -6768,7 +6769,7 @@ void main() {{
     uint at={address};
     uint2 v=0;
     if(at!=0xfffffff0) v=input.Load2(at);
-    output.Store4(0,uint4(v,slot,at));
+    output.Store2(0,v);
 }}
 "#,if candidate {""}else{"input.GetDimensions(length);"});
         unsafe {
@@ -6783,8 +6784,8 @@ void main() {{
                 ..Default::default()
             }).unwrap();
             HostPipeline{compute:true,mesh:false,pso,root,
-                stages:vec![Stage{shader:crate::pipeline::pr_range_fixture_shader(candidate,offset),
-                    user_data:Some((0,if candidate{2}else{1})),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                stages:vec![Stage{shader:crate::pipeline::pr_range_fixture_shader(false,offset),
+                    user_data:Some((0,1)),root_cbvs:Vec::new(),root_srvs:Vec::new(),
                     root_uavs:Vec::new(),page_param:None}],
                 slots:0,inputs:Vec::new(),rects:false,name:"pr-range-fixture".into(),state:String::new()}
         }
@@ -6810,17 +6811,18 @@ void main() {{
                 let len=if idx==first {16}else{32};
                 let p=&pipelines[usize::from(candidate)][kind];
                 let begin=std::time::Instant::now();
-                assert!(state.bind_native(&list,p,true,&[(2,0,idx,len)]));
+                let selected = if candidate && offset + 8 > len { first + 2 } else { idx };
+                assert!(state.bind_native(&list,p,true,&[(2,0,selected,len)]));
                 let ns=begin.elapsed().as_nanos();
                 if i==0 {cold=ns;} else {elapsed+=ns;}
                 unsafe {
-                    list.list.SetComputeRootDescriptorTable(1,canon.host.gpu_handle(idx));
+                    list.list.SetComputeRootDescriptorTable(1,canon.host.gpu_handle(selected));
                     list.list.SetComputeRootUnorderedAccessView(2,out.GetGPUVirtualAddress()+(i*256) as u64);
                     list.list.Dispatch(1,1,1);
                 }
                 let at=if offset+8<=len {offset}else{0xfffffff0};
                 let v=if at==0xfffffff0 {[0,0]}else{[(at/4+1)*17,(at/4+2)*17]};
-                expected.push([v[0],v[1],idx,at]);
+                expected.push(v);
             }
             unsafe {
                 list.list.ResourceBarrier(&[crate::host::transition(&out,
@@ -6834,7 +6836,7 @@ void main() {{
             let mut data=std::ptr::null_mut();
             unsafe {
                 rb.Map(0,None,Some(&mut data)).unwrap();
-                for (i,v) in expected.iter().enumerate(){assert_eq!(std::slice::from_raw_parts(data.cast::<u32>().add(i*64),4),v);}
+                for (i,v) in expected.iter().enumerate(){assert_eq!(std::slice::from_raw_parts(data.cast::<u32>().add(i*64),2),v);}
                 rb.Unmap(0,None);
             }
             (cold,elapsed,submit)
@@ -6842,11 +6844,12 @@ void main() {{
         let _=(measure(false),measure(true));
         for pair in 0..16 {
             let (base,cand)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
-            println!("PR_NATIVE_RANGE_BIND mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} bind_base_ns={} bind_candidate_ns={} submit_base_ns={} submit_candidate_ns={}",base.0,cand.0,base.1,cand.1,base.2,cand.2);
+            println!("DEV2_A5_SINGLE_ROOT mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} bind_base_ns={} bind_candidate_ns={} submit_base_ns={} submit_candidate_ns={}",base.0,cand.0,base.1,cand.1,base.2,cand.2);
         }
     }
     canon.host.null_raw_at(first);
     canon.host.null_raw_at(first+1);
-    canon.host.release(first,2);
+    canon.host.null_raw_at(first+2);
+    canon.host.release(first,3);
     crate::object::slot::<extern "system" fn(This)->u32>(heap,0x10)(heap);
 }
