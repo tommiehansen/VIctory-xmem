@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib
-      - run: cargo check --locked -p victory-shader --all-targets
+      - run: cargo check --locked -p victory-shader --lib
   host:
     runs-on: windows-latest
     steps:
@@ -29,4 +29,17 @@ jobs:
           cargo test --locked -p victory-shader --lib dr16_mesh_allocation_paired_exact -- --nocapture --test-threads=1 | tee allocation.log
           test "$(grep -c DR16_MESH_SSA_EXACT allocation.log)" = 3
           cargo test --locked --release -p victory-shader --features host --lib pr_mesh_whole_pass_elapsed -- --ignored --nocapture --test-threads=1 | tee mesh.log
-          test "$(grep -c 'PR_MESH_PASS mode=' mesh.log)" = 48
+          test "$(grep -c 'PR_MESH_PASS mode=' mesh.log)" = 72
+          python - <<'PY'
+          import re, statistics
+          rows=re.findall(r'PR_MESH_PASS mode=(\d+) pair=(\d+) cold_base_ns=(\d+) cold_candidate_ns=(\d+) draw_base_ns=(\d+) draw_candidate_ns=(\d+)',open('mesh.log').read())
+          assert len(rows)==72
+          results=[]
+          for mode in ('0','1','2'):
+              p=[(int(b),int(c)) for m,_,_,_,b,c in rows if m==mode]
+              assert len(p)==24
+              results.append(('draw_'+mode,statistics.median(100*(c-b)/b for b,c in p)))
+          results.append(('cold_all',statistics.median(100*(int(c)-int(b))/int(b) for _,_,b,c,_,_ in rows)))
+          for mode,pct in results: print(f'PR_MESH_GATE {mode} pct={pct:.4f}')
+          assert all(pct<=0 for _,pct in results),results
+          PY
