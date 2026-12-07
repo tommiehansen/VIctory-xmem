@@ -1753,12 +1753,26 @@ fn sync_recorded(this: This, flags: u32, control: u32, address: u64, size: u64, 
         // Only thin replay may supply this proof: the same serialized
         // backing list just completed the full sync, with no intervening
         // operation. State::synced is idempotent on an unchanged batch.
-        if !covered {
+        #[cfg(test)]
+        let legacy = !thin::adjacent_cache_sync();
+        #[cfg(not(test))]
+        let legacy = false;
+        if legacy && !covered {
             with_state(this, |_, state| state.synced(crate::waits::SHADERS));
         }
         #[cfg(not(feature = "diagnostics"))]
         if covered { return false; }
         if let Some(list) = host_list(this) {
+            // Use this same resolved host list for invalidation and barrier
+            // emission; release the state lock at the original boundary.
+            if !legacy && !covered {
+                #[cfg(feature = "diagnostics")]
+                let started = crate::clock::Instant::now();
+                let state = unsafe { &(*this.cast::<List>()).state };
+                state.lock().unwrap_or_else(|e| e.into_inner()).synced(crate::waits::SHADERS);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::recorded(started);
+            }
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             crate::waits::count(crate::waits::Count::Syncs);
