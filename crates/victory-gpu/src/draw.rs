@@ -490,6 +490,7 @@ thread_local! {
 
 enum VertexBinding {
     Direct(u32, u32),
+    ShadowSingle(D3D12_VERTEX_BUFFER_VIEW),
     Shadow(Vec<D3D12_VERTEX_BUFFER_VIEW>),
 }
 
@@ -500,7 +501,11 @@ enum IndexBinding {
 
 impl VertexBinding {
     fn same_shadow(&self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
-        let Self::Shadow(previous) = self else { return false };
+        let previous = match self {
+            Self::ShadowSingle(view) => std::slice::from_ref(view),
+            Self::Shadow(previous) => previous.as_slice(),
+            Self::Direct(..) => return false,
+        };
         previous.len() == views.len() && previous.iter().zip(views).all(|(a, b)| {
             a.BufferLocation == b.BufferLocation
                 && a.SizeInBytes == b.SizeInBytes
@@ -1964,7 +1969,9 @@ impl State {
             } else if !reuse {
                 self.vertex_set = None;
             } else if !unchanged {
-                if let Some(VertexBinding::Shadow(old)) = &mut self.vertex_set {
+                if count == 1 {
+                    self.vertex_set = Some(VertexBinding::ShadowSingle(views[0]));
+                } else if let Some(VertexBinding::Shadow(old)) = &mut self.vertex_set {
                     old.clear();
                     old.extend_from_slice(&views[..count]);
                 } else {
@@ -6600,6 +6607,21 @@ mod tests {
         views[2] = D3D12_VERTEX_BUFFER_VIEW {
             BufferLocation: 0x20000, SizeInBytes: 1024, StrideInBytes: 32,
         };
+        // Singleton storage does not enlarge the existing Vec-based enum.
+        assert!(std::mem::size_of::<VertexBinding>() <= 32);
+        let single = VertexBinding::ShadowSingle(views[0]);
+        assert!(single.same_shadow(&views[..1]));
+        assert!(!single.same_shadow(&views[..0]));
+        assert!(!single.same_shadow(&views[..2]));
+        for field in 0..3 {
+            let mut changed = views[0];
+            match field {
+                0 => changed.BufferLocation += 16,
+                1 => changed.SizeInBytes -= 16,
+                _ => changed.StrideInBytes += 4,
+            }
+            assert!(!single.same_shadow(&[changed]));
+        }
         let state = VertexBinding::Shadow(views[..3].to_vec());
         assert!(state.same_shadow(&views[..3]));
         assert!(!state.same_shadow(&views[..2]));
@@ -6795,7 +6817,7 @@ float4 ps(V v):SV_Target{return v.col;}
     const N:usize=64;
     let rb=host.read_back_buffer((N*1024) as u64).unwrap();
     let rtv=host.rtv(Some(&texture),None);
-    for case in ["warm","mixed","mutation","reset_state"] {
+    for case in ["warm","mixed","mutation","reset_state","cold"] {
         let run=|candidate:bool|{
             PR_SHADOW_IA_BASELINE.set(!candidate);
             PR_SHADOW_IA_CALLS.set((0,0));
@@ -6816,12 +6838,12 @@ float4 ps(V v):SV_Target{return v.col;}
                 if i==0||case=="mutation"||case=="mixed"&&i%8==0{
                     state.set_vertex_buffers(0,&[VertexView{address:addresses[side],size:72,stride:24}]);
                 }
-                if case=="reset_state"&&i%8==0{state.vertex_set=None;state.index_set=None;}
+                if case=="cold"||case=="reset_state"&&i%8==0{state.vertex_set=None;state.index_set=None;}
                 let began=std::time::Instant::now();
                 assert!(state.prepare_ia(&list,1,true));
                 ns+=began.elapsed().as_nanos();
                 if candidate{
-                    assert!(matches!(&state.vertex_set,Some(VertexBinding::Shadow(_))),"shadow path not admitted");
+                    assert!(matches!(&state.vertex_set,Some(VertexBinding::ShadowSingle(_))),"inline shadow path not admitted");
                     assert!(matches!(&state.index_set,Some(IndexBinding::Shadow(_))),"index shadow path not admitted");
                 }
                 unsafe{
@@ -6836,7 +6858,7 @@ float4 ps(V v):SV_Target{return v.col;}
                 }
             }
             let calls=PR_SHADOW_IA_CALLS.get();
-            let expected=if candidate {match case{"warm"=>(1,1),"mixed"=>(8,1),"mutation"=>(N,1),_=>(8,8)}}else{(N,N)};
+            let expected=if candidate {match case{"warm"=>(1,1),"mixed"=>(8,1),"mutation"=>(N,1),"cold"=>(N,N),_=>(8,8)}}else{(N,N)};
             assert_eq!(calls,expected);
             list.close();host.execute(&[&list]);
             unsafe{
