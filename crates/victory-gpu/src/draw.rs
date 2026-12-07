@@ -2007,7 +2007,10 @@ impl State {
             // Only a DSV with every existing plane explicitly read-only
             // proves that this draw cannot invalidate the colour twin.
             // Still synchronize prior UAV writes and retain the same owner.
-            list.twin_use(self.depth as This, false, legacy || self.depth_state != DEPTH_READ);
+            let write = legacy || self.depth_state != DEPTH_READ;
+            #[cfg(test)]
+            let write = write && !DR35_PSO_READONLY.get();
+            list.twin_use(self.depth as This, false, write);
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
@@ -6617,4 +6620,10 @@ fn builder_burst(nanos: u64) {
 #[cfg(test)]
 thread_local! {
     pub(crate) static DR24_TWIN_LEGACY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+#[cfg(test)]
+thread_local! {
+    // Oracle-only capability; production integration awaits Depth Twin qualification.
+    pub(crate) static DR35_PSO_READONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

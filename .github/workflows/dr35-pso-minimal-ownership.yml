@@ -1,0 +1,16 @@
+name: DR XXXV PSO minimal ownership independent qualification
+on:
+  push:
+    branches: ['btd/dr35-pso-minimal-ownership-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/dr31-pso-independent.py
