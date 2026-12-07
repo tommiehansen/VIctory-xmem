@@ -2603,6 +2603,10 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     crate::semantic_observer::invalidated(at, len);
+    writing_inner(at,len);
+}
+
+fn writing_inner(at:usize,len:usize){
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
@@ -2658,6 +2662,10 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     crate::semantic_observer::invalidated(at, len);
+    kernel_writing_inner(at,len)
+}
+
+fn kernel_writing_inner(at:usize,len:usize)->KernelWrite{
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut made = 0;
     crate::um::lazy::each_pending(at, len, |page| {
@@ -2721,6 +2729,47 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
         }
     }
     crate::descriptor::host::remapped(at, len);
+}
+
+thread_local! {
+    static NATIVE_STREAM_RANGE:std::cell::Cell<Option<(usize,usize)>>=const{std::cell::Cell::new(None)};
+}
+
+/// Reopen a direct-storage retry without losing the exact native lifetime.
+pub fn stream_retry(at:usize,len:usize){
+    let known=NATIVE_STREAM_RANGE.get().is_some_and(|(start,end)|
+        at>=start && at.checked_add(len).is_some_and(|last|last<=end));
+    if known{writing_inner(at,len);}else{writing(at,len);}
+}
+
+pub struct NativeStreamWrite{
+    at:usize,
+    len:usize,
+    _kernel:KernelWrite,
+    piece:Option<crate::semantic_observer::PieceStorage>,
+}
+
+/// Only for a direct destination held from enqueue to completion.
+pub fn begin_native_stream_write(at:usize,len:usize)->Result<Option<NativeStreamWrite>,()>{
+    if NATIVE_STREAM_RANGE.get().is_some(){return Err(());}
+    let Some(piece)=crate::semantic_observer::begin_piece_storage(at,len)?else{return Ok(None);};
+    let end=at.checked_add(len).ok_or(())?;
+    let kernel=kernel_writing_inner(at,len);
+    NATIVE_STREAM_RANGE.set(Some((at,end)));
+    Ok(Some(NativeStreamWrite{at,len,_kernel:kernel,piece:Some(piece)}))
+}
+
+impl NativeStreamWrite{
+    pub fn finish(mut self)->bool{
+        let ok=self.piece.take().unwrap().finish();
+        writing_inner(self.at,self.len);
+        crate::inplace::texture_write(self.at,self.len,"storage");
+        ok
+    }
+}
+
+impl Drop for NativeStreamWrite{
+    fn drop(&mut self){NATIVE_STREAM_RANGE.set(None);}
 }
 
 pub fn stream_completed(at: usize, len: usize) {

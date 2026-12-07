@@ -69,6 +69,8 @@ struct Allocation {
     eligible: bool,
     open_writes: usize,
     owners:usize,
+    #[cfg(windows)]
+    storage_write:bool,
 }
 
 #[derive(Clone,Copy,Debug)]
@@ -224,6 +226,8 @@ impl Registry {
         let key=(span.start,lifetime);
         self.allocations.insert(key, Allocation {
             version, eligible, open_writes: 0, owners:1,
+            #[cfg(windows)]
+            storage_write:false,
         });
         self.by_object.insert(object,ObjectRef{key,span});
         Some(version)
@@ -504,6 +508,64 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn storage_overlaps_piece(&self,span:Span)->bool{
+        self.pieces.as_ref().is_some_and(|book|self.overlapping(span).iter()
+            .any(|key|book.prior_default(self.allocations[key].version).is_some()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn begin_piece_storage(&mut self,span:Span)->Option<Vec<(Version,Span)>>{
+        let keys=self.overlapping(span);
+        let mut targets=Vec::new();
+        for key in &keys{
+            let a=self.allocations[key];
+            if self.pieces.as_ref().is_some_and(|book|book.prior_default(a.version).is_some()){
+                if !a.eligible || a.open_writes!=0 || a.storage_write ||
+                    !matches!(a.version.owner,Ownership::Immutable|Ownership::GpuMutable){
+                    return None;
+                }
+                let from=span.start().max(a.version.span.start());
+                let to=span.end().min(a.version.span.end());
+                targets.push((a.version,Span::new(from,to-from)?));
+            }
+        }
+        self.graphics.invalidate(span);
+        for key in keys{
+            if targets.iter().any(|(v,_)|key==(v.span.start(),v.lifetime)){
+                self.allocations.get_mut(&key).unwrap().storage_write=true;
+            }else{
+                self.make_legacy(key);
+            }
+        }
+        Some(targets)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn storage_version(&self,old:Version)->Result<Option<Version>,()>{
+        let Some(a)=self.allocations.get(&(old.span.start(),old.lifetime))else{return Ok(None);};
+        if !a.storage_write || !a.eligible || a.open_writes!=0 ||
+            !self.pieces.as_ref().is_some_and(|book|book.existing_default(a.version).is_some()){
+            return Err(());
+        }
+        Ok(Some(a.version))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn end_piece_storage(&mut self,old:Version,ok:bool){
+        let key=(old.span.start(),old.lifetime);
+        if let Some(a)=self.allocations.get_mut(&key){
+            a.storage_write=false;
+            if !ok{self.make_legacy(key);}
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn piece_cpu_readable(&self,v:Version)->bool{
+        self.allocations.get(&(v.span.start(),v.lifetime))
+            .is_some_and(|a|a.version.owner==Ownership::Immutable && !a.storage_write && a.open_writes==0)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn piece_fill_targets(&self,span:Span)->Vec<(Version,Span)>{
         let Some(book)=self.pieces.as_ref()else{return Vec::new();};
         self.overlapping(span).into_iter().filter_map(|key|{
@@ -524,6 +586,19 @@ impl Registry {
     #[cfg(windows)]
     pub(crate) fn queue_piece_fill(&mut self,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
         if !self.current(old) || !matches!(old.owner,Ownership::Immutable|Ownership::GpuMutable){return false;}
+        let key=(old.span.start,old.lifetime);
+        if self.allocations[&key].storage_write{return false;}
+        self.queue_piece_fill_inner(old,span,arena)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn queue_piece_storage_fill(&mut self,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
+        let Ok(Some(current))=self.storage_version(old)else{return false;};
+        self.queue_piece_fill_inner(current,span,arena)
+    }
+
+    #[cfg(windows)]
+    fn queue_piece_fill_inner(&mut self,old:Version,span:Span,arena:Option<crate::host::send::EventStaging>)->bool{
         let key=(old.span.start,old.lifetime);
         if self.allocations[&key].open_writes!=0{return false;}
         let next=Version{generation:self.next(),..old};

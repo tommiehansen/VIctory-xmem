@@ -3396,7 +3396,7 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     #[cfg(windows)]
     if let Backing::Piece{address,view}=&r.backing{
         let current=crate::semantic_observer::piece_view(*address,usize::try_from(r.desc.width).ok()?)?;
-        if current.gpu_owned || !current.same_view(view){return None;}
+        if !current.cpu_current || !current.same_view(view){return None;}
         return Some((current.system as *mut u8,r.desc.width));
     }
     Some((r.data(),r.desc.width))

@@ -326,7 +326,7 @@ pub(crate) fn piece_tail(address:u64)->Option<crate::semantic_pieces::native::Vi
 pub(crate) fn piece_readable(address:u64,len:usize)->Option<u64>{
     if !piece_overlaps(address,len.max(1)){return Some(address);}
     let view=piece_view(address,len.max(1))?;
-    (!view.gpu_owned).then_some(view.system as u64)
+    view.cpu_current.then_some(view.system as u64)
 }
 
 #[cfg(windows)]
@@ -339,7 +339,7 @@ pub(crate) fn declare_piece_writer(address:u64,len:usize)->Option<crate::semanti
 
 #[cfg(windows)]
 pub fn piece_cpu_current(address:u64,len:usize)->bool{
-    piece_view(address,len.max(1)).is_some_and(|view|!view.gpu_owned)
+    piece_view(address,len.max(1)).is_some_and(|view|view.cpu_current)
 }
 
 #[cfg(windows)]
@@ -472,6 +472,86 @@ pub unsafe fn fill_piece_memory(at:usize,len:usize)->bool{
         if !queued{return false;}
     }
     true
+}
+
+// Only native direct-storage writes need this exclusion. The existing
+// queued destination hold prevents new title admission until completion.
+#[cfg(windows)]
+static NATIVE_STORAGE:Mutex<()>=Mutex::new(());
+
+#[cfg(windows)]
+pub(crate) struct PieceStorage {
+    _exclusive:std::sync::MutexGuard<'static,()>,
+    targets:Vec<(Version,Span)>,
+    done:bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn begin_piece_storage(at:usize,len:usize)->Result<Option<PieceStorage>,()>{
+    if !pieces_open() || len==0{return Ok(None);}
+    let span=Span::new(at,len).ok_or(())?;
+    if !read_registry(|r|r.storage_overlaps_piece(span)).unwrap_or(false){return Ok(None);}
+    let exclusive=NATIVE_STORAGE.lock().unwrap_or_else(|e|e.into_inner());
+    let mut targets=None;
+    with_registry(|r|targets=r.begin_piece_storage(span));
+    let targets=targets.ok_or(())?;
+    Ok(Some(PieceStorage{_exclusive:exclusive,targets,done:false}))
+}
+
+#[cfg(windows)]
+impl PieceStorage{
+    // Capture the declared range even on a failed or short read: the
+    // producer can have changed some bytes before returning an error.
+    pub(crate) fn finish(mut self)->bool{
+        let ok=self.capture();
+        with_registry(|r|for (old,_) in &self.targets{r.end_piece_storage(*old,ok);});
+        self.done=true;
+        ok
+    }
+
+    fn capture(&self)->bool{
+        if self.targets.is_empty(){return true;}
+        let Some(host)=crate::host::host()else{return false;};
+        for &(old,span) in &self.targets{
+            let mut captured=false;
+            for _ in 0..2{
+                let Some(Ok(current))=read_registry(|r|r.storage_version(old))else{return false;};
+                let Some(current)=current else{captured=true;break;};
+                let Some(needs)=read_registry(|r|r.piece_fill_needs_staging(current,span)).flatten()else{continue;};
+                let arena=if needs{
+                    let Some(a)=crate::host::send::EventStaging::reserve_piece(host,span.len())else{return false;};
+                    Some(a)
+                }else{None};
+                captured=crate::watch::stable_mapping(||{
+                    if crate::inplace::semantic_aliased(span.start(),span.len()){return false;}
+                    let mut queued=false;
+                    with_registry(|r|{
+                        match r.storage_version(old){
+                            Ok(None)=>queued=true,
+                            Ok(Some(_))=>{
+                                queued=r.queue_piece_storage_fill(old,span,arena);
+                                if queued{PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+                            }
+                            Err(())=>{}
+                        }
+                    });
+                    queued
+                }).unwrap_or(false);
+                if captured{break;}
+            }
+            if !captured{return false;}
+        }
+        true
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PieceStorage{
+    fn drop(&mut self){
+        if !self.done{
+            with_registry(|r|for (old,_) in &self.targets{r.end_piece_storage(*old,false);});
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -890,6 +970,11 @@ fn dr15_gpu_written_piece_warp_exact(){
     assert!(unsafe{fill_piece_memory(base+1024,256)});
     let current=piece_view(address,4096).unwrap();
     assert!(current.gpu_owned && current.same_view(&original));
+    let stream=crate::begin_native_stream_write(base+1536,256).unwrap().expect("native storage");
+    system[1536..1792].fill(0x74);
+    crate::stream_retry(base+1600,64);
+    assert!(stream.finish());
+    assert!(piece_view(address,4096).unwrap().same_view(&original));
     assert!(piece_readable(address+1024,1).is_none());
     // Exercise the production same-slot overlapping copy, then a
     // strided texture readback into the native placement. Padding survives.
@@ -910,6 +995,7 @@ fn dr15_gpu_written_piece_warp_exact(){
     reader.close();host.execute(&[&reader]);
     let mut expected=vec![0x11u8;4096];
     expected[256..1024].fill(0x9a);expected[1024..1280].fill(0x63);
+    expected[1536..1792].fill(0x74);
     expected[2048..2064].fill(0xaa);expected[2080..2096].fill(0xaa);
     unsafe{
         let mut data=std::ptr::null_mut();

@@ -1557,7 +1557,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
-        victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
+        victory_gpu::stream_retry(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
@@ -1576,6 +1576,16 @@ fn into_destination(
     if request.options & PAGE_DESTINATION == 0 {
         if victory_gpu::um::lazy::bound(request.destination as usize, len) {
             return into_bound(request.destination as usize, len, fill);
+        }
+        // Keep the published native address and queue the exact producer
+        // bytes before the request's completion can become visible.
+        if let Some(native)=victory_gpu::begin_native_stream_write(request.destination as usize,len)
+            .map_err(|()|E_INVALIDARG)?{
+            // SAFETY: the queued destination hold owns the declared range.
+            let out=unsafe{std::slice::from_raw_parts_mut(request.destination.cast::<u8>(),len)};
+            let filled=fill(out);
+            if !native.finish(){return Err(E_INVALIDARG);}
+            return match filled{Ok(n) if n<=len=>Ok(()),Ok(_)=>Err(E_INVALIDARG),Err(e)=>Err(e)};
         }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the

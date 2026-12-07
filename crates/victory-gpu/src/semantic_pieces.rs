@@ -320,6 +320,7 @@ pub(crate) mod native {
         pub(crate) len:usize,
         pub(crate) read_only:bool,
         pub(crate) gpu_owned:bool,
+        pub(crate) cpu_current:bool,
     }
     impl View {
         pub(crate) fn same_view(&self,other:&Self)->bool {
@@ -649,7 +650,8 @@ pub(crate) mod native {
             let relative=usize::try_from(address.checked_sub(piece.address)?).ok()?;
             Some(View{binding:Binding::new(piece,&slot.buffer),offset,
                 gpu:slot.gpu.checked_add(offset)?,system:piece.version.span.start().checked_add(relative)?,
-                len,read_only:slot.mapped.is_some(),gpu_owned:self.book.live.get(&piece.address)?.version.owner==Ownership::GpuMutable})
+                len,read_only:slot.mapped.is_some(),gpu_owned:self.book.live.get(&piece.address)?.version.owner==Ownership::GpuMutable,
+                cpu_current:registry.piece_cpu_readable(self.book.live.get(&piece.address)?.version)})
         }
 
         pub(crate) fn maintain(&mut self,host:&Host) {
