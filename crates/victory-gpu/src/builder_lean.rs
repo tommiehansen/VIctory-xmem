@@ -194,7 +194,8 @@ pub(crate) fn title_memory_freed(lo: u64, hi: u64) {
     if !on() || lo >= hi { return; }
     let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(lean) = lean.as_mut() {
-        FREED_REAL.fetch_add(lean.forget(lo, hi) as u64, Ordering::Relaxed);
+        let removed = lean.forget(lo, hi) as u64;
+        if removed != 0 { FREED_REAL.fetch_add(removed, Ordering::Relaxed); }
     }
 }
 
@@ -337,6 +338,28 @@ mod tests {
 
     fn tlas(dest: u64, asks: bool) -> Request {
         Request { dest, source: dest, is_tlas: true, is_update: false, asks }
+    }
+
+    #[test]
+    fn zero_free_counter_exact_and_paired() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario, stride) in [("none",0),("sparse",64),("all",1)] {
+            let removed:Vec<u64>=(0..4096).map(|i|if stride!=0 && i%stride==0 {1} else {0}).collect();
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let count=AtomicU64::new(0);
+                    let start=Instant::now();
+                    for _ in 0..64 {
+                        for &n in black_box(&removed) {
+                            if !new || n!=0 {count.fetch_add(n,Ordering::Relaxed);}
+                        }
+                    }
+                    let ns=start.elapsed().as_nanos();
+                    assert_eq!(count.load(Ordering::Relaxed),removed.iter().sum::<u64>()*64);
+                    println!("lean_zero_counter,{scenario},{block},{new},{ns}");
+                }
+            }
+        }
     }
 
     #[test]
