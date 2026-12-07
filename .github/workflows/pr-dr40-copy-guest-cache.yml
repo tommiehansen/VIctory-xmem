@@ -2,6 +2,7 @@ name: PR DR51 copy guest qualification
 on:
   push:
     branches: ['pr/dr50-copy-immutable-desc-20261207']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -13,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
       - run: cargo test --locked -p victory-gpu --release --lib dr36_native_copy_guest_activation -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr45_native_copy_same_list_fallback -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr32_native_copy_recording_exact -- --nocapture --test-threads=1
