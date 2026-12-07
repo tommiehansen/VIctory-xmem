@@ -1428,9 +1428,11 @@ mod tests {
             D3D12_RESOURCE_STATE_RENDER_TARGET);
         let dsv = host.dsv(&depth, None);
         let rtv = host.rtv(Some(&color), None);
-        let queries: ID3D12QueryHeap = unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
             Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: 2, NodeMask: 0,
-        }).unwrap() };
+        }, &mut queries).unwrap(); }
+        let queries = queries.unwrap();
         let buffer = |kind| {
             let mut out: Option<ID3D12Resource> = None;
             unsafe { device.CreateCommittedResource(
@@ -1477,10 +1479,11 @@ mod tests {
                 list.list.SetPipelineState(&pso);
                 list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.list.BeginQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                list.list.DrawInstanced(3, 1, 0, 0);
+                list.list.EndQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
                 list.list.BeginQuery(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
                 list.list.DrawInstanced(3, 1, 0, 0);
                 list.list.EndQuery(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
-                list.list.EndQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
                 list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, &results, 0);
                 list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1, 1, &results, 8);
                 list.list.ResourceBarrier(&[crate::host::transition(&results,
@@ -1499,6 +1502,206 @@ mod tests {
                 readback.Unmap(0, None);
             }
             println!("DR33_OCCLUSION {name} count={expected} binary={}", u64::from(expected != 0));
+        }
+    }
+
+    // Native host oracle only; no guest query handler changes.
+    #[test]
+    fn dr34_native_occlusion_stencil_predication() {
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), "float4 main(uint i : SV_VertexID) : SV_Position {
+            float2 p = float2((i << 1) & 2, i & 2);
+            return float4(p * 2.0 - 1.0, 0.5, 1.0);
+        }", "vs_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let (root, _) = root_signature(device, &[], &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.StencilEnable = true.into();
+        g.depth.StencilReadMask = 0xff;
+        g.depth.StencilWriteMask = 0;
+        g.depth.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        g.depth.BackFace = g.depth.FrontFace;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let texture = |format, flags, state| {
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64,
+                    DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: g.samples,
+                    Flags: flags, ..Default::default()
+                }, state, None, &mut out).unwrap(); }
+            out.unwrap()
+        };
+        let depth = texture(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let color = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let dsv = host.dsv(&depth, None);
+        let rtv = host.rtv(Some(&color), None);
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: 3, NodeMask: 0,
+        }, &mut queries).unwrap(); }
+        let queries = queries.unwrap();
+        let buffer = |kind| {
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 112, Height: 1,
+                    DepthOrArraySize: 1, MipLevels: 1, SampleDesc: g.samples,
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                }, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut out).unwrap(); }
+            out.unwrap()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 112, Height: 1,
+            DepthOrArraySize: 1, MipLevels: 1, SampleDesc: g.samples,
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&D3D12_HEAP_DESC {
+            SizeInBytes: 65536, Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default()
+            }, Alignment: 65536, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        }, &mut heap).unwrap(); }
+        let heap = heap.unwrap();
+        let placed = || {
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe { device.CreatePlacedResource(&heap, 0, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut out).unwrap(); }
+            out.unwrap()
+        };
+        let placed_results = [placed(), placed()];
+        let mut stats_heap: Option<ID3D12QueryHeap> = None;
+        unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: 1, NodeMask: 0,
+        }, &mut stats_heap).unwrap(); }
+        let stats_heap = stats_heap.unwrap();
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK);
+        let mut previous: Option<&ID3D12Resource> = None;
+        for (case, (name, stencil_ref, clear, expected)) in [
+            ("stencil-visible", 37, 1.0, 4096u64),
+            ("stencil-hidden", 38, 1.0, 0),
+            ("depth-hidden", 37, 0.0, 0),
+        ].into_iter().enumerate() {
+            let results = &placed_results[case % 2];
+            let compare = D3D12_COMPARISON_FUNC_LESS;
+            let width = 64;
+            // Each arm reuses the same physical allocation but changes resource identity between cases.
+            // Retain both placed resources and the heap until all submissions retire.
+            let alias = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { Aliasing: std::mem::ManuallyDrop::new(
+                    D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: previous.map_or_else(|| std::mem::ManuallyDrop::new(None),
+                            |r| unsafe { std::mem::transmute_copy(r) }),
+                        pResourceAfter: unsafe { std::mem::transmute_copy(results) },
+                    })
+                }
+            };
+            let activate = host.new_list().unwrap();
+            unsafe { activate.list.ResourceBarrier(&[alias]); }
+            activate.close();
+            host.execute(&[&activate]);
+            previous = Some(results);
+            let mut ds = g.depth;
+            ds.DepthFunc = compare;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: code(&vs), PS: code(&ps), BlendState: g.blend, SampleMask: g.sample_mask,
+                RasterizerState: g.rasterizer, DepthStencilState: ds,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1, RTVFormats: g.targets.RTFormats, DSVFormat: g.depth_format,
+                SampleDesc: g.samples, ..Default::default()
+            };
+            let pso: ID3D12PipelineState = unsafe { device.CreateGraphicsPipelineState(&desc).unwrap() };
+            let list = host.new_list().unwrap();
+            unsafe {
+                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(3), clear, 37, None);
+                list.list.OMSetStencilRef(stencil_ref);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                list.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0,
+                    MaxDepth: 1.0, ..Default::default() }]);
+                list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0, top: 0, right: width, bottom: 64 }]);
+                list.list.SetGraphicsRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.BeginQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                list.list.DrawInstanced(3, 1, 0, 0);
+                list.list.EndQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                list.list.BeginQuery(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
+                list.list.DrawInstanced(3, 1, 0, 0);
+                list.list.EndQuery(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
+                list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, results, 0);
+                list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1, 1, results, 8);
+                list.list.ResourceBarrier(&[crate::host::transition(results,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            // Producer is fully retired; a separate command list uses the actual query buffer.
+            // Keep the query heap and exact placed-resource owner alive across both lists.
+            for native in [true, false] {
+                let consumer = host.new_list().unwrap();
+                unsafe {
+                    consumer.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                    consumer.list.OMSetStencilRef(stencil_ref);
+                    consumer.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0,
+                        MaxDepth: 1.0, ..Default::default() }]);
+                    consumer.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                        left: 0, top: 0, right: 64, bottom: 64 }]);
+                    consumer.list.SetGraphicsRootSignature(&root);
+                    consumer.list.SetPipelineState(&pso);
+                    consumer.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    consumer.list.BeginQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 2);
+                    consumer.list.BeginQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+                    if native {
+                        consumer.list.SetPredication(results, 8, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                    }
+                    consumer.list.DrawInstanced(3, 1, 0, 0);
+                    consumer.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                    consumer.list.EndQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+                    consumer.list.EndQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 2);
+                    consumer.list.ResourceBarrier(&[crate::host::transition(results,
+                        D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    consumer.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_OCCLUSION, 2, 1, results, 16);
+                    consumer.list.ResolveQueryData(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, results, 24);
+                    consumer.list.ResourceBarrier(&[crate::host::transition(results,
+                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    consumer.list.CopyBufferRegion(&readback, 0, results, 0, 112);
+                    consumer.list.ResourceBarrier(&[crate::host::transition(results,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PREDICATION)]);
+                }
+                consumer.close();
+                host.execute(&[&consumer]);
+                let mut ptr = std::ptr::null_mut();
+                unsafe {
+                    readback.Map(0, None, Some(&mut ptr)).unwrap();
+                    let actual = std::slice::from_raw_parts(ptr.cast::<u64>(), 14);
+                    assert_eq!(&actual[..3], &[expected, u64::from(expected != 0), expected], "{name}");
+                    // First pipeline statistics value is IAVertices.
+                    assert_eq!(actual[3], if native && expected == 0 { 0 } else { 3 }, "{name} native={native}");
+                    println!("DR34_PREDICATE {name} native={native} samples={} ia_vertices={}", actual[2], actual[3]);
+                    readback.Unmap(0, None);
+                }
+            }
+            let finish = host.new_list().unwrap();
+            unsafe { finish.list.ResourceBarrier(&[crate::host::transition(results,
+                D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST)]); }
+            finish.close();
+            host.execute(&[&finish]);
+
         }
     }
 
