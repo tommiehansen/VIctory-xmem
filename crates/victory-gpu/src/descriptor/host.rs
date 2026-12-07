@@ -171,6 +171,8 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
+    // Immutable for the lifetime of this shader-visible heap.
+    gpu: u64,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
@@ -1922,6 +1924,7 @@ impl HostHeap {
             buffer_sweep: Mutex::default(),
             heap,
             cpu,
+            gpu,
             step,
             count,
             dynamic: extra,
@@ -3488,6 +3491,13 @@ impl HostHeap {
 
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.gpu + u64::from(index) * u64::from(self.step),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dr17_gpu_handle_baseline(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
         let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
         D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -6865,4 +6875,22 @@ fn dr17_intercept_warp_unaligned(desc:&D3D12_SHADER_RESOURCE_VIEW_DESC,offset:u6
     assert_eq!(b.Flags,D3D12_BUFFER_SRV_FLAG_RAW);
     println!("DR17_ROOT_COM_BOUNDARY unaligned_first={} elements={}",b.FirstElement,b.NumElements);
     true
+}
+
+
+#[cfg(test)]
+#[test]
+fn dr17_root_offset_heap_identity() {
+    // Separate real sampler and view heaps, including the dynamic region.
+    for sampler in [false,true] {
+        let heap=HostHeap::new(sampler,32).expect("actual shader-visible heap");
+        for index in 0..32 {
+            assert_eq!(heap.gpu_handle(index).ptr,heap.dr17_gpu_handle_baseline(index).ptr);
+        }
+        if !sampler {
+            let at=heap.dynamic(1).expect("dynamic descriptor");
+            assert_eq!(heap.gpu_handle(at).ptr,heap.dr17_gpu_handle_baseline(at).ptr);
+        }
+    }
+    println!("DR17_HEAP_IDENTITY exact");
 }
