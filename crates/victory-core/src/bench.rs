@@ -30,6 +30,18 @@ pub fn minutes() -> u64 {
         .unwrap_or(5)
 }
 
+/// Maximum wait for route ground streaming, before timing starts.
+pub fn route_ground_wait_seconds() -> u64 {
+    static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| parse_route_ground_wait(std::env::var("VICTORY_BENCH_GROUND_WAIT").ok().as_deref()))
+}
+
+fn parse_route_ground_wait(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| (60..=300).contains(&v))
+        .unwrap_or(60)
+}
+
 /// The seconds from the title's first look at the input in which a benchmark
 /// run presses Enter, to get past the start screens.
 const ENTER_SECONDS: std::ops::Range<f64> = 5.0..65.0;
@@ -304,6 +316,17 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_ground_wait_is_bounded_and_defaults_to_sixty() {
+        for v in [None, Some(""), Some("abc"), Some("-1"), Some("59"), Some("301"), Some("18446744073709551616")] {
+            assert_eq!(parse_route_ground_wait(v), 60);
+        }
+        for (v, expected) in [("60",60), (" 180 ",180), ("300",300)] {
+            assert_eq!(parse_route_ground_wait(Some(v)), expected);
+        }
+    }
+
 
     #[test]
     fn the_first_minute_of_a_long_run_is_left_out() {
