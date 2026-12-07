@@ -10903,6 +10903,44 @@ mod dr20_relay_direct_prefix {
     }
 }
 
+// The interval [target, MAX) is precisely the set of valid
+// completed fence values. Unsigned subtraction folds its two bounds
+// into one comparison; the removal sentinel is excluded even at zero.
+#[inline]
+fn valid_completion(completed:u64,target:u64)->bool {
+    completed.wrapping_sub(target)<u64::MAX-target
+}
+
+impl Host {
+    #[cold]
+    #[inline(never)]
+    fn recover_sync_completion(&self,mut completed:u64,target:u64,runs:&[&HostList])->u64 {
+        // The slow path is only reached for a genuine incomplete or
+        // removed fence, not on normal completed submissions.
+        if completed!=u64::MAX {
+            working(false);
+            #[cfg(test)]
+            dr20_fence_oracle::release_test_gate();
+            loop {
+                if unsafe{self.device.GetDeviceRemovedReason()}.is_err() {
+                    fail(format_args!("device removed before synchronous fence {target}"));
+                }
+                completed=unsafe{self.fence.GetCompletedValue()};
+                if completed>=target {break;}
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            working(true);
+        }
+        if completed==u64::MAX {
+            fail(format_args!(
+                "host GPU device removed after a submission of {} lists{}{}",
+                runs.len(),self.removal_data(runs),last_notes(runs)
+            ));
+        }
+        completed
+    }
+}
+
 #[cfg(test)]
 mod dr20_fence_oracle {
     use super::*;
