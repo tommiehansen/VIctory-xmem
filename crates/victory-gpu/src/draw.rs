@@ -6721,6 +6721,7 @@ fn dr43_native_fill_guest_paired(){
             DR43_FORCE_TRANSFER_FALLBACK.set(false);
             (dispatch,record,total)
         };
+        let cache_before=crate::descriptor::host::dr56_fill_cpu_hits();
         for native in [false,true]{let _=run(native);}
         let mut record=Vec::new();
         let mut total=Vec::new();
@@ -6736,6 +6737,11 @@ fn dr43_native_fill_guest_paired(){
         let t=(total[7]+total[8])/2.0;
         println!("DR43_TRANSFER_GUEST_GATE mode=fill groups={groups} record_pct={r:+.6} total_pct={t:+.6}");
         if r>0.0||t>0.0{failures.push((groups,r,t));}
+        if groups>=256 {
+            let hits=crate::descriptor::host::dr56_fill_cpu_hits()-cache_before;
+            assert!(hits>=16,"repeated exact placed fills must reuse dedicated CPU staging");
+            println!("DR56_FILL_CPU_CACHE groups={groups} hits={hits}");
+        }
         // Independent same-route control; never changes the strict A/B gate.
         if groups == 1 {
             let mut aa_record = Vec::new();

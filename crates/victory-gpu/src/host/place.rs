@@ -243,7 +243,7 @@ impl HostList {
         let Some(to)=crate::shadow::peek(dst,len).filter(|s|s.in_place()) else { return false; };
         let Some(at)=to.native_buffer_offset(dst,len,true) else {return false;};
         let Some(host)=host() else { return false; };
-        let Some(descriptors)=native_fill_reserve(&to.buffer,at,len) else {return false;};
+        let Some(descriptors)=native_fill_reserve(&to.buffer,at,len,true) else {return false;};
         // All fallible preparation finished before command-list effects.
         before();
         record_native_fill_owned(host,self,&to.buffer,descriptors,value,false,Some((&to,dst)));
@@ -393,6 +393,7 @@ impl Drop for FillSlot {
 struct FillPrepared {
     slot: FillSlot,
     cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    cached_cpu:bool,
     at: u64,
     len: u64,
 }
@@ -407,17 +408,17 @@ fn native_fill_descriptors(_host: &Host, dst: &ID3D12Resource, at: u64, len: u64
 
 fn native_fill_descriptors_owned(dst:&ID3D12Resource,at:u64,len:u64,width:u64)->Option<FillPrepared>{
     if len==0 || at.checked_add(len)? > width {return None;}
-    native_fill_reserve(dst,at,len)
+    native_fill_reserve(dst,at,len,false)
 }
 
 // Caller has proved the complete immutable buffer extent.
-fn native_fill_reserve(dst:&ID3D12Resource,at:u64,len:u64)->Option<FillPrepared>{
+fn native_fill_reserve(dst:&ID3D12Resource,at:u64,len:u64,placed:bool)->Option<FillPrepared>{
     if len==0 || (at|len)&3!=0 {return None;}
     u32::try_from(len/4).ok()?;
     let heap=crate::records::canon().host;
-    let cpu=heap.fill_staging()?;
+    let (cpu,cached_cpu)=heap.fill_staging(placed)?;
     let index=heap.dynamic_fill()?;
-    Some(FillPrepared {slot:FillSlot {heap,index,_resource:dst.clone()},cpu,at,len})
+    Some(FillPrepared {slot:FillSlot {heap,index,_resource:dst.clone()},cpu,cached_cpu,at,len})
 }
 
 #[cfg(test)]
@@ -429,7 +430,7 @@ fn record_native_fill(host: &Host, list: &HostList, dst: &ID3D12Resource,
 fn record_native_fill_owned(host: &Host, list: &HostList, dst: &ID3D12Resource,
     prepared: FillPrepared, value: u32, bind_heap:bool,
     placed: Option<(&std::sync::Arc<crate::shadow::Shadow>,u64)>) {
-    let FillPrepared {slot,cpu,at,len}=prepared;
+    let FillPrepared {slot,cpu,cached_cpu,at,len}=prepared;
     let heap=slot.heap;
     let index=slot.index;
     // The slot itself owns the resource until recording retirement.
@@ -447,7 +448,7 @@ fn record_native_fill_owned(host: &Host, list: &HostList, dst: &ID3D12Resource,
     unsafe {
         wait_for_all_with(&list.list,interface.as_ref());
         if bind_heap { list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]); }
-        heap.fill_slot(index,dst,at,len,cpu);
+        heap.fill_slot(index,dst,at,len,cpu,if cached_cpu {placed.map(|(owner,_)|owner)} else {None});
         list.list.ClearUnorderedAccessViewUint(heap.gpu_handle(index),cpu,dst,&[value;4],&[]);
         wait_for_all_with(&list.list,interface.as_ref());
     }

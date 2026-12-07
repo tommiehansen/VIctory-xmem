@@ -3458,16 +3458,20 @@ impl HostHeap {
 
     /// CPU-only staging descriptor for an immediate native clear recording.
     /// The caller must not run another descriptor writer before recording.
-    pub(crate) fn fill_staging(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    pub(crate) fn fill_staging(&self,placed:bool) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE,bool)> {
         if self.sampler { return None; }
-        staged(false,0)
+        if placed && !cfg!(feature="diagnostics") {
+            if let Some(cpu)=staged(false,2) {return Some((cpu,true));}
+        }
+        staged(false,0).map(|cpu|(cpu,false))
     }
 
     /// Publish the same immutable typed descriptor to the reserved GPU slot.
     /// The exclusive FillSlot owns the buffer until command-list reset,
     /// and clears this descriptor before returning the slot.
     pub(crate) fn fill_slot(&self, index:u32, buffer:&ID3D12Resource,
-        offset:u64, len:u64, cpu:D3D12_CPU_DESCRIPTOR_HANDLE) {
+        offset:u64, len:u64, cpu:D3D12_CPU_DESCRIPTOR_HANDLE,
+        cache_owner:Option<&std::sync::Arc<crate::shadow::Shadow>>) {
         let host=host().expect("live host heap");
         let desc=D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
@@ -3476,8 +3480,30 @@ impl HostHeap {
                 Buffer:D3D12_BUFFER_UAV {FirstElement:offset/4,NumElements:(len/4) as u32,..Default::default()},
             },
         };
-        unsafe {
+        let create=||unsafe {
             host.device.CreateUnorderedAccessView(buffer,None::<&ID3D12Resource>,Some(&desc),cpu);
+        };
+        // This cache has its own CPU-only staging slot, never used by
+        // ordinary view writers. A weak Shadow keeps its identity unique
+        // without extending the lifetime of the underlying GPU resource.
+        let prepared=cache_owner.is_some_and(|owner| {
+            FILL_CPU_VIEW.try_with(|entry|{
+                let mut entry=entry.borrow_mut();
+                let hit=entry.as_ref().is_some_and(|(previous,at,size,handle)|
+                    std::ptr::eq(previous.as_ptr(),std::sync::Arc::as_ptr(owner))
+                        && *at==offset && *size==len && *handle==cpu.ptr);
+                if hit {
+                    #[cfg(test)]
+                    DR56_FILL_CPU_HITS.set(DR56_FILL_CPU_HITS.get()+1);
+                } else {
+                    create();
+                    *entry=Some((std::sync::Arc::downgrade(owner),offset,len,cpu.ptr));
+                }
+                true
+            }).unwrap_or(false)
+        });
+        if !prepared {create();}
+        unsafe {
             host.device.CopyDescriptorsSimple(1,self.cpu(index),cpu,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
         self.clear_twin(index);
@@ -3839,6 +3865,15 @@ impl HostHeap {
 /// our passes rewrite slots while submissions run whose shaders pick them;
 /// three device losses of 2026-11-25 (play-1125-0203, n02, n03) were reads of
 /// memory no view names.
+thread_local! {
+    static FILL_CPU_VIEW:std::cell::RefCell<Option<(std::sync::Weak<crate::shadow::Shadow>,u64,u64,usize)>> = const {std::cell::RefCell::new(None)};
+    #[cfg(test)]
+    static DR56_FILL_CPU_HITS:std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
+#[cfg(test)]
+pub(crate) fn dr56_fill_cpu_hits()->usize {DR56_FILL_CPU_HITS.get()}
+
 fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     /// Threads at a time that have slots; more make views in place.
     const THREADS: u32 = 4096;
@@ -3877,6 +3912,24 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                 })
             }))
         };
+    }
+    // Optional independent CPU-only descriptor per thread for typed
+    // fill reuse. Do not change the existing staging layout or admission.
+    if which==2 {
+        if sampler {return None;}
+        static FILL_STAGE:std::sync::OnceLock<Option<(ID3D12DescriptorHeap,usize,usize)>>=std::sync::OnceLock::new();
+        let (_,start,step)=FILL_STAGE.get_or_init(||{
+            let host=host()?;
+            let kind=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            let heap:ID3D12DescriptorHeap=unsafe{host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type:kind,NumDescriptors:THREADS,..Default::default()
+            }).ok()?};
+            let start=unsafe{heap.GetCPUDescriptorHandleForHeapStart().ptr};
+            let step=unsafe{host.device.GetDescriptorHandleIncrementSize(kind)} as usize;
+            Some((heap,start,step))
+        }).as_ref()?;
+        let place=PLACE.try_with(|p|p.0).ok().flatten()?;
+        return Some(D3D12_CPU_DESCRIPTOR_HANDLE {ptr:*start+(place as usize) * *step});
     }
     let stage = STAGE
         .get_or_init(|| {
