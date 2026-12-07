@@ -83,11 +83,31 @@ impl std::fmt::Debug for Shader {
 
 /// Every container seen, by the original full content hash. Independent
 /// containers no longer serialize their allocation and metadata discovery.
-type ShaderTable = Mutex<Option<HashMap<[u8;32],Arc<Shader>>>>;
+type ShaderTable<S> = Mutex<Option<HashMap<[u8;32],Arc<Shader>,S>>>;
+
+// The key already is a cryptographic digest. Rehashing all 32 bytes
+// with SipHash provides no extra collision safety for this table;
+// HashMap still compares all 32 bytes before sharing a shader.
+// Use a different word from the one selecting the shard.
+#[derive(Default)]
+struct ShaderDigestHasher(u64);
+impl std::hash::Hasher for ShaderDigestHasher {
+    fn finish(&self)->u64 {self.0}
+    fn write(&mut self,bytes:&[u8]) {
+        if bytes.len()==32 {
+            self.0=u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        } else {
+            for &b in bytes {
+                self.0=self.0.rotate_left(5)^u64::from(b);
+            }
+        }
+    }
+}
+type DigestBuild = std::hash::BuildHasherDefault<ShaderDigestHasher>;
 const SHADER_SHARDS: usize = 64;
-static SHADERS: [ShaderTable;SHADER_SHARDS] = [const {Mutex::new(None)};SHADER_SHARDS];
+static SHADERS: [ShaderTable<DigestBuild>;SHADER_SHARDS] = [const {Mutex::new(None)};SHADER_SHARDS];
 #[cfg(test)]
-static LEGACY_SHADERS: ShaderTable = Mutex::new(None);
+static LEGACY_SHADERS: ShaderTable<std::collections::hash_map::RandomState> = Mutex::new(None);
 #[cfg(test)]
 thread_local! {
     static TEST_SHADER_LEGACY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -120,12 +140,20 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let bucket = &SHADERS[usize::from(full.as_bytes()[0]) & (SHADER_SHARDS-1)];
     #[cfg(test)]
-    let bucket = if TEST_SHADER_LEGACY.get() { &LEGACY_SHADERS } else { bucket };
+    if TEST_SHADER_LEGACY.get() {
+        return intern_shader(&LEGACY_SHADERS,full,stage,bytes);
+    }
+    let bucket = &SHADERS[usize::from(full.as_bytes()[0]) & (SHADER_SHARDS-1)];
+    intern_shader(bucket,full,stage,bytes)
+}
+
+fn intern_shader<S:std::hash::BuildHasher+Default>(
+    bucket:&ShaderTable<S>,full:blake3::Hash,stage:&'static str,bytes:&[u8]
+)->Arc<Shader> {
     let mut shaders = bucket.lock().unwrap_or_else(|e| e.into_inner());
     shaders
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(HashMap::default)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1104,6 +1132,16 @@ mod tests {
         assert!(shaders.iter().all(|s|Arc::ptr_eq(s,&shaders[0])));
         assert_eq!(shaders[0].container,bytes);
         assert!(!Arc::ptr_eq(&shaders[0],&shader("vertex",other)));
+        // Even colliding hash-table indices retain full digest equality.
+        let mut a=[0u8;32];
+        let mut b=a;
+        a[31]=1;
+        b[31]=2;
+        let mut collision_map:HashMap<[u8;32],u32,DigestBuild>=HashMap::default();
+        collision_map.insert(a,1);
+        collision_map.insert(b,2);
+        assert_eq!(collision_map.get(&a),Some(&1));
+        assert_eq!(collision_map.get(&b),Some(&2));
         println!("DR20_SHADER_INTERN_IDENTITY exact");
     }
 
