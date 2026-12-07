@@ -7520,7 +7520,7 @@ impl<'a> Lower<'a> {
             // does not change any active triangle or introduce a new cull.
             let upper = !bits.zero & 0xfff;
             let positive = bits.one & 0xfff != 0;
-            if bits.value().is_none() && positive
+            if (bits.zero | bits.one) & 0xfff != 0xfff && positive
                 && upper < mesh.max_vertices.min(threads)
                 && self.constant_mesh_connectivity_within(upper)
             {
