@@ -2627,7 +2627,7 @@ mod tests {
 
     #[test]
     fn dr39_fused_pair_runtime() {
-        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair,record_pair_stenciled,dr52_take_stencil_writes};
+        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair,record_pair_stenciled,record_fallback_inline_stenciled,dr52_take_stencil_writes};
         let host = host().expect("WARP host");
         let device = &host.device;
         let frequency = host.dr35_timestamp_frequency();
@@ -2728,6 +2728,10 @@ mod tests {
             let previous=Certificate {generation:if same_state {1}else{2},..cert};
             let consumer_cert=Certificate {generation:if stale_consumer {2}else{1},..cert};
             let plan=Plan::admit(enabled,cert,previous,count,width,instances,retired);
+            // Only the rejected-plan path has the certified shared state
+            // boundary. Native admitted recordings keep separate bodies.
+            let inline=enabled && (plan.is_none()||stale_consumer);
+            let consumer=if inline {&producer}else{&consumer};
             let hidden_at = |i: u32| match pattern {
                 0 => i < hidden,
                 1 => (i*17)%count < hidden,
@@ -2754,10 +2758,14 @@ mod tests {
             };
             let between=||{
                 unsafe {producer.list.EndQuery(&timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);}
-                producer.close();
+                if !inline {producer.close();}
                 unsafe {
                     consumer.list.ClearRenderTargetView(rtv,&[0.0;4],None);
-                    bind(&consumer,rtv);
+                    if inline {
+                        // Same root, PSO, viewport, topology and DSV;
+                        // each draw supplies its own scissor/reference.
+                        consumer.list.OMSetRenderTargets(1,Some(&rtv),false,Some(&dsv));
+                    } else {bind(consumer,rtv);}
                     consumer.list.BeginQuery(&stats,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
                 }
                 consumer_cert
@@ -2769,8 +2777,11 @@ mod tests {
             };
             assert_eq!(dr52_take_stencil_writes(),0);
             let resolved=unsafe {
-                if enabled {record_pair_stenciled(device,&producer,&consumer,plan,count,consumer_cert,reference,produce,between,consume)}
-                else {record_pair(device,&producer,&consumer,plan,count,consumer_cert,produce,between,consume)}
+                if inline {
+                    record_fallback_inline_stenciled(&producer,count,reference,produce,between,consume);
+                    None
+                } else if enabled {record_pair_stenciled(device,&producer,consumer,plan,count,consumer_cert,reference,produce,between,consume)}
+                else {record_pair(device,&producer,consumer,plan,count,consumer_cert,produce,between,consume)}
             };
             let stencil_writes=dr52_take_stencil_writes();
             let expected=if enabled {2*(1+(1..count).filter(|&i|reference(i)!=reference(i-1)).count() as u32)}else{0};
@@ -2838,7 +2849,8 @@ mod tests {
             // retain all native resources until retirement.
             drop(resolved);
             // Both lists submitted together, no CPU readback or wait between producer and consumer.
-            host.execute(&[&producer, &consumer]);
+            if inline {host.execute(&[&producer]);}
+            else {host.execute(&[&producer,consumer]);}
             let elapsed = start.elapsed().as_nanos();
             let mut ptr = std::ptr::null_mut();
             let (query_ns, draw_ns, vertices);
@@ -2885,7 +2897,7 @@ mod tests {
             assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
             // Only recycle after retirement, and verify a new epoch on replay.
             producer.reset();
-            consumer.reset();
+            if !inline {consumer.reset();}
             assert_ne!(producer.epoch(), epoch);
             (elapsed, query_ns, draw_ns, vertices, queries,observed)
         };

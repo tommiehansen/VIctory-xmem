@@ -428,6 +428,32 @@ pub(crate) mod fused {
             |i| {b.apply(consumer,reference(i));consumer_draw(i);})}
     }
 
+    /// A rejected native plan can use a single body when the caller
+    /// certifies that producer and consumer share all bound graphics
+    /// state other than their render target and per-draw dynamic values.
+    /// No native objects, plan dispatch or redundant common-state bind.
+    ///
+    /// # Safety
+    /// The caller preserves both passes' observable effects and exact
+    /// ordering, changes the render target and any differing state at
+    /// the boundary, and never resets/closes the shared list in between.
+    pub(crate) unsafe fn record_fallback_inline_stenciled(list:&HostList,count:u32,
+        reference:impl Fn(u32)->u32,mut producer_draw:impl FnMut(u32),
+        between:impl FnOnce()->Certificate,mut consumer_draw:impl FnMut(u32)) {
+        let mut a=StencilRun::default();
+        for i in 0..count {
+            unsafe {a.apply(list,reference(i));}
+            producer_draw(i);
+        }
+        between();
+        // Consumer stencil state is independent of the producer.
+        let mut b=StencilRun::default();
+        for i in 0..count {
+            unsafe {b.apply(list,reference(i));}
+            consumer_draw(i);
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn dr52_stencil_run_exact() {

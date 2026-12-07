@@ -1,7 +1,7 @@
 name: DR LII fused stencil state elimination
 on:
   push:
-    branches: ['btd/dr52-fused-stencil-runs-20261207']
+    branches: ['btd/dr55-fused-fallback-state-20261207']
 jobs:
   host:
     runs-on: windows-latest
