@@ -1,7 +1,7 @@
-name: Dev2 DR28 native multi-draw WARP
+name: Dev2 DR28 causal multi-draw phases
 on:
   push:
-    branches: ['dev2/dr28-native-multidraw-warp-20261207']
+    branches: ['dev2/dr28-native-multidraw-causal-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,6 +9,10 @@ jobs:
   warp:
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - name: Compile isolated D3D12 execution oracle
@@ -16,16 +20,16 @@ jobs:
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           cl /nologo /EHsc /O2 /std:c++17 validation\dr28-native-multidraw\warp.cpp /Fe:warp.exe /link d3d12.lib dxgi.lib d3dcompiler.lib
-      - name: Execute and preserve exact and paired timing evidence
+      - name: Independent diagnostic block (not qualification)
         shell: pwsh
         run: |
-          & .\warp.exe | Tee-Object -FilePath warp.log
+          & .\warp.exe ${{ matrix.block }} | Tee-Object -FilePath warp.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Select-String -Path warp.log -Pattern 'DR28_EXACT').Count -ne 4) { exit 1 }
-          if ((Select-String -Path warp.log -Pattern 'DR28_PAIR ').Count -ne 96) { exit 1 }
-          if (!(Select-String -Path warp.log -Pattern 'DR28_TIMING_GATE PASS')) { exit 1 }
+          if ((Select-String -Path warp.log -Pattern 'DR28_CAUSAL_EXACT').Count -ne 12) { exit 1 }
+          if ((Select-String -Path warp.log -Pattern 'DR28_CAUSAL_PAIR ').Count -ne 288) { exit 1 }
+          if (!(Select-String -Path warp.log -Pattern 'DR28_CAUSAL_DIAGNOSTIC_ONLY PASS no_qualification=true')) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dr28-warp
+          name: dr28-causal-${{ matrix.block }}
           path: warp.log
