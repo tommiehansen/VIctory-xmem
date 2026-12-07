@@ -1297,7 +1297,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<TwinUses>,
     // Zero: no pending write; a retained twin identity: exactly one writer;
     // usize::MAX: multiple writers. Updated only under the twins lock.
     twins_pending: std::sync::atomic::AtomicUsize,
@@ -1647,6 +1647,41 @@ struct TwinUse {
     /// The depth plane's twin holds what the plane lacks although the list
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
+}
+
+// Keep the first retained twin directly in the authoritative recording state.
+// Only promote to a hash table when a distinct second twin appears.
+#[derive(Default)]
+struct TwinUses {
+    one: Option<(usize,TwinUse)>,
+    many: std::collections::HashMap<usize,TwinUse>,
+}
+impl TwinUses {
+    #[inline]
+    fn use_for<const INLINE:bool>(&mut self,key:usize,make:impl FnOnce()->TwinUse)->&mut TwinUse {
+        if INLINE && self.many.is_empty() {
+            if self.one.as_ref().is_none_or(|(k,_)| *k==key) {
+                return &mut self.one.get_or_insert_with(||(key,make())).1;
+            }
+            let (old,value)=self.one.take().expect("distinct retained twin");
+            self.many.insert(old,value);
+        }
+        self.many.entry(key).or_insert_with(make)
+    }
+    fn clear(&mut self) { self.one=None; self.many.clear(); }
+    #[inline]
+    fn get_mut(&mut self,key:&usize)->Option<&mut TwinUse> {
+        if let Some((old,value))=&mut self.one {
+            return (*old==*key).then_some(value);
+        }
+        self.many.get_mut(key)
+    }
+    fn values(&self)->impl Iterator<Item=&TwinUse> {
+        self.one.iter().map(|(_,value)|value).chain(self.many.values())
+    }
+    fn values_mut(&mut self)->impl Iterator<Item=&mut TwinUse> {
+        self.one.iter_mut().map(|(_,value)|value).chain(self.many.values_mut())
+    }
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -5445,9 +5480,7 @@ impl HostList {
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let key=std::sync::Arc::as_ptr(&twin) as usize;
-        let u = twins
-            .entry(key)
-            .or_insert_with(|| TwinUse {
+        let u = twins.use_for::<TRACK>(key, || TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
                 needs: [false; 2],
@@ -5679,8 +5712,6 @@ impl HostList {
         };
         if pending==usize::MAX {
             for u in twins.values_mut() { publish(u); }
-        } else if twins.len()==1 {
-            publish(twins.values_mut().next().expect("pending twin"));
         } else {
             publish(twins.get_mut(&pending).expect("retained pending twin"));
         }
@@ -5692,7 +5723,7 @@ impl HostList {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.twin_publications.fetch_add(1, Ordering::Relaxed);
-        for u in twins.values_mut().filter(|u| u.writing) {
+        for u in twins.many.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
