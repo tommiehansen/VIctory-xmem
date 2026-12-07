@@ -15,3 +15,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXI pre-CBV checkpoint](2026-12-07/DEV2-CHECKPOINT-DR21-12ca1c3c.md) — blob `12ca1c3c18cb31c3d6a7b15b22b52db43c513cae`
 
 - [DR XXI final checkpoint](2026-12-07/DEV2-CHECKPOINT-DR21-6b737922.md) — blob `6b73792265c332155c9c1d40108a6232a605ae68`
+
+- [DR XXII prior checkpoint](2026-12-07/DEV2-CHECKPOINT-DR22-f6f64745.md) and [qualification/rejections](2026-12-07/DR22-qualification-f6f64745.md).
