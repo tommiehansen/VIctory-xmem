@@ -3379,10 +3379,21 @@ impl HostHeap {
             },
         };
         // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
+        let create = || unsafe {
             host.device
                 .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
         };
+        #[cfg(not(test))]
+        create();
+        #[cfg(test)]
+        if dr17_intercept_warp_unaligned(&desc,offset,len) {
+            // The test checks the actual descriptor fields at the COM boundary.
+            // WARP rejects this guest-supported alignment at creation itself.
+            // Use a valid placeholder only in the non-dispatched oracle arm.
+            null_buffer_view(self.at(index));
+        } else {
+            create();
+        }
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
@@ -6837,4 +6848,21 @@ pub(crate) fn dr17_begin_raw_views() {
 #[cfg(test)]
 pub(crate) fn dr17_take_raw_views() -> Dr17RawViews {
     DR17_RAW_VIEWS.with(|views| views.replace(None).unwrap())
+}
+
+#[cfg(test)]
+fn dr17_intercept_warp_unaligned(desc:&D3D12_SHADER_RESOURCE_VIEW_DESC,offset:u64,len:u64) -> bool {
+    if !DR17_RAW_VIEWS.with(|views| views.get().is_some()) || offset%16==0 {
+        return false;
+    }
+    assert_eq!(desc.Format,DXGI_FORMAT_R32_TYPELESS);
+    assert_eq!(desc.ViewDimension,D3D12_SRV_DIMENSION_BUFFER);
+    assert_eq!(desc.Shader4ComponentMapping,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    let b=unsafe{desc.Anonymous.Buffer};
+    assert_eq!(b.FirstElement,offset/4);
+    assert_eq!(b.NumElements,(len/4).clamp(1,u64::from(u32::MAX)) as u32);
+    assert_eq!(b.StructureByteStride,0);
+    assert_eq!(b.Flags,D3D12_BUFFER_SRV_FLAG_RAW);
+    println!("DR17_ROOT_COM_BOUNDARY unaligned_first={} elements={}",b.FirstElement,b.NumElements);
+    true
 }

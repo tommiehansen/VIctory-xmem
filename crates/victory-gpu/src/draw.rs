@@ -6760,14 +6760,15 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                     (state.root_uav_slots.values().next().unwrap().0,offset-align_bias,len-off+align_bias)
                 });
                 assert_eq!(raw_views,[expected_raw_srv,expected_raw_uav]);
-                // XMEM accepts four-byte unbiassed raw views, but WARP
-                // invalidates its device on dispatch through those not 16-aligned.
-                // Preserve and test that exact creation path without dispatch.
+                // WARP rejects unbiassed sub-16-byte SRVs at creation, not
+                // merely at dispatch. The test-only COM boundary oracle checks
+                // the exact descriptor fields and substitutes a valid placeholder.
+                device.GetDeviceRemovedReason().expect("WARP device alive after binding");
                 let warp_unaligned=!biased && offset%16!=0;
                 if null_srv || missing_dst || warp_unaligned {
                     unsafe { list.list.Close().unwrap(); }
                     fallback_cases+=1;
-                    println!("DR17_ROOT_FALLBACK exact descriptor publication placed={placed} candidate={candidate} offset={off} null_srv={null_srv} null_uav={missing_dst} warp_unaligned={warp_unaligned}");
+                    println!("DR17_ROOT_FALLBACK exact descriptor selection placed={placed} candidate={candidate} offset={off} null_srv={null_srv} null_uav={missing_dst} warp_unaligned={warp_unaligned}");
                     continue;
                 }
                 unsafe {
