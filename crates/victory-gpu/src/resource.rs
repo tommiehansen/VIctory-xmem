@@ -6629,6 +6629,128 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "real GPU execution and paired elapsed"]
+    fn pr_depth_clear_actual_paired() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let host = crate::host::host().expect("D3D12 host");
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 6, ..texture(512, 512, 55, 1) };
+        let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(55),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        };
+        for (earlier_read, producer) in [(false, false), (true, false), (false, true), (true, true)] {
+            for pair in 0..16 {
+                let mut record=[0u128;2];
+                let mut submit=[0u128;2];
+                for arm in [pair%2,1-pair%2] {
+                let candidate=arm==1;
+                let mut depth = null;
+                assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x10,
+                    null.cast(), &RESOURCE_IIDS[0], &mut depth), S_OK);
+                let texture = host_resource(depth).expect("host depth");
+                let twin = twin(depth).expect("depth twin");
+                let copy = host_copy(depth).expect("retained depth");
+                // Model a previously submitted producer whose twin is current.
+                use std::sync::atomic::Ordering::Relaxed;
+                twin.behind.store(if producer { 0 } else { 1 }, Relaxed);
+                let list = host.new_list().expect("clear list");
+                if earlier_read { assert!(list.twin_use(depth, false, false)); }
+                if producer {
+                    // Actual same-list GPU producer writes known zero texels to the twin.
+                    assert!(list.twin_use(depth, true, true));
+                    let (upload, data) = host.upload_buffer(524288).expect("producer upload");
+                    unsafe { data.write_bytes(0, 524288); }
+                    list.keep(&upload);
+                    list.dr_li_test_settle(&twin.colour, 0x400);
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(&upload) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT(53), Width: 512, Height: 512, Depth: 1, RowPitch: 1024,
+                                },
+                            },
+                        },
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
+                    list.twins_written();
+                }
+                let copies = TWINS[2].load(Relaxed);
+                let begin=std::time::Instant::now();
+                if candidate {
+                    assert!(list.twin_clear(depth, texture, Some(&view), 1, 1.0, 0));
+                } else {
+                    assert!(list.twin_use(depth, false, true));
+                }
+                let needs = earlier_read || (!candidate && !producer);
+                let recorded = TWINS[2].load(Relaxed) - copies;
+                assert_eq!(recorded, u64::from(producer && !candidate));
+                assert_eq!(list.test_twin_clear_state(), vec![([needs, producer], [Some(false), Some(true)])]);
+                list.dr_li_test_settle(&copy, 0x10);
+                unsafe { list.list.ClearDepthStencilView(host.dsv(texture, Some(&view)),
+                    D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None) };
+                list.close();
+                record[arm]=begin.elapsed().as_nanos();
+                let begin=std::time::Instant::now();
+                host.execute(&[&list]);
+                submit[arm]=begin.elapsed().as_nanos();
+                assert_eq!(twin.behind.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+                // Next recording consumes the new contents of the twin.
+                let next = host.new_list().expect("consumer");
+                assert!(next.twin_use(depth, true, false));
+                next.dr_li_test_settle(&twin.colour, 0x800);
+                let rb = host.read_back_buffer(524288).expect("readback");
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&rb) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT(53), Width: 512, Height: 512, Depth: 1, RowPitch: 1024,
+                            },
+                        },
+                    },
+                };
+                unsafe { next.list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
+                next.close();
+                host.execute(&[&next]);
+                unsafe {
+                    let mut data = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut data)).unwrap();
+                    let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 524288);
+                    assert!(bytes.iter().all(|&b| b==255));
+                    rb.Unmap(0, None);
+                }
+                drop(next);
+                drop(list);
+                let release = object::slot::<extern "system" fn(This) -> u32>(depth, 0x10);
+                release(depth);
+                }
+                println!("PR_DEPTH_CLEAR prior_read={earlier_read} producer={producer} pair={pair} recording_base_ns={} recording_candidate_ns={} submit_base_ns={} submit_candidate_ns={}",record[0],record[1],submit[0],submit[1]);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_depth_texture_and_its_twin_copy_into_each_other() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
