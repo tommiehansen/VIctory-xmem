@@ -231,14 +231,16 @@ impl HostList {
     /// registered the full destination write with the list. Current shadows
     /// must still match those bound IDs before recording.
     pub(crate) fn native_replication_in_place(&self, src: u64, dst: u64, groups: u32, src_id: u64, dst_id: u64) -> bool {
-        self.native_replication_bound(src,dst,groups,Some(src_id),dst_id)
+        self.native_replication_bound(src,dst,groups,Some(src_id),dst_id,None)
     }
 
-    pub(crate) fn native_replication_canonical(&self, src:u64,dst:u64,groups:u32,dst_id:u64)->bool{
-        self.native_replication_bound(src,dst,groups,None,dst_id)
+    pub(crate) fn native_replication_canonical(&self, src:u64,dst:u64,groups:u32,dst_id:u64,
+        vector:Option<&crate::semantic_replication::VectorKernel>)->bool{
+        self.native_replication_bound(src,dst,groups,None,dst_id,vector)
     }
 
-    fn native_replication_bound(&self, src:u64,dst:u64,groups:u32,src_id:Option<u64>,dst_id:u64)->bool{
+    fn native_replication_bound(&self, src:u64,dst:u64,groups:u32,src_id:Option<u64>,dst_id:u64,
+        vector:Option<&crate::semantic_replication::VectorKernel>)->bool{
         use crate::semantic_replication::{self as rep, Key, View, Route};
         if !(256..=512).contains(&groups) || (src | dst) & 15 != 0 { return rep::refuse("shape"); }
         let count = groups * 64;
@@ -272,6 +274,8 @@ impl HostList {
         let route = rep::route_placed(key,&source,&destination,|| (from.width(),to.width()));
         if !matches!(route,Route::Native(_)) { return rep::refuse("native route identity/extent"); }
         let Some(host) = host() else { return false; };
+        // Root descriptor alignment is independent of the title address.
+        if vector.is_some() && (from.gpu(src)|to.gpu(dst))&15!=0{return rep::refuse("vector GPU alignment");}
         // Direct root tables already hold both shadows. Canonical binding
         // registered the destination write but did not retain the root views.
         // Acquire the ordinary list-owned leases only after all refusal checks.
@@ -281,14 +285,22 @@ impl HostList {
         }
         // Keep both waits and every admission/lease check. The opt-in
         // enhanced route changes only recording after complete admission.
-        let doubled=if src_id.is_none(){rep::doubling_list(&host.device,&self.list)}else{None};
+        #[cfg(test)]
+        let doubled=if src_id.is_none() && vector.is_none(){rep::doubling_list(&host.device,&self.list)}else{None};
         unsafe {
             wait_for_all(host,&self.list);
-            if let Some(copy_list)=&doubled{
-                rep::record_doubled(copy_list,key,&source,&destination);
+            if let Some(kernel)=vector{
+                rep::record_vector(&self.list,kernel,groups,from.gpu(src),to.gpu(dst));
                 #[cfg(test)]
-                rep::STATE_TEST_DOUBLING_HITS.set(rep::STATE_TEST_DOUBLING_HITS.get()+1);
+                rep::STATE_TEST_VECTOR_HITS.set(rep::STATE_TEST_VECTOR_HITS.get()+1);
             }else{
+                // Rejected doubling route retained only for historical tests.
+                #[cfg(test)]
+                if let Some(copy_list)=&doubled{
+                    rep::record_doubled(copy_list,key,&source,&destination);
+                    rep::STATE_TEST_DOUBLING_HITS.set(rep::STATE_TEST_DOUBLING_HITS.get()+1);
+                }else{rep::record_selected(&self.list,key,&source,&destination,None,route);}
+                #[cfg(not(test))]
                 rep::record_selected(&self.list,key,&source,&destination,None,route);
             }
             wait_for_all(host,&self.list);
