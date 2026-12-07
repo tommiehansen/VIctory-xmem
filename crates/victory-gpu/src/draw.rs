@@ -543,6 +543,7 @@ fn pr_root_table_empty_proof() {
 thread_local! {
     static PR_ROOT_TABLE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PR_ROOT_TABLE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PR_ROOT_UAV_READY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn root_table_reuse() -> bool {
@@ -618,7 +619,7 @@ pub(crate) struct State {
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, RootUavProof)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     scanned: std::collections::HashMap<
@@ -726,6 +727,41 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+/// Readiness of the exact retained UAV slot, independently of its current
+/// root parameter. Root changes still rebind the driver descriptor.
+#[derive(Default)]
+struct RootUavProof {
+    epoch: u64,
+    access: u8,
+}
+
+impl RootUavProof {
+    fn prepared(&self, epoch: u64, writes: bool) -> bool {
+        self.access >= 1 + u8::from(writes) && self.epoch == epoch
+    }
+
+    fn publish(&mut self, epoch: u64, writes: bool) {
+        self.epoch = epoch;
+        self.access = 1 + u8::from(writes);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pr_root_uav_slot_proof() {
+    let mut p = RootUavProof::default();
+    assert!(!p.prepared(0,false));
+    p.publish(1,false);
+    assert!(p.prepared(1,false));
+    assert!(!p.prepared(1,true));
+    p.publish(1,true);
+    assert!(p.prepared(1,true));
+    assert!(p.prepared(1,false));
+    assert!(!p.prepared(2,false));
+    p.publish(2,false);
+    assert!(!p.prepared(2,true));
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -3068,12 +3104,16 @@ impl State {
             }
             Some(s)
         };
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+            #[cfg(test)]
+            PR_ROOT_UAV_READY_CALLS.set(PR_ROOT_UAV_READY_CALLS.get()+1);
             let len = s.left(a);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
+                crate::host::wide_write(a, len, pipeline);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -3086,8 +3126,18 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        let index = match self.root_uav_slots.get_mut(&key) {
+            Some((index, shadow, proof)) => {
+                if !reuse || !proof.prepared(list.epoch(), writes) {
+                    if let Some((a,s)) = address.zip(shadow.clone()) {
+                        ready(a,&s);
+                    }
+                    if reuse {
+                        proof.publish(list.epoch(),writes);
+                    }
+                }
+                *index
+            }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
@@ -3109,14 +3159,17 @@ impl State {
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                let mut proof = RootUavProof::default();
+                if let Some((a,s)) = &shadow {
+                    ready(*a,s);
+                }
+                if reuse {
+                    proof.publish(list.epoch(),writes);
+                }
+                self.root_uav_slots.insert(key,(index,shadow.map(|(_,s)|s),proof));
+                index
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
@@ -6852,6 +6905,7 @@ void main(){
         let run=|candidate:bool|{
             PR_ROOT_TABLE_BASELINE.set(!candidate);
             PR_ROOT_TABLE_CALLS.set(0);
+            PR_ROOT_UAV_READY_CALLS.set(0);
             let mut state=State::default();
             state.heaps=[std::ptr::from_ref(heap) as usize,0];
             let list=host.new_list().unwrap();
@@ -6892,6 +6946,11 @@ void main(){
                 match case{"warm"|"null"=>1,"mixed"|"epoch"=>16,"write_upgrade"=>2,_=>256}
             }else{256};
             assert_eq!(calls,wanted,"{case}");
+            let ready_calls=PR_ROOT_UAV_READY_CALLS.get();
+            let wanted_ready=if case=="null" {0} else if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"=>1,"mixed"|"mutation"=>2,"epoch"=>16,"write_upgrade"=>2,_=>unreachable!()}
+            } else {256};
+            assert_eq!(ready_calls,wanted_ready,"{case} exact slot readiness");
             // The second pass reads the actual UAV writes, not a value
             // forwarded from a Store in the same shader invocation.
             unsafe {
