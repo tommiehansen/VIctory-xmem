@@ -497,6 +497,15 @@ fn decode_title_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Result<MeshletIb, &'static str> {
+    decode_title_meshlet_ib_impl::<true>(ib_va, icount, flip_winding, stage)
+}
+
+fn decode_title_meshlet_ib_impl<const FAST: bool>(
+    ib_va: u64,
+    icount: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Result<MeshletIb, &'static str> {
     let ib = ib_va & !3;
     let tris = icount / 3;
     if ib == 0 || tris == 0 {
@@ -559,6 +568,38 @@ fn decode_title_meshlet_ib(
     let at = align_stage(stage);
     stage.reserve((tris as usize) * 6);
     let mut out = MeshletIb { at, icount: tris * 3, max_index: 0, past_count: 0, past_meshlets: 0 };
+    // Every offset is covered by the successful contiguous read. The original
+    // count predicates are both false for all triangles in this domain.
+    if FAST && tris >= 64 && tris <= num_packed_tris && max_id < num_meshlets {
+        if let Some(ws) = &words {
+            let base = ws.as_ptr();
+            let read = |off: u32| {
+                let rel = ((off & 0x7FFF_FFFC) - lo + (off & 2)) as usize;
+                // SAFETY: lo/hi cover every masked word in offs, and ws has
+                // exactly hi-lo+4 bytes. rel+2 is within that same word.
+                u16::from_le(unsafe { base.add(rel).cast::<u16>().read_unaligned() })
+            };
+            let mut max_index = 0u16;
+            let dst = stage.as_mut_ptr();
+            let start = stage.len();
+            // reserve above ensures space for precisely three u16s per tri.
+            for (i, tri) in offs.iter().enumerate() {
+                let (v0,v1,v2) = (read(tri[0]),read(tri[1]),read(tri[2]));
+                max_index = max_index.max(v0.max(v1).max(v2));
+                let values = if flip_winding { [v2.to_le(),v1.to_le(),v0.to_le()] }
+                    else { [v0.to_le(),v1.to_le(),v2.to_le()] };
+                // SAFETY: each six-byte destination is disjoint and inside
+                // reserved spare capacity; all bytes are initialized here.
+                unsafe { std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.add(start+i*6), 6); }
+            }
+            // SAFETY: all added bytes were initialized, no fallible reads remain.
+            unsafe { stage.set_len(start + offs.len()*6); }
+            out.max_index = u32::from(max_index);
+            SANITY[6].fetch_add(0, Ordering::Relaxed);
+            SANITY[8].fetch_add(0, Ordering::Relaxed);
+            return Ok(out);
+        }
+    }
     for (t, tri) in offs.iter().enumerate() {
         let read = |off: u32| vi(off).ok_or("meshlet indices: a vertex index unreadable");
         let (mut v0, v1, mut v2) = (read(tri[0])?, read(tri[1])?, read(tri[2])?);
@@ -11306,6 +11347,69 @@ mod tests {
         }
         let (got, d) = meshlet_decoded(&none, 3, false);
         assert_eq!((got, d.past_meshlets), (vec![52, 51, 50], 1));
+    }
+
+    fn meshlet_dense_fixture(tris: u32, distributed: bool) -> Vec<u8> {
+        let bases: Vec<u32> = (0..32).map(|i| if distributed { i*128 } else { i*4 }).collect();
+        let mut ib=meshlet_head(32,tris,&bases);
+        for t in 0..tris {
+            let local=(t*17)&127;
+            let id=if distributed { (t*13)&31 } else { (t/16)&31 };
+            ib.extend_from_slice(&packed_tri(local,(local+1)&127,(local+2)&127,id).to_le_bytes());
+        }
+        for i in 0..(bases[31]+128) { ib.extend_from_slice(&((i*71+13) as u16).to_le_bytes()); }
+        ib
+    }
+
+    #[test]
+    fn meshlet_dense_decode_differential() {
+        for tris in [1,16,63,64,65,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                for flip in [false,true] {
+                    for prefix in [0,3,15,16,31] {
+                        let mut a=vec![0xEE;prefix];
+                        let mut b=a.clone();
+                        let addr=ib.as_ptr() as u64;
+                        let old=decode_title_meshlet_ib_impl::<false>(addr,tris*3,flip,&mut a);
+                        let new=decode_title_meshlet_ib(addr,tris*3,flip,&mut b);
+                        assert_eq!(old,new);
+                        assert_eq!(a,b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark"]
+    fn meshlet_dense_decode_paired_bench() {
+        use std::{hint::black_box,time::Instant};
+        for tris in [1u32,16,64,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                let addr=ib.as_ptr() as u64;
+                let reps=(65536/tris).clamp(16,2048);
+                let arm=|fast:bool| {
+                    let mut stage=Vec::with_capacity(tris as usize*6+16);
+                    let start=Instant::now();
+                    for i in 0..reps {
+                        stage.clear();
+                        let d=if fast { decode_title_meshlet_ib_impl::<true>(black_box(addr),tris*3,i&1!=0,&mut stage) }
+                            else { decode_title_meshlet_ib_impl::<false>(black_box(addr),tris*3,i&1!=0,&mut stage) };
+                        black_box(d.unwrap());
+                        black_box(&stage);
+                    }
+                    start.elapsed().as_nanos()
+                };
+                arm(false); arm(true);
+                for block in 0..16 {
+                    for fast in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("meshlet_dense,{tris}_{distributed},{block},{fast},{}",arm(fast));
+                    }
+                }
+            }
+        }
     }
 
     /// The console's rule for positions (`LoadTriangles` tests the X of each
