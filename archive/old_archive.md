@@ -55,3 +55,12 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXXI canonical job 146720545498](2026-12-07/DR31-canonical-146720545498.md) — exact controls and timing evidence.
 
 - [DR XXXI checkpoint 332606e8](2026-12-07/DEV2-CHECKPOINT-DR31-332606e8.md) — prior complete register.
+
+- [DR XXXII prior checkpoint](2026-12-07/DEV2-CHECKPOINT-DR32-cb1766b0.md)
+- [16 actual DXIL fixture census](2026-12-07/DR32-CBV-ACTUAL-FIXTURES.md)
+- [DR XXXII indexed job 146739468113 raw evidence](2026-12-07/DR32-indexed-146739468113.md)
+- [DR XXXII indexed job 146739468579 raw evidence](2026-12-07/DR32-indexed-146739468579.md)
+- [DR XXXII indexed job 146739468591 raw evidence](2026-12-07/DR32-indexed-146739468591.md)
+- [DR XXXII lazy job 146739743033 raw evidence](2026-12-07/DR32-lazy-146739743033.md)
+- [DR XXXII lazy job 146739743564 raw evidence](2026-12-07/DR32-lazy-146739743564.md)
+- [DR XXXII lazy job 146739743714 raw evidence](2026-12-07/DR32-lazy-146739743714.md)
