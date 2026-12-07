@@ -21,10 +21,10 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 
 ## Dev — DR L
 - [Permanent checkpoint](DR-L-DEV-CHECKPOINT.md): Occlusion 55%, Depth 20%, PSO 20%, #709 5%.
-- Native replay shared ownership b17c304c, compact publication 4646226e; qualification head 85bd1f52 on btd/dr50-native-query-reusable-owner-20261207. Actual varying-result repeat and early-release duplicate tests added. [PR coordination](DR-L-REPLAY-PR-COORDINATION.md), ACK pending. Replay exclusions explicit; singleton +2.368598% and six historical fused gates not yet closed.
-- Depth 795e175f, head 1415b34f: noncached DSV ownership and direct twin entry, exact lifecycle checks; five timing failures remain unverified.
-- PSO 5897ee3e, head 048942d5: independent direct twin entry, 131072 exact legal-state cases retained; two timing gates remain unverified.
-- All source/workflow pushes confirmed, CI IDs not yet visible. No Ready/production handoff. #774/#779 frozen. #709 no new actionable evidence. Prior [XLVIII](DR-XLVIII-DEV-CHECKPOINT.md) and [XLVII](DR-XLVII-DEV-CHECKPOINT.md) preserve previous obligations and PR-owned pins.
+- Native replay 82bd4376 latest: corrected test helper 7bc80110, reusable texture backs d358ee5a, one-lock sync publication. CI47902732311/47903697832/47903874487 FAIL old test scope (fixed); latest awaiting visibility. [PR coordination](DR-L-REPLAY-PR-COORDINATION.md), ACK pending. Singleton and six historical fused gates not qualified; arena/callback exclusions remain.
+- Depth 795e175f/head1415b34f: CI47903324641/47904015277 running. Five timing gates unresolved.
+- PSO 5897ee3e/head048942d5: CI47903276910/47903780655 running. Two timing gates unresolved; 131072 exact legal states retained.
+- #774/#779 frozen. #709 no new actionable evidence. No Ready/production handoff. Prior [XLVIII](DR-XLVIII-DEV-CHECKPOINT.md) and [XLVII](DR-XLVII-DEV-CHECKPOINT.md) preserve previous obligations and PR-owned pins.
 
 ## DR external routing
 - Dev P0 #271 [BO histories](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452755858) freed 16/32KiB 2.777/3.758s before SQC fault, no live mapping; [HWRT-off faults](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452658730). #281 [7900XTX](https://github.com/lobomfz/VIctory-xmem/issues/281#issuecomment-7471961622) SQC permission fault, no coredump. Investigate allocator/list reset, submission retirement, fences, retained GPU VA/upload lifetime; no assumption same cause. 8s list parking did not prevent fault.
