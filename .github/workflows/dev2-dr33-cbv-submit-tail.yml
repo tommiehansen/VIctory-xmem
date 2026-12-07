@@ -19,8 +19,15 @@ jobs:
           grep 'DR34_CBV_SUBMIT_EXACT' cbv.log
           test "$(grep -c 'DR34_CBV_PAIR case=' cbv.log)" -eq 256
           test "$(grep -c 'DR34_CBV_TAIL case=' cbv.log)" -eq 40
+          cargo test --locked -p victory-shader --release --lib dr35_cbv_matched_order -- --ignored --nocapture --test-threads=1 | tee matched.log
+          grep 'DR35_CBV_MATCHED_EXACT' matched.log
+          test "$(grep -c 'DR35_CBV_GROUP case=' matched.log)" -eq 384
+          test "$(grep -c 'DR35_CBV_BLOCK case=' matched.log)" -eq 160
+          test "$(grep -c 'DR35_CBV_MATCHED case=' matched.log)" -eq 20
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: dr33-cbv-submit-tail
-          path: cbv.log
+          path: |
+            cbv.log
+            matched.log

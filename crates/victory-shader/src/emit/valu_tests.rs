@@ -3194,3 +3194,107 @@ fn dr34_cbv_persistent_tail() {
     lower::TEST_CBV_ROW_REUSE.set(true);
     println!("DR34_CBV_SUBMIT_EXACT words={exact} cases=8");
 }
+
+#[test]
+#[ignore = "same-workload and same-PSO controls for persistent queue Submit tails"]
+fn dr35_cbv_matched_order() {
+    use super::host::{DR33_BATCH, DR33_SUBMIT_TIMES, DR34_PERSISTENT, DR34_GPU_US};
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    DR34_PERSISTENT.set(true);
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let orders:[[usize;4];6]=[[0,0,1,1],[0,1,0,1],[0,1,1,0],[1,0,0,1],[1,0,1,0],[1,1,0,0]];
+    let median=|v:&[f64]| {
+        let mut a=v.to_vec();
+        a.sort_by(f64::total_cmp);
+        (a[(a.len()-1)/2]+a[a.len()/2])*0.5
+    };
+    let mut exact=0;
+    for case in [4usize,7] {
+        let (count,offset,mode)=DR21_CBV_CASES[case];
+        lower::TEST_CBV_ROW_REUSE.set(false);
+        let baseline=dr21_cbv_rows_shader(case);
+        lower::TEST_CBV_ROW_REUSE.set(true);
+        let candidate=dr21_cbv_rows_shader(case);
+        assert_ne!(baseline.dxil,candidate.dxil,"actual candidate activation");
+        let (r0,p0)=host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1)=host.compute_pipeline(&candidate).expect("candidate pipeline");
+        for batch in [19u32,128] {
+            DR33_BATCH.set(batch);
+            let dispatch=|arm:usize,input:u32| {
+                let (shader,root,pso)=if arm==0 {(&baseline,&r0,&p0)} else {(&candidate,&r1,&p1)};
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                let value=if mode==1 {(input&15)*4}else{input};
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=value;}
+                }
+                let out=host.dispatch(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))], views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                let byte=offset.wrapping_add(match mode {0=>input.wrapping_mul(16),1=>value,_=>0});
+                for k in 0..count {
+                    let at=byte.wrapping_add(4*k)/4;
+                    if at < data.len() as u32 { assert_eq!(out[0][k as usize],data[at as usize]); }
+                }
+                let t=DR33_SUBMIT_TIMES.get();
+                (out,[t[0],t[1],t[2],t[3],DR34_GPU_US.get()])
+            };
+            for i in 0..3 {
+                assert_eq!(dispatch(0,i).0,dispatch(1,i).0);
+                exact+=count*2;
+            }
+            let mut all=[Vec::<[f64;5]>::new(),Vec::new()];
+            for block in 0..8usize {
+                let mut deltas:[Vec<f64>;5]=std::array::from_fn(|_|Vec::new());
+                let mut aa:[Vec<f64>;5]=std::array::from_fn(|_|Vec::new());
+                let mut bb:[Vec<f64>;5]=std::array::from_fn(|_|Vec::new());
+                // Each order occurs twice per block, balancing all four
+                // positions while holding shader, input, and queue fixed.
+                for group in 0..12usize {
+                    let order=orders[(group+block)%6];
+                    let input=if (block*12+group)%8==7 {0x0fff_ffff}else{((block*12+group)%16) as u32};
+                    let mut times=[Vec::<[f64;5]>::new(),Vec::new()];
+                    let mut previous=None;
+                    for arm in order {
+                        let (out,t)=dispatch(arm,input);
+                        if let Some(ref expected)=previous {
+                            assert_eq!(expected,&out,"case={case} input={input:#x}");
+                        } else {
+                            previous=Some(out);
+                        }
+                        exact+=count;
+                        times[arm].push(t);
+                        all[arm].push(t);
+                    }
+                    for phase in 0..5 {
+                        let (a0,a1,b0,b1)=(times[0][0][phase],times[0][1][phase],times[1][0][phase],times[1][1][phase]);
+                        deltas[phase].push((b0+b1-a0-a1)*0.5);
+                        aa[phase].push(a1-a0);
+                        bb[phase].push(b1-b0);
+                    }
+                    println!("DR35_CBV_GROUP case={case} batch={batch} block={block} group={group} order={order:?} a={:?} b={:?}",times[0],times[1]);
+                }
+                for phase in 0..5 {
+                    println!("DR35_CBV_BLOCK case={case} batch={batch} block={block} phase={phase} ab_us={:.6} aa_us={:.6} bb_us={:.6}",median(&deltas[phase]),median(&aa[phase]),median(&bb[phase]));
+                }
+            }
+            for phase in 0..5 {
+                let mut a:Vec<_>=all[0].iter().map(|r|r[phase]).collect();
+                let mut b:Vec<_>=all[1].iter().map(|r|r[phase]).collect();
+                assert_eq!(a.len(),192);
+                assert_eq!(b.len(),192);
+                a.sort_by(f64::total_cmp);
+                b.sort_by(f64::total_cmp);
+                let p95=(a.len()*95).div_ceil(100)-1;
+                let p99=(a.len()*99).div_ceil(100)-1;
+                println!("DR35_CBV_MATCHED case={case} batch={batch} phase={phase} median_us={:.6},{:.6} p95_us={:.6},{:.6} p99_us={:.6},{:.6}",median(&a),median(&b),a[p95],b[p95],a[p99],b[p99]);
+            }
+        }
+    }
+    DR33_BATCH.set(1);
+    DR34_PERSISTENT.set(false);
+    lower::TEST_CBV_ROW_REUSE.set(true);
+    assert_eq!(exact,780*(DR21_CBV_CASES[4].0+DR21_CBV_CASES[7].0));
+    println!("DR35_CBV_MATCHED_EXACT words={exact} groups=384");
+}
