@@ -1288,7 +1288,40 @@ fn heap_buffer_pass(
                 span.1 = span.1.min(from);
                 span.2 = span.2.max(to);
             };
-            for (shadow, from, to) in ranges.ranges() {
+            // The common one/two-copy prefix, including alternating views,
+            // needs no per-view hash lookup. Flush in first-seen order at
+            // the first third identity, then use the existing run path.
+            let mut remaining = ranges.ranges();
+            let mut hot: [Option<(&std::sync::Arc<crate::shadow::Shadow>,u64,u64)>;2] = [None,None];
+            for (shadow, from, to) in remaining.by_ref() {
+                views += 1;
+                let mut matched = false;
+                for entry in &mut hot {
+                    match entry {
+                        Some((prior, low, high)) if std::sync::Arc::ptr_eq(prior,shadow) => {
+                            *low = (*low).min(*from);
+                            *high = (*high).max(*to);
+                            matched = true;
+                            break;
+                        }
+                        None => {
+                            *entry = Some((shadow,*from,*to));
+                            matched = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !matched {
+                    for entry in &mut hot {
+                        if let Some((prior,low,high)) = entry.take() { merge(prior,low,high); }
+                    }
+                    run = Some((shadow,*from,*to));
+                    break;
+                }
+            }
+            for (prior,low,high) in hot.into_iter().flatten() { merge(prior,low,high); }
+            for (shadow, from, to) in remaining {
                 views += 1;
                 if let Some((prior, low, high)) = &mut run
                     && std::sync::Arc::ptr_eq(prior, shadow)
