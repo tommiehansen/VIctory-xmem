@@ -1164,3 +1164,7 @@ A2 conditional regression on all three targets, LDS remains 1024 B; dynamic W32 
 
 ### Dev #2 — audit qualification outcome
 A3 audit 3fa94ed CI47723077012 PASS Linux/Windows (256 exact pixels, rows 3→2, DXIL 2598→2373 B): signature preflight and stricter decoded sampler ABI guard are available for PR integration; no new timed benefit. A5 audit f64eba7 CI47723117735 PASS Linux/Windows, 27 exact WARP cases; duplicate range decode removed, no elapsed claim. A4 audit bf96eb8 CI47723292320 PASS exact 720 cases but **reject performance**: zero-cost paired total +0.87% (4/8 wins), mixed +4.03% (1/8 wins); retain #722 original production pin, do not cherry-pick audit. [Full audit](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-AUDIT-20261207.md). All 85 user open PRs screened. New isolated #565 candidate 8ae5ca88 pending CI, not PR-owned or promoted yet. No physical GPU timing/FPS claims.
+
+
+### Dev #2 — #565 independent follow-up
+8ae5ca88 CI47724692748 PASS Linux/Windows, 384 exact timed arms, 84/96 pair blocks and 12/12 workload medians improve against current packed path, Windows -3.26..-5.34%, Linux -1.67..-15.51%. Two PDEP operations per interleave, existing BMI2 admission unchanged. [Detailed measurements](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-AUDIT-20261207.md). Optional handoff; ensure full decode and older CPU coverage before integration into #565; not a high FPS claim. No PR head edited. A4 audit rejected; A3/A5 audit pass.
