@@ -5220,7 +5220,10 @@ impl Host {
         // blocks until the target is reached. Only the synchronous native
         // route uses this alternative; legacy and asynchronous paths keep
         // their original event and notification handling.
+        #[cfg(not(test))]
         let blocking_fence=shared_clock;
+        #[cfg(test)]
+        let blocking_fence=shared_clock && DR15_BLOCKING_FENCE.get();
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
@@ -7295,6 +7298,10 @@ static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::Atomi
 static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_BLOCKING_WAITS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+std::thread_local!{
+    static DR15_BLOCKING_FENCE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
+}
 #[cfg(test)]
 static DR15_CLOCK_WATCH_STARTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]

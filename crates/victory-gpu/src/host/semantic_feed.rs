@@ -714,6 +714,12 @@ fn dr15_submission_replay_exact() {
     let mode=std::env::var("DR15_REPLAY_MODE").expect("baseline or semantic");
     assert!(mode=="baseline" || mode=="semantic");
     let semantic=mode=="semantic";
+    let blocking=match std::env::var("DR15_REPLAY_BLOCKING").as_deref(){
+        Ok("0")=>false,
+        Ok("1")|Err(_)=>true,
+        _=>panic!("invalid native fence control"),
+    };
+    super::DR15_BLOCKING_FENCE.set(blocking);
     let forced_separate=std::env::var("DR15_REPLAY_SEPARATE").ok().map(|value|{
         assert!(value=="0" || value=="1");
         value=="1"
@@ -838,7 +844,7 @@ fn dr15_submission_replay_exact() {
             "only native-only semantic submissions omit the empty watch/refresh plan");
         assert_eq!(super::DR15_EMPTY_DEFERRED_SKIPPED.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only submission must not execute empty CPU deferred preparation");
-        assert_eq!(super::DR15_BLOCKING_WAITS.swap(0,Ordering::Relaxed),u64::from(semantic),
+        assert_eq!(super::DR15_BLOCKING_WAITS.swap(0,Ordering::Relaxed),u64::from(semantic && blocking),
             "native synchronous submissions must exercise the blocking D3D12 fence");
         assert_eq!(super::DR15_SHARED_CLOCK.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only synchronous consumers must reuse their real completion fence for the clock");
@@ -912,6 +918,7 @@ fn dr15_submission_replay_exact() {
         println!("DR15_REPLAY mode={mode} scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} raw_announce_ns={} announce_calls={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12]);
     }
+    println!("DR15_FENCE_CONTROL mode={mode} blocking={} frames={frames}",u8::from(blocking));
     if semantic && forced_separate.is_none() && !timing_control{
         assert_eq!(policy_counts,[0,0,(frames*3/4) as u64],
             "strict replay must execute the synchronous direct decay policy");

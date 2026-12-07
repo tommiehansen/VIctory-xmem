@@ -228,6 +228,21 @@ jobs:
           $status = $LASTEXITCODE
           if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           exit $status
+      - name: Same native route, blocking versus explicit fence wait ABBA and BAAB
+        if: always()
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_MODE = 'semantic'
+          $blocks = @('0','1','1','0','1','0','0','1')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_BLOCKING = $blocks[$i]
+            $log = "dr15-fence-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_FENCE_CONTROL mode=semantic blocking=$($blocks[$i]) frames=256" -Quiet)) { exit 1 }
+            if (@(Select-String -Path $log -Pattern 'DR15_SAMPLE mode=semantic').Count -ne 256) { exit 1 }
+          }
+          Remove-Item Env:DR15_REPLAY_BLOCKING -ErrorAction SilentlyContinue
       - name: Separate queue timestamps and CPU fence wait (diagnostic ABBA)
         if: always()
         shell: pwsh
@@ -319,6 +334,7 @@ jobs:
           path: |
             dr15-replay-*.log
             dr15-dedup-*.log
+            dr15-fence-*.log
             dr15-timing-*.log
             dr15-replay-assessment.md
             dr15-queue-*.log

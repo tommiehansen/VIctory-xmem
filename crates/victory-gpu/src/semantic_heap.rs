@@ -258,20 +258,35 @@ impl DedupTicket {
         bytes.try_reserve_exact(self.span.len().saturating_sub(bytes.len())).ok()?;
         bytes.resize(self.span.len(),0);
         if !read(self.span.start(),&mut bytes){return None;}
-        let mut runs:Vec<(usize,usize)>=Vec::new();
-        if let Some(last)=&self.last {
-            for at in (0..bytes.len()).step_by(4096){
-                let end=(at+4096).min(bytes.len());
-                if bytes[at..end]!=last[at..end]{
-                    match runs.last_mut(){
-                        Some(run) if at-run.1<=64<<10=>run.1=end,
-                        _=>runs.push((at,end)),
-                    }
-                }
-            }
-        }else{runs.push((0,bytes.len()));}
+        let runs=if let Some(last)=&self.last {
+            dedup_changed_runs(last,&bytes)
+        }else{vec![(0,bytes.len())]};
         Some(DedupCapture{ticket:self,bytes:Arc::new(bytes),runs})
     }
+}
+
+// Compare larger contiguous blocks first. On the common mostly
+// unchanged announcement this replaces sixteen small comparisons with
+// one memcmp. Changed blocks still use exactly the reference page and
+// coalescing rules; no hashes, sampled bytes or inferred equality.
+fn dedup_changed_runs(last:&[u8],now:&[u8])->Vec<(usize,usize)>{
+    assert_eq!(last.len(),now.len());
+    let mut runs:Vec<(usize,usize)>=Vec::new();
+    if last==now{return runs;}
+    for block in (0..now.len()).step_by(64<<10){
+        let limit=(block+(64<<10)).min(now.len());
+        if last[block..limit]==now[block..limit]{continue;}
+        for at in (block..limit).step_by(4096){
+            let end=(at+4096).min(limit);
+            if now[at..end]!=last[at..end]{
+                match runs.last_mut(){
+                    Some(run) if at-run.1<=64<<10=>run.1=end,
+                    _=>runs.push((at,end)),
+                }
+            }
+        }
+    }
+    runs
 }
 
 #[derive(Default)]
@@ -901,6 +916,29 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn hierarchical_dedup_matches_reference_page_runs(){
+        let old=vec![0x31u8;(1<<20)+37];
+        for pattern in 0..64usize{
+            let mut now=old.clone();
+            for page in 0..now.len().div_ceil(4096){
+                if pattern==63 || (pattern!=0 && (page*17+pattern*23)%67<pattern){
+                    now[page*4096]=0x71;
+                }
+            }
+            let mut expected:Vec<(usize,usize)>=Vec::new();
+            for at in (0..now.len()).step_by(4096){
+                let end=(at+4096).min(now.len());
+                if old[at..end]!=now[at..end]{
+                    if let Some(run)=expected.last_mut().filter(|run|at-run.1<=64<<10){
+                        run.1=end;
+                    }else{expected.push((at,end));}
+                }
+            }
+            assert_eq!(dedup_changed_runs(&old,&now),expected,"pattern {pattern}");
+        }
     }
 
     #[test]
