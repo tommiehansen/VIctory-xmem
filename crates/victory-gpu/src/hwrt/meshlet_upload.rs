@@ -132,6 +132,17 @@ impl MeshletUpload {
         else {&self.block.as_ref().expect("packed owner").buffer}
     }
 
+    // The list always owns the resource. Only retained BLAS inputs need
+    // an independent COM reference beyond that list's execution lifetime.
+    #[inline(always)]
+    pub(super) fn keep_for_build(&self, list: &HostList, retained: Option<&mut Vec<ID3D12Resource>>) {
+        let buffer = self.buffer();
+        list.keep_hwrt_resource(buffer);
+        if let Some(kept) = retained {
+            kept.push(buffer.clone());
+        }
+    }
+
     #[inline(always)]
     pub(super) fn gpu_va(&self) -> u64 { self.gpu_va }
 
@@ -371,6 +382,71 @@ mod tests {
         unsafe { back.Unmap(0, None); }
         list.reset();
         (elapsed, blocks.len(), blocks.values().sum())
+    }
+
+    #[test]
+    #[ignore="requires WARP device; paired build ownership and exact retained readback"]
+    fn meshlet_build_ownership_exact() {
+        let h = host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        let payload: Vec<u8> = (0..768usize).map(|i| ((i*73+19)&255) as u8).collect();
+        for packed in [false,true] {
+            for retain in [false,true] {
+                let arm = |fast:bool| {
+                    let uploads = MeshletUploads::new(&h.device);
+                    let entry = upload(&h.device,&payload,&uploads,(packed,false)).unwrap();
+                    assert_eq!(entry.block.is_some(),packed);
+                    let list = h.new_list().unwrap();
+                    let l = list4(&list).unwrap();
+                    let back = h.read_back_buffer(payload.len() as u64).unwrap();
+                    let mut kept = Vec::with_capacity(if retain { 1024 } else { 0 });
+                    let start = Instant::now();
+                    for _ in 0..1024 {
+                        if fast {
+                            entry.keep_for_build(&list,if retain {Some(&mut kept)} else {None});
+                        } else {
+                            list.keep_hwrt_resource(entry.buffer());
+                            let buffer = entry.buffer().clone();
+                            if retain { kept.push(buffer); }
+                        }
+                    }
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(kept.len(),if retain {1024} else {0});
+                    let offset = entry.gpu_va()-unsafe{entry.buffer().GetGPUVirtualAddress()};
+                    list.keep(&back);
+                    unsafe{l.CopyBufferRegion(&back,0,entry.buffer(),offset,payload.len() as u64);}
+                    // Destroy all cache and cursor references before execution.
+                    drop(entry);drop(uploads);
+                    list.close();h.execute(&[&list]);list.reset();
+                    let mut ptr = std::ptr::null_mut();
+                    unsafe{back.Map(0,None,Some(&mut ptr)).unwrap();}
+                    assert_eq!(unsafe{std::slice::from_raw_parts(ptr.cast::<u8>(),payload.len())},payload.as_slice());
+                    unsafe{back.Unmap(0,None);}
+                    // The retained input must also survive the original list reset.
+                    if retain {
+                        let next = h.new_list().unwrap();
+                        let l = list4(&next).unwrap();
+                        let again = h.read_back_buffer(payload.len() as u64).unwrap();
+                        next.keep_hwrt_resource(&kept[0]);next.keep(&again);
+                        unsafe{l.CopyBufferRegion(&again,0,&kept[0],offset,payload.len() as u64);}
+                        drop(kept);
+                        next.close();h.execute(&[&next]);next.reset();
+                        let mut ptr = std::ptr::null_mut();
+                        unsafe{again.Map(0,None,Some(&mut ptr)).unwrap();}
+                        assert_eq!(unsafe{std::slice::from_raw_parts(ptr.cast::<u8>(),payload.len())},payload.as_slice());
+                        unsafe{again.Unmap(0,None);}
+                    }
+                    assert!(unsafe{h.device.GetDeviceRemovedReason()}.is_ok());
+                    ns
+                };
+                arm(false);arm(true);
+                for block in 0..32 {
+                    for fast in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("meshlet_build_owner,{packed}_{retain},{block},{fast},{}",arm(fast));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
