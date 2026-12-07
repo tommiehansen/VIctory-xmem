@@ -161,7 +161,6 @@ pub(super) struct Stats {
 pub(super) struct MeshletCache<T> {
     // One pointer per map slot, as in the original Arc<DecodedIb> table.
     map: AddressMap<Key, Entry<T>>,
-    first: Option<(Key, Entry<T>)>,
     budget: u64,
     track_at: u64,
     tracking: bool,
@@ -184,6 +183,7 @@ pub(super) struct MeshletCache<T> {
     oversized: u64,
     bypassed: u64,
     last_sweep: u64,
+    first: Option<(Key, Entry<T>)>,
 }
 
 impl<T> MeshletCache<T> {
@@ -234,11 +234,16 @@ impl<T> MeshletCache<T> {
 
     #[inline(always)]
     fn get_entry(&self,key:&Key)->Option<&Entry<T>> {
-        if let Some((stored,entry))=&self.first {
-            (stored==key).then_some(entry)
-        } else {
-            self.map.get_inline(key)
-        }
+        if let Some(entry)=self.map.get_inline(key) { return Some(entry); }
+        if self.entries==1 { return self.get_first(key); }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_first(&self,key:&Key)->Option<&Entry<T>> {
+        let (stored,entry)=self.first.as_ref()?;
+        (stored==key).then_some(entry)
     }
 
     // Only the first successful dedicated admission stays inline. Transfer it
