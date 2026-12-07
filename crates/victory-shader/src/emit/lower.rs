@@ -2178,6 +2178,7 @@ pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 thread_local! {
     pub(super) static TEST_DPP_QUAD_PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static TEST_DPP_EXEC_FIX: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static TEST_DPP_SOURCE_BIT_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Override the detected wave width for the current translation worker.
@@ -7058,10 +7059,10 @@ impl<'a> Lower<'a> {
         Some(self.s.m.cmp(c, if invert { pred::EQ } else { pred::NE }, bit, zero))
     }
 
-    // Hoist a checked quad read out of a simple native64 lane branch.
-    // Every source lane is physically present before that branch.
-    fn native64_hoisted_quad(&mut self, x: V, lanes: [u8; 4], zero: bool,
-        guard: Option<V>) -> Option<(V, Option<V>)> {
+    // Hoist only the data shuffle into an all-lane dominator; test the
+    // exact source EXEC bit directly rather than shuffling a second value.
+    fn native64_source_bit_quad(&mut self, inst: &Inst, x: V, lanes: [u8; 4],
+        zero: bool, guard: Option<V>) -> Option<(V, Option<V>)> {
         if !self.x.native.wave64 || self.s.wave_size != Some(64)
             || self.counted_dispatch || self.partial_active.is_some()
             || self.s.pixel || self.s.mesh.is_some() || guard.is_some()
@@ -7081,36 +7082,32 @@ impl<'a> Lower<'a> {
         if !self.s.m.direct_conditional_target(entry, target)
             || !self.s.m.defined_in_either(x, entry, self.s.entry)
         { return None; }
-        // Only a simple immutable mask is admitted. No loop, phi,
-        // instruction-local predicate or helper lane is reconstructed.
-        let mask = self.x.st.reach[b];
-        let (atom, lo, hi) = self.x.st.bools.node(mask)?;
-        if !matches!((lo,hi), (Bool::FALSE,Bool::TRUE) | (Bool::TRUE,Bool::FALSE)) { return None; }
-        match atom {
-            Atom::Opaque(lo,hi) if self.params.contains_key(&lo)
-                && self.params.contains_key(&hi) && !self.dead_mask_leaf(lo,hi) => {},
-            Atom::Constant(_) => {},
-            _ => return None,
-        }
-        let was = self.cur;
+        // The source is in the same quad, including native Wave64's
+        // upper half. The source bit must be proven, not inferred from
+        // an arbitrary destination predicate.
+        let c = self.cur;
+        let lane = self.lane_index();
+        let src = if lanes.iter().all(|&l| l == lanes[0]) {
+            let mask = self.s.m.i32(!3u32);
+            let base = self.s.m.bin(c, Bin::And, lane, mask);
+            let lo = self.s.m.i32(u32::from(lanes[0]));
+            self.s.m.bin(c, Bin::Or, base, lo)
+        } else {
+            let by = self.s.m.i32(u32::from(lanes[0]));
+            self.s.m.bin(c, Bin::Xor, lane, by)
+        };
+        let valid = self.scalar_source_active(inst, guard, src, 4)?;
         self.cur = entry;
-        let result = (|| {
-            let on = self.boolean(mask, entry).ok()?;
-            if zero {
-                let z = self.s.m.i32(0);
-                let masked = self.s.m.select(entry, on, x, z);
-                Some((self.quad_read(masked, lanes), None))
-            } else {
-                let read = self.quad_read(x, lanes);
-                let bit = self.s.m.cast(entry, Cast::ZExt, on, self.s.t.i32);
-                let bit = self.quad_read(bit, lanes);
-                let z = self.s.m.i32(0);
-                let valid = self.s.m.cmp(entry, pred::NE, bit, z);
-                Some((read, Some(valid)))
-            }
-        })();
-        self.cur = was;
-        result
+        let read = self.quad_read(x, lanes);
+        self.cur = c;
+        #[cfg(all(test, windows))]
+        TEST_DPP_SOURCE_BIT_HITS.set(TEST_DPP_SOURCE_BIT_HITS.get() + 1);
+        if zero {
+            let z = self.s.m.i32(0);
+            Some((self.s.m.select(c, valid, read, z), None))
+        } else {
+            Some((read, Some(valid)))
+        }
     }
 
     /// Whether host lane `src` (in `0..wave_size`) satisfies `cond`, via `waveActiveBallot`.
@@ -7852,7 +7849,7 @@ impl<'a> Lower<'a> {
                     } else {
                         [0,1,2,3].map(|i| (((i & offset) | (offset >> 5 & 3)) ^ (offset >> 10 & 3)) as u8 & 3)
                     };
-                    if let Some((read, None)) = self.native64_hoisted_quad(x, lanes, true, guard) {
+                    if let Some((read, None)) = self.native64_source_bit_quad(inst, x, lanes, true, guard) {
                         let reg = dst_reg.ok_or("a swizzle result")?;
                         self.write(inst, Reg::V(reg), read, guard);
                         return Ok(());
@@ -13605,11 +13602,11 @@ impl<'a> Lower<'a> {
         let source_checked = source_checked && TEST_DPP_EXEC_FIX.get();
         let mut direct_quad = None;
         if source_checked {
-            if inside.is_none() && masks == Some((15,15))
+            if inside.is_none() && masks.is_none()
                 && let Dpp::Row { ctrl: ctrl @ 0..=0xff, .. } = dpp
             {
                 let lanes = [0,1,2,3].map(|i| (ctrl >> (2*i) & 3) as u8);
-                if let Some(result) = self.native64_hoisted_quad(x, lanes, zero, guard) {
+                if let Some(result) = self.native64_source_bit_quad(inst, x, lanes, zero, guard) {
                     return Ok(result);
                 }
             }
