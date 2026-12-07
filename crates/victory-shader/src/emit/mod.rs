@@ -264,13 +264,23 @@ thread_local! {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked: `127` includes it). 512 enables local reuse
+///   of dimensions only in explicit 2D mip-gather expansion.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(all(test, windows))]
+    if let Some(passes) = TEST_GATHER_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_GATHER_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
