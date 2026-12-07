@@ -2696,6 +2696,18 @@ impl State {
                 }
                 continue;
             }
+            // Test-only mapped direct record window: replace only UM
+            // reach/address translation, not resource scan or binding.
+            #[cfg(test)]
+            if let Some(direct) = PR_TABLE_DIRECT.get() {
+                let offset = if PR_TABLE_LEGACY_SCAN.get() {
+                    self.pr_legacy_scan(list, c, group, table, direct, true, compute)
+                } else {
+                    self.scan::<false>(list, c, group, table, direct, true, compute).unwrap()
+                };
+                made.push((group.slot, offset));
+                continue;
+            }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
                 if let Some(copy) = self.scan_copied(list, c, group, table, compute) {
                     made.push((group.slot, copy));
@@ -2748,6 +2760,10 @@ impl State {
         let eager = eager || TEST_TABLE_EAGER.get();
         if eager {
             let offset = self.beside(list, table, group.max_dword / 8 + 1, &[])?;
+            #[cfg(test)]
+            if PR_TABLE_LEGACY_SCAN.get() {
+                return Some(self.pr_legacy_scan(list, c, group, table, offset, false, compute));
+            }
             return self.scan::<false>(list, c, group, table, offset, false, compute);
         }
         self.scan::<true>(list, c, group, table, 0, false, compute)
@@ -2937,6 +2953,188 @@ impl State {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
         Some(offset)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn pr_legacy_scan(
+        &mut self,
+        list: &HostList,
+        c: &'static crate::records::Canon,
+        group: &TableGroup,
+        table: u64,
+        direct: u32,
+        is_direct: bool,
+        compute: bool,
+    ) -> u32 {
+        use crate::records::{BUFFER, SLOT, UNCOVERED};
+        let tested = TESTED_DEPTH.get();
+        let key = (
+            table,
+            std::ptr::from_ref(group) as usize,
+            STORES.get(),
+            tested.0,
+        );
+        let mut picked: Few<u32, 16> = Few::default();
+        for index in &group.indexed {
+            let constant = self.user_value(
+                compute,
+                index.constant_slot,
+                RootType::Constants,
+                index.constant_dword,
+            );
+            let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+            if group.entry(k).is_none() {
+                picked.push(k);
+            }
+        }
+        let start_epoch = list.epoch();
+        let hit = (picked.is_empty() && (group.uavs.is_empty() || is_direct))
+            .then(|| self.scanned.get(&key).copied())
+            .flatten()
+            .filter(|&(epoch, _, _)| epoch == start_epoch);
+        if let Some((_, offset, depth)) = hit
+            && group.uavs.is_empty()
+        {
+            if depth {
+                TESTED_DEPTH.set((tested.0, true));
+            }
+            return offset;
+        }
+        let uav_only = hit.is_some();
+        if !uav_only {
+            self.counts[0] += 1;
+        }
+        let mut uncovered: Few<u32, 8> = Few::default();
+        let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
+        let uavs = uav_only.then_some(group.uavs.iter().map(|&k| (k, Some(ResourceType::Uav))));
+        let full = (!uav_only).then(|| {
+            group
+                .by_descriptor
+                .iter()
+                .map(|&(k, entry)| (k, Some(group.entries[entry].kind)))
+                .chain(picked.iter().map(|&k| (k, None)))
+        });
+        for (k, kind) in uavs.into_iter().flatten().chain(full.into_iter().flatten()) {
+            let at = table + u64::from(k) * 32;
+            let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+            if words[0] != crate::descriptor::VIEW_TAG {
+                continue;
+            }
+            if words[3] & BUFFER != 0
+                && crate::um::residency::sampling()
+                && crate::um::residency::fresh(u64::from(words[2]) << 32 | u64::from(words[1]))
+                && let Some((start, len)) = crate::records::place(at)
+            {
+                crate::um::heat(start, len);
+            }
+            if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
+                let uav_view = match kind {
+                    Some(ResourceType::Uav) => crate::descriptor::view_of(words[1], words[2]),
+                    Some(_) => None,
+                    None => crate::descriptor::view_of(words[1], words[2])
+                        .filter(|view| view_kind(view) == Some(ResourceType::Uav)),
+                };
+                if let Some(view) = uav_view {
+                    table_readable(list, ResourceType::Uav, &view, group.slot, k * 8);
+                } else if kind != Some(ResourceType::Uav)
+                    && words[3] & UNCOVERED != 0
+                    && !crate::records::reached(at)
+                {
+                    uncovered.push(k);
+                }
+                continue;
+            }
+            let slot = crate::records::resolve(c, &words);
+            if slot == 0 {
+                continue;
+            }
+            let mut looked_up = None;
+            let Some(kind) = kind.or_else(|| {
+                looked_up = crate::descriptor::view_of(words[1], words[2]);
+                looked_up.as_ref().and_then(view_kind)
+            }) else {
+                continue;
+            };
+            let record = u64::from(words[2]) << 32 | u64::from(words[1]);
+            let fresh = c.host.quick_key(slot) != record;
+            let known = self.ready.get(&record).copied();
+            if let Some((epoch, depth_tested, depth)) = known
+                && epoch == list.epoch()
+                && depth_tested == tested.0
+                && !fresh
+                && kind != ResourceType::Uav
+            {
+                #[cfg(feature = "diagnostics")]
+                if crate::gpuvm::on() {
+                    list.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).read(
+                        std::ptr::from_ref(c.host) as usize,
+                        slot,
+                        self.pipeline,
+                        at,
+                        record,
+                    );
+                }
+                read_depth |= depth;
+                continue;
+            }
+            c.touch(slot);
+            self.counts[1] += 1;
+            self.counts[if fresh {
+                2
+            } else if kind == ResourceType::Uav {
+                3
+            } else if known.is_some() {
+                4
+            } else {
+                5
+            }] += 1;
+            let view = if fresh {
+                c.host.mirror(slot, c.handle(slot), true)
+            } else {
+                looked_up.or_else(|| crate::descriptor::view_of(words[1], words[2]))
+            };
+            let Some(view) = view else {
+                continue;
+            };
+            #[cfg(feature = "diagnostics")]
+            if crate::gpuvm::on() {
+                list.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).read(
+                    std::ptr::from_ref(c.host) as usize,
+                    slot,
+                    self.pipeline,
+                    at,
+                    record,
+                );
+            }
+            TESTED_DEPTH.set((tested.0, false));
+            table_readable(list, kind, &view, group.slot, k * 8);
+            let depth = TESTED_DEPTH.get().1;
+            read_depth |= depth;
+            if words[3] & BUFFER == 0 {
+                c.host.texture_slot_tabled(slot, true);
+            } else {
+                c.host.slot_tabled(slot);
+            }
+            self.ready.insert(record, (list.epoch(), tested.0, depth));
+        }
+        TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
+        if let Some((_, offset, _)) = hit {
+            return offset;
+        }
+        let offset = if uncovered.is_empty() {
+            direct
+        } else {
+            self.beside(list, table, group.max_dword / 8 + 1, &uncovered)
+                .unwrap_or(direct)
+        };
+        if picked.is_empty()
+            && (group.uavs.is_empty()
+                || (is_direct && uncovered.is_empty() && list.epoch() == start_epoch))
+        {
+            self.scanned.insert(key, (list.epoch(), offset, read_depth));
+        }
+        offset
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
@@ -6635,6 +6833,8 @@ thread_local! {
     // Test-only mapped arena: same production copy, with no dependency on
     // WARP exposing the title's fixed unified-memory address window.
     static TEST_TABLE_ASIDE: std::cell::RefCell<Option<(usize,usize,usize,usize)>> = const { std::cell::RefCell::new(None) };
+    static PR_TABLE_DIRECT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static PR_TABLE_LEGACY_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -6836,6 +7036,139 @@ void main() {
         for pair in 0..16{
             let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
             println!("PR_LAZY_BIND case={case} pair={pair} baseline_ns={} candidate_ns={} base_copies={} candidate_copies={}",b.0,c.0,b.1,c.1);
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore="actual full bind with mapped direct record window and eager fallback"]
+fn pr_lazy_direct_fallback_paired(){
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    use crate::pipeline::host::Stage;
+    let host=crate::host::host().expect("WARP host");
+    let heap=crate::descriptor::canon_heap(1024).expect("title descriptor heap");
+    let table=heap.start;
+    let space=u64::from(victory_shader::emit::RECORDS_SPACE);
+    assert!(table.checked_sub(space).is_none_or(|at|at+32768>0xe0000000));
+    let buffer=crate::resource::test_buffer(65536);
+    assert!(!buffer.is_null());
+    let put=|slot,first|{
+        let desc=[42,1,5768,0,first,0,16,0,0,0];
+        crate::descriptor::create_srv(std::ptr::null(),buffer,&desc,heap.handle(slot).unwrap());
+    };
+    put(0,0);put(1023,16);
+    const HLSL:&str=r#"
+#define RS "RootConstants(num32BitConstants=2,b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint table; uint arena; };
+ByteAddressBuffer snapshots : register(t0);
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    uint at=table-arena;
+    output.Store4(0,snapshots.Load4(at));
+    output.Store4(16,snapshots.Load4(at+1023*32));
+}
+"#;
+    let make=|uav_control:bool|{
+        let entries=[0,1023*8].map(|offset|UsedResource{
+            kind:ResourceType::Srv,root:RootType::Table,table_offset_dwords:offset,
+            lower_bound:0,stride:8,dwords:8,user_data:0,slot:0,
+        });
+        let mut plan=TablePlan::new(&entries,&[]);
+        if uav_control {plan.groups[0].uavs.push(0);}
+        unsafe{
+            let mut code:Option<ID3DBlob>=None;
+            D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("prc"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+            let code=code.unwrap();
+            let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+            let pso=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+                ..Default::default()
+            }).unwrap();
+            HostPipeline{compute:true,mesh:false,pso,root,
+                stages:vec![Stage{shader:crate::pipeline::pr_table_snapshot_shader(entries.to_vec(),plan),
+                    user_data:Some((0,1)),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    root_uavs:Vec::new(),page_param:None}],
+                slots:0,inputs:Vec::new(),rects:false,name:"pr-lazy-table".into(),state:String::new()}
+        }
+    };
+    let p=make(false);
+    let fallback=make(true);
+    const N:usize=256;
+    const BYTES:usize=32768;
+    for case in ["direct","direct_epoch","uav"]{
+        let measure=|candidate:bool|{
+            let (arena,ptr)=host.upload_buffer((BYTES*(N+4)) as u64).unwrap();
+            let ptr=ptr as usize;
+            assert!(ptr as u64>=space);
+            let base=(ptr as u64-space) as u32;
+            let list=host.new_list().unwrap();
+            let out=host.uav_buffer((N*256) as u64).unwrap();
+            let rb=host.read_back_buffer((N*256) as u64).unwrap();
+            let mut state=State::default();
+            state.heaps=[std::ptr::from_ref(heap) as usize,0];
+            state.set_table(true,0,table);
+            let mut expected=Vec::new();
+            PR_TABLE_LEGACY_SCAN.set(!candidate);
+            PR_TABLE_DIRECT.set((case!="uav").then_some(base));
+            TEST_TABLE_EAGER.set(!candidate);
+            put(0,0);
+            if case!="uav" {
+                unsafe { std::ptr::copy_nonoverlapping(table as *const u8,ptr as *mut u8,BYTES); }
+            }
+            TEST_TABLE_ASIDE.with(|s|*s.borrow_mut()=Some((ptr,BYTES*(N+4),0,0)));
+            unsafe{list.list.ResourceBarrier(&[crate::host::transition(&out,
+                D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);}
+            let mut elapsed=0u128;
+            for i in 0..N{
+                if i==0 || case=="direct_epoch" && i%16==0 { list.changed_something(); }
+                let started=std::time::Instant::now();
+                assert!(state.bind(&list,if case=="uav"{&fallback}else{&p},true));
+                elapsed+=started.elapsed().as_nanos();
+                unsafe{
+                    let mut words=[0u32;8];
+                    std::ptr::copy_nonoverlapping(table as *const u32,words.as_mut_ptr(),4);
+                    std::ptr::copy_nonoverlapping((table as *const u32).add(1023*8),words.as_mut_ptr().add(4),4);
+                    expected.push(words);
+                    list.list.SetComputeRoot32BitConstant(0,base,1);
+                    list.list.SetComputeRootShaderResourceView(1,arena.GetGPUVirtualAddress());
+                    list.list.SetComputeRootUnorderedAccessView(2,out.GetGPUVirtualAddress()+(i*256) as u64);
+                    list.list.Dispatch(1,1,1);
+                }
+            }
+            let (_,_,used,copies)=TEST_TABLE_ASIDE.with(|s|s.borrow_mut().take().unwrap());
+            TEST_TABLE_EAGER.set(false);
+            PR_TABLE_DIRECT.set(None);
+            PR_TABLE_LEGACY_SCAN.set(false);
+            assert_eq!(used,copies*BYTES);
+            assert_eq!(copies,if case=="uav"{N}else{0});
+            unsafe{
+                list.list.ResourceBarrier(&[crate::host::transition(&out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&rb,0,&out,0,(N*256) as u64);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut data=std::ptr::null_mut();
+            unsafe{
+                rb.Map(0,None,Some(&mut data)).unwrap();
+                for (i,w) in expected.iter().enumerate(){
+                    assert_eq!(std::slice::from_raw_parts(data.cast::<u32>().add(i*64),8),w,"case {case}, dispatch {i}");
+                }
+                rb.Unmap(0,None);
+            }
+            (elapsed,copies)
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..24{
+            let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+            println!("PR_LAZY_DIRECT case={case} pair={pair} baseline_ns={} candidate_ns={} base_copies={} candidate_copies={}",b.0,c.0,b.1,c.1);
         }
     }
 }
