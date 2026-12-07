@@ -11363,22 +11363,34 @@ mod tests {
         for a in &variants {for b in &variants {
             assert_eq!(title_geometry(a)==title_geometry(b),title_key(a)==title_key(b));
         }}
+        struct LegacyMade { base_flags: i32, layout: Vec<OwnedGeometry> }
+        fn legacy_refits(made: &LegacyMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
+            made.base_flags & FLAG_ALLOW_UPDATE != 0
+                && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
+                && made.layout.as_slice().len() == geometries.len()
+                && made.layout.as_slice().iter().zip(geometries).all(|(key,geometry)| *key == title_geometry(geometry))
+        }
         for n in [1,8,64,256] {
-            for scenario in ["triangles","mixed","mismatch"] {
+            for scenario in ["triangles","mixed","mismatch_first","mismatch_last","flags","length"] {
                 let input:Vec<_>=(0..n).map(|i|if scenario=="triangles" {base.clone()} else {variants[i%variants.len()].clone()}).collect();
                 let mut other=input.clone();
-                if scenario=="mismatch" {other[n-1]=OwnedGeometry::Null;if title_geometry(&input[n-1])==OwnedGeometry::Null {other[n-1]=base.clone();}}
-                let old:Vec<_>=input.iter().map(title_geometry).collect();
+                if scenario.starts_with("mismatch") {
+                    let i=if scenario=="mismatch_first" {0} else {n-1};
+                    other[i]=if title_geometry(&input[i])==OwnedGeometry::Null {base.clone()} else {OwnedGeometry::Null};
+                }
+                if scenario=="length" {other.pop();}
+                let flags=if scenario=="flags" {0} else {FLAG_ALLOW_UPDATE};
+                let old=LegacyMade {base_flags:FLAG_ALLOW_UPDATE,layout:input.iter().map(title_geometry).collect()};
                 let new=TapMade::for_build(FLAG_ALLOW_UPDATE,&input);
-                let old_match=|g:&[OwnedGeometry]|old.len()==g.len()&&old.iter().zip(g).all(|(k,g)|*k==title_geometry(g));
-                assert_eq!(old_match(&other),refits(&new,FLAG_ALLOW_UPDATE,&other));
-                for block in 0..8 {
+                assert_eq!(legacy_refits(&old,flags,&other),refits(&new,flags,&other));
+                for block in 0..16 {
                     for compact in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
                         let start=Instant::now();
-                        for _ in 0..4096 {
+                        for _ in 0..16384 {
                             let g=black_box(&other);
-                            if compact {black_box(refits(black_box(&new),FLAG_ALLOW_UPDATE,g));}
-                            else {black_box(old_match(g));}
+                            let flags=black_box(flags);
+                            if compact {black_box(refits(black_box(&new),flags,g));}
+                            else {black_box(legacy_refits(black_box(&old),flags,g));}
                         }
                         println!("compact_title_match,{scenario}-{n},{block},{compact},{}",start.elapsed().as_nanos());
                     }
