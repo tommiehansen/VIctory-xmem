@@ -2048,6 +2048,24 @@ impl State {
         }
     }
 
+    // The canonical view heap is owned by the process-lifetime Canon.
+    // In the view-only native clear path it needs no per-list COM owner,
+    // title-heap reclassification or temporary heap vector.
+    fn bind_fill_heaps(&mut self, list: &HostList) {
+        let canon = crate::records::canon();
+        if self.heaps[1] != 0 {
+            self.bind_heaps(list, canon);
+            return;
+        }
+        if self.host_heaps != self.heaps {
+            // SAFETY: the canonical Heap is leaked by canon_heap(), and
+            // its HostHeap's OnceLock remains owned for the process lifetime.
+            unsafe { list.list.SetDescriptorHeaps(&[Some(canon.host.heap.clone())]); }
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -4608,7 +4626,7 @@ impl State {
         let dst=*dst;
         list.native_fill_in_place(dst,u64::from(groups)*64*4,value,||{
             if early{
-                self.bind_heaps(list,crate::records::canon());
+                self.bind_fill_heaps(list);
                 TESTED_DEPTH.set((0,false));
                 STORES.set(true);
                 WRITE_PAGES.set(false);
@@ -6760,6 +6778,41 @@ fn dr43_native_fill_guest_paired(){
     }
     crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
     assert!(failures.is_empty(),"positive medians: {failures:?}");
+}
+
+#[test]
+fn dr36_native_fill_guest_activation_same_list() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_fill_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let dst=crate::shadow::dr36_placed_fixture(65536+512);
+    let words=(65536+512)/4;
+    unsafe {std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),words).fill(0x5a5a5a5a);}
+    let list=host.new_list().unwrap();
+    let mut state=State::default();
+    state.set_pipeline(p);
+    state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+    let before=DR36_NATIVE_ACTIVATIONS.get();
+    for (groups,offset,value) in [(256u32,128u64,1u32),(1,65536+128,2),(256,128,3)] {
+        state.set_view(true,0,dst.address+offset);
+        state.set_constants(true,1,&[value],0);
+        state.dispatch_now(&list,groups,1,1,0);
+    }
+    assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,2);
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),words);
+        assert!(out[..32].iter().all(|&x|x==0x5a5a5a5a));
+        assert!(out[32..16416].iter().all(|&x|x==3));
+        assert!(out[16416..16480].iter().all(|&x|x==2));
+        assert!(out[16480..].iter().all(|&x|x==0x5a5a5a5a));
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    list.reset();
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+    println!("DR58_FILL_SAME_LIST exact native/fallback/native");
 }
 
 #[test]
