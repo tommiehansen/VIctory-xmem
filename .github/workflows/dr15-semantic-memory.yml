@@ -99,6 +99,7 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_cpu_copy_boundary_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-cpu-copy-boundary.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-cpu-copy-boundary.log -Pattern 'DR15_NATIVE_CPU_COPY_BOUNDARY_EXACT bytes=512' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-cpu-copy-boundary.log -Pattern 'DR15_NATIVE_CPU_COPY_LIFETIME_EXACT republished=4096 replaced=4096' -Quiet)) { exit 1 }
       - name: Native padded CBV exact WARP
         shell: pwsh
         env:
