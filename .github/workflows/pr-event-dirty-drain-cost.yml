@@ -1,7 +1,7 @@
 name: PR event dirty shadow regression repair
 on:
   push:
-    branches: ['prc/event-dirty-adaptive-scan-20261207']
+    branches: ['prc/event-dirty-inplace-ranges-20261207']
 permissions:
   contents: read
 jobs:
@@ -17,6 +17,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib inplace_dirty_ranges_match_original -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib event_dirty_exact_concurrent_generations -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib adaptive_dense_transition_preserves_pending_generations -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib adaptive_probe_synchronizes_old_scan_publisher -- --nocapture --test-threads=1
