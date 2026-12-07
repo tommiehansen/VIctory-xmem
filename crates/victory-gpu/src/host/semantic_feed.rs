@@ -702,6 +702,8 @@ fn dr15_submission_replay_exact() {
             "only native-only semantic submissions omit the empty watch/refresh plan");
         assert_eq!(super::DR15_EMPTY_DEFERRED_SKIPPED.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only submission must not execute empty CPU deferred preparation");
+        assert_eq!(super::DR15_SHARED_CLOCK.swap(0,Ordering::Relaxed),u64::from(semantic),
+            "native-only synchronous consumers must reuse their real completion fence for the clock");
         let prep_us=super::SUBMISSION_US[0].swap(0,Ordering::Relaxed);
         let gpu_interval_us=super::SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));

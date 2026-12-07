@@ -4196,13 +4196,21 @@ impl Host {
     /// Lists of ours just went to the queue: the clock's signal goes
     /// behind them, and an idle stretch of the card, if one was under way,
     /// ends here ([`CARD_CLOCK_US`]).
-    fn card_sent(&self) {
+    fn card_sent(&self, consumer_fence:Option<u64>) {
         let Some(clock) = self.card_clock() else {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
-        {
+        if let Some(value)=consumer_fence {
+            // The synchronous consumer already signalled this fence after
+            // all body/prelude work. The existing clock watcher accepts
+            // an external fence; do not emit a second GPU queue packet.
+            state.2=Some((self.fence.clone(),value));
+            #[cfg(test)]
+            DR15_SHARED_CLOCK.fetch_add(1,Ordering::Relaxed);
+        }else{
+            state.2=None;
             let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         }
         if let Some((since, worked_then)) = state.1.take() {
@@ -5115,7 +5123,7 @@ impl Host {
             spans::sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
+            self.card_sent(None);
             preludes_sent(pooled, *submitted, unsafe {
                 self.fence.GetCompletedValue()
             });
@@ -5165,15 +5173,16 @@ impl Host {
             self.queue.ExecuteCommandLists(&lists);
             #[cfg(all(test,feature="diagnostics"))]
             if let Some(start)=queue_start {stamps::replay_queue(start.elapsed().as_nanos() as u64,false);}
-            self.card_sent();
+            let shared_clock=skip_empty_prep && (semantic || piece_uses);
+            if !shared_clock {self.card_sent(None);}
             #[cfg(all(test,feature="diagnostics"))]
             let signal_start=stamps::replay_on().then(std::time::Instant::now);
-            let waited = self
-                .queue
-                .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            let signalled=self.queue.Signal(&self.fence,*submitted);
+            let clock_value=signalled.as_ref().ok().map(|_|*submitted);
+            let waited=signalled.and_then(|()|self.fence.SetEventOnCompletion(*submitted,self.event));
             #[cfg(all(test,feature="diagnostics"))]
             if let Some(start)=signal_start {stamps::replay_signal(start.elapsed().as_nanos() as u64);}
+            if shared_clock {self.card_sent(clock_value);}
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -7213,6 +7222,8 @@ fn dr15_small_event_queue_cutoff(){
 static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)}; }
 #[cfg(test)]
