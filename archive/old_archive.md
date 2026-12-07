@@ -25,3 +25,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXIX prior register](2026-12-07/PHASES-8-10-0e6d17b2.md) — byte-identical blob `0e6d17b28e8b6fc2efb65f5a8d96d0e6b854fbd3`, pin `e4ff249502ae389b558f2ee986c697c42365b06e`; full previous A/A controls, targeted preparation timings, qualification and negative evidence.
 
 - [HWRT Stack complete pre-handoff register](2026-12-07/HWRT-ISSUE-658-27370320.md) — byte-identical blob `27370320d49e3b0bc43a0e6782d5de17b03db4b4`; all prior experiments, source pins, physical evidence and negative gates.
+
+- [DR XXX prior register](2026-12-07/PHASES-8-10-df909889.md) — byte-identical blob `df90988944cd41b7f14a4b38bd0a11b88805b75e`, pin `d5f67a7d4f69ae5dd930f90d4eaf8eec99e64274`; earlier A/A, handoff and regression evidence.
