@@ -1,7 +1,7 @@
-name: Dev2 A5 packed-index final AMD ISA (compile only)
+name: Dev2 DR19 final AMD ISA (compile only)
 on:
   push:
-    branches: ['dev2/audit-a5-packed-index-aco-20261207']
+    branches: ['dev2/dr19-final-aco-20261207']
   workflow_dispatch:
 permissions:
   contents: read
