@@ -1,0 +1,68 @@
+name: PR DR23 combined CBV SRV qualification
+on:
+  push:
+    branches: ['pr/dr23-cbv-srv-integration-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  exact:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - test: dr22_vector_cbv
+            ref: 0d6b8a6e4de599ccf8f6163dbebd5a8c631b0f3f
+            count: 20
+            exact: DR22_VECTOR_CBV_EXACT count=1386
+          - test: dr23_raw_rows
+            ref: 4749aa53e5dafb12262121daa4fc5e123ec037a6
+            count: 14
+            exact: DR23_RAW_ROWS_EXACT count=1176
+          - test: dr23_canonical_cbv
+            ref: e7d0603f574ddfe0bcdef65b4d63813d3b1d1dda
+            count: 14
+            exact: DR23_CANONICAL_CBV_EXACT count=1440
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: combined
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: isolated
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        env:
+          COUNT: ${{ matrix.count }}
+          EXACT: ${{ matrix.exact }}
+          CASE: ${{ matrix.test }}
+        run: |
+          set -euo pipefail
+          for arm in combined isolated; do
+            (
+              cd "$arm"
+              export VICTORY_DPP_EXPORT="$(pwd -W)/abi"
+              cargo test --locked -p victory-shader --lib "${CASE}_exact" -- --ignored --nocapture --test-threads=1 | tee exact.log
+              grep -F "$EXACT" exact.log
+              cargo test --locked -p victory-shader --lib "${CASE}_export" -- --ignored --nocapture --test-threads=1
+              test "$(find abi -name '*.dxil' | wc -l)" = "$COUNT"
+              test "$(find abi -name '*.words' | wc -l)" = "$COUNT"
+            )
+          done
+          diff -r combined/abi isolated/abi
+          echo "COMBINED_DXIL_IDENTICAL $CASE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: combined-${{ matrix.test }}
+          path: |
+            combined/abi/
+            isolated/abi/
