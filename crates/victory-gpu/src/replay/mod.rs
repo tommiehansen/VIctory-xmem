@@ -7,6 +7,7 @@
 //! are in, `edit` the experiments, `gpu` helpers.
 
 mod edit;
+mod multidraw_census;
 mod gpu;
 mod hook;
 pub mod play;
