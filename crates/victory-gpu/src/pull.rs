@@ -419,6 +419,11 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
 /// contiguous source span. They were admitted in a single submission batch.
 /// Scatter each completed readback piece directly into those destinations.
 pub(crate) fn read_fills(fills: &[(usize, usize, usize)]) -> bool {
+    read_fills_resolved(fills, |src,len,consume|read_with(src,len,consume))
+}
+
+fn read_fills_resolved(fills:&[(usize,usize,usize)],
+    read:impl FnOnce(usize,usize,&mut dyn FnMut(usize,*const u8,usize))->bool)->bool {
     let Some(&(_, src, _)) = fills.first() else { return false; };
     let mut end = src;
     for &(_, from, len) in fills {
@@ -427,7 +432,7 @@ pub(crate) fn read_fills(fills: &[(usize, usize, usize)]) -> bool {
         end = next;
     }
     let (mut index, mut offset) = (0, 0);
-    read_with(src, end - src, |_, data, n| {
+    read(src, end - src, &mut |_, data, n| {
         scatter_fill_piece(fills, &mut index, &mut offset, data, n);
     })
 }
@@ -505,12 +510,17 @@ fn pieces(
     len: usize,
     consume: &mut impl FnMut(usize, *const u8, usize),
 ) -> Result<(), bool> {
-    let mut at = 0;
-    while at < len {
-        let ((mirror, offset), n) = next_copy(len - at, reader.capacity, |n| {
-            crate::um::mirror_at((src + at) as u64, n as u64)
-        })
-        .ok_or(false)?;
+    pieces_resolved(reader,queue,src,len,consume,|address,n|crate::um::mirror_at(address as u64,n as u64))
+}
+
+fn pieces_resolved(
+    reader:&Reader,queue:&Queue,src:usize,len:usize,
+    consume:&mut dyn FnMut(usize,*const u8,usize),
+    mut resolve:impl FnMut(usize,usize)->Option<(ID3D12Resource,u64)>,
+)->Result<(),bool>{
+    let mut at=0;
+    while at<len {
+        let ((mirror,offset),n)=next_copy(len-at,reader.capacity,|n|resolve(src+at,n)).ok_or(false)?;
         if let Err(late) = reader.copy(queue, &mirror, offset, n) {
             if late {
                 // The queue may still read this resource. The reader and
@@ -691,5 +701,61 @@ mod tests {
             );
         }
         assert!(!read(at, std::ptr::null_mut(), LEAST - 1));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore="real D3D12 copy queue and resolved mirror seam"]
+fn pr_card_fill_resolved_copy_queue_paired() {
+    let host=crate::host::host().expect("D3D12 host");
+    let queue=queue(&host.device).expect("copy queue");
+    let reader=Reader::new(host).expect("reader");
+    let n=LEAST;
+    let size=64*n;
+    let pattern:Vec<u8>=(0..size).map(|i|(i.wrapping_mul(17)^(i>>8)) as u8).collect();
+    let (upload,ptr)=host.upload_buffer(size as u64).unwrap();
+    unsafe{std::ptr::copy_nonoverlapping(pattern.as_ptr(),ptr,size);}
+    let mirror=host.uav_buffer(size as u64).unwrap();
+    let seed=host.new_list().unwrap();
+    unsafe{
+        seed.list.ResourceBarrier(&[crate::host::transition(&mirror,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
+        seed.list.CopyBufferRegion(&mirror,0,&upload,0,size as u64);
+        seed.list.ResourceBarrier(&[crate::host::transition(&mirror,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON)]);
+    }
+    seed.close();
+    host.execute(&[&seed]);
+    let read=|src:usize,len:usize,consume:&mut dyn FnMut(usize,*const u8,usize)|{
+        pieces_resolved(&reader,queue,src,len,consume,|address,bytes|
+            address.checked_add(bytes).filter(|&end|end<=size).map(|_|(mirror.clone(),address as u64))
+        ).expect("actual copy/fence");
+        true
+    };
+    for (count,stride) in [(1usize,1usize),(4,1),(32,1),(4,2),(32,2)] {
+        let measure=|candidate:bool| {
+            let mut out:Vec<Vec<u8>>=(0..count).map(|_|vec![0xcd;n]).collect();
+            let fills:Vec<_>=out.iter_mut().enumerate().map(|(i,d)|(d.as_mut_ptr() as usize,i*n*stride,n)).collect();
+            let single=|dst,src,len|{
+                assert!(read(src,len,&mut |at,data,bytes| unsafe{
+                    std::ptr::copy_nonoverlapping(data,(dst as *mut u8).add(at),bytes);
+                }));
+            };
+            let before=*queue.sent.lock().unwrap();
+            let start=std::time::Instant::now();
+            if candidate {
+                crate::host::copy_fill_runs(&fills,|_,_|true,
+                    |run|read_fills_resolved(run,&read),single);
+            } else {for &(d,s,len) in &fills {single(d,s,len);}}
+            let elapsed=start.elapsed().as_nanos();
+            let copies=*queue.sent.lock().unwrap()-before;
+            assert_eq!(copies,if candidate&&stride==1{1}else{count as u64});
+            for (i,d) in out.iter().enumerate(){assert_eq!(d.as_slice(),&pattern[i*n*stride..i*n*stride+n]);}
+            (elapsed,copies)
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..16 {
+            let (base,cand)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+            println!("PR_CARD_FILL_RESOLVED count={count} stride={stride} pair={pair} baseline_ns={} candidate_ns={} base_copies={} candidate_copies={}",base.0,cand.0,base.1,cand.1);
+        }
     }
 }
