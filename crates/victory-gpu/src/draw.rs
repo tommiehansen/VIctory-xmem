@@ -5224,12 +5224,12 @@ impl State {
             && !list.has_plane_late();
         if early {
             self.heap_textures_once(list,crate::records::canon());
-            if self.try_native_copy_with(list,x,||{
+            if self.try_native_copy_with(list,x,|state|{
                 TESTED_DEPTH.set((0,false));
                 STORES.set(true);
                 WRITE_PAGES.set(false);
                 list.twins_written();
-                self.flush_builder_barrier(list,false);
+                state.flush_builder_barrier(list,false);
             }){
                 #[cfg(test)]
                 {
@@ -5323,7 +5323,7 @@ impl State {
         self.tiled(list, p, true, false, None);
         let builder = crate::pipeline::is_builder(self.pipeline as This);
         self.flush_builder_barrier(list, builder);
-        let native_copy=eligible && !early && self.try_native_copy_with(list,x,||{});
+        let native_copy=eligible && !early && self.try_native_copy_with(list,x,|_|{});
         #[cfg(test)]
         if native_copy {DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);}
         if native_copy {
@@ -5365,11 +5365,12 @@ impl State {
         *ON.get_or_init(||std::env::var_os("VICTORY_NATIVE_SEMANTIC_COPY").is_some_and(|v|v=="1"))
     }
 
-    fn try_native_copy_with(&self,list:&HostList,groups:u32,before:impl FnOnce())->bool{
+    fn try_native_copy_with(&mut self,list:&HostList,groups:u32,before:impl FnOnce(&mut Self))->bool{
         let roots = self.roots_ref(true);
         let (Some(Root::View(src)), Some(Root::View(dst))) = (roots.first(), roots.get(1)) else { return false; };
         let len = u64::from(groups) * 64 * 4;
-        list.native_copy_in_place(*dst,*src,len,before)
+        let (dst, src) = (*dst, *src);
+        list.native_copy_in_place(dst,src,len,||before(self))
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
