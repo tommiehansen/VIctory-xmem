@@ -11,7 +11,7 @@ const THREADS: u32 = 4;
 const OLD: u32 = 42;
 const BASE: u32 = 0x1234_0000;
 
-fn native(fi: bool, bc: bool, swizzle: bool) -> NativeProgram {
+fn native(fi: bool, branched: bool) -> NativeProgram {
     let mov = |dst: u32, src: u32| 0x7E00_0200 | dst << 17 | src;
     let smov = |dst: u32, src: u32| 0xBE80_0300 | dst << 16 | src;
     let mut words = vec![
@@ -23,15 +23,14 @@ fn native(fi: bool, bc: bool, swizzle: bool) -> NativeProgram {
         mov(6, 128 + OLD),
         smov(126, 2),
     ];
-    // quad permutation [1,0,3,2], all rows and banks
-    if swizzle {
-        words.extend([0x36 << 26 | 0x35 << 18 | 0x80B1, 6 << 24 | 5]);
-    } else {
-        words.extend([
-            0x7E00_0000 | 6 << 17 | 1 << 9 | 0xFA,
-            0xFF00_0000 | u32::from(bc) << 19 | u32::from(fi) << 18 | 0xB1 << 8 | 5,
-        ]);
-    }
+    if branched { words.push(0xBF88_0002); }
+    // DPP8 permutation stays inside each four-lane subgroup of the octet.
+    let sel = [1u32,0,3,2,5,4,7,6].into_iter().enumerate()
+        .fold(0u32, |bits,(i,p)| bits | (p << (3*i)));
+    words.extend([
+        0x7E00_0000 | 6 << 17 | 1 << 9 | if fi { 0xEA } else { 0xE9 },
+        (sel << 8) | 5,
+    ]);
     words.extend([
         smov(126, 193),
         0x38 << 26 | 0x1C << 18 | 1 << 12,
@@ -125,7 +124,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
 // Remove only the test container's WaveSize metadata, not the lowering proof.
 #[test]
 #[ignore = "actual WARP quad EXEC baseline reproducer"]
-fn dr19_dpp_quad_exec_baseline() {
+fn dr19_dpp8_quad_exec_baseline() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new(true).expect("WARP");
     let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -137,9 +136,9 @@ fn dr19_dpp_quad_exec_baseline() {
     }
     assert!(options.WaveOps.as_bool() && options.WaveLaneCountMin >= 4);
     let mut mismatches = 0;
-    for (fi, bc, swizzle) in [(false,false,false),(false,true,false),(true,false,false),(true,true,false),(false,true,true)] {
+    for (fi,branched) in [(false,false),(true,false),(false,true)] {
         let old = lower::TEST_DPP_QUAD_PORTABLE.replace(true);
-        let shader = lowered(&native(fi,bc,swizzle),32);
+        let shader = lowered(&native(fi,branched),32);
         lower::TEST_DPP_QUAD_PORTABLE.set(old);
         let shader = shader.expect("lower quad");
         let (root,pso) = host.compute_pipeline(&shader).expect("quad pipeline");
@@ -157,20 +156,19 @@ fn dr19_dpp_quad_exec_baseline() {
                 let src = t ^ 1;
                 if mask >> t & 1 == 0 { OLD }
                 else if fi || mask >> src & 1 != 0 { BASE + src }
-                else if bc || swizzle { 0 }
-                else { OLD }
+                else { 0 }
             }).collect();
             // The nondivergent full-EXEC and no-write controls must work
             // before a divergent mismatch can count as a baseline failure.
             if mask == u32::MAX || mask == 0 {
-                assert_eq!(out,vec![want],"quad control fi={fi} bc={bc} swizzle={swizzle} mask={mask:x}");
+                assert_eq!(out,vec![want],"quad control fi={fi} branched={branched} mask={mask:x}");
             } else if out != vec![want.clone()] {
                 mismatches += 1;
-                println!("DR19_DPP_EXEC_MISMATCH fi={fi} bc={bc} swizzle={swizzle} mask={mask:x} actual={out:?} expected={want:?}");
+                println!("DR19_DPP8_EXEC_MISMATCH fi={fi} branched={branched} mask={mask:x} actual={out:?} expected={want:?}");
             } else {
-                println!("DR19_DPP_EXEC_EXACT fi={fi} bc={bc} swizzle={swizzle} mask={mask:x}");
+                println!("DR19_DPP8_EXEC_EXACT fi={fi} branched={branched} mask={mask:x}");
             }
         }
     }
-    assert_eq!(mismatches,0,"divergent EXEC discrepancies");
+    assert_eq!(mismatches,0,"divergent DPP8 EXEC discrepancies");
 }
