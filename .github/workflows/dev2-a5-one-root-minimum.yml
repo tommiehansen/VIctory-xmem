@@ -1,7 +1,7 @@
-name: Dev2 A5 borrowed single-probe descriptor cache
+name: Dev2 A5 bounded sentinel address
 on:
   push:
-    branches: ['dev2/audit-a5-borrowed-entry-20261207']
+    branches: ['dev2/audit-a5-bounded-sentinel-20261207']
 permissions:
   contents: read
 jobs:
