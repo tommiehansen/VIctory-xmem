@@ -617,6 +617,73 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn sixty_site_transaction_rolls_back_late_failure_and_commits_all_kinds(){
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualProtect,VirtualFree,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE,PAGE_EXECUTE_READ};
+        static ORIGINALS:[AtomicUsize;60]=[const{AtomicUsize::new(0)};60];
+        extern "system" fn replacement()->u64{73}
+        const STRIDE:usize=64;
+        const CALLEE:usize=4032;
+        let code=[0xb8,7,0,0,0,0xc3];
+        let base=unsafe{VirtualAlloc(std::ptr::null(),PAGE,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)} as usize;
+        assert_ne!(base,0);
+        let mut image=vec![0x90u8;PAGE];
+        for i in 0..60{
+            let at=i*STRIDE;
+            if i%4==3{
+                image[at..at+4].copy_from_slice(&[0x48,0x83,0xec,0x28]);
+                image[at+4..at+9].copy_from_slice(&call_entry(base+at+4,base+CALLEE).unwrap());
+                image[at+9..at+14].copy_from_slice(&[0x48,0x83,0xc4,0x28,0xc3]);
+            }else{
+                image[at..at+code.len()].copy_from_slice(&code);
+            }
+        }
+        image[CALLEE..CALLEE+code.len()].copy_from_slice(&code);
+        unsafe{
+            std::ptr::copy_nonoverlapping(image.as_ptr(),base as *mut u8,PAGE);
+            let mut old=0;
+            assert_ne!(VirtualProtect(base as *const _,PAGE,PAGE_EXECUTE_READ,&mut old),0);
+        }
+        let place=|tx:&mut Transaction,i:usize|{
+            let at=i*STRIDE;
+            let hook=replacement as *const () as usize;
+            unsafe{
+                match i%4{
+                    0=>tx.place(base,PAGE,&Site{at,len:5,hash:leak_hash(&image[at..at+5]),rip_relative:&[]},hook,&ORIGINALS[i]),
+                    1=>tx.patch(base,PAGE,&Patch{at:at+1,len:4,hash:leak_hash(&image[at+1..at+5]),new:&[9,0,0,0]}),
+                    2=>tx.leaf(base,PAGE,&Leaf{at,len:30,hash:leak_hash(&image[at..at+30])},hook,&ORIGINALS[i]),
+                    _=>tx.call(base,PAGE,&Site{at:at+4,len:5,hash:leak_hash(&image[at+4..at+9]),rip_relative:&[]},hook,&ORIGINALS[i]),
+                }
+            }
+        };
+        let check=|committed:bool|{
+            for i in 0..60{
+                let f:extern "system" fn()->u64=unsafe{std::mem::transmute(base+i*STRIDE)};
+                let expected=if !committed{7}else if i%4==1{9}else{73};
+                assert_eq!(f(),expected,"site {i}");
+                assert_eq!(ORIGINALS[i].load(Ordering::Acquire)!=0,committed && i%4!=1,"original {i}");
+            }
+        };
+        check(false);
+        {
+            let mut tx=Transaction::new(60);
+            for i in 0..59{place(&mut tx,i).unwrap();}
+            // Reject the final site after every preceding operation has
+            // published executable bytes and its original pointer.
+            let bad=Site{at:59*STRIDE+4,len:5,hash:leak_hash(&[0u8;5]),rip_relative:&[]};
+            assert_eq!(unsafe{tx.call(base,PAGE,&bad,replacement as *const () as usize,&ORIGINALS[59])},Err(Error::Differs));
+        }
+        assert_eq!(unsafe{std::slice::from_raw_parts(base as *const u8,PAGE)},image.as_slice());
+        check(false);
+        let mut tx=Transaction::new(60);
+        for i in 0..60{place(&mut tx,i).unwrap();}
+        tx.commit();
+        check(true);
+        assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
+    }
+
     #[test]
     fn a_site_is_whole_instructions_of_five_to_nineteen_bytes_with_its_displacements_inside() {
         let hash = leak_hash(b"x");
