@@ -484,6 +484,35 @@ mod tests {
 
     #[test]
     #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_cold_cache_warp_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for (scenario,size,count) in [
+            ("single_small",768usize,1usize),
+            ("single_medium",65536,1),
+            ("pair_medium",65536,2),
+            ("series_medium",98304,16),
+            ("series_large",262144,16),
+        ] {
+            let payloads:Vec<Vec<u8>>=(0..count).map(|id|(0..size).map(|j|((id*71+j*31)&255) as u8).collect()).collect();
+            let ops:Vec<_>=(0..count).map(CacheStep::Read).collect();
+            actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,false,false);
+            actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,true,false);
+            for b in 0..16 {
+                for packed in if b%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let r=actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,packed,false);
+                    assert_eq!(r.1,count as u64);
+                    assert_eq!(r.2,count as u64*(size as u64).next_multiple_of(BLOCK));
+                    assert_eq!(r.3,count as u64);
+                    println!("cold_cache,{scenario},{b},{packed},{},{},{},{}",r.0,r.1,r.2,r.3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_revisit_warp_exact() {
         assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
         let h=host().expect("software D3D12 host");
