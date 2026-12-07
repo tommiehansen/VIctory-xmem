@@ -156,13 +156,20 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
-                let made = super::prepared::restoring(&self.key, || {
-                    if self.coverage_mode {
-                        self.coverage_pipeline()
+                let made = if self.coverage_mode {
+                    // A prepared-cache directory is optional for coverage.
+                    // Without one, use the normal driver pipeline path.
+                    // Do not turn a cache configuration into a draw refusal.
+                    if super::library::folder().is_some() {
+                        super::prepared::restoring(&self.key, || self.coverage_pipeline())
                     } else {
-                        HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                        self.coverage_pipeline()
                     }
-                });
+                } else {
+                    super::prepared::restoring(&self.key, || {
+                        HostPipeline::new(&self.shaders,self.graphics.as_deref())
+                    })
+                };
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
