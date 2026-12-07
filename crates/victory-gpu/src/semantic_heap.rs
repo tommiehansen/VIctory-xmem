@@ -313,7 +313,8 @@ impl DedupTicket {
             if let Some((bytes,runs))=compact_native_delta(self.span.start(),last,spare){
                 let sparse=runs.is_empty() || (bytes.len()<self.span.len()/2 && Arc::strong_count(last)<=2);
                 if sparse{return Some(DedupCapture{ticket:self,bytes,runs,sparse:true,compact:true});}
-                let full=expand_compact_snapshot(&bytes,last,&runs)?;
+                let full=if runs.as_slice()==[(0,last.len())] && bytes.len()==last.len(){bytes}
+                    else{expand_compact_snapshot(&bytes,last,&runs)?};
                 return Some(DedupCapture{ticket:self,bytes:full,runs,sparse:false,compact:false});
             }
             // Failed native comparison: overwrite with the existing exact
@@ -359,7 +360,7 @@ impl DedupTicket {
 }
 
 #[cfg(any(windows,test))]
-fn append_compact_page(bytes:&mut Vec<u8>,runs:&mut Vec<(usize,usize)>,last:&[u8],at:usize,page:&[u8])->Option<()>{
+fn append_compact_run(bytes:&mut Vec<u8>,runs:&mut Vec<(usize,usize)>,last:&[u8],at:usize,page:&[u8])->Option<()>{
     let end=at.checked_add(page.len())?;
     if end>last.len(){return None;}
     let gap=runs.last().and_then(|r|at.checked_sub(r.1)).filter(|&n|n<=64<<10);
@@ -389,9 +390,11 @@ fn compact_native_delta(src:usize,last:&[u8],mut bytes:Vec<u8>)->Option<(Vec<u8>
     crate::safecopy::visit_event_sparse(&mut group,src,last,|at,mut bits,group|{
         while bits!=0{
             let page=bits.trailing_zeros() as usize;
-            bits&=bits-1;
+            let count=(bits>>page).trailing_ones() as usize;
+            bits&=!((((1u32<<count)-1)<<page) as u16);
             let from=page*4096;
-            append_compact_page(&mut bytes,&mut runs,last,at+from,&group[from..from+4096])?;
+            let to=from+count*4096;
+            append_compact_run(&mut bytes,&mut runs,last,at+from,&group[from..to])?;
         }
         Some(())
     })?;
@@ -1393,7 +1396,7 @@ mod tests {
         for page in [15usize,17,34,52,200]{
             let at=page*4096;
             live[at+17]=page as u8;
-            append_compact_page(&mut bytes,&mut runs,&old,at,&live[at..at+4096]).unwrap();
+            append_compact_run(&mut bytes,&mut runs,&old,at,&live[at..at+4096]).unwrap();
         }
         assert_eq!(runs,[(15*4096,35*4096),(52*4096,53*4096),(200*4096,201*4096)]);
         assert_eq!(expand_compact_snapshot(&bytes,&old,&runs).unwrap(),live);
