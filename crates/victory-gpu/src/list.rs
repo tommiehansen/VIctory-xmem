@@ -1720,9 +1720,11 @@ extern "system" fn resolve_queries(
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
-    let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
-        return;
-    };
+    #[cfg(windows)]
+    let extent=crate::resource::buffer_gpu_extent(buffer);
+    #[cfg(not(windows))]
+    let extent=crate::resource::buffer_bytes(buffer).map(|(data,size)|(data as u64,size));
+    let Some((data,size))=extent else{return;};
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -1736,15 +1738,22 @@ extern "system" fn resolve_queries(
     if end > size {
         return;
     }
+    let Some(start)=data.checked_add(offset)else{return;};
+    if data.checked_add(end).is_none(){return;}
+    let mut native=false;
     for i in 0..u64::from(count) {
-        // Wider results are written as 8-byte pieces.
+        // Wider results are written as 8-byte pieces. Native addresses
+        // are never used as CPU pointers.
         for piece in 0..bytes / 8 {
-            // SAFETY: inside the buffer, checked above.
-            let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
-            let what = if piece == 0 { what } else { Written::Value(0) };
-            defer_write(this, at as u64, what, 8);
+            let at=start+i*bytes+piece*8;
+            let what=if piece==0{what}else{Written::Value(0)};
+            native |= defer_write(this,at,what,8);
         }
     }
+    #[cfg(windows)]
+    if native{cut_native_cpu_copy(this);}
+    #[cfg(not(windows))]
+    let _=native;
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -2478,8 +2487,12 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+    let native=defer_write(this,address,Written::Value(u64::from(value)),4);
+    value_written(this,address,u64::from(value));
+    #[cfg(windows)]
+    if native{cut_native_cpu_copy(this);}
+    #[cfg(not(windows))]
+    let _=native;
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
@@ -2489,10 +2502,14 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
-    defer_write(this, address, what, 8);
-    if let Written::Value(value) = what {
-        value_written(this, address, value);
+    let native=defer_write(this,address,what,8);
+    if let Written::Value(value)=what {
+        value_written(this,address,value);
     }
+    #[cfg(windows)]
+    if native{cut_native_cpu_copy(this);}
+    #[cfg(not(windows))]
+    let _=native;
 }
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
@@ -2523,18 +2540,27 @@ fn value_written(this: This, address: u64, value: u64) {
     let _ = (this, address, value);
 }
 
-fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
-    if address == 0 {
-        return;
+fn defer_write(this:This,address:u64,what:Written,bytes:usize)->bool{
+    if address==0{return false;}
+    #[cfg(windows)]
+    if crate::semantic_observer::piece_overlaps(address,bytes){
+        let Some(list)=host_list(this)else{
+            crate::host::fail(format_args!("native value write has no host list"));
+        };
+        if !list.defer_native_piece_value(address,what,bytes){
+            crate::host::fail(format_args!("native value write has no exact writable placement"));
+        }
+        return true;
     }
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
-        list.defer_write(address as *mut u8, what, bytes);
-        return;
+    if let Some(list)=host_list(this){
+        list.defer_write(address as *mut u8,what,bytes);
+        return false;
     }
-    let _ = this;
+    let _=this;
     // Without a host GPU nothing runs later: write now.
-    what.write(address as *mut u8, bytes);
+    what.write(address as *mut u8,bytes);
+    false
 }
 
 /// The list methods by their slot in older titles' lists (the 2020-era
