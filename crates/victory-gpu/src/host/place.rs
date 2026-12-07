@@ -465,6 +465,7 @@ fn dr33_native_fill_lease_exact() {
     assert_ne!(slot_a,slot_b);
     record_native_fill(host,&list,&dst,second,0x7fc00001,false);
     assert_eq!(list.deferred().native_fill_slots.len(),2);
+    drop(dst);
     list.close();
     host.execute(&[&list]);
     unsafe {
