@@ -105,27 +105,44 @@ impl Probation {
 
 // Most removals are a single replacement or pressure bypass. Preserve
 // drop-outside-lock semantics without allocating a temporary Vec for one.
-pub(super) struct Removed<T> {
-    first:Option<T>,
-    rest:Vec<T>,
+pub(super) enum Removed<T> {
+    Empty,
+    One(T),
+    Many(Vec<T>),
 }
 impl<T> Removed<T> {
-    fn new()->Self {Self {first:None,rest:Vec::new()}}
+    #[inline]
+    fn new()->Self {Self::Empty}
     fn push(&mut self,value:T) {
-        if self.first.is_none() {self.first=Some(value);} else {self.rest.push(value);}
+        match self {
+            Self::Empty => *self=Self::One(value),
+            Self::One(_) => {
+                let Self::One(first)=std::mem::replace(self,Self::Empty) else {unreachable!()};
+                *self=Self::Many(vec![first,value]);
+            }
+            Self::Many(values) => values.push(value),
+        }
     }
     #[cfg(test)]
-    fn is_empty(&self)->bool {self.first.is_none()}
+    fn is_empty(&self)->bool {matches!(self,Self::Empty)}
+    #[cfg(test)]
+    fn as_slice(&self)->&[T] {
+        match self {
+            Self::Empty=>&[],
+            Self::One(value)=>std::slice::from_ref(value),
+            Self::Many(values)=>values,
+        }
+    }
 }
 #[cfg(test)]
 impl<T:std::fmt::Debug> std::fmt::Debug for Removed<T> {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-        f.debug_list().entries(self.first.iter().chain(&self.rest)).finish()
+        f.debug_list().entries(self.as_slice()).finish()
     }
 }
 #[cfg(test)]
 impl<T:PartialEq> PartialEq<Vec<T>> for Removed<T> {
-    fn eq(&self,other:&Vec<T>)->bool {self.first.iter().chain(&self.rest).eq(other.iter())}
+    fn eq(&self,other:&Vec<T>)->bool {self.as_slice()==other.as_slice()}
 }
 
 pub(super) struct Stats {
@@ -461,6 +478,25 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_retirement_preserves_order_and_ownership() {
+        let mut removed=Removed::new();
+        let a=Arc::new(1);
+        let b=Arc::new(2);
+        let c=Arc::new(3);
+        assert!(removed.is_empty());
+        removed.push(a.clone());
+        assert_eq!(removed.as_slice(), &[a.clone()]);
+        removed.push(b.clone());
+        removed.push(c.clone());
+        assert_eq!(removed.as_slice(), &[a.clone(),b.clone(),c.clone()]);
+        assert_eq!(Arc::strong_count(&a),2);
+        drop(removed);
+        assert_eq!(Arc::strong_count(&a),1);
+        assert_eq!(Arc::strong_count(&b),1);
+        assert_eq!(Arc::strong_count(&c),1);
+    }
 
     #[test]
     fn hwrt_meshlet_cache_interleaved_group_accounting() {
