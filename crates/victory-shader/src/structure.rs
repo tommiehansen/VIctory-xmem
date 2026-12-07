@@ -52,6 +52,16 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// Something known about an atom, for [`Bools::sat_with`]: true of every lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fact {
+    /// The atom holds exactly where this condition does.
+    Equals(Bool),
+    /// Where the atom holds, at least one of these does (where it doesn't,
+    /// nothing is known). Empty: the atom never holds.
+    WithinAny(Vec<Bool>),
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -476,6 +486,109 @@ impl Bools {
         true
     }
 
+    /// Exact O(|BDD|) satisfiability: whether `(root == want)` holds for some
+    /// lane when every `(atom, val)` in `fixed` is held to `val`. Unlike
+    /// [`Self::meet_seen`] (a tree search that gives up at `MAX_MEET` on deep
+    /// diagrams with many diamonds, answering "maybe"), each node is visited
+    /// once. (dakisback2/VIctory-Nvidia-Linux 5485daf7)
+    pub fn sat_under_atoms(&self, root: Bool, want: bool, fixed: &HashMap<Atom, bool>) -> bool {
+        if root == Bool::FALSE {
+            return !want;
+        }
+        if root == Bool::TRUE {
+            return want;
+        }
+        let mut fixed_vars: Map<u32, bool> = Map::default();
+        let mut max_v = 0u32;
+        for (&atom, &val) in fixed {
+            if let Some(&v) = self.ids.get(&atom) {
+                fixed_vars.insert(v, val);
+                max_v = max_v.max(v);
+            }
+        }
+        if fixed_vars.is_empty() {
+            // Reduced diagram: every non-constant node reaches both constants.
+            return true;
+        }
+        fn go(
+            bools: &Bools,
+            b: Bool,
+            want: bool,
+            fixed_vars: &Map<u32, bool>,
+            max_v: u32,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return !want;
+            }
+            if b == Bool::TRUE {
+                return want;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > max_v {
+                // No fixed variable below (variables grow toward the leaves).
+                return true;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = if let Some(&val) = fixed_vars.get(&v) {
+                go(bools, if val { hi } else { lo }, want, fixed_vars, max_v, memo)
+            } else {
+                go(bools, lo, want, fixed_vars, max_v, memo)
+                    || go(bools, hi, want, fixed_vars, max_v, memo)
+            };
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        go(self, root, want, &fixed_vars, max_v, &mut memo)
+    }
+
+    /// Exact O(|BDD|): whether every lane satisfying `b` has `atom ==
+    /// expected` (vacuously for `b == FALSE`). (5485daf7)
+    pub fn implies_atom(&self, b: Bool, atom: Atom, expected: bool) -> bool {
+        if b == Bool::FALSE {
+            return true;
+        }
+        if b == Bool::TRUE {
+            return false;
+        }
+        let Some(&target_v) = self.ids.get(&atom) else {
+            return false;
+        };
+        fn sat_forbidden(
+            bools: &Bools,
+            b: Bool,
+            target_v: u32,
+            forbid_val: bool,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return false;
+            }
+            if b == Bool::TRUE {
+                return true;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > target_v {
+                return true;
+            }
+            if v == target_v {
+                return (if forbid_val { hi } else { lo }) != Bool::FALSE;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = sat_forbidden(bools, lo, target_v, forbid_val, memo)
+                || sat_forbidden(bools, hi, target_v, forbid_val, memo);
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        !sat_forbidden(self, b, target_v, !expected, &mut memo)
+    }
+
     /// [`Self::meet_seen`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
         let mut work = all
@@ -637,6 +750,93 @@ impl Bools {
             self.implies_capped_in(a0, b0, cap, memo) && self.implies_capped_in(a1, b1, cap, memo);
         memo.insert((a, b), r);
         r
+    }
+
+    /// Whether some lane can satisfy every `(b, holds)` of `terms` (`b` where
+    /// `holds`, its negation where not) given `facts`, which must be true of
+    /// every lane. `Some(false)`: no lane can (a proof, as far as the facts
+    /// are true); `Some(true)`: the facts don't rule it out; `None` when
+    /// `budget` case splits did not settle it. Never a guess either way.
+    pub(crate) fn sat_with(
+        &self,
+        terms: &[(Bool, bool)],
+        facts: &HashMap<Atom, Fact>,
+        budget: usize,
+    ) -> Option<bool> {
+        let mut by_var: Map<u32, &Fact> = Map::default();
+        for (atom, fact) in facts {
+            // An atom no condition was ever built on can't occur in `terms`.
+            if let Some(&v) = self.ids.get(atom) {
+                by_var.insert(v, fact);
+            }
+        }
+        let mut left = budget;
+        self.sat_with_in(terms.to_vec(), &by_var, &mut Map::default(), &mut left)
+    }
+
+    /// [`Self::sat_with`]'s search: case splits on the smallest top variable
+    /// of the open terms; splitting an atom with a fact adds what the fact
+    /// says for that value (an equality's condition with the same value; one
+    /// branch per disjunct of an implication when it holds). `assign` holds
+    /// the splits taken; terms are followed down through assigned variables
+    /// lazily, so no node is built (`&self`).
+    fn sat_with_in(
+        &self,
+        terms: Vec<(Bool, bool)>,
+        facts: &Map<u32, &Fact>,
+        assign: &mut Map<u32, bool>,
+        left: &mut usize,
+    ) -> Option<bool> {
+        let mut open = Vec::with_capacity(terms.len());
+        for (mut b, holds) in terms {
+            loop {
+                let (v, lo, hi) = self.nodes[b.0 as usize];
+                match (v != TERMINAL).then(|| assign.get(&v)).flatten() {
+                    Some(&x) => b = if x { hi } else { lo },
+                    None => break,
+                }
+            }
+            if b == Bool::TRUE || b == Bool::FALSE {
+                if (b == Bool::TRUE) != holds {
+                    return Some(false);
+                }
+                continue;
+            }
+            open.push((b, holds));
+        }
+        let Some(v) = open.iter().map(|&(b, _)| self.nodes[b.0 as usize].0).min() else {
+            return Some(true);
+        };
+        if *left == 0 {
+            return None;
+        }
+        *left -= 1;
+        let mut undecided = false;
+        for x in [false, true] {
+            // What the fact on `v` adds when `v` is `x`: alternatives, each a
+            // term to add (`None`: nothing to add).
+            let alternatives: Vec<Option<(Bool, bool)>> = match facts.get(&v) {
+                Some(Fact::Equals(m)) => vec![Some((*m, x))],
+                Some(Fact::WithinAny(es)) if x => es.iter().map(|&e| Some((e, true))).collect(),
+                _ => vec![None],
+            };
+            assign.insert(v, x);
+            for add in alternatives {
+                let mut next = open.clone();
+                next.extend(add);
+                let r = self.sat_with_in(next, facts, assign, left);
+                match r {
+                    Some(true) => {
+                        assign.remove(&v);
+                        return Some(true);
+                    }
+                    Some(false) => {}
+                    None => undecided = true,
+                }
+            }
+            assign.remove(&v);
+        }
+        if undecided { None } else { Some(false) }
     }
 
     /// Whether `a & b == FALSE`, bounded to `cap` visits.
