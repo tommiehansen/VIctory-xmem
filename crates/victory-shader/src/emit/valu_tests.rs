@@ -2945,6 +2945,7 @@ fn dr21_integer_order_export() {
         vop3(0x152,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
         vop3(0x153,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
         vop3(0x155,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x156,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
         vop3(0x158,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
         vop3(0x159,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
         chain,
