@@ -1016,9 +1016,15 @@ type TargetKey = (usize, (usize, [u32; 7]));
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if crate::semantic_observer::piece_overlaps(address,1){
         let view=crate::semantic_observer::piece_tail(address)?;
-        // native pieces must never defer a CPU read of a revocable generation
+        // Unaligned root CBVs must be rebased on the GPU, not copied
+        // from the potentially stale or revoked system generation.
         if !srv && !view.gpu.is_multiple_of(256) {
-            return None;
+            let buffer=list.place_source(address as usize,view.len.min(64<<10))?;
+            unsafe{
+                list.list.ResourceBarrier(&[crate::host::transition(&buffer,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
+                return Some(buffer.GetGPUVirtualAddress());
+            }
         }
         view.binding.retain(list);
         return Some(view.gpu);
@@ -5828,6 +5834,42 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
+        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature(kind, stride))
+            .flatten()
+        else {
+            why("no host signature");
+            return false;
+        };
+        let native_args=crate::semantic_observer::piece_overlaps(arguments,usize::try_from(len).unwrap_or(usize::MAX));
+        let native_count=count.is_some_and(|at|crate::semantic_observer::piece_overlaps(at,4));
+        let (bounded,at,execution_count)=if native_args || native_count{
+            // The clamp still enforces the title's limits; bind the exact
+            // native placement and retain it through the real consumer.
+            // No speculative window/batch across a native generation.
+            self.window=None;
+            self.batch=None;
+            let source=|address:u64,bytes:u64|->Option<(ID3D12Resource,u64)>{
+                if crate::semantic_observer::piece_overlaps(address,usize::try_from(bytes).ok()?){
+                    let view=crate::semantic_observer::piece_view(address,usize::try_from(bytes).ok()?)?;
+                    view.binding.retain(list);
+                    Some((view.binding.buffer().clone(),view.offset))
+                }else{
+                    let shadow=crate::shadow::find(address,bytes)?;
+                    if shadow.left(address)<bytes{return None;}
+                    shadow.refresh(list,address,bytes);
+                    list.keep(&shadow.buffer);
+                    Some((shadow.buffer.clone(),shadow.offset(address)))
+                }
+            };
+            let Some((args,offset))=source(arguments,len)else{return false;};
+            let counter=match count{Some(address)=>match source(address,4){Some(v)=>Some(v),None=>return false},None=>None};
+            let Some(bounded)=crate::indirect::bound(list,(&args,offset),
+                counter.as_ref().map(|(buffer,offset)|(buffer,*offset)),(kind,stride,max))else{return false;};
+            self.host_pipeline=0;
+            self.host_roots[1]=0;
+            (bounded,0,counter)
+        }else{
         let Some(args) = crate::shadow::find(arguments, len) else {
             why("arguments outside title buffers");
             return false;
@@ -5841,13 +5883,6 @@ impl State {
                 }
             },
             None => None,
-        };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
         };
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place: clamped alone, right before
@@ -5974,6 +6009,8 @@ impl State {
                 (bounded, 0)
             }
         };
+            (bounded,at,counter.map(|(s,at)|(s.buffer.clone(),s.offset(at))))
+        };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -6030,8 +6067,8 @@ impl State {
                 max,
                 &bounded,
                 at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                execution_count.as_ref().map(|(buffer,_)|buffer),
+                execution_count.as_ref().map_or(0,|(_,offset)|*offset),
             )
         };
         #[cfg(feature = "diagnostics")]

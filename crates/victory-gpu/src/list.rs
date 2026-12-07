@@ -2199,7 +2199,15 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    #[cfg(windows)]
+    let address=crate::resource::buffer_gpu_extent(arguments).and_then(|(base,size)|
+        (offset.checked_add(u64::from(stride)*u64::from(max.max(1)))?<=size).then(||base.checked_add(offset)).flatten());
+    #[cfg(windows)]
+    let counter=crate::resource::buffer_gpu_extent(count).and_then(|(base,size)|
+        (count_offset.checked_add(4)?<=size).then(||base.checked_add(count_offset)).flatten());
+    #[cfg(not(windows))]
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    #[cfg(not(windows))]
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
     #[cfg(windows)]

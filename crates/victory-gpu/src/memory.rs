@@ -1717,9 +1717,17 @@ pub(crate) fn ready(
             if let Some(lease)=lease{list.keep_piece_directory_reader(lease);}
             if let Some(slots)=slots{m.sync_piece_slots(revision,slots);}
         }
-        // This backend currently publishes immutable pieces only. Do not
-        // silently route an explicit BVH build destination to a null UAV.
-        if written.iter().any(|&a|crate::semantic_observer::piece_overlaps(a,1)){return None;}
+        // Explicit GPU-only BVH destinations use the same writable native
+        // slot as their readers. CPU-visible build results still require
+        // the original readback handoff and are not admitted here.
+        for &at in written{
+            if !crate::semantic_observer::piece_overlaps(at,1){continue;}
+            if use_==(Use::Builds{back:true}){return None;}
+            let view=crate::semantic_observer::piece_tail(at)?;
+            if view.read_only || !m.map(at/PAGE){return None;}
+            let written=crate::semantic_observer::declare_piece_writer(at,view.len)?;
+            written.binding.retain(list);
+        }
     }
     #[cfg(feature = "diagnostics")]
     WAITED.fetch_add(
