@@ -15,13 +15,14 @@ mod dr53_causal_tail {
         let mut value=0;
         for (kind,signals) in [("single",1),("burst",64)] {
             let list=host.new_list().unwrap();
-            let mut observed=0u64;
-            list.defer_write((&mut observed as *mut u64).cast(),crate::queue::Written::Value(0x12345678),8);
+            let observed=std::cell::UnsafeCell::new(0u64);
+            list.defer_write(observed.get().cast(),crate::queue::Written::Value(0x12345678),8);
             list.close();
             for sample in 0..144 {
-                observed=0;
+                // The preceding settle has finished every relay write.
+                unsafe {observed.get().write(0); }
                 gate_value+=1;
-                unsafe {gate.Signal(gate_value-1).unwrap(); host.queue.Wait(&gate,gate_value).unwrap();}
+                unsafe {host.queue.Wait(&gate,gate_value).unwrap();}
                 let began=std::time::Instant::now();
                 assert!(host.execute_own(&list)>0);
                 for _ in 0..signals {
@@ -35,7 +36,7 @@ mod dr53_causal_tail {
                 let land=landing.elapsed().as_nanos();
                 let total=began.elapsed().as_nanos();
                 assert_eq!(crate::fence::completed(title),value);
-                assert_eq!(observed,0x12345678);
+                assert_eq!(unsafe {observed.get().read()},0x12345678);
                 assert_eq!(unsafe {&*title}.owners(),1);
                 if sample>=16 {println!("DR53_SAMPLE relay {kind} {submit} {land} {total}");}
             }
