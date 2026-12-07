@@ -1,7 +1,7 @@
-name: Dev2 A5 borrowed key and actual indexed dispatch
+name: Dev2 A5 packed index and original lease
 on:
   push:
-    branches: ['dev2/audit-a5-borrowed-key-20261207']
+    branches: ['dev2/audit-a5-packed-index-20261207']
 permissions:
   contents: read
 jobs:
