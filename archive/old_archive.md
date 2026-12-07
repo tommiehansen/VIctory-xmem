@@ -9,3 +9,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [Subsequent Dev/Lead delta snapshot](2026-12-07/PHASES-8-10-90d14993.md) — original blob `90d14993107787c466eaeed8eebde170d83be310`; includes lifetime repro and root serialization handoff. Superseded by current register.
 
 - [Dev/Lead register snapshot before second compaction](2026-12-07/PHASES-8-10-1a61611c.md) — byte-identical blob `1a61611cf7fcae75d57ea04d69359f2d5bd18e9e`, pin `d190affdfce36a3f591390c640ba115f8bb01b1a`; full intermediate regressions, handoffs and external maintenance routing retained.
+
+- [DR XXIII before Barrier Lifetime delivery](2026-12-07/PHASES-8-10-fed9e436.md) — byte-identical blob `fed9e436d9fb5da627dc4dffed826c4edd7a8c25`, pin `1e097516ffbfdc23807b7679618bd78589c17c98`; prior handoffs and exact negative timing evidence.
