@@ -384,37 +384,60 @@ pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>
     Some(masks)
 }
 
+// Shared group leaf: the full-group hint never affects exact masks.
+fn sparse_event_group(dst:&mut[u8],src:usize,prior:&[u8],full_group:&mut bool)->Option<u16>{
+    debug_assert_eq!(dst.len(),prior.len());
+    let pages=dst.len()/4096;
+    let mask=unsafe{
+        if *full_group{victory_event_compare(dst.as_mut_ptr(),src as *const u8,prior.as_ptr(),pages)}
+        else{victory_event_sparse(dst.as_mut_ptr(),src as *const u8,prior.as_ptr(),pages)}
+    };
+    if mask>>63!=0{return None;}
+    let late=*full_group || mask&(1u64<<32)!=0;
+    let bits=mask as u16;
+    *full_group=late && bits.count_ones() as usize*2>=pages;
+    Some(bits)
+}
+
+fn sparse_event_supported(src:usize,len:usize)->bool{
+    len!=0 && len%4096==0 && src.checked_add(len).is_some()
+        && std::is_x86_feature_detected!("avx2") && on()
+}
+
 /// Exact sparse capture. A changed page is complete; unchanged dst
 /// pages are unspecified. Source bytes are never read twice.
 pub(crate) fn compare_event_sparse(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>>{
-    if dst.len()!=prior.len() || dst.is_empty() || dst.len()%4096!=0 ||
-        src.checked_add(dst.len()).is_none() || !std::is_x86_feature_detected!("avx2") || !on(){
-        return None;
-    }
+    if dst.len()!=prior.len() || !sparse_event_supported(src,dst.len()){return None;}
     let mut masks=Vec::new();
     masks.try_reserve_exact(dst.len().div_ceil(64<<10)).ok()?;
     let mut full_group=false;
     for at in (0..dst.len()).step_by(64<<10){
-        let pages=(dst.len()-at).min(64<<10)/4096;
-        // A group with dense late mismatches predicts the next group
-        // should use the original full fused loop. This is only a
-        // performance hint, never a skipped comparison or source read.
-        let mask=unsafe{
-            let out=dst.as_mut_ptr().add(at);
-            let live=(src+at) as *const u8;
-            let old=prior.as_ptr().add(at);
-            if full_group{victory_event_compare(out,live,old,pages)}
-            else{victory_event_sparse(out,live,old,pages)}
-        };
-        if mask>>63!=0{return None;}
-        let late=full_group || mask&(1u64<<32)!=0;
-        let bits=mask as u16;
-        full_group=late && bits.count_ones() as usize*2>=pages;
-        masks.push(bits);
+        let n=(dst.len()-at).min(64<<10);
+        masks.push(sparse_event_group(&mut dst[at..at+n],src+at,&prior[at..at+n],&mut full_group)?);
     }
     #[cfg(test)]
     FUSED_EVENT_BYTES.fetch_add(dst.len() as u64,Ordering::Relaxed);
     Some(masks)
+}
+
+/// Reuse one 64 KiB output group and visit only its exact changed mask.
+/// The same late-mismatch hint and fault handling span every group.
+/// No per-group mask allocation or repeated feature/handler checks.
+pub(crate) fn visit_event_sparse(
+    scratch:&mut[u8],src:usize,prior:&[u8],
+    mut visit:impl FnMut(usize,u16,&[u8])->Option<()>,
+)->Option<()>{
+    if scratch.len()!=64<<10 || !sparse_event_supported(src,prior.len()){return None;}
+    let mut full_group=false;
+    for at in (0..prior.len()).step_by(64<<10){
+        let n=(prior.len()-at).min(scratch.len());
+        let group=&mut scratch[..n];
+        let mask=sparse_event_group(group,src+at,&prior[at..at+n],&mut full_group)?;
+        if mask!=0{visit(at,mask,group)?;}
+    }
+    #[cfg(test)]
+    FUSED_EVENT_BYTES.fetch_add(prior.len() as u64,Ordering::Relaxed);
+    Some(())
 }
 
 pub(crate) fn event_failure(at:usize)->Option<usize> {
