@@ -15,6 +15,8 @@
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{Around, Clamp, uav_barrier};
+mod sealed_launch;
+use sealed_launch::SealedLaunch;
 use crate::host::transition;
 
 /// The jobs of a table of the old shape.
@@ -689,6 +691,19 @@ impl Table {
     }
 }
 
+/// A consumed table cannot accept another execution after sealing.
+pub(super) struct SealedTable {
+    shape:Shape,
+    launch:SealedLaunch,
+}
+
+impl Table {
+    pub(super) fn seal(self)->Option<SealedTable>{
+        let launch=SealedLaunch::new(self.shape.jobs,self.shape.scan,self.times.len() as u32)?;
+        Some(SealedTable{shape:self.shape,launch})
+    }
+}
+
 /// Records the pass of `shape` over the table at `jobs` (a host address)
 /// into `dst`, which is in state `before` and left in `INDIRECT_ARGUMENT`:
 /// after every earlier shader write (the title's argument passes), before
@@ -733,6 +748,30 @@ pub(super) fn record_sized(
     dispatch: Option<(&ID3D12CommandSignature, &ID3D12Resource, u64)>,
     renew: Option<u64>,
 ) {
+    record_launch(c,l,dst,around,budget,shape,sources,jobs,dispatch,renew,None);
+}
+
+/// Directly launches an immutable, completely published job table.
+/// The caller owns the upload mapping and must pass the corresponding GPU
+/// address; the original producer and consumer dependencies are unchanged.
+/// No guest argument values are read on the CPU.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_sealed(
+    c:&Clamp,l:&ID3D12GraphicsCommandList,dst:&ID3D12Resource,
+    around:Around,budget:u64,sources:&[u64],jobs:u64,renew:Option<u64>,
+    sealed:SealedTable,
+){
+    record_launch(c,l,dst,around,budget,sealed.shape,sources,jobs,None,renew,Some(sealed.launch.groups()));
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn record_launch(
+    c:&Clamp,l:&ID3D12GraphicsCommandList,dst:&ID3D12Resource,
+    around:Around,budget:u64,shape:Shape,sources:&[u64],jobs:u64,
+    dispatch:Option<(&ID3D12CommandSignature,&ID3D12Resource,u64)>,renew:Option<u64>,
+    direct:Option<u32>,
+){
     debug_assert!(renew.is_none() || shape.scan);
     debug_assert_eq!(sources.len(), shape.sources);
     let n = shape.sources as u32;
@@ -769,6 +808,7 @@ pub(super) fn record_sized(
         }
         match dispatch {
             _ if shape.scan => l.Dispatch(1, 1, 1),
+            _ if direct.is_some() => l.Dispatch(direct.unwrap(),1,1),
             Some((signature, table, offset)) => {
                 l.ExecuteIndirect(signature, 1, table, offset + 4, None::<&ID3D12Resource>, 0)
             }
@@ -820,6 +860,10 @@ pub(super) fn checked(device: &ID3D12Device, shape: Shape) -> Result<Clamp, Stri
 
 /// [`checked`] of the pass compiled from `new`.
 pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Result<Clamp, String> {
+    checked_launch(device,shape,new,false)
+}
+
+fn checked_launch(device:&ID3D12Device,shape:Shape,new:&str,seal:bool)->Result<Clamp,String>{
     use windows::core::Interface;
     let failed = |e: windows::core::Error| e.to_string();
     let old = super::make_from(device, &source(Shape::OLD)).map_err(failed)?;
@@ -907,18 +951,14 @@ pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Resu
                 // SAFETY: the table's count, in the mapping.
                 unsafe { read_ptr.add(at as usize).cast::<u32>().read_volatile() }
             })?;
-            record_sized(
-                c,
-                &list,
-                &dst,
-                Around::States(state),
-                budgets_gpu + 256 * k as u64,
-                shape,
-                &sources,
-                read_gpu + at,
-                None,
-                None,
-            );
+            if seal && p==1{
+                let sealed=table.seal().ok_or("empty sealed check")?;
+                record_sealed(c,&list,&dst,Around::States(state),budgets_gpu+256*k as u64,
+                    &sources,read_gpu+at,None,sealed);
+            }else{
+                record_sized(c,&list,&dst,Around::States(state),budgets_gpu+256*k as u64,
+                    shape,&sources,read_gpu+at,None,None);
+            }
             state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         }
     }
@@ -1124,4 +1164,40 @@ pub(crate) fn line(frames: f64) {
             "sized indirect batches per frame: {batches:.1} passes, {groups:.1} of {reserve:.1} GPU groups, {meshes:.1} mesh draws"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dr54_sealed_table_exact(){
+    let mut cases=0u32;
+    for shape in Shape::ALL{
+        let ids:Vec<u64>=(1..=shape.sources as u64).collect();
+        for count in [1,8,32,63,64,65,128,255,256,shape.jobs]{
+            let mut a=vec![0u32;table_bytes(shape.jobs) as usize/4];
+            let mut table=unsafe{Table::new(a.as_mut_ptr().cast(),4096,&ids,shape)};
+            for i in 0..count{table.place(1,u64::from(i)*16,0).unwrap();}
+            // Repeated executions affect budget charging, not launch extent.
+            for _ in 1..TIMES{table.place(1,0,0).unwrap();}
+            let sealed=table.seal().unwrap();
+            assert_eq!(a[0],count);
+            assert_eq!(sealed.launch.groups(),if shape.scan{1}else{a[1]});
+            assert_eq!(a[4]>>16,TIMES);
+            cases+=1;
+        }
+        let mut a=vec![0u32;table_bytes(shape.jobs) as usize/4];
+        let table=unsafe{Table::new(a.as_mut_ptr().cast(),4096,&ids,shape)};
+        assert!(table.seal().is_none());
+        cases+=1;
+    }
+    println!("DR54_SEALED_TABLE_EXACT cases={cases}");
+}
+
+#[cfg(test)]
+#[test]
+fn dr54_sealed_native_exact(){
+    let host=crate::host::host().expect("renderer host");
+    for shape in Shape::ALL{
+        assert!(checked_launch(&host.device,shape,&source(shape),true).is_ok());
+    }
+    println!("DR54_SEALED_NATIVE_EXACT shapes=4");
 }

@@ -1,0 +1,26 @@
+name: Dev2 sealed immutable batch launch
+on:
+  push:
+    branches: ['dev2/dr54-sealed-launch-20261208']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr54_sealed -- --nocapture --test-threads=1 | tee sealed.log
+          grep 'DR54_SEALED_EXTENT_EXACT cases=2576' sealed.log
+          grep 'DR54_SEALED_TABLE_EXACT cases=44' sealed.log
+          grep 'DR54_SEALED_NATIVE_EXACT shapes=4' sealed.log
+          cargo check --locked -p victory-gpu --features diagnostics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-exact
+          path: sealed.log
