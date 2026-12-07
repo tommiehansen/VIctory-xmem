@@ -1,0 +1,25 @@
+name: DR XXXVIII single depth owner settlement
+on:
+  push:
+    branches: ['btd/dr38-depth-single-settlement-20261207']
+jobs:
+  full:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr24_readonly_depth_twin_actual_draws -- --nocapture --test-threads=1
+  independent:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/dr37_depth_isolated.py

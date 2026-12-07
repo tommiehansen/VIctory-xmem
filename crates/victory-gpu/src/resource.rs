@@ -428,6 +428,13 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
     hosted(this, true).and_then(|made| made.1)
 }
 
+/// A single snapshot of the depth owner and its optional twin.
+#[cfg(windows)]
+pub(crate) fn depth_owners(this:This)->Option<(std::sync::Arc<HostTexture>,Option<std::sync::Arc<Twin>>)> {
+    if this.is_null() {return None;}
+    hosted(this,true)
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
 pub(crate) fn twin_resource<'a>(

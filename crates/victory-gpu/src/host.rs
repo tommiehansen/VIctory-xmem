@@ -5407,7 +5407,6 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
@@ -5415,10 +5414,33 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
-        let side = usize::from(colour);
-        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        self.twin_use_owned(&depth,&twin,colour,write)
+    }
+
+    /// Settle the selected depth owner and twin from one coherent snapshot.
+    /// No-twin resources skip the twin map entirely. The original state
+    /// table retains the depth Arc; the twin map retains both when needed.
+    pub(crate) fn settle_depth_target(&self,resource:crate::object::This,wanted:u32,write:bool) {
+        let Some((depth,twin))=crate::resource::depth_owners(resource) else {return;};
+        if let Some(twin)=twin {
+            self.twin_use_owned(&depth,&twin,false,write);
+        }
+        let state=legal_for(depth.flags(),wanted);
+        // Keep this Arc until the barrier is recorded, as well as in states.
+        let texture: &'static ID3D12Resource=unsafe {&*std::ptr::from_ref(&depth.texture)};
+        if let Some(before)=self.move_copy(depth,state) {
+            let barrier=transition(texture,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(state as i32));
+            unsafe {self.list.barriers(&[barrier]);}
+        }
+    }
+
+    fn twin_use_owned(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
+        twin:&std::sync::Arc<crate::resource::Twin>,colour:bool,write:bool)->bool {
+        const UNORDERED_ACCESS:u32=0x8;
+        let side=usize::from(colour);
+        let mut twins=self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
-            .entry(std::sync::Arc::as_ptr(&twin) as usize)
+            .entry(std::sync::Arc::as_ptr(twin) as usize)
             .or_insert_with(|| TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
@@ -5467,7 +5489,7 @@ impl HostList {
         }
         drop(twins);
         if copy {
-            self.twin_copy(&depth, &twin, colour);
+            self.twin_copy(depth, twin, colour);
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }

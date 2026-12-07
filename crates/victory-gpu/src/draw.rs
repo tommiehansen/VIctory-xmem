@@ -2011,14 +2011,12 @@ impl State {
             // Only a DSV with every existing plane explicitly read-only
             // proves that this draw cannot invalidate the colour twin.
             // Still synchronize prior UAV writes and retain the same owner.
-            if legacy || self.depth_state != DEPTH_READ {
-                list.twin_use(self.depth as This, false, true);
-            } else if crate::resource::depth_and_unordered(self.depth as This) {
-                // A twin is impossible without these immutable creation flags.
-                // Keep the original bind path and normal state/owner settlement.
-                list.twin_use(self.depth as This, false, false);
+            if legacy {
+                list.twin_use(self.depth as This,false,true);
+                crate::list::ensure_state(list,self.depth as This,state);
+            } else {
+                list.settle_depth_target(self.depth as This,state,self.depth_state!=DEPTH_READ);
             }
-            crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
     }
