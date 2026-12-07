@@ -695,6 +695,16 @@ impl Module {
         let work = std::mem::take(&mut self.quad_if_conversions);
         let mut changed = false;
         for (head, target) in work {
+            #[cfg(all(test, windows))]
+            {
+                let live = self.reached();
+                eprintln!("DR22_QUAD_CFG head={head} target={target} head_term={:?} target_term={:?} target_phis={:?} target_body={:?} live_edges={:?}",
+                    self.blocks[head].term, self.blocks[target].term,
+                    self.blocks[target].phis,
+                    self.blocks[target].body.iter().map(|&i| &self.insts[i as usize]).collect::<Vec<_>>(),
+                    self.blocks.iter().enumerate().filter(|(i, _)| live[*i])
+                        .map(|(i, b)| (i, b.term, &b.phis)).collect::<Vec<_>>());
+            }
             let Some(Term::CondBr(cond, yes, no)) = self.blocks[head].term else { continue; };
             let (join, taken) = if yes == target && no != target { (no, true) }
                 else if no == target && yes != target { (yes, false) }
@@ -703,8 +713,12 @@ impl Module {
                 || !matches!(self.blocks[target].term, Some(Term::Br(to)) if to == join)
                 || !self.blocks[target].phis.is_empty()
             { continue; }
+            // The first optimiser pass can prune an edge while retaining
+            // unreachable blocks and their terminators. Only live predecessors
+            // participate in the SSA merge.
+            let reached = self.reached();
             let preds = |to| self.blocks.iter().enumerate().filter_map(|(i,b)|
-                successors(b.term).contains(&to).then_some(i)).collect::<Vec<_>>();
+                (reached[i] && successors(b.term).contains(&to)).then_some(i)).collect::<Vec<_>>();
             if preds(target) != [head] { continue; }
             let incoming = preds(join);
             if incoming.len() != 2 || !incoming.contains(&head) || !incoming.contains(&target) {
