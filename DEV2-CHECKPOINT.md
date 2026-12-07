@@ -2,6 +2,8 @@
 
 [Global policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md); [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md); [PR](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md). 50% Multi-Draw / 50% Semantic Replacement targets. CI last. <=8 KiB. [Archive index](archive/old_archive.md); [complete DR XXIX checkpoint 0bbabd3e](archive/2026-12-07/DEV2-CHECKPOINT-DR29-0bbabd3e.md); [DR XXVIII](archive/2026-12-07/DEV2-CHECKPOINT-DR28-e3a4416b.md). CI base https://github.com/tommiehansen/VIctory-xmem/actions/runs/.
 
+Lead external routing: bounded #721 ABI/admission advisory only during CI; see global policy. PR owns production. DR30 native qualification handoff remains active.
+
 ## Active P0 — Native Multi-Draw
 Lead isolated implementation authorized; production requires representative evidence and explicit Dev/PR acknowledgement. [DR XXX physical qualification / production proposal](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR30-DEV2-NATIVE-GPU-QUALIFICATION.md) 948a42e4; [coordination](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR27-DEV2-MULTIDRAW-COORDINATION.md) b5439e04. No shared production draw.rs/list.rs/indirect.rs/host.rs edits, PR-owned edits, upstream merges/force pushes. Preserve clamp budgets, producer freshness #597, ordering, draw IDs, predication, all hazards and owners.
 
