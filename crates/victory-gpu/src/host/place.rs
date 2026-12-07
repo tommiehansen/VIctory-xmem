@@ -537,6 +537,18 @@ void main(uint3 id:SV_DispatchThreadID){dst.Store(id.x*4,value);}
 #[cfg(test)]
 #[test]
 fn dr32_native_fill_recording_timing() {
+    dr38_native_fill_recording_measure(false);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn dr38_native_fill_recording_phases() {
+    dr38_native_fill_recording_measure(true);
+}
+
+#[cfg(test)]
+fn dr38_native_fill_recording_measure(profile:bool) {
     use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
     use windows::core::s;
     let _turn=crate::indirect::tests::warp_turn();
@@ -570,12 +582,16 @@ void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, value); }
                 unsafe {std::slice::from_raw_parts_mut(b.cast::<u32>(),words+64).fill(0x5a5a5a5a);}
                 let begin=std::time::Instant::now();
                 let list=host.new_list().expect("recording");
+                let opened=profile.then(std::time::Instant::now);
+                let mut prepared=opened;
                 if native {
                     let descriptors=native_fill_descriptors(host,&dst,128,len).expect("UAV range");
+                    prepared=profile.then(std::time::Instant::now);
                     record_native_fill(host,&list,&dst,descriptors,value,true);
                 } else {
                     list.keep(&root);list.keep(&pso);list.keep(&dst);
                     
+                    prepared=profile.then(std::time::Instant::now);
                     unsafe {
                         wait_for_all(host,&list.list);
                         list.list.SetComputeRootSignature(&root);
@@ -586,6 +602,7 @@ void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, value); }
                         wait_for_all(host,&list.list);
                     }
                 }
+                let recorded=profile.then(std::time::Instant::now);
                 list.close();
                 let record_ns=begin.elapsed().as_nanos();
                 host.execute(&[&list]);
@@ -595,6 +612,9 @@ void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, value); }
                     assert!(out[32..32+words].iter().all(|&v|v==value));
                     assert!(out[..32].iter().chain(&out[32+words..]).all(|&v|v==0x5a5a5a5a));
                     assert!(host.device.GetDeviceRemovedReason().is_ok());
+                }
+                if let (Some(o),Some(p),Some(r))=(opened,prepared,recorded) {
+                    println!("DR38_TRANSFER_PHASE mode=fill bytes={len} value={value} native={native} open_ns={} prepare_ns={} record_body_ns={} close_ns={} total_ns={total_ns}",(o-begin).as_nanos(),(p-o).as_nanos(),(r-p).as_nanos(),record_ns.saturating_sub((r-begin).as_nanos()));
                 }
                 (record_ns,total_ns)
             };
