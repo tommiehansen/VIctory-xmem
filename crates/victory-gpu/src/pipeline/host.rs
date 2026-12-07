@@ -1897,6 +1897,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     #[test]
     fn dr27_pso_ownership_actual_draws() {
+        dr31_pso_independent_fixture(None);
+    }
+
+    #[test]
+    fn dr31_pso_independent_arm() {
+        let arm=std::env::var("VICTORY_DR31_ARM").expect("independent arm");
+        assert!(matches!(arm.as_str(),"baseline"|"candidate"));
+        dr31_pso_independent_fixture(Some(arm=="baseline"));
+    }
+
+    fn dr31_pso_independent_fixture(independent:Option<bool>) {
         use crate::object::{This,slot};
         let host=host().expect("WARP host");
         let device=&host.device;
@@ -2111,6 +2122,22 @@ void main(uint3 id : SV_DispatchThreadID) {
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {
+                if let Some(legacy)=independent {
+                    // A fresh process for each entire arm. Warm each workload
+                    // identically, then measure eight actual complete paths.
+                    for _ in 0..4 {
+                        let (_,copies)=run(legacy,split);
+                        assert_eq!(copies,u64::from(legacy||!readonly));
+                    }
+                    let mut ns=0u128;
+                    for _ in 0..8 {
+                        let (elapsed,copies)=run(legacy,split);
+                        assert_eq!(copies,u64::from(legacy||!readonly));
+                        ns+=elapsed;
+                    }
+                    println!("DR31_PSO_INDEPENDENT kind={kind} split={split} legacy={legacy} ns={ns} exact");
+                    continue;
+                }
                 let (_,base)=run(true,split);
                 let (_,candidate)=run(false,split);
                 let expected_base=u64::from(twin_expected);
