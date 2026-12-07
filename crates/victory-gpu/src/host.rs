@@ -19,6 +19,16 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+macro_rules! dr34_barriers {
+    ($list:expr, $barriers:expr) => {{
+        let list: &ID3D12GraphicsCommandList = &$list;
+        let barriers: &[D3D12_RESOURCE_BARRIER] = $barriers;
+        #[cfg(test)]
+        dr34_barrier_batch(list, barriers, line!());
+        list.ResourceBarrier(barriers)
+    }};
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -2044,17 +2054,17 @@ fn record_twin_copy(
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
     unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
+        dr34_barriers!(list, &[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
             list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
-        list.ResourceBarrier(&[transition(through, dest, source)]);
+        dr34_barriers!(list, &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
-        list.ResourceBarrier(&[transition(through, source, common)]);
+        dr34_barriers!(list, &[transition(through, source, common)]);
     }
 }
 
@@ -4828,12 +4838,25 @@ impl Host {
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
+            #[cfg(test)]
+            let exec_stamp = dr31_stamp();
             self.queue.ExecuteCommandLists(&lists);
+            #[cfg(test)]
+            dr34_queue_elapsed(exec_stamp, 0);
             self.card_sent();
-            let waited = self
-                .queue
-                .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            #[cfg(test)]
+            let signal_stamp = dr31_stamp();
+            let signalled = self.queue.Signal(&self.fence, *submitted);
+            #[cfg(test)]
+            dr34_queue_elapsed(signal_stamp, 1);
+            let waited = signalled.and_then(|()| {
+                #[cfg(test)]
+                let event_stamp = dr31_stamp();
+                let result = self.fence.SetEventOnCompletion(*submitted, self.event);
+                #[cfg(test)]
+                dr34_queue_elapsed(event_stamp, 2);
+                result
+            });
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -4841,7 +4864,11 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
+                    #[cfg(test)]
+                    let wait_stamp = dr31_stamp();
                     WaitForSingleObject(self.event, INFINITE);
+                    #[cfg(test)]
+                    dr34_queue_elapsed(wait_stamp, 3);
                     stood(sent_at);
                     working(true);
                 }
@@ -5419,7 +5446,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { dr34_barriers!(self.list, &[barrier]) };
         }
     }
 
@@ -5472,7 +5499,7 @@ impl HostList {
         // SAFETY: move_copy stores the exact Arc in the list's states.
         let texture = unsafe { &*std::ptr::from_ref(&depth.texture) };
         if let Some(before) = self.move_normalized_copy(depth, wanted) {
-            unsafe { self.list.ResourceBarrier(&[transition(texture,
+            unsafe { dr34_barriers!(self.list, &[transition(texture,
                 D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(wanted as i32))]); }
         }
     }
@@ -5486,7 +5513,7 @@ impl HostList {
     ) {
         let wanted = legal_for(copy.flags(), wanted);
         if let Some(before) = self.move_normalized_copy(copy.clone(), wanted) {
-            unsafe { self.list.ResourceBarrier(&[transition(&copy.texture,
+            unsafe { dr34_barriers!(self.list, &[transition(&copy.texture,
                 D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(wanted as i32))]); }
         }
     }
@@ -5886,10 +5913,10 @@ impl HostList {
                         .then(|| rtstamps::port(|| list, "port: prelude barriers before"))
                         .flatten();
                     if !aliasing.is_empty() {
-                        list.ResourceBarrier(&aliasing);
+                        dr34_barriers!(list, &aliasing);
                     }
                     if !to_copy.is_empty() {
-                        list.ResourceBarrier(&to_copy);
+                        dr34_barriers!(list, &to_copy);
                     }
                 }
                 for (depth, twin, colour) in &syncs {
@@ -5925,17 +5952,17 @@ impl HostList {
                         }
                     }
                     if !before.is_empty() {
-                        list.ResourceBarrier(&before);
+                        dr34_barriers!(list, &before);
                     }
                     view.record(list);
                     if !after.is_empty() {
-                        list.ResourceBarrier(&after);
+                        dr34_barriers!(list, &after);
                     }
                 }
                 if !barriers.is_empty() {
                     #[cfg(feature = "diagnostics")]
                     let _port = rtstamps::port(|| list, "port: prelude barriers after");
-                    list.ResourceBarrier(&barriers);
+                    dr34_barriers!(list, &barriers);
                 }
                 list.Close()
             })
@@ -6353,13 +6380,13 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            dr34_barriers!(self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            dr34_barriers!(self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -6382,13 +6409,13 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            dr34_barriers!(self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            self.list.ResourceBarrier(&[transition(
+            dr34_barriers!(self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -6471,7 +6498,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { dr34_barriers!(self.list, &barriers) };
         }
     }
 
@@ -6496,7 +6523,7 @@ impl HostList {
         );
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { dr34_barriers!(self.list, &[barrier]) };
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
@@ -8771,7 +8798,7 @@ impl Host {
                         D3D12_RESOURCE_STATE_PRESENT,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                     ));
-                    list.ResourceBarrier(&pre);
+                    dr34_barriers!(list, &pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
@@ -8820,7 +8847,7 @@ impl Host {
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     ));
-                    list.ResourceBarrier(&post);
+                    dr34_barriers!(list, &post);
                     true
                 } else {
                     false
@@ -8839,7 +8866,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 ));
-                list.ResourceBarrier(&pre);
+                dr34_barriers!(list, &pre);
                 let recorded = scaler.record(
                     self,
                     slot.map_or(0, |i| i + 1),
@@ -8885,7 +8912,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
-                list.ResourceBarrier(&post);
+                dr34_barriers!(list, &post);
                 true
             } else {
                 false
@@ -8900,20 +8927,20 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
-                list.ResourceBarrier(&pre);
+                dr34_barriers!(list, &pre);
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if composed {
-                        list.ResourceBarrier(&[transition(
+                        dr34_barriers!(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                         let res = crate::capture::read_back(&self.device, list, &back);
-                        list.ResourceBarrier(&[transition(
+                        dr34_barriers!(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -8956,13 +8983,13 @@ impl Host {
                 u.finish(copy);
             }
             let shot = if last {
-                list.ResourceBarrier(&[transition(
+                dr34_barriers!(list, &[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
                 let shot = crate::bench::read_back(&self.device, list, &back);
-                list.ResourceBarrier(&[transition(
+                dr34_barriers!(list, &[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -8974,7 +9001,7 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
-                list.ResourceBarrier(&[transition(
+                dr34_barriers!(list, &[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PRESENT,
@@ -8989,7 +9016,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
-                list.ResourceBarrier(&post);
+                dr34_barriers!(list, &post);
             }
             copy.close();
             let held = p
@@ -9174,9 +9201,9 @@ impl Host {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
                     post.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
                 }
-                list.ResourceBarrier(&pre);
+                dr34_barriers!(list, &pre);
                 list.CopyResource(&scene, texture);
-                list.ResourceBarrier(&post);
+                dr34_barriers!(list, &post);
                 Ok(())
             } else {
                 let mut pre = vec![transition(
@@ -9199,7 +9226,7 @@ impl Host {
                     pre.push(transition(over, over_state, pixel_read));
                     post.push(transition(over, pixel_read, over_state));
                 }
-                list.ResourceBarrier(&pre);
+                dr34_barriers!(list, &pre);
                 let drawn = match (scene_over, scene_view) {
                     (Some((over, _, base, over_format)), _) => composer.record(
                         self,
@@ -9221,7 +9248,7 @@ impl Host {
                     ),
                     (None, None) => Err(windows::core::Error::empty()),
                 };
-                list.ResourceBarrier(&post);
+                dr34_barriers!(list, &post);
                 drawn
             }
         };
@@ -9251,7 +9278,7 @@ impl Host {
         let real_state = crate::framegen::REAL_STATE;
         // SAFETY: an open list; every texture lives through it.
         let composed = unsafe {
-            list.ResourceBarrier(&[
+            dr34_barriers!(list, &[
                 transition(&gen_back, present, target),
                 transition(&real, real_state, target),
             ]);
@@ -9268,7 +9295,7 @@ impl Host {
                         full,
                     )
                 });
-            list.ResourceBarrier(&[
+            dr34_barriers!(list, &[
                 transition(&gen_back, target, present),
                 transition(&real, target, real_state),
             ]);
@@ -9379,13 +9406,13 @@ impl Host {
             copy.keep(&real);
             copy.keep(&back);
             let list = &copy.list;
-            list.ResourceBarrier(&[transition(
+            dr34_barriers!(list, &[transition(
                 &back,
                 D3D12_RESOURCE_STATE_PRESENT,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list.CopyResource(&back, &real);
-            list.ResourceBarrier(&[transition(
+            dr34_barriers!(list, &[transition(
                 &back,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_PRESENT,
@@ -10592,6 +10619,8 @@ pub(crate) struct Dr31Trace {
     pub refs: [usize; 2],
     // close, submission preparation, send/wait, retirement, post-submit
     pub ns: [u128; 5],
+    pub actual_batches: Vec<(usize, u32, Vec<[usize; 6]>)>,
+    pub queue_phases: [u128; 4],
 }
 #[cfg(test)]
 thread_local! {
@@ -10616,4 +10645,36 @@ fn dr31_stamp() -> Option<std::time::Instant> {
 #[cfg(test)]
 fn dr31_elapsed(stamp: Option<std::time::Instant>, phase:usize) {
     if let Some(t)=stamp {dr31_trace(|p|p.ns[phase]+=t.elapsed().as_nanos());}
+}
+
+#[cfg(test)]
+pub(crate) fn dr34_barrier_batch(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER], site: u32) {
+    dr31_trace(|t| {
+        let pointer = |r: &Option<ID3D12Resource>| r.as_ref().map_or(0, |r| r.as_raw() as usize);
+        let batch = barriers.iter().map(|b| unsafe {
+            let kind = b.Type.0 as usize;
+            let flags = b.Flags.0 as usize;
+            match b.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    let x = &b.Anonymous.Transition;
+                    [kind, flags, pointer(&x.pResource), x.Subresource as usize,
+                        x.StateBefore.0 as usize, x.StateAfter.0 as usize]
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                    let x = &b.Anonymous.Aliasing;
+                    [kind, flags, pointer(&x.pResourceBefore), pointer(&x.pResourceAfter), 0, 0]
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                    let x = &b.Anonymous.UAV;
+                    [kind, flags, pointer(&x.pResource), 0, 0, 0]
+                }
+                _ => [kind, flags, 0, 0, 0, 0],
+            }
+        }).collect();
+        t.actual_batches.push((list.as_raw() as usize, site, batch));
+    });
+}
+#[cfg(test)]
+fn dr34_queue_elapsed(stamp: Option<std::time::Instant>, phase: usize) {
+    if let Some(t) = stamp { dr31_trace(|p| p.queue_phases[phase] += t.elapsed().as_nanos()); }
 }
