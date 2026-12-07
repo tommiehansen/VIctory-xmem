@@ -157,6 +157,7 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    pub(crate) native_fill: bool,
 }
 
 #[cfg(windows)]
@@ -213,6 +214,64 @@ impl Shader {
 impl Shader {}
 
 #[cfg(windows)]
+// Recognize only the fully specified native program; no inferred effects.
+fn native_fill_program(programs: &[victory_shader::NativeProgram]) -> bool {
+    use victory_shader::{HwStage, RootParam, RootType, ResourceType, UsedResource};
+    use victory_shader::native::StageIo;
+    let [p] = programs else { return false; };
+    let StageIo::Cs(cs) = &p.io else { return false; };
+    if p.stage != HwStage::Cs || p.wave64 || p.vgprs < 3
+        || cs.rsrc2 != (3 << 1 | 1 << 7) || cs.threads != [64,1,1] { return false; }
+    let layout = [
+        RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2,
+            base_register: 0, user_data: 0, slot: 0 },
+        RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1,
+            base_register: 0, user_data: 2, slot: 1 },
+    ];
+    let used = [UsedResource { kind: ResourceType::Uav, root: RootType::Descriptor,
+        table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0 }];
+    if p.layout.as_slice() != layout || p.used.as_slice() != used { return false; }
+    const WORDS: [u32; 7] = [
+        0x8F04_8803, // s_lshl_b32 s4, s3, 8
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0x4A04_0404, // v_add_nc_u32 v2, s4, v2
+        0x7E02_0202, // v_mov_b32 v1, s2
+        0xDC70_8000, 0x0000_0102, // global_store_dword v2, v1, s[0:1]
+        0xBF81_0000, // s_endpgm
+    ];
+    p.code.len() == WORDS.len()*4
+        && p.code.chunks_exact(4).zip(WORDS).all(|(bytes, word)| bytes == word.to_le_bytes())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dr32_native_fill_identity() {
+    use victory_shader::{NativeProgram, HwStage, RootParam, RootType, ResourceType, UsedResource};
+    use victory_shader::native::{StageIo, ComputeIo};
+    let native=NativeProgram { stage: HwStage::Cs, wave64: false, vgprs: 3,
+        layout: vec![
+            RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 2, slot: 1 },
+        ],
+        used: vec![UsedResource { kind: ResourceType::Uav, root: RootType::Descriptor, table_offset_dwords: 0,
+            lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0 }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1 | 1 << 7, threads: [64,1,1] }),
+        code: [0x8F04_8803u32,0x3404_0082,0x4A04_0404,0x7E02_0202,0xDC70_8000,0x0000_0102,0xBF81_0000]
+            .into_iter().flat_map(u32::to_le_bytes).collect() };
+    assert!(native_fill_program(std::slice::from_ref(&native)));
+    let decoded = victory_shader::gfx10::decode(&native.code).unwrap();
+    let names = decoded.iter().map(|i|i.name().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names, ["s_lshl_b32","v_lshlrev_b32","v_add_nc_u32","v_mov_b32","global_store_dword","s_endpgm"]);
+    for i in 0..native.code.len() {
+        let mut changed=native.clone();changed.code[i]^=1;assert!(!native_fill_program(&[changed]));
+    }
+    let mut changed=native.clone();changed.used[0].slot=2;assert!(!native_fill_program(&[changed]));
+    let mut changed=native.clone();changed.wave64=true;assert!(!native_fill_program(&[changed]));
+    assert!(!native_fill_program(&[native.clone(),native]));
+    println!("DR32_FILL_IDENTITY_EXACT");
+}
+
+#[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
@@ -231,6 +290,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let native_fill = native_fill_program(&programs);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -249,6 +309,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        native_fill,
     })
 }
 
