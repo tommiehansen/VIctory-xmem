@@ -6445,6 +6445,14 @@ impl HostList {
     }
 
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        if let [p] = prepared {
+            #[cfg(feature = "diagnostics")]
+            let started = crate::records::native_profile_start();
+            let key = crate::records::native_raw_key_one(p);
+            #[cfg(feature = "diagnostics")]
+            crate::records::native_profile_end(started,"exact_key_validation",1,key.is_some());
+            return self.prepare_native_raw_singleton(key?, || crate::records::native_raw_publish_borrowed_one(p));
+        }
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         // The native ABI admits at most eight resources. Validate into a
@@ -6520,7 +6528,13 @@ impl HostList {
         let key = crate::records::native_raw_key_one(&prepared);
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",1,key.is_some());
-        let key = key?;
+        self.prepare_native_raw_singleton(key?, || crate::records::native_raw_publish_one(prepared))
+    }
+
+    #[inline]
+    fn prepare_native_raw_singleton(&self, key: crate::records::NativeRawKey,
+        publish: impl FnOnce() -> Option<crate::records::NativeRawLease>) -> Option<u32>
+    {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let mut deferred = self.deferred();
@@ -6530,7 +6544,7 @@ impl HostList {
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },1,hit.is_some());
         if let Some(index) = hit { return Some(index); }
-        let lease = crate::records::native_raw_publish_one(prepared)?;
+        let lease = publish()?;
         let index = lease.index();
         deferred.native_raw.push(lease);
         if cache && deferred.native_raw_cache.len() < 1024 {
