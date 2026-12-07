@@ -164,6 +164,7 @@ pub(super) struct MeshletCache<T> {
     budget: u64,
     track_at: u64,
     tracking: bool,
+    small_started: bool,
     epoch_shift: u32,
     epoch_policy: bool,
     // Created only after actual pressure. Stale keys are generation checked.
@@ -187,7 +188,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, small_started: false, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, bypassed: 0, last_sweep: 0,
         }
@@ -228,6 +229,18 @@ impl<T> MeshletCache<T> {
         let entry=self.map.get_inline(key)?;
         if self.tracking { self.touch(entry); }
         Some(&entry.value)
+    }
+
+    // Read under the existing cache lock on a miss only. This is a hint,
+    // never a reservation; actual block charge is checked on admission.
+    #[inline(always)]
+    pub(super) fn upload_admission(&self) -> (bool, bool) {
+        (self.small_started, self.tracking)
+    }
+
+    #[inline(always)]
+    pub(super) fn note_small_upload(&mut self, small: bool) {
+        self.small_started |= small;
     }
 
     #[cold]
