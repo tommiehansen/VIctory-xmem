@@ -8952,6 +8952,30 @@ impl HwRtManager {
         if sized.is_empty() {
             return;
         }
+        // A single deferred postbuild query cannot benefit from batching.
+        // Keep the original query/copy order without allocating run, source,
+        // page or barrier vectors, or publishing a zero saved-count.
+        if batch_sizes && let [(buffer, readback, off, at, source)] = sized.as_slice() {
+            // SAFETY: the wave's UAV barrier ended the build; the live size
+            // page and readback are already kept on the list.
+            unsafe {
+                l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                    &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: *at,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    },
+                    &[*source],
+                );
+                l.ResourceBarrier(&[crate::host::transition(
+                    buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                l.CopyBufferRegion(readback, *off, buffer, *off, 8);
+                l.ResourceBarrier(&[crate::host::transition(
+                    buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            return;
+        }
         let (can_batch,already_sorted)=if batch_sizes {
             wave_sizes_order(&sized, |(buffer,readback,off,at,_)| {
                 (buffer.as_raw() as usize,readback.as_raw() as usize,*off,*at)
