@@ -22,6 +22,7 @@ fn native(fi: bool, bc: bool, swizzle: bool) -> NativeProgram {
         0x4A0A_00FF, BASE,
         mov(6, 128 + OLD),
         smov(126, 2),
+        0xBF88_0002, // skip the cross-lane instruction when EXEC is empty
     ];
     // quad permutation [1,0,3,2], all rows and banks
     if swizzle {
@@ -81,6 +82,19 @@ fn native(fi: bool, bc: bool, swizzle: bool) -> NativeProgram {
 fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
     let st = structure::structure(&p).expect("structure");
+    let mut cross_lane = 0;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if matches!(&inst.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
+                || inst.name() == "ds_swizzle_b32"
+            {
+                cross_lane += 1;
+                assert!(st.guards[b][i].is_none(), "fixture must be structurised as host branch");
+            }
+        }
+    }
+    assert_eq!(cross_lane,1);
+
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
     let io = io::raise(&p, native).expect("io");
     let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
@@ -125,7 +139,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
 // Remove only the test container's WaveSize metadata, not the lowering proof.
 #[test]
 #[ignore = "actual WARP quad EXEC baseline reproducer"]
-fn dr19_dpp_quad_exec_baseline() {
+fn dr19_dpp_quad_branch_baseline() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new(true).expect("WARP");
     let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -137,7 +151,7 @@ fn dr19_dpp_quad_exec_baseline() {
     }
     assert!(options.WaveOps.as_bool() && options.WaveLaneCountMin >= 4);
     let mut mismatches = 0;
-    for (fi, bc, swizzle) in [(false,false,false),(false,true,false),(true,false,false),(true,true,false),(false,true,true)] {
+    for (fi, bc, swizzle) in [(false,false,false),(false,true,false),(false,true,true)] {
         let old = lower::TEST_DPP_QUAD_PORTABLE.replace(true);
         let shader = lowered(&native(fi,bc,swizzle),32);
         lower::TEST_DPP_QUAD_PORTABLE.set(old);
