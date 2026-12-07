@@ -1594,3 +1594,99 @@ mod dr23_lane_direct_head {
         assert!(failures.is_empty(),"positive medians {failures:?}");
     }
 }
+
+#[cfg(test)]
+mod dr27_lane_causal {
+    use super::*;
+    use std::{sync::{Arc,Barrier,atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst}},time::Instant};
+
+    const PRODUCERS:usize=4;
+    const JOBS:usize=512;
+    struct Probe {
+        queue:usize, seq:usize, born:Instant,
+        next:Arc<[AtomicUsize;PRODUCERS]>,
+        done:Arc<AtomicUsize>,
+        latency:Arc<Mutex<Vec<u128>>>,
+        gate:Option<Arc<AtomicBool>>,
+    }
+    impl Work for Probe {
+        type Ask=Arc<AtomicBool>;
+        fn ask(&self)->Option<Self::Ask>{self.gate.clone()}
+        fn met(ask:&Self::Ask)->bool{ask.load(SeqCst)}
+        fn shows(&self)->bool{false}
+        fn runs(&self)->bool{false}
+        fn folded(&self)->bool{self.gate.is_some()}
+        fn unfold(mut self)->Vec<Self>{assert!(self.gate.take().unwrap().load(SeqCst));vec![self]}
+        fn go(self,forced:bool){
+            assert!(!forced && self.gate.is_none());
+            assert_eq!(self.next[self.queue].fetch_add(1,SeqCst),self.seq);
+            self.latency.lock().unwrap().push(self.born.elapsed().as_nanos());
+            self.done.fetch_add(1,SeqCst);
+        }
+    }
+    fn quantile(mut data:Vec<u128>,pct:usize)->u128{
+        data.sort_unstable();data[(data.len()-1)*pct/100]
+    }
+    fn measure(legacy:bool,folded:bool)->[u128;6]{
+        DR23_LANE_LEGACY.set(legacy);
+        let lane=Lane::<Probe>::new();
+        let start=Barrier::new(PRODUCERS+1);
+        let next=Arc::new(std::array::from_fn(|_|AtomicUsize::new(0)));
+        let done=Arc::new(AtomicUsize::new(0));
+        let latency=Arc::new(Mutex::new(Vec::new()));
+        let push=Mutex::new(Vec::new());
+        let mut steps=Vec::new();
+        let mut blocked=0u128;
+        let began=Instant::now();
+        std::thread::scope(|scope|{
+            for q in 0..PRODUCERS {
+                let (next,done,latency)=(&next,&done,&latency);
+                let (lane,start,push)=(&lane,&start,&push);
+                scope.spawn(move||{
+                    start.wait();
+                    let mut times=Vec::with_capacity(JOBS);
+                    for seq in 0..JOBS {
+                        let gate=if folded && seq%4==0 {Some(Arc::new(AtomicBool::new(false)))}else{None};
+                        let p=Probe{queue:q,seq,born:Instant::now(),next:next.clone(),done:done.clone(),latency:latency.clone(),gate:gate.clone()};
+                        let t=Instant::now();
+                        lane.push(q+1,[p]);
+                        times.push(t.elapsed().as_nanos());
+                        if let Some(gate)=gate {std::thread::yield_now();gate.store(true,SeqCst);lane.wake();}
+                    }
+                    push.lock().unwrap().extend(times);
+                });
+            }
+            start.wait();
+            while done.load(SeqCst)<PRODUCERS*JOBS {
+                assert!(began.elapsed().as_secs()<30,"lane stalled");
+                let t=Instant::now();
+                if lane.step(u64::MAX){steps.push(t.elapsed().as_nanos());}
+                else{blocked+=1;std::thread::yield_now();}
+            }
+        });
+        let elapsed=began.elapsed().as_nanos();
+        let state=lane.lock();
+        assert!(state.items.is_empty() && state.running.is_none());
+        assert_eq!((state.runs,state.presents),(0,0));
+        assert!(next.iter().all(|n|n.load(SeqCst)==JOBS));
+        let l=latency.lock().unwrap().clone();
+        let p=push.into_inner().unwrap();
+        assert_eq!(l.len(),PRODUCERS*JOBS);assert_eq!(p.len(),PRODUCERS*JOBS);
+        [elapsed,quantile(l,99),quantile(p,99),quantile(steps,99),blocked,PRODUCERS as u128*JOBS as u128]
+    }
+    #[test]
+    fn concurrent_lane_tail_diagnostic(){
+        for folded in [false,true] {
+            for legacy in [true,false]{measure(legacy,folded);}
+            for pair in 0..16 {
+                for legacy in if pair%2==0 {[true,false]}else{[false,true]} {
+                    println!("DR27_LANE_AB folded={folded} pair={pair} legacy={legacy} metrics={:?}",measure(legacy,folded));
+                }
+                for arm in 0..2 {
+                    println!("DR27_LANE_AA folded={folded} pair={pair} arm={arm} metrics={:?}",measure(true,folded));
+                }
+            }
+        }
+        DR23_LANE_LEGACY.set(false);
+    }
+}
