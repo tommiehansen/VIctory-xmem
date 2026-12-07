@@ -161,7 +161,6 @@ pub(super) struct Stats {
 pub(super) struct MeshletCache<T> {
     // One pointer per map slot, as in the original Arc<DecodedIb> table.
     map: AddressMap<Key, Entry<T>>,
-    first: Option<(Key, Entry<T>)>,
     budget: u64,
     track_at: u64,
     tracking: bool,
@@ -189,7 +188,7 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), first: None, budget, track_at: 0, tracking: true, small_started: false, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
+            map: AddressMap::new(indexed), budget, track_at: 0, tracking: true, small_started: false, epoch_shift: (budget >> 20).max(1).ilog2().saturating_sub(3).min(6), epoch_policy: false, eviction: None, probation: None, entries: 0, groups: Groups::new(), bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, bypassed: 0, last_sweep: 0,
         }
@@ -212,7 +211,7 @@ impl<T> MeshletCache<T> {
     // recency only as ownership approaches the budget, before eviction.
     #[inline]
     pub(super) fn get_lazy(&self, key: &Key, clock: impl FnOnce() -> u64) -> Option<&T> {
-        let entry = self.get_entry(key)?;
+        let entry = self.map.get_inline(key)?;
         if self.bytes >= self.track_at {
             let now = clock();
             if now > entry.used.load(Ordering::Relaxed) {
@@ -227,28 +226,9 @@ impl<T> MeshletCache<T> {
     // clock on misses or hits, and at most one recency write per epoch.
     #[inline(always)]
     pub(super) fn get_packed(&self,key:&Key)->Option<&T> {
-        let entry=self.get_entry(key)?;
+        let entry=self.map.get_inline(key)?;
         if self.tracking { self.touch(entry); }
         Some(&entry.value)
-    }
-
-    #[inline(always)]
-    fn get_entry(&self,key:&Key)->Option<&Entry<T>> {
-        if let Some((stored,entry))=&self.first {
-            (stored==key).then_some(entry)
-        } else {
-            self.map.get_inline(key)
-        }
-    }
-
-    // Only the first successful dedicated admission stays inline. Transfer it
-    // into the existing map before any later admission or pressure operation.
-    #[cold]
-    fn materialize_first(&mut self) {
-        if let Some((key,entry))=self.first.take() {
-            let old=self.map.insert_inline(key,entry);
-            debug_assert!(old.is_none());
-        }
     }
 
     // Read under the existing cache lock on a miss only. This is a hint,
@@ -275,38 +255,34 @@ impl<T> MeshletCache<T> {
 
     #[inline]
     pub(super) fn insert_packed(&mut self,key:Key,value:T,group:Option<u64>,charge:u64)->Removed<T> {
-        if self.first.is_some() { self.materialize_first(); }
-        let group=group.map(|g|NonZeroU64::new(g).expect("nonzero committed block identity"));
-        // Normal admission never needs the pressure queue or probation.
-        // Cold entries use admission serials; only reused entries need a
-        // recency epoch. Avoid clock/epoch work and repeated peak updates.
-        if charge!=0 && charge<=self.budget && self.bytes<=self.budget-charge && self.eviction.is_none() {
+        // All admitted bytes are bounded by budget. One remaining-capacity
+        // comparison covers both the per-charge and total-charge checks.
+        if charge!=0 && charge<=self.budget-self.bytes && self.eviction.is_none() {
             self.misses+=1;
-            let added=self.add_charge(group,charge);
+            // Dedicated allocations need no group lookup or Option conversion.
+            let (allocation,added)=match group {
+                None=>(charge.checked_mul(2).expect("budget charge"),charge),
+                Some(id)=>{
+                    let id=NonZeroU64::new(id).expect("nonzero committed block identity");
+                    (Self::allocation(Some(id),charge),self.groups.add(id.get(),charge))
+                }
+            };
             self.bytes+=added;
-            let allocation=Self::allocation(group,charge);
             let entry=Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses};
-            if self.misses==1 && self.entries==0 && group.is_none() {
-                self.first=Some((key,entry));
-                self.entries=1;
-                self.tracking=self.bytes>=self.track_at;
-                self.peak=self.peak.max(self.bytes);
-                return Removed::new();
-            }
-            let mut dropped=Removed::new();
             if let Some(old)=self.map.insert_inline(key,entry) {
                 Self::release_charge(&mut self.groups,&mut self.bytes,&old);
-                dropped.push(old.value);
                 self.tracking=self.bytes>=self.track_at;
-            } else {
-                self.entries+=1;
+                self.peak=self.peak.max(self.bytes);
+                return Removed::One(old.value);
             }
+            self.entries+=1;
             if added!=0 {
                 self.tracking=self.bytes>=self.track_at;
                 self.peak=self.peak.max(self.bytes);
             }
-            return dropped;
+            return Removed::Empty;
         }
+        let group=group.map(|g|NonZeroU64::new(g).expect("nonzero committed block identity"));
         self.insert_inner(key,value,group,charge,0)
     }
 
@@ -384,7 +360,6 @@ impl<T> MeshletCache<T> {
     #[cold]
     #[inline(never)]
     fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Removed<T> {
-        if self.first.is_some() { self.materialize_first(); }
         self.misses += 1;
         let mut dropped = Removed::new();
         if charge == 0 || charge > self.budget {
@@ -480,15 +455,7 @@ impl<T> MeshletCache<T> {
     pub(super) fn invalidate(&mut self, spans: &Spans) {
         let groups = &mut self.groups;
         let bytes = &mut self.bytes;
-        let removed = if let Some((key,_))=&self.first {
-            if spans.containing(key.0).is_some() {
-                let (_,entry)=self.first.take().expect("inline first entry");
-                Self::release_charge(groups,bytes,&entry);
-                1
-            } else { 0 }
-        } else {
-            self.map.invalidate(spans, |_, entry, _| Self::release_charge(groups, bytes, entry))
-        };
+        let removed = self.map.invalidate(spans, |_, entry, _| Self::release_charge(groups, bytes, entry));
         self.entries -= removed;
         self.tracking=self.bytes>=self.track_at;
         self.freed += removed as u64;
@@ -501,7 +468,6 @@ impl<T> MeshletCache<T> {
     pub(super) fn trim_idle(&mut self, now: u64) -> Removed<T> {
         if now.saturating_sub(self.last_sweep) < SWEEP_MS { return Removed::new(); }
         self.last_sweep = now;
-        if self.first.is_some() { self.materialize_first(); }
         let keys: Vec<_> = self.map.iter().filter_map(|(key, entry)| {
             (now.saturating_sub(entry.used.load(Ordering::Relaxed)) >= IDLE_MS).then_some(*key)
         }).collect();
@@ -526,41 +492,6 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-
-    #[test]
-    fn hwrt_meshlet_inline_first_admission_exact() {
-        for indexed in [false,true] {
-            let mut cache=MeshletCache::new_packed(indexed,256);
-            let key=(0x1000,3,false);
-            let other=(0x1000,3,true);
-            let a=Arc::new(1);
-            assert!(cache.insert_packed(key,a.clone(),None,64).is_empty());
-            assert!(cache.first.is_some());
-            assert_eq!(cache.map.len(),0);
-            assert_eq!(cache.get_packed(&key),Some(&a));
-            assert!(cache.get_packed(&other).is_none());
-            cache.invalidate(&Spans::One((0x1001,0x2000)));
-            assert_eq!(cache.stats().bytes,64);
-            let b=Arc::new(2);
-            let removed=cache.insert_packed(key,b.clone(),None,64);
-            assert!(cache.first.is_none());
-            assert_eq!(cache.map.len(),1);
-            assert_eq!(removed.as_slice(),&[a.clone()]);
-            assert_eq!(cache.get_packed(&key),Some(&b));
-            assert_eq!(cache.stats().bytes,64);
-            drop(removed);
-            assert_eq!(Arc::strong_count(&a),1);
-            cache.invalidate(&Spans::One((0x1000,0x1001)));
-            assert_eq!(cache.stats().bytes,0);
-            assert_eq!(Arc::strong_count(&b),1);
-            let mut fresh=MeshletCache::new_packed(indexed,256);
-            fresh.insert_packed(key,7,None,64);
-            fresh.invalidate(&Spans::joined(vec![(0,1),(0x1000,0x1001)]));
-            assert!(fresh.first.is_none());
-            assert_eq!(fresh.stats().freed,1);
-            assert_eq!(fresh.stats().bytes,0);
-        }
-    }
 
     #[test]
     fn hwrt_meshlet_cache_retirement_preserves_order_and_ownership() {
