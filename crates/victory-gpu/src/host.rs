@@ -4236,30 +4236,29 @@ impl Host {
         let landed_at = crate::framegen::direct().then(std::time::Instant::now);
         let mut stage = crate::timeline::span("landing: the flights");
         {
-            let flights: Vec<&Flight> = items
-                .iter()
-                .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
-                    _ => None,
-                })
-                .collect();
-            if !flights.is_empty() {
+            // Count flights without allocating on the normal relay path.
+            let flights = items.iter().filter(|item| matches!(item, Late::Run(_))).count();
+            if flights != 0 {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    let runs: Vec<&HostList> = flights
+                    let runs: Vec<&HostList> = items
                         .iter()
+                        .filter_map(|item| match item {
+                            Late::Run(flight) => Some(flight),
+                            _ => None,
+                        })
                         .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
                         .collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
-                        flights.len(),
+                        flights,
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
                     ));
                 }
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
-                RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
+                RELAY_STATS[1].fetch_add(flights as u64, Ordering::Relaxed);
             }
         }
         // In the order given: what tells the title the card is done.
