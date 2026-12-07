@@ -484,6 +484,7 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    fixed_triangle: bool,
     // Raw console coverage; none means all samples.
     sample_mask: Option<u64>,
     // Only masks that can change the selected PSO. Native targets are
@@ -1294,6 +1295,7 @@ impl State {
             root_side
         );
         self.pipeline = pipeline as usize;
+        self.fixed_triangle = crate::pipeline::fixed_triangle(pipeline);
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1319,6 +1321,7 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        self.fixed_triangle = crate::pipeline::fixed_triangle(pipeline);
         if self.sample_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
             self.sample_mask = None;
             self.coverage_mask = None;
@@ -1878,6 +1881,16 @@ impl State {
             );
         }
         true
+    }
+
+    // Immutable property of the title pipeline, not its target variant.
+    #[inline]
+    fn fixed_triangle_pipeline(&self) -> bool {
+        #[cfg(test)]
+        if DR19_LEGACY_DRAW.get() {
+            return crate::pipeline::fixed_triangle(self.pipeline as This);
+        }
+        self.fixed_triangle
     }
 
     fn draw_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
@@ -5502,7 +5515,7 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let supported = !crate::pipeline::fixed_triangle(self.pipeline as This)
+        let supported = !self.fixed_triangle_pipeline()
             || (self.topology, vertices, instances, first, first_instance) == (4, 3, 1, 0, 0);
         let prepared = if supported { self.prepare(list, false) } else { None };
         // A pipeline with the rectangle geometry stage draws the title's
@@ -5626,7 +5639,7 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let prepared = if !lost && !crate::pipeline::fixed_triangle(self.pipeline as This) {
+        let prepared = if !lost && !self.fixed_triangle_pipeline() {
             self.prepare(list, true)
         } else { None };
         let ran = prepared.is_some();
@@ -5772,7 +5785,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        if crate::pipeline::fixed_triangle(self.pipeline as This) {
+        if self.fixed_triangle_pipeline() {
             why("fixed procedural triangle needs direct draw arguments");
             return false;
         }
