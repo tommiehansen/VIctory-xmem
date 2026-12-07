@@ -1321,6 +1321,11 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn dr19_test_native_bound(&self) -> crate::pipeline::host::Bound {
+        self.native_targets.clone()
+    }
+
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {
         let next=(mask!=u64::MAX).then_some(mask);
         if self.sample_mask!=next {

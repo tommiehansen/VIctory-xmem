@@ -1992,7 +1992,10 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         assert_eq!(unsafe{color.GetDesc()}.SampleDesc.Count,4);
         let mut slot=[0u64;16];
         let handle=slot.as_mut_ptr() as u64;
-        crate::descriptor::create_rtv(std::ptr::null(),target,std::ptr::null(),handle);
+        // A native MSAA view has the multisampled dimension, not a 2D
+        // view of mip zero. The test must use the actual title descriptor.
+        let view=[DXGI_FORMAT_R32_FLOAT.0 as u32,D3D12_RTV_DIMENSION_TEXTURE2DMS.0 as u32,0,0,0,0];
+        crate::descriptor::create_rtv(std::ptr::null(),target,&view,handle);
         let make=|desc:&D3D12_RESOURCE_DESC,heap,state| {
             let mut out:Option<ID3D12Resource>=None;
             unsafe {device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:heap,..Default::default()},

@@ -2709,12 +2709,18 @@ pub(crate) fn dr19_record_native_mask_replay(
     with_state(this,|host,state| {
         state.set_targets(host,&[handle],0);
         setup(host,state);
+        let bound=state.dr19_test_native_bound();
+        assert_eq!(bound.samples,4);
+        assert_eq!(bound.topology,4);
+        assert_eq!(bound.targets,[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT]);
     });
     let mask_x:extern "system" fn(This,u64)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[142])};
     let draw:extern "system" fn(This,u32,u32,u32,u32)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[12])};
     clear_rtv(this,handle,&[0.0;4],0,std::ptr::null());
     mask_x(this,mask);
+    let first=crate::draw::drawn();
     draw(this,3,1,0,0);
+    assert_eq!(crate::draw::drawn(),first+1,"native first draw did not execute");
     // Exercise the real cut/replay path after a recorded draw. The
     // artificial wait is always satisfied, so submit the old part first.
     cut(this,ValueWait {address:0,comparison:8,reference:0,wide:false});
@@ -2723,6 +2729,8 @@ pub(crate) fn dr19_record_native_mask_replay(
     crate::host::host().unwrap().execute(&[&list.earlier[0].host]);
     clear_rtv(this,handle,&[0.0;4],0,std::ptr::null());
     // Do not set mask, topology, viewport, or target again.
+    let first=crate::draw::drawn();
     draw(this,3,1,0,0);
+    assert_eq!(crate::draw::drawn(),first+1,"native replay draw did not execute");
     finish(host_list(this).expect("actual replay recording"));
 }
