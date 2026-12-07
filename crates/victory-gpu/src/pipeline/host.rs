@@ -2893,7 +2893,7 @@ mod tests {
         // coverage for each stable scene. The optimistic seed only permits
         // measuring the prior pass; it is never used as a draw predicate.
         let mut regressions=Vec::new();
-        for (count,instances) in [(64,128),(256,512),(65,128)] {
+        for (count,instances) in [(64u32,128u32),(256,512),(65,128)] {
             for (prev,hidden,pattern,same) in [
                 (0,0,0,true),(count/2,count/2,0,true),(count/2,count/2,1,true),
                 (count,count,0,true),(count,0,0,false),(0,count,0,false),
