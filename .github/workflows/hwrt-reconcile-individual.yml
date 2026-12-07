@@ -35,7 +35,7 @@ jobs:
     env:
       OLD_BASE: 8c4e6633098326b94873f86140974306824b0cce
       NEW_BASE: b5ee9dfe45797078b6494f318ad55d2b1bafe21c
-      RESOLUTION: 55c5bb8e4aae64845d0f5c0789bc9615800b2f5d
+      RESOLUTION: 9c23d4aa389f8dfcb5d8d28b430259340dcee190
       RESOLUTION_OLD: 3420c344bb918a9fcd0411b4e1e047f5d10d1cac
       OLD_HEAD: ${{ matrix.ref }}
       PR_NUMBER: ${{ matrix.pr }}
@@ -105,7 +105,7 @@ jobs:
           git merge-base --is-ancestor "$NEW_BASE" HEAD
           test -z "$(git status --porcelain)"
           echo "CANDIDATE $candidate" | tee "$audit/candidate.txt"
-          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-b5ee9dfe-v2"
+          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-b5ee9dfe-v3"
       - uses: dtolnay/rust-toolchain@stable
       - name: Production compilation and exact tests
         shell: bash
