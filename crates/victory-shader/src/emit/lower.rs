@@ -6986,6 +6986,50 @@ impl<'a> Lower<'a> {
         }
     }
 
+    // Exact direct source bit for the simplest scalar EXEC cases.
+    // A branch must be a single edge from the all-lane entry block.
+    // Otherwise reach is only a necessary condition, not a lane census.
+    fn scalar_source_active(&mut self, inst: &Inst, guard: Option<V>, src: V, span: u32) -> Option<V> {
+        if self.x.native.wave64 || self.s.wave_size != Some(32)
+            || self.counted_dispatch || self.partial_active.is_some()
+            || !self.s.threads.is_some_and(|t| t.iter().product::<u32>() % span == 0)
+        { return None; }
+        let b = self.cur_ir;
+        let mask = if self.all_lane_block(b) && guard.is_some() {
+            let lo = inst.read(Reg::S(EXEC))?;
+            self.x.st.mask_bits(lo, None)?
+        } else if guard.is_none() && self.x.p.blocks[b].preds.as_slice() == [0]
+            && self.x.p.blocks[0].preds.is_empty()
+            && self.all_lane_block(0) && !self.x.st.wide.contains(&0)
+            && !self.x.st.helped.contains(&0)
+        {
+            let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[0] else { return None; };
+            if taken == not_taken || (b != taken && b != not_taken) { return None; }
+            self.x.st.reach[b]
+        } else { return None; };
+        let (atom, lo, hi) = self.x.st.bools.node(mask)?;
+        let invert = match (lo, hi) {
+            (Bool::FALSE, Bool::TRUE) => false,
+            (Bool::TRUE, Bool::FALSE) => true,
+            _ => return None,
+        };
+        let word = match atom {
+            Atom::Opaque(lo, hi) if lo == hi && !self.dead_mask_leaf(lo, hi) => {
+                let Val::I32(v) = self.get(lo).ok()? else { return None; };
+                v
+            }
+            Atom::Constant(k) => self.s.m.i32(k as u32),
+            _ => return None,
+        };
+        let c = self.cur;
+        // The admitted row/octet and physical Wave32 proof bound src to 0..31.
+        let bit = self.s.m.bin(c, Bin::LShr, word, src);
+        let one = self.s.m.i32(1);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(c, if invert { pred::EQ } else { pred::NE }, bit, zero))
+    }
+
     /// Whether host lane `src` (in `0..wave_size`) satisfies `cond`, via `waveActiveBallot`.
     fn lane_active(&mut self, cond: V, src: V) -> V {
         self.s.flags |= flags::WAVE_OPS;
@@ -7721,7 +7765,9 @@ impl<'a> Lower<'a> {
                 let check_source = check_source && TEST_DPP_EXEC_FIX.get();
                 if check_source {
                     let active = self.active_guard(guard).unwrap_or_else(|| self.s.m.bool(true));
-                    let valid = self.lane_active(active, src);
+                    let valid = if let Some(valid) = self.scalar_source_active(inst, guard, src, 4) {
+                        valid
+                    } else { self.lane_active(active, src) };
                     let safe = self.s.m.select(c, valid, src, lane);
                     let read = self.read_lane(x, safe);
                     let zero = self.s.m.i32(0);
@@ -13462,12 +13508,18 @@ impl<'a> Lower<'a> {
                 let z = k(self, 0);
                 x = self.s.m.select(c, active, x, z);
             } else if complete && inside.is_none() {
-                let bit = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
-                let read = self.read_lane(bit, safe_src);
-                let z = k(self, 0);
-                inside = Some(self.s.m.cmp(c, pred::NE, read, z));
+                inside = Some(if let Some(valid) = self.scalar_source_active(inst, guard, safe_src, span) {
+                    valid
+                } else {
+                    let bit = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
+                    let read = self.read_lane(bit, safe_src);
+                    let z = k(self, 0);
+                    self.s.m.cmp(c, pred::NE, read, z)
+                });
             } else {
-                let valid = self.lane_active(active, safe_src);
+                let valid = if let Some(valid) = self.scalar_source_active(inst, guard, safe_src, span) {
+                    valid
+                } else { self.lane_active(active, safe_src) };
                 inside = Some(match inside {
                     Some(ok) => self.s.m.bin(c, Bin::And, ok, valid),
                     None => valid,
