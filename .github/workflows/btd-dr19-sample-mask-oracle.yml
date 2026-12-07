@@ -1,0 +1,14 @@
+name: DR XIX sample mask baseline oracle
+on:
+  push:
+    branches: ['btd/dr19-sample-mask-oracle-20261207']
+jobs:
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr19_sample_mask_actual_coverage_oracle -- --nocapture --test-threads=1

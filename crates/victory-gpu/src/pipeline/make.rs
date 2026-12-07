@@ -942,3 +942,13 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
     }
 }
+
+#[cfg(test)]
+impl Pending {
+    pub(super) fn dr19_ready_graphics(pso: HostPipeline, graphics: GraphicsState) -> Self {
+        let p=Self::new(Vec::new(),Some(Box::new(graphics)));
+        assert!(p.made.set(Some(pso)).is_ok());
+        p.used.store(true,Ordering::Relaxed);
+        p
+    }
+}

@@ -1757,6 +1757,113 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle() {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let ps=compile(&dxc,dir.path(),PS,"ps_6_6");
+        let (root,_)=root_signature(device,&[],&[],false).expect("graphics root signature");
+        let mut g=GraphicsState::default();
+        g.depth.DepthEnable=false.into();
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let desc=D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature:unsafe{std::mem::transmute_copy(&root)},
+            VS:code(&vs),PS:code(&ps),BlendState:g.blend,
+            SampleMask:g.sample_mask,RasterizerState:g.rasterizer,DepthStencilState:g.depth,
+            PrimitiveTopologyType:g.topology,NumRenderTargets:1,RTVFormats:g.targets.RTFormats,
+            SampleDesc:g.samples,..Default::default()
+        };
+        let pso:ID3D12PipelineState=unsafe{device.CreateGraphicsPipelineState(&desc)}.expect("actual graphics PSO");
+        let pipeline=HostPipeline {
+            compute:false,mesh:false,pso,root,stages:Vec::new(),slots:0,inputs:Vec::new(),
+            rects:false,name:"DR19 baseline coverage".to_owned(),state:String::new()
+        };
+        let mut color:Option<ID3D12Resource>=None;
+        let mut readback:Option<ID3D12Resource>=None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                    MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:g.samples,
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+                    MipLevels:1,SampleDesc:g.samples,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let color=color.unwrap();
+        let readback=readback.unwrap();
+        crate::pipeline::dr19_with_test_graphics(pipeline,g,|pipeline| {
+            // The all-on control must execute correctly before testing the
+            // missing slot. Then exercise complementary masks, empty, and
+            // every single-sample 2x2 pattern, not just a popcount.
+            for bits in [15u32,5,10,0,1,2,4,8,3,6,9,12,7,11,13,14] {
+                let mask=(0..4).fold(0u64,|m,i|m|(u64::from((bits>>i)&1)<<(16*i)));
+                let rtv=host.rtv(Some(&color),None);
+                crate::list::dr19_record_mask_probe(pipeline,mask,|list,state| {
+                    let vp=D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0};
+                    let rect=windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4};
+                    state.set_topology(list,4);
+                    state.set_viewports(list,&[vp]);
+                    state.set_scissors(list,&[rect]);
+                    unsafe {
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                    }
+                },|list| {
+                    unsafe {
+                        list.list.ResourceBarrier(&[crate::host::transition(&color,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),
+                            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    Width:4,Height:4,Depth:1,RowPitch:256}
+                            }}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&color),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        list.list.ResourceBarrier(&[crate::host::transition(&color,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    }
+                    list.close();
+                    host.execute(&[list]);
+                });
+                let mut ptr=std::ptr::null_mut();
+                let actual:[u32;16]=unsafe {
+                    device.GetDeviceRemovedReason().unwrap();
+                    readback.Map(0,None,Some(&mut ptr)).unwrap();
+                    let pixels=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                    readback.Unmap(0,None);
+                    pixels
+                };
+                let expected:[u32;16]=std::array::from_fn(|i| {
+                    let lane=(i%2)+2*((i/4)%2);
+                    if bits&(1<<lane)!=0 {u32::MAX}else{0}
+                });
+                println!("DR19_SAMPLE_MASK_EXECUTED bits={bits:#x} covered={} expected={}",
+                    actual.iter().filter(|&&v|v==u32::MAX).count(),expected.iter().filter(|&&v|v==u32::MAX).count());
+                assert_eq!(actual,expected,"sample-mask coverage mismatch bits={bits:#x}");
+            }
+        });
+    }
+
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),

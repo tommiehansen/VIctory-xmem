@@ -1177,3 +1177,18 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_with_test_graphics<R>(
+    pso:host::HostPipeline, graphics:host::GraphicsState, f:impl FnOnce(This)->R
+)->R {
+    let pipeline=Box::new(Pipeline {
+        object:Object::new(&FUNCTIONS),packet:[0;8],shaders:Vec::new(),
+        bound:std::sync::atomic::AtomicBool::new(true),
+        host:Arc::new(make::Pending::dr19_ready_graphics(pso,graphics)),
+        builder:false,native:None,
+    });
+    let result=f(std::ptr::from_ref(&*pipeline).cast());
+    drop(pipeline);
+    result
+}
