@@ -29,7 +29,11 @@ pub(crate) const SOURCES: usize = 4;
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
+#if COMPACT_SOURCE_ROOT
+#define RS "SRV(t0), SRV(t4), UAV(u0), UAV(u1)"
+#else
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+#endif
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
@@ -98,10 +102,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
+#if !SINGLETON_GROUP
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
@@ -163,6 +169,48 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         }
         cost *= job.x >> 16;
     }
+#if SINGLETON_GROUP && PREFIX
+    // One active job in this group: no shared prefix, no group atomics
+    // and no group synchronization. Reserve exactly the original saturated
+    // prefix, including all five budget counters, before writing the record.
+    // The branch is group-uniform; inactive lanes perform no work here.
+    uint group_first = id.x - gi;
+    if (count > group_first && count - group_first == 1u) {
+        if (!active) return;
+        uint before = 0;
+        uint total = min(BUDGET + 1u, cost);
+        if (total > 0) {
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, min(BUDGET, before + total), prev);
+                if (prev == before) break;
+                before = prev;
+            }
+        }
+        uint told;
+        if (cost >= (1u << 22)) budget.InterlockedMax(16, cost, told);
+        if (kind > 2 && asked > 0) {
+            budget.InterlockedMax(4, asked, told);
+            budget.InterlockedAdd(8, min(asked, 1u << 24), told);
+        }
+        if (cost > 0 && total > BUDGET - before) {
+            budget.InterlockedAdd(12, 1, told);
+            record[0] = 0;
+            record[1] = 0;
+            if (kind > 1) record[2] = 0;
+        }
+        for (uint s = 0; s < words; s++) dst_args.Store(job.z + s * 4, record[s]);
+        return;
+    }
+#endif
+#if SINGLETON_GROUP
+    if (gi == 0) {
+        largest_asked = 0;
+        all_asked = 0;
+    }
+#endif
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -602,12 +650,15 @@ pub(super) fn record_sized(
         }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
-        for (i, source) in sources.into_iter().enumerate() {
+        // Compact single-source root signature omits three unused SRVs.
+        // The metadata belongs to the immutable PSO, never to a guest job.
+        let source_count=c.batch_sources;
+        for (i, source) in sources.into_iter().take(source_count).enumerate() {
             l.SetComputeRootShaderResourceView(i as u32, source);
         }
-        l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        l.SetComputeRootShaderResourceView(source_count as u32, jobs);
+        l.SetComputeRootUnorderedAccessView(source_count as u32 + 1, dst.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(source_count as u32 + 2, budget);
         if let Some((signature, table, offset)) = dispatch {
             l.ExecuteIndirect(signature, 1, table, offset + 4, None::<&ID3D12Resource>, 0);
         } else {

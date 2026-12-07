@@ -251,6 +251,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    batch_sources: usize,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -343,6 +344,7 @@ fn one_dim() -> bool {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let batch_sources=if source.starts_with("#define SINGLE_SOURCE 1\n#define COMPACT_SOURCE_ROOT 1\n"){1}else{batch::SOURCES};
     let parallel = true;
     let source = &format!(
         "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define ONE_DIM {}\n{source}",
@@ -398,7 +400,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         })?;
         #[cfg(feature = "diagnostics")]
         crate::host::name(&pso, || crate::replay::play::CLAMP.into());
-        Ok(Clamp { root, pso })
+        Ok(Clamp { root, pso, batch_sources })
     }
 }
 
@@ -703,7 +705,7 @@ fn batch_small_instance_source() -> String {
 }
 
 fn batch_single_source()->String{
-    format!("#define SINGLE_SOURCE 1\n{}",batch::SOURCE)
+    format!("#define SINGLE_SOURCE 1\n#define COMPACT_SOURCE_ROOT 1\n#define SINGLETON_GROUP 1\n{}",batch::SOURCE)
 }
 
 #[cfg(test)]
@@ -1117,7 +1119,7 @@ void main() {
                 },
                 ..Default::default()
             })?;
-            Ok(Clamp { root, pso })
+            Ok(Clamp { root, pso, batch_sources: batch::SOURCES })
         }
     }
 
@@ -4024,6 +4026,41 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         println!("DR40_PREFIX_BUDGET_EXACT words={exact}");
         println!("DR42_FIXED_BUDGET_EXACT words={exact}");
         println!("DR46_SINGLE_BUDGET_EXACT words={exact}");
+        // Independent mixed groups with a one-job tail. The low costs keep
+        // group ordering irrelevant, while the last job covers all kinds.
+        let mut tail_words=0usize;
+        for count in [65u32,129,193] {
+            for tail_kind in [0u32,1,2,10] {
+                let jobs:Vec<_>=(0..count).map(|j|{
+                    let kind=if j+1==count{tail_kind}else{[0u32,1,2,10][j as usize%4]};
+                    let words=[j%7+1,1,1,4,5];
+                    unsafe{std::ptr::copy_nonoverlapping(words.as_ptr(),src_ptr.add(j as usize*32).cast::<u32>(),5);}
+                    kind
+                }).collect();
+                let mut run=|pass:&Clamp|{
+                    unsafe{std::ptr::write_bytes(budget_ptr,0,256);}
+                    let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
+                    for (j,kind) in jobs.iter().enumerate(){table.place(7,j as u64*32,*kind).unwrap();}
+                    batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                    unsafe{
+                        warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        warp.list.CopyBufferRegion(&back,0,&dst,0,u64::from(count*32));
+                        warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                    }
+                    warp.submit_and_wait();
+                    let mut out=Vec::new();
+                    for (j,kind) in jobs.iter().enumerate(){
+                        out.extend_from_slice(unsafe{std::slice::from_raw_parts(back_ptr.add(j*32).cast::<u32>(),batch::words(*kind).unwrap() as usize)});
+                    }
+                    out.extend_from_slice(unsafe{std::slice::from_raw_parts(budget_ptr.cast::<u32>(),5)});
+                    out
+                };
+                let expected=run(&a);
+                assert_eq!(expected,run(&single),"singleton tail count={count} kind={tail_kind}");
+                tail_words+=expected.len();
+            }
+        }
+        println!("DR47_SINGLETON_TAIL_EXACT words={tail_words}");
     }
 
     #[test]

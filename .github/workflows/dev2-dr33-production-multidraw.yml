@@ -48,6 +48,7 @@ jobs:
           grep 'DR40_PREFIX_BUDGET_EXACT words=3312' prefix-budget.log
           grep 'DR42_FIXED_BUDGET_EXACT words=3312' prefix-budget.log
           grep 'DR46_SINGLE_BUDGET_EXACT words=3312' prefix-budget.log
+          grep 'DR47_SINGLETON_TAIL_EXACT words=5865' prefix-budget.log
           cargo test --locked -p victory-gpu --release --lib dr46_single_source_clamp -- --ignored --nocapture --test-threads=1 | tee single-clamp.log
           grep 'DR38_CLAMP_EXACT words=354456' single-clamp.log
           test "$(grep -c 'DR38_CLAMP_GATE ' single-clamp.log)" -eq 16
