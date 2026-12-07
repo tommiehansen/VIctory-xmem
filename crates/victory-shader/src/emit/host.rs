@@ -1180,6 +1180,8 @@ thread_local! {
     pub(crate) static DR38_REPLAY_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static DR38_REPLAY_SAMPLES: std::cell::RefCell<Vec<[f64;3]>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static DR39_REPLAY_CYCLES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    // submit wall, total wall, GPU, calling thread cycles, separate COM clone/drop cycles
+    pub(crate) static DR41_REPLAY_ISOLATED: std::cell::RefCell<Vec<[f64;5]>> = const { std::cell::RefCell::new(Vec::new()) };
     // recording, ExecuteCommandLists, signal+fence wait, close-to-fence
     pub(crate) static DR33_SUBMIT_TIMES: std::cell::Cell<[f64;4]> = const { std::cell::Cell::new([0.0;4]) };
 }
@@ -1760,6 +1762,7 @@ impl Host {
             }
             DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().clear());
             DR39_REPLAY_CYCLES.with(|v|v.borrow_mut().clear());
+            DR41_REPLAY_ISOLATED.with(|v|v.borrow_mut().clear());
             if let Some(command)=replay_cmd {
                 use windows::Win32::System::Threading::GetCurrentThread;
                 // The pinned windows bindings omit this API. Match its
@@ -1785,10 +1788,15 @@ impl Host {
                 let frequency=queue.GetTimestampFrequency().map_err(err)? as f64;
                 let replay_fence:ID3D12Fence=dev.CreateFence(0,D3D12_FENCE_FLAG_NONE).map_err(err)?;
                 let mut last_stamp=0u64;
-                for ticket in 1..=u64::from(replay) {
+                let prepared=[Some(command.clone())];
+                for ticket in 1..=2*u64::from(replay) {
+                    // Balanced adjacent pairs, preserve the original timed
+                    // temporary COM reference arm, then isolate the API call.
+                    let isolated=match (ticket-1)%4 {0|3=>false,_=>true};
                     let before_cycles=cycles()?;
                     let started=std::time::Instant::now();
-                    queue.ExecuteCommandLists(&[Some(command.clone())]);
+                    if isolated {queue.ExecuteCommandLists(&prepared);}
+                    else {queue.ExecuteCommandLists(&[Some(command.clone())]);}
                     let submit=started.elapsed().as_secs_f64()*1e6;
                     let submit_cycles=cycles()?.checked_sub(before_cycles).expect("monotonic thread cycles");
                     queue.Signal(&replay_fence,ticket).map_err(err)?;
@@ -1812,8 +1820,18 @@ impl Host {
                         assert_eq!(std::slice::from_raw_parts(p.cast::<u32>(),*n as usize),expected.as_slice(),"closed list replay readback");
                         rb.Unmap(0,None);
                     }
-                    DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().push([submit,total,gpu]));
-                    DR39_REPLAY_CYCLES.with(|v|v.borrow_mut().push(submit_cycles));
+                    if isolated {
+                        // Measure reference-management cost separately, after
+                        // the fence and exact readback. The preowned slice
+                        // retains the COM object throughout every submission.
+                        let before=cycles()?;
+                        drop(std::hint::black_box(command.clone()));
+                        let com=cycles()?.checked_sub(before).expect("monotonic COM cycles");
+                        DR41_REPLAY_ISOLATED.with(|v|v.borrow_mut().push([submit,total,gpu,submit_cycles as f64,com as f64]));
+                    } else {
+                        DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().push([submit,total,gpu]));
+                        DR39_REPLAY_CYCLES.with(|v|v.borrow_mut().push(submit_cycles));
+                    }
                 }
             }
             drop(keep);
