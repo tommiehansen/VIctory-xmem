@@ -279,10 +279,18 @@ impl HostList {
             from.refresh(self,src,src_len);
             to.refresh(self,dst,dst_len);
         }
-        // Keep both waits and current physical-map / descriptor identity checks.
+        // Keep both waits and every admission/lease check. The opt-in
+        // enhanced route changes only recording after complete admission.
+        let doubled=rep::doubling_list(&host.device,&self.list);
         unsafe {
             wait_for_all(host,&self.list);
-            rep::record_selected(&self.list,key,&source,&destination,None,route);
+            if let Some(copy_list)=&doubled{
+                rep::record_doubled(copy_list,key,&source,&destination);
+                #[cfg(test)]
+                rep::STATE_TEST_DOUBLING_HITS.set(rep::STATE_TEST_DOUBLING_HITS.get()+1);
+            }else{
+                rep::record_selected(&self.list,key,&source,&destination,None,route);
+            }
             wait_for_all(host,&self.list);
         }
         self.changed_something();
