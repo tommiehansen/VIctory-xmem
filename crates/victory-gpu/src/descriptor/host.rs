@@ -3387,6 +3387,8 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.keep(index, Some(buffer.clone()));
+        #[cfg(test)]
+        dr17_raw_view(false,index,offset,len);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3435,6 +3437,8 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep(index, Some(buffer.clone()));
+        #[cfg(test)]
+        dr17_raw_view(true,index,offset,len);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -6804,4 +6808,33 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn dr17_take_null_views() -> (Option<u32>,Option<u32>) {
     DR17_NULL_VIEWS.with(|views| views.replace((None,None)))
+}
+
+#[cfg(test)]
+type Dr17RawViews = [Option<(u32,u64,u64)>;2];
+
+#[cfg(test)]
+thread_local! {
+    static DR17_RAW_VIEWS: std::cell::Cell<Option<Dr17RawViews>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn dr17_raw_view(uav:bool,index:u32,offset:u64,len:u64) {
+    DR17_RAW_VIEWS.with(|views| {
+        if let Some(mut found)=views.get() {
+            found[usize::from(uav)]=Some((index,offset,len));
+            views.set(Some(found));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn dr17_begin_raw_views() {
+    DR17_RAW_VIEWS.with(|views| views.set(Some([None,None])));
+}
+
+#[cfg(test)]
+pub(crate) fn dr17_take_raw_views() -> Dr17RawViews {
+    DR17_RAW_VIEWS.with(|views| views.replace(None).unwrap())
 }
