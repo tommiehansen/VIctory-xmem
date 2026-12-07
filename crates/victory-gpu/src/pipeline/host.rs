@@ -1891,6 +1891,28 @@ void main(uint3 id : SV_DispatchThreadID) {
                         let same_commands=ag==bg;
                         let same_owners=a.1.owners==b.1.owners;
                         println!("DR31_CAUSAL format={format} flags={flags} twin={twin_expected} split={split} pair={pair} ordered={ordered} same_commands={same_commands} same_owners={same_owners} gpu_events={}/{} publications={}/{} refs={:?}/{:?} ns={:?}/{:?}",a.1.gpu.len(),b.1.gpu.len(),a.1.publications,b.1.publications,a.1.refs,b.1.refs,a.1.ns,b.1.ns);
+                        if !ordered {
+                            // Transition order within a single ResourceBarrier
+                            // batch may vary with hash iteration. Do not equate
+                            // arbitrary permutations across copy/send boundaries.
+                            let normalize=|events:&[[usize;5]]| {
+                                let mut out=Vec::new();
+                                let mut transitions=Vec::new();
+                                for event in events {
+                                    if event[0]==1 {transitions.push(*event);}
+                                    else {
+                                        transitions.sort_by_key(|e|e[1]);
+                                        out.append(&mut transitions);
+                                        out.push(*event);
+                                    }
+                                }
+                                transitions.sort_by_key(|e|e[1]);
+                                out.append(&mut transitions);
+                                out
+                            };
+                            let equivalent=normalize(&a.1.gpu)==normalize(&b.1.gpu);
+                            println!("DR32_ORDER equivalent_per_resource={equivalent} baseline={:?} candidate={:?}",a.1.gpu,b.1.gpu);
+                        }
                         if !same_commands || !same_owners {
                             println!("DR31_DIFF baseline_gpu={:?} candidate_gpu={:?} baseline_owners={:?} candidate_owners={:?}",a.1.gpu,b.1.gpu,a.1.owners,b.1.owners);
                         }
