@@ -992,7 +992,27 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
     Some(to as u64)
 }
 
+#[cfg(feature = "diagnostics")]
+static TABLE_CENSUS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn table_census_publish(counts: [u64; 15]) {
+    for (counter, value) in TABLE_CENSUS.iter().zip(counts) {
+        if value != 0 { counter.fetch_add(value, Relaxed); }
+    }
+}
+
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let [groups, missing_root, samplers, cpu_copy, outside_copy, outside_rejected,
+            direct, eager_uav, copied_read, reuse, avoided_bytes, indexed_miss,
+            key_miss, epoch_miss, uncovered_copy] =
+            TABLE_CENSUS.each_ref().map(|s| s.swap(0, Relaxed));
+        tracing::info!(groups, missing_root, samplers, cpu_copy, outside_copy,
+            outside_rejected, direct, eager_uav, copied_read, reuse, avoided_bytes,
+            indexed_miss, key_miss, epoch_miss, uncovered_copy, "records: table admission census");
+    }
     let s: Vec<f64> = STATS
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
