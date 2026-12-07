@@ -79,6 +79,7 @@ pub(crate) fn behind_line(frames: f64) {
 /// the submissions in the air have run (`crate::host::late_met`).
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
+    if let Some(met)=wait.native_met(){return met;}
     wait.met() || crate::host::late_met(wait)
 }
 
