@@ -322,32 +322,6 @@ fn dr15_graphics_replica_warp_exact() {
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
     }
-    // Actual packed tiny announcements: adjacent, unaligned overlapping
-    // last writers, and a later title mutation. The GPU-owned interval
-    // and all bytes not announced must remain untouched.
-    let before_inline=send::INLINE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
-    let before_packed=send::PACKED_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
-    let _=crate::shadow::card_stats();
-    for (from,to,value) in [(256usize,320usize,0x81u8),(320,384,0x82),(272,336,0x83)]{
-        title[from..to].fill(value);
-        expected[from..to].fill(value);
-        events::graphics_written(base+from,to-from,0);
-    }
-    title[256..384].fill(0xff);
-    let packed=host.new_list().expect("packed immutable values");
-    packed.mark_semantic_use();packed.keep(&bound.buffer);packed.keep(&back);
-    unsafe{packed.list.CopyBufferRegion(&back,0,&bound.buffer,0,N as u64);}
-    packed.close();host.execute(&[&packed]);
-    let [uploaded,runs,_,_]=crate::shadow::card_stats();
-    assert_eq!((uploaded,runs),(128,1),"one packed final range, not three announcements");
-    assert_eq!(send::INLINE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-before_inline,192);
-    assert_eq!(send::PACKED_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-before_packed,128);
-    unsafe{
-        let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
-        assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
-        back.Unmap(0,None);
-    }
-    println!("DR15_INLINE_OVERLAY_EXACT captured=192 packed=128 regions=1");
     // A native-only recording can still have CPU completion obligations.
     // The empty landing shortcut must not discard callbacks, actual readback
     // or bottom-of-pipe values, even when there are no deferred CPU steps.
@@ -1100,6 +1074,34 @@ fn dr15_submission_replay_exact() {
             trace.push((kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us,raw_announce_ns,announce_calls));
         }
         list.reset();
+    }
+    // Untimed actual production capture, after every original replay
+    // sample. Three immutable small announcements resolve to one native
+    // copy, even if the title overwrites its memory after announcing.
+    if semantic && mib==1{
+        let before_inline=send::INLINE_EVENT_BYTES.load(Ordering::Relaxed);
+        let before_packed=send::PACKED_EVENT_BYTES.load(Ordering::Relaxed);
+        let _=crate::shadow::card_stats();
+        for (from,to,value) in [(256usize,320usize,0x81u8),(320,384,0x82),(272,336,0x83)]{
+            unsafe{std::ptr::write_bytes((base+from) as *mut u8,value,to-from);}
+            expected[from..to].fill(value);
+            events::graphics_written(base+from,to-from,0);
+        }
+        unsafe{std::ptr::write_bytes((base+256) as *mut u8,0xff,128);}
+        let packed=host.new_list().expect("packed immutable values");
+        packed.mark_semantic_use();packed.keep(&shadow.buffer);packed.keep(&back);
+        unsafe{packed.list.CopyBufferRegion(&back,0,&shadow.buffer,0,n as u64);}
+        packed.close();host.execute(&[&packed]);
+        let [uploaded,runs,_,_]=crate::shadow::card_stats();
+        assert_eq!((uploaded,runs),(128,1),"one packed final range, not three announcements");
+        assert_eq!(send::INLINE_EVENT_BYTES.load(Ordering::Relaxed)-before_inline,192);
+        assert_eq!(send::PACKED_EVENT_BYTES.load(Ordering::Relaxed)-before_packed,128);
+        unsafe{
+            let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),n),expected.as_slice());
+            back.Unmap(0,None);
+        }
+        println!("DR15_INLINE_OVERLAY_EXACT captured=192 packed=128 regions=1");
     }
     for (frame,kind,upload,consumer,gap,wait,[pre_queue,body_queue,signal]) in gpu_trace {
         println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait} pre_queue_cpu_ns={pre_queue} body_queue_cpu_ns={body_queue} signal_cpu_ns={signal} separate={}",u8::from(separate));
