@@ -8,15 +8,44 @@ const BLOCK: u64 = 64 << 10;
 static MADE: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static DEDICATED: AtomicU64 = AtomicU64::new(0);
+static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
+static RETIRED_COUNT: AtomicU64 = AtomicU64::new(0);
+static RETIRED_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+// Diagnostic ownership only: the existing retirement queue and fence
+// policy remain unchanged. Other list/driver references are not counted.
+struct TrackedRetirement {
+    resource: Option<ID3D12Resource>,
+    charge: u64,
+}
+impl Drop for TrackedRetirement {
+    fn drop(&mut self) {
+        drop(self.resource.take());
+        RETIRED_BYTES.fetch_sub(self.charge, Ordering::Relaxed);
+        RETIRED_COUNT.fetch_sub(1, Ordering::Relaxed);
+        RETIRED_RELEASED.fetch_add(self.charge, Ordering::Relaxed);
+    }
+}
+fn retire_tracked(resource: ID3D12Resource, charge: u64) {
+    RETIRED_BYTES.fetch_add(charge, Ordering::Relaxed);
+    RETIRED_COUNT.fetch_add(1, Ordering::Relaxed);
+    crate::host::retire(TrackedRetirement { resource: Some(resource), charge });
+}
+
 
 pub(super) struct Stats {
     pub made: u64,
     pub live: u64,
     pub bytes: u64,
+    pub dedicated: u64,
+    pub retired_bytes: u64,
+    pub retired_count: u64,
+    pub retired_released: u64,
 }
 
 pub(super) fn stats() -> Stats {
-    Stats { made: MADE.load(Ordering::Relaxed), live: LIVE.load(Ordering::Relaxed), bytes: BYTES.load(Ordering::Relaxed) }
+    Stats { made: MADE.load(Ordering::Relaxed), live: LIVE.load(Ordering::Relaxed), bytes: BYTES.load(Ordering::Relaxed), dedicated: DEDICATED.load(Ordering::Relaxed), retired_bytes: RETIRED_BYTES.load(Ordering::Relaxed), retired_count: RETIRED_COUNT.load(Ordering::Relaxed), retired_released: RETIRED_RELEASED.load(Ordering::Relaxed) }
 }
 
 pub(super) struct MeshletBlock {
@@ -35,7 +64,7 @@ impl Drop for MeshletBlock {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
         BYTES.fetch_sub(self.charge, Ordering::Relaxed);
-        retire_resource(self.buffer.clone());
+        retire_tracked(self.buffer.clone(), self.charge);
     }
 }
 
@@ -124,7 +153,10 @@ impl MeshletUpload {
 
 impl Drop for MeshletUpload {
     fn drop(&mut self) {
-        if self.block.is_none() { retire_resource(self.buffer.clone()); }
+        if self.block.is_none() {
+            DEDICATED.fetch_sub(self.charge, Ordering::Relaxed);
+            retire_tracked(self.buffer.clone(), self.charge);
+        }
     }
 }
 
@@ -138,7 +170,9 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
         buffer.Unmap(0, None);
         buffer.GetGPUVirtualAddress()
     };
-    Ok(MeshletUpload { buffer, gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
+    let charge=width.next_multiple_of(BLOCK);
+    DEDICATED.fetch_add(charge, Ordering::Relaxed);
+    Ok(MeshletUpload { buffer, gpu_va, charge, block:None })
 }
 
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {

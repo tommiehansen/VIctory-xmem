@@ -5803,6 +5803,8 @@ pub(crate) fn report_line(frames: f64) {
         evicted = cache_stats.evicted, expired = cache_stats.expired, freed = cache_stats.freed,
         oversized = cache_stats.oversized, pressure_bypassed = cache_stats.bypassed, blocks_made = upload_stats.made,
         blocks_owned = upload_stats.live, packed_block_bytes_owned = upload_stats.bytes,
+        dedicated_bytes_owned = upload_stats.dedicated, queued_retirement_bytes = upload_stats.retired_bytes,
+        queued_retirement_count = upload_stats.retired_count, cumulative_retirement_released_bytes = upload_stats.retired_released,
         "hardware RT decoded meshlet upload cache (unique committed blocks; excludes list/retired references)"
     );
     let (blas, tlas) = {
