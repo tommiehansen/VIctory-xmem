@@ -6439,9 +6439,40 @@ impl HostList {
     }
 
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        self.prepare_native_raw_impl::<false>(prepared)
+    }
+
+    pub(crate) fn prepare_native_raw_minimum(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        if prepared.len() == 1 {
+            self.prepare_native_raw_impl::<true>(prepared)
+        } else {
+            self.prepare_native_raw(prepared)
+        }
+    }
+
+    #[inline]
+    fn prepare_native_raw_impl<const ONE: bool>(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        use crate::records::NativeRawKey;
+        enum Key {
+            One(NativeRawKey),
+            Many(Vec<NativeRawKey>),
+        }
+        impl Key {
+            fn as_slice(&self) -> &[NativeRawKey] {
+                match self { Self::One(k) => std::slice::from_ref(k), Self::Many(k) => k }
+            }
+            fn into_vec(self) -> Vec<NativeRawKey> {
+                match self { Self::One(k) => vec![k], Self::Many(k) => k }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
-        let key = crate::records::native_raw_key(prepared);
+        let key = if ONE {
+            let [p] = prepared else { return None; };
+            crate::records::native_raw_key_one(p).map(Key::One)
+        } else {
+            crate::records::native_raw_key(prepared).map(Key::Many)
+        };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
         let key = key?;
@@ -6452,7 +6483,7 @@ impl HostList {
         // validation, allocation and retirement work, but bypasses reuse.
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cache = *CACHE.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_CACHE").as_deref() != Ok("0"));
-        let hit = if cache { deferred.native_raw_cache.get(&key).copied() } else { None };
+        let hit = if cache { deferred.native_raw_cache.get(key.as_slice()).copied() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
@@ -6462,7 +6493,7 @@ impl HostList {
         deferred.native_raw.push(lease);
         // Keep the cache bounded even for long recordings with unique tables.
         if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(key, index);
+            deferred.native_raw_cache.insert(key.into_vec(), index);
         }
         Some(index)
     }
