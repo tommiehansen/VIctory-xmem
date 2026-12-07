@@ -1,6 +1,6 @@
 # DR XV active checkpoint — 2026-12-06
 Owner: Semantic GPU Memory. One fork-only draft #14; no upstream publication, merge or ready status before authorization.
-Branch dev/dr15-semantic-memory-20261206. HEAD aff95f136c328bcc653201d0eeab7574e890258a (116 commits, 48 files). Reconcile live HEAD/CI before edits.
+Branch dev/dr15-semantic-memory-20261206. HEAD 7a45649172433487f7a6e653e7f6a4479787698b (117 commits, 48 files). Reconcile live HEAD/CI before edits.
 
 ## Mandatory strategy — fifth independent review
 Primary reference iceboerg00/larp-amd 52b27468d8b3126c0d89d449e978b2af69a61d94 (4.5.1). GitHub compare confirms 138 ahead, zero behind a02f9164. Older reference and Mandy #149–152 are historical/compatibility sources, not architectural targets.
@@ -62,3 +62,5 @@ Next: integrate the current reference copyback owner (card-written item block, c
 - cc341bbe/e2a747aa: lifetime-keyed native placement and explicit title UAV aliases share original placement through release and pointer reuse; CI47719937415/47720077395 portable PASS, native running, replay FAIL at inspection.
 - b306332a/aff95f13: direct native copy paths, same-slot overlapping copies via scratch, native texture readback row payload and source, exact combined WARP oracle. CI47720418893 portable PASS/native running/replay queued; latest [CI47720508947](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47720508947) queued at inspection.
 - Remaining: late DirectStorage write ownership/capture, native writable original admission and CBV alignment, CPU access and noncoherent ordinary copy handoff, indirect/RT consumer completion, full installation and title replay. Full title transaction remains disabled; no FPS claim; strict performance gate not passed. Do not promote.
+
+- 7a456491: direct DirectStorage producer write lifecycle preserves published DEFAULT placement; native writes excluded from CPU reads until exact capture, retries reopen guards without revoking the placement, full declared range captured even on short/failed reads. Ordinary destinations retain prior path. Native-only serialization is conservative; contention impact requires qualification. Combined native WARP test extended to cover storage retry and exact post-submit bytes. [CI47721229699](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47721229699) pending at inspection. Bound/physical page destination compatibility and concurrent title workloads still require validation. cc341bbe native now PASS. No title installation or gate relaxation.
