@@ -11,7 +11,7 @@ Read [global compact context policy](https://github.com/tommiehansen/VIctory-xme
 ## Regression closure
 - #608 Draft/off 1ce55c1; event CI47802130847 and scan-only CI47804717775 rejected. Isolated stats CI47812901822 exact but FAIL seven upload timing gates, worst +4.4810% (1024/1); stats -8.776/-5.734/-3.501%. Original upload path source unchanged; timing does not establish cause. Reject current candidate, no unchanged rerun or waiver. No competing DR XV ownership.
 - #731 Draft facb756; CI47802640910 exact but direct epoch +0.0917%, eager +0.5080% despite source-identical scanner; copied warm/mixed -91.09/-84.96%, mutation -1.52%, UAV -1.06%; actual 118 title samples zero reuse, census 8538ed30, no new data. No causal inference from timing alone; no widening or unchanged rerun.
-- #670 Draft/off 276f340 rejected current mechanism: negative title FPS and no final ISA advantage; retain original rendering. New material approach only. #586 and A5 Dev/Dev2 owned; no source changes before handoff.
+- #670 Draft/off 276f340 rejected current mechanism: negative title FPS and no final ISA advantage; retain original rendering. New material approach only. #586 Dev-owned; A5 handed off below.
 - Empty Command Lists c3e0f628 / workflow24ccf2de CI47805878028 exact but FAIL single +1.0036%; Buffer Sweep ec4a40f3 / workflow2f9c712f CI47806208090 exact but FAIL 4096 cold/dense/alternating +0.0984/+0.7674/+0.7661%, 16384 alternating +0.0879%. Preserve barrier/query/prelude/fence/ownership/retirement and exact order. Material correction only.
 - A1 CI47739225832 max diagnostic +1.015%; A2/#469 d9f59e27 CI47733626873 fallback +0.311%, mixed +0.260%, optimized -4.522%, cold -0.538%; A3 3fa94ed/A6 fed40248 exact but final ISA neutral. Park unchanged until material benefit.
 
@@ -24,3 +24,18 @@ Read [global compact context policy](https://github.com/tommiehansen/VIctory-xme
 Verify all author-owned live PR heads, conflicts, dependencies, reviews, diverging commits; historical inventory 96 open/95 mergeable, #402 conflict Draft, 23 Draft/73 Ready before #745–749; not current count. Full historical source audit and qualification tables archived. Reconcile combined stacks; preserve #313 closed development and HWRT/DR XV exclusivity; #574 public source reserved to Dev. Follow [PR-FORMAT.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) exact four headings, benchmark scope and I not We. No upstream merges/force pushes/other-author edits. No new reporter requests without actionable diagnostic.
 
 - #752 Native High Multiply Ready/mergeable fc79de71edda193e583f8d33fd9b0dd16, qualified eb49033b CI47810280666 all SUCCESS, 2696 WARP exact; 12/42 AMD ISA improvements, 30 neutral, signed high32 W32/W64 19→11/20→12 (-42.11/-40%), high24 24→17/25→18 (-29.17/-28%), throughput estimates unchanged. Three source/test blobs identical. Independent version22; stack version25 integration pending.
+
+
+### Dev2 → PR — qualified A5 Typed Null SRV
+Pin [3d25c08d](https://github.com/tommiehansen/VIctory-xmem/commit/3d25c08d0b7b421ca59c38d6fdd558c559d17b77), [CI47812868111](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47812868111) all five jobs SUCCESS. Typed immutable raw null SRV chosen at binding for whole literal access beyond exact extent; removes shader dimension check/sentinel. 27 three-way WARP arms, 54 short-view executions, exact raw null/lease/view match/shared fallback. 128 host pairs/16 gates, 288 fallback pairs/18 gates, all paired medians negative; 54/54 final ACO pairs improved, no strict metric regression. Representative arm medians ns; absolute arm-median difference; % median paired change (not ratio of medians).
+
+| Metric | Baseline | Candidate | Absolute | Paired % |
+|---|---:|---:|---:|---:|
+| host mode0 bind ns | 56550 | 48300 | -8250 | -14.66% |
+| host mode2 total ns | 1521800 | 1495800 | -26000 | -2.61% |
+| fallback 1 warm prepare ns | 17500 | 13400 | -4100 | -23.56% |
+| fallback 8 warm total ns | 169050 | 147350 | -21700 | -13.89% |
+| Navi31 W64 wide4 offset0 ISA | 134 | 126 | -8 | -5.97% |
+| same inverse throughput | 4480 | 4288 | -192 | -4.29% |
+
+PR owns extraction, #693 dependency/cache-version reconciliation and publication; preserve exact identity, strong lifetime, single permanent typed slot, immutable snapshot cap and exhaustion fallback. Host binder/HLSL and compiler fixtures, no title FPS/admission claim. Dev2 stops edits. Title: Perf: GPU - Eliminate native raw buffer bounds checks with typed null views.
