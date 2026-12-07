@@ -1,0 +1,18 @@
+name: Dev2 DR26 actual scalar CBV wrapping fallback
+on:
+  push:
+    branches: ['dev2/dr26-cbv-wrap-proof-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wrap:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib dr26_scalar_cbv_wrap_exact -- --ignored --nocapture --test-threads=1 | tee wrap.log
+          grep 'DR26_CBV_WRAP_EXACT valid=102 paired=96' wrap.log
