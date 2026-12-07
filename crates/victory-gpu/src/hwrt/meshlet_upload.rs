@@ -151,10 +151,10 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
     Ok(MeshletUpload { buffer:Some(buffer), gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
-pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
+pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads, medium_pressure: bool) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK {
-        if width > MEDIUM_MAX { return dedicated(device, bytes, width); }
+        if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width); }
         return upload_medium(device, bytes, width, uploads);
     }
     // The first small allocation stays on the dedicated path, without
@@ -237,7 +237,7 @@ mod tests {
         let started = Instant::now();
         for bytes in payloads {
             if packed {
-                let entry = upload(&h.device, bytes, &uploads).unwrap();
+                let entry = upload(&h.device, bytes, &uploads, false).unwrap();
                 entries.push((entry.buffer().clone(), entry.gpu_va(), entry.allocation().1, Some(entry)));
             } else {
                 let (buffer, va, charge) = original(&h.device, bytes);
@@ -285,18 +285,25 @@ mod tests {
     fn hwrt_meshlet_startup_warp_exact() {
         let h = host().expect("software D3D12 host");
         let uploads = MeshletUploads::default();
-        let large = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads).unwrap();
+        let cold_a = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, false).unwrap();
+        let cold_b = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, false).unwrap();
+        assert!(cold_a.block.is_none() && cold_b.block.is_none());
+        assert_eq!(cold_a.cache_charge().1 + cold_b.cache_charge().1, 2 * BLOCK);
+        assert!(uploads.medium.lock().unwrap().is_none());
+        let oversized = upload(&h.device, &vec![0u8; 2 * MEDIUM_MAX as usize], &uploads, true).unwrap();
+        assert!(oversized.block.is_none());
+        let large = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, true).unwrap();
         assert!(large.block.is_none());
-        let medium_a = upload(&h.device, &vec![1u8; BLOCK as usize], &uploads).unwrap();
-        let medium_b = upload(&h.device, &vec![2u8; BLOCK as usize], &uploads).unwrap();
+        let medium_a = upload(&h.device, &vec![1u8; BLOCK as usize], &uploads, true).unwrap();
+        let medium_b = upload(&h.device, &vec![2u8; BLOCK as usize], &uploads, true).unwrap();
         assert!(Arc::ptr_eq(medium_a.block.as_ref().unwrap(), medium_b.block.as_ref().unwrap()));
         assert_eq!(medium_a.cache_charge().1, MEDIUM_BLOCK);
         assert_eq!(medium_b.gpu_va()-medium_a.gpu_va(), BLOCK);
-        let first = upload(&h.device, &[1; 768], &uploads).unwrap();
+        let first = upload(&h.device, &[1; 768], &uploads, false).unwrap();
         assert!(first.block.is_none());
         assert!(first.buffer.is_some());
-        let second = upload(&h.device, &[2; 768], &uploads).unwrap();
-        let third = upload(&h.device, &[3; 768], &uploads).unwrap();
+        let second = upload(&h.device, &[2; 768], &uploads, false).unwrap();
+        let third = upload(&h.device, &[3; 768], &uploads, false).unwrap();
         assert!(second.buffer.is_none() && third.buffer.is_none());
         assert!(Arc::ptr_eq(second.block.as_ref().unwrap(), third.block.as_ref().unwrap()));
         assert_eq!(third.gpu_va() - second.gpu_va(), 768);
@@ -371,11 +378,15 @@ mod tests {
             ->(ID3D12Resource,u64) {
             let k=key(i);
             if packed {
-                if let Some(e)=self.packed.read().unwrap().get_packed(&k) {
-                    list.keep(e.buffer());
-                    return (e.buffer().clone(),e.gpu_va());
-                }
-                let e=upload(&h.device,bytes,&self.uploads).unwrap();
+                let medium_pressure = {
+                    let cache = self.packed.read().unwrap();
+                    if let Some(e)=cache.get_packed(&k) {
+                        list.keep(e.buffer());
+                        return (e.buffer().clone(),e.gpu_va());
+                    }
+                    cache.medium_pressure()
+                };
+                let e=upload(&h.device,bytes,&self.uploads,medium_pressure).unwrap();
                 let (group,charge)=e.cache_charge();
                 list.keep(e.buffer());
                 let ret=(e.buffer().clone(),e.gpu_va());
