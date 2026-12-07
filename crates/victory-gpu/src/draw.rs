@@ -2700,11 +2700,7 @@ impl State {
             // reach/address translation, not resource scan or binding.
             #[cfg(test)]
             if let Some(direct) = PR_TABLE_DIRECT.get() {
-                let offset = if PR_TABLE_LEGACY_SCAN.get() {
-                    self.pr_legacy_scan(list, c, group, table, direct, true, compute)
-                } else {
-                    self.scan::<false,false>(list, c, group, table, direct, true, compute)
-                };
+                let offset = self.scan(list, c, group, table, direct, true, compute);
                 made.push((group.slot, offset));
                 continue;
             }
@@ -2744,7 +2740,7 @@ impl State {
             crate::um::heat(table, bytes);
             made.push((
                 group.slot,
-                self.scan::<false,false>(list, c, group, table, direct as u32, true, compute),
+                self.scan(list, c, group, table, direct as u32, true, compute),
             ));
         }
         made
@@ -2761,41 +2757,30 @@ impl State {
         let eager = eager_uav || TEST_TABLE_EAGER.get();
         if eager {
             let offset = self.beside(list, table, group.max_dword / 8 + 1, &[])?;
-            #[cfg(test)]
-            if PR_TABLE_LEGACY_SCAN.get() {
-                return Some(self.pr_legacy_scan(list, c, group, table, offset, false, compute));
-            }
-            return Some(if eager_uav {
-                self.scan::<false,true>(list, c, group, table, offset, false, compute)
-            } else {
-                self.scan::<false,false>(list, c, group, table, offset, false, compute)
-            });
+            // Keep the original eager scan for all non-admitted paths.
+            return Some(self.scan(list, c, group, table, offset, false, compute));
         }
-        let offset = self.scan::<true,false>(list, c, group, table, 0, false, compute);
-        (offset != u32::MAX).then_some(offset)
+        self.scan_lazy_read(list, c, group, table, compute)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scan<const LAZY: bool, const EAGER_UAV: bool>(
+    // Only copied read-only groups reach this separate lazy path.
+    fn scan_lazy_read(
         &mut self,
         list: &HostList,
         c: &'static crate::records::Canon,
         group: &TableGroup,
         table: u64,
-        direct: u32,
-        is_direct: bool,
         compute: bool,
-    ) -> u32 {
+    ) -> Option<u32> {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
         let tested = TESTED_DEPTH.get();
-        // A copied UAV group is never scan-reusable. Do not construct
-        // its key or read the recording epoch merely to reject a hit.
-        let key = if EAGER_UAV { (0,0,false,0) } else { (
+        debug_assert!(group.uavs.is_empty());
+        let key = (
             table,
             std::ptr::from_ref(group) as usize,
             STORES.get(),
             tested.0,
-        ) };
+        );
         let mut picked: Few<u32, 16> = Few::default();
         for index in &group.indexed {
             let constant = self.user_value(
@@ -2809,44 +2794,25 @@ impl State {
                 picked.push(k);
             }
         }
-        let start_epoch = if EAGER_UAV { 0 } else { list.epoch() };
-        let hit = if EAGER_UAV { None } else {
-            (picked.is_empty() && (group.uavs.is_empty() || is_direct))
-                .then(|| self.scanned.get(&key).copied())
-                .flatten()
-                .filter(|&(epoch, _, _)| epoch == start_epoch)
-        };
-        if let Some((_, offset, depth)) = hit
-            && group.uavs.is_empty()
-        {
+        let hit = picked.is_empty()
+            .then(|| self.scanned.get(&key).copied())
+            .flatten()
+            .filter(|&(epoch, _, _)| epoch == list.epoch());
+        if let Some((_, offset, depth)) = hit {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
-            return offset;
+            return Some(offset);
         }
-        // A read-only scan hit returns the previous offset, not a fresh
-        // snapshot. Allocate and copy only when the scan actually needs it.
-        let direct = if LAZY {
-            let Some(offset) = self.beside(list, table, group.max_dword / 8 + 1, &[]) else {
-                return u32::MAX;
-            };
-            offset
-        } else { direct };
-        let uav_only = hit.is_some();
-        if !uav_only {
-            self.counts[0] += 1;
-        }
+        // A read-only scan hit returns the previous offset, not a fresh snapshot.
+        let direct = self.beside(list, table, group.max_dword / 8 + 1, &[])?;
+        self.counts[0] += 1;
         let mut uncovered: Few<u32, 8> = Few::default();
-        let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
-        let uavs = uav_only.then_some(group.uavs.iter().map(|&k| (k, Some(ResourceType::Uav))));
-        let full = (!uav_only).then(|| {
-            group
-                .by_descriptor
-                .iter()
-                .map(|&(k, entry)| (k, Some(group.entries[entry].kind)))
-                .chain(picked.iter().map(|&k| (k, None)))
-        });
-        for (k, kind) in uavs.into_iter().flatten().chain(full.into_iter().flatten()) {
+        let mut read_depth = false;
+        let full = group.by_descriptor.iter()
+            .map(|&(k, entry)| (k, Some(group.entries[entry].kind)))
+            .chain(picked.iter().map(|&k| (k, None)));
+        for (k, kind) in full {
             let at = table + u64::from(k) * 32;
             let words = unsafe { (at as *const [u32; 4]).read_volatile() };
             if words[0] != crate::descriptor::VIEW_TAG {
@@ -2950,27 +2916,21 @@ impl State {
             self.ready.insert(record, (list.epoch(), tested.0, depth));
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
-        if let Some((_, offset, _)) = hit {
-            return offset;
-        }
         let offset = if uncovered.is_empty() {
             direct
         } else {
             self.beside(list, table, group.max_dword / 8 + 1, &uncovered)
                 .unwrap_or(direct)
         };
-        if !EAGER_UAV && picked.is_empty()
-            && (group.uavs.is_empty()
-                || (is_direct && uncovered.is_empty() && list.epoch() == start_epoch))
-        {
+        if picked.is_empty() {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
-        offset
+        Some(offset)
     }
 
-    #[cfg(test)]
+    // Original scan used by direct and eager copied tables.
     #[allow(clippy::too_many_arguments)]
-    fn pr_legacy_scan(
+    fn scan(
         &mut self,
         list: &HostList,
         c: &'static crate::records::Canon,
@@ -6847,7 +6807,6 @@ thread_local! {
     // WARP exposing the title's fixed unified-memory address window.
     static TEST_TABLE_ASIDE: std::cell::RefCell<Option<(usize,usize,usize,usize)>> = const { std::cell::RefCell::new(None) };
     static PR_TABLE_DIRECT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-    static PR_TABLE_LEGACY_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -7128,7 +7087,6 @@ void main() {
             state.heaps=[std::ptr::from_ref(heap) as usize,0];
             state.set_table(true,0,table);
             let mut expected=Vec::new();
-            PR_TABLE_LEGACY_SCAN.set(!candidate);
             PR_TABLE_DIRECT.set((case!="uav").then_some(base));
             TEST_TABLE_EAGER.set(!candidate);
             put(0,0);
@@ -7158,7 +7116,6 @@ void main() {
             let (_,_,used,copies)=TEST_TABLE_ASIDE.with(|s|s.borrow_mut().take().unwrap());
             TEST_TABLE_EAGER.set(false);
             PR_TABLE_DIRECT.set(None);
-            PR_TABLE_LEGACY_SCAN.set(false);
             assert_eq!(used,copies*BYTES);
             assert_eq!(copies,if case=="uav"{N}else{0});
             unsafe{
