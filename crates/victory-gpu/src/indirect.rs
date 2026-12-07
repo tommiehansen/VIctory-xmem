@@ -1081,7 +1081,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 l.Dispatch(count.div_ceil(64),1,1);
             }
         };
-        let view = |resource, allocation, generation, offset, bytes| View {resource,allocation,generation,offset,bytes};
+        fn view(resource: &ID3D12Resource, allocation: u64, generation: u64, offset: u64, bytes: u64) -> View<'_> { View {resource,allocation,generation,offset,bytes} }
         let mut exact=0u64;
         for (case,(count,period)) in [(1023,3),(1024,64),(4097,65),(16384,1024),(16385,1024),(262143,8192)].into_iter().enumerate() {
             let key=Key { allocation:1,generation:1,offset:0,count,period };
