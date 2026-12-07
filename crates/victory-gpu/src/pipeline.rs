@@ -209,11 +209,61 @@ impl Shader {
     }
 }
 
+// A separate immutable shader instance retains the original title identity
+// and metadata while its host code has a distinct translation cache key.
+// Only masked draws ask for one; the ordinary shader map stays unchanged.
 #[cfg(windows)]
-impl Shader {}
+type CoverageCell = Arc<OnceLock<Option<Arc<Shader>>>>;
+
+#[cfg(windows)]
+static COVERAGE_SHADERS: Mutex<Option<HashMap<[u8;32],CoverageCell>>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn coverage_cell(shader: &Shader) -> CoverageCell {
+    let full = *blake3::hash(&shader.container).as_bytes();
+    COVERAGE_SHADERS.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(full).or_insert_with(|| Arc::new(OnceLock::new())).clone()
+}
+
+#[cfg(windows)]
+fn coverage_shader(shader: &Arc<Shader>) -> Option<Arc<Shader>> {
+    if shader.stage != "pixel" { return None; }
+    coverage_cell(shader).get_or_init(|| {
+        let original = shader.translated()?;
+        if original.stores || original.stores_by_address || !original.host.root_uavs.is_empty() {
+            return None;
+        }
+        let translated = match translate_mode(&shader.container,true) {
+            Ok(t) if !t.stores && !t.stores_by_address && t.host.root_uavs.is_empty()
+                && t.host.user_data.iter().any(|u| u.root ==
+                    victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK)) => t,
+            Ok(_) => return None,
+            Err(error) => {
+                tracing::warn!(hash=%shader.hash,%error,"masked pixel translation refused");
+                return None;
+            }
+        };
+        KEPT[2].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_add(translated.host.dxil.len() as u64,std::sync::atomic::Ordering::Relaxed);
+        KEPT[0].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        KEPT[1].fetch_add(shader.container.len() as u64,std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(Shader {
+            stage: shader.stage, hash: shader.hash.clone(),
+            material_fields: shader.material_fields, container: shader.container.clone(),
+            ambient: shader.ambient, probe: shader.probe, bake: shader.bake,
+            translated: OnceLock::from(Some(translated)),
+        }))
+    }).clone()
+}
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
+    translate_mode(container,false)
+}
+
+#[cfg(windows)]
+fn translate_mode(container: &[u8], coverage: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -222,7 +272,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if coverage {
+        crate::shader_cache::host_shader_quad_coverage(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
@@ -575,6 +629,21 @@ pub(crate) fn host_pipeline_for_draw<'a>(
     };
     let variant = n.variant(&p.shaders, bound);
     make::ready(variant.made.as_ref().ok()?)
+}
+
+// The raw mask is retained in State across list cuts. Selection is based
+// on the actual native target variant, not the title pipeline alone.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for_draw_mask<'a>(
+    this: This, bound: &host::Bound, mask: u64,
+) -> Option<&'a host::HostPipeline> {
+    if this.is_null() { return None; }
+    let p = pipeline(this);
+    let pending = match &p.native {
+        Some(n) => n.variant(&p.shaders,bound).made.as_ref().ok()?,
+        None => &p.host,
+    };
+    make::ready_for_coverage(pending,mask)
 }
 
 #[cfg(windows)]
@@ -1176,6 +1245,11 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_register_test_coverage(plain: &Arc<Shader>, masked: Arc<Shader>) {
+    assert!(coverage_cell(plain).set(Some(masked)).is_ok());
 }
 
 #[cfg(all(test,windows))]
