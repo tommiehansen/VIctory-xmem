@@ -6,3 +6,5 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [AMD-QUALIFICATION.md](2026-12-07/AMD-QUALIFICATION.md) — blob `3a3b4762c62fbf695556d44d20cdc3a79e205283`
 - [PR-SOURCE-AUDIT.md](2026-12-07/PR-SOURCE-AUDIT.md) — blob `eb8c4c3486f28f71b1d32201bd014efb035f99f8`
 - [Earlier PR description archive](pr-descriptions-20261206.md) (unchanged).
+
+- [DR XXI prior checkpoint](2026-12-07/PR-COMPLETION-DR21-947b9d65.md) — blob `947b9d65522d7b3d326f1ffaf73184b29c9d2646`.
