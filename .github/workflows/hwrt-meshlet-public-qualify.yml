@@ -2,7 +2,7 @@ name: HWRT meshlet public-parent isolated qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-singleton-medium-eviction
+      - hwrt/issue-658-key-shape-cold-dispatch
 jobs:
   integration:
     runs-on: windows-latest
@@ -25,3 +25,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          rustc --edition=2024 --test -O crates/victory-gpu/src/hwrt/native_cache_differential.rs -o /tmp/native_cache
+          /tmp/native_cache --nocapture --test-threads=1
