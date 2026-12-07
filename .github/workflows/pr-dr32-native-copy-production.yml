@@ -1,7 +1,7 @@
 name: PR DR34 retained native copy owner-pair qualification
 on:
   push:
-    branches: ['pr/dr34-native-copy-owned-pair-20261207']
+    branches: ['pr/dr36-native-copy-guest-20261207']
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,9 @@ jobs:
       - run: cargo test --locked -p victory-shader --release --lib dr32_native_copy_original_shader_exact -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr32_native_copy_identity -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr32_native_copy_recording_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr36_native_copy_guest_activation -- --nocapture --test-threads=1
+        env:
+          VICTORY_NATIVE_SEMANTIC_COPY: '1'
       - run: cargo test --locked -p victory-gpu --release --lib dr34_native_copy_owner_exact -- --nocapture --test-threads=1
   timing:
     runs-on: windows-latest
