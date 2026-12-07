@@ -1932,27 +1932,58 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 
     #[test]
     fn dr19_sample_mask_actual_coverage_oracle_msaa() {
+        dr19_mask_msaa_fixture(0xd,false);
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_msaa_nonuniform() {
+        // With only one static sample enabled at a time, a resolved pixel
+        // identifies that sample, not merely a popcount.
+        for sample in 0..4 {
+            dr19_mask_msaa_fixture(1<<sample,true);
+        }
+    }
+
+    fn dr19_mask_msaa_fixture(static_mask:u32,nonuniform:bool) {
         let host=host().expect("WARP host");
         let device=&host.device;
         let dxc=dxc().expect("Windows SDK dxc");
         let dir=tempfile::tempdir().unwrap();
         let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
-        let ps=compile(&dxc,dir.path(),
-            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }","ps_6_6");
-        let stage=|stage, hw_stage, dxil| Arc::new(Shader {
+        let ps=compile(&dxc,dir.path(),if nonuniform {
+            "float main() : SV_Target { return 1.0; }"
+        } else {
+            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }"
+        },"ps_6_6");
+        let stage=|stage, hw_stage, dxil,user_data| Arc::new(Shader {
             stage,hash:format!("dr19-msaa-{stage}"),material_fields:None,
-            container:format!("dr19-msaa-{stage}").into_bytes(),ambient:None,probe:None,bake:false,
+            container:format!("dr19-msaa-{stage}-{static_mask}-{nonuniform}").into_bytes(),ambient:None,probe:None,bake:false,
             translated:std::sync::OnceLock::from(Some(Translated {
                 host:victory_shader::emit::HostShader {
-                    stage:hw_stage,dxil,user_data:Vec::new(),samplers:Vec::new(),
+                    stage:hw_stage,dxil,user_data,samplers:Vec::new(),
                     static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
                     root_indexed_views:Vec::new(),half_views:Vec::new(),
                 },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
                 stores:false,stores_by_address:false,
             })),
         });
-        let shaders=[stage("vertex",victory_shader::HwStage::Vs,vs),
-            stage("pixel",victory_shader::HwStage::Ps,ps)];
+        let pixel=stage("pixel",victory_shader::HwStage::Ps,ps,Vec::new());
+        if nonuniform {
+            let code=compile(&dxc,dir.path(),r#"
+cbuffer Mask : register(b0) { uint low; uint high; }
+float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Target {
+    uint2 xy=(uint2)pos.xy&1;
+    coverage=((xy.y!=0 ? high : low)>>(16*xy.x))&65535;
+    return 1.0;
+}
+"#,"ps_6_6");
+            let masked=stage("pixel",victory_shader::HwStage::Ps,code,(0..2).map(|dword|
+                victory_shader::emit::UserData {
+                    index:dword,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES),dword
+                }).collect());
+            crate::pipeline::dr19_register_test_multisample(&pixel,masked);
+        }
+        let shaders=[stage("vertex",victory_shader::HwStage::Vs,vs,Vec::new()),pixel];
         let mut g=GraphicsState::default();
         g.depth.DepthEnable=false.into();
         g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
@@ -1962,8 +1993,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         g.samples=DXGI_SAMPLE_DESC{Count:4,Quality:0};
         g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         // Test the combination of title static and dynamic coverage masks.
-        g.sample_mask=0xd;
-        let static_mask=g.sample_mask;
+        g.sample_mask=static_mask;
         let p=HostPipeline::new(&shaders,Some(&g)).expect("actual 4x MSAA PSO");
         let make_texture=|samples,flags,state| {
             let mut r:Option<ID3D12Resource>=None;
@@ -1994,7 +2024,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         let readback=readback.unwrap();
         crate::pipeline::dr19_with_test_graphics(p,g,|pipeline| {
             for bits in (0u32..16).chain([15,5,0,15]) {
-                let mask=u64::from(bits)*0x0001_0001_0001_0001;
+                let lanes=if nonuniform {[bits,bits^15,((bits<<1)|(bits>>3))&15,bits^5]} else {[bits;4]};
+                let mask=lanes.into_iter().enumerate().fold(0u64,|m,(i,l)|m|(u64::from(l)<<(16*i)));
                 let rtv=host.rtv(Some(&color),None);
                 crate::list::dr19_record_mask_probe(pipeline,mask,|list,state| {
                     let vp=D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0};
@@ -2034,7 +2065,11 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     list.close();
                     host.execute(&[list]);
                 });
-                let expected=(bits&static_mask) as f32/4.0;
+                let expected:[u32;16]=std::array::from_fn(|i| {
+                    let lane=i%2+2*((i/4)%2);
+                    let covered=lanes[lane]&static_mask;
+                    (if nonuniform {covered.count_ones() as f32/4.0} else {covered as f32/4.0}).to_bits()
+                });
                 let mut ptr=std::ptr::null_mut();
                 let actual:[u32;16]=unsafe {
                     device.GetDeviceRemovedReason().unwrap();
@@ -2043,13 +2078,19 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     readback.Unmap(0,None);
                     pixels
                 };
-                assert_eq!(actual,[expected.to_bits();16],"MSAA coverage bits={bits:#x}");
+                assert_eq!(actual,expected,"MSAA coverage bits={bits:#x} static={static_mask:#x}");
                 let ordinary=crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
                 let selected=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
-                assert_eq!(std::ptr::eq(ordinary,selected),bits&static_mask==static_mask);
+                if nonuniform {
+                    assert!(!std::ptr::eq(ordinary,selected));
+                    assert!(selected.stages[1].translated().host.user_data.iter().any(|u|
+                        u.root==victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES)));
+                } else {
+                    assert_eq!(std::ptr::eq(ordinary,selected),bits&static_mask==static_mask);
+                }
                 let full=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
                 assert!(std::ptr::eq(ordinary,full));
-                println!("DR19_MASK_MSAA_EXACT bits={bits:#x} effective={:#x}",bits&static_mask);
+                println!("DR19_MASK_MSAA_EXACT bits={bits:#x} static={static_mask:#x} nonuniform={nonuniform}");
             }
         });
     }
