@@ -1,7 +1,7 @@
-name: DR XLVII native query full guest draw ABI
+name: DR XLVII native query original fallback dispatch
 on:
   push:
-    branches: ['btd/dr47-native-query-guest-draw-20261207']
+    branches: ['btd/dr47-native-query-legacy-table-20261207']
 jobs:
   host:
     runs-on: windows-latest
