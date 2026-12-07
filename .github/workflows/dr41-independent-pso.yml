@@ -1,7 +1,7 @@
-name: DR XLV standalone PSO hot owner
+name: DR XLVI standalone PSO specialized settlement
 on:
   push:
-    branches: ['btd/dr45-pso-hot-owner-20261207']
+    branches: ['btd/dr46-pso-specialized-settlement-20261207']
 jobs:
   host:
     runs-on: windows-latest
@@ -13,5 +13,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: cargo test --locked -p victory-gpu --release --lib dr46_depth_legal_state_exact -- --nocapture --test-threads=1
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: python tools/dr31-pso-independent.py
