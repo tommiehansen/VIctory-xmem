@@ -28,17 +28,18 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 - Buffer Sweep ec4a40f3 CI47806208090 exact FAIL four gates +0.0984/+0.7674/+0.7661/+0.0879%. Direct pair source 325bdace workflow9ca5df18 CI47818153611 FAIL dense4096 +1.7015%, alternating4096 +0.3742%, alternating_four4096 +1.0444%, alternating_four16384 +0.5255%. Gains idle/sparse/overlap not sufficient; reject, no unchanged rerun.
 
 ## Integration and delivered
+- Lifetime #755/#760/#761/#762/#767 combined pr/dr27-lifetime-integration-20261207 @2df62ac5d25b32d42bd513eb32b7bf602f5573ba: all production hunks applied, real owned fence fixtures, exact original resource/fence blobs. Strict original exact/paired gates + independent fence A/B CI pushed. Public heads unchanged.
 - #763–766 combined v26 @010f7879a291ec1dc2e3818a8d543deca0a9ace9 CI47835407077 all four PASS per Lead; 4002 WARP exact + identical isolated DXIL/words. #764 includes #763; independent #765/#766; then #769. Combined v28 pr/dr23-cbv-srv-integration-20261207 @a550e3deabbcaf9c5fa700f683c4bcc728713298 adds wide scalar batching, exact scalar/wrap fixtures and isolated export gate. Public heads unchanged; #768 separate.
-- #746/#748/#749/#752 Ready; combined v25 CI47816342764 SUCCESS, isolated/combined DXIL and WARP identical. Exact pins and version constraints in [prior register](archive/2026-12-07/PR-COMPLETION-before-DR27-scalar.md).
+- #746/#748/#749/#752 combined v25 CI47816342764 PASS; exact evidence archived.
 - #743 Device Facts73523428 CI47802340207 and #751 Root Serialization4539dc6e CI47809801379 Ready. Combined 0f40b857b146b64f250fe2287242667eca820e31 CI47817092512 both jobs SUCCESS, original strict PSO suites tested with other change active. Exact bytes/independent roots/zero warm serializations. No whole-stack FPS or all-vs-main performance claim. Public heads unchanged.
 - #742 Shadow IA29dca71c CI47801995781, #744 Root Binding919a0a65 CI47789445849, #745 Root Table600b9116 CI47805209275 Ready; shared draw.rs combined qualification outstanding. #719–729/#730/#732 already delivered.
-- #742 physical evidence/reply and #750 independent driver fix preserved in [exact prior register](archive/2026-12-07/PR-COMPLETION-a4fd5144.md); no causal FPS claim.
+- #742/#750 physical evidence and reply archived; no causal FPS claim.
 
 ## Maintenance
 - Discussion audit all 109 open author PRs 2026-12-07: latest external comments checked against subsequent author replies. All Lead-flagged reports answered. #747 reply7482169674; #452 crosspost7454625490 answered7482808910 linking #658 owner reply7468359118. #756 HWRT owner reconciled/mergeable. #402 parked conflict (prior +1.44/+0.85%, #545 slice merged). Full dependency/source/draft qualification incomplete.
 - External maintenance completed; detailed evidence in prior register. #574 Dev-owned, #313 closed development, HWRT/DR XV exclusive. No extra tester requests, upstream merges, force pushes or unsupported FPS claims.
 
-- #758 Native Carry Chain Ready/mergeable 0a5fc28f; qualified a440e696 CI47815973792, 2296 WARP exact, 12/42 ISA improved, no regressions. [Exact prior evidence](archive/2026-12-07/PR-COMPLETION-before-DR23-DEV2-handoffs.md).
+- #758 Ready/mergeable; exact pins and CI47815973792 archived.
 
 - #763 Vector CBV Ready/mergeable b6f0c2cb, qualified 5a598b6b CI47819312979 all SUCCESS, 900 WARP exact, 30/42 ISA and 18/42 throughput improved, max -66.25%/-38.77%. Dependency foundation for #764. Exact full pins in prior archive.
 
