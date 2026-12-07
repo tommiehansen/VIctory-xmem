@@ -679,36 +679,31 @@ pub(crate) unsafe fn alloc_map_in(st: &mut State, t: &dyn Counters, map: *mut u8
     if count == 0 { return true; }
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u64, 0u64);
+    // LARP #2411 (GPL-3.0-or-later): reserve actual block bytes,
+    // not hypothetical new pages for slots that may reuse existing space.
+    // The title lock covers reservation, hand-outs and rollback.
+    let mut blocks=0u64;
     for i in 0..count {
-        let s = size(i);
-        if s > (PAGE as u64) << MAX_ORDER { t.starve(); add(REFUSED_BUDGET, 1); return false; }
-        if s < BIG {
-            slots += u64::from(slots_for(s)) * SLOT as u64;
-        } else {
-            blocks += round64k(s);
-        }
+        let s=size(i);
+        if s>(PAGE as u64)<<MAX_ORDER {t.starve();add(REFUSED_BUDGET,1);return false;}
+        if s>=BIG {blocks+=round64k(s);}
     }
-    let total = blocks + round64k(slots);
-    if t.used().checked_add(total).is_none_or(|v| v > t.budget()) {
-        t.starve();
-        add(REFUSED_BUDGET, 1);
-        return false;
-    }
-    let mut done = 0;
+    let Some(reserved)=t.used().checked_add(blocks).filter(|&v|v<=t.budget())else{
+        t.starve();add(REFUSED_BUDGET,1);return false;
+    };
+    t.set_used(reserved);
+    let mut unhanded=blocks;
+    let mut done=0;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
             st.slots(t, slots_for(s), gpu)
-        } else if t.used().checked_add(round64k(s)).is_some_and(|v| v <= t.budget()) {
-            let at = st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu });
-            if at.is_some() { t.set_used(t.used() + round64k(s)); }
+        } else {
+            let at=st.block(round64k(s),if gpu{Kind::Gpu}else{Kind::Cpu});
+            if at.is_some(){unhanded-=round64k(s);}
             at
-        } else { None };
+        };
         let Some(at) = at else { break };
         // SAFETY: as above.
         unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
@@ -730,10 +725,14 @@ pub(crate) unsafe fn alloc_map_in(st: &mut State, t: &dyn Counters, map: *mut u8
                 }
             }
         }
+        // Allocated blocks were refunded above; return the unused part
+        // of the original reservation as well.
+        t.set_used(t.used()-unhanded);
         t.starve();
         add(REFUSED_MAPS, 1);
         return false;
     }
+    debug_assert_eq!(unhanded,0);
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
@@ -1329,10 +1328,8 @@ mod tests {
         let mut a = map(&[4096], &[], 0);
         let mut b = map(&[61440], &[], 0);
         assert!(alloc(&mut st, &t, &mut a));
-        // Allocate through slots directly: map's conservative preflight
-        // estimates a new page even when one already has enough room.
-        let b_at = st.slots(&t, 15, false).unwrap();
-        b[24..32].copy_from_slice(&(b_at as u64).to_le_bytes());
+        // The real map path can reuse slots at the full native budget.
+        assert!(alloc(&mut st,&t,&mut b));
         log.lock().unwrap().in_flight.push((BASE, SLOT));
         free(&mut st, &t, &mut a);
         assert_eq!(st.small[&0].resting, 1);
@@ -1379,6 +1376,30 @@ mod tests {
         free(&mut st,&t,&mut m);
         assert_eq!(t.used(),0);
         assert_eq!(st.buddy.free_pages(),4);
+    }
+
+    #[test]
+    fn reused_slots_at_full_budget_and_reserved_blocks_are_exact(){
+        let (mut st,log)=arena(4);
+        let t=Title::with_budget((2*PAGE) as u64);
+        let mut a=map(&[4096],&[],0);
+        assert!(alloc(&mut st,&t,&mut a));
+        let mut b=map(&[4096,PAGE as u64],&[],0);
+        assert!(alloc(&mut st,&t,&mut b));
+        assert_eq!(t.used(),(2*PAGE) as u64);
+        assert_eq!(st.counted,t.used());
+        let mut c=map(&[4096],&[],0);
+        assert!(alloc(&mut st,&t,&mut c));
+        let mut refused=map(&[],&[4096],0);
+        assert!(!alloc(&mut st,&t,&mut refused));
+        assert_eq!(st.counted,t.used());
+        free(&mut st,&t,&mut c);
+        free(&mut st,&t,&mut b);
+        free(&mut st,&t,&mut a);
+        assert_eq!(t.used(),0);
+        assert_eq!(st.counted,0);
+        assert_eq!(st.buddy.free_pages(),4);
+        assert!(log.lock().unwrap().committed.is_empty());
     }
 
     #[test]
