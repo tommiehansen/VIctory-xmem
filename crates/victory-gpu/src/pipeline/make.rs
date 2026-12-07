@@ -576,7 +576,10 @@ pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPip
     if let Some(child)=selected {
         if let Some(made)=ready(child) { return Some(made); }
         if child.made.get().is_none() {
-            join(child,Duration::from_secs(8));
+            let left=coverage_wait_left(crate::frame::current());
+            if !left.is_zero() {
+                join(child,left);
+            }
             if let Some(Some(made))=child.made.get() { return Some(made); }
         }
     }
@@ -585,6 +588,30 @@ pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPip
             "partial sample mask unsupported or not ready; retaining legacy coverage, not dropping geometry");
     }
     ready(p)
+}
+
+// Bound the extra masked-pipeline wait across the whole frame, not
+// once per draw. Ordinary readiness retains its original frame budget.
+fn coverage_wait_left(frame:u64)->Duration {
+    #[cfg(test)]
+    if DR20_NO_COVERAGE_WAIT.get() { return Duration::ZERO; }
+    static SINCE:Mutex<Option<(u64,Instant)>>=Mutex::new(None);
+    let began=Instant::now();
+    let mut since=SINCE.lock().unwrap_or_else(|e|e.into_inner());
+    let first=match *since {
+        Some((of,_)) if of>frame => return Duration::ZERO,
+        Some((of,first)) if of==frame => first,
+        _ => {
+            *since=Some((frame,began));
+            began
+        }
+    };
+    Duration::from_secs(8).saturating_sub(began.saturating_duration_since(first))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR20_NO_COVERAGE_WAIT:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -673,6 +700,8 @@ impl Waited {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    #[cfg(test)]
+    if DR20_NO_COVERAGE_WAIT.get() {return;}
     let screen = p.screen && screens_first();
     let budget = if screen {
         screen_budget()
@@ -1128,4 +1157,29 @@ impl Pending {
         p.used.store(true,Ordering::Relaxed);
         p
     }
+}
+
+#[cfg(test)]
+pub(super) fn dr20_verify_coverage_fallback(p:&Arc<Pending>,mask:u64) {
+    let ordinary=ready(p).expect("ordinary exact PSO");
+    let child=p.uniform_variant(p.uniform_mask(mask).expect("uniform test mask")).unwrap();
+    // Model an actual queued worker that has not published. Prevent
+    // starting another worker or spending the real frame wait budget.
+    assert!(child.made.get().is_none());
+    child.queue_state.store(MAKING,Ordering::Relaxed);
+    DR20_NO_COVERAGE_WAIT.set(true);
+    // ready(child) normally waits in the ordinary frame budget as well;
+    // bypass that wait in this explicit injected timeout case.
+    for _ in 0..4 {
+        let selected=ready_for_coverage(p,mask).expect("pending legacy fallback");
+        assert!(std::ptr::eq(selected,ordinary));
+    }
+    assert!(child.made.get().is_none());
+    assert!(p.coverage_warned.load(Ordering::Relaxed));
+    assert!(child.made.set(None).is_ok());
+    let selected=ready_for_coverage(p,mask).expect("refused legacy fallback");
+    assert!(std::ptr::eq(selected,ordinary));
+    DR20_NO_COVERAGE_WAIT.set(false);
+    assert!(std::ptr::eq(ready_for_coverage(p,u64::MAX).unwrap(),ordinary));
+    println!("DR20_MASK_FALLBACK_IDENTITY pending/refused/ordinary exact");
 }
