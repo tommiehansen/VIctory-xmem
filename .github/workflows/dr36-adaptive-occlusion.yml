@@ -1,0 +1,13 @@
+name: DR XXXVI adaptive occlusion
+on:
+  push:
+    branches: ['btd/dr36-adaptive-occlusion-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib dr36_adaptive_occlusion -- --nocapture --test-threads=1
