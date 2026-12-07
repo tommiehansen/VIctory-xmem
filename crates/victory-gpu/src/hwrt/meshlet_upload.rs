@@ -161,6 +161,7 @@ pub(super) fn is_small(bytes: usize) -> bool {
     bytes <= (BLOCK - 256) as usize
 }
 
+#[inline(always)]
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads, (small_started, medium_pressure): (bool, bool)) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK {
@@ -172,6 +173,12 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
     if !small_started {
         return dedicated(device, bytes, width);
     }
+    upload_small_packed(device, bytes, width, uploads)
+}
+
+// Keep the dedicated cold route separate from the shared-cursor machinery.
+#[inline(never)]
+fn upload_small_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
         return Ok(MeshletUpload::packed(block,gpu_va));
