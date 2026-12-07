@@ -491,7 +491,6 @@ thread_local! {
 enum VertexBinding {
     Direct(u32, u32),
     ShadowSingle(D3D12_VERTEX_BUFFER_VIEW),
-    Shadow(Vec<D3D12_VERTEX_BUFFER_VIEW>),
 }
 
 enum IndexBinding {
@@ -501,16 +500,10 @@ enum IndexBinding {
 
 impl VertexBinding {
     fn same_shadow(&self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
-        let previous = match self {
-            Self::ShadowSingle(view) => std::slice::from_ref(view),
-            Self::Shadow(previous) => previous.as_slice(),
-            Self::Direct(..) => return false,
-        };
-        previous.len() == views.len() && previous.iter().zip(views).all(|(a, b)| {
-            a.BufferLocation == b.BufferLocation
-                && a.SizeInBytes == b.SizeInBytes
-                && a.StrideInBytes == b.StrideInBytes
-        })
+        let (Self::ShadowSingle(a), [b]) = (self, views) else { return false };
+        a.BufferLocation == b.BufferLocation
+            && a.SizeInBytes == b.SizeInBytes
+            && a.StrideInBytes == b.StrideInBytes
     }
 }
 
@@ -1955,7 +1948,7 @@ impl State {
                     StrideInBytes: v.stride,
                 };
             }
-            let unchanged = reuse && !direct && self.vertex_set.as_ref()
+            let unchanged = reuse && !direct && count == 1 && self.vertex_set.as_ref()
                 .is_some_and(|old| old.same_shadow(&views[..count]));
             // SAFETY: an open list; each shadow has already been retained
             // and scheduled for refresh, even if the exact binding is unchanged.
@@ -1966,17 +1959,11 @@ impl State {
             }
             if direct {
                 self.vertex_set = Some(VertexBinding::Direct(self.vertex_stamp, slots));
-            } else if !reuse {
+            } else if !reuse || count != 1 {
+                // Keep the original multi-slot recording path without allocating.
                 self.vertex_set = None;
             } else if !unchanged {
-                if count == 1 {
-                    self.vertex_set = Some(VertexBinding::ShadowSingle(views[0]));
-                } else if let Some(VertexBinding::Shadow(old)) = &mut self.vertex_set {
-                    old.clear();
-                    old.extend_from_slice(&views[..count]);
-                } else {
-                    self.vertex_set = Some(VertexBinding::Shadow(views[..count].to_vec()));
-                }
+                self.vertex_set = Some(VertexBinding::ShadowSingle(views[0]));
             }
         }
         if indexed && !matches!(&self.index_set, Some(IndexBinding::Direct(stamp))
@@ -6607,12 +6594,13 @@ mod tests {
         views[2] = D3D12_VERTEX_BUFFER_VIEW {
             BufferLocation: 0x20000, SizeInBytes: 1024, StrideInBytes: 32,
         };
-        // Singleton storage does not enlarge the existing Vec-based enum.
-        assert!(std::mem::size_of::<VertexBinding>() <= 32);
+        assert!(std::mem::size_of::<VertexBinding>() <= 24);
         let single = VertexBinding::ShadowSingle(views[0]);
         assert!(single.same_shadow(&views[..1]));
         assert!(!single.same_shadow(&views[..0]));
         assert!(!single.same_shadow(&views[..2]));
+        assert!(!single.same_shadow(&views[..3]));
+        assert!(!VertexBinding::Direct(1,1).same_shadow(&views[..1]));
         for field in 0..3 {
             let mut changed = views[0];
             match field {
@@ -6622,23 +6610,6 @@ mod tests {
             }
             assert!(!single.same_shadow(&[changed]));
         }
-        let state = VertexBinding::Shadow(views[..3].to_vec());
-        assert!(state.same_shadow(&views[..3]));
-        assert!(!state.same_shadow(&views[..2]));
-        assert!(!state.same_shadow(&views[..4]));
-        assert!(!VertexBinding::Direct(1, 5).same_shadow(&views[..3]));
-        for field in 0..3 {
-            let mut changed = views;
-            match field {
-                0 => changed[2].BufferLocation += 16,
-                1 => changed[2].SizeInBytes -= 16,
-                _ => changed[2].StrideInBytes += 4,
-            }
-            assert!(!state.same_shadow(&changed[..3]));
-        }
-        let mut changed = views;
-        changed[1] = views[0];
-        assert!(!state.same_shadow(&changed[..3]));
         let view = D3D12_INDEX_BUFFER_VIEW {
             BufferLocation: 0x30000, SizeInBytes: 64, Format: DXGI_FORMAT(57),
         };
@@ -6775,7 +6746,7 @@ V vs(float2 pos:POSITION,float4 col:COLOR){V o;o.pos=float4(pos,0,1);o.col=col;r
 [RootSignature(RS)]
 float4 ps(V v):SV_Target{return v.col;}
 "#;
-    let (root,pso)=unsafe{
+    let (root,psos)=unsafe{
         let compile=|entry:windows::core::PCSTR,profile:windows::core::PCSTR|{
             let mut blob:Option<ID3DBlob>=None;
             D3DCompile(SRC.as_ptr().cast(),SRC.len(),s!("pr_ia"),None,None,entry,profile,0,0,&mut blob,None).unwrap();
@@ -6788,20 +6759,23 @@ float4 ps(V v):SV_Target{return v.col;}
         let code=|b:&[u8]|D3D12_SHADER_BYTECODE{pShaderBytecode:b.as_ptr().cast(),BytecodeLength:b.len()};
         let mut blend=D3D12_BLEND_DESC::default();
         blend.RenderTarget[0].RenderTargetWriteMask=0xf;
-        let inputs=[
+        let mut inputs=[
             D3D12_INPUT_ELEMENT_DESC{SemanticName:s!("POSITION"),Format:DXGI_FORMAT_R32G32_FLOAT,InputSlotClass:D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,..Default::default()},
             D3D12_INPUT_ELEMENT_DESC{SemanticName:s!("COLOR"),Format:DXGI_FORMAT_R32G32B32A32_FLOAT,AlignedByteOffset:8,InputSlotClass:D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,..Default::default()}
         ];
         let mut formats=[DXGI_FORMAT(0);8];formats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
-        let pso:ID3D12PipelineState=host.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+        let make=|inputs:&[D3D12_INPUT_ELEMENT_DESC]| -> ID3D12PipelineState { host.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC{
             pRootSignature:std::mem::transmute_copy(&root),VS:code(&vs),PS:code(&ps),
             BlendState:blend,SampleMask:u32::MAX,
             RasterizerState:D3D12_RASTERIZER_DESC{FillMode:D3D12_FILL_MODE_SOLID,CullMode:D3D12_CULL_MODE_NONE,DepthClipEnable:true.into(),..Default::default()},
             InputLayout:D3D12_INPUT_LAYOUT_DESC{pInputElementDescs:inputs.as_ptr(),NumElements:2},
             PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,NumRenderTargets:1,RTVFormats:formats,
             SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
-        }).unwrap();
-        (root,pso)
+        }).unwrap() };
+        let single=make(&inputs);
+        inputs[1].InputSlot=2;
+        let multi=make(&inputs);
+        (root,[single,multi])
     };
     let texture=unsafe{
         let mut made:Option<ID3D12Resource>=None;
@@ -6817,7 +6791,10 @@ float4 ps(V v):SV_Target{return v.col;}
     const N:usize=64;
     let rb=host.read_back_buffer((N*1024) as u64).unwrap();
     let rtv=host.rtv(Some(&texture),None);
+    for multi in [false,true] {
     for case in ["warm","mixed","mutation","reset_state","cold"] {
+        let pso=&psos[usize::from(multi)];
+        let name=if multi {format!("multi_{case}")}else{case.to_owned()};
         let run=|candidate:bool|{
             PR_SHADOW_IA_BASELINE.set(!candidate);
             PR_SHADOW_IA_CALLS.set((0,0));
@@ -6826,7 +6803,7 @@ float4 ps(V v):SV_Target{return v.col;}
             state.set_index_buffer(Some(&IndexView{address:addresses[2],size:6,format:DXGI_FORMAT_R16_UINT.0 as u32}));
             unsafe{
                 list.list.SetGraphicsRootSignature(&root);
-                list.list.SetPipelineState(&pso);
+                list.list.SetPipelineState(pso);
                 list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.list.RSSetViewports(&[D3D12_VIEWPORT{Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0,..Default::default()}]);
                 list.list.RSSetScissorRects(&[RECT{left:0,top:0,right:4,bottom:4}]);
@@ -6836,14 +6813,16 @@ float4 ps(V v):SV_Target{return v.col;}
             for i in 0..N{
                 let side=match case{"mixed"=>(i/8)%2,"mutation"=>i%2,_=>0};
                 if i==0||case=="mutation"||case=="mixed"&&i%8==0{
-                    state.set_vertex_buffers(0,&[VertexView{address:addresses[side],size:72,stride:24}]);
+                    state.set_vertex_buffers(0,&[VertexView{address:addresses[if multi {0}else{side}],size:72,stride:24}]);
+                    if multi {state.set_vertex_buffers(2,&[VertexView{address:addresses[side],size:72,stride:24}]);}
                 }
                 if case=="cold"||case=="reset_state"&&i%8==0{state.vertex_set=None;state.index_set=None;}
                 let began=std::time::Instant::now();
-                assert!(state.prepare_ia(&list,1,true));
+                assert!(state.prepare_ia(&list,if multi {5}else{1},true));
                 ns+=began.elapsed().as_nanos();
                 if candidate{
-                    assert!(matches!(&state.vertex_set,Some(VertexBinding::ShadowSingle(_))),"inline shadow path not admitted");
+                    if multi { assert!(state.vertex_set.is_none(),"multi-slot fallback must not allocate"); }
+                    else { assert!(matches!(&state.vertex_set,Some(VertexBinding::ShadowSingle(_))),"inline shadow path not admitted"); }
                     assert!(matches!(&state.index_set,Some(IndexBinding::Shadow(_))),"index shadow path not admitted");
                 }
                 unsafe{
@@ -6858,7 +6837,8 @@ float4 ps(V v):SV_Target{return v.col;}
                 }
             }
             let calls=PR_SHADOW_IA_CALLS.get();
-            let expected=if candidate {match case{"warm"=>(1,1),"mixed"=>(8,1),"mutation"=>(N,1),"cold"=>(N,N),_=>(8,8)}}else{(N,N)};
+            let mut expected=if candidate {match case{"warm"=>(1,1),"mixed"=>(8,1),"mutation"=>(N,1),"cold"=>(N,N),_=>(8,8)}}else{(N,N)};
+            if multi {expected.0=N;}
             assert_eq!(calls,expected);
             list.close();host.execute(&[&list]);
             unsafe{
@@ -6880,8 +6860,9 @@ float4 ps(V v):SV_Target{return v.col;}
         for pair in 0..16 {
             let (b,c)=if pair%2==0{(run(false),run(true))}
                 else{let c=run(true);(run(false),c)};
-            println!("PR_SHADOW_IA case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={:?} candidate_calls={:?}",b.0,c.0,b.1,c.1);
+            println!("PR_SHADOW_IA case={name} pair={pair} baseline_ns={} candidate_ns={} base_calls={:?} candidate_calls={:?}",b.0,c.0,b.1,c.1);
         }
+    }
     }
     PR_SHADOW_IA_BASELINE.set(false);
     for b in buffers{crate::object::slot::<extern "system" fn(This)->u32>(b,0x10)(b);}
