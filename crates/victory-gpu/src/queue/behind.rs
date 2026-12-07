@@ -1544,6 +1544,7 @@ mod dr23_lane_direct_head {
                         if kind=="gpu" {
                             let (lists,order)=crate::list::dr23_test_barrier_recording();
                             assert_eq!(order.len(),1);
+                            QUEUED.fetch_add(1, Relaxed);
                             lane.push(1+i%3,[Job::Run(1+i%3,lists,order)]);
                         } else {
                             let queue=if kind=="blocked" {1} else {2+i%4};
@@ -1559,7 +1560,10 @@ mod dr23_lane_direct_head {
                         crate::fence::set(f,1);
                         lane.look(limit);
                     }
-                    if kind=="gpu" {crate::host::settle_for_fence();}
+                    if kind=="gpu" {
+                        crate::host::settle_for_fence();
+                        assert_eq!(QUEUED.load(Relaxed),0);
+                    }
                     elapsed+=began.elapsed().as_nanos();
                     // Run entries may join in queue order; independent
                     // signals with no waits follow global insertion order.
