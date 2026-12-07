@@ -15,16 +15,22 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p victory-gpu --lib dr33_ -- --nocapture --test-threads=1 | tee runtime.log
+          cargo test --locked -p victory-gpu --release --lib dr33_ -- --nocapture --test-threads=1 | tee runtime.log
           grep 'DR33_STREAM_EXACT' runtime.log
           grep 'DR33_CLAMP_TABLE_EXACT' runtime.log
-          cargo test --locked -p victory-gpu --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
+          cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee draw.log
+          grep 'DR33_DRAW_EXACT' draw.log
+          test "$(grep -c '^DR33_DRAW_PAIR ' draw.log)" -eq 192
+          test "$(grep -c '^DR33_DRAW_GATE ' draw.log)" -eq 8
+          cargo test --locked -p victory-gpu --release --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
           cargo check --locked -p victory-gpu --features diagnostics
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: dr33-production-multidraw
-          path: runtime.log
+          path: |
+            runtime.log
+            draw.log
   linux:
     runs-on: ubuntu-latest
     steps:
