@@ -51,6 +51,8 @@ groupshared uint fits[64];
 groupshared uint chunk_total[8];
 groupshared uint chunk_biggest[8];
 groupshared uint chunk_before[8];
+groupshared uint chunk_asked[64];
+groupshared uint2 chunk_diagnostics[8];
 #endif
 #if PREFIX
 groupshared uint group_start;
@@ -220,13 +222,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         all_asked = 0;
     }
 #endif
-    costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
 #if CHUNK_PREFIX && PREFIX
     uint first = group.x * 64u;
 #else
@@ -234,9 +229,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
 #endif
     uint n = count > first ? min(64u, count - first) : 0u;
 #if CHUNK_PREFIX && PREFIX
-    // Short tails retain the original one-leader path without an added
-    // synchronization. Both the count and GroupID are group-uniform.
+    // Reduce mesh diagnostics with the existing chunk prefix, not atomics.
+    // Short tails keep their original synchronization and diagnostic path.
     bool parallel_prefix = n >= 8u;
+    if (parallel_prefix) chunk_asked[gi] = asked;
+#endif
+    costs[gi] = cost;
+    GroupMemoryBarrierWithGroupSync();
+#if CHUNK_PREFIX && PREFIX
+    if (!parallel_prefix && active && kind > 2) {
+#else
+    if (active && kind > 2) {
+#endif
+        uint was;
+        InterlockedMax(largest_asked, asked, was);
+        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+    }
+#if CHUNK_PREFIX && PREFIX
     uint chunks = (n + 7u) / 8u;
     [branch] if (parallel_prefix) {
     // Eight independent eight-job prefixes. Saturating addition is
@@ -246,15 +255,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         uint total = 0u;
         uint biggest = 0u;
         uint begin = gi * 8u;
+        uint max_asked = 0u;
+        uint sum_asked = 0u;
         [unroll] for (uint j = 0u; j < 8u; ++j) {
             uint at = begin + j;
             uint c = costs[at];
             total = min(BUDGET + 1u, total + c);
             biggest = max(biggest, c);
             fits[at] = total;
+            // Each asked value is at most 65535; inactive/nonmesh lanes are zero.
+            uint a = chunk_asked[at];
+            max_asked = max(max_asked, a);
+            sum_asked += a;
         }
         chunk_total[gi] = total;
         chunk_biggest[gi] = biggest;
+        chunk_diagnostics[gi] = uint2(max_asked, sum_asked);
     }
     GroupMemoryBarrierWithGroupSync();
     }
@@ -267,11 +283,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         [branch] if (parallel_prefix) {
             total = chunk_total[0];
             biggest = chunk_biggest[0];
+            uint2 diagnostics = chunk_diagnostics[0];
             for (uint j = 1u; j < chunks; ++j) {
                 chunk_before[j] = total;
                 total = min(BUDGET + 1u, total + chunk_total[j]);
                 biggest = max(biggest, chunk_biggest[j]);
+                uint2 d = chunk_diagnostics[j];
+                diagnostics.x = max(diagnostics.x, d.x);
+                diagnostics.y += d.y;
             }
+            // Sum <= 64 * 65535, so the original uint atomic sum is exact.
+            largest_asked = diagnostics.x;
+            all_asked = diagnostics.y;
         } else {
 #endif
         for (uint j = 0; j < n; j++) {

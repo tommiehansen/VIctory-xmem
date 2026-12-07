@@ -1,7 +1,7 @@
-name: Dev2 DR50 prefix and borrowed dispatch signature qualification
+name: Dev2 DR51 fused chunk diagnostics qualification
 on:
   push:
-    branches: ['dev2/dr50-clamp-prefix-leases-20261207']
+    branches: ['dev2/dr51-fused-chunk-diagnostics-20261207']
   workflow_dispatch:
 permissions:
   contents: read
