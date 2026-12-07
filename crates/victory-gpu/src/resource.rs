@@ -6548,7 +6548,7 @@ mod tests {
                     let (upload, data) = host.upload_buffer(1024).expect("producer upload");
                     unsafe { data.write_bytes(0, 1024); }
                     list.keep(&upload);
-                    list.settle(&twin.colour, 0x400);
+                    list.dr_li_test_settle(&twin.colour, 0x400);
                     let from = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: unsafe { std::mem::transmute_copy(&upload) },
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -6578,7 +6578,7 @@ mod tests {
                 let recorded = TWINS[2].load(Relaxed) - copies;
                 assert_eq!(recorded, u64::from(producer && !candidate));
                 assert_eq!(list.test_twin_clear_state(), vec![([needs, producer], [Some(false), Some(true)])]);
-                list.settle(&copy, 0x10);
+                list.dr_li_test_settle(&copy, 0x10);
                 unsafe { list.list.ClearDepthStencilView(host.dsv(texture, Some(&view)),
                     D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None) };
                 list.close();
@@ -6588,7 +6588,7 @@ mod tests {
                 // Next recording consumes the new contents of the twin.
                 let next = host.new_list().expect("consumer");
                 assert!(next.twin_use(depth, true, false));
-                next.settle(&twin.colour, 0x800);
+                next.dr_li_test_settle(&twin.colour, 0x800);
                 let rb = host.read_back_buffer(1024).expect("readback");
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
