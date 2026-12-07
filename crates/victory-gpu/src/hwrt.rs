@@ -4165,11 +4165,16 @@ fn tap_take(
 /// knows as `made`: that one updatable on the host, with the same flags
 /// (but compaction) and layout. One built again compact since
 /// ([`HwRtManager::demote`]) is not.
+#[inline(always)]
+fn refit_flags_match(base_flags: i32, refit_flags: i32) -> bool {
+    // one rejection test: any differing non-compaction bit or absent update bit
+    (((base_flags ^ refit_flags) & !FLAG_ALLOW_COMPACT) | (!refit_flags & FLAG_ALLOW_UPDATE)) == 0
+}
+
 fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
-    made.base_flags & FLAG_ALLOW_UPDATE != 0
-        && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
-        && made.layout.as_slice().len() == geometries.len()
-        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_key(geometry))
+    refit_flags_match(made.base_flags, refit_flags)
+        && made.layout.len() == geometries.len()
+        && made.layout.iter().zip(geometries).all(|(key, geometry)| *key == title_key(geometry))
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -11343,6 +11348,24 @@ mod tests {
     /// updatable: the title's next update of it is not planned as a refit.
     /// One planned in place while the swap happened finds another structure
     /// there and is not a refit of the old one either.
+    #[test]
+    fn combined_refit_flag_guard_exact() {
+        for base in 0..256 {
+            for flags in 0..256 {
+                for high in [0,i32::MIN,1<<30] {
+                    let base=base|high;
+                    for flags in [flags,flags|high] {
+                        assert_eq!(
+                            base & FLAG_ALLOW_UPDATE != 0 &&
+                                (flags & !FLAG_ALLOW_COMPACT)==(base & !FLAG_ALLOW_COMPACT),
+                            refit_flags_match(base,flags)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn compact_title_key_matches_legacy_and_paired() {
         use std::{hint::black_box,time::Instant};
