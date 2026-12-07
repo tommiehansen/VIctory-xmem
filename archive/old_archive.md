@@ -69,3 +69,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT combined timing failures and singleton pre-CI candidate](2026-12-07/HWRT-ISSUE-658-85ed13e9.md) — byte-identical blob `85ed13e9346de1fb8a73ef42862d8e101493b734`.
 
 - [HWRT combined u16 and singleton qualification inputs](2026-12-07/HWRT-ISSUE-658-71a2c115.md) — byte-identical blob `71a2c11526c02179cc4c1d4454bde9dc89811d26`.
+
+- [HWRT combined qualification and independent singleton results](2026-12-07/HWRT-ISSUE-658-23794cb7.md) — byte-identical blob `23794cb712f4acfb7d5d030dfd07b80ccfad57ed`.
