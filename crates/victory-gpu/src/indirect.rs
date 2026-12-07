@@ -3421,7 +3421,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
 #define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
 struct V { float4 pos : SV_Position; nointerpolation uint id : TEXCOORD0; };
 [RootSignature(RS)]
-V vs(uint v : SV_VertexID, uint i : SV_InstanceID) {
+V vs(uint v : SV_VertexID) {
+    uint i=v/3; v=v%3;
     float2 tile = float2(i%8, i/8)*8;
     float2 p = tile + (v==0 ? float2(0,0) : v==1 ? float2(8,0) : float2(0,8));
     V o; o.pos=float4(p.x/32-1,1-p.y/32,0,1); o.id=i; return o;
@@ -3466,8 +3467,8 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
         let scratch=warp.default_uav(64<<10);
         let (back,back_ptr,_)=warp.shared_buffer(64*64*4);
-        let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(16);
-        unsafe{std::ptr::copy_nonoverlapping([0u16,1,2].as_ptr(),indices_ptr.cast(),3);}
+        let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(32*3*2);
+        unsafe{for i in 0..96u16{indices_ptr.cast::<u16>().add(i as usize).write(i);}}
         let pass=make_from(&warp.device,batch::SOURCE).expect("existing clamp");
         let (stamp_back,stamp_ptr,_)=warp.shared_buffer(16);
         let stamps:ID3D12QueryHeap=unsafe{
@@ -3488,7 +3489,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     std::ptr::write_bytes(src_ptr,0,4096);
                     for i in 0..count{
                         let at=src_ptr.add(64+(i*stride) as usize).cast::<u32>();
-                        let words=if kind==0{[3,1,0,i,0]}else{[3,1,0,0,i]};
+                        let words=if kind==0{[3,1,i*3,0,0]}else{[3,1,i*3,0,0]};
                         std::ptr::copy_nonoverlapping(words.as_ptr(),at,(stride/4) as usize);
                     }
                 }
@@ -3510,7 +3511,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         warp.list.SetGraphicsRootSignature(&root);
                         warp.list.SetPipelineState(&pso);
                         warp.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                        if kind==1{warp.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW{BufferLocation:indices_gpu,SizeInBytes:6,Format:DXGI_FORMAT_R16_UINT}));}
+                        if kind==1{warp.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW{BufferLocation:indices_gpu,SizeInBytes:192,Format:DXGI_FORMAT_R16_UINT}));}
                         warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
                         if candidate{batch::execute_run(&warp.list,&multi,&scratch,at,count);}else{
                             for i in 0..count{warp.list.ExecuteIndirect(&single,1,&scratch,at+u64::from(i*batch::SLOT),None,0);}
