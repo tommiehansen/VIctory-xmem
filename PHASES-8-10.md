@@ -2683,3 +2683,15 @@ A1/A2/A3/A4/A6 transferred to PR. A2 24d15481 strict test head 04d59e9b CI477211
 
 ### Dev #2 DR XVI — all six production handoffs (2026-12-07)
 A5 production c2d36985, qualified head 16fed6ae CI47720967488 PASS both jobs: 27 exact WARP cases ×2 patterns, legacy/prior native/new native, complete/partial OOB; PR handoff b225bb9. All six scoped production candidates implemented, initially qualified, and transferred to PR. Own checkpoint 2dae8d6. Final ACO CI47721334627 in progress (pinned RADV build), physical AMD title timing/coverage and final delivery PR-owned. Earlier short raw-view failure on prior native is retained in notes. No broad guest address or FPS claim; HWRT/DR XV/Dev DR XIV untouched.
+
+## Dev — Frame Pass Claim HANDOFF TO PR (2026-12-07)
+- Exact independent upstream pin `c8133051ef1b6b20e884e39ecd7d4bb33587186a`, btd/dr14-frame-pass-claim-20261207; [CI47720342423](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47720342423) job146306303971 SUCCESS. Exact sequential ordering and 8-thread/32-frame single-claim tests; 144 measured samples, 72 adjacent AB/BA pairs. Hot binding claim does read-only relaxed load rather than unconditional atomic RMW; differing frame retains swap; early ordinary graphics returns after original reset. No added flags/cache. 
+| Claim microbenchmark (250k calls/thread) | Baseline median ms | Candidate median ms | Paired median delta ms | Paired median % | Wins |
+|---|---:|---:|---:|---:|---:|
+| 1 thread hot | 0.62265 | 0.26425 | -0.35485 | -57.35% | 12/12 |
+| 1 thread frame/64 | 0.62625 | 0.50685 | -0.11540 | -18.54% | 12/12 |
+| 1 thread changing every call | 0.63340 | 0.61620 | -0.01790 | -2.83% | 9/12 |
+| 2 threads hot | 6.68005 | 0.45920 | -6.27945 | -92.94% | 12/12 |
+| 4 threads hot | 17.80405 | 0.33725 | -17.28925 | -96.87% | 10/12 |
+| 8 threads hot | 17.75725 | 0.71555 | -16.92295 | -95.69% | 12/12 |
+- Scoped claim benchmark, not full draw/dispatch timings. Baseline/candidate columns are pooled medians; deltas/% computed per pair. Start-barrier timing may omit some first worker work; PR should use synchronized start timestamp and actual bind/early-bake activation, frame-boundary and mixed recording benchmark, exact GPU output before publication. No title FPS claim. Dev stops editing exact pin; PR owns qualification.
