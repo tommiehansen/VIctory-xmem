@@ -1,0 +1,59 @@
+name: PR DR32 independent native fill production qualification
+on:
+  push:
+    branches: ['pr/dr32-native-fill-production-20261207']
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-shader --release --lib dr32_native_fill_original_shader_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr32_native_fill_identity -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr32_native_fill_recording_exact -- --nocapture --test-threads=1
+  timing:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [0,1,2]
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr32_native_fill_recording_timing -- --nocapture --test-threads=1 | tee transfer.log
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups=defaultdict(list)
+          for size,value,pair,br,ar,bt,at in re.findall(r"DR32_TRANSFER_PAIR mode=fill bytes=(\d+) value=(\d+) pair=(\d+) baseline_record_ns=(\d+) candidate_record_ns=(\d+) baseline_total_ns=(\d+) candidate_total_ns=(\d+)",open("transfer.log").read()):
+              groups[int(size),int(value)].append(tuple(map(int,(pair,br,ar,bt,at))))
+          assert len(groups)==14 and all(sorted(p for p,*_ in v)==list(range(16)) for v in groups.values()),groups
+          failed=[]
+          for (size,value),v in sorted(groups.items()):
+              record=statistics.median((ar/br-1)*100 for _,br,ar,bt,at in v)
+              total=statistics.median((at/bt-1)*100 for _,br,ar,bt,at in v)
+              print(f"DR32_TRANSFER_GATE bytes={size} value={value} record_pct={record:+.6f} total_pct={total:+.6f} baseline_total_ns={statistics.median(bt for _,br,ar,bt,at in v)} candidate_total_ns={statistics.median(at for _,br,ar,bt,at in v)}")
+              if max(record,total)>0: failed.append((size,value,record,total))
+          assert not failed,failed
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr32-fill-${{ matrix.block }}
+          path: transfer.log
