@@ -158,6 +158,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// What became of its ray queries (`VICTORY_HW_RT=1`; empty without it):
+    /// the root slots its host structures are bound at ([`crate::hwrt`]).
+    pub(crate) ray_queries: victory_shader::emit::RayQueries,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -323,6 +326,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        ray_queries,
         threads,
         used,
         tables,
