@@ -217,7 +217,7 @@ pub unsafe fn unlocking(lock: usize) {
                 .unwrap_or_else(||crate::host::fail(format_args!("piece unlock staging refused"))));
             for _ in 0..2{
                 let copied=crate::watch::stable_mapping(||{
-                    if crate::inplace::semantic_aliased(range.start(),range.len()){return None;}
+                    if !private_piece_system(range.start(),range.len()){return None;}
                     let mut copied=None;
                     with_registry(|r|{
                         copied=r.close_piece_lock(lock,old,range,arena.take());
@@ -405,7 +405,7 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
     unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}
     if mapped.is_null(){return None;}
     let ok=crate::watch::stable_mapping(||{
-        if crate::inplace::semantic_aliased(view.system,len){return false;}
+        if !private_piece_system(view.system,len){return false;}
         let _guard=crate::watch::piece_readback_writing(view.system,len);
         let mut copied=false;
         with_registry(|r|{
@@ -456,7 +456,7 @@ pub unsafe fn make_uploaded_piece(object:usize)->Option<u64>{
     // with an allocation made outside the registry and mapping locks.
     for _ in 0..2{
         let result=crate::watch::stable_mapping(||{
-            if crate::inplace::semantic_aliased(version.span.start(),version.span.len()){return None;}
+            if !private_piece_system(version.span.start(),version.span.len()){return None;}
             let mut result=None;
             with_registry(|r|{
                 result=r.queue_piece_upload(host,version,arena.take());
@@ -545,7 +545,7 @@ pub unsafe fn fill_piece_memory(at:usize,len:usize)->bool{
         let mut queued=false;
         for _ in 0..2{
             queued=crate::watch::stable_mapping(||{
-                if crate::inplace::semantic_aliased(range.start(),range.len()){return false;}
+                if !private_piece_system(range.start(),range.len()){return false;}
                 let mut queued=false;
                 with_registry(|r|{
                     queued=r.queue_piece_fill(old,range,arena.take());
@@ -573,6 +573,19 @@ pub(crate) struct PieceStorage {
     _exclusive:std::sync::MutexGuard<'static,()>,
     targets:Vec<(Version,Span)>,
     done:bool,
+}
+
+/// Native pager placements are backed only by private committed virtual pages.
+#[cfg(windows)]
+fn private_piece_system(at:usize,len:usize)->bool{
+    crate::inplace::shown_bytes(at,len).is_none() && !crate::um::lazy::touches(at,len)
+}
+
+/// A physical/bound storage destination must never bypass the native producer.
+#[cfg(windows)]
+pub fn native_piece_system_overlap(at:usize,len:usize)->bool{
+    pieces_open() && Span::new(at,len).is_some_and(|span|
+        read_registry(|r|r.storage_overlaps_piece(span)).unwrap_or(false))
 }
 
 #[cfg(windows)]
@@ -612,7 +625,7 @@ impl PieceStorage{
                     Some(a)
                 }else{None};
                 captured=crate::watch::stable_mapping(||{
-                    if crate::inplace::semantic_aliased(span.start(),span.len()){return false;}
+                    if !private_piece_system(span.start(),span.len()){return false;}
                     let mut queued=false;
                     with_registry(|r|{
                         match r.storage_version(old){
@@ -662,7 +675,7 @@ pub unsafe fn make_mapped_piece(object:usize)->Option<u64>{
     // lock order matches creation and remap events.
     crate::watch::stable_mapping(||{
         let v=read_registry(|r|r.version(object)).flatten()?;
-        if crate::inplace::semantic_aliased(v.span.start(),v.span.len()){return None;}
+        if !private_piece_system(v.span.start(),v.span.len()){return None;}
         let mut result=None;
         with_registry(|r|{
             if r.current(v) {result=unsafe{r.make_mapped_piece(host,object)};}

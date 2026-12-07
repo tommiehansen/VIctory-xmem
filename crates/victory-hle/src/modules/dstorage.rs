@@ -1575,6 +1575,7 @@ fn into_destination(
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         if victory_gpu::um::lazy::bound(request.destination as usize, len) {
+            if victory_gpu::semantic_observer::native_piece_system_overlap(request.destination as usize,len){return Err(E_INVALIDARG);}
             return into_bound(request.destination as usize, len, fill);
         }
         // Keep the published native address and queue the exact producer
@@ -1674,6 +1675,9 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // Physical storage must never mutate a private native pager placement.
+    if super::xmem::shown_at(pages,offset,len).into_iter().any(|(at,bytes)|
+        victory_gpu::semantic_observer::native_piece_system_overlap(at,bytes)){return Err(E_INVALIDARG);}
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) =
