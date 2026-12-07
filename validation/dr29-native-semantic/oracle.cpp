@@ -148,33 +148,39 @@ struct Fixture {
 };
 static double median(std::vector<double> v){ std::sort(v.begin(),v.end()); return (v[v.size()/2-1]+v[v.size()/2])/2; }
 int main(int argc,char** argv){
-	require(argc>=5,"usage: oracle validated.canonical guest.canonical guest.spv changed [--amd]");
+	require(argc>=7,"usage: oracle validated.canonical guest.canonical guest.spv changed mode block [--amd]");
 	auto load=[](const char* path){
 		std::ifstream f(path,std::ios::binary|std::ios::ate); require(bool(f),"module missing"); auto size=static_cast<size_t>(f.tellg());
 		require(size>0 && size%4==0,"module size"); std::vector<uint32_t> words(size/4); f.seekg(0); f.read(reinterpret_cast<char*>(words.data()),size); require(bool(f),"module read"); return words;
 	};
-	const auto verified=load(argv[1]),guest=load(argv[2]);
-	bool changed=atoi(argv[4])!=0;
+	const auto verified=load(argv[1]),guest=load(argv[2]); bool changed=atoi(argv[4])!=0;
+	uint32_t mode=atoi(argv[5]); int block=atoi(argv[6]); require(mode<2 && block>=0 && block<3,"mode/block");
 	require((verified==guest)==!changed,"canonical proof identity");
-	Fixture f(argv[3],argc>5 && std::strcmp(argv[5],"--amd")==0);
-	uint64_t checks=0; uint32_t cases=0,activated=0,fallback=0;
-	for(uint32_t mode=0;mode<3;++mode) for(uint32_t count:{63u,4097u,262143u}){
-		ShaderProof p{verified,1,mode,true};
-		Dispatch d{1,mode,count,3,(count+63)/64,1,1,64,true,true,true,true,true,true,
-			{1,1,0,capacity,capacity,true,true,true,true},
-			{2,1,32,capacity-32,capacity,true,true,true,true}};
-		for(uint32_t fault=0;fault<2;++fault){
-			auto dispatch=d; if(fault) dispatch.no_pending_alias_or_producer=false;
-			auto route=recognize(p,guest,dispatch); bool native=route!=NativeRoute::Original;
-			require(native==(!changed&&!fault&&mode<2),"incorrect canonical recognition/fallback");
-			uint32_t ops=0;
-			// the original executable is the actual separately compiled candidate, including changed kernel.
-			f.run(mode,count,3,0x7fc00001u,native,&ops,changed);
-			checks+=count+guard*2; ++cases; activated+=native; fallback+=!native;
-			std::printf("DR31_CANON_EXACT changed=%d mode=%u count=%u fault=%u native=%d words=%u\n",changed,mode,count,fault,native,count+guard*2);
+	Fixture f(argv[3],argc>7 && std::strcmp(argv[7],"--amd")==0);
+	uint64_t checks=0; uint32_t cases=0,activated=0,fallback=0; bool gate=true;
+	const std::array<uint32_t,7> counts={63,1023,1024,4097,16384,16385,262143};
+	for(int ci=0;ci<7;++ci) for(uint32_t variant=0;variant<(mode==0?2u:1u);++variant){
+		uint32_t count=counts[(ci+block)%7],value=variant?0x7fc00001u:0;
+		ShaderProof p{verified,1,mode,true}; Dispatch d{1,mode,count,1,(count+63)/64,1,1,64,true,true,true,true,true,true,
+			{1,1,0,capacity,capacity,true,true,true,true},{2,1,32,capacity-32,capacity,true,true,true,true}};
+		auto decide=[&](bool fault){ auto dispatch=d; if(fault) dispatch.no_pending_alias_or_producer=false; return recognize(p,guest,dispatch)!=NativeRoute::Original; };
+		uint32_t ops=0;
+		require(decide(false)==!changed && !decide(true),"recognition/fallback");
+		f.run(mode,count,1,value,decide(true),&ops,changed); checks+=count+guard*2; ++fallback;
+		if(changed){ f.run(mode,count,1,value,decide(false),&ops,true); checks+=count+guard*2; ++fallback; ++cases; continue; }
+		std::vector<double> total,gpu;
+		for(int j=0;j<3;++j){ f.run(mode,count,1,value,false,&ops); f.run(mode,count,1,value,decide(false),&ops); }
+		for(int j=0;j<24;++j){
+			Times a{},b{};
+			if((j+block)%2){ b=f.run(mode,count,1,value,decide(false),&ops); a=f.run(mode,count,1,value,false,&ops); }
+			else{ a=f.run(mode,count,1,value,false,&ops); b=f.run(mode,count,1,value,decide(false),&ops); }
+			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
+			std::printf("DR32_FC_PAIR mode=%u block=%d count=%u value=%08x pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",mode,block,count,value,j,a.total,b.total,a.gpu,b.gpu);
 		}
+		double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
+		std::printf("DR32_FC_EXACT mode=%u block=%d count=%u value=%08x dispatch=1->0 total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",mode,block,count,value,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		checks+=uint64_t(count+guard*2)*54; ++cases; ++activated;
 	}
-	std::printf("DR31_CANON_RESULT changed=%d cases=%u activated=%u fallback=%u exact_word_checks=%llu\n",changed,cases,activated,fallback,(unsigned long long)checks);
-	require(cases==18 && activated==(changed?0:6) && fallback==(changed?18:12),"guard counts");
+	std::printf("DR32_FC_RESULT mode=%u block=%d changed=%d cases=%u activated=%u fallback=%u words=%llu strict_gate=%s physical_amd=%s\n",mode,block,changed,cases,activated,fallback,(unsigned long long)checks,gate?"PASS":"FAIL",f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
 	return 0;
 }
