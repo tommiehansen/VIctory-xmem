@@ -1,7 +1,7 @@
 name: PR buffer sweep release qualification
 on:
   push:
-    branches: ['prc/dr14-buffer-sweep-pass-allocation-20261207']
+    branches: ['prc/dr14-buffer-sweep-span-runs-20261207']
 permissions:
   contents: read
 jobs:
@@ -19,14 +19,14 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib dr14_buffer_sweep_union_exact -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_buffer_sweep_release_paired -- --ignored --nocapture --test-threads=1 | tee sweep.log
-          test "$(grep -c 'PR_SWEEP_RELEASE n=' sweep.log)" = 384
+          test "$(grep -c 'PR_SWEEP_RELEASE n=' sweep.log)" = 448
           test "$(grep -c 'PR_SWEEP_CONCURRENT n=' sweep.log)" = 4
           python - <<'PY'
           import re,statistics
           rows=re.findall(r'PR_SWEEP_RELEASE n=(\d+) mode=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('sweep.log').read())
           failures=[]
           for n in ('4096','16384'):
-              for mode in ('cold','idle','sparse','overlap','disjoint','dense'):
+              for mode in ('cold','idle','sparse','overlap','disjoint','dense','alternating'):
                   p=[(int(b),int(c)) for k,m,_,b,c in rows if (k,m)==(n,mode)]
                   assert len(p)==32
                   pct=statistics.median(100*(c-b)/b for b,c in p)
