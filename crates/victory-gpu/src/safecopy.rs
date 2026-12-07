@@ -540,6 +540,42 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     Some(masks)
 }
 
+/// Compare only pages selected by a fresh exact journal cut. A dirty
+/// bit is not proof of changed bytes: the normal fault-safe leaf still
+/// establishes the exact difference. The detached cache owns clean bytes.
+pub(crate) fn compare_event_inplace_watched(bytes:&mut[u8],src:usize,dirty:&[u16])->Option<Vec<u16>>{
+    if !sparse_event_supported(src,bytes.len()) || bytes.len()%(64<<10)!=0 ||
+        dirty.len()!=bytes.len()/(64<<10){return None;}
+    if dirty.iter().all(|&bits|bits==u16::MAX){return compare_event_inplace(bytes,src);}
+    let mut masks=Vec::new();
+    masks.try_reserve_exact(dirty.len()).ok()?;
+    #[cfg(test)]
+    let mut compared=0usize;
+    for (group,&dirty) in dirty.iter().enumerate(){
+        let mut bits=dirty;
+        let mut changed=0u16;
+        while bits!=0{
+            let page=bits.trailing_zeros() as usize;
+            let pages=(bits>>page).trailing_ones() as usize;
+            let at=group*(64<<10)+page*4096;
+            // Each run is wholly inside the original detached snapshot.
+            let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
+            if mask>>63!=0{return None;}
+            changed|=(mask as u16)<<page;
+            bits&=!((((1u32<<pages)-1)<<page) as u16);
+            #[cfg(test)]
+            {compared+=pages*4096;}
+        }
+        masks.push(changed);
+    }
+    #[cfg(test)]
+    {
+        FUSED_EVENT_BYTES.fetch_add(compared as u64,Ordering::Relaxed);
+        INPLACE_EVENT_BYTES.fetch_add(compared as u64,Ordering::Relaxed);
+    }
+    Some(masks)
+}
+
 pub(crate) fn event_failure(at:usize)->Option<usize> {
     if (victory_event_inplace_at as *const () as usize..victory_event_inplace_after as *const () as usize).contains(&at){
         return Some(victory_event_inplace_failed as *const () as usize);
