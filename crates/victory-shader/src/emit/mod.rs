@@ -2755,6 +2755,9 @@ mod tests {
             // Mutually exclusive requests with identical counts.
             (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0004, 0xBEFC_03FF, 0x1003,
                 0xBF90_0009, 0xBF82_0003, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+            // Unknown group input masked to 3 bits, OR supplies nonzero
+            // vertex minimum and exact primitive bits: vertex maximum 15.
+            (&[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009][..], (15, 32)),
             (&[][..], (32, 32)),
         ] {
             let shader = super::lower::with_mesh_optimizations(true, true, || {
@@ -2946,6 +2949,11 @@ mod tests {
                 (&[0xBEFC_03FF, 0x2003, 0xBF90_0009][..], (3, 2)),
                 (&[0xBE80_03FF, 0x1003, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
                 (&[0xBE80_03FF, 0x1002, 0x8000_8100, 0xBEFC_0300, 0xBF90_0009][..], (3, 1)),
+                (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                    0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+                (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0004, 0xBEFC_03FF, 0x1003,
+                    0xBF90_0009, 0xBF82_0003, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+                (&[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009][..], (15, 32)),
                 (&[][..], (32, 32)),
             ] {
                 for ((prim, culled), (counts, init)) in [

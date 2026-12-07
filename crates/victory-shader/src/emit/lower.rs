@@ -463,7 +463,7 @@ impl MeshBits {
     }
 }
 
-fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
+fn mesh_allocation_bits(p: &Program, threads: u32) -> Option<MeshBits> {
     let entry = p.blocks.first()?;
     if threads > if p.wave64 { 64 } else { 32 } || !entry.preds.is_empty() {
         return None;
@@ -550,9 +550,8 @@ fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
         }
         for inst in &block.insts {
             if is_request(inst) {
-                let packed = known.get(&inst.read(Reg::S(crate::ir::M0))?)?.value()?;
-                if result.is_some_and(|v| v != packed) { return None; }
-                result = Some(packed);
+                let packed = *known.get(&inst.read(Reg::S(crate::ir::M0))?)?;
+                result = Some(result.map_or(packed, |prior: MeshBits| prior.meet(packed)));
                 break;
             }
             let Fields::Sop { src, imm, .. } = &inst.fields else { continue; };
@@ -591,7 +590,11 @@ fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
             }
         }
     }
-    let packed = result?;
+    result
+}
+
+fn fixed_mesh_counts(bits: MeshBits) -> Option<(u32, u32)> {
+    let packed = bits.value()?;
     let vertices = packed & 0xfff;
     let primitives = packed >> 12;
     (vertices != 0 && primitives != 0).then_some((vertices, primitives))
@@ -7500,19 +7503,30 @@ impl<'a> Lower<'a> {
             self.s.mesh = Some(mesh);
         }
         let mode = mesh_optimization_mask();
-        let allocation = if mode == 0 {
-            None
-        } else {
-            fixed_mesh_counts(self.x.p, threads).filter(|&(vertices, primitives)| {
-                vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
-            })
-        };
+        let bits = if mode == 0 { None } else { mesh_allocation_bits(self.x.p, threads) };
+        let allocation = bits.and_then(fixed_mesh_counts).filter(|&(vertices, primitives)| {
+            vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
+        });
         if mode & 1 != 0 && let Some((vertices, primitives)) = allocation {
             // These declarations also bound the export guards and the
             // connectivity checks. Use the same limits everywhere.
             mesh.max_vertices = vertices;
             mesh.max_primitives = primitives;
             self.s.mesh = Some(mesh);
+        } else if mode & 1 != 0 && let Some(bits) = bits {
+            // Dynamic counts: reduce only the vertex declaration, and only
+            // if every primitive still references exactly the same vertices.
+            // Keep the original primitive count and initialization. This
+            // does not change any active triangle or introduce a new cull.
+            let upper = !bits.zero & 0xfff;
+            let positive = bits.one & 0xfff != 0;
+            if bits.value().is_none() && positive
+                && upper < mesh.max_vertices.min(threads)
+                && self.constant_mesh_connectivity_within(upper)
+            {
+                mesh.max_vertices = upper;
+                self.s.mesh = Some(mesh);
+            }
         }
         // A straight-line shader with an unmasked primitive export writes
         // every allocated index when each has a lane. No output can observe
@@ -7566,6 +7580,40 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    // A conservative first dynamic-range family: primitive connectivity
+    // must be a literal, unmasked SSA definition. Unknown, changed or
+    // out-of-range corners retain the original vertex declaration.
+    fn constant_mesh_connectivity_within(&self, upper: u32) -> bool {
+        let p = self.x.p;
+        let mut found = false;
+        for e in self.x.io.exports.iter().filter(|e| e.target == Target::Primitive) {
+            found = true;
+            let Some(v) = e.values[0] else { return false; };
+            let Some((b, i, def)) = p.blocks.iter().enumerate().find_map(|(b, block)| {
+                block.insts.iter().enumerate().find_map(|(i, inst)|
+                    inst.writes.iter().any(|&(reg, value)| matches!(reg, Reg::V(_)) && value == v)
+                        .then_some((b, i, inst)))
+            }) else { return false; };
+            if def.name() != "v_mov_b32" || self.x.st.guards[b][i].is_some() {
+                return false;
+            }
+            let Fields::Valu(fields) = &def.fields else { return false; };
+            if fields.abs != 0 || fields.neg != 0 || fields.dpp.is_some() || fields.sdwa.is_some() {
+                return false;
+            }
+            let packed = match fields.src.as_slice() {
+                [Operand::Literal(x)] => Some(*x),
+                [Operand::Const(code)] => crate::resource::inline(*code),
+                _ => None,
+            };
+            let Some(packed) = packed else { return false; };
+            if packed >> 31 == 0 && (0..3).any(|k| ((packed >> (10 * k)) & 0x1ff) >= upper) {
+                return false;
+            }
+        }
+        found
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
