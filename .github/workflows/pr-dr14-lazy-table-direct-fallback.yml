@@ -1,7 +1,7 @@
 name: PR lazy table direct and fallback full binding
 on:
   push:
-    branches: ['prc/dr14-lazy-table-scalar-fallback-20261207']
+    branches: ['prc/dr14-lazy-table-uav-specialized-20261207']
 permissions:
   contents: read
 jobs:
