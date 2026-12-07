@@ -79,6 +79,10 @@ uint4 load_record(uint source, uint at, uint words) {
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
+#if SKIP_EMPTY_GROUPS
+    // Uniform across the group; no lane reaches a barrier in an empty group.
+    if (id.x - gi >= count) return;
+#endif
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -320,6 +324,19 @@ pub(crate) struct Table {
     /// The job index (low 8 bits) and its backward offset from the reserved SLOT.
     /// Keep the offset in CPU metadata, never read write-combined upload memory.
     known: std::collections::HashMap<(u32, u32, u32), u32>,
+    pub(crate) single_lookup: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DR41_SINGLE_LOOKUP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn single_lookup_enabled()->bool{
+    #[cfg(test)]
+    if let Some(on)=DR41_SINGLE_LOOKUP.get(){return on;}
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_CLAMP_SINGLE_LOOKUP").is_some_and(|v|v=="1"))
 }
 
 impl Table {
@@ -418,6 +435,7 @@ impl Table {
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
         let key = (source, offset, kind);
+        if self.single_lookup {return self.place_entry(key);}
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&entry) = self.known.get(&key)
@@ -444,8 +462,40 @@ impl Table {
         if i == JOBS {
             return None;
         }
-        self.times.push(1);
         self.known.insert(key, i);
+        self.publish_single(source,offset,kind,i)
+    }
+
+    fn place_entry(&mut self,key:(u32,u32,u32))->Option<u64>{
+        use std::collections::hash_map::Entry;
+        let (source,offset,kind)=key;
+        let next=self.times.len() as u32;
+        // A single hash/probe also handles the saturated-repeat replacement.
+        match self.known.entry(key){
+            Entry::Occupied(mut entry)=>{
+                let old=*entry.get();
+                let i=old&255;
+                if self.times[i as usize]<TIMES {
+                    self.times[i as usize]+=1;
+                    unsafe{(self.at as *mut u32).add(4+4*i as usize).write_volatile(job(source,kind,self.times[i as usize]));}
+                    #[cfg(feature="diagnostics")]
+                    {self.meshes+=u32::from(kind==10);}
+                    return Some(u64::from(self.base+i*SLOT)-u64::from(old>>8));
+                }
+                if next==JOBS{return None;}
+                *entry.get_mut()=next;
+            }
+            Entry::Vacant(entry)=>{
+                if next==JOBS{return None;}
+                entry.insert(next);
+            }
+        }
+        self.publish_single(source,offset,kind,next)
+    }
+
+    fn publish_single(&mut self,source:u32,offset:u32,kind:u32,i:u32)->Option<u64>{
+        let table=self.at as *mut u32;
+        self.times.push(1);
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
@@ -462,7 +512,7 @@ impl Table {
         {
             self.meshes += u32::from(kind == 10);
         }
-        Some(place(i))
+        Some(u64::from(self.base+i*SLOT))
     }
 }
 
@@ -599,6 +649,33 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod dr33_tests {
     use super::*;
+    #[test]
+    fn dr41_single_lookup_table_exact(){
+        let mut a=vec![0xfeedfaceu32;TABLE as usize/4];
+        let mut b=a.clone();
+        let mut old=unsafe{Table::new(a.as_mut_ptr().cast(),4096,[7,9,11,13])};
+        let mut new=unsafe{Table::new(b.as_mut_ptr().cast(),4096,[7,9,11,13])};
+        new.single_lookup=true;
+        let mut checked=0;
+        for (id,kind,stride) in [(7u64,0u32,16u32),(9,1,20)]{
+            assert_eq!(old.place_run(id,64,kind,stride,24),new.place_run(id,64,kind,stride,24));
+            for _ in 0..(TIMES+2){
+                for j in 0..24{
+                    let at=64+u64::from(j*stride);
+                    assert_eq!(old.place(id,at,kind),new.place(id,at,kind));
+                    assert_eq!(a,b);checked+=1;
+                }
+            }
+        }
+        for j in 0..512u64{
+            for (id,kind,at) in [(7,0,8192+j*16),(9,1,8192+j*20),(11,2,8192+j*12),(13,10,8192+j*12),(99,0,0),(7,0,3),(7,0,u64::from(u32::MAX)-3)]{
+                assert_eq!(old.place(id,at,kind),new.place(id,at,kind));
+                assert_eq!(a,b);checked+=1;
+            }
+        }
+        assert_eq!(old.times,new.times);assert_eq!(old.known,new.known);
+        println!("DR41_SINGLE_LOOKUP_EXACT operations={checked} words={}",checked*a.len());
+    }
     #[test]
     fn dr33_run_table_matches_singletons() {
         for kind in [0u32, 1] {
