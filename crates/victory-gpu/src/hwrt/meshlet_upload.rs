@@ -91,11 +91,11 @@ pub(super) struct MeshletUploads {
     seen_small: std::sync::atomic::AtomicBool,
 }
 
-// The hot lookup reads a direct COM handle, just like the original
-// DecodedIb. Packed slots also own their immutable block's retirement
-// token; the extra COM clone happens only once at admission.
+// Each upload owns exactly one resource lifetime token. Packed slots
+// borrow the block's COM handle through their own Arc; dedicated slots
+// own the handle directly until it moves into the retirement queue.
 pub(super) struct MeshletUpload {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
     gpu_va: u64,
     charge: u64,
     block: Option<Arc<MeshletBlock>>,
@@ -103,13 +103,16 @@ pub(super) struct MeshletUpload {
 
 impl MeshletUpload {
     #[inline(always)]
-    pub(super) fn buffer(&self) -> &ID3D12Resource { &self.buffer }
+    pub(super) fn buffer(&self) -> &ID3D12Resource {
+        if let Some(buffer)=&self.buffer {buffer}
+        else {&self.block.as_ref().expect("packed owner").buffer}
+    }
 
     #[inline(always)]
     pub(super) fn gpu_va(&self) -> u64 { self.gpu_va }
 
     fn packed(block:Arc<MeshletBlock>,gpu_va:u64)->Self {
-        Self {buffer:block.buffer.clone(),gpu_va,charge:block.charge,block:Some(block)}
+        Self {buffer:None,gpu_va,charge:block.charge,block:Some(block)}
     }
 
     pub(super) fn cache_charge(&self)->(Option<u64>,u64) {
@@ -124,7 +127,7 @@ impl MeshletUpload {
 
 impl Drop for MeshletUpload {
     fn drop(&mut self) {
-        if self.block.is_none() { retire_resource(self.buffer.clone()); }
+        if let Some(buffer)=self.buffer.take() { retire_resource(buffer); }
     }
 }
 
@@ -138,7 +141,7 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
         buffer.Unmap(0, None);
         buffer.GetGPUVirtualAddress()
     };
-    Ok(MeshletUpload { buffer, gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
+    Ok(MeshletUpload { buffer:Some(buffer), gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
@@ -249,8 +252,10 @@ mod tests {
         assert!(large.block.is_none());
         let first = upload(&h.device, &[1; 768], &uploads).unwrap();
         assert!(first.block.is_none());
+        assert!(first.buffer.is_some());
         let second = upload(&h.device, &[2; 768], &uploads).unwrap();
         let third = upload(&h.device, &[3; 768], &uploads).unwrap();
+        assert!(second.buffer.is_none() && third.buffer.is_none());
         assert!(Arc::ptr_eq(second.block.as_ref().unwrap(), third.block.as_ref().unwrap()));
         assert_eq!(third.gpu_va() - second.gpu_va(), 768);
     }

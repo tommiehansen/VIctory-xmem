@@ -2,7 +2,7 @@ name: HWRT packed meshlet qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-compact-retirement
+      - hwrt/issue-658-single-resource-owner
   workflow_dispatch:
 jobs:
   native-cache:
