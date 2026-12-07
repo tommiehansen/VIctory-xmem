@@ -1,0 +1,115 @@
+name: PR DR XXI combined pipeline qualification
+on:
+  push:
+    branches: ['pr/dr21-root-device-integration-20261207']
+jobs:
+  device-facts:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - name: Actual sampler PSO construction, GPU execution and paired elapsed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr18_pipeline_device_facts_actual -- --nocapture --test-threads=1 2>&1 | tee pipeline-facts.log
+          test "$(grep -c 'DR18_PIPELINE_EXACT baseline=' pipeline-facts.log)" = 2
+          test "$(grep -c 'DR18_PIPELINE_FACTS block=' pipeline-facts.log)" = 32
+          cargo test --locked -p victory-gpu --release --lib pr_dr18_device_facts_graphics -- --nocapture --test-threads=1 2>&1 | tee -a pipeline-facts.log
+          test "$(grep -c 'PR_DR18_FACTS_GRAPHICS_EXACT kind=' pipeline-facts.log)" = 4
+          test "$(grep -c 'PR_DR18_FACTS_GRAPHICS kind=' pipeline-facts.log)" = 160
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups = defaultdict(list)
+          for line in open('pipeline-facts.log', encoding='utf-8', errors='replace'):
+              m = re.search(r'(?:DR18_PIPELINE_FACTS|PR_DR18_FACTS_GRAPHICS kind=(\w+)) block=(\d+) baseline=(true|false) ns=(\d+) queries=(\d+)', line)
+              if not m: continue
+              kind, block, baseline, ns, queries = m.groups()
+              assert int(queries) == (16 if baseline == 'true' else 0)
+              groups[kind or 'compute', int(block)].append((baseline == 'true', int(ns)))
+          assert len(groups) == 48, groups.keys()
+          pairs = defaultdict(list)
+          for (kind, block), rows in groups.items():
+              assert len(rows) == 4
+              for a,b in (rows[:2], rows[2:]):
+                  assert a[0] != b[0]
+                  base, cand = (a[1],b[1]) if a[0] else (b[1],a[1])
+                  pairs[kind].append(100*(cand-base)/base)
+          failures = []
+          for kind, samples in sorted(pairs.items()):
+              assert len(samples) == 16
+              pct = statistics.median(samples)
+              print(f'PR_DR18_FACTS_GATE {kind} paired_pct={pct:.4f} wins={sum(x<0 for x in samples)}/16')
+              if pct > 0: failures.append((kind,pct))
+          assert not failures, failures
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-facts
+          path: pipeline-facts.log
+
+  root-serialization:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - name: Actual sampler compute PSO creation and execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr20_root_blob_actual -- --nocapture --test-threads=1 2>&1 | tee pso-code.log
+          test "$(grep -c 'DR20_ROOT_BLOB_CODE_EXACT baseline=' pso-code.log)" = 2
+          test "$(grep -c 'DR20_ROOT_BLOB_CODE block=' pso-code.log)" = 32
+      - name: Exact library identity and actual graphics and mesh PSOs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr20_root_blob_identity -- --nocapture --test-threads=1 2>&1 | tee -a pso-code.log
+          cargo test --locked -p victory-gpu --release --lib dr20_root_blob_graphics -- --nocapture --test-threads=1 2>&1 | tee -a pso-code.log
+          test "$(grep -c 'DR20_ROOT_BLOB_CODE_IDENTITY exact' pso-code.log)" = 1
+          test "$(grep -c 'DR20_ROOT_BLOB_GRAPHICS_EXACT kind=' pso-code.log)" = 5
+          test "$(grep -c 'DR20_ROOT_BLOB_GRAPHICS kind=' pso-code.log)" = 160
+      - name: Strict paired elapsed-time qualification
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups = defaultdict(list)
+          for line in open("pso-code.log", encoding="utf-8"):
+              match = re.search(r'DR20_ROOT_BLOB_CODE block=(\d+) baseline=(true|false) ns=(\d+)', line)
+              if match:
+                  groups["compute"].append((match[2] == "true", int(match[3])))
+              match = re.search(r'DR20_ROOT_BLOB_GRAPHICS kind=(\S+) block=(\d+) baseline=(true|false) ns=(\d+)', line)
+              if match:
+                  groups[match[1]].append((match[3] == "true", int(match[4])))
+          assert len(groups) == 6, groups.keys()
+          failed = []
+          for kind, samples in groups.items():
+              assert len(samples) == 32, (kind, len(samples))
+              deltas = []
+              for i in range(0,len(samples),2):
+                  a,b = samples[i:i+2]
+                  assert a[0] != b[0]
+                  base,candidate = (a[1],b[1]) if a[0] else (b[1],a[1])
+                  deltas.append(100*(candidate-base)/base)
+              median = statistics.median(deltas)
+              print(f"DR20_ROOT_BLOB_GATE {kind} paired_median_pct={median:+.4f}")
+              if median > 0: failed.append(kind)
+          assert not failed, failed
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pso-code
+          path: pso-code.log
