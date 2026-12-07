@@ -551,26 +551,13 @@ impl Registry {
 
     #[cfg(windows)]
     pub(crate) fn storage_overlaps_piece(&self,span:Span)->bool{
-        self.pieces.as_ref().is_some_and(|book|self.overlapping(span).iter()
-            .any(|key|book.prior_default(self.allocations[key].version).is_some()))
+        self.has_published_piece_overlap(span)
     }
 
     #[cfg(windows)]
     pub(crate) fn begin_piece_storage(&mut self,span:Span)->Option<Vec<(Version,Span)>>{
+        let targets=self.native_cpu_copy_targets(span)?;
         let keys=self.overlapping(span);
-        let mut targets=Vec::new();
-        for key in &keys{
-            let a=self.allocations[key];
-            if self.pieces.as_ref().is_some_and(|book|book.prior_default(a.version).is_some()){
-                if !a.eligible || a.open_writes!=0 || a.storage_write ||
-                    !matches!(a.version.owner,Ownership::Immutable|Ownership::GpuMutable){
-                    return None;
-                }
-                let from=span.start().max(a.version.span.start());
-                let to=span.end().min(a.version.span.end());
-                targets.push((a.version,Span::new(from,to-from)?));
-            }
-        }
         self.graphics.invalidate(span);
         for key in keys{
             if targets.iter().any(|(v,_)|key==(v.span.start(),v.lifetime)){
@@ -586,10 +573,30 @@ impl Registry {
     pub(crate) fn storage_version(&self,old:Version)->Result<Option<Version>,()>{
         let Some(a)=self.allocations.get(&(old.span.start(),old.lifetime))else{return Ok(None);};
         if !a.storage_write || !a.eligible || a.open_writes!=0 ||
-            !self.pieces.as_ref().is_some_and(|book|book.existing_default(a.version).is_some()){
+            !self.pieces.as_ref().is_some_and(|book|book.exact_cpu_fill_lifetime(a.version)){
             return Err(());
         }
         Ok(Some(a.version))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn storage_fill_targets(&self,targets:&[(Version,Span)])->Option<Vec<(Version,Span)>>{
+        let mut live=Vec::new();
+        for &(old,span) in targets{
+            if let Some(current)=self.storage_version(old).ok()?{
+                if !current.span.contains(span){return None;}
+                live.push((current,span));
+            }
+        }
+        Some(live)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn queue_piece_storage_batch(&mut self,targets:&[(Version,Span)],live:&[(Version,Span)],
+        arena:crate::host::send::EventStaging)->bool{
+        if self.storage_fill_targets(targets).as_deref()!=Some(live){return false;}
+        if live.is_empty(){return true;}
+        self.capture_piece_fill_batch(live,arena)
     }
 
     #[cfg(windows)]
@@ -680,8 +687,14 @@ impl Registry {
     // the registry lock; an unreadable later span cannot partially commit.
     #[cfg(windows)]
     pub(crate) fn queue_piece_fill_batch(&mut self,span:Span,targets:&[(Version,Span)],
-        mut arena:crate::host::send::EventStaging)->bool{
+        arena:crate::host::send::EventStaging)->bool{
         if targets.len()<2 || self.native_cpu_copy_targets(span).as_deref()!=Some(targets){return false;}
+        self.capture_piece_fill_batch(targets,arena)
+    }
+
+    #[cfg(windows)]
+    fn capture_piece_fill_batch(&mut self,targets:&[(Version,Span)],
+        mut arena:crate::host::send::EventStaging)->bool{
         let Some(bytes)=targets.iter().try_fold(0usize,|sum,(_,range)|sum.checked_add(range.len()))else{return false;};
         let Some(book)=self.pieces.as_mut()else{return false;};
         if !book.reserve_fill_batch(bytes,targets.len()){return false;}
