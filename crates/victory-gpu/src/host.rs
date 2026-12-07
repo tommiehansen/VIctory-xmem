@@ -10563,7 +10563,7 @@ mod dr20_relay_direct_prefix {
                 for line in &mut lines {
                     let result=if legacy {relay_take::<true>(line,black_box(completed))}
                         else {relay_take::<false>(line,black_box(completed))};
-                    black_box(result);
+                    drop(black_box(result));
                 }
                 start.elapsed().as_nanos()
             };
