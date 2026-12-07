@@ -1,7 +1,7 @@
-name: PR combined Sample Mask lifetime qualification
+name: PR DR28 Sample Mask immutable stage hotpath qualification
 on:
   push:
-    branches: ['pr/dr27-sample-mask-integration-20261207']
+    branches: ['pr/dr28-sample-mask-hotpath-20261207']
 jobs:
   exact:
     runs-on: windows-latest
@@ -17,5 +17,3 @@ jobs:
       - run: cargo test --locked -p victory-gpu --release --lib dr19_sample_mask_actual_coverage_oracle -- --nocapture --test-threads=1 --skip dr19_sample_mask_actual_coverage_oracle_native_replay
       - run: cargo test --locked -p victory-gpu --release --lib dr19_thin_sample_mask_order_and_reset -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-shader --release --lib dr19_translated_quad_coverage_exact -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr20_barrier_lifetime -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
