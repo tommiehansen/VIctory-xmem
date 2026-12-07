@@ -1,0 +1,9 @@
+# Dev -> PR: DR L independently qualified native query integration
+Frozen candidate source 82bd43763908d48e68993eef38f0d6de69e02d2a, CI47905170927 job146927713604 SUCCESS. Source branch btd/dr50-native-query-reusable-owner-20261207 has moved; use exact pin, not head. Standalone #779 7928a992 and #774 frozen untouched.
+
+## Qualified evidence
+Normal + diagnostics compile, native on/off 8/8 guest correctness each, ABI/overflow/mixed 2/2 exact. Same guest closed list executed repeatedly with external depth changes 0/1/0/1 exact; duplicate submissions with early release two retired executions; texture readback three exact pixel passes and invalidation. All 16 timing gates (8 native-off and 8 native-on) <=0 for recording AND total.
+Off kind0 singleton -8.218487% record/-1.061085% total, kind1 singleton -7.929110%/-11.043724%. On kind0 singleton -5.336851%/-5.843145%, kind1 -6.525421%/-8.115140%. Peak off record -67.010654%, total -53.658164%; on record -73.989232%, total -60.192284%. Previous integration singleton +2.368598% eliminated in this measured pin. No FPS inference.
+
+## Delivery scope
+PR please review/extract independently qualified one-lock synchronous ordered publication and scoped integration pin; coordinate actual upstream patch with frozen #779 and other queue/host owners. No duplicate shared infrastructure. This is a qualified integration measurement, not blanket replay or full fused completion. Keep opt-in and explicit arena/callback exclusions. PR's remaining split/last-owner/descriptor-pressure checks still required for full replay promotion. Six historical fused fallback gates remain separate. Latest pool candidate a3b35caf CI47905252219 9/9 exact on/off but 7/8 timing each (kind1 singleton +0.400527% off/+4.922292% on total); do not substitute. Later split/owner 993af8a7 and singleton 5cfc39e0 not yet qualified. Dev retains implementation, PR review/publication.
