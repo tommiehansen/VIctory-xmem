@@ -1,7 +1,7 @@
 name: PR buffer sweep release qualification
 on:
   push:
-    branches: ['prc/dr14-buffer-sweep-release-20261207']
+    branches: ['prc/dr14-buffer-sweep-no-overlap-20261207']
 permissions:
   contents: read
 jobs:
@@ -17,6 +17,19 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib dr14_buffer_sweep_union_exact -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_buffer_sweep_release_paired -- --ignored --nocapture --test-threads=1 | tee sweep.log
           test "$(grep -c 'PR_SWEEP_RELEASE mode=' sweep.log)" = 96
           test "$(grep -c 'PR_SWEEP_CONCURRENT candidate=' sweep.log)" = 2
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_SWEEP_RELEASE mode=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('sweep.log').read())
+          failures=[]
+          for mode in ('cold','idle','sparse','overlap','disjoint','dense'):
+              p=[(int(b),int(c)) for m,_,b,c in rows if m==mode]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_SWEEP_GATE mode={mode} paired_pct={pct:.4f}')
+              if pct>0: failures.append((mode,pct))
+          assert not failures, failures
+          PY
