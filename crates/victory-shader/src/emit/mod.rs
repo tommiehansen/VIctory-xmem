@@ -557,7 +557,12 @@ pub fn native_range_bounds(kind: u32) -> Option<(u32, u32)> {
 }
 
 pub fn native_range_offset(kind: u32, len: u32) -> Option<u32> {
-    let (offset, bytes) = native_range_bounds(kind)?;
+    let bounds = native_range_bounds(kind)?;
+    native_range_offset_from_bounds(bounds, len)
+}
+
+/// Resolve a previously decoded native range without decoding the kind again.
+pub fn native_range_offset_from_bounds((offset, bytes): (u32, u32), len: u32) -> Option<u32> {
     Some(if offset.checked_add(bytes)? <= len { offset } else { 0xFFFF_FFF0 })
 }
 
