@@ -932,9 +932,16 @@ pub(crate) fn install_graphics_staging(proof:&crate::semantic_heap::HeapProof,ar
 
 #[cfg(windows)]
 pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<Option<crate::semantic_heap::Captured>,()> {
-    let mut result=Err(());
+    if !active(){return Err(());}
     let boundary=SUBMISSION_BOUNDARY.with(Cell::get);
-    with_registry(|r| { result=r.graphics.take_upload_at(proof,boundary); });
+    let mut registry=REGISTRY.get().ok_or(())?.lock().unwrap_or_else(|e|e.into_inner());
+    let result=registry.graphics.take_upload_at(proof,boundary);
+    // Taking an existing revision does not change the published event
+    // revision or Piece directory. Avoid cache-line writes on every
+    // clean submission. A failed unfinished capture can poison the proof.
+    if result.is_err(){
+        GRAPHICS_EPOCH.store(registry.graphics.published_epoch(),Ordering::Release);
+    }
     result
 }
 
