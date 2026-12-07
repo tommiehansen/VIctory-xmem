@@ -1,0 +1,20 @@
+name: HWRT common upstream blocker qualification
+on:
+  push:
+    branches:
+      - hwrt/upstream-shader-qualification-blocker-20261207
+jobs:
+  qualify:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git show HEAD --stat
+          cargo check --locked --release --workspace --all-targets
+          cargo test --locked --release -p victory-shader --lib a_reused_descriptor_register_read_only_behind_its_flag -- --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-shader --lib -- --test-threads=1
