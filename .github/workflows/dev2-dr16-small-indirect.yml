@@ -1,7 +1,7 @@
 name: DR XVI small indirect clamps
 on:
   push:
-    branches: ['dev2/dr16-small-indirect-clamps-20261207']
+    branches: ['dev2/audit-a4-zero-budget-20261207']
 jobs:
   host:
     runs-on: windows-latest
@@ -21,6 +21,16 @@ jobs:
           done
           grep -q 'DR16_TWO_RECORD_ACTIVATION enabled=false hits=19 applied=0' activation-0.log
           grep -q 'DR16_TWO_RECORD_ACTIVATION enabled=true hits=19 applied=2' activation-1.log
+      - name: Exact zero-cost and mixed paired comparison
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-gpu --lib warp_small_record_clamp_exact -- --nocapture --test-threads=1 | tee zero-exact.log
+          grep -q 'DR16_SMALL_INDIRECT_EXACT cases=720' zero-exact.log
+          cargo test --locked -p victory-gpu --lib warp_small_record_gpu_chain_paired -- --nocapture --test-threads=1 | tee zero-paired.log
+          test "$(grep -c DR16_SMALL_ZERO_GPU_CHAIN zero-paired.log)" = 32
       - uses: actions/upload-artifact@v4
         if: always()
         with:
