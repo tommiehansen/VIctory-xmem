@@ -1,7 +1,7 @@
-name: Dev2 DR31 retained semantic replication
+name: Dev2 DR32 semantic ownership and cold routing
 on:
   push:
-    branches: ['dev2/dr31-semantic-reuse-20261207']
+    branches: ['dev2/dr32-semantic-ownership-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,14 +33,18 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
           test -n "$VK_DRIVER_FILES"
           ./oracle kernel.spv ${{ matrix.block }} | tee oracle.log
-          test "$(grep -c '^DR31_REUSE_EXACT ' oracle.log)" -eq 9
-          test "$(grep -c '^DR31_REUSE_PAIR ' oracle.log)" -eq 216
-          test "$(grep -c '^DR31_REUSE_MUTATION ' oracle.log)" -eq 9
-          grep '^DR31_REUSE_DIAGNOSTIC .*cases=9 .*physical_amd=false' oracle.log
+          test "$(grep -c '^DR32_WARM_EXACT ' oracle.log)" -eq 9
+          test "$(grep -c '^DR32_WARM_PAIR ' oracle.log)" -eq 216
+          test "$(grep -c '^DR32_POP_EXACT ' oracle.log)" -eq 9
+          test "$(grep -c '^DR32_POP_PAIR ' oracle.log)" -eq 216
+          test "$(grep -c '^DR32_OWNER_EXACT ' oracle.log)" -eq 9
+          test "$(grep -c '^DR32_COLD_EXACT ' oracle.log)" -eq 35
+          test "$(grep -c '^DR32_COLD_PAIR ' oracle.log)" -eq 840
+          grep '^DR32_OWNER_RESULT .*warm_cases=9 populations=9 cold_cases=35 .*physical_amd=false' oracle.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dr31-retained-semantic-${{ matrix.block }}
+          name: dr32-semantic-ownership-${{ matrix.block }}
           path: |
             validation/dr29-native-semantic/oracle.log
             validation/dr29-native-semantic/kernel.spvasm
