@@ -227,7 +227,7 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 impl HostList {
     /// Record the verified full-group replication without allocating or
     /// publishing retained output on a miss. All refusal checks precede GPU work.
-    pub(crate) fn native_replication_in_place(&self, src: u64, dst: u64, groups: u32) -> bool {
+    pub(crate) fn native_replication_in_place(&self, src: u64, dst: u64, groups: u32, src_id: u64, dst_id: u64) -> bool {
         use crate::semantic_replication::{self as rep, Key, View, Route};
         if !(256..=512).contains(&groups) || (src | dst) & 15 != 0 { return false; }
         let count = groups * 64;
@@ -237,7 +237,7 @@ impl HostList {
             || !crate::inplace::replication_disjoint(src,src_len,dst,dst_len) { return false; }
         let Some(from) = crate::shadow::peek(src,src_len).filter(|s| s.in_place()) else { return false; };
         let Some(to) = crate::shadow::peek(dst,dst_len).filter(|s| s.in_place()) else { return false; };
-        if from.offset_in(src).is_none() || to.offset_in(dst).is_none()
+        if from.id() != src_id || to.id() != dst_id || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
             || from.left(src)<src_len || to.left(dst)<dst_len { return false; }
         let source = View {resource:&from.buffer,allocation:from.source(),generation:from.id(),
             offset:from.offset(src),bytes:src_len};
