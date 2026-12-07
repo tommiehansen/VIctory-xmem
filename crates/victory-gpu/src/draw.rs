@@ -2287,6 +2287,16 @@ impl State {
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
         native: &[u32]) -> bool
     {
+        if p.stages.len()==1 && p.stages[0].constant_payload.is_some() {
+            self.bind_native_payload::<true>(list,p,compute,native)
+        }else{
+            self.bind_native_payload::<false>(list,p,compute,native)
+        }
+    }
+
+    fn bind_native_payload<const ADMITTED:bool>(&mut self,list:&HostList,p:&HostPipeline,
+        compute:bool,native:&[u32])->bool
+    {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2459,7 +2469,7 @@ impl State {
             };
             if let Some((param, dwords)) = stage.user_data {
                 'payload: {
-                    if let Some((slot,start,n)) = stage.constant_payload {
+                    if ADMITTED && let Some((slot,start,n)) = stage.constant_payload {
                         let bit=1u64 << param;
                         let bind=usize::from(compute);
                         if self.published_root_constants[bind] & bit != 0 {break 'payload;}
