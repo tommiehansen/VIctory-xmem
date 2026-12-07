@@ -1,10 +1,16 @@
-name: Dev2 DR19 DPP quad baseline
+name: Dev2 DR19 DPP quad source validity
 on:
   push:
-    branches: ['dev2/dr19-dpp-quad-baseline-20261207']
+    branches: ['dev2/dr19-dpp-quad-exec-fix-20261207']
 permissions:
   contents: read
 jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
   baseline:
     runs-on: windows-latest
     steps:
@@ -13,4 +19,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p victory-shader --lib dr19_dpp_quad_exec_baseline -- --ignored --nocapture --test-threads=1
+          cargo test --locked -p victory-shader --lib dr19_dpp_quad_exec_baseline -- --ignored --nocapture --test-threads=1 | tee dpp.log
+          grep 'DR19_DPP_MODE fix=false mismatches=6' dpp.log
+          grep 'DR19_DPP_MODE fix=true mismatches=0' dpp.log
+          test "$(grep -c DR19_DPP_UNCHANGED dpp.log)" = 4
