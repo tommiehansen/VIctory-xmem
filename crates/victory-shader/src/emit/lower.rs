@@ -12233,7 +12233,7 @@ impl<'a> Lower<'a> {
         Some((root.slot, word))
     }
 
-    // A packed whole-access validity bit is equivalent only if every
+    // A null descriptor is equivalent only if every
     // use of its descriptor needs the same wide read. Initially require
     // one consumer and one descriptor producer at this table location.
     fn native_fixed_minimum(&self, load: Site) -> Option<u32> {
@@ -12328,10 +12328,6 @@ impl<'a> Lower<'a> {
                     let kind = self.native_fixed_minimum(*load).and_then(super::native_minimum_kind)
                         .unwrap_or(super::USER_NATIVE_RAW_SRV);
                     let index = self.host_word(RootType::Other(kind), slot, word);
-                    let index = if super::native_raw_minimum(kind).is_some() {
-                        let mask = self.s.m.i32(!super::NATIVE_MINIMUM_OOB);
-                        self.s.m.bin(self.cur, Bin::And, index, mask)
-                    } else { index };
                     let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
                     self.handles.insert(key, h);
                     return Ok(h);
@@ -18479,15 +18475,10 @@ impl<'a> Lower<'a> {
                             if self.s.m.int_value(off).and_then(|v| u32::try_from(v).ok())
                                 .and_then(|at| at.checked_add(4 * count)) != Some(end)
                             { return Err("native minimum access changed"); }
-                            let (slot, word) = self.native_fixed_descriptor(*load).unwrap();
-                            let kind = super::native_minimum_kind(end).unwrap();
-                            let index = self.host_word(RootType::Other(kind), slot, word);
-                            // Reuse the packed high bit directly as an unsigned
-                            // byte address bit. A flagged view is < 4108 bytes.
-                            // Even the largest admitted offset plus 16 cannot wrap.
-                            let mask = self.s.m.i32(super::NATIVE_MINIMUM_SENTINEL_BIT);
-                            let bit = self.s.m.bin(c, Bin::And, index, mask);
-                            self.s.m.bin(c, Bin::Or, off, bit)
+                            // The binder publishes either the exact raw SRV
+                            // or a permanent, typed null raw SRV. Both use the
+                            // original literal address, with no shader guard.
+                            off
                         } else {
                             self.native_wide_at(h, off, 4 * count)
                         }
