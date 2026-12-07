@@ -131,6 +131,16 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_same_resource_concurrent_remap_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-same-resource-warp.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-same-resource-warp.log -Pattern 'DR15_SAME_RESOURCE_REMAP_EXACT frames=32 bytes=16384' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-same-resource-warp.log -Pattern 'DR18_EXACT_COALESCE events=5 copies=2 bytes=320 gap=64' -Quiet)) { exit 1 }
+      - name: WARP ordered unlocked capture and contention A/B
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr18_unlocked_capture_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr18-unlocked-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr18-unlocked-warp.log -Pattern 'DR18_UNLOCKED_CAPTURE_EXACT frames=96 bytes=262144 producers=4' -Quiet)) { exit 1 }
+          if (@(Select-String -Path dr18-unlocked-warp.log -Pattern 'DR18_UNLOCKED_AB mode=').Count -ne 8) { exit 1 }
       - name: WARP event-time staging exact consumer
         env:
           VICTORY_D3D12_WARP: '1'
