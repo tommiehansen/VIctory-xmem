@@ -58,6 +58,8 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    // Native ownership waits must not be bypassed at a frame boundary.
+    fn may_force(_ask: &Self::Ask) -> bool { true }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -380,7 +382,8 @@ impl<W: Work> Lane<W> {
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
-                if folded {
+                if folded || heads.first().and_then(|h|h.2.as_ref())
+                    .is_some_and(|ask|!W::may_force(ask)) {
                     return false;
                 }
                 let state = self.lock();
@@ -640,6 +643,10 @@ impl Work for Job {
         }
     }
 
+    fn may_force(ask:&Ask)->bool{
+        !matches!(ask,Ask::Value(wait) if wait.is_native())
+    }
+
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
     }
@@ -664,6 +671,9 @@ impl Work for Job {
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
             Job::Value(wait) => {
+                // The native probe must observe the actually submitted
+                // predecessor, not legacy scalar-write predictions.
+                if wait.is_native(){return Err(next);}
                 let met = wait.met()
                     || crate::host::late_met_known(wait) == Some(true)
                     || hosts().any(|list| crate::host::will_meet(list, wait));
@@ -1079,6 +1089,7 @@ mod tests {
     enum T {
         /// Stands until the fence has the value.
         Wait(usize, u64),
+        StrictWait(usize, u64),
         Run(&'static str, Log),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
@@ -1089,16 +1100,18 @@ mod tests {
     }
 
     impl Work for T {
-        type Ask = (usize, u64);
-        fn ask(&self) -> Option<(usize, u64)> {
+        type Ask = (usize, u64, bool);
+        fn ask(&self) -> Option<Self::Ask> {
             match self {
-                &T::Wait(fence, value) => Some((fence, value)),
+                &T::Wait(fence, value) => Some((fence, value,false)),
+                &T::StrictWait(fence,value)=>Some((fence,value,true)),
                 _ => None,
             }
         }
-        fn met(ask: &(usize, u64)) -> bool {
+        fn met(ask: &Self::Ask) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
         }
+        fn may_force(ask:&Self::Ask)->bool{!ask.2}
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
         }
@@ -1128,7 +1141,7 @@ mod tests {
         }
         fn go(self, forced: bool) {
             match self {
-                T::Wait(..) => {
+                T::Wait(..) | T::StrictWait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
                     }
@@ -1192,6 +1205,24 @@ mod tests {
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Where [`Work::submitted`] is told, if anywhere.
         static HOOKED: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn strict_wait_cannot_be_forced_by_present(){
+        let lane=Lane::new();
+        let log:Log=Default::default();
+        let f=fence();
+        FORCED_HERE.set(0);
+        lane.push(1,[T::StrictWait(f,5),T::Run("consumer",log.clone()),T::Present("present",log.clone())]);
+        look(&lane);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(FORCED_HERE.get(),0);
+        // A producer on another queue remains runnable even with an
+        // earlier blocked consumer and present.
+        lane.push(2,[T::Signal(f,5,log.clone())]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(),["signal 5","consumer","present"]);
+        assert_eq!(FORCED_HERE.get(),0);
     }
 
     #[test]
