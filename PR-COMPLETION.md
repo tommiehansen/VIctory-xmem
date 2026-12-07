@@ -22,3 +22,16 @@ Read [global compact context policy](https://github.com/tommiehansen/VIctory-xme
 
 ## Maintenance
 Verify all author-owned live PR heads, conflicts, dependencies, reviews, diverging commits; historical inventory 96 open/95 mergeable, #402 conflict Draft, 23 Draft/73 Ready before #745–749; not current count. Full historical source audit and qualification tables archived. Reconcile combined stacks; preserve #313 closed development and HWRT/DR XV exclusivity; #574 public source reserved to Dev. Follow [PR-FORMAT.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) exact four headings, benchmark scope and I not We. No upstream merges/force pushes/other-author edits. No new reporter requests without actionable diagnostic.
+
+
+### Incoming qualified Dev2 → PR handoff — DR XXI (2026-12-07)
+Native High Multiply: [CI47810280666](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47810280666) all three jobs SUCCESS; exact pin [eb49033b](https://github.com/tommiehansen/VIctory-xmem/commit/eb49033b53e301addd023a56e32a412e0d10a591), lower.rs blob b6cfc905724d9464ce1c44b66945dd723d04fb2a, lib.rs blob f458aae85781ebb11823473275e7d5bb2cfb851a. Direct core DXIL signed/unsigned full multiply high output removes artificial INT64 lowering; scalar/low/BFI unaffected. 2696 actual exact WARP results, 42 final AMD compiler pairs (Navi31/GFX1200/GFX1201, W32/W64); 12 improved instruction counts, 30 unchanged, no strict metric regression; inverse throughput estimates 1440→1440 all pairs. Signed/unsigned 24/32-bit, dependent unsigned chain, low multiply/BFI byte-identical controls. Same metrics on all three targets:
+
+| Metric | Baseline | Candidate | Absolute | Change |
+|---|---:|---:|---:|---:|
+| Signed high32 Wave32 instructions | 19 | 11 | -8 | -42.11% |
+| Signed high32 Wave64 instructions | 20 | 12 | -8 | -40.00% |
+| Signed high24 Wave32 instructions | 24 | 17 | -7 | -29.17% |
+| Signed high24 Wave64 instructions | 25 | 18 | -7 | -28.00% |
+
+PR owns extraction, independent publication and translator-version reconciliation with #746/Align Shift/Dynamic Permutation. Suggested title: Perf: Shader - Emit native high multiply results. No physical AMD or title FPS claim, unsigned chain neutral, representative synthetic shader fixtures. Dev2 stops editing qualified pin.
