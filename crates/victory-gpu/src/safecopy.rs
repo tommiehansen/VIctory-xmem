@@ -249,6 +249,73 @@ std::arch::global_asm!(
     "mov rax, 0x8000000000000000",
     "vzeroupper",
     "ret",
+    // Exclusive, detached CPU snapshot. Compare before writing each
+    // vector; equal prefixes already exist in their final allocation.
+    // No published cache or earlier capture may own this destination.
+    ".globl victory_event_inplace",
+    ".globl victory_event_inplace_at",
+    ".globl victory_event_inplace_after",
+    ".globl victory_event_inplace_failed",
+    "victory_event_inplace:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    ".Ldr15_ip_page:",
+    "mov eax, 32",
+    ".Ldr15_ip_scan:",
+    "victory_event_inplace_at:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vpxor ymm4, ymm0, ymmword ptr [rcx]",
+    "vpxor ymm5, ymm1, ymmword ptr [rcx + 32]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm2, ymmword ptr [rcx + 64]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm3, ymmword ptr [rcx + 96]",
+    "vpor ymm4, ymm4, ymm5",
+    "vptest ymm4, ymm4",
+    "jnz .Ldr15_ip_changed",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec eax",
+    "jnz .Ldr15_ip_scan",
+    "jmp .Ldr15_ip_next",
+    ".Ldr15_ip_changed:",
+    "bts r10, r11",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec eax",
+    "jz .Ldr15_ip_next",
+    ".Ldr15_ip_tail:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec eax",
+    "jnz .Ldr15_ip_tail",
+    ".Ldr15_ip_next:",
+    "inc r11",
+    "cmp r11, r8",
+    "jb .Ldr15_ip_page",
+    "victory_event_inplace_after:",
+    "mov rax, r10",
+    "vzeroupper",
+    "ret",
+    "victory_event_inplace_failed:",
+    "mov rax, 0x8000000000000000",
+    "vzeroupper",
+    "ret",
     ".globl victory_wc_lines",
     ".globl victory_wc_at",
     ".globl victory_wc_after",
@@ -328,6 +395,10 @@ unsafe extern "system" {
     fn victory_event_sparse_at();
     fn victory_event_sparse_after();
     fn victory_event_sparse_failed();
+    fn victory_event_inplace(dst:*mut u8,src:*const u8,pages:usize)->u64;
+    fn victory_event_inplace_at();
+    fn victory_event_inplace_after();
+    fn victory_event_inplace_failed();
     fn victory_wc_lines(dst: *mut u8, src: *const u8, lines: usize) -> u32;
     fn victory_wc_at();
     fn victory_wc_after();
@@ -440,7 +511,26 @@ pub(crate) fn visit_event_sparse(
     Some(())
 }
 
+/// Update only a detached exclusive snapshot; any failure discards it.
+pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
+    if !sparse_event_supported(src,bytes.len()){return None;}
+    let mut masks=Vec::new();
+    masks.try_reserve_exact(bytes.len().div_ceil(64<<10)).ok()?;
+    for at in (0..bytes.len()).step_by(64<<10){
+        let pages=(bytes.len()-at).min(64<<10)/4096;
+        let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
+        if mask>>63!=0{return None;}
+        masks.push(mask as u16);
+    }
+    #[cfg(test)]
+    FUSED_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+    Some(masks)
+}
+
 pub(crate) fn event_failure(at:usize)->Option<usize> {
+    if (victory_event_inplace_at as *const () as usize..victory_event_inplace_after as *const () as usize).contains(&at){
+        return Some(victory_event_inplace_failed as *const () as usize);
+    }
     if (victory_event_sparse_at as *const () as usize..victory_event_sparse_after as *const () as usize).contains(&at){
         return Some(victory_event_sparse_failed as *const () as usize);
     }
@@ -885,6 +975,27 @@ mod tests {
         }
         assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
         assert_eq!(out,old);
+    }
+
+    #[test]
+    fn dr15_inplace_snapshot_exact_every_vector_boundary(){
+        if !std::is_x86_feature_detected!("avx2") || !on(){return;}
+        let n=19*4096;
+        let prior=vec![7u8;n];
+        for at in [0usize,31,32,63,64,95,96,127,128,191,2047,2048,4031,4032,4095]{
+            let mut live=prior.clone();
+            live[17*4096+at]=9;
+            let mut actual=prior.clone();
+            assert_eq!(compare_event_inplace(&mut actual,live.as_ptr() as usize).unwrap(),[0,2]);
+            assert_eq!(actual,live);
+            assert_eq!(compare_event_inplace(&mut actual,live.as_ptr() as usize).unwrap(),[0,0]);
+        }
+        let mut live=prior.clone();live[..n/2].fill(9);
+        let mut actual=prior.clone();
+        let mut full=vec![0u8;n];
+        assert_eq!(compare_event_inplace(&mut actual,live.as_ptr() as usize),
+            compare_event(&mut full,live.as_ptr() as usize,&prior));
+        assert_eq!(actual,live);
     }
 
     #[test]

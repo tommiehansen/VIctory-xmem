@@ -49,6 +49,7 @@ jobs:
       - run: cargo test --locked -p victory-gpu --lib dr15_fused_event_compare_exact_and_fault_safe -- --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib dr15_sparse_capture_late_mismatch_and_dense_fallback_exact -- --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib dr15_sparse_quad_scan_exact_every_vector_boundary -- --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib dr15_inplace_snapshot_exact_every_vector_boundary -- --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib semantic_pager::tests
       - run: cargo test --locked -p victory-gpu --lib dr15_event_capture_concurrent_writes_guards_and_remaps -- --test-threads=1
       - run: cargo test --locked -p victory-gpu --lib semantic_pieces::tests

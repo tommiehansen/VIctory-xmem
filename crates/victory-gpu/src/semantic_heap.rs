@@ -279,6 +279,7 @@ pub(crate) struct DedupTicket {
     last:Option<Arc<Vec<u8>>>,
     cached_revision:Option<u64>,
     scratch:Vec<u8>,
+    detached:bool,
 }
 
 pub(crate) struct DedupCapture {
@@ -322,6 +323,16 @@ impl DedupTicket {
     }
 
     fn capture_impl(mut self,mut read:impl FnMut(usize,&mut[u8])->bool,_native:bool)->Option<DedupCapture>{
+        // A detached cache entry is represented in the registry only by
+        // its empty generation marker. The original bytes are exclusively
+        // owned by this ticket. Faults discard them and use normal fallback.
+        #[cfg(windows)]
+        if self.detached{
+            let mut bytes=std::mem::take(&mut self.scratch);
+            let masks=crate::safecopy::compare_event_inplace(&mut bytes,self.span.start())?;
+            let runs=dedup_mask_runs(&masks,bytes.len());
+            return Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false});
+        }
         // When another producer has checked out the bounded scratch pool,
         // compare one group at a time instead of zeroing a full heap chunk.
         // Dense or contended results are expanded before publication.
@@ -855,11 +866,45 @@ impl Graphics {
         #[cfg(windows)]
         if !self.unlocked.is_empty(){return None;}
         let entry=self.last_sent.iter().find(|entry|entry.span==span);
+        // An empty marker is never a readable prior snapshot. Overlapping
+        // producers take the ordinary path and invalidate that marker.
+        if entry.is_some_and(|entry|entry.bytes.is_empty()){return None;}
         let last=entry.map(|entry|entry.bytes.clone());
         let cached_revision=entry.map(|entry|entry.revision);
         let epoch=proof.epoch;
         let scratch=self.take_dedup_scratch(span.len());
-        Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch})
+        Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false})
+    }
+
+    #[cfg(any(windows,test))]
+    fn detach_dedup_ticket(&mut self,mut ticket:DedupTicket)->DedupTicket{
+        // The only two references must be the current registry entry
+        // and this ticket. Earlier cuts and concurrent readers prevent
+        // detachment. Keep an exact Arc identity marker at the same revision.
+        let Some(last)=ticket.last.take()else{return ticket;};
+        if Arc::strong_count(&last)!=2{
+            ticket.last=Some(last);
+            return ticket;
+        }
+        let entry=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span
+            && Some(entry.revision)==ticket.cached_revision && Arc::ptr_eq(&entry.bytes,&last))
+            .expect("current dedup ticket");
+        let marker=Arc::new(Vec::new());
+        entry.bytes=marker.clone();
+        let bytes=Arc::try_unwrap(last).expect("exclusive detached cache");
+        ticket.last=Some(marker);
+        let scratch=std::mem::replace(&mut ticket.scratch,bytes);
+        self.recycle_dedup_scratch(scratch);
+        ticket.detached=true;
+        ticket
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn dedup_native_ticket(&mut self,span:Span)->Option<DedupTicket>{
+        let ticket=self.dedup_ticket(span)?;
+        if span.len()%4096==0 && std::is_x86_feature_detected!("avx2") && crate::safecopy::on(){
+            Some(self.detach_dedup_ticket(ticket))
+        }else{Some(ticket)}
     }
 
     // An existing exact snapshot is also the proof that no overlapping
@@ -914,6 +959,10 @@ impl Graphics {
             debug_assert!(ticket.last.is_some());
             if let Some(entry)=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span){
                 entry.revision=self.revision;
+                if ticket.detached{
+                    entry.bytes=Arc::new(bytes);
+                    return true;
+                }
             }
             self.recycle_dedup_scratch(bytes);
             return true;
@@ -1450,6 +1499,47 @@ mod tests {
             assert_eq!(w.cpu_bytes().unwrap(),&live[w.offset..w.offset+w.len()]);
         }
         assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live.as_slice());
+    }
+
+    #[test]
+    fn detached_dedup_marker_preserves_versions_and_rejects_overlap(){
+        let n=DEDUP_MIN;
+        let span=s(100,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let old=vec![7u8;n];
+        let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&old);true}).unwrap();
+        assert!(g.publish_dedup(first));
+        g.take(&proof).unwrap();
+        let ticket=g.dedup_ticket(span).unwrap();
+        let mut ticket=g.detach_dedup_ticket(ticket);
+        assert!(ticket.detached);
+        assert!(g.dedup_ticket(span).is_none());
+        let bytes=std::mem::take(&mut ticket.scratch);
+        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs:Vec::new(),sparse:false,compact:false}));
+        assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),old.as_slice());
+        let ticket=g.dedup_ticket(span).unwrap();
+        let mut ticket=g.detach_dedup_ticket(ticket);
+        let mut bytes=std::mem::take(&mut ticket.scratch);
+        bytes[..n/2].fill(9);
+        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs:vec![(0,n/2)],sparse:false,compact:false}));
+        let cut=Boundary::at(g.revision());
+        // Shared historical payload forbids exclusive mutation.
+        let ticket=g.dedup_ticket(span).unwrap();
+        let ticket=g.detach_dedup_ticket(ticket);
+        assert!(!ticket.detached);
+        drop(ticket);
+        let writes=g.take_at(&proof,Some(cut)).unwrap();
+        assert_eq!(writes.writes[0].cpu_bytes().unwrap(),&vec![9;n/2]);
+        drop(writes);
+        let ticket=g.dedup_ticket(span).unwrap();
+        let mut ticket=g.detach_dedup_ticket(ticket);
+        assert!(ticket.detached);
+        let bytes=std::mem::take(&mut ticket.scratch);
+        assert!(g.announced(s(100,1),|_,b|{b.fill(3);true}));
+        assert!(!g.publish_dedup(DedupCapture{ticket,bytes,runs:Vec::new(),sparse:false,compact:false}));
+        assert!(g.last_sent.is_empty());
     }
 
     #[test]
