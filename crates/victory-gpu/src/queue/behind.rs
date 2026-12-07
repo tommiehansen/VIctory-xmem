@@ -353,23 +353,25 @@ impl<W: Work> Lane<W> {
     /// a present at the very front. Take it under the original lock without
     /// allocating snapshots or scanning later queues. Blocked heads retain
     /// the original snapshot, eligibility, forced-present and limit rules.
-    fn take_ready(&self, limit: u64) -> Option<(Entry<W>, bool)> {
+    fn take_ready(&self, limit: u64) -> Option<(Entry<W>, bool, Option<u64>)> {
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         let mut inline_head = None;
+        let mut inline_second = None;
         let mut folded = false;
+        #[cfg(test)]
+        let legacy = DR23_LANE_LEGACY.get();
+        #[cfg(not(test))]
+        let legacy = false;
         {
             let mut state = self.lock();
             let first = state.items.front()?;
             if first.number >= limit { return None; }
             let ask = first.what.ask();
-            #[cfg(test)]
-            let legacy = DR23_LANE_LEGACY.get();
-            #[cfg(not(test))]
-            let legacy = false;
             if !legacy && ask.is_none() {
                 let entry = state.items.pop_front().unwrap();
                 state.running = Some(entry.queue);
-                return Some((entry, false));
+                let floor = entry.what.runs().then(|| state.floor(entry.queue));
+                return Some((entry, false, floor));
             }
             let head=(first.number,first.queue,ask,first.what.shows());
             #[cfg(test)]
@@ -379,8 +381,13 @@ impl<W: Work> Lane<W> {
             if vector_first {heads.push(head);} else {inline_head=Some(head);}
             folded |= first.what.folded();
             for e in state.items.iter().skip(1).take_while(|e| e.number < limit) {
-                if !inline_head.iter().chain(heads.iter()).any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                if !inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).any(|h| h.1 == e.queue) {
+                    let head = (e.number, e.queue, e.what.ask(), e.what.shows());
+                    if !vector_first && inline_second.is_none() {
+                        inline_second = Some(head);
+                    } else {
+                        heads.push(head);
+                    }
                     folded |= e.what.folded();
                 }
             }
@@ -389,7 +396,7 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = inline_head.as_ref().or_else(||heads.first()) else {
             return None;
         };
-        let ready = inline_head.iter().chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
+        let ready = inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first,
@@ -415,7 +422,7 @@ impl<W: Work> Lane<W> {
                 (first, true)
             }
         };
-        let entry = {
+        let (entry, floor) = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
                 return None;
@@ -424,15 +431,16 @@ impl<W: Work> Lane<W> {
                 return None;
             };
             state.running = Some(entry.queue);
-            entry
+            let floor = (!legacy && entry.what.runs()).then(|| state.floor(entry.queue));
+            (entry, floor)
         };
-        Some((entry, forced))
+        Some((entry, forced, floor))
     }
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
-        let Some((mut entry, forced)) = self.take_ready(limit) else { return false; };
+        let Some((mut entry, forced, mut floor)) = self.take_ready(limit) else { return false; };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         let mut units = 0;
         // The highest mark of what it is made of (renderer port #7).
@@ -442,6 +450,7 @@ impl<W: Work> Lane<W> {
             // before it was met, which is now at the latest.
             let later = W::mark_later();
             self.lock().raise(entry.queue, later);
+            if let Some(f) = &mut floor { *f = (*f).max(later); }
         }
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
@@ -498,6 +507,7 @@ impl<W: Work> Lane<W> {
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
+                        if let Some(f) = &mut floor { *f = (*f).max(later); }
                     }
                 }
                 Err(what) => {
@@ -515,7 +525,9 @@ impl<W: Work> Lane<W> {
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            // Only the lane consumer raises floors; keep the snapshot current
+            // when it consumes waits, avoiding a second lock before submit.
+            let floor = floor.unwrap_or_else(|| self.lock().floor(entry.queue));
             entry.what.marked(mark.max(floor));
             units = entry.what.units();
         }
