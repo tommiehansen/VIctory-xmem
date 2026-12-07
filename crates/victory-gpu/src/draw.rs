@@ -1913,8 +1913,8 @@ impl State {
         #[cfg(not(test))]
         let reuse = true;
         // Vertex buffers the input layout reads.
-        if !matches!(&self.vertex_set, Some(VertexBinding::Direct(stamp, slots))
-            if *stamp == self.vertex_stamp && *slots == slots)
+        if !matches!(&self.vertex_set, Some(VertexBinding::Direct(stamp, bound_slots))
+            if *stamp == self.vertex_stamp && *bound_slots == slots)
         {
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
