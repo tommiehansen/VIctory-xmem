@@ -63,3 +63,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT rejected index-word candidate and pre-retirement qualification](2026-12-07/HWRT-ISSUE-658-37872cc5.md) — byte-identical blob `37872cc5bc9b03c2c9357ffa56a8efbad847c201`.
 
 - [HWRT retest and integrated cache checkpoint](2026-12-07/HWRT-ISSUE-658-45b2eb14.md) — byte-identical blob `45b2eb146e6639111510d027c0f40939110f9d7b`.
+
+- [HWRT completed #595 checkpoint](2026-12-07/HWRT-ISSUE-658-ba5e50bb.md) — byte-identical blob `ba5e50bb636761a644c35a4ed7df67dcc31f7c23`.
