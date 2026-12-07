@@ -1,7 +1,7 @@
-name: DR XLII standalone PSO coherent snapshot
+name: DR XLIII standalone PSO one settlement
 on:
   push:
-    branches: ['btd/dr42-pso-single-snapshot-20261207']
+    branches: ['btd/dr43-pso-one-settlement-20261207']
 jobs:
   host:
     runs-on: windows-latest
