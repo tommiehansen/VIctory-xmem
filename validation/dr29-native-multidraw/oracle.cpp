@@ -180,10 +180,23 @@ struct Fixture {
 		if(indexed) vkCmdBindIndexBuffer(cmd,indices.b,0,VK_INDEX_TYPE_UINT16);
 		uint32_t calls=0,stride=indexed?sizeof(VkDrawIndexedIndirectCommand):sizeof(VkDrawIndirectCommand);
 		auto emit=[&](uint32_t first,uint32_t end,VkBuffer arg_buffer){
-			while(first<end){ uint32_t count=adaptive && end-first<8?1:std::min(actual,end-first); require(first+count<=n,"draw bounds");
-				if(indexed) vkCmdDrawIndexedIndirect(cmd,arg_buffer,VkDeviceSize(first)*stride,count,stride);
-				else vkCmdDrawIndirect(cmd,arg_buffer,VkDeviceSize(first)*stride,count,stride);
-				++calls; first+=count;
+			auto command=[&](uint32_t index,uint32_t count){
+				if(indexed) vkCmdDrawIndexedIndirect(cmd,arg_buffer,VkDeviceSize(index)*stride,count,stride);
+				else vkCmdDrawIndirect(cmd,arg_buffer,VkDeviceSize(index)*stride,count,stride);
+				++calls;
+			};
+			require(first<=end && end<=n,"draw bounds");
+			// shared original path; no per-draw policy check
+			if(actual==1 || (adaptive && end-first<8)){
+				for(;first<end;++first) command(first,1);
+				return;
+			}
+			while(first<end){
+				uint32_t remaining=end-first,count=std::min(actual,remaining);
+				// redistribute a short final tail; never cross a run boundary
+				if(adaptive && remaining>actual && remaining-actual<8) count=remaining-8;
+				require(!adaptive || (count>=8 && count<=32),"balanced cap");
+				command(first,count); first+=count;
 			}
 		};
 		uint32_t epoch=0,run_index=0;
@@ -219,8 +232,7 @@ struct Fixture {
 			uint32_t count=0;
 			while(remaining){
 				uint32_t length=std::min(remaining,mixed?schedule[oracle_index++%schedule.size()]:run_length);
-				uint32_t tail=length%actual;
-				count+=length/actual+(adaptive && tail<8?tail:((tail+actual-1)/actual));
+				count+=actual==1 || (adaptive && length<8)?length:(length+actual-1)/actual;
 				remaining-=length;
 			}
 			return count;
@@ -245,9 +257,9 @@ int main(int argc,char** argv){
 	bool gate=true;
 	for(int ci=0;ci<4;++ci){
 		int id=(ci+block)%4,indexed=id/2,predicated=id%2;
-		std::array<uint32_t,13> lengths={1,2,3,4,7,8,9,16,24,32,33,64,130};
-		for(int j=0;j<13;++j){
-			uint32_t length=lengths[(j+ci+block)%13]; bool mixed=length==130; for(int w=0;w<2;++w){ f.run(indexed,predicated,1,false,false,length,true,false,mixed); f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
+		std::array<uint32_t,15> lengths={1,2,3,4,7,8,9,16,24,32,33,39,64,65,130};
+		for(int j=0;j<15;++j){
+			uint32_t length=lengths[(j+ci+block)%15]; bool mixed=length==130; for(int w=0;w<2;++w){ f.run(indexed,predicated,1,false,false,length,true,false,mixed); f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
 			std::vector<double> total,record,enqueue,wait,gpu;
 			uint32_t calls=0;
 			for(int pair=0;pair<24;++pair){
@@ -255,12 +267,12 @@ int main(int argc,char** argv){
 				if((pair+block)%2){ b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); }
 				else{ a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
 				calls=b.calls; total.push_back((b.total/a.total-1)*100); record.push_back(b.record-a.record); enqueue.push_back(b.enqueue-a.enqueue); wait.push_back(b.wait-a.wait); gpu.push_back(b.gpu-a.gpu);
-				std::printf("DR31_DRAW_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
+				std::printf("DR31_BAL_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
 			}
 			double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
-			std::printf("DR31_DRAW_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
+			std::printf("DR31_BAL_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
 		}
 	}
-	std::printf("DR31_DRAW_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
+	std::printf("DR31_BAL_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
 	return 0;
 }
