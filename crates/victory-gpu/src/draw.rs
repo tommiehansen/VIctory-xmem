@@ -1155,17 +1155,13 @@ fn heap_buffer_pass(
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
-    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> =
-        parts.iter().map(|_| Default::default()).collect();
-    crate::jobs::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+    let check_device = |part: &[u32]| {
         // (After each piece while the device lives: a cheap query.)
         if alive
             && let Some(why) = crate::descriptor::host::device_removed()
             && !GONE.swap(true, Ordering::Relaxed)
         {
-            let last: Vec<String> = parts[n]
+            let last: Vec<String> = part
                 .iter()
                 .filter_map(|&i| {
                     crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}"))
@@ -1178,13 +1174,13 @@ fn heap_buffer_pass(
             );
             crate::host::log_removal_context();
         }
-        let _ = found[n].set(looked);
-    });
-    for (index, shows) in found
-        .into_iter()
-        .filter_map(std::sync::OnceLock::into_inner)
-        .flatten()
-    {
+    };
+    let inspect = |part: &[u32]| {
+        let looked: Vec<_> = part.iter().map(|&index| (index, look(index))).collect();
+        check_device(part);
+        looked
+    };
+    let mut consume = |index: u32, shows: Option<(ShadowRange, bool)>| {
         let range = shows.map(|(range, written)| {
             if written {
                 unordered.push(range.clone());
@@ -1198,6 +1194,47 @@ fn heap_buffer_pass(
             *slot = true;
         }
         remember_buffer_range(ranges, indexed, index, range);
+    };
+    #[cfg(test)]
+    let baseline = TEST_SWEEP_BASELINE.get();
+    #[cfg(not(test))]
+    let baseline = false;
+    if baseline {
+        let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
+        let found: Vec<std::sync::OnceLock<Vec<_>>> =
+            parts.iter().map(|_| Default::default()).collect();
+        crate::jobs::each_view(false, parts.len(), &|n| {
+            let _ = found[n].set(inspect(parts[n]));
+        });
+        for (index, shows) in found.into_iter()
+            .filter_map(std::sync::OnceLock::into_inner).flatten()
+        {
+            consume(index, shows);
+        }
+    } else if !slots.is_empty() {
+        // The worker pool executes zero/one pieces on the caller anyway.
+        // Retain every looked-up resource until inspection is complete,
+        // but do not allocate a work list or OnceLock for the serial case.
+        let count = slots.len().div_ceil(AT_A_TIME);
+        if count == 1 {
+            for (index, shows) in inspect(&slots) {
+                consume(index, shows);
+            }
+        } else {
+            // Derive chunk boundaries without a second vector of slices.
+            let found: Vec<std::sync::OnceLock<Vec<_>>> =
+                (0..count).map(|_| Default::default()).collect();
+            crate::jobs::each_view(false, count, &|n| {
+                let from = n * AT_A_TIME;
+                let to = (from + AT_A_TIME).min(slots.len());
+                let _ = found[n].set(inspect(&slots[from..to]));
+            });
+            for (index, shows) in found.into_iter()
+                .filter_map(std::sync::OnceLock::into_inner).flatten()
+            {
+                consume(index, shows);
+            }
+        }
     }
     if let Some(revisited) = revisited {
         for (i, seen) in revisited.into_iter().enumerate() {
