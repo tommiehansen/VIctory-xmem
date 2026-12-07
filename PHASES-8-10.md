@@ -2679,3 +2679,7 @@ A4 transferred to PR at 3f4777a (CI47718712452 PASS actual mixed 19 exact dispat
 
 ### Dev #2 DR XVI qualification update — 2026-12-07
 A1/A2/A3/A4/A6 transferred to PR. A2 24d15481 strict test head 04d59e9b CI47721166923 PASS exact conditional 32/32→3/1 and dynamic 32/32→15/32, 256 pixels per mode; A3 098dbe0 CI47719523055 PASS and export 1f714c6b CI47720959615 PASS; A6 76680bf strict head fed40248 CI47720963014 PASS same-input WARP32 1→0 nonuniform handles, exact outputs. A5 16fed6ae CI47720967488 Linux PASS, Windows exact test running; prior shorter-view baseline failure recorded. Independent final ACO b9c53076 CI47721334627 in progress (pinned compiler build), verified artifact inputs only. Own checkpoint b0d63f1. All six production candidates implemented; qualification remains for A5 and final ISA. No physical AMD/FPS claims. Other owners untouched.
+
+
+### Dev #2 DR XVI — all six production handoffs (2026-12-07)
+A5 production c2d36985, qualified head 16fed6ae CI47720967488 PASS both jobs: 27 exact WARP cases ×2 patterns, legacy/prior native/new native, complete/partial OOB; PR handoff b225bb9. All six scoped production candidates implemented, initially qualified, and transferred to PR. Own checkpoint 2dae8d6. Final ACO CI47721334627 in progress (pinned RADV build), physical AMD title timing/coverage and final delivery PR-owned. Earlier short raw-view failure on prior native is retained in notes. No broad guest address or FPS claim; HWRT/DR XV/Dev DR XIV untouched.
