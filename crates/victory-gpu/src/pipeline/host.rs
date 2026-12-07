@@ -2195,7 +2195,7 @@ float main(uint sample_id : SV_SampleIndex) : SV_Target {
                             pResource:std::mem::transmute_copy(&resolved),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                             Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
                         };
-                        list.list.CopyTextureRegion(&dst,0,0,&src,None);
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
                         list.list.ResourceBarrier(&[
                             crate::host::transition(&resolved,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RESOLVE_DEST),
                             crate::host::transition(&color,D3D12_RESOURCE_STATE_RESOLVE_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)
