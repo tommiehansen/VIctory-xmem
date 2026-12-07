@@ -498,6 +498,7 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
 /// error (the geometry is not given, counted). (Before, #3706's rules: at
 /// most `num_packed_tris` triangles, and one naming a meshlet past
 /// `num_meshlets` or a vertex past the count made `0,0,0`.)
+#[inline(always)]
 fn decode_title_meshlet_ib(
     ib_va: u64,
     icount: u32,
@@ -1102,10 +1103,16 @@ fn pack_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 56], u32)> {
 
 // Standard GPU and CPU recording gains were consistent with five or more
 // small homogeneous tasks. Smaller/mixed/padded groups retain original passes.
+#[inline(always)]
 fn admit_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
-    if !(5..=7).contains(&tasks.len()) || tasks.iter().any(|t| t.count > 128) {
+    if !(5..=7).contains(&tasks.len()) || tasks.iter().any(|t| t.groups() > 2) {
         return None;
     }
+    pack_eligible_sanitize_graph(tasks)
+}
+
+#[inline(never)]
+fn pack_eligible_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
     let first = tasks[0];
     let mut groups = 0u32;
     let mut useful = 0u32;
