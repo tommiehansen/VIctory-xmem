@@ -1,0 +1,9 @@
+# P0 — Upstream history cutover (#792), 2026-12-08
+
+User directive: project-wide conflict elimination is highest priority. No new PRs based on obsolete main. Upstream deliberately replaced RDNA4 main with RDNA2/3/4 line, old-main at 05f0961bc3ed0096441fb01f4dac0217242f298d. [Issue #792](https://github.com/lobomfz/VIctory-xmem/issues/792). Maintainer-only ancestry restoration suggested; do not modify upstream main.
+
+Personal fork main synchronized without force push: 14190993ea89ce677380244df9668558e883e206, tree exactly identical to upstream ab2d9b4279216104b761915907f95b2765497c42. Old fork base 8c4e6633098326b94873f86140974306824b0cce archived at archive/main-before-rdna-cutover-20261208. tracking/upstream-main points to exact upstream SHA. For every NEW feature branch fetch the live upstream main SHA and branch directly from it, NOT old fork branches or the fork reconciliation commit. Verify latest main and exact source delta before publication. No force pushes/upstream merges. If upstream moves, compare changes and revalidate affected inputs.
+
+Existing PRs: preserve original qualified pins and actual feature delta (old branch point), not giant divergent diff. Reapply on exact upstream and qualify; use non-force two-parent reconciliation of original head + current upstream with tested tree, compare exact scoped files then CAS update existing fork PR. No new duplicate public PR. HWRT Stack and Semantic GPU Memory remain exclusive owners; Dev/Dev2 coordinate with PR. Existing private tests may finish but no obsolete-base delivery.
+
+PR census on 119 conflicted heads: 13 exact context, 12 three-way application requiring semantic review, 80 actual patch conflicts, 14 large/stack review. Historic snapshot not live counts. Shared register PR-COMPLETION.md and DR51-MERGE-REGISTER-{1,2}.md on tracking/pr-completion. PRC owns backlog outside exclusive scopes. User-owned PRs only, #773 stays closed.
