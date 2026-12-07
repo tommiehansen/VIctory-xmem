@@ -104,6 +104,10 @@ impl Copies {
 /// A common batch contains no overlap. Sort a flat vector only in that case;
 /// use the general last-writer map solely when overlap actually exists.
 pub(crate) fn final_ranges(mut ranges:Vec<CopyRange>)->Option<Vec<CopyRange>> {
+    if let [r]=ranges.as_slice(){
+        return (r.at<r.end && r.offset.checked_add(r.end-r.at).is_some()).then_some(ranges);
+    }
+    if ranges.is_empty(){return Some(ranges);}
     if ranges.iter().any(|r|r.at>=r.end || r.offset.checked_add(r.end-r.at).is_none()) {return None;}
     if !ranges.windows(2).all(|p|p[0].end<=p[1].at) {
         ranges.sort_unstable_by_key(|r|(r.at,r.source));
@@ -112,7 +116,7 @@ pub(crate) fn final_ranges(mut ranges:Vec<CopyRange>)->Option<Vec<CopyRange>> {
     // Restore announcement order; source indexes are unique per announcement.
     // Stable sort preserves order for source pieces within one announcement.
     ranges.sort_by_key(|r|r.source);
-    if ranges.len()<=32 {
+    if ranges.len()<=64 {
         return Some(small_overlay(&ranges));
     }
     let mut overlay=Copies::default();
@@ -123,6 +127,7 @@ pub(crate) fn final_ranges(mut ranges:Vec<CopyRange>)->Option<Vec<CopyRange>> {
 /// Bounded overlap batches need at most 2*n-1 disjoint pieces.
 /// Keep the ordered intervals in one contiguous allocation rather than
 /// allocating tree nodes and a temporary key list for each announcement.
+#[inline(never)]
 fn small_overlay(ranges:&[CopyRange])->Vec<CopyRange>{
     let mut out:Vec<CopyRange>=Vec::with_capacity(ranges.len()*2);
     for &next in ranges{
@@ -217,7 +222,7 @@ mod tests {
     #[test]
     fn small_overlay_exact_last_writer_and_split_boundaries(){
         let mut seed=0x5ca1ab1eu64;
-        for count in 1..=32{
+        for count in 1..=65{
             for _ in 0..128{
                 let mut ranges=Vec::new();
                 let mut oracle=[None;128];
