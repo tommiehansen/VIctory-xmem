@@ -1,7 +1,7 @@
 name: PR shadow IA actual indexed draw qualification
 on:
   push:
-    branches: ['prc/dr14-shadow-ia-inline-cold-20261207']
+    branches: ['prc/dr14-shadow-ia-allocation-free-20261207']
 permissions:
   contents: read
 jobs:
@@ -19,12 +19,12 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib exact_shadow_ia_bindings -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib pr_shadow_ia_indexed_draw_paired -- --ignored --nocapture --test-threads=1 | tee ia.log
-          test "$(grep -c 'PR_SHADOW_IA case=' ia.log)" = 80
+          test "$(grep -c 'PR_SHADOW_IA case=' ia.log)" = 160
           python - <<'PY'
           import re,statistics
           rows=re.findall(r'PR_SHADOW_IA case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('ia.log').read())
           bad=[]
-          for case in ('warm','mixed','mutation','reset_state','cold'):
+          for case in ('warm','mixed','mutation','reset_state','cold','multi_warm','multi_mixed','multi_mutation','multi_reset_state','multi_cold'):
               p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
               assert len(p)==16
               pct=statistics.median(100*(c-b)/b for b,c in p)
