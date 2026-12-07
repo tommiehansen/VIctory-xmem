@@ -6232,3 +6232,12 @@ pub(crate) fn dr24_test_depth(format:u32, flags:u32)->This {
         &RESOURCE_IIDS[0],&mut out),S_OK);
     out
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr25_test_shared_depth_alias(original:This)->This {
+    let alias=dr24_test_depth(40,6);
+    // Two title wrappers over exactly the same host backing/twin pair.
+    // This tests identity-based ownership, not arbitrary placed-heap aliasing.
+    *resource(alias).host.made.lock().unwrap()=Some(hosted(original,true).unwrap());
+    alias
+}

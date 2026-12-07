@@ -1578,6 +1578,7 @@ mod tests {
                     Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
                 unsafe{list.list.CopyTextureRegion(&dst,0,0,0,&src,None);}
             };
+            let initialize=|| {
             let init=host.new_list().unwrap();
             init.twin_use(resource,false,true);
             crate::list::ensure_state(&init,resource,0x10);
@@ -1585,13 +1586,66 @@ mod tests {
             if twin_expected {assert!(init.twin_use(resource,true,false));}
             init.close();
             host.execute(&[&init]);
-            let run=|legacy:bool,split:bool| {
+            };
+            initialize();
+            // The extra D32 controls deliberately share the exact backing
+            // and use the real bindless UAV shader path.
+            let extra = format==40 && flags==1 && twin_expected;
+            let alias=extra.then(||crate::resource::dr25_test_shared_depth_alias(resource));
+            let uav=extra.then(|| {
+                let cs=compile(&dxc,dir.path(),r#"
+[numthreads(8,8,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    RWTexture2D<float> dst=ResourceDescriptorHeap[0];
+    dst[id.xy] = id.x < 32 ? 0.25 : 1.0;
+}
+"#,"cs_6_6");
+                let (root,_)=root_signature(device,&[],&[],true).unwrap();
+                let desc=D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                    pRootSignature:unsafe{std::mem::transmute_copy(&root)},
+                    CS:code(&cs),..Default::default()
+                };
+                let pso:ID3D12PipelineState=unsafe{device.CreateComputePipelineState(&desc).unwrap()};
+                let heap:ID3D12DescriptorHeap=unsafe{device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+                    Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:1,
+                    Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,NodeMask:0
+                }).unwrap()};
+                let desc=D3D12_UNORDERED_ACCESS_VIEW_DESC{
+                    Format:DXGI_FORMAT_R32_FLOAT,ViewDimension:D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                unsafe{device.CreateUnorderedAccessView(&twin.as_ref().unwrap().colour.texture,
+                    None,Some(&desc),heap.GetCPUDescriptorHandleForHeapStart());}
+                (root,pso,heap)
+            });
+            let run=|legacy:bool,split:bool,mode:&str| {
+                if mode=="uav" {
+                    let (root,pso,heap)=uav.as_ref().unwrap();
+                    let write=host.new_list().unwrap();
+                    assert!(write.twin_use(resource,true,true));
+                    unsafe {
+                        write.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                        write.list.SetComputeRootSignature(root);
+                        write.list.SetPipelineState(pso);
+                        write.list.Dispatch(8,8,1);
+                    }
+                    write.twins_written();
+                    write.close();
+                    host.execute(&[&write]);
+                }
                 crate::draw::DR24_TWIN_LEGACY.set(legacy);
                 let before=count_copies();
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
                 let mut state=crate::draw::State::default();
-                state.set_targets(&list,&[],handle);
+                if mode=="replay" {
+                    let first=host.new_list().unwrap();
+                    state.set_targets(&first,&[],handle);
+                    first.close();
+                    state.replay(&list);
+                } else {
+                    state.set_targets(&list,&[],handle);
+                }
                 state.settle_draw_targets(&list);
                 unsafe {
                     list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
@@ -1608,9 +1662,17 @@ mod tests {
                     Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:64,Height:64,Depth:1,RowPitch:256}
                 });
                 unsafe{list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);}
+                if mode=="partial" {
+                    // A real partial clear must still invalidate the twin.
+                    list.twin_use(resource,false,true);
+                    crate::list::ensure_state(&list,resource,0x10);
+                    unsafe{list.list.ClearDepthStencilView(dsv_write,D3D12_CLEAR_FLAG_DEPTH,0.25,0,
+                        Some(&[windows::Win32::Foundation::RECT{left:0,top:0,right:32,bottom:64}]));}
+                }
                 let consume=|list:&crate::host::HostList| {
                     if let (Some(t),Some((read,fp)))=(&twin,&twin_read) {
-                        assert!(list.twin_use(resource,true,false));
+                        let owner=if mode=="alias" {alias.unwrap()}else{resource};
+                        assert!(list.twin_use(owner,true,false));
                         list.settle(&t.colour,0x800);
                         copy_out(list,&t.colour.texture,read,*fp);
                         list.settle(&t.colour,8);
@@ -1633,7 +1695,9 @@ mod tests {
                 let mut ptr=std::ptr::null_mut();
                 unsafe {
                     color_read.Map(0,None,Some(&mut ptr)).unwrap();
-                    assert!(std::slice::from_raw_parts(ptr.cast::<u32>(),4096).iter().all(|&p|p==u32::MAX));
+                    for (i,&p) in std::slice::from_raw_parts(ptr.cast::<u32>(),4096).iter().enumerate() {
+                        assert_eq!(p,if mode=="uav" && i%64<32 {0}else{u32::MAX},"color pixel {i}");
+                    }
                     color_read.Unmap(0,None);
                 }
                 if let Some((read,fp))=&twin_read {
@@ -1643,7 +1707,10 @@ mod tests {
                         let expected: &[u8]=if format==55 {&[255,255]}else if format==40 {&[0,0,128,63]}else{&[37]};
                         for y in 0..64usize {
                             let row=std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize+y*fp.Footprint.RowPitch as usize),64*bytes);
-                            assert!(row.chunks_exact(bytes).all(|p|p==expected));
+                            for (x,p) in row.chunks_exact(bytes).enumerate() {
+                                let wanted=if matches!(mode,"partial"|"uav") && x<32 {&[0,0,128,62][..]}else{expected};
+                                assert_eq!(p,wanted,"twin pixel {x},{y}");
+                            }
                         }
                         read.Unmap(0,None);
                     }
@@ -1652,13 +1719,13 @@ mod tests {
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {
-                let (_,base)=run(true,split);
-                let (_,candidate)=run(false,split);
+                let (_,base)=run(true,split,"ordinary");
+                let (_,candidate)=run(false,split,"ordinary");
                 let expected_base=u64::from(twin_expected);
                 let expected_candidate=u64::from(twin_expected&&!readonly);
                 assert_eq!((base,candidate),(expected_base,expected_candidate));
                 println!("DR24_TWIN_COPIES format={format} flags={flags} twin={twin_expected} split={split} baseline={base} candidate={candidate} exact");
-                let measure=|legacy| (0..8).map(|_|run(legacy,split).0).sum::<u128>();
+                let measure=|legacy| (0..8).map(|_|run(legacy,split,"ordinary").0).sum::<u128>();
                 let mut deltas=Vec::new();
                 for pair in 0..16 {
                     let (b,c)=if pair%2==0 {(measure(true),measure(false))}
@@ -1670,6 +1737,21 @@ mod tests {
                 let median=(deltas[7]+deltas[8])/2.0;
                 println!("DR24_TWIN_GATE format={format} flags={flags} twin={twin_expected} split={split} pct={median:+.6}");
                 if median>0.0 {failures.push((format,flags,twin_expected,split,median));}
+            }
+            if extra {
+                for mode in ["replay","alias","partial","uav"] {
+                    for split in [false,true] {
+                        initialize();
+                        let (_,base)=run(true,split,mode);
+                        initialize();
+                        let (_,candidate)=run(false,split,mode);
+                        assert_eq!((base,candidate),(1,u64::from(mode=="partial")));
+                        println!("DR25_TWIN_CONTROL {mode} split={split} baseline={base} candidate={candidate} exact");
+                    }
+                }
+            }
+            if let Some(alias)=alias {
+                assert_eq!(slot::<extern "system" fn(This)->u32>(alias,0x10)(alias),0);
             }
             assert_eq!(slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
         }
