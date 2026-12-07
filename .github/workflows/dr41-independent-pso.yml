@@ -1,7 +1,7 @@
-name: DR XLIII standalone PSO one settlement
+name: DR XLIV standalone PSO bind metadata
 on:
   push:
-    branches: ['btd/dr43-pso-one-settlement-20261207']
+    branches: ['btd/dr44-pso-bind-metadata-20261207']
 jobs:
   host:
     runs-on: windows-latest
