@@ -1,0 +1,23 @@
+name: PR card fill resolved copy queue
+on:
+  push:
+    branches: ['prc/dr14-card-fill-copy-queue-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib card_fill_runs_preserve_boundaries_and_full_fallback
+      - run: cargo test --locked -p victory-gpu --lib card_fill_scatter_crosses_destination_and_piece_boundaries
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_card_fill_resolved_copy_queue_paired -- --ignored --nocapture --test-threads=1 | tee card.log
+          test "$(grep -c 'PR_CARD_FILL_RESOLVED count=' card.log)" = 80
