@@ -4583,14 +4583,16 @@ impl State {
 
     fn try_native_replication_canonical(&self,list:&HostList,p:&HostPipeline,groups:u32,
         binding:&crate::semantic_replication::CanonicalBinding)->bool{
+        use crate::semantic_replication as rep;
         if victory_shader::emit::records()==0 || self.heaps[0]==0
             || crate::pipeline::is_builder(self.pipeline as This)
-            || p.stages[0].page_param.is_some() || !p.stages[0].translated().stores {return false;}
-        let (Some([src,dst]),Some(dst_id))=(binding.addresses,binding.destination_id) else{return false;};
+            || p.stages[0].page_param.is_some() || !p.stages[0].translated().stores {return rep::refuse("pipeline guard");}
+        let Some([src,dst])=binding.addresses else{return rep::refuse("submitted root constants");};
+        let Some(dst_id)=binding.destination_id else{return rep::refuse("bound destination write");};
         let roots=self.roots_ref(true);
         if !matches!(roots.first(),Some(Root::View(a)) if *a==src)
             || !matches!(roots.get(1),Some(Root::View(a)) if *a==dst)
-            || src==0 || dst==0 || (src|dst)&15!=0 {return false;}
+            || src==0 || dst==0 || (src|dst)&15!=0 {return rep::refuse("guest root identity");}
         list.native_replication_canonical(src,dst,groups,dst_id)
     }
 
@@ -6744,8 +6746,12 @@ fn dr39_replication_state_exact() {
     crate::inplace::title_memory_section(section);
     crate::inplace::title_memory_view(src as usize,PAGE as usize,section,0);
     crate::inplace::title_memory_view(dst as usize,DST_BYTES as usize,section,PAGE);
-    canon.host.raw_at(records+2,&source,0,PAGE);
-    canon.host.raw_uav_at(records+victory_shader::emit::RECORDS_CHUNKS+3,&destination,0,DST_BYTES);
+    crate::records::mirrored(2,&source,PAGE);
+    crate::records::mirrored(3,&destination,DST_BYTES);
+    assert!(canon.matches_mirror(2,&source,4096));
+    assert!(canon.matches_mirror(3,&destination,DST_BYTES));
+    assert!(!canon.matches_mirror(2,&destination,4096));
+    assert!(!canon.matches_mirror(2,&source,PAGE+1));
     rep::STATE_TEST_CANON.set(Some([(src,PAGE,unsafe{source.GetGPUVirtualAddress()}),
         (dst,DST_BYTES,unsafe{destination.GetGPUVirtualAddress()})]));
     for (a,len,resource) in [(src,PAGE,&source),(dst,DST_BYTES,&destination)] {
@@ -6753,6 +6759,9 @@ fn dr39_replication_state_exact() {
             buffer:resource.clone(),heap:heap.clone(),gpu:unsafe{resource.GetGPUVirtualAddress()},bias:0,
         });
     }
+    assert!(rep::canonical_view(src,4096,&crate::shadow::peek(src,4096).unwrap()));
+    assert!(rep::canonical_view(dst+32,128*1024,&crate::shadow::peek(dst+32,128*1024).unwrap()));
+    assert!(crate::inplace::replication_disjoint(src,4096,dst+32,128*1024));
     let (initial,initial_ptr)=host.shared_buffer(PAGE+DST_BYTES).unwrap();
     let (back,back_ptr)=host.shared_buffer(DST_BYTES).unwrap();
     unsafe {
@@ -6783,9 +6792,11 @@ fn dr39_replication_state_exact() {
         let mut state=State::default();state.set_pipeline(pipeline);
         state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
         rep::STATE_TEST_ON.set(Some(on));rep::STATE_TEST_HITS.set(0);
+        rep::STATE_TEST_REFUSAL.set("not attempted");
         let started=std::time::Instant::now();
         state.dispatch(&list,groups,1,1,0);
-        assert_eq!(rep::STATE_TEST_HITS.get(),u32::from(expected_hit),"actual State activation");
+        assert_eq!(rep::STATE_TEST_HITS.get(),u32::from(expected_hit),
+            "actual State activation: {}",rep::STATE_TEST_REFUSAL.get());
         let record=started.elapsed().as_secs_f64()*1e6;
         unsafe {
             list.list.ResourceBarrier(&[crate::host::transition(&destination,
@@ -6825,8 +6836,8 @@ fn dr39_replication_state_exact() {
     rep::STATE_TEST_ON.set(None);rep::STATE_TEST_PLACED.set(None);
     crate::shadow::unregister(src as usize,src);crate::shadow::unregister(dst as usize,dst);
     rep::STATE_TEST_CANON.set(None);
-    canon.host.null_raw_at(records+2);
-    canon.host.null_raw_uav_at(records+victory_shader::emit::RECORDS_CHUNKS+3);
+    canon.clear_replication_fixture(2);
+    canon.clear_replication_fixture(3);
     crate::inplace::views_gone(src as usize,PAGE as usize);
     crate::inplace::views_gone(dst as usize,DST_BYTES as usize);
     crate::inplace::title_memory_section_gone(section);
