@@ -39,7 +39,9 @@ pub(crate) struct Pending {
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     // The mask variant is independent of the worker's plain PSO.
-    coverage: OnceLock<Option<HostPipeline>>,
+    coverage: OnceLock<Option<Arc<Pending>>>,
+    coverage_mode: bool,
+    coverage_warned: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -76,9 +78,43 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             coverage: OnceLock::new(),
+            coverage_mode: false,
+            coverage_warned: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
+    }
+
+    // Clone only when a masked variant is actually requested. Input names
+    // are owned by the new graphics state; never copy dangling pointers.
+    fn coverage_variant(&self) -> Option<&Arc<Pending>> {
+        self.coverage.get_or_init(|| {
+            let g = self.graphics.as_deref()?;
+            if self.coverage_mode || g.inputs.len() != g.names.len()
+                || g.samples.Count != 1 || g.rasterizer.ForcedSampleCount != 0
+                || g.depth.DepthEnable.as_bool() || g.depth.StencilEnable.as_bool()
+                || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
+                || g.topology.0 == 19 || !self.shaders.iter().any(|s|s.stage=="pixel") {
+                return None;
+            }
+            let names = g.names.clone();
+            let inputs = g.inputs.iter().zip(&names).map(|(e,n)| {
+                windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: windows::core::PCSTR(n.as_ptr().cast()), ..*e
+                }
+            }).collect();
+            let state=GraphicsState {
+                blend:g.blend, sample_mask:g.sample_mask, rasterizer:g.rasterizer,
+                depth:g.depth, depth_bounds:g.depth_bounds, inputs,names,
+                strip_cut:g.strip_cut, topology:g.topology, targets:g.targets,
+                depth_format:g.depth_format, samples:g.samples,
+            };
+            let mut child=Pending::new(self.shaders.clone(),Some(Box::new(state)));
+            child.coverage_mode=true;
+            child.key=blake3::derive_key("victory coverage pending v1",self.key.as_bytes())
+                .iter().take(16).map(|b|format!("{b:02x}")).collect();
+            Some(Arc::new(child))
+        }).as_ref()
     }
 
     fn coverage_pipeline(&self) -> Option<HostPipeline> {
@@ -92,10 +128,8 @@ impl Pending {
         let mut shaders = self.shaders.clone();
         let ps = shaders.iter_mut().find(|s| s.stage == "pixel")?;
         *ps = super::coverage_shader(ps)?;
-        // Build only on the first genuinely masked draw. The ordinary PSO
-        // can still be queued on a worker; never select it merely because
-        // it was the first one ready. The mask root and stage metadata
-        // travel with the distinct shader instance.
+        // This runs on the normal guarded worker, using the distinct
+        // crash key and immutable mask shader.
         HostPipeline::new(&shaders,Some(g))
     }
 
@@ -123,7 +157,11 @@ impl Pending {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = super::prepared::restoring(&self.key, || {
-                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                    if self.coverage_mode {
+                        self.coverage_pipeline()
+                    } else {
+                        HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                    }
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
@@ -432,26 +470,38 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// Resolve a distinct coverage PSO before the draw records. No new pending
-/// result can silently select the plain PSO or drop an otherwise ready draw.
-/// Unsupported contracts are explicitly reported and retain legacy behavior;
-/// they are not qualified as corrected by this candidate.
-pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPipeline> {
-    const SAMPLE_ZERO: u64 = 0x0001_0001_0001_0001;
-    if mask == u64::MAX || p.graphics.as_ref().is_some_and(|g|
-        g.samples.Count == 1 && g.rasterizer.ForcedSampleCount == 0
-            && mask & SAMPLE_ZERO == SAMPLE_ZERO) {
-        return ready(p);
+fn needs_coverage(p:&Pending,mask:u64)->bool {
+    const SAMPLE_ZERO:u64=0x0001_0001_0001_0001;
+    mask!=u64::MAX && !p.graphics.as_ref().is_some_and(|g|
+        g.samples.Count==1 && g.rasterizer.ForcedSampleCount==0
+        && mask&SAMPLE_ZERO==SAMPLE_ZERO)
+}
+
+/// Queue the actual variant as soon as the legacy list records a mask.
+pub(crate) fn request_coverage(p:&Arc<Pending>,mask:u64) {
+    if needs_coverage(p,mask) && let Some(child)=p.coverage_variant() {
+        start(child,REQUESTED);
     }
-    let variant = p.coverage.get_or_init(|| {
-        let result = p.coverage_pipeline();
-        if result.is_none() {
-            tracing::warn!(key=%p.key,
-                "partial sample mask unsupported; retaining legacy coverage, not dropping geometry");
+}
+
+/// The ordinary PSO's readiness is not the masked variant's readiness.
+/// Use the guarded worker and bounded wait, never compile on the draw thread
+/// when workers are available. Failure/timeout remains an explicit legacy
+/// fallback, not a claim that the draw has corrected coverage.
+pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPipeline> {
+    if !needs_coverage(p,mask) { return ready(p); }
+    if let Some(child)=p.coverage_variant() {
+        if let Some(made)=ready(child) { return Some(made); }
+        if child.made.get().is_none() {
+            join(child,Duration::from_secs(8));
+            if let Some(Some(made))=child.made.get() { return Some(made); }
         }
-        result
-    });
-    variant.as_ref().or_else(|| ready(p))
+    }
+    if !p.coverage_warned.swap(true,Ordering::Relaxed) {
+        tracing::warn!(key=%p.key,
+            "partial sample mask unsupported or not ready; retaining legacy coverage, not dropping geometry");
+    }
+    ready(p)
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
