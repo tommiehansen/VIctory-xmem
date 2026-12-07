@@ -66,6 +66,7 @@ struct Fixture {
 	VkPipelineLayout layout{};
 	VkPipeline pipelines[2]{};
 	Buffer args[2],indices,predicate,readback;
+	VkBuffer alias[2]{};
 	uint8_t* mapped{};
 	PFN_vkCmdBeginConditionalRenderingEXT begin_conditional{};
 	PFN_vkCmdEndConditionalRenderingEXT end_conditional{};
@@ -125,6 +126,14 @@ struct Fixture {
 		for(uint32_t i=0;i<n;++i){ draws[i]={6,1,6*(i%4),i}; indexed[i]={6,1,6*(i%2),int32_t(6*(i%4)),i}; }
 		args[0]=upload(draws.data(),sizeof(draws),VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT,VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 		args[1]=upload(indexed.data(),sizeof(indexed),VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT,VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+		// read-only overlapping buffer aliases; retain owner allocation until all fence waits finish
+		for(uint32_t i=0;i<2;++i){
+			VkBufferCreateInfo a{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; a.size=i?sizeof(indexed):sizeof(draws); a.usage=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT; a.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+			check(vkCreateBuffer(dev,&a,nullptr,&alias[i]));
+			VkMemoryRequirements ra{},rb{}; vkGetBufferMemoryRequirements(dev,args[i].b,&ra); vkGetBufferMemoryRequirements(dev,alias[i],&rb);
+			require(ra.size==rb.size && ra.alignment==rb.alignment && ra.memoryTypeBits==rb.memoryTypeBits,"alias requirements");
+			check(vkBindBufferMemory(dev,alias[i],args[i].m,0));
+		}
 		uint16_t ix[12]={0,1,2,3,4,5,6,7,8,9,10,11}; indices=upload(ix,sizeof(ix),VK_BUFFER_USAGE_INDEX_BUFFER_BIT,VK_ACCESS_INDEX_READ_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
 		uint32_t zero=0; predicate=upload(&zero,4,VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT,VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT,VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT);
 		readback=buffer(width*height*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT); void* ptr=nullptr; check(vkMapMemory(dev,readback.m,0,width*height*4,0,&ptr)); mapped=static_cast<uint8_t*>(ptr);
@@ -157,10 +166,11 @@ struct Fixture {
 		vkDeviceWaitIdle(dev); vkUnmapMemory(dev,readback.m);
 		for(auto p:pipelines) vkDestroyPipeline(dev,p,nullptr);
 		vkDestroyPipelineLayout(dev,layout,nullptr); vkDestroyFramebuffer(dev,fb,nullptr); vkDestroyRenderPass(dev,pass,nullptr); vkDestroyImageView(dev,view,nullptr); vkDestroyImage(dev,image,nullptr); vkFreeMemory(dev,image_memory,nullptr);
+		for(auto a:alias) vkDestroyBuffer(dev,a,nullptr);
 		for(auto b:{args[0],args[1],indices,predicate,readback}) destroy(b);
 		vkDestroyQueryPool(dev,queries,nullptr); vkDestroyFence(dev,fence,nullptr); vkDestroyCommandPool(dev,pool,nullptr); vkDestroyDevice(dev,nullptr); vkDestroyInstance(instance,nullptr);
 	}
-	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130){
+	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130,bool alias_test=false){
 		require(cap>=1 && cap<=max_batch && run_length>=1 && run_length<=n,"invalid batch/run length");
 		// guard all shaders observing DrawIndex; unsafe arm is an explicit negative control only
 		uint32_t actual=draw_id && !unsafe_control?1:cap;
@@ -169,19 +179,21 @@ struct Fixture {
 		vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[draw_id]);
 		if(indexed) vkCmdBindIndexBuffer(cmd,indices.b,0,VK_INDEX_TYPE_UINT16);
 		uint32_t calls=0,stride=indexed?sizeof(VkDrawIndexedIndirectCommand):sizeof(VkDrawIndirectCommand);
-		auto emit=[&](uint32_t first,uint32_t end){
+		auto emit=[&](uint32_t first,uint32_t end,VkBuffer arg_buffer){
 			while(first<end){ uint32_t count=std::min(actual,end-first); require(first+count<=n,"draw bounds");
-				if(indexed) vkCmdDrawIndexedIndirect(cmd,args[1].b,VkDeviceSize(first)*stride,count,stride);
-				else vkCmdDrawIndirect(cmd,args[0].b,VkDeviceSize(first)*stride,count,stride);
+				if(indexed) vkCmdDrawIndexedIndirect(cmd,arg_buffer,VkDeviceSize(first)*stride,count,stride);
+				else vkCmdDrawIndirect(cmd,arg_buffer,VkDeviceSize(first)*stride,count,stride);
 				++calls; first+=count;
 			}
 		};
+		uint32_t epoch=0;
 		auto emit_runs=[&](uint32_t first,uint32_t end){
 			while(first<end){
 				uint32_t next=std::min(first+run_length,end);
 				// a real state rebind separates synthetic compatible runs
 				vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[draw_id]);
-				emit(first,next); first=next;
+				VkBuffer selected=alias_test && (epoch++%2)?alias[indexed]:args[indexed].b;
+				emit(first,next,selected); first=next;
 			}
 		};
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,0);
@@ -213,6 +225,11 @@ int main(int argc,char** argv){
 	require(argc>=5,"usage: oracle vs.spv vs_drawid.spv fs.spv block [--amd]"); int block=atoi(argv[4]); require(block>=0 && block<3,"invalid block");
 	guard_oracle(); Fixture f(argv[1],argv[2],argv[3],argc>5 && strcmp(argv[5],"--amd")==0);
 	for(int i=0;i<2;++i) for(int p=0;p<2;++p){ auto guarded=f.run(i,p,32,true,false); require(guarded.calls==n,"DrawIndex guard"); f.run(i,p,32,true,true); }
+	for(int i=0;i<2;++i) for(int p=0;p<2;++p){
+		auto a=f.run(i,p,1,false,false,8,true), b=f.run(i,p,32,false,false,8,true);
+		require(a.calls==n && b.calls<n,"read-only alias control");
+		std::printf("DR30_DRAW_ALIAS_EXACT indexed=%d predicated=%d calls=%u->%u pixels=%u\n",i,p,a.calls,b.calls,width*height*2);
+	}
 	bool gate=true;
 	for(int ci=0;ci<4;++ci){
 		int id=(ci+block)%4,indexed=id/2,predicated=id%2;
