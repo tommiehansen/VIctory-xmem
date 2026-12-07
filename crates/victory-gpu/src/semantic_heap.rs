@@ -314,7 +314,8 @@ impl std::ops::Deref for SnapshotBytes{
 impl std::ops::DerefMut for SnapshotBytes{
     fn deref_mut(&mut self)->&mut[u8]{
         // SAFETY: exclusive borrow and initialized logical prefix.
-        self.storage_len(self.len);
+        #[cfg(windows)]
+        if !self.writable(){self.storage_len(self.len);}
         unsafe{std::slice::from_raw_parts_mut(self.mut_ptr(),self.len)}
     }
 }
@@ -349,7 +350,51 @@ pub(crate) fn cached_snapshot_lease_warp_exact()->bool{
         source.finished();
     }
     list.reset();
-    println!("DR15_CACHED_SNAPSHOT_LEASE_EXACT bytes={N}");
+
+    // Charge rounded capacity, not just the logical interval, when a
+    // partial drain retires an older direct source. A pending GPU lease
+    // also forbids detachment even when the CPU cache Arc is exclusive.
+    let len=N+65;
+    let span=Span::new(0x10000,len).unwrap();
+    let mut graphics=Graphics::default();
+    graphics.reserve(span);graphics.cards_own(&[]);
+    let proof=graphics.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+    graphics.take(&proof).unwrap();
+    let mut first=SnapshotBytes::mapped(len).expect("same supported cached backing");
+    first.resize(len,0x31);
+    let capacity=first.capacity();
+    assert!(capacity>=len);
+    let ticket=graphics.dedup_ticket(span).unwrap();
+    assert!(graphics.publish_dedup(DedupCapture{ticket,bytes:first,runs:vec![(0,len)],sparse:false,compact:false}));
+    assert_eq!(graphics.pending_bytes,capacity);
+    let cut=Boundary::at(graphics.revision());
+    let ticket=graphics.dedup_ticket(span).unwrap();
+    let ticket=graphics.detach_dedup_ticket(ticket);
+    assert!(!ticket.detached);
+    let second=ticket.capture(|_,b|{b.fill(0x55);true}).unwrap();
+    let second_capacity=second.bytes.capacity();
+    assert!(graphics.publish_dedup(second));
+    assert_eq!(graphics.pending_bytes,capacity+second_capacity);
+    let historical=graphics.take_at(&proof,Some(cut)).unwrap();
+    assert_eq!(graphics.pending_bytes,second_capacity);
+    let old=historical.writes[0].staged().expect("direct cached historical source");
+    assert_eq!(old.retained_bytes(),capacity);
+    let latest=graphics.take(&proof).unwrap();
+    assert_eq!(graphics.pending_bytes,0);
+    assert!(latest.writes[0].cpu_bytes().unwrap().iter().all(|&b|b==0x55));
+    let back=host.read_back_buffer(len as u64).unwrap();
+    list.keep(&back);
+    unsafe{old.copy_range_to(&list.list,&back,0,0,len);}
+    list.close();host.execute(&[&list]);
+    unsafe{
+        let mut data=std::ptr::null_mut();
+        back.Map(0,None,Some(&mut data)).unwrap();
+        assert!(!data.is_null());
+        assert!(std::slice::from_raw_parts(data.cast::<u8>(),len).iter().all(|&b|b==0x31));
+        back.Unmap(0,None);
+    }
+    list.reset();
+    println!("DR15_CACHED_SNAPSHOT_LEASE_EXACT bytes={N} historical={len} capacity={capacity}");
     true
 }
 
