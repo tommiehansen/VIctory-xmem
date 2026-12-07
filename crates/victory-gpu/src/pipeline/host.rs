@@ -1389,6 +1389,119 @@ mod tests {
         }
     }
 
+
+    // Native host oracle only; no guest query handler changes.
+    #[test]
+    fn dr33_native_occlusion_oracle() {
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), "float4 main(uint i : SV_VertexID) : SV_Position {
+            float2 p = float2((i << 1) & 2, i & 2);
+            return float4(p * 2.0 - 1.0, 0.5, 1.0);
+        }", "vs_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let (root, _) = root_signature(device, &[], &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.StencilEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let texture = |format, flags, state| {
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64,
+                    DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: g.samples,
+                    Flags: flags, ..Default::default()
+                }, state, None, &mut out).unwrap(); }
+            out.unwrap()
+        };
+        let depth = texture(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let color = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let dsv = host.dsv(&depth, None);
+        let rtv = host.rtv(Some(&color), None);
+        let queries: ID3D12QueryHeap = unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: 2, NodeMask: 0,
+        }).unwrap() };
+        let buffer = |kind| {
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 16, Height: 1,
+                    DepthOrArraySize: 1, MipLevels: 1, SampleDesc: g.samples,
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                }, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut out).unwrap(); }
+            out.unwrap()
+        };
+        let results = buffer(D3D12_HEAP_TYPE_DEFAULT);
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK);
+        for (name, compare, clear, width, expected) in [
+            ("visible", D3D12_COMPARISON_FUNC_LESS, 1.0, 64, 4096u64),
+            ("hidden", D3D12_COMPARISON_FUNC_LESS, 0.0, 64, 0),
+            ("equal-strict", D3D12_COMPARISON_FUNC_LESS, 0.5, 64, 0),
+            ("equal-inclusive", D3D12_COMPARISON_FUNC_LESS_EQUAL, 0.5, 64, 4096),
+            ("partial", D3D12_COMPARISON_FUNC_LESS, 1.0, 32, 2048),
+            ("reverse-visible", D3D12_COMPARISON_FUNC_GREATER, 0.0, 64, 4096),
+            ("reverse-hidden", D3D12_COMPARISON_FUNC_GREATER, 1.0, 64, 0),
+            ("reverse-equal", D3D12_COMPARISON_FUNC_GREATER_EQUAL, 0.5, 64, 4096),
+        ] {
+            let mut ds = g.depth;
+            ds.DepthFunc = compare;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: code(&vs), PS: code(&ps), BlendState: g.blend, SampleMask: g.sample_mask,
+                RasterizerState: g.rasterizer, DepthStencilState: ds,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1, RTVFormats: g.targets.RTFormats, DSVFormat: g.depth_format,
+                SampleDesc: g.samples, ..Default::default()
+            };
+            let pso: ID3D12PipelineState = unsafe { device.CreateGraphicsPipelineState(&desc).unwrap() };
+            let list = host.new_list().unwrap();
+            unsafe {
+                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, clear, 0, None);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                list.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0,
+                    MaxDepth: 1.0, ..Default::default() }]);
+                list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0, top: 0, right: width, bottom: 64 }]);
+                list.list.SetGraphicsRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.BeginQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                list.list.BeginQuery(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
+                list.list.DrawInstanced(3, 1, 0, 0);
+                list.list.EndQuery(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
+                list.list.EndQuery(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, &results, 0);
+                list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1, 1, &results, 8);
+                list.list.ResourceBarrier(&[crate::host::transition(&results,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&readback, 0, &results, 0, 16);
+                list.list.ResourceBarrier(&[crate::host::transition(&results,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut ptr = std::ptr::null_mut();
+            unsafe {
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let actual = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                assert_eq!(actual, &[expected, u64::from(expected != 0)], "{name}");
+                readback.Unmap(0, None);
+            }
+            println!("DR33_OCCLUSION {name} count={expected} binary={}", u64::from(expected != 0));
+        }
+    }
+
     /// A mesh pipeline made once is loaded from the library the next time,
     /// not compiled again (a stream without a topology never loads).
     #[test]
