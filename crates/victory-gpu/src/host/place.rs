@@ -225,6 +225,30 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    // Shader-equivalent copies may not update the CPU mirror ahead of the
+    // dispatch. Admit only complete, already-owned in-place ranges.
+    pub(crate) fn native_copy_in_place(&self, dst: u64, src: u64, len: u64) -> bool {
+        if len < 64 << 10 || len > 8 << 20 || (dst | src | len) & 3 != 0 { return false; }
+        let (Some(dst_end), Some(src_end)) = (dst.checked_add(len), src.checked_add(len)) else { return false; };
+        if dst < src_end && src < dst_end { return false; }
+        if !crate::um::placeable(dst, len) || !crate::um::placeable(src, len) { return false; }
+        let Some(to) = crate::shadow::peek(dst, len).filter(|s| s.in_place()) else { return false; };
+        let Some(from) = crate::shadow::peek(src, len).filter(|s| s.in_place()) else { return false; };
+        if from.source() == to.source() || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
+            || from.left(src) < len || to.left(dst) < len { return false; }
+        let Some(host) = host() else { return false; };
+        let (from_at, to_at) = (from.offset(src), to.offset(dst));
+        if !native_copy_bounds(&from.buffer, from_at, &to.buffer, to_at, len) { return false; }
+        // All refusals occur before recording. Retain the actual placed
+        // owners, not just COM pointers, through the list's retirement.
+        from.refresh(self, src, len);
+        to.refresh(self, dst, len);
+        record_native_copy(host, self, &to.buffer, to_at, &from.buffer, from_at, len);
+        to.gpu_writes(self, dst, len);
+        self.changed_something();
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -348,6 +372,57 @@ impl HostList {
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
         Some(buffer)
+    }
+}
+
+fn native_copy_bounds(src: &ID3D12Resource, src_at: u64, dst: &ID3D12Resource, dst_at: u64, len: u64) -> bool {
+    if len == 0 || (src_at | dst_at | len) & 3 != 0 || src.as_raw() == dst.as_raw() { return false; }
+    let (a,b) = unsafe { (src.GetDesc(),dst.GetDesc()) };
+    a.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && b.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && src_at.checked_add(len).is_some_and(|end| end <= a.Width)
+        && dst_at.checked_add(len).is_some_and(|end| end <= b.Width)
+}
+
+fn record_native_copy(host: &Host, list: &HostList, dst: &ID3D12Resource, dst_at: u64,
+    src: &ID3D12Resource, src_at: u64, len: u64) {
+    list.keep(src);
+    list.keep(dst);
+    unsafe {
+        wait_for_all(host, &list.list);
+        list.list.CopyBufferRegion(dst,dst_at,src,src_at,len);
+        wait_for_all(host, &list.list);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr32_native_copy_recording_exact() {
+    let _turn = crate::indirect::tests::warp_turn();
+    let host = host().expect("WARP host");
+    for len in [65536u64, 262144, 1048576] {
+        let (src, a) = host.shared_buffer(len + 256).unwrap();
+        let (dst, b) = host.shared_buffer(len + 256).unwrap();
+        let words = (len / 4) as usize;
+        unsafe {
+            let from = std::slice::from_raw_parts_mut(a.cast::<u32>(), words + 64);
+            for (i,v) in from.iter_mut().enumerate() { *v = (i as u32).wrapping_mul(2654435761); }
+            std::slice::from_raw_parts_mut(b.cast::<u32>(), words + 64).fill(0x5a5a5a5a);
+        }
+        let list = host.new_list().unwrap();
+        assert!(!native_copy_bounds(&src,0,&src,128,len));
+        assert!(!native_copy_bounds(&src,1,&dst,128,len));
+        assert!(!native_copy_bounds(&src,256,&dst,260,len));
+        assert!(native_copy_bounds(&src,64,&dst,128,len));
+        record_native_copy(host,&list,&dst,128,&src,64,len);
+        list.close(); host.execute(&[&list]);
+        unsafe {
+            let from = std::slice::from_raw_parts(a.cast::<u32>(),words+64);
+            let out = std::slice::from_raw_parts(b.cast::<u32>(),words+64);
+            assert_eq!(&out[32..32+words],&from[16..16+words]);
+            assert!(out[..32].iter().chain(&out[32+words..]).all(|&v|v==0x5a5a5a5a));
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        println!("DR32_COPY_RECORD_EXACT bytes={len}");
     }
 }
 
