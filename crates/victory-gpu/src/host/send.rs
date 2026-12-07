@@ -830,6 +830,11 @@ impl EventStaging {
         Self::reserve_size(host,16<<20)
     }
 
+    // Pack tiny completed value writes into one ordinary upload arena.
+    pub(crate) fn reserve_values(host:&Host)->Option<Self>{
+        Self::reserve_size(host,64<<10)
+    }
+
     pub(super) fn reserve_initial(host:&Host,len:usize)->Option<Self> {
         // Initial fill should not take a second CPU snapshot. The registry
         // has the same 512 MiB admission bound; allocate outside its lock.
