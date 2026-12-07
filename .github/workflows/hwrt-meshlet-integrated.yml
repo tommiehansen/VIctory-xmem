@@ -2,7 +2,7 @@ name: HWRT integrated meshlet and lean qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-inline-integrated
+      - hwrt/issue-658-write-only-integrated
 jobs:
   integration:
     runs-on: windows-latest
