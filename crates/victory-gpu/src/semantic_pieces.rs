@@ -531,6 +531,13 @@ pub(crate) mod native {
                 self.book.live.get(a).is_some_and(|p|p.published)))
         }
 
+        pub(crate) fn exact_cpu_fill_lifetime(&self,version:Version)->bool{
+            let Some(addresses)=self.book.objects.get(&version.lifetime)else{return false;};
+            let mut published=addresses.iter().filter_map(|a|self.book.live.get(a)).filter(|p|p.published);
+            published.next().is_some_and(|p|p.version==version && self.slots[&p.piece.slot].mapped.is_none())
+                && published.next().is_none()
+        }
+
         pub(crate) fn prior_default(&self,current:Version)->Option<Version>{
             self.book.objects.get(&current.lifetime)?.iter().find_map(|address|{
                 let p=self.book.live.get(address)?;
