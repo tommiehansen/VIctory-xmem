@@ -1,0 +1,22 @@
+name: PR A1 producer consumer elapsed
+on:
+  push:
+    branches: ['prc/dr16-a1-cache-sync-qualified-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib cache_sync_exact_shapes
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib pr_cache_sync_elapsed -- --ignored --nocapture --test-threads=1 | tee sync.log
+          test "$(grep -c 'PR_CACHE_SYNC mode=' sync.log)" = 32

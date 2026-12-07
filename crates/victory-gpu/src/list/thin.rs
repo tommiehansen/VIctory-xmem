@@ -859,7 +859,14 @@ fn cache_sync_after_wait(words: &[u64]) -> bool {
     )
 }
 
+#[cfg(test)]
+static PR_CACHE_SYNC_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn adjacent_cache_sync() -> bool {
+    #[cfg(test)]
+    match PR_CACHE_SYNC_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1=>return false, 2=>return true, _=>{}
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_ADJACENT_CACHE_SYNC"))
 }
@@ -1156,6 +1163,81 @@ mod tests {
             }
             println!("DR16_CACHE_SYNC_EXACT round={round} enabled={enabled} issued={expected} words=512");
         }
+        let release = |o: This| object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list),0);
+        assert_eq!(release(allocator),0);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires WARP"]
+    fn pr_cache_sync_elapsed() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let host = crate::host::host().expect("WARP host");
+
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(super::create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        assert!(super::host_list(list).is_none(), "must use thin frontend");
+        let (root, pso) = crate::indirect::tests::semantic_sync_worker(&host.device);
+        let (buffer, ptr) = host.shared_buffer(2048).expect("shared UAV");
+        let mut round=0;
+        for mode in [0,1] {
+            for pair in 0..16 {
+                let mut elapsed=[0u128;2];
+                for arm in [pair%2,1-pair%2] {
+                    let enabled=arm==1;
+                    PR_CACHE_SYNC_OVERRIDE.store(if enabled {2}else{1},std::sync::atomic::Ordering::SeqCst);
+                    let started=std::time::Instant::now();
+                    for _ in 0..8 {
+            if round != 0 {
+                assert_eq!(list_reset(list, allocator, null), S_OK);
+            }
+            // Flush preceding frontend packets before recording external commands.
+            round+=1;
+            let back = for_external(list).expect("translated back list");
+            let rec = &super::host_list(back).unwrap().list;
+            let before = super::SYNC_ISSUED.load(Relaxed);
+            unsafe {
+                std::ptr::write_bytes(ptr, 0xA5, 2048);
+                rec.SetComputeRootSignature(&root);
+                rec.SetPipelineState(&pso);
+                rec.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+                for phase in 0..4 {
+                    rec.SetComputeRoot32BitConstant(0, phase, 0);
+                    rec.Dispatch(4, 1, 1);
+                    if phase < 3 {
+                        if mode==0 {sync(list, 0x100000, 0x20000, 0, 0);}
+                        let (flags, control) = [(0xc280, 0x20000), (0xc380, 0x20000), (0xc3c0, 0x80020000)][phase as usize];
+                        sync(list, flags, control, 0, 0);
+                        assert_eq!(for_external(list), Some(back));
+                    }
+                }
+            }
+            let recordings = submitted(&[list]);
+            assert_eq!(recordings.len(), 1);
+            recordings[0].wait();
+            assert_eq!(recordings[0].back(), back);
+            let after = super::SYNC_ISSUED.load(Relaxed);
+            let expected = if enabled || mode==1 {3} else {6};
+            assert_eq!(after - before, expected);
+            host.execute(&[super::host_list(back).unwrap()]);
+            for i in 0..256 {
+                let v = (((255-i) as u32*17+3)*3+5)^0x12345678;
+                unsafe {
+                    assert_eq!(ptr.cast::<u32>().add(i).read(),v);
+                    assert_eq!(ptr.cast::<u32>().add(256+i).read(),v+7);
+                }
+            }
+                    }
+                    elapsed[arm]=started.elapsed().as_nanos();
+                }
+                println!("PR_CACHE_SYNC mode={mode} pair={pair} baseline_ns={} candidate_ns={}",elapsed[0],elapsed[1]);
+            }
+        }
+        PR_CACHE_SYNC_OVERRIDE.store(0,std::sync::atomic::Ordering::SeqCst);
         let release = |o: This| object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list),0);
         assert_eq!(release(allocator),0);
