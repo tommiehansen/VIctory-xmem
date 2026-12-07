@@ -5680,7 +5680,7 @@ impl State {
     /// No deferred draw, speculative clamp or changed budget accounting.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn execute_indirect_run(
-        &mut self, list: &HostList, kind: u32, stride: u32, arguments: u64, count: u32,
+        &mut self, list: &HostList, kind: u32, stride: u32, arguments: u64, count: u32, native: bool,
     ) -> Option<u32> {
         if !(8..=32).contains(&count)
             || !matches!((kind, stride), (0, 16) | (1, 20))
@@ -5720,7 +5720,7 @@ impl State {
         }
         let offset = args.offset(arguments);
         let batch = self.batch.as_mut().filter(|b| b.wrote == 0)?;
-        let (at, signature) = batch.table.place_run_if(args.source(), offset, kind, stride, count, || {
+        let (at, signature) = batch.table.place_run_if(args.source(), offset, kind, stride, count, native, || {
             let signature = host_signature(kind, stride)?;
             // Prove the same source identity as each original singleton lookup.
             for i in 0..count {
@@ -5736,12 +5736,21 @@ impl State {
             Some(signature)
         })?;
         let bounded = batch.scratch.clone();
+        let pitch = if native {stride} else {crate::indirect::batch::SLOT};
         self.window = None;
         let mut ran = 0;
         if self.prepare(list, kind == 1) {
-            // SAFETY: the same contiguous, already-clamped jobs and owner
-            // as the original draws; no state commands between these calls.
-            unsafe { crate::indirect::batch::execute_run(&list.list, &signature, &bounded, at, count) };
+            // Same admitted state and lifetime. The recording-only route
+            // deliberately preserves every original GPU call and SLOT offset.
+            unsafe {
+                if native {
+                    crate::indirect::batch::execute_run(&list.list, &signature, &bounded, at, count);
+                } else {
+                    for i in 0..count {
+                        list.list.ExecuteIndirect(&signature,1,&bounded,at+u64::from(i*pitch),None,0);
+                    }
+                }
+            };
             // Admission proved no shader stores or probes. In this
             // non-diagnostics path drew() is therefore a no-op for every draw.
             ran = count;
@@ -5752,7 +5761,7 @@ impl State {
                 if self.prepare(list, kind == 1) {
                     unsafe {
                         list.list.ExecuteIndirect(&signature, 1, &bounded,
-                            at + u64::from(i * stride), None, 0)
+                            at + u64::from(i * pitch), None, 0)
                     };
                     // The same admitted pipeline has no drew() side effects.
                     ran += 1;
@@ -6697,6 +6706,18 @@ fn builder_burst(nanos: u64) {
 #[test]
 #[ignore = "actual State indirect admission, recording, and rendering"]
 fn dr34_state_multidraw_exact() {
+    dr37_state_indirect_group(true);
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+#[test]
+#[ignore = "actual State coalesced recording with unchanged GPU calls"]
+fn dr37_state_coalesced_exact() {
+    dr37_state_indirect_group(false);
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+fn dr37_state_indirect_group(native:bool) {
     use windows::core::s;
     use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -6767,7 +6788,7 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 }
                 assert!(state.execute_indirect(&list,(0,16,1),address,None));
                 let started=std::time::Instant::now();
-                let ran=if candidate{state.execute_indirect_run(&list,0,16,address+16,count)}else{None};
+                let ran=if candidate{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
                 if count<8||!candidate{assert_eq!(ran,None);}
                 else{assert_eq!(ran,Some(count),"real State activation");}
                 if ran.is_none(){
@@ -6800,7 +6821,7 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
             }
             recording.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
             let r=(recording[11]+recording[12])*0.5;let t=(total[11]+total[12])*0.5;
-            println!("DR34_STATE_GATE count={count} active={} record_pct={r:.6} total_pct={t:.6} strict={}",count>=8,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
+            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",count>=8,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
         }
         println!("DR34_STATE_EXACT pixels={exact}");
     });

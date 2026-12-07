@@ -3503,7 +3503,8 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     unsafe { warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1); }
                     let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
                     assert_eq!(table.place(7,0,kind),Some(0));
-                    let at=if arm!=0{table.place_run(7,64,kind,stride,count).unwrap()}else{
+                    let at=if arm==3 {table.place_run_if(7,64,kind,stride,count,false,||Some(())).unwrap().0}
+                    else if arm!=0{table.place_run(7,64,kind,stride,count).unwrap()}else{
                         for i in 0..count{assert_eq!(table.place(7,64+u64::from(i*stride),kind),Some(u64::from((i+1)*batch::SLOT)));}
                         u64::from(batch::SLOT)
                     };
@@ -3519,7 +3520,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         if kind==1{warp.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW{BufferLocation:indices_gpu,SizeInBytes:192,Format:DXGI_FORMAT_R16_UINT}));}
                         warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,2);
                         if arm==2 {batch::execute_run(&warp.list,multi,&scratch,at,count);} else {
-                            let pitch=if arm==0 {batch::SLOT} else {stride};
+                            let pitch=if arm==0 || arm==3 {batch::SLOT} else {stride};
                             for i in 0..count {warp.list.ExecuteIndirect(&single,1,&scratch,at+u64::from(i*pitch),None,0);}
                         }
                         warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,3);
@@ -3550,22 +3551,32 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     pixels+=4096;
                     (image,total,gpu,record,clamp)
                 };
-                // 0 = padded singletons, 1 = packed singletons, 2 = packed multi.
-                // All six orders, matched source, PSO, signature, clamp and output.
-                let orders=[[0usize,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+                // Four arms: original, packed singleton, packed native,
+                // and padded grouped recording with unchanged GPU calls.
+                let mut orders=Vec::new();
+                for a in 0..4usize { for b in 0..4 { for c in 0..4 { for d in 0..4 {
+                    if a!=b&&a!=c&&a!=d&&b!=c&&b!=d&&c!=d {orders.push([a,b,c,d]);}
+                }}}}
+                assert_eq!(orders.len(),24);
                 for _ in 0..3 {
-                    let a=run(0,&mut warp);let b=run(1,&mut warp);let c=run(2,&mut warp);
-                    assert_eq!(a.0,b.0);assert_eq!(a.0,c.0);
+                    let a=run(0,&mut warp);let b=run(1,&mut warp);let c=run(2,&mut warp);let d=run(3,&mut warp);
+                    assert_eq!(a.0,b.0);assert_eq!(a.0,c.0);assert_eq!(a.0,d.0);
                 }
                 let mut total=Vec::new();let mut gpu=Vec::new();
                 let mut layout_clamp=Vec::new();let mut layout_draw=Vec::new();
                 let mut execute_clamp=Vec::new();let mut execute_draw=Vec::new();
+                let mut grouped_total=Vec::new();let mut grouped_gpu=Vec::new();let mut grouped_clamp=Vec::new();let mut grouped_record=Vec::new();
                 for pair in 0..24{
-                    let mut rows=[None,None,None];
-                    for arm in orders[pair%6] { rows[arm]=Some(run(arm,&mut warp)); }
-                    let [Some(a),Some(p),Some(b)]=rows else {unreachable!()};
+                    let mut rows=[None,None,None,None];
+                    for arm in orders[pair] { rows[arm]=Some(run(arm,&mut warp)); }
+                    let [Some(a),Some(p),Some(b),Some(d)]=rows else {unreachable!()};
                     assert_eq!(a.0,p.0,"packed singleton full target");
                     assert_eq!(a.0,b.0,"native full target");
+                    assert_eq!(a.0,d.0,"padded grouped full target");
+                    grouped_total.push((d.1/a.1-1.0)*100.0);
+                    grouped_gpu.push(d.2-a.2);grouped_clamp.push(d.4-a.4);
+                    grouped_record.push((d.3/a.3-1.0)*100.0);
+                    println!("DR37_GROUPED_PAIR kind={kind} count={count} pair={pair} total_us={:.3},{:.3} gpu_us={:.3},{:.3} clamp_us={:.3},{:.3} record_us={:.3},{:.3}",a.1,d.1,a.2,d.2,a.4,d.4,a.3,d.3);
                     total.push((b.1/a.1-1.0)*100.0);gpu.push(b.2-a.2);
                     layout_clamp.push(p.4-a.4);layout_draw.push(p.2-a.2);
                     execute_clamp.push(b.4-p.4);execute_draw.push(b.2-p.2);
@@ -3576,6 +3587,8 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                 let t=median(&mut total);let g=median(&mut gpu);
                 println!("DR33_DRAW_GATE kind={kind} count={count} calls={count}->1 total_pct={t:.6} gpu_delta_us={g:.3} strict={}",if t<=0.0&&g<=0.0{"PASS"}else{"FAIL"});
                 println!("DR36_DRAW_CAUSE kind={kind} count={count} layout_clamp_us={:.3} layout_draw_us={:.3} execute_clamp_us={:.3} execute_draw_us={:.3}",median(&mut layout_clamp),median(&mut layout_draw),median(&mut execute_clamp),median(&mut execute_draw));
+                let (t,g,c,r)=(median(&mut grouped_total),median(&mut grouped_gpu),median(&mut grouped_clamp),median(&mut grouped_record));
+                println!("DR37_GROUPED_GATE kind={kind} count={count} calls={count}->{count} total_pct={t:.6} gpu_delta_us={g:.3} clamp_delta_us={c:.3} record_pct={r:.6} strict={}",if t<=0.0&&g<=0.0&&c<=0.0&&r<=0.0{"PASS"}else{"FAIL"});
             }
         }
         println!("DR33_DRAW_EXACT pixels={pixels} cases=8");

@@ -18,6 +18,7 @@ jobs:
           cargo test --locked -p victory-gpu --release --lib dr33_ -- --nocapture --test-threads=1 | tee runtime.log
           grep 'DR33_STREAM_EXACT' runtime.log
           grep 'DR33_CLAMP_TABLE_EXACT' runtime.log
+          grep 'DR37_PADDED_TABLE_EXACT' runtime.log
           cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee draw.log
           cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee state.log
           grep 'DR34_STATE_EXACT' state.log
@@ -28,6 +29,11 @@ jobs:
           test "$(grep -c 'DR33_DRAW_GATE ' draw.log)" -eq 8
           test "$(grep -c 'DR36_DRAW_PHASE ' draw.log)" -eq 192
           test "$(grep -c 'DR36_DRAW_CAUSE ' draw.log)" -eq 8
+          test "$(grep -c 'DR37_GROUPED_PAIR ' draw.log)" -eq 192
+          test "$(grep -c 'DR37_GROUPED_GATE ' draw.log)" -eq 8
+          cargo test --locked -p victory-gpu --release --lib dr37_state_coalesced_exact -- --ignored --nocapture --test-threads=1 | tee grouped.log
+          grep 'DR34_STATE_EXACT pixels=221184' grouped.log
+          test "$(grep -c 'DR34_STATE_GATE count=' grouped.log)" -eq 4
           cargo test --locked -p victory-gpu --release --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
           cargo check --locked -p victory-gpu --features diagnostics
       - uses: actions/upload-artifact@v4
@@ -38,6 +44,7 @@ jobs:
             runtime.log
             draw.log
             state.log
+            grouped.log
   linux:
     runs-on: ubuntu-latest
     steps:

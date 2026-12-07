@@ -869,7 +869,7 @@ fn indirect_run_count(w: &[u64], rest: &[u64], stride: u32, limit: usize) -> u32
 }
 
 #[cfg(not(feature = "diagnostics"))]
-fn try_indirect_run(list: This, w: &[u64], rest: &[u64], limit: usize) -> Option<u32> {
+fn try_indirect_run(list: This, w: &[u64], rest: &[u64], limit: usize, native:bool) -> Option<u32> {
     if w.len() != 6 || w[1] != 1 || w[4] != 0 || w[5] != 0 || rest.len() < 7 * 7 || limit < 8 {
         return None;
     }
@@ -890,7 +890,7 @@ fn try_indirect_run(list: This, w: &[u64], rest: &[u64], limit: usize) -> Option
     let address = (address as u64).checked_add(w[3])?;
     let mut ran = None;
     super::with_state(list, |list, s| {
-        ran = s.execute_indirect_run(list, *kind, stride, address, count);
+        ran = s.execute_indirect_run(list, *kind, stride, address, count, native);
     });
     let ran = ran?;
     super::count_add(u64::from(count), 0, u64::from(count));
@@ -931,8 +931,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let mut skip = left();
     #[cfg(not(feature = "diagnostics"))]
     let multi_draw = {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_MULTIDRAW").as_deref() == Some(std::ffi::OsStr::new("1")))
+        static ON: OnceLock<Option<bool>> = OnceLock::new();
+        *ON.get_or_init(|| match std::env::var_os("VICTORY_NATIVE_MULTIDRAW").as_deref() {
+            Some(v) if v == "1" => Some(true),
+            Some(v) if v == "record" => Some(false),
+            _ => None,
+        })
     };
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -954,8 +958,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             continue;
         }
         #[cfg(not(feature = "diagnostics"))]
-        if multi_draw && op == Plain::EXECUTE_INDIRECT as u64 {
-            if let Some(count) = try_indirect_run(list, w, &stream[i..], 64 - calls as usize % 64) {
+        if let Some(native)=multi_draw && op == Plain::EXECUTE_INDIRECT as u64 {
+            if let Some(count) = try_indirect_run(list, w, &stream[i..], 64 - calls as usize % 64,native) {
                 i += 7 * (count as usize - 1);
                 calls += u64::from(count - 1);
                 continue;

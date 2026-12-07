@@ -287,18 +287,19 @@ impl Table {
     /// Reserved SLOT capacity, job order, budget and repeat accounting remain.
     #[cfg(test)]
     pub(crate) fn place_run(&mut self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
-        self.place_run_if(id, offset, kind, stride, count, || Some(())).map(|(at, ())| at)
+        self.place_run_if(id, offset, kind, stride, count, true, || Some(())).map(|(at, ())| at)
     }
 
     /// Reject bad table ranges before the caller performs resource lookup.
     /// The callback cannot mutate this table; rejection never publishes a job.
     pub(crate) fn place_run_if<T>(&mut self, id: u64, offset: u64, kind: u32, stride: u32,
-        count: u32, admit: impl FnOnce() -> Option<T>) -> Option<(u64, T)> {
+        count: u32, packed: bool, admit: impl FnOnce() -> Option<T>) -> Option<(u64, T)> {
         let first = self.run_place(id, offset, kind, stride, count)?;
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok()?;
         let accepted = admit()?;
         let initial = self.times.len() as u32;
+        let pitch = if packed { stride } else { SLOT };
         self.times.reserve(count as usize);
         self.known.reserve(count as usize);
         let table = self.at as *mut u32;
@@ -309,7 +310,7 @@ impl Table {
             let source_at = offset + i * stride;
             self.times.push(1);
             // JOBS is 256; the packed offset delta is at most 31 * SLOT.
-            let delta = i * (SLOT - stride);
+            let delta = i * (SLOT - pitch);
             self.known.insert((source, source_at, kind), index | (delta << 8));
             // SAFETY: preflight checked the complete table extent. The list
             // cannot be submitted until recording and table publication end.
@@ -317,7 +318,7 @@ impl Table {
                 let to = table.add(4 + 4 * index as usize);
                 to.write_volatile(job(source, kind, 1));
                 to.add(1).write_volatile(source_at);
-                to.add(2).write_volatile(self.base + initial * SLOT + i * stride);
+                to.add(2).write_volatile(self.base + initial * SLOT + i * pitch);
                 to.add(3).write_volatile(0);
             }
         }
@@ -554,9 +555,9 @@ mod dr33_tests {
 
                 // Callback refusal and bad table admission are transactional.
                 let before=b.clone();
-                assert_eq!(run.place_run_if(7,4096,kind,stride,count,|| None::<()>),None);
+                assert_eq!(run.place_run_if(7,4096,kind,stride,count,true,|| None::<()>),None);
                 assert_eq!(b,before);
-                assert_eq!(run.place_run_if(7,64,kind,stride,count,|| -> Option<()> {
+                assert_eq!(run.place_run_if(7,64,kind,stride,count,true,|| -> Option<()> {
                     panic!("duplicate table key must reject before external admission")
                 }),None);
                 assert_eq!(b,before);
@@ -578,6 +579,27 @@ mod dr33_tests {
                 assert_eq!(b,before);
             }
         }
+        // A grouped CPU publication with padded slots is byte-identical
+        // to the original singleton table, including later reuse.
+        for kind in [0u32,1] {
+            let stride=words(kind).unwrap()*4;
+            for count in [8u32,9,16,24,31,32] {
+                let mut a=vec![0xfeedfaceu32;TABLE as usize/4];
+                let mut b=a.clone();
+                let mut old=unsafe{Table::new(a.as_mut_ptr().cast(),4096,[7,9,0,0])};
+                let mut grouped=unsafe{Table::new(b.as_mut_ptr().cast(),4096,[7,9,0,0])};
+                for table in [&mut old,&mut grouped] { assert_eq!(table.place(9,0,kind),Some(4096)); }
+                for i in 0..count {old.place(7,64+u64::from(i*stride),kind).unwrap();}
+                assert_eq!(grouped.place_run_if(7,64,kind,stride,count,false,||Some(())),Some((4096+u64::from(SLOT),())));
+                assert_eq!(a,b,"same complete GPU job table");
+                for i in 0..count {
+                    let off=64+u64::from(i*stride);
+                    assert_eq!(old.place(7,off,kind),grouped.place(7,off,kind));
+                }
+                assert_eq!(a,b,"same repeat budget and destination");
+            }
+        }
+        println!("DR37_PADDED_TABLE_EXACT cases=12");
         println!("DR33_CLAMP_TABLE_EXACT cases=12");
     }
 }
