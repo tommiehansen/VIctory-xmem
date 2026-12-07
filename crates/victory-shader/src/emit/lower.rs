@@ -13434,7 +13434,8 @@ impl<'a> Lower<'a> {
         // A straight-line guest EXEC guard does not remove host wave lanes.
         // FI=0 DPP16 quad sources must nevertheless respect that mask.
         // Keep pixel helpers, mesh, split waves and unguarded paths unchanged.
-        let source_checked = !fi && quad && !self.x.native.wave64
+        let dpp8 = matches!(dpp, Dpp::Lanes { .. });
+        let source_checked = !fi && (quad || dpp8) && !self.x.native.wave64
             && self.s.threads.is_some() && self.s.mesh.is_none() && !self.s.pixel
             && (guard.is_some() || !self.all_lane_block(self.cur_ir))
             && !inst.name().starts_with("v_cmp_") && !inst.name().starts_with("v_cmpx_");
@@ -13469,7 +13470,7 @@ impl<'a> Lower<'a> {
         }
         let mut enable = None;
         if let Some(inside) = inside {
-            if zero {
+            if zero || (dpp8 && source_checked) {
                 let z = k(self, 0);
                 r = self.s.m.select(c, inside, r, z);
             } else {
