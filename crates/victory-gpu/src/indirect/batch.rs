@@ -285,9 +285,33 @@ impl Table {
     /// No new clamp shader, change to budget order or repeat accounting.
     pub(crate) fn place_run(&mut self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
         let first = self.run_place(id, offset, kind, stride, count)?;
+        let source = self.sources.iter().position(|&s| s == id)? as u32;
+        let offset = u32::try_from(offset).ok()?;
+        let initial = self.times.len() as u32;
+        self.times.reserve(count as usize);
+        self.known.reserve(count as usize);
+        let table = self.at as *mut u32;
+        // Preflight excludes repeated keys, overflow and insufficient space.
+        // Publish the same jobs, but publish the header once for the whole run.
         for i in 0..count {
-            let at = self.place(id, offset + u64::from(i * stride), kind);
-            assert_eq!(at, Some(first + u64::from(i * SLOT)));
+            let index = initial + i;
+            let source_at = offset + i * stride;
+            self.times.push(1);
+            self.known.insert((source, source_at, kind), index);
+            // SAFETY: preflight checked the complete table extent. The list
+            // cannot be submitted until recording and table publication end.
+            unsafe {
+                let to = table.add(4 + 4 * index as usize);
+                to.write_volatile(job(source, kind, 1));
+                to.add(1).write_volatile(source_at);
+                to.add(2).write_volatile(self.base + index * SLOT);
+                to.add(3).write_volatile(0);
+            }
+        }
+        let end = initial + count;
+        unsafe {
+            table.add(1).write_volatile(end.div_ceil(64));
+            table.write_volatile(end);
         }
         Some(first)
     }
