@@ -818,14 +818,13 @@ impl Views {
         let i = match self.index.get(view.as_ref()) {
             Some(&i) => i,
             None => {
-                let view = view.into_owned();
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].0 = view.as_ref().clone();
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view.as_ref().clone(), 1));
                         self.list.len() as u32 - 1
                     }
                 };
@@ -833,8 +832,8 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 #[cfg(windows)]
-                crate::records::entry_made(i, Some(&view));
-                self.index.insert(view, i);
+                crate::records::entry_made(i, Some(view.as_ref()));
+                self.index.insert(view.into_owned(), i);
                 i
             }
         };
@@ -844,8 +843,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: std::borrow::Cow<'_, View>) -> [u32; 2] {
-    match view.as_ref() {
+fn words_for(view: &View) -> Option<[u32; 2]> {
+    match view {
         View::Constant(address, size) => {
             #[cfg(windows)]
             let size = &if *size >= 1 << 14 {
@@ -858,14 +857,14 @@ fn words_for(view: std::borrow::Cow<'_, View>) -> [u32; 2] {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return words;
+                return Some(words);
             }
         }
         View::Placed(unordered, resource, desc) => {
             let (shape, address) = shape_of(*unordered, resource, desc);
             #[cfg(windows)]
             if resource[0] == 1 {
-                if let Some((offset, len)) = crate::descriptor::host::buffer_range(view.as_ref()) {
+                if let Some((offset, len)) = crate::descriptor::host::buffer_range(view) {
                     crate::um::cpu_pointer(
                         address.saturating_add(offset),
                         len,
@@ -891,17 +890,22 @@ fn words_for(view: std::borrow::Cow<'_, View>) -> [u32; 2] {
                 if let Some(shape) = shape {
                     #[cfg(feature = "diagnostics")]
                     NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
+                    return Some(placed_words(shape, address));
                 }
             }
         }
         _ => {}
     }
     // A view written before keeps its entry and generation.
-    if let Some(words) = views_read().entry_of(view.as_ref()) {
-        return words;
-    }
-    views_write().entry(view)
+    views_read().entry_of(view)
+}
+
+fn owned_words_for(view: View) -> [u32; 2] {
+    words_for(&view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Owned(view)))
+}
+
+fn borrowed_words_for(view: &View) -> [u32; 2] {
+    words_for(view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Borrowed(view)))
 }
 
 const SEEN: usize = 512;
@@ -1170,13 +1174,13 @@ fn record(handle: u64, view: View) {
     #[cfg(windows)]
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         #[cfg(not(test))]
-        let [i, generation] = words_for(std::borrow::Cow::Borrowed(&view));
+        let [i, generation] = borrowed_words_for(&view);
         #[cfg(test)]
-        let [i, generation] = words_for(if DR17_EAGER_VIEW.get() {
-            std::borrow::Cow::Owned(view.clone())
+        let [i, generation] = if DR17_EAGER_VIEW.get() {
+            owned_words_for(view.clone())
         } else {
-            std::borrow::Cow::Borrowed(&view)
-        });
+            borrowed_words_for(&view)
+        };
         let mut word = crate::records::describe(&view, i, generation);
         // Words 4 to 7 first: a shader that reads them never meets the new
         // key beside an old record's. A buffer's range
@@ -1198,7 +1202,7 @@ fn record(handle: u64, view: View) {
         mirror(handle);
         return;
     }
-    let [i, generation] = words_for(std::borrow::Cow::Owned(view));
+    let [i, generation] = owned_words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     let words = [VIEW_TAG, i, generation];
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
