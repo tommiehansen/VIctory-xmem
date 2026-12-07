@@ -5682,7 +5682,6 @@ impl State {
     pub(crate) fn execute_indirect_run(
         &mut self, list: &HostList, kind: u32, stride: u32, arguments: u64, count: u32,
     ) -> Option<u32> {
-        use crate::indirect::batch::SLOT;
         if !(8..=32).contains(&count)
             || !matches!((kind, stride), (0, 16) | (1, 20))
             || self.batch.as_ref().is_none_or(|b| b.wrote != 0)
@@ -5722,8 +5721,7 @@ impl State {
         let offset = args.offset(arguments);
         let batch = self.batch.as_ref().filter(|b| b.wrote == 0)?;
         let at = batch.table.run_place(args.source(), offset, kind, stride, count)?;
-        let signature = host_signature(kind, SLOT)?;
-        let original = host_signature(kind, stride)?;
+        let signature = host_signature(kind, stride)?;
         // Prove the same source identity as each original singleton lookup.
         for i in 0..count {
             let address = arguments.checked_add(u64::from(i * stride))?;
@@ -5754,8 +5752,8 @@ impl State {
             for i in 1..count {
                 if self.prepare(list, kind == 1) {
                     unsafe {
-                        list.list.ExecuteIndirect(&original, 1, &bounded,
-                            at + u64::from(i * SLOT), None, 0)
+                        list.list.ExecuteIndirect(&signature, 1, &bounded,
+                            at + u64::from(i * stride), None, 0)
                     };
                     self.drew(list, Some(p));
                     ran += 1;
