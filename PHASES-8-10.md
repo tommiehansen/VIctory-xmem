@@ -22,7 +22,7 @@ Latest directive: production delivery; [DR XLVII checkpoint](DR-XLVII-DEV-CHECKP
 - PR-owned Queued Fence 158314f6d714bf236754f72ec238a7e78018756c CI47826032000 SUCCESS 6 exact, five timing gates passed; full handoff archived, coordinate #755/Lane.
 - PR-owned Lane Direct Head 5a1ee11040bc6d8a377418ff389df459911099f2 CI47823562336 SUCCESS; full handoff archived, coordinate Queued Fence.
 - Depth CI47886330124 full14/16 independent10/16 exact FAIL; borrowed DSV 405b8057 CI47888550849 full11/16 FAIL, independent running. #774 Stencil PR-owned/delivered; do not edit.
-- PSO dependent14/14; CI47886379781 10/14 FAIL writable controls. Sole standalone df6fc52d CI47888598675 pending; [PR coordination](DR-XLIII-PSO-COORDINATION.md).
+- PSO dependent14/14; CI47886379781 10/14 FAIL writable controls. Sole standalone df6fc52d CI47888598675 13/14 FAIL depth_write split +0.058719%; [PR coordination](DR-XLIII-PSO-COORDINATION.md).
 - Occlusion P0 Dev: f23ca053 peak -95.615297%, 6 fallback FAIL. Actual native guest queue/8-case consumer CI47886680399 PASS exact, [PR review](DR-XLVI-OCCLUSION-ACK.md). Latest 1a948e00 CI47889463892 pending; no capture gate. Query 7928a992 CI47885620020 8/8 PASS record -62.386548%, total -38.338776%, [PR handoff](DR-XLVII-QUERY-RESOLVE-HANDOFF.md), frozen.
 - PR-owned #751 CI47809801379, #754 CI47811977559, #755 CI47815673084, #743/#744/#747; details archived. Coordinate host.rs overlap and actual owned-fence fixtures. No FPS inference.
 - Parked: Segmented Cache 674f5c17 CI47813535698, Sharded Interning CI47809710638/47811439846, Borrowed PSO CI47809205446 (regressions archived). #586 Draft/off needs representative corpus. Reopen only materially different mechanism.
