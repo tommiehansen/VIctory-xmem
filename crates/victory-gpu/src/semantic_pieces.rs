@@ -58,6 +58,10 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
 
 
 
+#[cfg(windows)]
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct MapRange{start:usize,end:usize,stamp:u64}
+
 pub(crate) struct Piece {
     pub(crate) version:Version,
     pub(crate) address:u64,
@@ -67,6 +71,8 @@ pub(crate) struct Piece {
     last_fence:AtomicU64,
     write_stamp:AtomicU64,
     pending_writers:AtomicU64,
+    #[cfg(windows)]
+    mapped:std::sync::Mutex<Vec<MapRange>>,
 }
 
 pub(crate) struct PieceWriter{
@@ -197,7 +203,7 @@ impl Book {
             Some((slot,take_units(free,units)?))
         })?;
         let address=self.base+u64::from(slot)*LARGE+u64::from(first)*UNIT+PAD;
-        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0)});
+        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0),#[cfg(windows)] mapped:std::sync::Mutex::new(Vec::new())});
         // Track the exact reservation before publication so a foreign,
         // retired or already released lease can never alter this book.
         let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false,padding_initialized:false});
@@ -323,6 +329,17 @@ pub(crate) mod native {
         buffer:ID3D12Resource,
     }
 
+    // One scoped CPU pointer lease per resource (nested Map shares it).
+    // Store coverage on the retained placement, never a second registry.
+    pub(crate) struct MapLease{piece:Arc<Piece>,range:MapRange}
+    impl Drop for MapLease{
+        fn drop(&mut self){
+            let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            let i=mapped.iter().position(|r|*r==self.range).expect("live native Map scope");
+            mapped.remove(i);
+        }
+    }
+
     impl Binding {
         pub(crate) fn new(piece:&Arc<Piece>,buffer:&ID3D12Resource)->Self {
             Self{piece:piece.clone(),buffer:buffer.clone()}
@@ -336,6 +353,42 @@ pub(crate) mod native {
             self.piece.write_stamp.fetch_add(1,Ordering::AcqRel);
             PieceWriter{piece:self.piece.clone(),pending:std::sync::atomic::AtomicBool::new(true)}
         }
+        pub(crate) fn has_mapped_overlap(&self,start:usize,len:usize)->bool{
+            let Some(end)=start.checked_add(len)else{return true;};
+            self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner())
+                .iter().any(|r|r.start<end && start<r.end)
+        }
+
+        // Called only after validating the live Registry and writer stamp.
+        // Overlapping CPU scopes already own their system bytes. A newly
+        // mapped view may land GPU bytes only in uncovered gaps.
+        // A scope from a different GPU writer stamp cannot be reused.
+        pub(crate) unsafe fn map_scope(&self,start:usize,len:usize,stamp:u64,src:Option<*const u8>)->Option<MapLease>{
+            let end=start.checked_add(len)?;
+            let range=MapRange{start,end,stamp};
+            let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            if mapped.iter().any(|r|r.start<end && start<r.end && r.stamp!=stamp){return None;}
+            mapped.try_reserve(1).ok()?;
+            if let Some(src)=src{
+                let copy=|from:usize,to:usize|{
+                    from==to || unsafe{crate::safecopy::copy_event(from as *mut u8,src.add(from-start),to-from)}
+                };
+                let mut at=start;
+                for r in &*mapped{
+                    if r.end<=at{continue;}
+                    if r.start>=end{break;}
+                    let gap=r.start.max(at);
+                    if !copy(at,gap){return None;}
+                    at=at.max(r.end.min(end));
+                    if at==end{break;}
+                }
+                if !copy(at,end){return None;}
+            }
+            let at=mapped.partition_point(|r|r.start<=start);
+            mapped.insert(at,range);
+            Some(MapLease{piece:self.piece.clone(),range})
+        }
+
         pub(crate) fn read_stamp(&self)->Option<u64>{
             let stamp=self.piece.write_stamp.load(Ordering::Acquire);
             (self.piece.pending_writers.load(Ordering::Acquire)==0 &&
