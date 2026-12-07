@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib
-      - run: cargo check --locked -p victory-gpu
+      - run: cargo check --locked -p victory-shader --all-targets
   host:
     runs-on: windows-latest
     steps:
