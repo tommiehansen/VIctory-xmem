@@ -19,11 +19,12 @@ jobs:
       - name: Exact fixed range baseline native and candidate
         shell: bash
         env:
-          VICTORY_NATIVE_ABI_EXPORT: abi
+          VICTORY_NATIVE_ABI_EXPORT: ${{ github.workspace }}/abi
         run: |
           set -o pipefail
           cargo test --locked -p victory-shader --lib native_wide_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
           test "$(grep -c DR12_ABI_GPU_EXACT abi.log)" = 27
+          test "$(find abi -name '*.dxil' | wc -l)" = 27
       - uses: actions/upload-artifact@v4
         if: always()
         with:
