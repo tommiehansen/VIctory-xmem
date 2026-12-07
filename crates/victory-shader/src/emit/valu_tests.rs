@@ -3317,16 +3317,28 @@ fn dr37_cbv_matched_depth(depth:u32) {
 #[test]
 #[ignore = "closed-list replay isolates Submit from recording/allocation jitter"]
 fn dr38_cbv_closed_replay() {
-    dr43_cbv_replay_control(false);
+    dr44_cbv_replay_control(false,false);
 }
 
 #[test]
 #[ignore = "same DXIL, distinct PSOs and closed lists: submission A/A causal control"]
 fn dr43_cbv_closed_replay_aa(){
-    dr43_cbv_replay_control(true);
+    dr44_cbv_replay_control(true,false);
 }
 
-fn dr43_cbv_replay_control(aa:bool) {
+#[test]
+#[ignore = "reverse actual candidate/baseline PSO creation order; exact A/B replay"]
+fn dr44_cbv_reverse_ab(){
+    dr44_cbv_replay_control(false,true);
+}
+
+#[test]
+#[ignore = "reverse actual candidate/baseline PSO creation order; identical DXIL A/A control"]
+fn dr44_cbv_reverse_aa(){
+    dr44_cbv_replay_control(true,true);
+}
+
+fn dr44_cbv_replay_control(aa:bool,reverse:bool) {
     use super::host::{DR33_BATCH,DR34_PERSISTENT,DR33_SUBMIT_TIMES,DR38_REPLAY_COUNT,DR38_REPLAY_SAMPLES,DR39_REPLAY_CYCLES,DR41_REPLAY_ISOLATED};
     let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
     DR34_PERSISTENT.set(true);
@@ -3342,8 +3354,16 @@ fn dr43_cbv_replay_control(aa:bool) {
         let candidate=dr21_cbv_rows_shader(case);
         if aa {assert_eq!(baseline.dxil,candidate.dxil,"identical bytecode control");}
         else {assert_ne!(baseline.dxil,candidate.dxil);}
-        let (r0,p0)=host.compute_pipeline(&baseline).unwrap();
-        let (r1,p1)=host.compute_pipeline(&candidate).unwrap();
+        let ((r0,p0),(r1,p1))=if reverse{
+            let one=host.compute_pipeline(&candidate).unwrap();
+            let zero=host.compute_pipeline(&baseline).unwrap();
+            (zero,one)
+        }else{
+            (host.compute_pipeline(&baseline).unwrap(),host.compute_pipeline(&candidate).unwrap())
+        };
+        use windows::core::Interface;
+        assert_ne!(p0.as_raw(),p1.as_raw(),"distinct actual PSO objects required for creation-order control");
+        println!("DR44_CBV_PSO_ORDER case={case} aa={aa} reverse={reverse} distinct=true");
         for batch in [19u32,128] {
             DR33_BATCH.set(batch);
             let dispatch=|arm:usize,input:u32|{
@@ -3377,7 +3397,7 @@ fn dr43_cbv_replay_control(aa:bool) {
             for block in 0..4 {
                 for pair in 0..8 {
                     let input=if pair==7{0x0fff_ffff}else{(block*8+pair) as u32%16};
-                    let (a,b)=if (block+pair)%2==0{(dispatch(0,input),dispatch(1,input))}else{let b=dispatch(1,input);(dispatch(0,input),b)};
+                    let (a,b)=if ((block+pair)%2==0)^reverse{(dispatch(0,input),dispatch(1,input))}else{let b=dispatch(1,input);(dispatch(0,input),b)};
                     assert_eq!(a.0,b.0);exact+=u64::from(count)*18;
                     fresh[0].push(a.1);fresh[1].push(b.1);
                     all[0].extend_from_slice(&a.2);all[1].extend_from_slice(&b.2);
@@ -3417,5 +3437,6 @@ fn dr43_cbv_replay_control(aa:bool) {
     println!("DR38_CBV_REPLAY_EXACT words={exact}");
     println!("DR41_CBV_ISOLATED_EXACT additional_words={}",exact*8/18*2);
     if aa {println!("DR43_CBV_AA_EXACT words={}",exact+exact*8/18*2);}
+    if reverse{println!("DR44_CBV_ORDER_EXACT aa={aa} reverse=true words={}",exact+exact*8/18*2);}
     lower::TEST_CBV_ROW_REUSE.set(true);
 }
