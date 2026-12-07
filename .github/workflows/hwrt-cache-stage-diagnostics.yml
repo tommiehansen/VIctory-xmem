@@ -1,0 +1,17 @@
+name: HWRT cold cache stage diagnostics
+on:
+  push:
+    branches:
+      - hwrt/issue-658-cache-stage-diagnostics
+jobs:
+  stages:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib meshlet_cold_cache_stage_diagnostics -- --ignored --test-threads=1 --nocapture
