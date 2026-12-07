@@ -225,8 +225,9 @@ struct UnlockedEvent {
 
 // larp-amd #248 (GPL-3.0-or-later): exact large-range snapshots,
 // 4 KiB comparisons and at most 64 KiB between changed pages.
-// XMEM additionally requires the original global revision to remain
-// unchanged while reading/comparing; any intervening event falls back.
+// XMEM requires unchanged ownership and the same exact cached generation.
+// Disjoint writes may advance the global revision without invalidating
+// a retained cache entry; overlapping writes always retire that entry.
 const DEDUP_MIN:usize=1<<20;
 const DEDUP_MAX:usize=8<<20;
 const DEDUP_ENTRIES:usize=8;
@@ -235,6 +236,7 @@ struct LastSent {
     span:Span,
     bytes:Arc<Vec<u8>>,
     dense:bool,
+    revision:u64,
 }
 
 pub(crate) struct DedupTicket {
@@ -243,6 +245,7 @@ pub(crate) struct DedupTicket {
     epoch:u64,
     last:Option<Arc<Vec<u8>>>,
     prefer_full:bool,
+    cached_revision:Option<u64>,
     scratch:Vec<u8>,
 }
 
@@ -701,8 +704,21 @@ impl Graphics {
         let entry=self.last_sent.iter().find(|entry|entry.span==span);
         let last=entry.map(|entry|entry.bytes.clone());
         let prefer_full=entry.is_some_and(|entry|entry.dense);
-        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,prefer_full,
+        let cached_revision=entry.map(|entry|entry.revision);
+        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,prefer_full,cached_revision,
             scratch:std::mem::take(&mut self.dedup_scratch)})
+    }
+
+    // An existing exact snapshot is also the proof that no overlapping
+    // producer intervened. Every overlapping announcement removes or
+    // advances that entry, including unchanged announcements. First
+    // captures have no such proof and retain the original global check.
+    fn dedup_current(&self,ticket:&DedupTicket)->bool{
+        if self.poisoned || !self.proof.as_ref().is_some_and(|p|p.epoch==ticket.epoch){return false;}
+        if let Some(revision)=ticket.cached_revision{
+            self.last_sent.iter().any(|entry|entry.span==ticket.span && entry.revision==revision &&
+                ticket.last.as_ref().is_some_and(|last|Arc::ptr_eq(last,&entry.bytes)))
+        }else{self.revision==ticket.revision}
     }
 
     // Called with the registry locked: no new ticket can acquire a
@@ -713,17 +729,16 @@ impl Graphics {
     pub(crate) fn dedup_requires_full(&self,capture:&DedupCapture)->bool{
         capture.sparse && !capture.runs.is_empty()
             && capture.ticket.last.as_ref().is_some_and(|last|Arc::strong_count(last)>2)
-            && !self.poisoned && self.revision==capture.ticket.revision
-            && self.proof.as_ref().is_some_and(|proof|proof.epoch==capture.ticket.epoch)
+            && self.dedup_current(&capture.ticket)
     }
 
-    // Commit at the normal announcement boundary only if no intervening
-    // event advanced the registry. Never replace or merge older revisions:
+    // Commit at the normal announcement boundary only if the exact prior
+    // generation remains current. Never replace or merge older revisions:
     // a queued historical consumer still owns its immutable payload.
     pub(crate) fn publish_dedup(&mut self,capture:DedupCapture)->bool{
         let DedupCapture{ticket,bytes,runs,sparse}=capture;
         let Some(proof)=self.proof.as_ref()else{return false;};
-        if self.poisoned || self.revision!=ticket.revision || proof.epoch!=ticket.epoch{return false;}
+        if !self.dedup_current(&ticket){return false;}
         #[cfg(windows)]
         if !self.unlocked.is_empty(){return false;}
         let base=proof.span.start();
@@ -740,6 +755,7 @@ impl Graphics {
             debug_assert!(ticket.last.is_some());
             if let Some(entry)=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span){
                 entry.dense=false;
+                entry.revision=self.revision;
             }
             if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
                 self.dedup_scratch=bytes;
@@ -780,13 +796,13 @@ impl Graphics {
             for &(from,to) in &runs{
                 updated[from..to].copy_from_slice(&bytes[from..to]);
             }
-            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,dense});
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,dense,revision:self.revision});
             if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
                 self.dedup_scratch=bytes;
             }
             return true;
         }
-        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),dense});
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),dense,revision:self.revision});
         // Earlier captures own only their exact changed bytes, never this
         // cache allocation. A competing ticket may still own the old
         // snapshot; in that case do not reuse it.
@@ -1180,6 +1196,47 @@ mod tests {
         let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(next.runs.is_empty());
         assert!(g.publish_dedup(next));
+    }
+
+    #[test]
+    fn disjoint_dedup_tickets_preserve_event_order_and_reject_overlap(){
+        let n=DEDUP_MIN;
+        let a=s(100,n);
+        let b=s(100+n,n);
+        let mut g=Graphics::default();g.reserve(s(100,2*n));g.cards_own(&[]);
+        let proof=g.begin(s(100,2*n),false,false,|_,out|{out.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let mut left=vec![7u8;n];
+        let mut right=vec![8u8;n];
+        for (span,live) in [(a,&left),(b,&right)]{
+            let capture=g.dedup_ticket(span).unwrap().capture(|_,out|{out.copy_from_slice(live);true}).unwrap();
+            assert!(g.publish_dedup(capture));
+        }
+        g.take(&proof).unwrap();
+        left[4097]=9;right[8193]=10;
+        let first=g.dedup_ticket(a).unwrap().capture(|_,out|{out.copy_from_slice(&left);true}).unwrap();
+        let second=g.dedup_ticket(b).unwrap().capture(|_,out|{out.copy_from_slice(&right);true}).unwrap();
+        assert!(g.publish_dedup(first));
+        let cut=Boundary::at(g.revision());
+        assert!(g.publish_dedup(second));
+        let x=g.take_at(&proof,Some(cut)).unwrap();
+        assert_eq!(x.writes.len(),1);
+        assert_eq!(x.writes[0].offset,4096);
+        assert_eq!(x.writes[0].cpu_bytes().unwrap(),&left[4096..8192]);
+        let x=g.take(&proof).unwrap();
+        assert_eq!(x.writes.len(),1);
+        assert_eq!(x.writes[0].offset,n+8192);
+        assert_eq!(x.writes[0].cpu_bytes().unwrap(),&right[8192..12288]);
+        let stale=g.dedup_ticket(a).unwrap().capture(|_,out|{out.copy_from_slice(&left);true}).unwrap();
+        let same=g.dedup_ticket(a).unwrap().capture(|_,out|{out.copy_from_slice(&left);true}).unwrap();
+        assert!(g.publish_dedup(same));
+        assert!(!g.publish_dedup(stale));
+        let stale=g.dedup_ticket(b).unwrap().capture(|_,out|{out.copy_from_slice(&right);true}).unwrap();
+        assert!(g.announced(s(100+n,1),|_,out|{out.fill(11);true}));
+        assert!(!g.publish_dedup(stale));
+        let stale=g.dedup_ticket(a).unwrap().capture(|_,out|{out.copy_from_slice(&left);true}).unwrap();
+        g.cards_own(&[(100,104)]);
+        assert!(!g.publish_dedup(stale));
     }
 
     #[test]
