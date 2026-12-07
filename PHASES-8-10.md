@@ -20,11 +20,11 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev critical native occlusion implementation and CI qualification; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
 ## Dev — DR L
-- [Permanent checkpoint](DR-L-DEV-CHECKPOINT.md): Occlusion 55%, Depth 20%, PSO 20%, #709 5%.
-- Native replay 82bd4376 latest: corrected test helper 7bc80110, reusable texture backs d358ee5a, one-lock sync publication. CI47902732311/47903697832/47903874487 FAIL old test scope (fixed); latest awaiting visibility. [PR coordination](DR-L-REPLAY-PR-COORDINATION.md), ACK pending. Singleton and six historical fused gates not qualified; arena/callback exclusions remain.
-- Depth 795e175f/head1415b34f: CI47903324641/47904015277 running. Five timing gates unresolved.
-- PSO 5897ee3e/head048942d5: CI47903276910/47903780655 running. Two timing gates unresolved; 131072 exact legal states retained.
-- #774/#779 frozen. #709 no new actionable evidence. No Ready/production handoff. Prior [XLVIII](DR-XLVIII-DEV-CHECKPOINT.md) and [XLVII](DR-XLVII-DEV-CHECKPOINT.md) preserve previous obligations and PR-owned pins.
+- [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 55%, Depth 20%, PSO 20%, #709 5%.
+- Native 7bc80110 CI47904350134 7/7 exact on/off actual 0/1/0/1 replay+duplicate; d358ee5a CI47904480415 8/8 exact on/off texture replay, timing FAIL off6/8 on7/8. PR ACK scoped. 82bd4376 CI47905170927 running; a3b35caf pool CI47905252219 running; 993af8a7 split/owner CI47906152019 running; latest 5cfc39e0 singleton CI47906644013 queued. Six fused gates and arena/callback exclusions open.
+- Depth 795e175f CI47903324641 full13/16 independent13/16 FAIL; 1415b34f CI47904015277 full14/16 independent13/16 FAIL. DSV lifetime and 131072 legal states exact.
+- PSO 5897ee3e CI47903276910 11/14 FAIL; 048942d5 CI47903780655 13/14 FAIL split +0.160965%, 131072 exact.
+- #774/#779 frozen. #709 no new actionable evidence. No Ready/production handoff. Prior checkpoints preserve obligations and PR-owned pins.
 
 ## DR external routing
 - Dev P0 #271 [BO histories](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452755858) freed 16/32KiB 2.777/3.758s before SQC fault, no live mapping; [HWRT-off faults](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452658730). #281 [7900XTX](https://github.com/lobomfz/VIctory-xmem/issues/281#issuecomment-7471961622) SQC permission fault, no coredump. Investigate allocator/list reset, submission retirement, fences, retained GPU VA/upload lifetime; no assumption same cause. 8s list parking did not prevent fault.
