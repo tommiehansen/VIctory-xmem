@@ -200,6 +200,20 @@ impl SnapshotBytes {
         self.len=len;
     }
 
+    // A cold full capture overwrites every logical byte. Do not zero
+    // newly reserved storage before that copy. Partial failure leaves
+    // no initialized logical prefix available to callers.
+    // SAFETY: a true result from write must initialize all len bytes.
+    #[cfg(any(windows,test))]
+    unsafe fn overwrite_exact(&mut self,len:usize,write:impl FnOnce(*mut u8,usize)->bool)->bool{
+        if self.try_reserve_exact(len.saturating_sub(self.len)).is_err(){return false;}
+        self.len=0;
+        self.storage_len(len);
+        if !write(self.lines.as_mut_ptr().cast(),len){return false;}
+        self.len=len;
+        true
+    }
+
     fn clear(&mut self){self.lines.clear();self.len=0;}
 
     fn extend_from_slice(&mut self,bytes:&[u8]){
@@ -465,6 +479,17 @@ impl DedupTicket {
             // kernel/direct fallback, never publish a partial compact delta.
         }
         let mut bytes=std::mem::take(&mut self.scratch);
+        #[cfg(windows)]
+        if _native && self.last.is_none() && bytes.len()<self.span.len() && crate::safecopy::on(){
+            let len=self.span.len();
+            let src=self.span.start() as *const u8;
+            // SAFETY: copy_event initializes exactly len bytes on success.
+            // A fault leaves the scratch logically empty; the ordinary
+            // initialized exact-copy fallback below overwrites it.
+            if unsafe{bytes.overwrite_exact(len,|dst,n|crate::safecopy::copy_event(dst,src,n))}{
+                return Some(DedupCapture{ticket:self,bytes,runs:vec![(0,len)],sparse:false,compact:false});
+            }
+        }
         bytes.try_reserve_exact(self.span.len().saturating_sub(bytes.len())).ok()?;
         bytes.resize(self.span.len(),0);
         #[cfg(windows)]
@@ -1692,6 +1717,47 @@ mod tests {
         assert_eq!(g.pending_bytes,0);
         assert_eq!(delta.writes[0].len(),n/2);
         assert_eq!(delta.writes[0].cpu_bytes().unwrap(),&live[..n/2]);
+        assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live.as_slice());
+    }
+
+    #[test]
+    fn snapshot_full_overwrite_never_publishes_partial_bytes(){
+        let mut bytes=SnapshotBytes::new();
+        for n in [1usize,63,64,65,4095,4096,4097,65536,17,8193]{
+            let expected:Vec<u8>=(0..n).map(|i|(i%251) as u8).collect();
+            // SAFETY: the successful writer initializes every byte.
+            assert!(unsafe{bytes.overwrite_exact(n,|dst,len|{
+                std::ptr::copy_nonoverlapping(expected.as_ptr(),dst,len);
+                true
+            })});
+            assert_eq!(bytes.as_slice(),expected.as_slice());
+            assert_eq!(bytes.as_ptr() as usize%64,0);
+            let cap=bytes.capacity();
+            // A fault can leave any prefix changed, but never publish it.
+            assert!(!unsafe{bytes.overwrite_exact(n,|dst,len|{
+                dst.write_bytes(0xaa,len/2);
+                false
+            })});
+            assert!(bytes.is_empty());
+            assert_eq!(bytes.capacity(),cap);
+            bytes.resize(n,0);
+            assert!(bytes.iter().all(|&b|b==0));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_first_dedup_capture_overwrites_cold_snapshot(){
+        if !crate::safecopy::on(){return;}
+        let live:Vec<u8>=(0..DEDUP_MIN+65).map(|i|(i%251) as u8).collect();
+        let span=s(live.as_ptr() as usize,live.len());
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        g.take(&proof).unwrap();
+        let captured=g.dedup_ticket(span).unwrap().capture_native(|_,_|panic!("exact direct capture must not need fallback")).unwrap();
+        assert_eq!(captured.bytes.as_slice(),live.as_slice());
+        assert_eq!(captured.runs,[(0,live.len())]);
+        assert!(g.publish_dedup(captured));
         assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live.as_slice());
     }
 
