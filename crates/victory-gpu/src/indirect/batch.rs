@@ -237,6 +237,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
+    // A native run packs its records inside the reserved SLOT span.
+    packed_runs: bool,
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
 }
@@ -264,7 +266,7 @@ impl Table {
     }
 
     /// Preflight a run without touching the table or its budget. Only new,
-    /// consecutive slots can be executed as one stride-SLOT signature.
+    /// consecutive reserved slots can be packed for one tight-stride signature.
     pub(crate) fn run_place(&self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
         if !(8..=32).contains(&count) || kind > 1 || stride != words(kind)? * 4
             || self.times.len() + count as usize > JOBS as usize {
@@ -281,8 +283,8 @@ impl Table {
         Some(u64::from(self.base + self.times.len() as u32 * SLOT))
     }
 
-    /// Append exactly the jobs the original singleton calls would append.
-    /// No new clamp shader, change to budget order or repeat accounting.
+    /// Append the original jobs with tightly packed destination offsets.
+    /// Reserved SLOT capacity, job order, budget and repeat accounting remain.
     pub(crate) fn place_run(&mut self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
         let first = self.run_place(id, offset, kind, stride, count)?;
         let source = self.sources.iter().position(|&s| s == id)? as u32;
@@ -304,10 +306,11 @@ impl Table {
                 let to = table.add(4 + 4 * index as usize);
                 to.write_volatile(job(source, kind, 1));
                 to.add(1).write_volatile(source_at);
-                to.add(2).write_volatile(self.base + index * SLOT);
+                to.add(2).write_volatile(self.base + initial * SLOT + i * stride);
                 to.add(3).write_volatile(0);
             }
         }
+        self.packed_runs = true;
         let end = initial + count;
         unsafe {
             table.add(1).write_volatile(end.div_ceil(64));
@@ -342,6 +345,10 @@ impl Table {
             #[cfg(feature = "diagnostics")]
             {
                 self.meshes += u32::from(kind == 10);
+            }
+            // A repeated singleton must read the packed record's real offset.
+            if self.packed_runs {
+                return Some(u64::from(unsafe { table.add(4 + 4*i as usize + 2).read_volatile() }));
             }
             return Some(place(i));
         }
@@ -520,7 +527,16 @@ mod dr33_tests {
                     assert_eq!(original.place(7, 64+u64::from(i*stride), kind), Some(4096+u64::from((i+1)*SLOT)));
                 }
                 assert_eq!(run.place_run(7,64,kind,stride,count),Some(4096+u64::from(SLOT)));
-                assert_eq!(a,b,"same clamp jobs, budget order and counters");
+                let mut normalized = b.clone();
+                for i in 0..count {
+                    let index = i+1;
+                    assert_eq!(b[(4+index*4+2) as usize],4096+SLOT+i*stride);
+                    normalized[(4+index*4+2) as usize]=4096+index*SLOT;
+                }
+                assert_eq!(a,normalized,"same jobs, budget order and counters after offset normalization");
+                assert_eq!(run.place(7,64+u64::from((count-1)*stride),kind),
+                    Some(4096+u64::from(SLOT+(count-1)*stride)),"later singleton reads packed job");
+
                 // Duplicate keys, partial fit and bad ranges must be rejected transactionally.
                 let before=b.clone();
                 for (id,off,k,s,n) in [
