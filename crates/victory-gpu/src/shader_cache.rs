@@ -242,16 +242,9 @@ fn shader_key_prefix(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
     key
 }
 
-// Small inputs hash faster as one contiguous slice. Keep them on the
-// stack rather than allocating a Vec or making two hasher updates.
-const INLINE_CONTAINER: usize = 256;
-
-fn inline_input<'a>(scratch: &'a mut [u8; 32 + INLINE_CONTAINER], prefix: &[u8; 32], container: &[u8]) -> Option<&'a [u8]> {
-    if container.len() > INLINE_CONTAINER { return None; }
-    scratch[..32].copy_from_slice(prefix);
-    scratch[32..32+container.len()].copy_from_slice(container);
-    Some(&scratch[..32+container.len()])
-}
+// Only admit large containers, where complete cache elapsed improved.
+// Small inputs retain the original contiguous implementation.
+const SEGMENTED_MIN: usize = 64 * 1024;
 
 pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
     let Some(cache) = CACHE.get() else {
@@ -263,9 +256,8 @@ pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
         ran: AtomicBool::new(false),
     };
     let prefix = shader_key_prefix(build, container);
-    let mut scratch = [0; 32 + INLINE_CONTAINER];
-    let hash = if let Some(input) = inline_input(&mut scratch, &prefix, container) {
-        victory_pipeline::CacheKey::new(&key, input)
+    let hash = if container.len() < SEGMENTED_MIN {
+        victory_pipeline::CacheKey::new(&key, &[prefix.as_slice(), container].concat())
     } else {
         victory_pipeline::CacheKey::new_parts(&key, &[&prefix, container])
     };
@@ -309,7 +301,11 @@ fn cached_by(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    cached_by_mode::<false>(cache, build, source, container, translate)
+    if container.len() < SEGMENTED_MIN {
+        cached_by_mode::<true>(cache, build, source, container, translate)
+    } else {
+        cached_by_mode::<false>(cache, build, source, container, translate)
+    }
 }
 
 fn cached_by_mode<const LEGACY: bool>(
@@ -322,8 +318,7 @@ fn cached_by_mode<const LEGACY: bool>(
     let prefix = shader_key_prefix(build, container);
     let parts: [&[u8]; 2] = [&prefix, container];
     let owned = if LEGACY { Some(parts.concat()) } else { None };
-    let mut scratch = [0; 32 + INLINE_CONTAINER];
-    let input = if LEGACY { owned.as_deref() } else { inline_input(&mut scratch, &prefix, container) };
+    let input = owned.as_deref();
     let converter = Translate {
         translate,
         source,
@@ -611,7 +606,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let mut failures = Vec::new();
-        for size in [64usize,256,257,4096,65536,1048576] {
+        for size in [64usize,256,4096,65535,65536,1048576] {
             let container: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let runs = AtomicU64::new(0);
             let translate = |input: &[u8]| {
@@ -622,7 +617,7 @@ mod tests {
             let run = |legacy| if legacy {
                 cached_by_mode::<true>(&cache,&build,SOURCE,&container,translate)
             } else {
-                cached_by_mode::<false>(&cache,&build,SOURCE,&container,translate)
+                cached_by(&cache,&build,SOURCE,&container,translate)
             };
             // Both paths share the same exact file; candidate converts
             // directly from the original borrowed shader bytes.
