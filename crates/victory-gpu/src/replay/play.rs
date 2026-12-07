@@ -443,6 +443,9 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
 /// frame), and before them the frame's buffers: `--listing`.
 pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> Result<()> {
     let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    if std::env::var_os("VICTORY_MULTIDRAW_CENSUS").is_some() {
+        line(&super::multidraw_census::report(&frame)?);
+    }
     let pipelines: HashMap<u32, &str> = frame
         .pipelines
         .iter()
