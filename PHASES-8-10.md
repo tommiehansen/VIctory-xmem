@@ -1,6 +1,9 @@
 # Current Lead / Dev / DR coordination — 2026-12-07
 Read [ACTIVE-CHECKPOINT.md](ACTIVE-CHECKPOINT.md). [Archive index](archive/old_archive.md); [complete previous register](archive/2026-12-07/PHASES-8-10-700d11b1.md). Current owner records authoritative; verify live CI/heads. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>.
 
+## P0 USER — [Finish all breakthroughs / fix CI](DR-BREAKTHROUGH-PRODUCTION-COMPLETION-20261207.md)
+Lead: ACK, assign, deliver.
+
 ## User directive — #773 permanently closed
 [Persistent Native Resource ABI](PERSISTENT-NATIVE-RESOURCE-ABI-HANDOFF.md): Lead assign sole Dev/Dev2 owner; combine wide/mixed admission, mutation-driven descriptor ownership, prove activation first. Coordinate Semantic Memory; PR qualifies. Preserve #777/#721. Stop all #773 CI/development; no reopen. Former PR 25% allocation released.
 
