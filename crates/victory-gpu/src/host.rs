@@ -4924,6 +4924,11 @@ impl Host {
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
         let mut piece_uses=false;
+        // The submission lock and the preceding synchronous settle exclude
+        // earlier flights. Closed native-only recordings skip deferred CPU
+        // preparation; their empty write/landing proof cannot gain work here.
+        let mut native_no_placed=skip_empty_prep && !late;
+        let mut native_no_landing=native_no_placed;
         for list in runs {
             let uploads=if skip_empty_prep {
                 // No CPU steps or audit reads. Avoid empty instrumentation,
@@ -4940,6 +4945,14 @@ impl Host {
             // placed-view copies. The next list's prelude can see them.
             {
                 let deferred = list.deferred();
+                if native_no_placed{
+                    native_no_placed=deferred.placed_writes.is_empty() && deferred.page_writes.is_empty();
+                }
+                if native_no_landing{
+                    native_no_landing=deferred.writes.is_empty() && deferred.backs.is_empty()
+                        && deferred.after_gpu.is_empty() && deferred.texture_backs.is_empty()
+                        && deferred.native_cpu_copies.is_empty();
+                }
                 if let Some(reader)=&deferred.piece_directory_reader {
                     piece_uses=true;
                     let required=(*submitted).checked_add(1).unwrap_or_else(||fail(format_args!("piece directory fence exhausted")));
@@ -5045,7 +5058,11 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
-        let mut texture_back_ranges = placed_sent(this_submission, runs);
+        let mut texture_back_ranges = if native_no_placed {
+            Vec::new()
+        }else{
+            placed_sent(this_submission, runs)
+        };
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -5174,7 +5191,9 @@ impl Host {
             fail(format_args!("semantic synchronous submission fence did not complete"));
         }
         preludes_sent(pooled,*submitted,completed);
-        placed_landed(this_submission);
+        if !native_no_placed {
+            placed_landed(this_submission);
+        }
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
             crate::framegen::landed(this_submission, std::time::Instant::now());
@@ -5233,17 +5252,19 @@ impl Host {
         // written when it is done. The wait for such a one is only for
         // order and for what the card still holds.
         #[cfg(feature = "diagnostics")]
-        if runs.iter().all(|l| l.deferred().writes.is_empty()) {
+        if native_no_landing || runs.iter().all(|l| l.deferred().writes.is_empty()) {
             use crate::copystat::{C, add};
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        for list in runs {
-            // Read backs first: a value written at the bottom of the pipe
-            // may be what tells the title that they are there.
-            read_backs(list);
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
+        if !native_no_landing {
+            for list in runs {
+                // Read backs first: a value written at the bottom of the pipe
+                // may be what tells the title that they are there.
+                read_backs(list);
+                for &(at, what, bytes) in &list.deferred().writes {
+                    what.write(at as *mut u8, bytes);
+                }
             }
         }
         self.log_messages();

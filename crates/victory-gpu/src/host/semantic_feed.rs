@@ -297,6 +297,28 @@ fn dr15_graphics_replica_warp_exact() {
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
     }
+    // A native-only recording can still have CPU completion obligations.
+    // The empty landing shortcut must not discard callbacks, actual readback
+    // or bottom-of-pipe values, even when there are no deferred CPU steps.
+    let landing=host.new_list().expect("native completion list");
+    let callbacks=Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let observed=callbacks.clone();
+    let mut result=[0u8;16];
+    let mut written=0u64;
+    landing.mark_semantic_use();
+    landing.keep(&bound.buffer);
+    landing.keep(&back);
+    unsafe{landing.list.CopyBufferRegion(&back,0,&bound.buffer,0,N as u64);}
+    landing.after_gpu(move||{observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed);});
+    landing.defer_read_back(back.clone(),result.as_mut_ptr(),[16,1,16]);
+    landing.defer_write((&mut written as *mut u64).cast(),crate::queue::Written::Value(0x1234),8);
+    landing.close();
+    assert!(landing.deferred().copies.is_empty());
+    host.execute(&[&landing]);
+    assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed),1);
+    assert_eq!(result.as_slice(),&expected[..16]);
+    assert_eq!(written,0x1234);
+    println!("DR15_NATIVE_COMPLETION_EXACT callback=1 readback=16 write=8");
     // Independent check must find the late write; it may never repair it.
     assert!(!events::check_graphics(span));
     assert!(!events::graphics_current(&replica.proof));
