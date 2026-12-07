@@ -121,3 +121,62 @@ pub(crate) unsafe fn record(
 	}
 	route
 }
+
+
+// A full-group, fixed-period kernel. Match every instruction and the
+// complete resource layout, not merely a hash or a store/load count.
+pub(crate) const PERIOD: u32 = 1024;
+const WORDS: [u32; 14] = [
+	0x8F08_8806, // s_lshl_b32 s8, s6 (group x), 8
+	0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+	0x4A04_0408, // v_add_nc_u32 v2, s8, v2
+	0x3606_04FF, 4095, // v_and_b32 v3, 4095, v2
+	0xDC30_8000, 0x0100_0003, // global_load_dword v1, v3, s[0:1]
+	0xBE86_03FF, 0x0010_0000, // s_mov_b32 s6, byte bound
+	0xBE87_03FF, 0x3101_6FAC, // s_mov_b32 s7, raw descriptor flags
+	0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+	0xE070_1000, 0x8001_0102, // buffer_store_dword v1, v2, s[4:7], 0 offen
+];
+pub(crate) fn matches(programs: &[victory_shader::NativeProgram]) -> bool {
+	use victory_shader::{HwStage, RootParam, RootType, UsedResource, ResourceType};
+	use victory_shader::native::StageIo;
+	let [p] = programs else { return false; };
+	let StageIo::Cs(cs) = &p.io else { return false; };
+	let root = |slot,user_data| RootParam {root:RootType::Descriptor,table_offset_dwords:0,
+		sgprs:2,base_register:0,user_data,slot};
+	let used = |kind,slot,user_data| UsedResource {kind,root:RootType::Descriptor,
+		table_offset_dwords:0,lower_bound:0,stride:1,dwords:4,user_data,slot};
+	p.stage == HwStage::Cs && !p.wave64 && p.vgprs == 4
+		&& cs.rsrc2 == (6 << 1 | 1 << 7) && cs.threads == [64,1,1]
+		&& p.layout.as_slice() == [root(0,0),root(1,4)]
+		&& p.used.as_slice() == [used(ResourceType::Srv,0,0),used(ResourceType::Uav,1,4)]
+		&& p.code.len() == (WORDS.len()+1)*4
+		&& p.code.chunks_exact(4).zip(WORDS.into_iter().chain([0xBF81_0000]))
+			.all(|(b,w)| b == w.to_le_bytes())
+}
+
+#[cfg(test)]
+#[test]
+fn dr34_replication_identity() {
+	use victory_shader::{NativeProgram,HwStage,RootParam,RootType,UsedResource,ResourceType};
+	use victory_shader::native::{StageIo,ComputeIo};
+	let root = |slot,user_data| RootParam {root:RootType::Descriptor,table_offset_dwords:0,
+		sgprs:2,base_register:0,user_data,slot};
+	let used = |kind,slot,user_data| UsedResource {kind,root:RootType::Descriptor,
+		table_offset_dwords:0,lower_bound:0,stride:1,dwords:4,user_data,slot};
+	let p=NativeProgram {stage:HwStage::Cs,wave64:false,vgprs:4,
+		layout:vec![root(0,0),root(1,4)],used:vec![used(ResourceType::Srv,0,0),used(ResourceType::Uav,1,4)],
+		io:StageIo::Cs(ComputeIo{rsrc2:6<<1|1<<7,threads:[64,1,1]}),
+		code:WORDS.into_iter().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect()};
+	assert!(matches(std::slice::from_ref(&p)));
+	let decoded=victory_shader::gfx10::decode(&p.code).unwrap();
+	assert_eq!(decoded.iter().map(|i|i.name().unwrap()).collect::<Vec<_>>(),
+		["s_lshl_b32","v_lshlrev_b32","v_add_nc_u32","v_and_b32","global_load_dword",
+		 "s_mov_b32","s_mov_b32","s_waitcnt","buffer_store_dword","s_endpgm"]);
+	for i in 0..p.code.len() {
+		let mut altered=p.clone(); altered.code[i]^=1; assert!(!matches(&[altered]));
+	}
+	let mut altered=p.clone(); altered.used[1].slot=2; assert!(!matches(&[altered]));
+	assert!(!matches(&[p.clone(),p]));
+	println!("DR34_REPL_IDENTITY_EXACT");
+}
