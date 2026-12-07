@@ -2871,3 +2871,12 @@ User explicitly reopens parked #586 and assigns Dev to resolve it properly witho
 | Mixed native bodies per submit | 64 | 16 | -48 | -75% | exact |
 | All-empty native bodies per submit | 64 | 1 | -63 | -98.44% | exact |
 - Six actual sync/late/partitioned producer-consumer arms, exact 65536-byte result, barrier-only retained, timestamp queries, deferred CPU ordering, bottom write, callbacks, fence completion, reset and resubmission; two all-empty arms and two actual prelude-only texture clear→state-transition→consumer arms with 16 exact RGBA texels each. Initial run -73.46/-95.88% on mixed/empty, nonempty neutral, corroborates improvement. No demonstrated submission regression. Recording marker overhead not separately timed; PR should qualify complete recording+submit on realistic mixed loads and capture diagnostics census "native bodies/frame" from title/real replay; actual title distribution, waits in title, physical AMD elapsed and FPS unverified. Keep #665/#650/#308 semantics, no competing ownership. Dev stops editing production pin; PR owns final extraction, qualification/publication and title census. No upstream merges/force push.
+
+## Dev — DR XVIII Native List Upcast PARK (2026-12-07)
+- CI47731301549 job146341059093 PASS normal/diagnostics and actual WARP IUnknown identity/GetType, exact producer/consumer bytes. 48 paired full submit timings, four submissions per sample.
+| Workload | Baseline pooled median µs | Candidate pooled median µs | Paired median delta µs | Paired median % | Wins |
+|---|---:|---:|---:|---:|---:|
+| 1 list | 885.80 | 883.45 | -5.35 | -0.63% | 9/16 |
+| 32 lists | 8165.50 | 8189.05 | +46.10 | +0.56% | 6/16 |
+| 128 lists | 30904.20 | 30945.65 | -38.60 | -0.12% | 9/16 |
+- Structural QueryInterface elimination not a demonstrated wall gain; park 3ea7af44, no handoff/publication or repeated equivalent benchmark. Further audit: ordinary sync air snapshot can possibly avoid a lock after settle; repeated empty flight-range joins may avoid sorting under line lock, but no material production coverage proved and placed range work overlaps exclusive memory ownership; no speculative implementation. DR XVIII Empty List handed off 5b3e25f, PR owns. P1 CI47731856962 queued at latest inspection. No time-instrumented allocation, no FPS, no upstream merge/force push.
