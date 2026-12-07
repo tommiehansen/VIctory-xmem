@@ -410,6 +410,126 @@ fn dr15_same_resource_concurrent_remap_warp_exact(){
     println!("DR15_SAME_RESOURCE_REMAP_EXACT frames=32 bytes={N}");
 }
 
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="explicit WARP adapter; separate process"]
+fn dr18_unlocked_capture_warp_exact(){
+    use super::*;
+    use crate::semantic_observer as events;
+    use crate::semantic_heap::{Boundary,UNLOCKED_WAIT_STARTED};
+    use std::sync::{Barrier,mpsc};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration,Instant};
+    use windows_sys::Win32::System::Memory::*;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    const PAGE:usize=64<<10;
+    const N:usize=4*PAGE;
+    let host=super::host().expect("WARP");
+    let base=unsafe{VirtualAlloc(std::ptr::null(),N,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    unsafe{std::ptr::write_bytes(base as *mut u8,0x31,N);}
+    events::hooked();events::graphics_hooked();
+    events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
+    let replica=unsafe{admit(Span::new(base,N).unwrap(),host.uav_buffer(N as u64).unwrap(),false,false)}.unwrap();
+
+    let read=|boundary:Boundary,list:&super::HostList,back:&ID3D12Resource|{
+        replica.shadow.refresh(list,base as u64,N as u64);
+        list.keep(back);
+        unsafe{list.list.CopyBufferRegion(back,0,&replica.shadow.buffer,0,N as u64);}
+        list.close();
+        events::with_submission_boundary(boundary,||host.execute(&[list]));
+        let mut p=std::ptr::null_mut();
+        let data=unsafe{
+            back.Map(0,None,Some(&mut p)).unwrap();
+            assert!(!p.is_null());
+            let data=std::slice::from_raw_parts(p.cast::<u8>(),N).to_vec();
+            back.Unmap(0,None);data
+        };
+        list.reset();data
+    };
+    let list=host.new_list().unwrap();
+    let back=host.read_back_buffer(N as u64).unwrap();
+    assert!(read(events::submission_boundary(),&list,&back).iter().all(|&b|b==0x31));
+    unsafe{std::ptr::write_bytes(base as *mut u8,0x71,PAGE);}
+    let first=events::test_reserve_graphics(base,PAGE).expect("first unlocked reservation");
+    let cut=events::submission_boundary();
+    unsafe{std::ptr::write_bytes((base+2*PAGE) as *mut u8,0x93,PAGE);}
+    let later=events::test_reserve_graphics(base+2*PAGE,PAGE).expect("disjoint reservation");
+    let before=UNLOCKED_WAIT_STARTED.load(Ordering::Acquire);
+    let early=std::thread::scope(|s|{
+        let (done_tx,done_rx)=mpsc::channel();
+        let read=&read;
+        let worker=s.spawn(move||{
+            let list=host.new_list().unwrap();
+            let back=host.read_back_buffer(N as u64).unwrap();
+            let bytes=read(cut,&list,&back);
+            let _=done_tx.send(());
+            bytes
+        });
+        let until=Instant::now()+Duration::from_secs(10);
+        while UNLOCKED_WAIT_STARTED.load(Ordering::Acquire)==before && Instant::now()<until{
+            std::thread::yield_now();
+        }
+        let waited=UNLOCKED_WAIT_STARTED.load(Ordering::Acquire)>before;
+        let first_ok=first.finish();
+        // An older boundary must not wait for an unfinished later event.
+        let early_done=done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        let later_ok=later.finish();
+        let bytes=worker.join().unwrap();
+        assert!(waited && first_ok && early_done && later_ok);
+        bytes
+    });
+    assert!(early[..PAGE].iter().all(|&b|b==0x71));
+    assert!(early[PAGE..].iter().all(|&b|b==0x31));
+    let bytes=read(events::submission_boundary(),&list,&back);
+    assert!(bytes[..PAGE].iter().all(|&b|b==0x71));
+    assert!(bytes[PAGE..2*PAGE].iter().all(|&b|b==0x31));
+    assert!(bytes[2*PAGE..3*PAGE].iter().all(|&b|b==0x93));
+    assert!(bytes[3*PAGE..].iter().all(|&b|b==0x31));
+
+    // Same replica, real event capture and complete consumer. Four
+    // persistent producers per block write disjoint exact 64 KiB spans.
+    const FRAMES:usize=12;
+    for (block,unlocked) in [false,true,true,false,true,false,false,true].into_iter().enumerate(){
+        let start=Barrier::new(5);let end=Barrier::new(5);
+        let mut announce=0u128;let mut wall=0u128;
+        std::thread::scope(|s|{
+            for thread in 0..4usize{
+                let start=&start;let end=&end;
+                s.spawn(move||{
+                    for frame in 0..FRAMES{
+                        start.wait();
+                        let value=(block*FRAMES+frame+thread+1) as u8;
+                        let at=base+thread*PAGE;
+                        unsafe{std::ptr::write_bytes(at as *mut u8,value,PAGE);}
+                        if unlocked{events::graphics_written(at,PAGE,0);}
+                        else{events::test_graphics_written_serial(at,PAGE);}
+                        end.wait();
+                    }
+                });
+            }
+            for frame in 0..FRAMES{
+                let began=Instant::now();
+                start.wait();end.wait();
+                announce+=began.elapsed().as_nanos();
+                let bytes=read(events::submission_boundary(),&list,&back);
+                wall+=began.elapsed().as_nanos();
+                for thread in 0..4usize{
+                    let value=(block*FRAMES+frame+thread+1) as u8;
+                    assert!(bytes[thread*PAGE..(thread+1)*PAGE].iter().all(|&b|b==value));
+                }
+            }
+        });
+        println!("DR18_UNLOCKED_AB mode={} block={block} frames={FRAMES} announce_ns={announce} wall_ns={wall}",
+            if unlocked{"unlocked"}else{"locked"});
+    }
+    let abandoned=events::test_reserve_graphics(base,PAGE).expect("abandon negative control");
+    drop(abandoned);
+    assert!(events::take_graphics(&replica.proof).is_err());
+    assert!(!events::graphics_current(&replica.proof));
+    println!("DR18_UNLOCKED_CAPTURE_EXACT frames=96 bytes={N} producers=4");
+}
+
 /// Paired native replay. Separate processes run the baseline and candidate
 /// because the title's semantic admission is deliberately process-lifetime.
 /// Both execute actual HostList::refresh/Host::execute/CardPlan and a GPU
