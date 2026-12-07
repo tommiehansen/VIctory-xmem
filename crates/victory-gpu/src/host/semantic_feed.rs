@@ -866,6 +866,8 @@ fn dr15_submission_replay_exact() {
             "native-only submission must not execute empty CPU deferred preparation");
         assert_eq!(super::DR15_BLOCKING_WAITS.swap(0,Ordering::Relaxed),u64::from(semantic && blocking),
             "native synchronous submissions must exercise the blocking D3D12 fence");
+        assert_eq!(super::DR15_EARLY_EVENTS.swap(0,Ordering::Relaxed),u64::from(semantic && !blocking),
+            "native synchronous explicit waits must register exactly one early completion event");
         assert_eq!(super::DR15_SHARED_CLOCK.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only synchronous consumers must reuse their real completion fence for the clock");
         if semantic {
