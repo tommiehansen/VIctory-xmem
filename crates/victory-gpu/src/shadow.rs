@@ -174,6 +174,12 @@ impl<T> DirtyQueue<T> {
     /// to queue publication before a full mutex-synchronized probe.
     /// No registry/dirty lock is acquired while holding pending's lock.
     fn begin_drain(&self) -> DirtyDrain<T> {
+        // The host submission lock serializes drains. SCAN invalidates the
+        // pending list; publishers can only transition QUEUE to SCAN.
+        // A later probe still takes the pending lock before enabling QUEUE.
+        if self.mode.load(Ordering::SeqCst) == Self::SCAN {
+            return DirtyDrain::Scan;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if self.registered.load(Ordering::Relaxed) <= Self::SMALL {
             self.mode.store(Self::SCAN, Ordering::SeqCst);
@@ -201,6 +207,14 @@ impl<T> DirtyQueue<T> {
 
     fn after_scan(&self, dirty: usize, registered: usize, probe: bool) {
         self.registered.store(registered, Ordering::Relaxed);
+        // No queue transition is needed for an ordinary small, dense, or
+        // empty SCAN. Stale pending entries are cleared by the publisher
+        // that entered SCAN, or under the lock before the next probe.
+        if !probe && self.mode.load(Ordering::SeqCst) == Self::SCAN
+            && (registered <= Self::SMALL || dirty == 0 || dirty >= self.limit())
+        {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if registered <= Self::SMALL || dirty >= self.limit() {
             self.mode.store(Self::SCAN, Ordering::SeqCst);
@@ -2550,6 +2564,42 @@ mod adaptive_upload_tests {
         let DirtyDrain::Queue(queued)=q.begin_drain() else { panic!("queue expected"); };
         assert_eq!(queued.len(),1);
         assert_eq!(drain_dirty(&copy.touched,&copy.ranges),vec![(64,128)]);
+    }
+
+    #[test]
+    fn adaptive_scan_does_not_wait_on_invalidated_pending() {
+        let q = DirtyQueue::<AtomicBool>::new();
+        q.registered.store(256, Ordering::Relaxed);
+        q.after_scan(1,256,false);
+        assert!(matches!(q.begin_drain(),DirtyDrain::Probe));
+        q.after_scan(1,256,true);
+        let copy = Arc::new(AtomicBool::new(true));
+        let mut pending = q.pending.lock().unwrap();
+        // Simulate a publisher that has entered SCAN, but has not yet
+        // cleared the invalidated queue under its lock.
+        pending.push((0,Arc::downgrade(&copy)));
+        q.mode.store(DirtyQueue::<AtomicBool>::SCAN, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let (send,recv)=std::sync::mpsc::channel();
+            let q=&q;
+            let drain=scope.spawn(move || {
+                assert!(matches!(q.begin_drain(),DirtyDrain::Scan));
+                q.after_scan(64,256,false);
+                q.after_scan(0,256,false);
+                q.after_scan(1,64,false);
+                send.send(()).unwrap();
+            });
+            let finished=recv.recv_timeout(std::time::Duration::from_secs(2));
+            pending.clear();
+            drop(pending);
+            drain.join().unwrap();
+            assert!(finished.is_ok(),"ordinary scan acquired the pending lock");
+        });
+        // A nonempty sparse scan must still run a synchronized probe.
+        q.after_scan(1,256,false);
+        assert!(matches!(q.begin_drain(),DirtyDrain::Probe));
+        q.after_scan(1,256,true);
+        assert!(matches!(q.begin_drain(),DirtyDrain::Queue(p) if p.is_empty()));
     }
 
     #[test]
