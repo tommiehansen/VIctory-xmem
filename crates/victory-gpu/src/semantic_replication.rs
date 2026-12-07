@@ -132,9 +132,7 @@ pub(crate) unsafe fn record_selected(
 			debug_assert_eq!(written, key.count);
 		}
 	}
-	route
 }
-
 
 // A full-group, fixed-period kernel. Match every instruction and the
 // complete resource layout, not merely a hash or a store/load count.
