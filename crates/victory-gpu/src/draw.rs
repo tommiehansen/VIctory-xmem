@@ -6712,3 +6712,130 @@ fn dr14_lazy_table_snapshot_real_recording() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore="actual full host bind and GPU snapshot consumer"]
+fn pr_lazy_table_full_bind_paired(){
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    use crate::pipeline::host::Stage;
+    let host=crate::host::host().expect("WARP host");
+    let heap=crate::descriptor::canon_heap(1024).expect("title descriptor heap");
+    let table=heap.start;
+    let space=u64::from(victory_shader::emit::RECORDS_SPACE);
+    assert!(table.checked_sub(space).is_none_or(|at|at+32768>0xe0000000));
+    let buffer=crate::resource::test_buffer(65536);
+    assert!(!buffer.is_null());
+    let put=|slot,first|{
+        let desc=[42,1,5768,0,first,0,16,0,0,0];
+        crate::descriptor::create_srv(std::ptr::null(),buffer,&desc,heap.handle(slot).unwrap());
+    };
+    put(0,0);put(1023,16);
+    const HLSL:&str=r#"
+#define RS "RootConstants(num32BitConstants=2,b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint table; uint arena; };
+ByteAddressBuffer snapshots : register(t0);
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    uint at=table-arena;
+    output.Store4(0,snapshots.Load4(at));
+    output.Store4(16,snapshots.Load4(at+1023*32));
+}
+"#;
+    let make=|uav_control:bool|{
+        let entries=[0,1023*8].map(|offset|UsedResource{
+            kind:ResourceType::Srv,root:RootType::Table,table_offset_dwords:offset,
+            lower_bound:0,stride:8,dwords:8,user_data:0,slot:0,
+        });
+        let mut plan=TablePlan::new(&entries,&[]);
+        if uav_control {plan.groups[0].uavs.push(0);}
+        unsafe{
+            let mut code:Option<ID3DBlob>=None;
+            D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("prc"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+            let code=code.unwrap();
+            let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+            let pso=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+                ..Default::default()
+            }).unwrap();
+            HostPipeline{compute:true,mesh:false,pso,root,
+                stages:vec![Stage{shader:crate::pipeline::pr_table_snapshot_shader(entries.to_vec(),plan),
+                    user_data:Some((0,1)),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    root_uavs:Vec::new(),page_param:None}],
+                slots:0,inputs:Vec::new(),rects:false,name:"pr-lazy-table".into(),state:String::new()}
+        }
+    };
+    let p=make(false);
+    let fallback=make(true);
+    const N:usize=256;
+    const BYTES:usize=32768;
+    for case in ["warm","mixed","mutation","uav"]{
+        let measure=|candidate:bool|{
+            let (arena,ptr)=host.upload_buffer((BYTES*(N+4)) as u64).unwrap();
+            let ptr=ptr as usize;
+            assert!(ptr as u64>=space);
+            let base=(ptr as u64-space) as u32;
+            let list=host.new_list().unwrap();
+            let out=host.uav_buffer((N*256) as u64).unwrap();
+            let rb=host.read_back_buffer((N*256) as u64).unwrap();
+            let mut state=State::default();
+            state.heaps=[std::ptr::from_ref(heap) as usize,0];
+            state.set_table(true,0,table);
+            let mut expected=Vec::new();
+            TEST_TABLE_EAGER.set(!candidate);
+            TEST_TABLE_ASIDE.with(|s|*s.borrow_mut()=Some((ptr,BYTES*(N+4),0,0)));
+            unsafe{list.list.ResourceBarrier(&[crate::host::transition(&out,
+                D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);}
+            let mut elapsed=0u128;
+            for i in 0..N{
+                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                    put(0,(i%32) as u32*16);
+                    list.changed_something();
+                }
+                let started=std::time::Instant::now();
+                assert!(state.bind(&list,if case=="uav"{&fallback}else{&p},true));
+                elapsed+=started.elapsed().as_nanos();
+                unsafe{
+                    let mut words=[0u32;8];
+                    std::ptr::copy_nonoverlapping(table as *const u32,words.as_mut_ptr(),4);
+                    std::ptr::copy_nonoverlapping((table as *const u32).add(1023*8),words.as_mut_ptr().add(4),4);
+                    expected.push(words);
+                    list.list.SetComputeRoot32BitConstant(0,base,1);
+                    list.list.SetComputeRootShaderResourceView(1,arena.GetGPUVirtualAddress());
+                    list.list.SetComputeRootUnorderedAccessView(2,out.GetGPUVirtualAddress()+(i*256) as u64);
+                    list.list.Dispatch(1,1,1);
+                }
+            }
+            let (_,_,used,copies)=TEST_TABLE_ASIDE.with(|s|s.borrow_mut().take().unwrap());
+            TEST_TABLE_EAGER.set(false);
+            assert_eq!(used,copies*BYTES);
+            assert_eq!(copies,if !candidate{N}else{match case{"warm"=>1,"mixed"=>16,_=>N}});
+            unsafe{
+                list.list.ResourceBarrier(&[crate::host::transition(&out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&rb,0,&out,0,(N*256) as u64);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut data=std::ptr::null_mut();
+            unsafe{
+                rb.Map(0,None,Some(&mut data)).unwrap();
+                for (i,w) in expected.iter().enumerate(){
+                    assert_eq!(std::slice::from_raw_parts(data.cast::<u32>().add(i*64),8),w,"case {case}, dispatch {i}");
+                }
+                rb.Unmap(0,None);
+            }
+            (elapsed,copies)
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..16{
+            let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+            println!("PR_LAZY_BIND case={case} pair={pair} baseline_ns={} candidate_ns={} base_copies={} candidate_copies={}",b.0,c.0,b.1,c.1);
+        }
+    }
+}
