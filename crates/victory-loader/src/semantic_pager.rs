@@ -329,19 +329,14 @@ impl Handlers {
     }
 }
 
-/// Install the complete reference group together with the existing
-/// lifecycle and HeapFeed owners (60 unique sites). The caller must choose this instead
-/// of separate lifecycle/root installation, before any title thread runs.
+/// Validate the entire 60-site transaction without claiming installer
+/// state, publishing handlers or changing executable bytes.
 /// # Safety
-/// All replacements implement the pinned ABI; no partially wired Pieces
-/// frontend is permitted. The root replacements publish root size events.
-/// The caller has prepared state and must enable observers/storage tracking
-/// before allowing the title to execute.
+/// The caller owns a readable mapped image of exactly size bytes.
 #[cfg(windows)]
-pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
-    sinks:crate::semantic_events::Sinks,heap_sinks:crate::heap_events::Sinks)->Result<(),crate::detour::Error>{
+pub unsafe fn preflight(hash:&str,base:usize,size:usize,handlers:&Handlers)->Result<(),crate::detour::Error>{
     use crate::detour::{self,Error};
-    if hash!=BUILD{return Err(Error::UnsupportedBuild);}
+    if hash!=BUILD || base==0{return Err(Error::UnsupportedBuild);}
     let extra=handlers.plan();
     // Reject a missing handler or shared trampoline storage, not merely a
     // malformed title image. All validation precedes any code writes.
@@ -359,6 +354,20 @@ pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
     for site in crate::semantic_events::sites(){unsafe{detour::displaced(base,size,site)?;}}
     for patch in &LOADS{unsafe{patch.original(base,size)?;}}
     unsafe{crate::heap_events::preflight(base,size)?;}
+    Ok(())
+}
+
+/// Install the complete 60-site reference transaction.
+/// # Safety
+/// All handlers implement the pinned ABI, no title threads are running,
+/// and observers/storage tracking must be activated before execution.
+#[cfg(windows)]
+pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
+    sinks:crate::semantic_events::Sinks,heap_sinks:crate::heap_events::Sinks)->Result<(),crate::detour::Error>{
+    use crate::detour;
+    unsafe{preflight(hash,base,size,&handlers)?;}
+    let extra=handlers.plan();
+    let query=&handlers.water[4];
     crate::semantic_events::claim_install()?;
     crate::heap_events::claim_install()?;
     let mut transaction=detour::Transaction::new(60);

@@ -105,7 +105,10 @@ fn native_handlers()->table::Handlers{
 pub unsafe fn install_native(hash:&str,base:usize,size:usize)->Result<(),victory_loader::detour::Error>{
     use victory_loader::detour::Error;
     use victory_gpu::semantic_observer as events;
-    if hash!=table::BUILD || base==0{return Err(Error::UnsupportedBuild);}
+    let handlers=native_handlers();
+    // Reject malformed images before consuming either one-shot frontend
+    // configuration. The installer rechecks the same bytes before commit.
+    unsafe{table::preflight(hash,base,size,&handlers)?;}
     if !unsafe{prepare_native(base,native_readback())} || !unsafe{crate::pieces_front::prepare(base)}{
         return Err(Error::AlreadyAttempted);
     }
@@ -118,7 +121,7 @@ pub unsafe fn install_native(hash:&str,base:usize,size:usize)->Result<(),victory
         on:events::graphics_on,written:events::graphics_written,cards_own:events::graphics_cards_own,
         regions:events::graphics_regions,transient_pool:events::graphics_transient_pool,flipped:events::graphics_flipped,
     };
-    unsafe{table::install(hash,base,size,native_handlers(),lifecycle,heap)?;}
+    unsafe{table::install(hash,base,size,handlers,lifecycle,heap)?;}
     events::hooked();
     events::graphics_production_hooked();
     victory_gpu::rootsize::hooked();
@@ -467,5 +470,26 @@ extern "system" fn water_setup(query:usize,slots:usize,a:f32,b:f32,c:f32)->u64{
         water_put(query+0xD0,base+0x7EC_8678);
         water_put(query+0xD8,water_get::<f32>(base+0xA91_D740));
         1
+    }
+}
+
+
+#[cfg(test)]
+mod native_activation_tests {
+    use super::*;
+    use victory_loader::detour::Error;
+
+    #[test]
+    fn full_launcher_entry_rejects_bad_image_before_claiming_frontend(){
+        let mut image=[0x5au8;64];
+        let base=image.as_mut_ptr() as usize;
+        assert!(matches!(unsafe{install_native("unsupported",base,image.len())},Err(Error::UnsupportedBuild)));
+        for _ in 0..2{
+            assert!(matches!(unsafe{install_native(table::BUILD,base,image.len())},Err(Error::Outside)));
+        }
+        assert_eq!(image,[0x5a;64]);
+        assert!(CONFIG.get().is_none());
+        assert!(PAGER.get().is_none());
+        assert_eq!(INIT.load(Ordering::Acquire),0);
     }
 }

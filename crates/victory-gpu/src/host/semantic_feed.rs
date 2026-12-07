@@ -715,8 +715,8 @@ fn dr15_submission_replay_exact() {
     assert!(mode=="baseline" || mode=="semantic");
     let semantic=mode=="semantic";
     let blocking=match std::env::var("DR15_REPLAY_BLOCKING").as_deref(){
-        Ok("0")=>false,
-        Ok("1")|Err(_)=>true,
+        Ok("0")|Err(_)=>false,
+        Ok("1")=>true,
         _=>panic!("invalid native fence control"),
     };
     super::DR15_BLOCKING_FENCE.set(blocking);

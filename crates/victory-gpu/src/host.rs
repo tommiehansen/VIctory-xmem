@@ -5216,12 +5216,11 @@ impl Host {
         let sent_at = crate::clock::Instant::now();
         if semantic {semantic_feed::validate_consumer();}
         let shared_clock=skip_empty_prep && (semantic || piece_uses);
-        // D3D12 specifies that SetEventOnCompletion with a null HANDLE
-        // blocks until the target is reached. Only the synchronous native
-        // route uses this alternative; legacy and asynchronous paths keep
-        // their original event and notification handling.
+        // Reject the blocking-wait candidate as a production default:
+        // CI47811647041 regressed completion intervals and tails.
+        // Retain it only in the isolated same-native-route diagnostic.
         #[cfg(not(test))]
-        let blocking_fence=shared_clock;
+        let blocking_fence=false;
         #[cfg(test)]
         let blocking_fence=shared_clock && DR15_BLOCKING_FENCE.get();
         // SAFETY: closed lists; the fence and event are ours.
@@ -7300,7 +7299,7 @@ static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU
 static DR15_BLOCKING_WAITS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 std::thread_local!{
-    static DR15_BLOCKING_FENCE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
+    static DR15_BLOCKING_FENCE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 #[cfg(test)]
 static DR15_CLOCK_WATCH_STARTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);

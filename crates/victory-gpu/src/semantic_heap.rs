@@ -246,7 +246,7 @@ pub(crate) struct DedupTicket {
 
 pub(crate) struct DedupCapture {
     ticket:DedupTicket,
-    bytes:Arc<Vec<u8>>,
+    bytes:Vec<u8>,
     runs:Vec<(usize,usize)>,
 }
 
@@ -261,7 +261,7 @@ impl DedupTicket {
         let runs=if let Some(last)=&self.last {
             dedup_changed_runs(last,&bytes)
         }else{vec![(0,bytes.len())]};
-        Some(DedupCapture{ticket:self,bytes:Arc::new(bytes),runs})
+        Some(DedupCapture{ticket:self,bytes,runs})
     }
 }
 
@@ -272,7 +272,6 @@ impl DedupTicket {
 fn dedup_changed_runs(last:&[u8],now:&[u8])->Vec<(usize,usize)>{
     assert_eq!(last.len(),now.len());
     let mut runs:Vec<(usize,usize)>=Vec::new();
-    if last==now{return runs;}
     for block in (0..now.len()).step_by(64<<10){
         let limit=(block+(64<<10)).min(now.len());
         if last[block..limit]==now[block..limit]{continue;}
@@ -620,10 +619,19 @@ impl Graphics {
         if self.pending_bytes.checked_add(total).is_none_or(|v|v>MAX_PENDING) ||
             self.pending.len().checked_add(runs.len()).is_none_or(|v|v>MAX_EVENTS) ||
             self.pending.try_reserve(runs.len()).is_err(){return false;}
-        self.forget_sent(ticket.span);
         self.changed();
         self.statements=self.statements.saturating_add(1);
         self.announced_bytes=self.announced_bytes.saturating_add(ticket.span.len() as u64);
+        // An identical announcement needs a new revision but not a new
+        // cache entry, reference-count allocation or staging reservation.
+        if runs.is_empty(){
+            debug_assert!(ticket.last.is_some());
+            if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
+                self.dedup_scratch=bytes;
+            }
+            return true;
+        }
+        self.forget_sent(ticket.span);
         #[cfg(windows)]
         if self.pending.is_empty(){
             if let Some(arena)=&mut self.staging{arena.rewind_if_idle();}
@@ -647,7 +655,7 @@ impl Graphics {
         }
         self.pending_bytes+=total;
         if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
-        self.last_sent.push_back(LastSent{span:ticket.span,bytes});
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes)});
         // Earlier captures own only their exact changed bytes, never this
         // cache allocation. A competing ticket may still own the old
         // snapshot; in that case do not reuse it.
@@ -952,9 +960,11 @@ mod tests {
         let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(g.publish_dedup(first));
         let old=Boundary::at(g.revision());
+        let cached=Arc::as_ptr(&g.last_sent.front().unwrap().bytes);
         let repeated=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(g.publish_dedup(repeated));
         assert_eq!(g.dedup_scratch.len(),n);
+        assert_eq!(cached,Arc::as_ptr(&g.last_sent.front().unwrap().bytes));
         let unchanged=Boundary::at(g.revision());
         live[4097]=9;
         let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
