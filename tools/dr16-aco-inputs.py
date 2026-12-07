@@ -12,7 +12,9 @@ pins = {
 }
 def request(path):
     req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+        headers={"Accept": "application/vnd.github+json"})
+    # The signed artifact URL is on a different host. Never forward the API bearer token.
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
     return urllib.request.urlopen(req, timeout=60).read()
 def get(path):
     return json.loads(request(path))
