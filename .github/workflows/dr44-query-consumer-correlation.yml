@@ -1,0 +1,14 @@
+name: DR XLIV query consumer correlation diagnostic
+on:
+  push:
+    branches: ['btd/dr44-query-consumer-correlation-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib --features diagnostics dr44_query_recording_identity_is_not_reused -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib --features diagnostics every_recording_method_is_written_down -- --nocapture --test-threads=1
