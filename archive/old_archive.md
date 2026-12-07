@@ -71,3 +71,10 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXXIII replication initial WARP](2026-12-07/DR33-replication-initial-146764950077.md)
 
 - [DR XXXIII replication corrected preflight](2026-12-07/DR33-replication-146769457412.md)
+
+- [DR XXXIII checkpoint e319460d](2026-12-07/DEV2-CHECKPOINT-DR33-e319460d.md)
+- [DR XXXIV draw 146779828704](2026-12-07/DR34-draw-146779828704.md)
+- [DR XXXIV Lavapipe 146769456521](2026-12-07/DR34-lavapipe-146769456521.md)
+- [DR XXXIV Lavapipe 146769457267](2026-12-07/DR34-lavapipe-146769457267.md)
+- [DR XXXIV Lavapipe 146769457405](2026-12-07/DR34-lavapipe-146769457405.md)
+- [DR XXXIV persistent CBV 146787503790](2026-12-07/DR34-cbv-persistent-146787503790.md)
