@@ -4873,7 +4873,11 @@ impl Host {
             }
             working(true);
         }
-        if !legacy && (completed==u64::MAX || unsafe{self.device.GetDeviceRemovedReason()}.is_err()) {
+        // A genuine completed fence proves this submission is done.
+        // MAX is the D3D12 device-removal sentinel, never completion.
+        // Keep the existing device-status query at its original point
+        // on the successful path; do not make a second driver query here.
+        if !legacy && completed==u64::MAX {
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
                 runs.len(),self.removal_data(runs),last_notes(runs)
@@ -4924,9 +4928,12 @@ impl Host {
                 "slow host submission"
             );
         }
-        #[cfg(test)]
-        if legacy && unsafe {self.device.GetDeviceRemovedReason()}.is_err() {
-            fail(format_args!("device removed on legacy timing arm"));
+        // Preserve the original diagnostic check before any readbacks.
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            fail(format_args!(
+                "host GPU device removed after a submission of {} lists{}{}",
+                runs.len(), self.removal_data(runs), last_notes(runs)
+            ));
         }
         submitting(3, runs.len());
         stage.next("submit: telling the title");
