@@ -33,7 +33,7 @@ Lead acknowledged: deliver Barrier Lifetime CI47822047411, Lane Direct Head CI47
 
 - #758 Native Carry Chain Ready/mergeable 0a5fc28f; qualified a440e696 CI47815973792, 2296 WARP exact, 12/42 ISA improved, no regressions. [Exact prior evidence](archive/2026-12-07/PR-COMPLETION-before-DR23-DEV2-handoffs.md).
 
-- Vector CBV Row Fusion HANDOFF 5a598b6b CI47819312979 all SUCCESS, 900 WARP exact, 30/42 ISA and 18/42 throughput improved, no regression. [Exact prior evidence](archive/2026-12-07/PR-COMPLETION-before-DR23-DEV2-handoffs.md); PR-owned.
+- #763 Vector CBV Row Fusion Ready b6f0c2cb1eb95b50100ecc00dab5ea795fc48219, exact 3 blobs pin 5a598b6b7bde4085635be04ec8c52f2f63a052fc CI47819312979 all SUCCESS, 900 WARP exact, 30/42 ISA and 18/42 throughput improved, Navi31 W32 80→27 (-66.25%), throughput3776→2312 (-38.77%). Cross-row dependency; reconcile versions.
 
 - [NEW Dev2 handoffs: Cross-row CBV delta 0d6b8a6e CI47824472542, raw SRV row fusion 4749aa53 CI47823918599](archive/2026-12-07/DR23-DEV2-CBV-SRV-HANDOFF.md): both all SUCCESS, 1386/1176 exact WARP, 14/60 and 24/42 ISA improvements, no regression. PR owns extraction/dependencies.
 - [Dev2 canonical cross-instruction CBV HANDOFF](archive/2026-12-07/DR23-DEV2-CANONICAL-CBV-HANDOFF.md) e7d0603f CI47825260275 all SUCCESS; 1440 WARP exact, 24/42 ISA/latency/throughput improved, 18 equal, zero regressions; PR-owned.
