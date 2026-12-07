@@ -4683,7 +4683,7 @@ impl Host {
                     }
                 }
             }
-            lists.push(list.list.cast().ok());
+            lists.push(native_submission_list(list));
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6694,6 +6694,19 @@ impl HostList {
         }
         uploads
     }
+}
+
+// ID3D12GraphicsCommandList inherits ID3D12CommandList. The generated
+// Windows binding's Deref upcast needs no QueryInterface; cloning the base
+// still owns exactly one COM reference for the submission vector.
+#[inline]
+fn native_submission_list(list: &HostList) -> Option<ID3D12CommandList> {
+    #[cfg(test)]
+    if DR18_QUERY_LIST.get() {
+        return list.list.cast().ok();
+    }
+    let base: &ID3D12CommandList = &list.list;
+    Some(base.clone())
 }
 
 /// The numbers of [`HostList::epoch`].
@@ -10483,4 +10496,57 @@ fn long_frame() {
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR18_QUERY_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[test]
+fn dr18_native_submission_upcast() {
+    use std::{hint::black_box,time::Instant};
+    let host=host().expect("WARP host");
+    let (a,ap)=host.shared_buffer(65536).unwrap();
+    let (b,bp)=host.shared_buffer(65536).unwrap();
+    let (c,cp)=host.shared_buffer(65536).unwrap();
+    let pattern:Vec<u8>=(0..65536usize).map(|i|(i.wrapping_mul(11)^(i>>8)) as u8).collect();
+    unsafe{std::ptr::copy_nonoverlapping(pattern.as_ptr(),ap,65536);}
+    for n in [1,32,128] {
+        let lists:Vec<_>=(0..n).map(|_|host.new_list().unwrap()).collect();
+        unsafe {
+            lists[0].list.CopyBufferRegion(&b,0,&a,0,65536);
+            if n>1 { lists[n-1].list.CopyBufferRegion(&c,0,&b,0,65536); }
+            else { lists[0].list.CopyBufferRegion(&c,0,&a,0,65536); }
+        }
+        for list in &lists {
+            list.close();
+            let native: &ID3D12CommandList = &list.list;
+            let queried: ID3D12CommandList=list.list.cast().unwrap();
+            let a:windows::core::IUnknown=native.cast().unwrap();
+            let b:windows::core::IUnknown=queried.cast().unwrap();
+            assert_eq!(a.as_raw(),b.as_raw());
+            assert_eq!(unsafe{native.GetType()},unsafe{queried.GetType()});
+        }
+        let refs=lists.iter().collect::<Vec<_>>();
+        let run=|candidate:bool| {
+            DR18_QUERY_LIST.set(!candidate);
+            unsafe{std::ptr::write_bytes(bp,0,65536);std::ptr::write_bytes(cp,0,65536);}
+            let began=Instant::now();
+            for _ in 0..4 {host.execute(black_box(&refs));}
+            let ns=began.elapsed().as_nanos();
+            assert_eq!(unsafe{std::slice::from_raw_parts(cp,65536)},&pattern[..]);
+            ns
+        };
+        for candidate in [false,true] {run(candidate);}
+        for block in 0..8 {
+            for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let ns=run(candidate);
+                println!("DR18_UPCAST n={n} block={block} candidate={candidate} ns={ns} queries={}",if candidate{0}else{n*4});
+            }
+        }
+    }
+    DR18_QUERY_LIST.set(false);
+    unsafe{assert!(host.device.GetDeviceRemovedReason().is_ok());}
 }
