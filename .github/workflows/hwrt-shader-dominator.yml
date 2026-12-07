@@ -1,16 +1,23 @@
-name: HWRT shader dominator chain
+name: HWRT shader dominator emitted DXIL equivalence
 on:
   push:
     branches:
-      - hwrt/shader-dominator-chain
+      - hwrt/shader-dominator-dxil-equivalence
 jobs:
-  shader:
+  compare:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p victory-shader --lib rayquery -- --nocapture
-          cargo test --locked --release -p victory-shader --lib dominator_chain_bench -- --ignored --nocapture --test-threads=1
+          export VICTORY_RQ_EQ_DIR="$PWD/candidate-dxil"
+          cargo test --locked -p victory-shader --lib dominator_chain_dxil_equivalence -- --ignored --nocapture --test-threads=1
+          git show 407d82fed8649c83467db511618db05accbd5e49:crates/victory-shader/src/emit/rayquery.rs > crates/victory-shader/src/emit/rayquery.rs
+          export VICTORY_RQ_EQ_DIR="$PWD/baseline-dxil"
+          cargo test --locked -p victory-shader --lib dominator_chain_dxil_equivalence -- --ignored --nocapture --test-threads=1
+          diff -r baseline-dxil candidate-dxil
+          echo 'RQ_DXIL_EQ byte-for-byte identical'

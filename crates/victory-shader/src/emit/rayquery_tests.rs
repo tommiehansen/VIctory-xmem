@@ -300,3 +300,44 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }
+
+
+// Compare emitted containers across the two exact analysis implementations.
+#[test]
+#[ignore = "CI writes emitted DXIL for byte comparison"]
+fn dominator_chain_dxil_equivalence() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_RQ_EQ_DIR").expect("output directory"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut successful=0;
+    for wide in [false,true] {
+        for looped in [false,true] {
+            let mut words=program(wide,WHOLE);
+            if looped {
+                let start=words.iter().position(|&w|w==if wide {0xF19C_9F07} else {0xF198_9F07}).unwrap();
+                let end=start+5;
+                let delta=(start as i32-end as i32-2) as u32 & 0xffff;
+                words.splice(end..end,[0xBF06_8004,0xBF84_0000|delta]);
+            }
+            for enabled in [false,true] {
+                let name=format!("{wide}-{looped}-{enabled}");
+                let result=std::panic::catch_unwind(||{
+                    let _g=HwRt::on(enabled);
+                    lowered(&words)
+                });
+                match result {
+                    Ok((dxil,rq))=>{
+                        successful+=1;
+                        std::fs::write(dir.join(format!("{name}.dxil")),dxil).unwrap();
+                        std::fs::write(dir.join(format!("{name}.txt")),format!("{rq:?}")).unwrap();
+                    }
+                    Err(_) => {
+                        assert!(looped,"the established node fixture must translate");
+                        std::fs::write(dir.join(format!("{name}.txt")),"rejected synthetic loop").unwrap();
+                    }
+                }
+            }
+        }
+    }
+    assert!(successful>=4);
+    println!("RQ_DXIL_EQ successful={successful}/8");
+}
