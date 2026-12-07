@@ -3098,3 +3098,18 @@ No qualified production handoff yet: all completed DPP corrected outputs exact, 
 - Borrowed PSO CI47742773152 job146377618692 actual compute/graphics/large graphics/mesh and missing-stage/rectangle creation correctness PASS, strict time FAIL: compute +0.0462%, graphics -0.6720%, large graphics -0.9602%, mesh -0.5305%, absent PS -0.3603%, rectangles +0.5667%. New b9f002f4675fc57a8f05d0abf33aa7807642e632 uses the exact already constructed bytecode descriptors for hash input; no repeat Shader::translated lookup, no copy. Descriptor pointers valid through owning stage lifetime; zero-length returns empty. Baseline reconstructs descriptor and copies as original. CI47789274143 in progress (normal/diagnostic compile PASS). No rectangle GPU execution/forced GS refusal coverage yet; no handoff.
 - FP16 variable proof CI47743385502 SUCCESS: 14,580 interval proof combinations (6,430 admitted, 8,150 rejected), prior 3,932,160 scalar proof checks, 128 actual variable material-like WARP results, 3 rejected byte-identical controls, prior 540 non-cancelling results retained. Independent pinned ACO bb6019eca41ca2463e3aba01ebe3aaafef295de3 CI47789122772 job146526666922 SUCCESS (six compiles, three pairs, no unchanged pair reruns). Navi31 instructions 23 ->17 (-26.09%), code bytes144->92 (-36.11%); GFX1200 and GFX1201 31->20 (-35.48%), 144->100 (-30.56%), estimated latency367->360 and inverse throughput1468->1440 (-1.91%); Navi31 latency/throughput unchanged. VGPR24, SGPR108, no spills, occupancy16 unchanged. Synthetic production-lowered compute, NOT representative title material admission or measured GPU elapsed. No legal title corpus; older reported material artifacts unresolved; keep #586 draft/off, don't repeat fixed or range ISA pairs unchanged.
 - Checkerboard latest CI47742101627 already PASS through production selector; actual title semantic metadata and full dispatch/RT-band verification pending. No new reporter requests. No upstream merges/force push/unsupported FPS claims or unqualified handoff. Standing allocations retained, not instrumented.
+
+
+### Immediate Dev → PR handoff — Root Offset and immutable heap base (2026-12-07)
+**Qualified pin 3808a58431fcbe8acbff97ab4ae1089e809d8123**, branch btd/dr17-root-offset-20261207. [CI47789445849](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47789445849) job146527750401 SUCCESS: normal/diagnostics, actual WARP 20 exact dispatches +20 exact descriptor fallback cases, real sampler/view/dynamic GPU handle identity, 96 adjacent AB/BA pairs (256 binds/sample). All six strict medians improved. Times µs, pooled medians and independent paired deltas:
+
+| Workload | Baseline | Candidate | Paired delta | Paired % | Wins |
+|---|---:|---:|---:|---:|---:|
+| false/warm | 63.85 | 61.55 | -1.95 | -3.1701% | 13/16 |
+| false/cold | 971.05 | 894.40 | -74.30 | -7.6785% | 12/16 |
+| false/mixed | 138.60 | 137.90 | -3.25 | -2.3905% | 10/16 |
+| true/warm | 66.15 | 62.55 | -3.75 | -5.0245% | 14/16 |
+| true/cold | 1006.70 | 919.60 | -87.00 | -8.8520% | 13/16 |
+| true/mixed | 136.30 | 132.80 | -3.60 | -2.6369% | 15/16 |
+
+Production: precomputed shadow offset, borrow retained Arc/entry insertion, store already queried immutable GPU heap start. VA query census eliminated (514 warm/1024 cold/544 mixed per sample); additionally two heap-start COM lookups eliminated per bind pair. No refresh/write/descriptor mutation skipped. PR owns extraction, qualification, publication from this pin; Dev stops edits. Title: Perf: GPU - Eliminate redundant root binding address queries. No physical FPS inference; no upstream merge. Integrate with PR Root Table only after dependency audit, preserve existing lease identity. 
