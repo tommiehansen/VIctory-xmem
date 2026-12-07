@@ -1,7 +1,7 @@
-name: PR DR53 independent production tail qualification
+name: PR DR57 relay and lane production qualification
 on:
   push:
-    branches: ['pr/dr53-lifetime-causal-tail-20261207']
+    branches: ['pr/dr57-lifetime-tail-qualification-20261207']
   workflow_dispatch:
 permissions:
   contents: read

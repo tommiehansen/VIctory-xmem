@@ -12,8 +12,8 @@ root = Path.cwd()
 fixtures = root / "tools/dr53-lifetime-tail"
 pins = {
     "baseline": "8c4e6633098326b94873f86140974306824b0cce",
-    "relay": "c19e06d4fa37338a199cada0111ff6e2ee88fccd",
-    "lane": "4fea5b950892dcecced646684379eccf442b334c",
+    "relay": "c49be1ac74496e984c5e9f493afd1de7970b9a66",
+    "lane": "0990c98a11870a52a308e7b8dfd464e88d1d93e9",
 }
 scratch = Path(tempfile.mkdtemp(prefix="dr53-tail-"))
 trees = {}
@@ -34,6 +34,8 @@ for arm, pin in pins.items():
         if arm in relevant:
             with (sources / target).open("a", encoding="utf-8") as f:
                 f.write((fixtures / fixture).read_text(encoding="utf-8"))
+    if arm != "baseline":
+        subprocess.run(["cargo","check","--locked","-p","victory-gpu","--features","diagnostics","--all-targets"], cwd=tree, env=env, check=True)
     cmd = ["cargo", "test", "--locked", "-p", "victory-gpu", "--release", "--lib", "--no-run", "--message-format=json"]
     result = subprocess.run(cmd, cwd=tree, env=env, stdout=subprocess.PIPE, text=True, check=True)
     artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
@@ -63,6 +65,16 @@ def measure(arm, track):
     return metrics
 
 failures = []
+# Keep all independently qualified source gates; do not hide later results
+# if a prior suite fails.
+for arm, tests in [
+    ("relay", ["flights_land_in_the_order_they_were_sent","parts_in_one_call_run_in_order_on_the_card","dr20_relay_direct_prefix"]),
+    ("lane", ["queue::behind::tests","dr23_lane_direct_head","dr27_lane_causal"]),
+]:
+    for test in tests:
+        result=subprocess.run([str(bins[arm]),test,"--nocapture","--test-threads=1"], cwd=trees[arm], env=env, timeout=300)
+        if result.returncode:
+            failures.append((arm,test,result.returncode))
 for track in ("relay", "lane"):
     measure("baseline", track)
     measure(track, track)
