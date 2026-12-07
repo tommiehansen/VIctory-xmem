@@ -1098,8 +1098,9 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                         // without another source read or a full Arc clone
                         // while holding the registry. Publication rechecks
                         // the original revision and ownership epoch.
-                        let capture=capture.into_full();
-                        with_registry(|r|published=r.graphics.publish_dedup(capture));
+                        if let Some(capture)=capture.into_full(){
+                            with_registry(|r|published=r.graphics.publish_dedup(capture));
+                        }
                     }
                     #[cfg(all(test,feature="diagnostics"))]
                     dedup_profile::end(2,timer);
