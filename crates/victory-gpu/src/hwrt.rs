@@ -3432,6 +3432,25 @@ fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
     }
 }
 
+// Compare only the normalized layout fields; do not materialize a
+// temporary OwnedGeometry for each candidate refit.
+#[inline]
+fn title_geometry_matches(key: &OwnedGeometry, geometry: &OwnedGeometry) -> bool {
+    match (key,geometry) {
+        (OwnedGeometry::Triangles {flags:af,transform3x4:at,index_format:ai,vertex_format:av,
+            index_count:ac,vertex_count:an,index_buffer:ab,vertex_buffer:ap,vertex_stride:as_,..},
+         OwnedGeometry::Triangles {flags:bf,transform3x4:bt,index_format:bi,vertex_format:bv,
+            index_count:bc,vertex_count:bn,index_buffer:bb,..}) =>
+            af==bf && *at==u64::from(*bt!=0) && ai==bi && av==bv && ac==bc && an==bn
+                && ab==bb && *ap==0 && *as_==0,
+        (OwnedGeometry::Aabbs {flags:af,count:ac,start_address:aa,stride:as_},
+         OwnedGeometry::Aabbs {flags:bf,count:bc,..}) =>
+            af==bf && ac==bc && *aa==0 && *as_==0,
+        (OwnedGeometry::Null,OwnedGeometry::Null)=>true,
+        _=>false,
+    }
+}
+
 /// Build the same normalized keys as the original full-build path.
 fn title_layout(geometries: &[OwnedGeometry]) -> Vec<OwnedGeometry> {
     geometries.iter().map(title_geometry).collect()
@@ -4140,7 +4159,7 @@ fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> boo
     made.base_flags & FLAG_ALLOW_UPDATE != 0
         && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
         && made.layout.as_slice().len() == geometries.len()
-        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_geometry(geometry))
+        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| title_geometry_matches(key, geometry))
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -11302,6 +11321,47 @@ mod tests {
     /// updatable: the title's next update of it is not planned as a refit.
     /// One planned in place while the swap happened finds another structure
     /// there and is not a refit of the old one either.
+    #[test]
+    fn direct_title_geometry_matches_normalization() {
+        let variants=[
+            OwnedGeometry::Null,
+            OwnedGeometry::Aabbs{flags:1,count:4,start_address:8,stride:16},
+            OwnedGeometry::Aabbs{flags:2,count:4,start_address:8,stride:16},
+            OwnedGeometry::Triangles{flags:1,transform3x4:8,index_format:1,vertex_format:2,
+                index_count:9,vertex_count:3,index_buffer:16,vertex_buffer:24,vertex_stride:12},
+            OwnedGeometry::Triangles{flags:1,transform3x4:0,index_format:1,vertex_format:2,
+                index_count:9,vertex_count:3,index_buffer:16,vertex_buffer:32,vertex_stride:12},
+        ];
+        for a in &variants {
+            for b in &variants {
+                for key in [a.clone(),title_geometry(a)] {
+                    assert_eq!(title_geometry_matches(&key,b),key==title_geometry(b));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired geometry comparison benchmark"]
+    fn direct_title_geometry_match_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [1,8,64,256] {
+            let input:Vec<_>=(0..n).map(|i|OwnedGeometry::Triangles{flags:1,transform3x4:8,index_format:1,vertex_format:2,
+                index_count:9,vertex_count:3,index_buffer:i*16,vertex_buffer:24,vertex_stride:12}).collect();
+            let keys=title_layout(&input);
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let start=Instant::now();
+                    for _ in 0..4096 {
+                        let (a,b)=(black_box(&keys),black_box(&input));
+                        assert!(a.iter().zip(b).all(|(k,g)|if new {title_geometry_matches(k,g)} else {*k==title_geometry(g)}));
+                    }
+                    println!("direct_refit,{n},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+    }
+
     #[test]
     fn refit_layout_reuses_immutable_keys_and_ignores_only_original_fields() {
         let geometry = OwnedGeometry::Triangles {
