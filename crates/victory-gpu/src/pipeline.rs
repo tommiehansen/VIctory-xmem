@@ -632,15 +632,28 @@ pub(crate) fn host_pipeline_for_draw<'a>(
     this: This,
     bound: &host::Bound,
 ) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
-        return None;
-    }
-    let p = pipeline(this);
-    let Some(n) = &p.native else {
-        return make::ready(&p.host);
+    host_pipeline_for_draw_impl::<false>(this,bound)
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_host_pipeline_for_draw_legacy<'a>(
+    this:This,bound:&host::Bound
+)->Option<&'a host::HostPipeline> {
+    host_pipeline_for_draw_impl::<true>(this,bound)
+}
+
+#[cfg(windows)]
+#[inline]
+fn host_pipeline_for_draw_impl<'a,const LEGACY:bool>(
+    this:This,bound:&host::Bound
+)->Option<&'a host::HostPipeline> {
+    if this.is_null() {return None;}
+    let p=pipeline(this);
+    let pending=match &p.native {
+        None=>&p.host,
+        Some(n)=>n.variant(&p.shaders,bound).made.as_ref().ok()?,
     };
-    let variant = n.variant(&p.shaders, bound);
-    make::ready(variant.made.as_ref().ok()?)
+    if LEGACY {make::ready(pending)} else {make::ready_graphics(pending)}
 }
 
 // The legacy pipeline already has the exact graphics state. Native

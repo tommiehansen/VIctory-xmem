@@ -543,6 +543,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+// Graphics recordings can query the same published PSO several times
+// per draw. Once usage has been recorded, its result is immutable: avoid
+// the full ready() call and duplicate OnceLock lookup on the hot path.
+// The ordinary worker, accounting and wait policy still handle first use.
+#[inline]
+pub(crate) fn ready_graphics(p:&Arc<Pending>)->Option<&HostPipeline> {
+    if p.used.load(Ordering::Relaxed) {
+        if let Some(made)=p.made.get() {
+            return made.as_ref();
+        }
+    }
+    ready(p)
+}
+
 fn needs_coverage(p:&Pending,mask:u64)->bool {
     const SAMPLE_ZERO:u64=0x0001_0001_0001_0001;
     let Some(g)=p.graphics.as_deref() else { return false; };
@@ -570,12 +584,12 @@ pub(crate) fn request_coverage(p:&Arc<Pending>,mask:u64)->bool {
 /// when workers are available. Failure/timeout remains an explicit legacy
 /// fallback, not a claim that the draw has corrected coverage.
 pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPipeline> {
-    if !needs_coverage(p,mask) { return ready(p); }
+    if !needs_coverage(p,mask) { return ready_graphics(p); }
     let selected=if let Some(effective)=p.uniform_mask(mask) {
         p.uniform_variant(effective)
     } else { p.coverage_variant() };
     if let Some(child)=selected {
-        if let Some(made)=ready(child) { return Some(made); }
+        if let Some(made)=ready_graphics(child) { return Some(made); }
         if child.made.get().is_none() {
             let left=coverage_wait_left(crate::frame::current());
             if !left.is_zero() {
@@ -588,7 +602,7 @@ pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPip
         tracing::warn!(key=%p.key,
             "partial sample mask unsupported or not ready; retaining legacy coverage, not dropping geometry");
     }
-    ready(p)
+    ready_graphics(p)
 }
 
 // Bound the extra masked-pipeline wait across the whole frame, not

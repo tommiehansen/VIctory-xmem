@@ -1883,7 +1883,7 @@ impl State {
     fn draw_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
         #[cfg(test)]
         if DR19_LEGACY_DRAW.get() {
-            return crate::pipeline::host_pipeline_for_draw(self.pipeline as This,&self.native_targets);
+            return crate::pipeline::dr20_host_pipeline_for_draw_legacy(self.pipeline as This,&self.native_targets);
         }
         if let Some(mask) = self.coverage_mask {
             return crate::pipeline::host_pipeline_for_draw_mask(
