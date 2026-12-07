@@ -3622,8 +3622,9 @@ fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<us
         }
         line.settling = true;
         line.in_hand.clear();
-        items.reserve_exact(1);
-        items.push(line.line.pop().expect("single flight"));
+        // Both vectors own their allocations; move the complete pending
+        // batch without copying a flight or allocating a new slot.
+        std::mem::swap(&mut line.line, items);
         return Ok(1);
     }
     // Scan the actual queue once, stopping at the first incomplete flight.
@@ -3639,7 +3640,11 @@ fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<us
     };
     if n==0 {return Err(0);}
     line.settling=true;
-    items.extend(line.line.drain(..n));
+    if n == line.line.len() {
+        std::mem::swap(&mut line.line, items);
+    } else {
+        items.extend(line.line.drain(..n));
+    }
     // Retain the allocation across settled batches, as relay_land clears
     // this vector under the same lock before the next relay_take call.
     line.in_hand.clear();
