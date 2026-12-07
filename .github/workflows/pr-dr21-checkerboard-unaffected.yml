@@ -1,0 +1,51 @@
+name: PR DR21 checkerboard unaffected qualification
+on:
+  push:
+    branches: ['pr/dr21-checkerboard-unaffected-20261207']
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_AMBIENT: 'constant:0.25'
+      VICTORY_BVH_BUILDER: '0'
+      VICTORY_AMBIENT_RT: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr19_checkerboard -- --nocapture --test-threads=1
+          cargo test --locked -p victory-gpu --release --lib pr_checkerboard -- --nocapture --test-threads=1 | tee paired.log
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups=defaultdict(list)
+          for kind, workload, block, candidate, ns in re.findall(r'PR_CB_(CLASSIFIER|DISPATCH) kind=(\w+) block=(\d+) candidate=(true|false) ns=(\d+)', open('paired.log').read()):
+              groups[kind, workload, int(block)].append((candidate=='true',int(ns)))
+          assert len(groups)==56, len(groups)
+          pairs=defaultdict(list)
+          for (kind, workload, block),rows in groups.items():
+              assert len(rows)==4
+              for a,b in (rows[:2],rows[2:]):
+                  assert a[0]!=b[0]
+                  base,cand=(b[1],a[1]) if a[0] else (a[1],b[1])
+                  pairs[kind,workload].append(100*(cand-base)/base)
+          bad=[]
+          for k,v in sorted(pairs.items()):
+              assert len(v)==16
+              pct=statistics.median(v)
+              print('PR_CB_GATE',k,pct)
+              if pct>0: bad.append((k,pct))
+          assert not bad,bad
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checkerboard-paired
+          path: paired.log
