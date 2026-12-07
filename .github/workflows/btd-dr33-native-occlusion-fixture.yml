@@ -1,0 +1,14 @@
+name: DR XXXIII native occlusion fixture
+on:
+  push:
+    branches: ['btd/dr33-native-occlusion-fixture-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr33_native_occlusion_oracle -- --nocapture --test-threads=1
