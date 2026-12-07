@@ -157,3 +157,49 @@ mod tests {
         }
     }
 }
+
+// Isolated prototype: real guest COM identity with a separately retained native heap.
+// Not wired to guest Begin/End/Resolve. Admission must be proven for the actual consumer.
+#[cfg(all(windows, test))]
+pub(crate) struct Dr35GuestQuery {
+    guest: This,
+    pub native: windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap,
+}
+#[cfg(all(windows, test))]
+impl Dr35GuestQuery {
+    pub(crate) fn new(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, count: u32) -> Self {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut native: Option<ID3D12QueryHeap> = None;
+        unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: count, NodeMask: 0,
+        }, &mut native).unwrap(); }
+        let mut guest = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &Desc { kind: 0, count, nodes: 0 },
+            &HEAP_IIDS[0], &mut guest), object::S_OK);
+        Self { guest, native: native.unwrap() }
+    }
+}
+#[cfg(all(windows, test))]
+impl Drop for Dr35GuestQuery {
+    fn drop(&mut self) {
+        assert_eq!(release(self.guest), 0);
+    }
+}
+
+// A proof token belongs to this recording and an exact consumer, never a naked query index.
+#[cfg(all(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dr35VisibilityProof {
+    pub generation: u64,
+    pub index: u32,
+    pub state: u64,
+    pub side_effect_free: bool,
+    pub conservative: bool,
+}
+#[cfg(all(windows, test))]
+pub(crate) fn dr35_admit(enabled: bool, capacity: u32, producer: Dr35VisibilityProof,
+    consumer: Dr35VisibilityProof) -> Option<u64> {
+    (enabled && producer == consumer && producer.generation != 0 &&
+        producer.index < capacity && producer.side_effect_free && producer.conservative)
+        .then_some(u64::from(producer.index) * 8)
+}

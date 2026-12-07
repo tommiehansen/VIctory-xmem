@@ -10484,3 +10484,10 @@ fn long_frame() {
         }
     }
 }
+
+#[cfg(test)]
+impl Host {
+    pub(crate) fn dr35_timestamp_frequency(&self) -> u64 {
+        unsafe { self.queue.GetTimestampFrequency().unwrap() }
+    }
+}
