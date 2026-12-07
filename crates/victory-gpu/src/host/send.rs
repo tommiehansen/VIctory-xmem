@@ -629,7 +629,73 @@ impl StagedCapture {
     }
 }
 
+// DR XVIII / LARP #1309 (GPL-3.0-or-later). Reserve and enqueue a
+// disjoint immutable upload slice under the registry lock; finish its
+// exact copy before returning to the announcing title thread. Unlike
+// the reference, a failed/abandoned copy must poison, not upload zeros.
+#[must_use]
+pub(crate) struct DeferredEventCopy {
+    capture:StagedCapture,
+    source:usize,
+    direct_read:bool,
+    ready:std::sync::Arc<std::sync::OnceLock<bool>>,
+}
+
+impl DeferredEventCopy {
+    pub(crate) fn completion(&self)->std::sync::Arc<std::sync::OnceLock<bool>>{
+        self.ready.clone()
+    }
+
+    pub(crate) fn finish(self)->bool{
+        let dst=self.capture.memory.data+self.capture.offset;
+        let ok=read_event_bytes(self.direct_read,self.source,dst,self.capture.len);
+        let _=self.ready.set(ok);
+        ok
+    }
+}
+
+impl Drop for DeferredEventCopy {
+    fn drop(&mut self){
+        // A drain must not wait forever or submit an uninitialized slice
+        // if its producer unwinds or is abandoned.
+        let _=self.ready.set(false);
+    }
+}
+
+fn read_event_bytes(direct_read:bool,src:usize,dst:usize,len:usize)->bool{
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let direct=direct_read && unsafe{crate::safecopy::copy_event(dst as *mut u8,src as *const u8,len)};
+    if !direct {
+        let mut done=0usize;
+        if unsafe{ReadProcessMemory(GetCurrentProcess(),src as *const _,dst as *mut _,len,&mut done)}==0
+            || done!=len{return false;}
+        // Kernel fallback must publish the same write-combined bytes
+        // before readiness becomes visible on another core.
+        #[cfg(target_arch="x86_64")]
+        unsafe{std::arch::x86_64::_mm_sfence();}
+        #[cfg(not(target_arch="x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    if direct{DIRECT_CAPTURE_BYTES.fetch_add(len as u64,Ordering::Relaxed);}
+    true
+}
+
 impl EventStaging {
+    pub(crate) fn reserve_deferred(&mut self,src:usize,len:usize)
+        ->Option<(StagedCapture,DeferredEventCopy)>{
+        if len==0 || src.checked_add(len).is_none(){return None;}
+        let offset=self.cut_offset(len)?;
+        let end=offset.checked_add(len)?;
+        self.memory.data.checked_add(end)?;
+        self.used=end;
+        let capture=StagedCapture{memory:self.memory.clone(),offset,len};
+        let copy=DeferredEventCopy{capture:capture.clone(),source:src,direct_read:self.direct_read,
+            ready:std::sync::Arc::new(std::sync::OnceLock::new())};
+        Some((capture,copy))
+    }
+
     pub(super) fn reserve(host:&Host)->Option<Self> {
         Self::reserve_size(host,16<<20)
     }
@@ -710,8 +776,6 @@ impl EventStaging {
     /// The logical title payload is read exactly. Only the placement's
     /// private trailing padding is initialized to zero.
     pub(crate) fn capture_padded(&mut self,src:usize,len:usize,total:usize)->Result<Option<StagedCapture>,()> {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
         if total<len || total-len>=256{return Err(());}
         let Some(offset)=self.cut_offset(total) else {return Ok(None);};
         let end=offset.checked_add(total).ok_or(())?;
@@ -721,14 +785,7 @@ impl EventStaging {
         // does not acquire mapping/guard locks; sfence publishes WC writes.
         // On fault or unavailable handler retry the *entire* exact kernel
         // read, never publish a partially copied or zero-filled range.
-        let direct=self.direct_read && unsafe{crate::safecopy::copy_event(dst as *mut u8,src as *const u8,len)};
-        if !direct {
-            let mut done=0usize;
-            if unsafe {ReadProcessMemory(GetCurrentProcess(),src as *const _,dst as *mut _,len,&mut done)}==0
-                || done!=len {return Err(());}
-        }
-        #[cfg(test)]
-        if direct {DIRECT_CAPTURE_BYTES.fetch_add(len as u64,Ordering::Relaxed);}
+        if !read_event_bytes(self.direct_read,src,dst,len){return Err(());}
         if total!=len{
             unsafe{std::ptr::write_bytes((dst as *mut u8).add(len),0,total-len);}
             #[cfg(target_arch="x86_64")]
