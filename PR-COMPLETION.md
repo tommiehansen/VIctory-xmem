@@ -1,10 +1,11 @@
 # PR — DR XXI current delivery and qualification (2026-12-07)
 Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 25% delivery / 35% regression / 40% integration and maintenance. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
-Lead acknowledged: #760–765 published, #760–764 mergeable. New Sample Mask/Queued Fence handoffs pending. Integrate #755, transfer diagnostics only.
-- #762 Lane Direct Head Ready 960b3559d72168ea690dad1b869286ec2ef9dece, exact 2 blobs pin 5a1ee11040bc6d8a377418ff389df459911099f2 CI47823562336 SUCCESS, 8 exact tests, single/ready/mixed/blocked/GPU -25/-47.9232/-45.9646/-36.2158/-2.563%. Coordinate #761/queued fence.
-- #761 Barrier Lifetime Ready c557250fdc715388872cf1c571c5d9e0bcf2c77a, exact 3 blobs pin 7523e86aeaffeb7d1d1feaa7a9fda90e300efe9f CI47822047411 SUCCESS, 4 exact tests, global/UAV/alias -0.7148/-1.3618/-0.7182%. Host/list overlaps #755/#760/Lane.
-- #760 Sync Fence Retirement Ready 3ab6c32e18ff965a2f301f296bb39d131000ce9c, exact host.rs pin 5a67f69066d8cd2fe52c876c6868e2a2b697a7a6 CI47820916103 SUCCESS, 3 exact tests, empty/clear -0.0365/-4.6368%. Mergeable; coordinate #755. Baseline premature retirement CI47811284298.
+Lead acknowledged: #760–765 published, #760–764 mergeable. Sample Mask handoff pending. Integrate #755, transfer diagnostics only.
+- #762 Lane Direct Head Ready/mergeable 960b3559, pin 5a1ee110 CI47823562336, 8 exact, five gates -2.563..-47.9232%. Full pins archived.
+- #767 Queued Fence Ready 3d0007a80bf0f721d24cb3d8c9f38b2ca2b87e6d, exact six blobs pin 158314f6d714bf236754f72ec238a7e78018756c CI47826032000 both jobs SUCCESS, six exact, five gates -48.8436/-16.7354/-4.4629/-47.3371/-23.9187%. Coordinate #755/#760/#762. Real owned fences in fixtures.
+- #761 Barrier Lifetime Ready/mergeable c557250f, pin 7523e86a CI47822047411, 4 exact, global/UAV/alias -0.7148/-1.3618/-0.7182%. Full pins archived.
+- #760 Sync Fence Ready/mergeable 3ab6c32e, pin 5a67f690 CI47820916103, 3 exact, empty/clear -0.0365/-4.6368%, baseline premature retirement CI47811284298. Full pins archived.
 
 Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-KYTY-NATIVE-GPU-HANDOFF.md). Credit exact reference commits/authors in Why; verify license, distinguish inspiration/reuse, no imported FPS.
 
