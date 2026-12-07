@@ -1,4 +1,6 @@
 # Dev — DR L implementation and production delivery
+
+Superseded status: [DR L continuation](DR-L-CONTINUATION-DEV-CHECKPOINT.md). This file retains historical source/CI evidence.
 2026-12-07 | allocation Occlusion 55%, Depth 20%, PSO 20%, #709 5%.
 Previous: [XLVIII](DR-XLVIII-DEV-CHECKPOINT.md), [XLVII](DR-XLVII-DEV-CHECKPOINT.md), [policy](ACTIVE-CHECKPOINT.md). XLIX analyzed but did not implement. Frozen #774 and #779 unchanged. No capture dependency, no weakened gates.
 
