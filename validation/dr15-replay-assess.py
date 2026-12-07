@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read native DR XV replay logs; keep correctness, preparation and wall separate."""
 import argparse
+import math
 import pathlib
 import re
 import statistics
@@ -11,6 +12,8 @@ import unittest
 ORDER = ("baseline", "semantic", "semantic", "baseline",
          "semantic", "baseline", "baseline", "semantic")
 SCENARIOS = ("clean", "sparse", "dense", "burst")
+CONFIDENCE_ORDER = ORDER * 4  # eight independently started four-process blocks
+CONFIDENCE_T90 = 1.4149239276488585  # one-sided Student t, df=7
 PRIMARY_FRAMES = 1024
 WARM = 16
 FIELDS = ("wall_ns", "prep_us", "announce_ns", "gpu_interval_us", "pack_us")
@@ -135,7 +138,57 @@ def report(blocks):
 	              "Exact readback is a separate correctness gate. Inconclusive performance is not promotion evidence."])
 	return "\n".join(lines) + "\n", decision
 
+def paired_confidence(blocks, name):
+	# A fixed four-process block is the sampling unit, not a frame.
+	# Each block has two baseline and two candidate processes. Keep
+	# every process; never stop early or select favorable repetitions.
+	if len(blocks) != len(CONFIDENCE_ORDER):
+		raise ValueError("incomplete paired confidence evidence")
+	differences = []
+	for start in range(0, len(blocks), 4):
+		pairs = list(zip(CONFIDENCE_ORDER[start:start+4], blocks[start:start+4]))
+		b = statistics.mean(value(rows, name) for mode, rows in pairs if mode == "baseline")
+		c = statistics.mean(value(rows, name) for mode, rows in pairs if mode == "semantic")
+		differences.append(c-b)
+	mean = statistics.mean(differences)
+	upper = mean + CONFIDENCE_T90 * statistics.stdev(differences) / math.sqrt(len(differences))
+	base = value([r for mode, rows in zip(CONFIDENCE_ORDER, blocks) if mode == "baseline" for r in rows], name)
+	candidate = value([r for mode, rows in zip(CONFIDENCE_ORDER, blocks) if mode == "semantic" for r in rows], name)
+	qualified = upper <= 0 and candidate <= base and all(statistics.mean(differences[i::2]) <= 0 for i in (0,1))
+	return base, candidate, mean, upper, qualified
+
+def confidence_report(blocks, dedup=False):
+	scenarios = DEDUP_SCENARIOS if dedup else SCENARIOS
+	metrics = ("announce_ns", "wall_ns", "uploaded") if dedup else ("wall_ns", "p50", "p95", "prep_us", "announce_ns", "pack_us", "gpu_interval_us")
+	lines = ["## Fixed independent-block 90% one-sided confidence assessment",
+	         "32 isolated processes, eight paired ABBA/BAAB blocks. Each block is one observation; no frame-level pseudo-replication.",
+	         "The upper bound is for the mean paired block difference (Student t; approximate under independent block sampling).",
+	         "Pooled results and both orientation means must also be nonpositive. This is additional evidence, not a waiver of any original gate.",
+	         "", "| Scenario | Metric | Baseline | Candidate | Paired mean delta | 90% upper delta | Qualified |",
+	         "|---|---|---:|---:|---:|---:|---|"]
+	ok = True
+	for kind in scenarios:
+		rows = [b[kind] for b in blocks]
+		for name in metrics:
+			b,c,delta,upper,qualified = paired_confidence(rows,name)
+			ok &= qualified
+			scale = 1e6 if dedup and name != "uploaded" else (1000 if not dedup and name in ("wall_ns","p50","p95","announce_ns") else 1)
+			unit = ("bytes" if name == "uploaded" else "ms/16 frames") if dedup else "us"
+			lines.append(f"| {kind} | {name} ({unit}) | {b/scale:.3f} | {c/scale:.3f} | {delta/scale:+.3f} | {upper/scale:+.3f} | {'yes' if qualified else 'no'} |")
+	lines.append(f"\n**90% paired confidence assessment: {'qualified' if ok else 'not established'}.**")
+	return "\n".join(lines)+"\n",ok
+
 class TestAssessment(unittest.TestCase):
+	def test_paired_confidence_requires_all_fixed_blocks(self):
+		def blocks(delta):
+			return [[{"wall_ns": 100 + (delta[i//4] if mode == "semantic" else 0)}] for i,mode in enumerate(CONFIDENCE_ORDER)]
+		self.assertTrue(paired_confidence(blocks([-10]*8),"wall_ns")[-1])
+		self.assertFalse(paired_confidence(blocks([10]*8),"wall_ns")[-1])
+		self.assertFalse(paired_confidence(blocks([-20,20]*4),"wall_ns")[-1])
+		self.assertTrue(paired_confidence(blocks([0]*8),"wall_ns")[-1])
+		with self.assertRaises(ValueError):
+			paired_confidence(blocks([-10]*8)[:-1],"wall_ns")
+
 	def test_component_regression_blocks_promotion(self):
 		from unittest.mock import patch
 		blocks = [{kind: {} for kind in SCENARIOS} for _ in range(8)]
@@ -295,10 +348,19 @@ def main():
 	p.add_argument("--require-no-regression", action="store_true")
 	p.add_argument("--aa-control", action="store_true")
 	p.add_argument("--dedup", action="store_true")
+	p.add_argument("--paired-confidence", action="store_true")
 	args = p.parse_args()
 	if args.self_test:
 		suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in (TestAssessment, TestDedupAssessment))
 		return 0 if unittest.TextTestRunner().run(suite).wasSuccessful() else 1
+	if args.paired_confidence:
+		loader = load_dedup if args.dedup else load_block
+		prefix = "dr15-dedup-" if args.dedup else "dr15-replay-"
+		blocks = [loader(args.logs / f"{prefix}{i}.log",mode) for i,mode in enumerate(CONFIDENCE_ORDER)]
+		md,qualified = confidence_report(blocks,args.dedup)
+		args.output.write_text(md,encoding="utf-8")
+		print(md)
+		return int(not qualified and args.require_no_regression)
 	if args.aa_control:
 		blocks = [load_block(args.logs / f"dr15-control-{i}.log", "baseline") for i in range(len(ORDER))]
 		md = aa_report(blocks)

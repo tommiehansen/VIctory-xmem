@@ -492,3 +492,56 @@ jobs:
             dr15-replay-assessment.md
             dr15-aa-control.md
           if-no-files-found: warn
+
+  replay-confidence:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Predeclared independent replay blocks for 90 percent paired confidence
+        shell: pwsh
+        env:
+          DR15_REPLAY_FRAMES: '1024'
+        run: |
+          New-Item -ItemType Directory -Force dr15-confidence-replay | Out-Null
+          $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic') * 4
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-confidence-replay/dr15-replay-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+          }
+          python validation/dr15-replay-assess.py --paired-confidence --logs dr15-confidence-replay --output dr15-confidence-replay/assessment.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dr15-confidence-replay/assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Predeclared watched and untracked HeapFeed confidence blocks
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $blocks = @('0','1','1','0','1','0','0','1') * 4
+          foreach ($kind in @('untracked','watched')) {
+            $dir = "dr15-confidence-$kind"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $env:DR15_WATCHED_HEAP = if ($kind -eq 'watched') {'1'} else {'0'}
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+              $log = "$dir/dr15-dedup-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not (Select-String -Path $log -Pattern "DR15_HEAP_DEDUP_EXACT enabled=$($blocks[$i]) frames=16" -Quiet)) { exit 1 }
+            }
+            python validation/dr15-replay-assess.py --dedup --paired-confidence --logs $dir --output "$dir/assessment.md"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Get-Content "$dir/assessment.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+      - name: Retain every confidence block
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr15-confidence
+          path: dr15-confidence-*/**
+          if-no-files-found: warn
