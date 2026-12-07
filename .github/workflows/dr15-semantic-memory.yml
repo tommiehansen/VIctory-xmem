@@ -215,6 +215,18 @@ jobs:
             if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
             if (@(Select-String -Path $log -Pattern 'DR15_REPLAY mode=.* exact=1').Count -ne 4) { exit 1 }
           }
+      - name: Exact write-watch snapshot with intervening ordinary refresh resets
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_watched_dedup_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-watched-exact.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-watched-exact.log -Pattern 'DR15_WATCHED_DEDUP_EXACT bytes=1048576 compared=12288 uploaded=8192 clean_compared=0 journal_reset=1' -Quiet)) { exit 1 }
+      - name: Watched snapshot strict capture timing ABBA and BAAB
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_watched_dedup_timing -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-watched-timing.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@(Select-String -Path dr15-watched-timing.log -Pattern 'DR15_WATCH_TIMING_DECISION.*qualified=1').Count -ne 4) { exit 1 }
       - name: Exact sparse dense and concurrent HeapFeed dedup ABBA and BAAB
         if: ${{ !cancelled() }}
         shell: pwsh
