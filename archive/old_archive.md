@@ -17,3 +17,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXV prior register](2026-12-07/PHASES-8-10-94847f91.md) — byte-identical blob `94847f91b1ee1e11e2f698d43d3f65100ec5813b`, pin `4faf7d35a33bc7005df642c1040b417cdc0e909e`; full prior handoffs and exact negative timing evidence.
 
 - [DR XXVI delivery and prior depth-twin register](2026-12-07/PHASES-8-10-66582bda.md) — byte-identical blob `66582bdae56f051ef69d39056df49b5da10ad218`, pin `364215b0aa42c8526b7bb9a2356dc10ca4e105df`; full prior handoffs and exact negative timing evidence.
+
+- [DR XXVII prior register](2026-12-07/PHASES-8-10-6a4e090d.md) — byte-identical blob `6a4e090d6eec7adbf842ed0a1ac3f28bb87a4aeb`, pin `456055693666debf160e81704c6cd906444779b6`; full prior handoffs and exact negative timing evidence.
