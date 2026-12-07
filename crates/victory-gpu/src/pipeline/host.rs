@@ -552,6 +552,14 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        #[cfg(test)]
+        if TEST_QUERY_OPTIONS19.get() {
+            return Self::new_inner::<true>(shaders, g);
+        }
+        Self::new_inner::<false>(shaders, g)
+    }
+
+    fn new_inner<const BASELINE: bool>(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -571,17 +579,29 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+        let (first, second) = if let Some(cs) = compute {
+            ((cs, D3D12_SHADER_VISIBILITY_ALL), None)
         } else {
             let first = match (mesh, find("vertex")) {
                 (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
-            stages
+            (first, find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)))
+        };
+        // At most two stages are admitted above. No temporary heap list is needed.
+        let stack;
+        let original;
+        let stages = if BASELINE {
+            original = {
+                let mut v = vec![first];
+                v.extend(second);
+                v
+            };
+            original.as_slice()
+        } else {
+            stack = [first, second.unwrap_or(first)];
+            &stack[..1 + usize::from(second.is_some())]
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse(
@@ -591,7 +611,7 @@ impl HostPipeline {
         }
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
-            for (s, _) in &stages {
+            for (s, _) in stages {
                 s.translated()?;
             }
         }
@@ -599,7 +619,7 @@ impl HostPipeline {
 
         let aniso_point_mip_supported = host.aniso_point_mip_supported;
         #[cfg(test)]
-        let aniso_point_mip_supported = if TEST_QUERY_OPTIONS19.get() {
+        let aniso_point_mip_supported = if BASELINE {
             TEST_OPTIONS19_QUERIES.set(TEST_OPTIONS19_QUERIES.get() + 1);
             crate::host::aniso_point_mip_support(&host.device)
         } else {
@@ -613,7 +633,7 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
+        for &(shader, visibility) in stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
