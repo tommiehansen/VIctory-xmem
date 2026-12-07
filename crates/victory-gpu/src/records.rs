@@ -726,6 +726,18 @@ mod native_record_tests {
             unsafe { (handle as *mut u32).write(words[0]); }
             assert_eq!(native_raw_null_index(&p), Some(permanent));
         }
+        // Multiple keys must use the existing complete-table path, and an
+        // invalid record must not hit even when its old key is cached.
+        let mut other_slot = [0u64; 4];
+        let other = dev2_minimum_prepared(&p.buffer, &mut other_slot, 32);
+        let pair = [p.clone(), other];
+        let first = list.prepare_native_raw_minimum(&pair).unwrap();
+        assert_eq!(list.prepare_native_raw(&pair).unwrap(), first);
+        unsafe { (handle as *mut u32).write(words[0] ^ 1); }
+        assert!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).is_none());
+        assert!(list.prepare_native_raw_minimum(&pair).is_none());
+        unsafe { (handle as *mut u32).write(words[0]); }
+        assert_eq!(list.prepare_native_raw_minimum(&pair).unwrap(), first);
         println!("DEV2_A5_NULL_LEASE_EXACT permanent={permanent:?}");
     }
 
