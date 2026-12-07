@@ -375,9 +375,21 @@ impl Table {
         let source = self.sources.iter().position(|&s| s == id && s != 0)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(stride.checked_mul(count)?)?;
-        for i in 0..count {
-            if self.known.contains_key(&(source, offset + i * stride, kind)) {
+        // For a sparse table inspect the occupied keys once, not every
+        // proposed slot. Large tables keep the bounded per-record probes.
+        if self.known.capacity() <= count as usize {
+            let end = offset + stride * count;
+            if self.known.keys().any(|&(s, at, k)|
+                s == source && k == kind && at >= offset && at < end
+                    && (at - offset).is_multiple_of(stride))
+            {
                 return None;
+            }
+        } else {
+            for i in 0..count {
+                if self.known.contains_key(&(source, offset + i * stride, kind)) {
+                    return None;
+                }
             }
         }
         Some(u64::from(self.base + self.times.len() as u32 * SLOT))
@@ -762,4 +774,36 @@ mod dr33_tests {
         println!("DR37_PADDED_TABLE_EXACT cases=12");
         println!("DR33_CLAMP_TABLE_EXACT cases=12");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dr45_sparse_run_preflight_exact() {
+    // All comparisons use the existing per-record lookup as the oracle.
+    // Include empty/small tables, dense tables, other sources/kinds,
+    // boundaries and keys lying between the proposed records.
+    let mut cases = 0u32;
+    for kind in 0..=1 {
+        let stride = words(kind).unwrap() * 4;
+        for count in 8..=32u32 {
+            for entries in [0u32, 1, 3, 7, 15, 31, 63] {
+                for pattern in 0..5u32 {
+                    let mut table = Table::default();
+                    table.sources = [1, 2, 0, 0];
+                    let offset = 256u32;
+                    for i in 0..entries {
+                        let at = offset - stride + i * stride + if pattern == 1 {4} else {0};
+                        let source = if pattern == 2 {1} else {0};
+                        let k = if pattern == 3 {1-kind} else {kind};
+                        let at = if pattern == 4 {at + count * stride} else {at};
+                        table.known.insert((source, at, k), i);
+                    }
+                    let expected = !(0..count).any(|i| table.known.contains_key(&(0, offset+i*stride, kind)));
+                    assert_eq!(table.run_place(1, u64::from(offset), kind, stride, count).is_some(), expected);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    println!("DR45_SPARSE_RUN_EXACT cases={cases}");
 }

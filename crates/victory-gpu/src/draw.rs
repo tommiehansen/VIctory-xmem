@@ -5730,7 +5730,7 @@ impl State {
         let offset = args.offset(arguments);
         let batch = self.batch.as_mut().filter(|b| b.wrote == 0)?;
         let (at, signature) = batch.table.place_run_if(args.source(), offset, kind, stride, count, native, || {
-            let signature = host_signature(kind, stride)?;
+            let signature = host_signature_borrowed(kind, stride)?;
             // A single current named-buffer proof suffices when every
             // original lookup would select the same latest entry. Keep the
             // exact per-record identity checks for all other cases.

@@ -37,6 +37,8 @@ jobs:
           grep 'DR34_STATE_EXACT pixels=276480' grouped.log
           grep 'DR44_NAMED_RUN_PROOF_EXACT cases=66' grouped.log
           test "$(grep -c 'DR34_STATE_GATE count=' grouped.log)" -eq 5
+          cargo test --locked -p victory-gpu --release --lib dr45_sparse_run_preflight_exact -- --nocapture --test-threads=1 | tee sparse-run.log
+          grep 'DR45_SPARSE_RUN_EXACT cases=1750' sparse-run.log
           cargo test --locked -p victory-gpu --release --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
           # Rejected DR38/39 variants remain in source and archived CI evidence.
           VICTORY_MULTIDRAW_TEST_LARGE=1 cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee native-large.log
