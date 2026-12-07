@@ -210,6 +210,9 @@ pub(crate) struct Captured {
 
 // Only outstanding large captures are tracked. They already own a
 // position in pending, and do not form another ownership registry.
+#[cfg(all(windows,test))]
+pub(crate) static UNLOCKED_WAIT_STARTED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(windows)]
 struct UnlockedEvent {
     span:Span,
@@ -524,6 +527,10 @@ impl Graphics {
         self.unlocked.retain(|event|{
             let wait=span.is_some_and(|s|s.overlaps(event.span)) ||
                 through.is_some_and(|r|event.revision<=r);
+            #[cfg(test)]
+            if wait && event.ready.get().is_none(){
+                UNLOCKED_WAIT_STARTED.fetch_add(1,std::sync::atomic::Ordering::Release);
+            }
             let ready=if wait{Some(*event.ready.wait())}else{event.ready.get().copied()};
             match ready {
                 Some(done)=>{ok &= done;false},
