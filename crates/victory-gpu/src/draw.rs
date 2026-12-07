@@ -1013,18 +1013,47 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex streams of
 /// a cutscene frame reach further, and what lay past the first megabyte was
 /// never brought up to date - meshes without bodies, exploded triangles.
+fn native_root_cbv(list:&HostList,address:u64,len:usize)->Option<ID3D12Resource>{
+    let buffer=list.place_source(address as usize,len.min(64<<10))?;
+    unsafe{list.list.ResourceBarrier(&[crate::host::transition(&buffer,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);}
+    Some(buffer)
+}
+
+enum IndirectInput{
+    Native(crate::semantic_pieces::native::View),
+    Ordinary(std::sync::Arc<crate::shadow::Shadow>,u64),
+}
+impl IndirectInput{
+    fn buffer(&self)->&ID3D12Resource{
+        match self{Self::Native(v)=>v.binding.buffer(),Self::Ordinary(s,_)=>&s.buffer}
+    }
+    fn offset(&self)->u64{
+        match self{Self::Native(v)=>v.offset,Self::Ordinary(s,at)=>s.offset(*at)}
+    }
+    fn args(&self)->(&ID3D12Resource,u64){(self.buffer(),self.offset())}
+}
+fn indirect_input(list:&HostList,address:u64,bytes:u64)->Option<IndirectInput>{
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(bytes).ok()?){
+        let view=crate::semantic_observer::piece_view(address,usize::try_from(bytes).ok()?)?;
+        view.binding.retain(list);
+        Some(IndirectInput::Native(view))
+    }else{
+        let shadow=crate::shadow::find(address,bytes)?;
+        if shadow.left(address)<bytes{return None;}
+        shadow.refresh(list,address,bytes);
+        Some(IndirectInput::Ordinary(shadow,address))
+    }
+}
+
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if crate::semantic_observer::piece_overlaps(address,1){
         let view=crate::semantic_observer::piece_tail(address)?;
         // Unaligned root CBVs must be rebased on the GPU, not copied
         // from the potentially stale or revoked system generation.
         if !srv && !view.gpu.is_multiple_of(256) {
-            let buffer=list.place_source(address as usize,view.len.min(64<<10))?;
-            unsafe{
-                list.list.ResourceBarrier(&[crate::host::transition(&buffer,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
-                return Some(buffer.GetGPUVirtualAddress());
-            }
+            let buffer=native_root_cbv(list,address,view.len)?;
+            return Some(unsafe{buffer.GetGPUVirtualAddress()});
         }
         view.binding.retain(list);
         return Some(view.gpu);
@@ -5849,23 +5878,10 @@ impl State {
             // No speculative window/batch across a native generation.
             self.window=None;
             self.batch=None;
-            let source=|address:u64,bytes:u64|->Option<(ID3D12Resource,u64)>{
-                if crate::semantic_observer::piece_overlaps(address,usize::try_from(bytes).ok()?){
-                    let view=crate::semantic_observer::piece_view(address,usize::try_from(bytes).ok()?)?;
-                    view.binding.retain(list);
-                    Some((view.binding.buffer().clone(),view.offset))
-                }else{
-                    let shadow=crate::shadow::find(address,bytes)?;
-                    if shadow.left(address)<bytes{return None;}
-                    shadow.refresh(list,address,bytes);
-                    list.keep(&shadow.buffer);
-                    Some((shadow.buffer.clone(),shadow.offset(address)))
-                }
-            };
-            let Some((args,offset))=source(arguments,len)else{return false;};
-            let counter=match count{Some(address)=>match source(address,4){Some(v)=>Some(v),None=>return false},None=>None};
-            let Some(bounded)=crate::indirect::bound(list,(&args,offset),
-                counter.as_ref().map(|(buffer,offset)|(buffer,*offset)),(kind,stride,max))else{return false;};
+            let Some(args)=indirect_input(list,arguments,len)else{return false;};
+            let counter=match count{Some(address)=>match indirect_input(list,address,4){Some(v)=>Some(v),None=>return false},None=>None};
+            let Some(bounded)=crate::indirect::bound(list,args.args(),
+                counter.as_ref().map(IndirectInput::args),(kind,stride,max))else{return false;};
             self.host_pipeline=0;
             self.host_roots[1]=0;
             (bounded,0,counter)
@@ -6009,7 +6025,7 @@ impl State {
                 (bounded, 0)
             }
         };
-            (bounded,at,counter.map(|(s,at)|(s.buffer.clone(),s.offset(at))))
+            (bounded,at,counter.map(|(s,at)|IndirectInput::Ordinary(s,at)))
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -6067,8 +6083,8 @@ impl State {
                 max,
                 &bounded,
                 at,
-                execution_count.as_ref().map(|(buffer,_)|buffer),
-                execution_count.as_ref().map_or(0,|(_,offset)|*offset),
+                execution_count.as_ref().map(IndirectInput::buffer),
+                execution_count.as_ref().map_or(0,IndirectInput::offset),
             )
         };
         #[cfg(feature = "diagnostics")]
@@ -6728,4 +6744,45 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="requires WARP and isolated process"]
+fn dr15_native_indirect_cbv_warp_exact(){
+    use crate::semantic_observer as pieces;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=crate::host::host().expect("WARP");
+    pieces::hooked();
+    assert!(unsafe{pieces::open_pieces(1<<36,1)});
+    let mut system=vec![0x51u8;4096];
+    let words=[3u32,2,1,1,1,1];
+    for (i,w) in words.iter().enumerate(){system[4+i*4..8+i*4].copy_from_slice(&w.to_le_bytes());}
+    system[128..132].copy_from_slice(&1u32.to_le_bytes());
+    let address=unsafe{pieces::test_allocate_piece(17,&system)}.expect("native arguments");
+    let list=host.new_list().unwrap();
+    let args=indirect_input(&list,address+4,24).expect("native args");
+    let count=indirect_input(&list,address+128,4).expect("native count");
+    assert!(indirect_input(&list,address+4092,8).is_none());
+    let clamped=crate::indirect::bound(&list,args.args(),Some(count.args()),(2,12,2)).expect("native clamp");
+    let cbv=native_root_cbv(&list,address+4,256).expect("unaligned native CBV");
+    assert!(unsafe{cbv.GetGPUVirtualAddress()}.is_multiple_of(256));
+    let back=host.read_back_buffer(280).unwrap();list.keep(&back);
+    unsafe{
+        list.list.ResourceBarrier(&[
+            crate::host::transition(&clamped,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE),
+            crate::host::transition(&cbv,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.list.CopyBufferRegion(&back,0,&clamped,0,24);
+        list.list.CopyBufferRegion(&back,24,&cbv,0,256);
+    }
+    list.close();host.execute(&[&list]);
+    unsafe{
+        let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+        let data=std::slice::from_raw_parts(data.cast::<u8>(),280);
+        assert_eq!(&data[..12],&system[4..16]);
+        assert_eq!(&data[12..24],&[0;12]);
+        assert_eq!(&data[24..],&system[4..260]);
+        back.Unmap(0,None);
+    }
+    println!("DR15_NATIVE_INDIRECT_CBV_EXACT bytes=280");
 }

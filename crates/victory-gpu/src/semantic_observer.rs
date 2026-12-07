@@ -846,6 +846,14 @@ mod tests {
 }
 
 #[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) unsafe fn test_allocate_piece(object:usize,system:&[u8])->Option<u64>{
+    let mut version=None;
+    with_registry(|r|version=r.allocate(object,Span::new(system.as_ptr() as usize,system.len()).unwrap(),true,true));
+    version?;
+    unsafe{make_uploaded_piece(object)}
+}
+
+#[cfg(all(windows,test,feature="diagnostics"))]
 #[test]
 #[ignore="requires WARP and an isolated process"]
 fn dr15_queued_piece_upload_warp_exact(){

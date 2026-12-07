@@ -750,6 +750,31 @@ impl Memory {
         self.piece_revision=revision;
     }
 
+    // Open only the pages named by a declared native GPU writer. The
+    // slot is retained by the list's directory epoch and placement lease.
+    fn open_piece_pages(&mut self,at:u64,len:usize)->bool{
+        let Some(end)=at.checked_add(len as u64)else{return false;};
+        if len==0{return false;}
+        let first=at/PAGE;let last=end.div_ceil(PAGE);
+        for page in first..last{
+            let Some(n)=self.copy_of(page)else{return false;};
+            let Some(slot)=self.piece_slots.values().find(|s|piece_number(s.index)==Some(n) && s.visible)else{return false;};
+            let Some(offset)=(page*PAGE).checked_sub(slot.start)else{return false;};
+            if offset>=slot.bytes{return false;}
+        }
+        let mut changed=false;
+        for page in first..last{
+            let entry=self.entry(page);
+            let (flags,offset)=unsafe{(entry.read(),entry.add(1).read())};
+            if flags & MEMORY_READ_ONLY!=0{
+                fill(entry,self.copy_of(page).unwrap(),u64::from(offset));
+                changed=true;
+            }
+        }
+        if changed{crate::watch::wrote(self.entry(first) as usize,(last-first) as usize*8);}
+        true
+    }
+
     /// Another arena's pages.
     fn another(&mut self) -> bool {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
@@ -1726,6 +1751,7 @@ pub(crate) fn ready(
             let view=crate::semantic_observer::piece_tail(at)?;
             if view.read_only || !m.map(at/PAGE){return None;}
             let written=crate::semantic_observer::declare_piece_writer(at,view.len)?;
+            if !m.open_piece_pages(at,view.len){return None;}
             written.binding.retain(list);
         }
     }
@@ -2357,6 +2383,11 @@ fn dr15_piece_directory_warp_exact(){
     let offset=(page*PAGE-start) as u32;
     let expected_words=[(index as u32+1)|MEMORY_READ_ONLY,offset];
     assert_eq!(m.copy_of(page),Some(index));
+    assert!(m.open_piece_pages(address,N));
+    assert_eq!(unsafe{m.entry(page).read()},index as u32+1);
+    // Restore the read-only test arm before recording its consumer.
+    close(m.entry(page),index,u64::from(offset));
+    crate::watch::wrote(m.entry(page) as usize,8);
     let reader=book.directory_reader();
     let back=host.read_back_buffer(8+N as u64).unwrap();
     let consumer=host.new_list().unwrap();

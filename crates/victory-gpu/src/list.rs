@@ -2200,11 +2200,16 @@ extern "system" fn execute_indirect(
         return;
     };
     #[cfg(windows)]
-    let address=crate::resource::buffer_gpu_extent(arguments).and_then(|(base,size)|
-        (offset.checked_add(u64::from(stride)*u64::from(max.max(1)))?<=size).then(||base.checked_add(offset)).flatten());
+    let address=crate::resource::buffer_gpu_extent(arguments).and_then(|(base,size)|{
+        if crate::semantic_observer::piece_overlaps(base,1) &&
+            offset.checked_add(u64::from(stride)*u64::from(max.max(1)))?>size{return None;}
+        base.checked_add(offset)
+    });
     #[cfg(windows)]
-    let counter=crate::resource::buffer_gpu_extent(count).and_then(|(base,size)|
-        (count_offset.checked_add(4)?<=size).then(||base.checked_add(count_offset)).flatten());
+    let counter=crate::resource::buffer_gpu_extent(count).and_then(|(base,size)|{
+        if crate::semantic_observer::piece_overlaps(base,1) && count_offset.checked_add(4)?>size{return None;}
+        base.checked_add(count_offset)
+    });
     #[cfg(not(windows))]
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     #[cfg(not(windows))]
