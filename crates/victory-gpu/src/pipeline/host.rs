@@ -2143,6 +2143,23 @@ void main(uint3 id : SV_DispatchThreadID) {
                         let same_commands=ag==bg;
                         let same_owners=a.1.owners==b.1.owners;
                         println!("DR31_CAUSAL kind={kind} split={split} pair={pair} ordered={ordered} same_commands={same_commands} same_owners={same_owners} gpu_events={}/{} publications={}/{} refs={:?}/{:?} ns={:?}/{:?}",a.1.gpu.len(),b.1.gpu.len(),a.1.publications,b.1.publications,a.1.refs,b.1.refs,a.1.ns,b.1.ns);
+                        let batches = |trace: &crate::host::Dr31Trace| trace.actual_batches.iter()
+                            .map(|(_, _, batch)| batch.clone()).collect::<Vec<_>>();
+                        let actual_a = batches(&a.1);
+                        let actual_b = batches(&b.1);
+                        let equivalent = actual_a == actual_b;
+                        println!("DR34_ACTUAL kind={kind} pair={pair} split={split} batches={}/{} equal={} queue_ns={:?}/{:?}",
+                            actual_a.len(), actual_b.len(), equivalent, a.1.queue_phases, b.1.queue_phases);
+                        if !equivalent {
+                            println!("DR34_BATCH_DIFF baseline={:?} candidate={:?}", a.1.actual_batches, b.1.actual_batches);
+                        }
+                        if pair % 2 == 0 {
+                            let aa1 = measure(true);
+                            let aa2 = measure(true);
+                            println!("DR34_AA kind={kind} pair={pair} split={split} batches={}/{} equal={} queue_ns={:?}/{:?}",
+                                aa1.1.actual_batches.len(), aa2.1.actual_batches.len(),
+                                batches(&aa1.1) == batches(&aa2.1), aa1.1.queue_phases, aa2.1.queue_phases);
+                        }
                         if !ordered {
                             // Transition order within a single ResourceBarrier
                             // batch may vary with hash iteration. Do not equate
