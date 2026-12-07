@@ -15355,6 +15355,123 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
+    /// Conservative known bits of an unguarded full-register integer producer.
+    /// No new registry or per-lane runtime test; unknown definitions prove nothing.
+    fn packed_known_bits(&self, inst: &Inst, op: &Operand, depth: u8) -> (u32, u32) {
+        if depth == 0 { return (0, 0); }
+        match *op {
+            Operand::Literal(x) => return (x, !x),
+            Operand::Const(c @ 128..=192) => {
+                let x = u32::from(c) - 128;
+                return (x, !x);
+            }
+            Operand::Const(c @ 193..=208) => {
+                let x = (-(i32::from(c) - 192)) as u32;
+                return (x, !x);
+            }
+            _ => {}
+        }
+        let Operand::Vector { reg, .. } = *op else { return (0, 0); };
+        let Some(value) = inst.read(Reg::V(reg)) else { return (0, 0); };
+        let Some(&(b, i)) = self.idx.def_site.get(&value) else { return (0, 0); };
+        let producer = &self.x.p.blocks[b].insts[i];
+        if self.x.st.guards[b][i].is_some() { return (0, 0); }
+        let Fields::Valu(v) = &producer.fields else { return (0, 0); };
+        let Some(Operand::Vector { reg: dst, .. }) = v.dst else { return (0, 0); };
+        if !producer.writes.iter().any(|&(r, w)| r == Reg::V(dst) && w == value)
+            || v.dpp.is_some() || v.sdwa.is_some() || v.abs != 0 || v.neg != 0
+            || v.neg_hi != 0 || v.omod != 0 || v.clamp
+        { return (0, 0); }
+        if producer.name() == "v_pk_mul_f16" {
+            if let Some((_, exponents)) = self.packed_scale_proof(producer, depth - 1) {
+                let fixed = (u32::from(exponents[0]) << 10) | (u32::from(exponents[1]) << 26);
+                return (fixed, 0x7c00_7c00 & !fixed);
+            }
+            return (0, 0);
+        }
+        if !matches!(producer.name(), "v_mov_b32" | "v_and_b32" | "v_or_b32" | "v_xor_b32") {
+            return (0, 0);
+        }
+        let Some(a) = v.src.first() else { return (0, 0); };
+        let (ao, az) = self.packed_known_bits(producer, a, depth - 1);
+        if producer.name() == "v_mov_b32" { return (ao, az); }
+        let Some(b) = v.src.get(1) else { return (0, 0); };
+        let (bo, bz) = self.packed_known_bits(producer, b, depth - 1);
+        match producer.name() {
+            "v_and_b32" => (ao & bo, az | bz),
+            "v_or_b32" => (ao | bo, az & bz),
+            "v_xor_b32" => ((ao & bz) | (az & bo), (ao & bo) | (az & bz)),
+            _ => (0, 0),
+        }
+    }
+
+    /// Admit only exact normal-to-normal multiplication by a signed normal
+    /// power of two. Both selected input exponents must be fixed by SSA bits.
+    fn packed_scale_proof(&self, inst: &Inst, depth: u8) -> Option<(usize, [u8; 2])> {
+        if depth == 0 { return None; }
+        let Fields::Valu(v) = &inst.fields else { return None; };
+        if v.dpp.is_some() || v.sdwa.is_some() || v.abs != 0 || v.neg != 0
+            || v.neg_hi != 0 || v.omod != 0 || v.clamp
+        { return None; }
+        for k in 0..2 {
+            let literal = match v.src.get(k) {
+                Some(&Operand::Const(code @ 240..=248)) => inline_f16(code),
+                Some(&Operand::Literal(bits)) => bits,
+                _ => continue,
+            };
+            let other = 1 - k;
+            let (ones, zeros) = self.packed_known_bits(inst, v.src.get(other)?, depth - 1);
+            let mut out = [0; 2];
+            let mut exact = true;
+            for (lane, sel) in [v.opsel, v.opsel_hi].into_iter().enumerate() {
+                let scale = (literal >> (16 * ((sel >> k) & 1))) as u16;
+                let shift = 10 + 16 * ((sel >> other) & 1);
+                let one = (ones >> shift) & 31;
+                let zero = (zeros >> shift) & 31;
+                if one | zero != 31 {
+                    exact = false;
+                    break;
+                }
+                let Some(exp) = exact_native_scale_exponent(one as u8, scale) else {
+                    exact = false;
+                    break;
+                };
+                out[lane] = exp;
+            }
+            if exact { return Some((other, out)); }
+        }
+        None
+    }
+
+    /// No runtime guard, no wide duplicate, no changed exceptional path.
+    fn static_native_packed_scale(&mut self, inst: &Inst) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else { unreachable!() };
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a packed result outside a VGPR");
+        };
+        let c = self.cur;
+        let half = self.s.f16_ty();
+        let i16t = self.s.m.int(16);
+        let i32t = self.s.t.i32;
+        let mut words = [None; 2];
+        for (i, high) in [false, true].into_iter().enumerate() {
+            let a = self.packed_src(inst, 0, high, true)?;
+            let b = self.packed_src(inst, 1, high, true)?;
+            let a = self.s.m.cast(c, Cast::Trunc, a, i16t);
+            let b = self.s.m.cast(c, Cast::Trunc, b, i16t);
+            let a = self.s.m.cast(c, Cast::Bitcast, a, half);
+            let b = self.s.m.cast(c, Cast::Bitcast, b, half);
+            let r = self.s.m.bin(c, Bin::Mul, a, b);
+            let r = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+            words[i] = Some(self.s.m.cast(c, Cast::ZExt, r, i32t));
+        }
+        let shift = self.s.m.i32(16);
+        let hi = self.s.m.bin(c, Bin::Shl, words[1].unwrap(), shift);
+        let packed = self.s.m.bin(c, Bin::Or, words[0].unwrap(), hi);
+        self.write(inst, Reg::V(reg), packed, None);
+        Ok(())
+    }
+
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
     /// 16-bit operation does, f16 through f32 as in [`Self::valu16`].
     fn packed16(&mut self, inst: &Inst, op: &str, guard: Option<V>) -> Result<(), Why> {
@@ -15371,6 +15488,12 @@ impl<'a> Lower<'a> {
         };
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
+        }
+        if op == "mul_f16" && guard.is_none() && super::native_fp16()
+            && host_rdna() != 0 && !f16_nearest_on()
+            && self.packed_scale_proof(inst, 8).is_some()
+        {
+            return self.static_native_packed_scale(inst);
         }
         let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
@@ -21956,4 +22079,14 @@ mod tests {
         ];
         lower_cs(CNDMASK_SCALAR_CONST, [64, 1, 1], false).unwrap();
     }
+}
+
+/// A normal signed power-of-two multiplication is exact when the output stays normal.
+fn exact_native_scale_exponent(input: u8, scale: u16) -> Option<u8> {
+    let exponent = ((scale >> 10) & 31) as i32;
+    if !(1..=30).contains(&input) || !(1..=30).contains(&exponent) || scale & 1023 != 0 {
+        return None;
+    }
+    let output = i32::from(input) + exponent - 15;
+    (1..=30).contains(&output).then_some(output as u8)
 }
