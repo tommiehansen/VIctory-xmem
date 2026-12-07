@@ -6714,10 +6714,11 @@ fn dr39_replication_state_exact() {
     let records=victory_shader::emit::records();
     assert_ne!(records,0,"actual canonical record lowering");
     const PAGE:u64=65536;
+    const SOURCE_BYTES:u64=4<<20;
     const DST_BYTES:u64=3*PAGE;
     let mut placed_heap:Option<ID3D12Heap>=None;
     unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
-        SizeInBytes:PAGE+DST_BYTES,Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+        SizeInBytes:SOURCE_BYTES+DST_BYTES,Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
         Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,..Default::default()
     },&mut placed_heap).unwrap()};
     let heap=placed_heap.unwrap();
@@ -6732,29 +6733,29 @@ fn dr39_replication_state_exact() {
         }
         out.unwrap()
     };
-    let source=placed(0,PAGE);let destination=placed(PAGE,DST_BYTES);
+    let source=placed(0,SOURCE_BYTES);let destination=placed(SOURCE_BYTES,DST_BYTES);
     // Two actual canonical chunks, backed by distinct placed resources
     // in the same tracked physical section. WARP supplies no RADV UM map.
     use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
     let src=u64::from(victory_shader::emit::RECORDS_SPACE)+(2u64<<31);
     let dst=u64::from(victory_shader::emit::RECORDS_SPACE)+(3u64<<31);
-    for (a,n) in [(src,PAGE),(dst,DST_BYTES)] {
+    for (a,n) in [(src,SOURCE_BYTES),(dst,DST_BYTES)] {
         let allocated=unsafe{VirtualAlloc(a as *const _,n as usize,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)};
         assert_eq!(allocated as u64,a,"fixture canonical CPU address");
     }
     let section=src as usize;
     crate::inplace::title_memory_section(section);
-    crate::inplace::title_memory_view(src as usize,PAGE as usize,section,0);
-    crate::inplace::title_memory_view(dst as usize,DST_BYTES as usize,section,PAGE);
-    crate::records::mirrored(2,&source,PAGE);
+    crate::inplace::title_memory_view(src as usize,SOURCE_BYTES as usize,section,0);
+    crate::inplace::title_memory_view(dst as usize,DST_BYTES as usize,section,SOURCE_BYTES);
+    crate::records::mirrored(2,&source,SOURCE_BYTES);
     crate::records::mirrored(3,&destination,DST_BYTES);
     assert!(canon.matches_mirror(2,&source,4096));
     assert!(canon.matches_mirror(3,&destination,DST_BYTES));
     assert!(!canon.matches_mirror(2,&destination,4096));
-    assert!(!canon.matches_mirror(2,&source,PAGE+1));
-    rep::STATE_TEST_CANON.set(Some([(src,PAGE,unsafe{source.GetGPUVirtualAddress()}),
+    assert!(!canon.matches_mirror(2,&source,SOURCE_BYTES+1));
+    rep::STATE_TEST_CANON.set(Some([(src,SOURCE_BYTES,unsafe{source.GetGPUVirtualAddress()}),
         (dst,DST_BYTES,unsafe{destination.GetGPUVirtualAddress()})]));
-    for (a,len,resource) in [(src,PAGE,&source),(dst,DST_BYTES,&destination)] {
+    for (a,len,resource) in [(src,SOURCE_BYTES,&source),(dst,DST_BYTES,&destination)] {
         crate::shadow::register_replication_fixture(a as usize,a,len,Placed {
             buffer:resource.clone(),heap:heap.clone(),gpu:unsafe{resource.GetGPUVirtualAddress()},bias:0,
         });
@@ -6770,6 +6771,7 @@ fn dr39_replication_state_exact() {
         }
         for i in PAGE/4..(PAGE+DST_BYTES)/4 {initial_ptr.cast::<u32>().add(i as usize).write_volatile(0xfeedface);}
     }
+    let heap_for_replication_fixture=heap.clone();
     let heap=crate::records::canon().heap();
     let title_heap=std::ptr::from_ref(heap).cast();
     let native=rep::fixture_native();
@@ -6833,12 +6835,30 @@ fn dr39_replication_state_exact() {
         }
     });
     crate::pipeline::with_replication_fixture(&changed,|pipeline|{run(pipeline,256,true,false,512);});
+    // A real canonical raw source may exist only in the loose window map.
+    // Keep the original named-path timing gates above. Do not copy the full
+    // window per dispatch: only its first PAGE is read by this kernel.
+    crate::shadow::unregister(src as usize,src);
+    crate::shadow::register_replication_window_fixture(src,SOURCE_BYTES,Placed{
+        buffer:source.clone(),heap:heap_for_replication_fixture.clone(),
+        gpu:unsafe{source.GetGPUVirtualAddress()},bias:0,
+    });
+    assert!(crate::shadow::peek(src,4096).is_none());
+    assert!(rep::canonical_view(src,4096,&crate::shadow::peek_replication(src,4096).unwrap()));
+    crate::shadow::register(src as usize,src,SOURCE_BYTES);
+    assert!(crate::shadow::peek_replication(src,4096).is_none(),"unmade named buffer must not select a loose window");
+    crate::shadow::unregister(src as usize,src);
+    crate::pipeline::with_replication_fixture(&native,|pipeline|{
+        run(pipeline,256,false,false,1024);run(pipeline,256,true,true,1024);
+    });
+    println!("DR42_REPL_LOOSE_EXACT words={}",2*DST_BYTES/4);
+    crate::shadow::unregister_replication_window_fixture(src,SOURCE_BYTES);
     rep::STATE_TEST_ON.set(None);rep::STATE_TEST_PLACED.set(None);
-    crate::shadow::unregister(src as usize,src);crate::shadow::unregister(dst as usize,dst);
+    crate::shadow::unregister(dst as usize,dst);
     rep::STATE_TEST_CANON.set(None);
     canon.clear_replication_fixture(2);
     canon.clear_replication_fixture(3);
-    crate::inplace::views_gone(src as usize,PAGE as usize);
+    crate::inplace::views_gone(src as usize,SOURCE_BYTES as usize);
     crate::inplace::views_gone(dst as usize,DST_BYTES as usize);
     crate::inplace::title_memory_section_gone(section);
     for a in [src,dst]{assert_ne!(unsafe{VirtualFree(a as *mut _,0,MEM_RELEASE)},0);}
