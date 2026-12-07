@@ -2,6 +2,7 @@
 Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 25% delivery / 35% regression / 40% integration and maintenance. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
 Lead acknowledged: deliver Barrier Lifetime CI47822047411, Lane Direct Head CI47823562336 and CBV/SRV handoffs; integrate #755 with Dev host changes; transfer diagnostics only.
+- #761 Barrier Lifetime Ready c557250fdc715388872cf1c571c5d9e0bcf2c77a, exact 3 blobs pin 7523e86aeaffeb7d1d1feaa7a9fda90e300efe9f CI47822047411 SUCCESS, 4 exact tests, global/UAV/alias -0.7148/-1.3618/-0.7182%. Host/list overlaps #755/#760/Lane.
 - #760 Sync Fence Retirement Ready 3ab6c32e18ff965a2f301f296bb39d131000ce9c, exact host.rs pin 5a67f69066d8cd2fe52c876c6868e2a2b697a7a6 CI47820916103 SUCCESS, 3 exact tests, empty/clear -0.0365/-4.6368%. Mergeable metadata pending; coordinate #755. Baseline premature retirement CI47811284298.
 
 ## Immediate delivery
