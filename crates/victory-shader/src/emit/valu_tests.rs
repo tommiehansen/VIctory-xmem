@@ -3317,6 +3317,16 @@ fn dr37_cbv_matched_depth(depth:u32) {
 #[test]
 #[ignore = "closed-list replay isolates Submit from recording/allocation jitter"]
 fn dr38_cbv_closed_replay() {
+    dr43_cbv_replay_control(false);
+}
+
+#[test]
+#[ignore = "same DXIL, distinct PSOs and closed lists: submission A/A causal control"]
+fn dr43_cbv_closed_replay_aa(){
+    dr43_cbv_replay_control(true);
+}
+
+fn dr43_cbv_replay_control(aa:bool) {
     use super::host::{DR33_BATCH,DR34_PERSISTENT,DR33_SUBMIT_TIMES,DR38_REPLAY_COUNT,DR38_REPLAY_SAMPLES,DR39_REPLAY_CYCLES,DR41_REPLAY_ISOLATED};
     let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
     DR34_PERSISTENT.set(true);
@@ -3328,9 +3338,10 @@ fn dr38_cbv_closed_replay() {
         let (count,offset,mode)=DR21_CBV_CASES[case];
         lower::TEST_CBV_ROW_REUSE.set(false);
         let baseline=dr21_cbv_rows_shader(case);
-        lower::TEST_CBV_ROW_REUSE.set(true);
+        lower::TEST_CBV_ROW_REUSE.set(!aa);
         let candidate=dr21_cbv_rows_shader(case);
-        assert_ne!(baseline.dxil,candidate.dxil);
+        if aa {assert_eq!(baseline.dxil,candidate.dxil,"identical bytecode control");}
+        else {assert_ne!(baseline.dxil,candidate.dxil);}
         let (r0,p0)=host.compute_pipeline(&baseline).unwrap();
         let (r1,p1)=host.compute_pipeline(&candidate).unwrap();
         for batch in [19u32,128] {
@@ -3405,4 +3416,6 @@ fn dr38_cbv_closed_replay() {
     assert_eq!(exact,1152*u64::from(DR21_CBV_CASES[4].0+DR21_CBV_CASES[7].0));
     println!("DR38_CBV_REPLAY_EXACT words={exact}");
     println!("DR41_CBV_ISOLATED_EXACT additional_words={}",exact*8/18*2);
+    if aa {println!("DR43_CBV_AA_EXACT words={}",exact+exact*8/18*2);}
+    lower::TEST_CBV_ROW_REUSE.set(true);
 }
