@@ -2011,7 +2011,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             host.execute(&[&init]);
             };
             let profile=std::cell::Cell::new(false);
-            let phases=std::cell::Cell::new([0u128;4]);
+            let phases=std::cell::Cell::new([0u128;5]);
             let run=|legacy:bool,split:bool| {
                 initialize();
                 crate::draw::DR24_TWIN_LEGACY.set(legacy);
@@ -2019,7 +2019,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
                 let mut stamp=profile.get().then(std::time::Instant::now);
-                let mut times=[0u128;4];
+                let mut times=[0u128;5];
                 if let Some(t)=stamp { times[0]=t.duration_since(began).as_nanos(); }
                 let mut state=crate::draw::State::default();
                 state.set_targets(&list,&[],handle);
@@ -2051,13 +2051,16 @@ void main(uint3 id : SV_DispatchThreadID) {
                     Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:64,Height:64,Depth:1,RowPitch:256}
                 });
                 unsafe{list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);}
+                let consumer_ns=std::cell::Cell::new(0u128);
                 let consume=|list:&crate::host::HostList| {
+                    let started=profile.get().then(std::time::Instant::now);
                     if let (Some(t),Some((read,fp)))=(&twin,&twin_read) {
                         assert!(list.twin_use(resource,true,false));
                         list.settle(&t.colour,0x800);
                         copy_out(list,&t.colour.texture,read,*fp);
                         list.settle(&t.colour,8);
                     }
+                    if let Some(started)=started {consumer_ns.set(started.elapsed().as_nanos());}
                 };
                 if let Some(t)=stamp {
                     let now=std::time::Instant::now();
@@ -2078,7 +2081,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                 }
                 let elapsed=began.elapsed().as_nanos();
                 if let Some(t)=stamp {
-                    times[3]=t.elapsed().as_nanos();
+                    times[3]=consumer_ns.get();
+                    times[4]=t.elapsed().as_nanos().saturating_sub(times[3]);
                     let previous=phases.get();
                     phases.set(std::array::from_fn(|i|previous[i]+times[i]));
                 }
@@ -2120,10 +2124,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                     profile.set(true);
                     for pair in 0..4 {
                         for legacy in if pair%2==0 {[true,false]}else{[false,true]} {
-                            phases.set([0;4]);
+                            phases.set([0;5]);
                             let _=measure(legacy);
-                            let [create,bind,record,submit]=phases.get();
-                            println!("DR29_PHASE kind={kind} split={split} pair={pair} legacy={legacy} create_ns={create} bind_ns={bind} record_ns={record} submit_ns={submit}");
+                            let [create,bind,record,consumer,submit]=phases.get();
+                            println!("DR30_PSO_PHASE kind={kind} split={split} pair={pair} legacy={legacy} create_ns={create} bind_ns={bind} record_ns={record} consumer_ns={consumer} submit_ns={submit}");
                         }
                     }
                     profile.set(false);

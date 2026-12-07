@@ -5411,10 +5411,21 @@ impl HostList {
         write: bool,
     ) -> bool {
         // Asked for every texture a draw reads: most have no twin.
-        let Some(twin) = crate::resource::twin(resource) else {
-            return false;
-        };
-        let Some(depth) = crate::resource::host_copy(resource) else {
+        // Keep the original creation/touch behavior. For an existing twin,
+        // select both owners under the same publication lock, including
+        // consumers recorded in a later command list.
+        #[cfg(test)]
+        if crate::draw::DR24_TWIN_LEGACY.get() {
+            let Some(twin) = crate::resource::twin(resource) else {
+                return false;
+            };
+            let Some(depth) = crate::resource::host_copy(resource) else {
+                return false;
+            };
+            self.twin_use_pair(&depth, &twin, colour, write);
+            return true;
+        }
+        let Some((depth, Some(twin))) = crate::resource::depth_pair(resource) else {
             return false;
         };
         self.twin_use_pair(&depth, &twin, colour, write);
