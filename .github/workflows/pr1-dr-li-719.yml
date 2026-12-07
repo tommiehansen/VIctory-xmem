@@ -1,0 +1,23 @@
+name: PR placed snapshot paired qualification
+on:
+  push:
+    branches: ['pr1/dr-li-reconcile-719-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib adjacent_placed_snapshot_requires_exact_disjoint_ranges -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_placed_snapshot_paired -- --ignored --nocapture --test-threads=1 | tee placed.log
+          test "$(grep -c 'PR_PLACED scenario=' placed.log)" = 48
+          test "$(grep -c 'DR14_PLACED_SNAPSHOT allow=' placed.log)" = 192
