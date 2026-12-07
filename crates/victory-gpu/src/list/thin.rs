@@ -181,6 +181,8 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
+    #[cfg(feature = "diagnostics")]
+    audit_id:u64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -207,6 +209,11 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            #[cfg(feature = "diagnostics")]
+            audit_id:{
+                static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1,Relaxed)
+            },
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
@@ -253,7 +260,10 @@ impl Recording {
             let began = crate::clock::Instant::now();
             let (calls, closed) = {
                 let _counts = super::CountBatch::begin();
-                translate(back, &chunk, || self.abandoned.load(Acquire))
+                #[cfg(feature = "diagnostics")]
+                {crate::query::with_audit_recording(self.audit_id,||translate(back,&chunk,||self.abandoned.load(Acquire)))}
+                #[cfg(not(feature = "diagnostics"))]
+                {translate(back, &chunk, || self.abandoned.load(Acquire))}
             };
             stats[0] += calls;
             stats[1] += began.elapsed().as_micros() as u64;
@@ -382,6 +392,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            #[cfg(feature = "diagnostics")]
+            if let Some(recording)=&front.recording {
+                crate::query::audit(false,true,||format!("thin_submit guest={l:p} recording_id={}",recording.audit_id));
+            }
             front.recording.clone()
         })
         .collect()
@@ -974,6 +988,24 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     (calls, closed)
 }
 
+#[cfg(feature = "diagnostics")]
+fn audit_mark(this:This,heap:This,kind:u32,index:u32,begin:bool) {
+    if kind>1 {return;}
+    let id=front(this).recording.as_ref().map_or(0,|r|r.audit_id);
+    crate::query::with_audit_recording(id,|| {
+        crate::query::audit(true,false,||format!("thin_mark guest={this:p} heap={heap:p} kind={kind} index={index} begin={begin}"));
+    });
+}
+
+#[cfg(feature = "diagnostics")]
+extern "system" fn audit_begin_query(this:This,heap:This,kind:u32,index:u32) {
+    audit_mark(this,heap,kind,index,true);
+}
+#[cfg(feature = "diagnostics")]
+extern "system" fn audit_end_query(this:This,heap:This,kind:u32,index:u32) {
+    audit_mark(this,heap,kind,index,false);
+}
+
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
@@ -983,6 +1015,11 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         let (slot, method) = MINE[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        f[28]=audit_begin_query as *const ();
+        f[29]=audit_end_query as *const ();
     }
     if newer {
         f[146] = barrier_groups as *const ();
@@ -1065,6 +1102,20 @@ mod tests {
                     .any(|m| m.0 == slot),
                 "slot {slot} is written down and not there"
             );
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn dr44_query_recording_identity_is_not_reused() {
+        let a=Recording::new(0);
+        let b=Recording::new(0);
+        assert_ne!(a.audit_id,b.audit_id);
+        assert_ne!(a.audit_id,0);
+        for newer in [false,true] {
+            let f=table(newer);
+            assert_eq!(f[28],audit_begin_query as *const ());
+            assert_eq!(f[29],audit_end_query as *const ());
         }
     }
 
