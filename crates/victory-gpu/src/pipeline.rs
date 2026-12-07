@@ -456,6 +456,41 @@ struct Pipeline {
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
+#[cfg(all(test,windows))]
+pub(crate) fn with_replication_fixture<R>(native:&victory_shader::NativeProgram, f:impl FnOnce(This)->R) -> R {
+    use victory_shader::{spill,resource,structure,io,emit,Container};
+    let mut bytes=[0u8;32];bytes[..4].copy_from_slice(b"DXBC");bytes[20]=1;bytes[24]=32;
+    let container=Container::parse(&bytes).unwrap();
+    let p=spill::build(native).expect("native IR");
+    let st=structure::structure(&p).expect("structure");
+    let res=resource::track(&p,&native.layout,native.stage,Some(&st)).expect("resources");
+    let io=io::raise(&p,native).expect("IO");
+    let mut h=emit::emit_with_retries(&container,native,&p,&st,&io,&res).expect("guest lowering");
+    if let Ok(mut v)=emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref()){
+        v.validate(&mut h.dxil).expect("DXIL validation");
+    }
+    assert_eq!(h.root_srvs,vec![0]);assert_eq!(h.root_uavs,vec![1]);
+    let translated=Translated {
+        tables:crate::draw::TablePlan::new(&native.used,&h.root_indexed_views),
+        host:h,threads:Some([64,1,1]),used:native.used.clone(),
+        stores:stores(native),stores_by_address:stores_by_address(native),
+        native_replication:crate::semantic_replication::matches(std::slice::from_ref(native)),
+    };
+    assert!(translated.stores);
+    let shader=Arc::new(Shader {
+        stage:"compute",hash:blake3::hash(&native.code).to_hex()[..16].to_owned(),
+        material_fields:None,container:bytes.to_vec(),ambient:None,probe:None,bake:false,
+        translated:OnceLock::from(Some(translated)),
+    });
+    let made=host::HostPipeline::new(std::slice::from_ref(&shader),None).expect("renderer compute pipeline");
+    let pipeline=Box::new(Pipeline {
+        object:Object::new(&FUNCTIONS),packet:[0;8],shaders:vec![shader],
+        bound:std::sync::atomic::AtomicBool::new(true),
+        host:Arc::new(make::Pending::ready_replication_fixture(made)),builder:false,native:None,
+    });
+    f(std::ptr::from_ref(pipeline.as_ref()).cast())
+}
+
 #[cfg(windows)]
 struct NativeGraphics {
     key: u64,

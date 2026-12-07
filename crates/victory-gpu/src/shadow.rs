@@ -1534,6 +1534,13 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     );
 }
 
+#[cfg(test)]
+pub(crate) fn register_replication_fixture(resource:usize,start:u64,len:u64,placed:crate::inplace::Placed) {
+    crate::inplace::counted(false,len);
+    let shadow=Arc::new(Shadow::placed(placed,start,len,false));
+    assert!(buffers().insert((start,resource),Entry{end:start+len,shadow:Some(shadow)}).is_none());
+}
+
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     buffers().remove(&(start, resource));

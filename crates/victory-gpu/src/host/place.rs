@@ -227,13 +227,16 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 impl HostList {
     /// Record the verified full-group replication without allocating or
     /// publishing retained output on a miss. All refusal checks precede GPU work.
+    /// Called only after bind refreshed the exact root SRV/UAV views and
+    /// registered the full destination write with the list. Current shadows
+    /// must still match those bound IDs before recording.
     pub(crate) fn native_replication_in_place(&self, src: u64, dst: u64, groups: u32, src_id: u64, dst_id: u64) -> bool {
         use crate::semantic_replication::{self as rep, Key, View, Route};
         if !(256..=512).contains(&groups) || (src | dst) & 15 != 0 { return false; }
         let count = groups * 64;
         let src_len = u64::from(rep::PERIOD)*4;
         let dst_len = u64::from(count)*4;
-        if !crate::um::placeable(src, src_len) || !crate::um::placeable(dst, dst_len)
+        if !rep::placement_available(src,src_len,dst,dst_len)
             || !crate::inplace::replication_disjoint(src,src_len,dst,dst_len) { return false; }
         let Some(from) = crate::shadow::peek(src,src_len).filter(|s| s.in_place()) else { return false; };
         let Some(to) = crate::shadow::peek(dst,dst_len).filter(|s| s.in_place()) else { return false; };
@@ -251,16 +254,18 @@ impl HostList {
         let route = rep::route_placed(key,&source,&destination,|| (from.width(),to.width()));
         if !matches!(route,Route::Native(_)) { return false; }
         let Some(host) = host() else { return false; };
-        // Same ordered placed-resource path as the renderer's existing copies.
-        from.refresh(self,src,src_len);
-        to.refresh(self,dst,dst_len);
+        // The successful root binding already retained/refreshed these
+        // exact shadows for the whole root ranges and deferred the full UAV
+        // write. No second refresh/write registration or ownership transfer.
+        // Keep both waits and current physical-map / descriptor identity checks.
         unsafe {
             wait_for_all(host,&self.list);
             rep::record_selected(&self.list,key,&source,&destination,None,route);
             wait_for_all(host,&self.list);
         }
-        to.gpu_writes(self,dst,dst_len);
         self.changed_something();
+        #[cfg(test)]
+        rep::STATE_TEST_HITS.set(rep::STATE_TEST_HITS.get()+1);
         true
     }
 }

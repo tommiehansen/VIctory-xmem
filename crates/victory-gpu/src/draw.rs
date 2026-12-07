@@ -4557,12 +4557,18 @@ impl State {
     }
 
     fn try_native_replication(&self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_REPLICATION").is_some_and(|v| v == "1"))
+        if !crate::semantic_replication::enabled()
             || victory_shader::emit::records() != 0
             || crate::pipeline::is_builder(self.pipeline as This) { return false; }
-        let translated = p.stages[0].translated();
-        if translated.host.root_srvs.as_slice() != [0] || translated.host.root_uavs.as_slice() != [1] {
+        let stage=&p.stages[0];
+        let translated = stage.translated();
+        // Successful bind registered exactly these full root views, including
+        // the placed UAV write. Do not elide the recorder's ownership work
+        // unless the ordinary bind really did it.
+        if !translated.stores || stage.page_param.is_some()
+            || !matches!(stage.root_srvs.as_slice(),[(0,_)])
+            || !matches!(stage.root_uavs.as_slice(),[(1,_)])
+            || translated.host.root_srvs.as_slice() != [0] || translated.host.root_uavs.as_slice() != [1] {
             return false;
         }
         let roots = self.roots_ref(true);
@@ -6655,4 +6661,121 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(all(test,not(feature="diagnostics")))]
+#[test]
+#[ignore = "actual State guest dispatch with real placed GPU resources and tracked range fixture"]
+fn dr39_replication_state_exact() {
+    use crate::semantic_replication as rep;
+    use crate::inplace::Placed;
+    let host=crate::host::host().expect("renderer host");
+    assert_eq!(victory_shader::emit::records(),0,"fixture must run the same non-record root lowering");
+    const PAGE:u64=65536;
+    const DST_BYTES:u64=3*PAGE;
+    let heap:ID3D12Heap=unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
+        SizeInBytes:PAGE+DST_BYTES,Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,..Default::default()
+    }).unwrap()};
+    let placed=|offset:u64,bytes:u64| {
+        let mut out:Option<ID3D12Resource>=None;
+        unsafe {
+            host.device.CreatePlacedResource(&heap,offset,&D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:bytes,Height:1,DepthOrArraySize:1,MipLevels:1,
+                SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,..Default::default()
+            },D3D12_RESOURCE_STATE_COMMON,None,&mut out).unwrap();
+        }
+        out.unwrap()
+    };
+    let source=placed(0,PAGE);let destination=placed(PAGE,DST_BYTES);
+    // CPU addresses are fixture-owned; the actual backing for the GPU is
+    // the two disjoint resources within the same heap above.
+    let layout=std::alloc::Layout::from_size_align((PAGE+DST_BYTES) as usize,PAGE as usize).unwrap();
+    let allocation=unsafe{std::alloc::alloc_zeroed(layout)};
+    assert!(!allocation.is_null());
+    let src=allocation as u64;let dst=src+PAGE;
+    let section=src as usize;
+    crate::inplace::title_memory_section(section);
+    crate::inplace::title_memory_view(src as usize,(PAGE+DST_BYTES) as usize,section,0);
+    for (a,len,resource) in [(src,PAGE,&source),(dst,DST_BYTES,&destination)] {
+        crate::shadow::register_replication_fixture(a as usize,a,len,Placed {
+            buffer:resource.clone(),heap:heap.clone(),gpu:unsafe{resource.GetGPUVirtualAddress()},bias:0,
+        });
+    }
+    let (initial,initial_ptr)=host.shared_buffer(PAGE+DST_BYTES).unwrap();
+    let (back,back_ptr)=host.shared_buffer(DST_BYTES).unwrap();
+    unsafe {
+        for i in 0..PAGE/4 {
+            initial_ptr.cast::<u32>().add(i as usize).write_volatile((i as u32).wrapping_mul(0x9e3779b9)^0x1234abcd);
+        }
+        for i in PAGE/4..(PAGE+DST_BYTES)/4 {initial_ptr.cast::<u32>().add(i as usize).write_volatile(0xfeedface);}
+    }
+    let heap=crate::records::canon().heap();
+    let title_heap=std::ptr::from_ref(heap).cast();
+    let native=rep::fixture_native();
+    let mut changed=native.clone();changed.code[16..20].copy_from_slice(&2047u32.to_le_bytes());
+    assert!(!rep::matches(std::slice::from_ref(&changed)));
+    rep::STATE_TEST_PLACED.set(Some((src,dst+32,DST_BYTES-32)));
+    let mut exact=0u64;
+    let mut run=|pipeline:This,groups:u32,on:bool,expected_hit:bool,period:u32|{
+        let list=host.new_list().unwrap();
+        // Initialize both resources every time, then return to COMMON before
+        // the actual State binding and original/native recording.
+        unsafe{
+            list.list.CopyBufferRegion(&source,0,&initial,0,PAGE);
+            list.list.CopyBufferRegion(&destination,0,&initial,PAGE,DST_BYTES);
+            list.list.ResourceBarrier(&[
+                crate::host::transition(&source,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+                crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        let mut state=State::default();state.set_pipeline(pipeline);
+        state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
+        rep::STATE_TEST_ON.set(Some(on));rep::STATE_TEST_HITS.set(0);
+        let started=std::time::Instant::now();
+        state.dispatch(&list,groups,1,1,0);
+        assert_eq!(rep::STATE_TEST_HITS.get(),u32::from(expected_hit),"actual State activation");
+        let record=started.elapsed().as_secs_f64()*1e6;
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(&destination,
+                if expected_hit {D3D12_RESOURCE_STATE_COPY_DEST}else{D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+                D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
+            list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        list.close();host.execute(&[&list]);
+        let total=started.elapsed().as_secs_f64()*1e6;
+        for i in 0..DST_BYTES/4 {
+            let expected=if i>=8 && i<8+u64::from(groups)*64 {
+                (((i-8) as u32)%period).wrapping_mul(0x9e3779b9)^0x1234abcd
+            } else {0xfeedface};
+            assert_eq!(unsafe{back_ptr.cast::<u32>().add(i as usize).read_volatile()},expected,"groups={groups} on={on} word={i}");
+            exact+=1;
+        }
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        (record,total)
+    };
+    crate::pipeline::with_replication_fixture(&native,|pipeline|{
+        for groups in [255u32,256,257,512] {
+            for _ in 0..3{run(pipeline,groups,false,false,1024);run(pipeline,groups,true,groups>=256,1024);}
+            let mut r=Vec::new();let mut t=Vec::new();
+            for pair in 0..24 {
+                let (a,b)=if pair%2==0{(run(pipeline,groups,false,false,1024),run(pipeline,groups,true,groups>=256,1024))}
+                    else{let b=run(pipeline,groups,true,groups>=256,1024);(run(pipeline,groups,false,false,1024),b)};
+                r.push((b.0/a.0-1.0)*100.0);t.push((b.1/a.1-1.0)*100.0);
+                println!("DR39_REPL_STATE_PAIR groups={groups} pair={pair} record={:.3},{:.3} total={:.3},{:.3}",a.0,b.0,a.1,b.1);
+            }
+            r.sort_by(f64::total_cmp);t.sort_by(f64::total_cmp);
+            let r=(r[11]+r[12])*0.5;let t=(t[11]+t[12])*0.5;
+            println!("DR39_REPL_STATE_GATE groups={groups} active={} record_pct={r:.6} total_pct={t:.6} strict={}",groups>=256,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
+        }
+    });
+    crate::pipeline::with_replication_fixture(&changed,|pipeline|{run(pipeline,256,true,false,512);});
+    rep::STATE_TEST_ON.set(None);rep::STATE_TEST_PLACED.set(None);
+    crate::shadow::unregister(src as usize,src);crate::shadow::unregister(dst as usize,dst);
+    crate::inplace::views_gone(src as usize,(PAGE+DST_BYTES) as usize);
+    crate::inplace::title_memory_section_gone(section);
+    unsafe{std::alloc::dealloc(allocation,layout);}
+    println!("DR39_REPL_STATE_EXACT words={exact}");
 }

@@ -166,6 +166,31 @@ pub(crate) unsafe fn record_selected(
 // A full-group, fixed-period kernel. Match every instruction and the
 // complete resource layout, not merely a hash or a store/load count.
 pub(crate) const PERIOD: u32 = 1024;
+
+// Only the synthetic WARP fixture supplies placement availability. Real
+// D3D12 placed resources, physical range tracking, bound descriptors,
+// current shadow identities and the production recorder remain mandatory.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STATE_TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on)=STATE_TEST_ON.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_REPLICATION").is_some_and(|v| v=="1"))
+}
+
+pub(crate) fn placement_available(src:u64,src_len:u64,dst:u64,dst_len:u64) -> bool {
+    #[cfg(test)]
+    if STATE_TEST_PLACED.get().is_some_and(|(s,d,n)| src==s && dst==d && src_len==4096 && dst_len<=n) {
+        return true;
+    }
+    crate::um::placeable(src,src_len) && crate::um::placeable(dst,dst_len)
+}
 const WORDS: [u32; 14] = [
 	0x8F08_8806, // s_lshl_b32 s8, s6 (group x), 8
 	0x3404_0082, // v_lshlrev_b32 v2, 2, v0
