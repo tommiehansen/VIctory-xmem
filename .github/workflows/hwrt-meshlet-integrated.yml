@@ -20,6 +20,8 @@ jobs:
           gpu() {
             cargo test --locked --release -p victory-gpu --features diagnostics --lib "$@" 2>&1 | tee -a hwrt-timing.log || status=1
           }
+          cargo check --locked --workspace --all-targets || status=1
+          cargo test --locked --release -p victory-shader --lib -- --test-threads=1 || status=1
           gpu hwrt -- --test-threads=1 --nocapture
           gpu builder_lean -- --test-threads=1 --nocapture
           cargo test --locked --release -p victory-hle --lib xboxbvh -- --nocapture || status=1
