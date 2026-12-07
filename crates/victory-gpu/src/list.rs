@@ -773,16 +773,16 @@ impl BarrierOwners {
     }
 
     fn push(&mut self,copy:std::sync::Arc<crate::resource::HostTexture>) {
-        for slot in [&mut self.first,&mut self.second] {
-            match slot {
-                Some(held) if std::sync::Arc::ptr_eq(held,&copy)=>return,
-                None=>{*slot=Some(copy);return;}
-                _=>{}
-            }
+        // resolve() has already deduplicated the two inline owners.
+        // Consume its unique owner directly instead of checking them twice.
+        if self.first.is_none() {
+            self.first = Some(copy);
+        } else if self.second.is_none() {
+            self.second = Some(copy);
+        } else {
+            // Large batches are deduplicated by the list's map.
+            self.rest.push(copy);
         }
-        // Large batches are deduplicated by the list's map, not a
-        // quadratic scan of the temporary array.
-        self.rest.push(copy);
     }
     fn finish(self,list:&crate::host::HostList) {
         list.keep_barrier_copies(self.first.into_iter().chain(self.second).chain(self.rest));
@@ -825,7 +825,15 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier, owners:&mut BarrierOw
                 let (raw, owner) = owners.resolve(b.second as This, false)?;
                 (raw as u64, owner)
             } else {(b.second, None)};
-            for copy in first.into_iter().chain(second) {owners.push(copy);}
+            match (first,second) {
+                (Some(a),Some(b)) => {
+                    let same = std::sync::Arc::ptr_eq(&a,&b);
+                    owners.push(a);
+                    if !same { owners.push(b); }
+                }
+                (Some(a),None)|(None,Some(a)) => owners.push(a),
+                (None,None) => {}
+            }
             Some(Barrier{first:first_raw,second:second_raw,..*b})
         }
         _ => None,
@@ -934,10 +942,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let mut buf_uav = false;
         let mut owners=BarrierOwners::default();
         for b in barriers {
-            if let Some(hb) = host_barrier(list, b,&mut owners) {
+            let translated = host_barrier(list, b,&mut owners);
+            if let Some(hb) = translated {
                 push(hb);
             }
+            // A successful host translation already proves this endpoint
+            // is not a buffer. Preserve the legacy control and check every
+            // unresolved endpoint, including split transitions.
             if !buf_uav
+                && (legacy || translated.is_none())
                 && b.kind != 1
                 && !b.first.is_null()
                 && crate::resource::buffer_bytes(b.first).is_some()
