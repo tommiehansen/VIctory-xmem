@@ -11,3 +11,9 @@ Executable source: pr/dr27-transfer-diagnostics-20261207 @ cc238151ce3c7cc292e0a
 - #760 3ab6c32e: exact injected failure passed, normal empty +1.90% / clear +1.26%. Candidate event-first pr/dr29-fence-event-first-20261207 @5e49cf41b6cead411c03f28287461c8bdf23b5a1; compare original, pre-poll and event-first with exact failure/sentinel test. Separate normal event registration, fence queries, wait, submission and retirement CPU; no removal of completion proof. Keep Draft.
 
 Actual hardware evidence is missing until CI Bazzite returns pinned results. Do not infer title FPS from synthetic timings; all regressions remain holds.
+
+## DR30 admission and Scalar CBV
+
+#721: independent raw-only cap24 and mixed snapshot (cap8) branches, exact pins in PR-COMPLETION.md. Use trusted private representative 19-compute corpus from chefulano; baseline/cap8/cap24/mixed separately. Actual admitted/fallback count and reason, full root DWORD budget, descriptor identity, GPU timestamps and paired end-to-end timing, exact outputs/side effects; do not infer savings from 2.84 ms coverage. Mixed static read-only cold groups only; dynamic/UAV/warm/direct-mutable remain fallback. No public artifacts or speculative routing.
+
+#769: Delacor same-executable physical 26.06→26.14 FPS, lows 13.1→12.7, Submit 8.42→8.75 ms. Draft hold; preserve v27/v28 qualified pins. Isolate changed 19 hot compute shaders, actual dispatch timestamps, matched ABBA replay/A-A and submission tails. Coordinate Dev2; no duplicate external requests. #709 temporal reference CI47848608225 is synthetic only; actual TAA resolve remains Dev-owned.
