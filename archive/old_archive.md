@@ -84,3 +84,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXXV checkpoint f576d8c6](2026-12-07/DEV2-CHECKPOINT-DR35-f576d8c6.md) — byte-identical complete prior checkpoint.
 
 - [DEV2-CHECKPOINT-DR36-11214343.md](../archive/2026-12-07/DEV2-CHECKPOINT-DR36-11214343.md) — DR36 checkpoint byte-identical.
+
+- [DEV2-CHECKPOINT-DR38-563d94ff.md](../archive/2026-12-07/DEV2-CHECKPOINT-DR38-563d94ff.md) — DR38 checkpoint byte-identical.
