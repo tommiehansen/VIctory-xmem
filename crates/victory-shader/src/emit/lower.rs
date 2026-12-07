@@ -18482,13 +18482,11 @@ impl<'a> Lower<'a> {
                             let (slot, word) = self.native_fixed_descriptor(*load).unwrap();
                             let kind = super::native_minimum_kind(end).unwrap();
                             let index = self.host_word(RootType::Other(kind), slot, word);
-                            // A flagged descriptor is shorter than end <= 4108.
-                            // The injected bit selects an aligned offset >= 8192;
-                            // unflagged addresses and whole-access zeros are exact.
-                            let shift = self.s.m.i32(18);
-                            let bit = self.s.m.bin(c, Bin::LShr, index, shift);
+                            // Reuse the packed high bit directly as an unsigned
+                            // byte address bit. A flagged view is < 4108 bytes.
+                            // Even the largest admitted offset plus 16 cannot wrap.
                             let mask = self.s.m.i32(super::NATIVE_MINIMUM_SENTINEL_BIT);
-                            let bit = self.s.m.bin(c, Bin::And, bit, mask);
+                            let bit = self.s.m.bin(c, Bin::And, index, mask);
                             self.s.m.bin(c, Bin::Or, off, bit)
                         } else {
                             self.native_wide_at(h, off, 4 * count)
