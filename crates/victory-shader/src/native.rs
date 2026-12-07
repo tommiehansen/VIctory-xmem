@@ -3052,7 +3052,13 @@ pub fn is_exact_native_fill(p: &NativeProgram) -> bool {
     ];
     let used = [UsedResource { kind: ResourceType::Uav, root: RootType::Descriptor,
         table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0 }];
-    if p.layout.as_slice() != layout || p.used.as_slice() != used { return false; }
+    // FSPX represents root constants as an explicit metadata resource;
+    // the older separated layout form omits that resource. Accept only
+    // these two exact representations of the same single constant.
+    let constant=UsedResource {kind:ResourceType::Cbv,root:RootType::Constants,
+        table_offset_dwords:0,lower_bound:0,stride:0,dwords:1,user_data:2,slot:1};
+    if p.layout.as_slice()!=layout ||
+        !(p.used.as_slice()==used || p.used.as_slice()==[used[0],constant]) {return false;}
     const WORDS: [u32; 7] = [
         0x8F04_8803, // s_lshl_b32 s4, s3, 8
         0x3404_0082, // v_lshlrev_b32 v2, 2, v0
