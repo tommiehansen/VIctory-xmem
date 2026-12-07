@@ -11,7 +11,7 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev native occlusion activation audit after Depth Twin/PSO; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR XXXIV (35% Depth Twin / 30% PSO / 35% Native Occlusion)
+## Dev — DR XXXV (35% Depth Twin / 30% PSO / 35% Native Occlusion)
 Latest directive: strict regressions, actual GPU elimination, no speculative production edits; [DR XXXIV checkpoint, measured evidence and DR/Bazzite capture instructions](DR-XXXIV-DEV-CHECKPOINT.md).
 - PR-owned Sample Mask cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS; full handoff archived, preserve coverage/fallback, no #709/#747 visual closure.
 - PR-owned Barrier Lifetime `7523e86aeaffeb7d1d1feaa7a9fda90e300efe9f` CI47822047411 four exact, global -0.714761%, UAV -1.361752%, alias -0.718230%. Full qualified handoff archived; integrate #755 and Sync Fence; no title crash causality.
@@ -33,5 +33,5 @@ Latest directive: strict regressions, actual GPU elimination, no speculative pro
 
 ## Other owners
 - [Dev2](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-CHECKPOINT.md), [PR](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md) authoritative for allocations, handoffs and regressions.
-- Dev2 DR XXVII [multi-draw coordination](DR27-DEV2-MULTIDRAW-COORDINATION.md): replay census only; Dev/PR draw.rs ownership clearance requested before production edits.
+- Dev2 multi-draw: [coordination](DR27-DEV2-MULTIDRAW-COORDINATION.md), [Dev explicit ACK / disjoint boundaries](DR35-DEV-MULTIDRAW-ACK.md); PR ACK and representative evidence pending before production edits.
 - [HWRT](HWRT-ISSUE-658.md) and [Semantic GPU Memory](DR-XV-SEMANTIC-MEMORY.md) exclusive. #313 closed; #467 merged, only concrete new evidence/fixes.
