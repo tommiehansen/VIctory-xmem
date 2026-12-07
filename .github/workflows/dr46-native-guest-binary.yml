@@ -1,7 +1,7 @@
 name: DR L reusable native query owner and fallback publication
 on:
   push:
-    branches: ['btd/dr55-query-compact-publication-20261207']
+    branches: ['btd/dr57-query-constant-publish-20261207']
 jobs:
   host:
     runs-on: windows-latest
