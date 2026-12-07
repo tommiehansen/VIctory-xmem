@@ -40,7 +40,7 @@ struct Fixture {
 	VkDescriptorSetLayout desc_layout{};
 	VkPipelineLayout layout{};
 	VkDescriptorPool desc_pool{};
-	VkDescriptorSet set{};
+	VkDescriptorSet set{}, retained_set{};
 	VkPipeline pipeline[3]{};
 	Buffer make_buffer(VkBufferUsageFlags usage,VkMemoryPropertyFlags flags){
 		Buffer b; VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; info.size=capacity; info.usage=usage; info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
@@ -92,10 +92,11 @@ struct Fixture {
 		VkDescriptorSetLayoutBinding bindings[2]{}; for(uint32_t i=0;i<2;++i){ bindings[i].binding=i; bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bindings[i].descriptorCount=1; bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT; }
 		VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; dl.bindingCount=2; dl.pBindings=bindings; check(vkCreateDescriptorSetLayout(device,&dl,nullptr,&desc_layout));
 		VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Params)}; VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pl.setLayoutCount=1; pl.pSetLayouts=&desc_layout; pl.pushConstantRangeCount=1; pl.pPushConstantRanges=&range; check(vkCreatePipelineLayout(device,&pl,nullptr,&layout));
-		VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}; VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dp.maxSets=1; dp.poolSizeCount=1; dp.pPoolSizes=&ps; check(vkCreateDescriptorPool(device,&dp,nullptr,&desc_pool));
-		VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; da.descriptorPool=desc_pool; da.descriptorSetCount=1; da.pSetLayouts=&desc_layout; check(vkAllocateDescriptorSets(device,&da,&set));
+		VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4}; VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dp.maxSets=2; dp.poolSizeCount=1; dp.pPoolSizes=&ps; check(vkCreateDescriptorPool(device,&dp,nullptr,&desc_pool));
+		VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; da.descriptorPool=desc_pool; da.descriptorSetCount=1; da.pSetLayouts=&desc_layout; check(vkAllocateDescriptorSets(device,&da,&set)); check(vkAllocateDescriptorSets(device,&da,&retained_set));
 		VkDescriptorBufferInfo bi[2]={{src.buffer,0,capacity},{dst.buffer,0,capacity}}; VkWriteDescriptorSet writes[2]{};
 		for(uint32_t i=0;i<2;++i){ writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet=set; writes[i].dstBinding=i; writes[i].descriptorCount=1; writes[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[i].pBufferInfo=&bi[i]; } vkUpdateDescriptorSets(device,2,writes,0,nullptr);
+		bi[1].buffer=retained.buffer; for(auto& w:writes) w.dstSet=retained_set; vkUpdateDescriptorSets(device,2,writes,0,nullptr);
 		std::ifstream f(shader,std::ios::binary|std::ios::ate); require(bool(f),"shader missing"); auto size=f.tellg(); require(size>0 && size%4==0,"SPIR-V size"); std::vector<uint32_t> code(size_t(size)/4); f.seekg(0); f.read(reinterpret_cast<char*>(code.data()),size); require(bool(f),"SPIR-V read");
 		VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; sm.codeSize=code.size()*4; sm.pCode=code.data(); VkShaderModule module{}; check(vkCreateShaderModule(device,&sm,nullptr,&module));
 		for(uint32_t mode=0;mode<3;++mode){
@@ -113,8 +114,7 @@ struct Fixture {
 		if(active_owners) return false;
 		// transfer existing result ownership only after the producer fence, no extra GPU copy
 		std::swap(dst,retained);
-		VkDescriptorBufferInfo bi{dst.buffer,0,capacity};
-		VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; w.dstSet=set; w.dstBinding=1; w.descriptorCount=1; w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo=&bi; vkUpdateDescriptorSets(device,1,&w,0,nullptr);
+		std::swap(set,retained_set); // immutable descriptor identity follows its allocation
 		retained_generation=source_generation; retained_count=count; retained_period=period; return true;
 	}
 	void evict(){ retained_generation=0; retained_count=0; retained_period=0; }
@@ -239,17 +239,17 @@ int main(int argc,char** argv){
 			if((j+block)%2){ b=f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"warm hit"); a=f.run(2,count,period,0,0,&p[0]); }
 			else{ a=f.run(2,count,period,0,0,&p[0]); b=f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"warm hit"); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
-			std::printf("DR32_WARM_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
+			std::printf("DR32_LAZY_WARM_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
 		}
 		double t=median(total),g=median(gpu); warm_gate &= t<=0 && g<=0;
-		std::printf("DR32_WARM_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		std::printf("DR32_LAZY_WARM_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
 		f.concurrent_readers(count,period);
 		f.run(2,count,period,0,6,&p[1]); require(!f.last_hit,"evicted fallback");
 		require(f.adopt(count,period),"cold population");
 		f.mutate_source(); f.run(2,count,period,0,6,&p[1]); require(!f.last_hit,"mutated fallback");
 		require(f.adopt(count,period),"repopulate");
 		f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"repopulated hit");
-		std::printf("DR32_OWNER_EXACT block=%d count=%u period=%u readers=2 eviction_fallback=1 mutation_fallback=1 repopulation_hit=1\n",block,count,period);
+		std::printf("DR32_LAZY_OWNER_EXACT block=%d count=%u period=%u readers=2 eviction_fallback=1 mutation_fallback=1 repopulation_hit=1\n",block,count,period);
 		// cold population cost, including ownership transfer and descriptor update; no free prime
 		total.clear(); gpu.clear();
 		for(int j=0;j<24;++j){
@@ -257,10 +257,10 @@ int main(int argc,char** argv){
 			auto original=[&](){ auto start=Clock::now(); Times a=f.run(2,count,period,0,0,&p[0]); a.total=us(start,Clock::now()); return a; };
 			Times a{},b{}; if((j+block)%2){ b=cold(); a=original(); }else{ a=original(); b=cold(); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
-			std::printf("DR32_POP_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
+			std::printf("DR32_LAZY_POP_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
 		}
 		t=median(total); g=median(gpu); population_gate &= t<=0 && g<=0; ++populations;
-		std::printf("DR32_POP_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		std::printf("DR32_LAZY_POP_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
 		checks+=uint64_t(count+guard*2)*108; ++cases;
 	}
 	uint32_t cold_cases=0;
@@ -271,12 +271,12 @@ int main(int argc,char** argv){
 		for(int j=0;j<24;++j){
 			Times a{},b{}; if((j+block)%2){ b=f.run(2,count,period,0,7,&p[1]); a=f.run(2,count,period,0,0,&p[0]); }else{ a=f.run(2,count,period,0,0,&p[0]); b=f.run(2,count,period,0,7,&p[1]); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
-			std::printf("DR32_COLD_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
+			std::printf("DR32_LAZY_COLD_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
 		}
 		double t=median(total),g=median(gpu); cold_gate &= t<=0 && g<=0;
-		std::printf("DR32_COLD_EXACT block=%d count=%u period=%u native=%d commands=%u regions=%u barriers=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,native,p[1].commands,p[1].regions,p[1].barriers,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		std::printf("DR32_LAZY_COLD_EXACT block=%d count=%u period=%u native=%d commands=%u regions=%u barriers=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,native,p[1].commands,p[1].regions,p[1].barriers,t,g,t<=0&&g<=0?"PASS":"FAIL");
 		checks+=uint64_t(count+guard*2)*54; ++cold_cases;
 	}
-	std::printf("DR32_OWNER_RESULT block=%d warm_cases=%u populations=%u cold_cases=%u words=%llu warm_gate=%s population_gate=%s cold_gate=%s physical_amd=%s\n",block,cases,populations,cold_cases,(unsigned long long)checks,warm_gate?"PASS":"FAIL",population_gate?"PASS":"FAIL",cold_gate?"PASS":"FAIL",f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
+	std::printf("DR32_LAZY_OWNER_RESULT block=%d warm_cases=%u populations=%u cold_cases=%u words=%llu warm_gate=%s population_gate=%s cold_gate=%s physical_amd=%s\n",block,cases,populations,cold_cases,(unsigned long long)checks,warm_gate?"PASS":"FAIL",population_gate?"PASS":"FAIL",cold_gate?"PASS":"FAIL",f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
 	return 0;
 }
