@@ -13288,7 +13288,7 @@ impl<'a> Lower<'a> {
                 );
             }
             let r = match v.dpp {
-                Some(d) => match self.dpp(inst, d) {
+                Some(d) => match self.dpp(inst, d, None) {
                     Ok((x, None)) => {
                         self.src0 = Some(x);
                         let r = self.compare(inst, rest);
