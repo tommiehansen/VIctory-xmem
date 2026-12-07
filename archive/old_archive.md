@@ -19,3 +19,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXII prior checkpoint](2026-12-07/DEV2-CHECKPOINT-DR22-f6f64745.md) and [qualification/rejections](2026-12-07/DR22-qualification-f6f64745.md).
 
 - [DR XXII final checkpoint](2026-12-07/DEV2-CHECKPOINT-DR22-7a5e53b5.md) and [DR XXIII qualification/rejections](2026-12-07/DR23-qualification-20261207.md).
+
+- [DR XXIII before CBV/SRV handoffs](2026-12-07/DEV2-CHECKPOINT-DR23-before-CBV-SRV-handoffs.md).
