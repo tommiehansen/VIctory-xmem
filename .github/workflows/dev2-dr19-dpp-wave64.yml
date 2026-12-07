@@ -1,0 +1,18 @@
+name: Dev2 DR19 Wave64 differential
+on:
+  push:
+    branches: ['dev2/dr19-dpp-wave64-differential-20261207']
+permissions:
+  contents: read
+jobs:
+  wave64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib dr19_dpp_wave64_differential -- --ignored --nocapture --test-threads=1 | tee unchanged.log
+          test "$(grep -c DR19_WAVE64_UNCHANGED unchanged.log)" = 10
+          cargo test --locked -p victory-shader --lib dr19_dpp_wave64_portable_baseline -- --ignored --nocapture --test-threads=1
