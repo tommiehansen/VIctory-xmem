@@ -6773,8 +6773,8 @@ void main() {{
     uint length=0;
     {}
     uint at={address};
-    uint2 v=0;
-    if(at!=0xfffffff0) v=input.Load2(at);
+    // match the translated native raw load: sentinel selection, no branch
+    uint2 v=input.Load2(at);
     output.Store2(0,v);
 }}
 "#,if candidate {""}else{"input.GetDimensions(length);"});
