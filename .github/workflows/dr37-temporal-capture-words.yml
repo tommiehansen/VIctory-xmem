@@ -1,0 +1,12 @@
+name: DR XXXVII offline temporal capture words
+on:
+  push:
+    branches: ['btd/dr37-temporal-capture-words-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib dr37_recorded_word_overlay -- --nocapture
+      - run: cargo check --locked -p victory --all-targets

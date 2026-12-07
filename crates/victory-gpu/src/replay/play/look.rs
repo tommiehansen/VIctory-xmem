@@ -538,3 +538,85 @@ mod tests {
         assert!(texel(54, &[1, 0x7c])[0].is_nan());
     }
 }
+
+/// Overlay only intersecting captured bytes; unknown bytes remain unknown.
+fn dr37_overlay_word(bytes: &mut [Option<u8>; 4], at: u64, first: u64, len: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>) -> Result<bool> {
+    let end=at.checked_add(4).context("word range overflow")?;
+    let limit=first.checked_add(len).context("capture range overflow")?;
+    let lo=at.max(first);
+    let hi=end.min(limit);
+    if lo>=hi { return Ok(false); }
+    let mut part=[0u8;4];
+    let n=(hi-lo) as usize;
+    read(lo-first,&mut part[..n])?;
+    for (i,&v) in part[..n].iter().enumerate() { bytes[(lo-at) as usize+i]=Some(v); }
+    Ok(true)
+}
+
+fn dr37_read_at(path: &Path, offset: u64, bytes: &mut [u8]) -> Result<()> {
+    use std::io::{Read,Seek,SeekFrom};
+    let mut file=File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(bytes)?;
+    Ok(())
+}
+
+/// Recorded CPU-side words, NOT live GPU values at a draw or dispatch.
+pub fn recorded_word(folder: &Path,res: u32,at: u64,through: u32,line: &mut dyn FnMut(&str)) -> Result<()> {
+    let folder=find(folder)?;
+    let frame=Frame::read(&folder.join("frame.bin"))?;
+    let resource=frame.resources.iter().find(|r|r.id==res).context("resource not captured")?;
+    if resource.desc.dimension!=D3D12_RESOURCE_DIMENSION_BUFFER.0 { bail!("requires a buffer"); }
+    if at.checked_add(4).is_none_or(|end|end>resource.desc.width) { bail!("word outside buffer"); }
+    if through as usize>=frame.submits.len() { bail!("submission outside capture"); }
+    let mut bytes=[None;4];
+    let emit=|line: &mut dyn FnMut(&str),label: &str,bytes: [Option<u8>;4],sources: usize| {
+        if let [Some(a),Some(b),Some(c),Some(d)]=bytes {
+            let raw=u32::from_le_bytes([a,b,c,d]);
+            line(&format!("RECORDED_WORD {label} res={res} offset={at:#x} bits={raw:#010x} uint={raw} float={:?} overlaps={sources} GPU_VALUE_UNVERIFIED",f32::from_bits(raw)));
+        } else {
+            line(&format!("RECORDED_WORD {label} res={res} offset={at:#x} unknown_bytes={bytes:?} overlaps={sources} GPU_VALUE_UNVERIFIED"));
+        }
+    };
+    let mut sources=0;
+    for content in frame.contents.iter().filter(|c|c.res==res) {
+        if dr37_overlay_word(&mut bytes,at,content.first,content.len,|offset,dst| {
+            if content.file==ZERO { dst.fill(0); Ok(()) }
+            else { dr37_read_at(&folder.join("contents.bin"),content.file.checked_add(offset).context("file offset overflow")?,dst) }
+        })? { sources+=1; }
+    }
+    emit(line,"frame_start",bytes,sources);
+    for (i,submit) in frame.submits.iter().enumerate().take(through as usize+1) {
+        let mut overlaps=0;
+        for delta in submit.deltas.iter().filter(|d|d.res==res) {
+            if dr37_overlay_word(&mut bytes,at,delta.at,delta.len,|offset,dst| {
+                dr37_read_at(&folder.join("deltas.bin"),delta.file.checked_add(offset).context("delta offset overflow")?,dst)
+            })? { overlaps+=1; }
+        }
+        let missing=submit.lists.iter().filter(|&&id|id==MISSING).count();
+        emit(line,&format!("submit={i} frame={} missing_lists={missing}",submit.frame),bytes,overlaps);
+    }
+    line(&format!("RECORDED_WORD_PROVENANCE resource_late={} resource_idle={} capture_notes={} not_live_gpu_data",resource.late,resource.idle,frame.notes.len()));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dr37_recorded_word_overlay() {
+    let mut bytes=[None;4];
+    let from=[11u8,22,33,44,55,66];
+    assert!(dr37_overlay_word(&mut bytes,8,7,3,|at,dst| {
+        dst.copy_from_slice(&from[at as usize..at as usize+dst.len()]); Ok(())
+    }).unwrap());
+    assert_eq!(bytes,[Some(22),Some(33),None,None]);
+    assert!(dr37_overlay_word(&mut bytes,8,9,3,|at,dst| {
+        dst.copy_from_slice(&from[at as usize..at as usize+dst.len()]); Ok(())
+    }).unwrap());
+    assert_eq!(bytes,[Some(22),Some(11),Some(22),Some(33)]);
+    assert!(!dr37_overlay_word(&mut bytes,8,12,2,|_,_|panic!("disjoint range")).unwrap());
+    assert!(dr37_overlay_word(&mut bytes,u64::MAX,0,4,|_,_|panic!("overflow")).is_err());
+    assert!(dr37_overlay_word(&mut bytes,8,u64::MAX,2,|_,_|panic!("overflow")).is_err());
+    assert!(dr37_overlay_word(&mut bytes,8,9,1,|_,dst|{dst.fill(0);Ok(())}).unwrap());
+    assert_eq!(bytes,[Some(22),Some(0),Some(22),Some(33)]);
+}

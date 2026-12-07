@@ -150,6 +150,10 @@ pub(crate) struct Replay {
     /// Only write the frame's buffers and the commands of these lists (`3..7`).
     #[arg(long)]
     listing: Option<String>,
+    /// Offline CPU-side capture word: resource-id:hex-byte-offset:submission-index.
+    /// GPU writes are not reconstructed.
+    #[arg(long)]
+    recorded_word: Option<String>,
     /// Only write what the dispatches of these lists have bound (`3..7`).
     #[arg(long)]
     flow: Option<String>,
@@ -284,6 +288,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return play::listing(&folder, lists, &mut |line| println!("{line}"));
+    }
+    if let Some(text) = &r.recorded_word {
+        let parts: Vec<_> = text.split(':').collect();
+        anyhow::ensure!(parts.len()==3,"--recorded-word requires resource:hex-offset:submission");
+        let res: u32 = parts[0].parse().context("resource id")?;
+        let at = u64::from_str_radix(parts[1].trim_start_matches("0x"),16).context("hex offset")?;
+        let through: u32 = parts[2].parse().context("submission index")?;
+        return play::look::recorded_word(&folder,res,at,through,&mut |line|println!("{line}"));
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
