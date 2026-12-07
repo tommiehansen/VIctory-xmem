@@ -206,28 +206,7 @@ impl<W: Work> Lane<W> {
 
     /// Adds to the end of the line, and has it looked at.
     pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
-        let mut what = what.into_iter();
-        // Queue calls commonly contain exactly one job. Consume it before
-        // locking just as the collected path did, without a heap allocation.
-        if what.size_hint() == (1, Some(1)) {
-            if let Some(first) = what.next() {
-                if let Some(second) = what.next() {
-                    self.push_many(queue, std::iter::once(first).chain(std::iter::once(second)).chain(what).collect());
-                } else {
-                    let mark = if first.runs() { W::mark_now() } else { 0 };
-                    let mut state = self.lock();
-                    Self::put(&mut state, queue, first, mark);
-                    state.asked += 1;
-                    drop(state);
-                    self.work.notify_one();
-                }
-                return;
-            }
-        }
-        self.push_many(queue, what.collect());
-    }
-
-    fn push_many(&self, queue: usize, what: Vec<W>) {
+        let what: Vec<W> = what.into_iter().collect();
         let mark = if what.iter().any(W::runs) {
             W::mark_now()
         } else {
@@ -376,8 +355,8 @@ impl<W: Work> Lane<W> {
     /// the original snapshot, eligibility, forced-present and limit rules.
     fn take_ready(&self, limit: u64) -> Option<(Entry<W>, bool, Option<u64>)> {
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        let mut inline: [Option<(u64, usize, Option<W::Ask>, bool)>; 4] = std::array::from_fn(|_| None);
-        let mut inline_len = 0;
+        let mut inline_head = None;
+        let mut inline_second = None;
         let mut folded = false;
         #[cfg(test)]
         let legacy = DR23_LANE_LEGACY.get();
@@ -399,29 +378,31 @@ impl<W: Work> Lane<W> {
             let vector_first=legacy || DR49_LANE_VECTOR_FIRST.get();
             #[cfg(not(test))]
             let vector_first=false;
-            if vector_first { heads.push(head); } else { inline[0] = Some(head); inline_len = 1; }
+            if vector_first {heads.push(head);} else {inline_head=Some(head);}
             folded |= first.what.folded();
             for e in state.items.iter().skip(1).take_while(|e| e.number < limit) {
-                if !inline[..inline_len].iter().flatten().chain(heads.iter()).any(|h| h.1 == e.queue) {
+                if !inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).any(|h| h.1 == e.queue) {
                     let head = (e.number, e.queue, e.what.ask(), e.what.shows());
-                    if !vector_first && inline_len < inline.len() {
-                        inline[inline_len] = Some(head);
-                        inline_len += 1;
+                    let guaranteed = head.2.is_none() && !head.3;
+                    if !vector_first && inline_second.is_none() {
+                        inline_second = Some(head);
                     } else {
-                        if !vector_first && heads.is_empty() {
-                            heads.reserve(state.items.len().saturating_sub(inline_len).min(16));
-                        }
                         heads.push(head);
                     }
                     folded |= e.what.folded();
+                    // A non-present head without a dependency must be
+                    // eligible. No later queue can precede this head;
+                    // retain earlier waits for evaluation outside the lock.
+                    // Forced-present fallback cannot be reached in this case.
+                    if !vector_first && guaranteed { break; }
                 }
             }
         }
 
-        let Some(&(first, ..)) = inline[0].as_ref().or_else(||heads.first()) else {
+        let Some(&(first, ..)) = inline_head.as_ref().or_else(||heads.first()) else {
             return None;
         };
-        let ready = inline[..inline_len].iter().flatten().chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
+        let ready = inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first,
