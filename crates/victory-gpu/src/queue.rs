@@ -349,8 +349,9 @@ pub(crate) enum Written {
 }
 
 impl Written {
-    /// Stores the low `bytes` (4 or 8) of the value at `at`.
-    pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+    /// Evaluate the existing bottom-of-pipe value at its destination,
+    /// without dereferencing a synthetic GPU address.
+    pub(crate) fn value_at(self, at: usize) -> u64 {
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
@@ -360,13 +361,19 @@ impl Written {
                 let now =
                     (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
                 #[cfg(all(windows, feature = "diagnostics"))]
-                crate::host::spans::stamped(at as usize, now);
-                stamp(now, at as usize)
+                crate::host::spans::stamped(at, now);
+                stamp(now, at)
             }
             Written::SystemTimestamp => system_timestamp(),
         };
         #[cfg(all(windows, feature = "diagnostics"))]
-        crate::timeline::told("written when its list had run", at as usize, value);
+        crate::timeline::told("written when its list had run", at, value);
+        value
+    }
+
+    /// Stores the low `bytes` (4 or 8) of the value at `at`.
+    pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        let value=self.value_at(at as usize);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
