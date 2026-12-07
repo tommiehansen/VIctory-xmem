@@ -1017,9 +1017,13 @@ type TargetKey = (usize, (usize, [u32; 7]));
 #[inline]
 fn root_shadow_offset(s: &crate::shadow::Shadow, address: u64) -> u64 {
     #[cfg(test)]
-    if DR17_QUERY_VA.get() {
-        DR17_VA_QUERIES.set(DR17_VA_QUERIES.get() + 1);
-        return s.gpu(address) - unsafe { s.buffer.GetGPUVirtualAddress() };
+    match DR17_OFFSET_MODE.get() {
+        1 => return s.gpu(address) - unsafe { s.buffer.GetGPUVirtualAddress() },
+        2 => {
+            DR17_VA_QUERIES.set(DR17_VA_QUERIES.get() + 1);
+            return s.gpu(address) - unsafe { s.buffer.GetGPUVirtualAddress() };
+        }
+        _ => {}
     }
     s.offset(address)
 }
@@ -6609,7 +6613,7 @@ fn builder_burst(nanos: u64) {
 
 #[cfg(test)]
 thread_local! {
-    static DR17_QUERY_VA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DR17_OFFSET_MODE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static DR17_VA_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -6715,10 +6719,10 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
             }
         };
         for candidate in [false,true] {
-            DR17_QUERY_VA.set(!candidate);
+            DR17_OFFSET_MODE.set(u8::from(!candidate));
             for (off,biased,missing_src,missing_dst) in [
                 (0,true,false,false),(4,true,false,false),(12,true,false,false),
-                (256,false,false,false),(4,false,false,false),
+                (256,false,false,false),(4,false,false,false),(12,false,false,false),
                 (16,true,true,false),(16,true,false,true),(len-4,true,false,false)
             ] {
                 let list=host.new_list().unwrap();
@@ -6763,8 +6767,8 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                 oracle_cases+=1;
             }
         }
-        let run=|candidate:bool,case:&str| {
-            DR17_QUERY_VA.set(!candidate);
+        let run=|candidate:bool,case:&str,census:bool| {
+            DR17_OFFSET_MODE.set(if candidate {0} else if census {2} else {1});
             DR17_VA_QUERIES.set(0);
             let list=host.new_list().unwrap();
             let mut state=State::default();
@@ -6777,15 +6781,18 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
             let ns=began.elapsed().as_nanos();
             let queries=DR17_VA_QUERIES.get();
             let expected=512+match case {"cold"=>512,"mixed"=>32,_=>2};
-            assert_eq!(queries,if candidate {0}else{expected});
+            assert_eq!(queries,if candidate || !census {0}else{expected});
             unsafe {list.list.Close().unwrap();}
             (ns,queries)
         };
         for case in ["warm","cold","mixed"] {
-            for candidate in [false,true] {run(candidate,case);}
+            let (_,baseline_queries)=run(false,case,true);
+            let (_,candidate_queries)=run(true,case,true);
+            for candidate in [false,true] {run(candidate,case,false);}
             for block in 0..8 {
                 for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
-                    let (ns,queries)=run(candidate,case);
+                    let (ns,_)=run(candidate,case,false);
+                    let queries=if candidate {candidate_queries}else{baseline_queries};
                     println!("DR17_ROOT placed={placed} case={case} block={block} candidate={candidate} ns={ns} queries={queries}");
                 }
             }
@@ -6793,11 +6800,11 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
         crate::shadow::unregister(src.as_raw() as usize,sa);
         crate::shadow::unregister(dst.as_raw() as usize,da);
     }
-    DR17_QUERY_VA.set(false);
+    DR17_OFFSET_MODE.set(0);
     unsafe {
         windows::Win32::Foundation::CloseHandle(event).unwrap();
         assert!(device.GetDeviceRemovedReason().is_ok());
     }
-    assert_eq!(oracle_cases,32);
+    assert_eq!(oracle_cases,36);
     println!("DR17_ROOT_EXACT cases={oracle_cases}");
 }
