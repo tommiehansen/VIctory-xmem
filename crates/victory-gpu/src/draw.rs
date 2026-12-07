@@ -6888,6 +6888,49 @@ fn dr39_replication_state_exact() {
         run(pipeline,256,false,false,1024);run(pipeline,256,true,true,1024);
     });
     println!("DR42_REPL_LOOSE_EXACT words={}",2*DST_BYTES/4);
+    if vector{
+        // A replaced dispatch followed by an original dispatch on the
+        // same State/list, with changed source constants. The final 64
+        // words must retain the first dispatch's period.
+        crate::pipeline::with_replication_fixture(&native,|pipeline|{
+            let list=host.new_list().unwrap();
+            unsafe{
+                list.list.CopyBufferRegion(&source,0,&initial,0,PAGE);
+                list.list.CopyBufferRegion(&destination,0,&initial,PAGE,DST_BYTES);
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(&source,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+                    crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+                ]);
+            }
+            let mut state=State::default();state.set_pipeline(pipeline);
+            state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
+            rep::STATE_TEST_ON.set(Some(true));rep::STATE_TEST_HITS.set(0);rep::STATE_TEST_VECTOR_HITS.set(0);
+            state.dispatch(&list,256,1,1,0);
+            assert_eq!(rep::STATE_TEST_VECTOR_HITS.get(),1);
+            assert_eq!(state.host_pipeline,0);assert_eq!(state.host_roots[1],0);
+            state.set_view(true,0,src+4096);
+            state.dispatch(&list,255,1,1,0);
+            assert_eq!(rep::STATE_TEST_HITS.get(),1);
+            assert_eq!(rep::STATE_TEST_VECTOR_HITS.get(),1);
+            assert_ne!(state.host_pipeline,0);assert_ne!(state.host_roots[1],0);
+            unsafe{
+                list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
+                list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            list.close();host.execute(&[&list]);
+            for i in 0..DST_BYTES/4{
+                let expected=if i>=8 && i<8+256*64{
+                    let j=(i-8) as u32;
+                    let offset=if j<255*64{1024}else{0};
+                    (offset+j%1024).wrapping_mul(0x9e3779b9)^0x1234abcd
+                }else{0xfeedface};
+                assert_eq!(unsafe{back_ptr.cast::<u32>().add(i as usize).read_volatile()},expected,"same-list rebind word {i}");
+            }
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            println!("DR44_VECTOR_REBIND_EXACT words={}",DST_BYTES/4);
+        });
+    }
     crate::shadow::unregister_replication_window_fixture(src,SOURCE_BYTES);
     rep::STATE_TEST_ON.set(None);rep::STATE_TEST_PLACED.set(None);
     crate::shadow::unregister(dst as usize,dst);
