@@ -422,6 +422,9 @@ pub(super) fn computed_fixed_phi_fixture() -> Vec<u32> {
     // Both texture loads use a computed root table base +32 bytes. Neither
     // load's base is a pure entry copy, so the existing lane_copies shortcut
     // cannot select it; the original lane-phi lowering must remain available.
+    // Keep the output UAV at its original table offset (64 bytes).
+    let output = words.iter().position(|&w| w == 0xFA00_0040).unwrap();
+    words[output] = 0xFA00_0020;
     words.insert(4, 0x8004_A004); // s_add_u32 s4, s4, 32
     words
 }
