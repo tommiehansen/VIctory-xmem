@@ -1297,7 +1297,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<ByCopy<TwinUse>>,
+    twins: Mutex<DepthLedger<TwinUse>>,
     /// Depth planes used, since the last draw or dispatch was prepared,
     /// before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
@@ -1620,7 +1620,92 @@ fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
 type Note = (String, Option<(u64, u64)>);
 
 // Keys are addresses of strong, list-owned copies, never title-controlled keys.
-type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+type States = DepthLedger<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+
+// A depth settlement typically owns one depth copy and one twin. Keep the
+// first candidate depth entry in the list itself; all other keys use the
+// existing pointer-key map. The ordinary path never creates an inline entry.
+struct DepthLedger<V> {
+    first:Option<(usize,V)>,
+    rest:ByCopy<V>,
+}
+
+impl<V> Default for DepthLedger<V> {
+    fn default()->Self {Self {first:None,rest:Default::default()}}
+}
+
+enum DepthEntry<'a,V> {
+    Occupied(&'a mut V),
+    Vacant(DepthVacant<'a,V>),
+}
+enum DepthVacant<'a,V> {
+    Inline(&'a mut Option<(usize,V)>,usize),
+    Map(std::collections::hash_map::VacantEntry<'a,usize,V>),
+}
+impl<'a,V> DepthVacant<'a,V> {
+    #[inline]
+    fn insert(self,value:V)->&'a mut V {
+        match self {
+            Self::Inline(slot,key)=>&mut slot.insert((key,value)).1,
+            Self::Map(entry)=>entry.insert(value),
+        }
+    }
+}
+impl<'a,V> DepthEntry<'a,V> {
+    #[inline]
+    fn or_insert_with(self,make:impl FnOnce()->V)->&'a mut V {
+        match self {
+            Self::Occupied(value)=>value,
+            Self::Vacant(entry)=>entry.insert(make()),
+        }
+    }
+}
+impl<V> DepthLedger<V> {
+    #[inline]
+    fn entry<const INLINE:bool>(&mut self,key:usize)->DepthEntry<'_,V> {
+        if self.first.as_ref().is_some_and(|(k,_)|*k==key) {
+            return DepthEntry::Occupied(&mut self.first.as_mut().unwrap().1);
+        }
+        let empty=self.first.is_none();
+        if INLINE && empty && self.rest.is_empty() {
+            return DepthEntry::Vacant(DepthVacant::Inline(&mut self.first,key));
+        }
+        match self.rest.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry)=>DepthEntry::Occupied(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry)=>{
+                if INLINE && empty {
+                    // The map proved this key absent. No migration or
+                    // duplicated owner is needed for the inline entry.
+                    drop(entry);
+                    DepthEntry::Vacant(DepthVacant::Inline(&mut self.first,key))
+                } else {DepthEntry::Vacant(DepthVacant::Map(entry))}
+            }
+        }
+    }
+    #[inline]
+    fn get(&self,key:&usize)->Option<&V> {
+        self.first.as_ref().filter(|(k,_)|k==key).map(|(_,v)|v)
+            .or_else(||self.rest.get(key))
+    }
+    #[inline]
+    fn get_mut(&mut self,key:&usize)->Option<&mut V> {
+        if let Some((_,v))=self.first.as_mut().filter(|(k,_)|k==key) {return Some(v);}
+        self.rest.get_mut(key)
+    }
+    #[inline]
+    fn contains_key(&self,key:&usize)->bool {self.get(key).is_some()}
+    fn iter(&self)->impl Iterator<Item=(&usize,&V)> {
+        self.first.iter().map(|(k,v)|(k,v)).chain(self.rest.iter())
+    }
+    fn values(&self)->impl Iterator<Item=&V> {
+        self.first.iter().map(|(_,v)|v).chain(self.rest.values())
+    }
+    fn values_mut(&mut self)->impl Iterator<Item=&mut V> {
+        self.first.iter_mut().map(|(_,v)|v).chain(self.rest.values_mut())
+    }
+    fn clear(&mut self) {self.first=None;self.rest.clear();}
+    fn is_empty(&self)->bool {self.first.is_none() && self.rest.is_empty()}
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -5328,20 +5413,20 @@ impl HostList {
         wanted: u32,
     ) -> Option<u32> {
         let wanted = legal_for(copy.flags(), wanted);
-        self.move_copy_legal(copy,wanted)
+        self.move_copy_legal::<false>(copy,wanted)
     }
 
     // Already legalized against this exact host owner's immutable flags.
     #[inline]
-    fn move_copy_legal(&self,copy:std::sync::Arc<crate::resource::HostTexture>,wanted:u32)->Option<u32> {
+    fn move_copy_legal<const INLINE:bool>(&self,copy:std::sync::Arc<crate::resource::HostTexture>,wanted:u32)->Option<u32> {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
+        match states.entry::<INLINE>(std::sync::Arc::as_ptr(&copy) as usize) {
+            DepthEntry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 None
             }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+            DepthEntry::Occupied(o) => {
+                let before = std::mem::replace(&mut o.1, wanted);
                 if before != wanted {
                     self.changed_something();
                 }
@@ -5374,13 +5459,13 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
+        let before = match states.entry::<false>(std::sync::Arc::as_ptr(copy) as usize) {
+            DepthEntry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
                 None
             }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+            DepthEntry::Occupied(o) => {
+                let before = std::mem::replace(&mut o.1, wanted);
                 (before != wanted).then_some(before)
             }
         };
@@ -5438,7 +5523,7 @@ impl HostList {
         let wanted=legal_depth_for(depth.flags(),wanted);
         // Same list-owned Arc retention as transition().
         let texture:&'static ID3D12Resource=unsafe {&*std::ptr::from_ref(&depth.texture)};
-        if let Some(before)=self.move_copy_legal(depth,wanted) {
+        if let Some(before)=self.move_copy_legal::<true>(depth,wanted) {
             let barrier=transition(texture,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(wanted as i32));
             unsafe {self.list.barriers(&[barrier]);}
         }
@@ -5450,7 +5535,7 @@ impl HostList {
         const UNORDERED_ACCESS:u32=0x8;
         let mut twins=self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
-            .entry(std::sync::Arc::as_ptr(twin) as usize)
+            .entry::<false>(std::sync::Arc::as_ptr(twin) as usize)
             .or_insert_with(|| TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
@@ -5478,10 +5563,9 @@ impl HostList {
     // Later uses share the same transition helper as the generic path.
     fn twin_use_depth_entry(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
         twin:std::sync::Arc<crate::resource::Twin>,write:bool) {
-        use std::collections::hash_map::Entry;
         let mut twins=self.twins.lock().unwrap_or_else(|e|e.into_inner());
-        match twins.entry(std::sync::Arc::as_ptr(&twin) as usize) {
-            Entry::Vacant(v)=>{
+        match twins.entry::<true>(std::sync::Arc::as_ptr(&twin) as usize) {
+            DepthEntry::Vacant(v)=>{
                 v.insert(TwinUse {
                     depth:depth.clone(),twin,
                     needs:[true,false],behind:[Some(false),write.then_some(true)],
@@ -5489,8 +5573,8 @@ impl HostList {
                 });
                 self.changed_something();
             }
-            Entry::Occupied(o)=>{
-                let copy=self.note_twin_use::<false>(o.into_mut(),depth,&twin,write);
+            DepthEntry::Occupied(o)=>{
+                let copy=self.note_twin_use::<false>(o,depth,&twin,write);
                 drop(twins);
                 if copy {self.twin_copy(depth,&twin,false);}
             }
@@ -10600,4 +10684,57 @@ fn dr46_depth_legal_state_exact_first_twin_entry() {
     let release=crate::object::slot::<extern "system" fn(crate::object::This)->u32>(resource,0x10);
     assert_eq!(release(resource),0);
     println!("DR50_FIRST_TWIN_ENTRY exact ownership and transition lifecycle");
+}
+
+#[cfg(test)]
+#[test]
+fn dr46_depth_legal_state_exact_inline_ledger() {
+    use std::sync::Arc;
+    let mut ledger=DepthLedger::default();
+    let mut expected=std::collections::BTreeMap::new();
+    let owner=Arc::new(0u32);
+    // Generic entries can precede or follow candidate depth entries.
+    // Exercise repeated keys, spills, read/write access and destruction.
+    for pattern in 0..64usize {
+        for step in 0..64usize {
+            let key=(step*17+pattern*7)%23+1;
+            let make=||(0u32,owner.clone());
+            let v=if (step+pattern)%3==0 {
+                ledger.entry::<true>(key).or_insert_with(make)
+            } else {ledger.entry::<false>(key).or_insert_with(make)};
+            v.0+=1;
+            *expected.entry(key).or_insert(0u32)+=1;
+            assert_eq!(ledger.get(&key).unwrap().0,expected[&key]);
+            assert_eq!(ledger.get_mut(&key).unwrap().0,expected[&key]);
+            assert_eq!(ledger.contains_key(&key),true);
+        }
+        let actual:std::collections::BTreeMap<_,_>=ledger.iter().map(|(&k,v)|(k,v.0)).collect();
+        assert_eq!(actual,expected);
+        assert_eq!(ledger.values().count(),expected.len());
+        assert_eq!(Arc::strong_count(&owner),1+expected.len());
+        assert!(ledger.first.is_some());
+        for v in ledger.values_mut() {v.0+=1;}
+        for v in expected.values_mut() {*v+=1;}
+        assert_eq!(ledger.iter().map(|(_,v)|v.0).sum::<u32>(),expected.values().sum::<u32>());
+        ledger.clear();expected.clear();
+        assert!(ledger.is_empty());
+        assert_eq!(Arc::strong_count(&owner),1);
+    }
+    // Ordinary generic states retain the original map; one eligible depth
+    // entry needs no map allocation at all on a fresh list.
+    let mut one=DepthLedger::default();
+    one.entry::<true>(1).or_insert_with(||owner.clone());
+    assert_eq!(one.rest.capacity(),0);
+    one.entry::<false>(1).or_insert_with(||panic!("duplicate owner"));
+    assert_eq!(Arc::strong_count(&owner),2);
+    drop(one);
+    assert_eq!(Arc::strong_count(&owner),1);
+    let mut ordinary=DepthLedger::default();
+    ordinary.entry::<false>(1).or_insert_with(||owner.clone());
+    ordinary.entry::<true>(1).or_insert_with(||panic!("duplicate spilled owner"));
+    assert!(ordinary.first.is_none());
+    assert_eq!(Arc::strong_count(&owner),2);
+    drop(ordinary);
+    assert_eq!(Arc::strong_count(&owner),1);
+    println!("DR52_INLINE_LEDGER 4096 mixed entries exact, allocation-free first depth, owner counts exact");
 }
