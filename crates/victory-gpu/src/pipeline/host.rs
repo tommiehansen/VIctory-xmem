@@ -1765,6 +1765,7 @@ mod tests {
         let dxc=dxc().expect("Windows SDK dxc");
         let dir=tempfile::tempdir().unwrap();
         let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let plain_ps=compile(&dxc,dir.path(),PS,"ps_6_6");
         let ps=compile(&dxc,dir.path(),r#"
 cbuffer Mask : register(b0) { uint mask; }
 float4 main(float4 pos : SV_Position) : SV_Target {
@@ -1781,7 +1782,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         let stage = |stage, hw_stage, dxil, user_data| Arc::new(Shader {
             stage, hash: format!("dr19-mask-{stage}"), material_fields: None,
-            container: Vec::new(), ambient: None, probe: None, bake: false,
+            container: format!("dr19-mask-{stage}").into_bytes(), ambient: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(Translated {
                 host: victory_shader::emit::HostShader {
                     stage:hw_stage, dxil, user_data, samplers:Vec::new(),static_samplers:Vec::new(),
@@ -1791,13 +1792,16 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 stores:false,stores_by_address:false
             }))
         });
+        let masked = stage("pixel", victory_shader::HwStage::Ps, ps, vec![victory_shader::emit::UserData {
+            index:0,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK),dword:0
+        }]);
+        let plain = stage("pixel", victory_shader::HwStage::Ps, plain_ps, Vec::new());
+        crate::pipeline::dr19_register_test_coverage(&plain,masked);
         let shaders = [
             stage("vertex", victory_shader::HwStage::Vs, vs, Vec::new()),
-            stage("pixel", victory_shader::HwStage::Ps, ps, vec![victory_shader::emit::UserData {
-                index:0,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK),dword:0
-            }])
+            plain,
         ];
-        let pipeline = HostPipeline::new(&shaders,Some(&g)).expect("actual coverage PSO");
+        let pipeline = HostPipeline::new(&shaders,Some(&g)).expect("actual plain PSO");
         let mut color:Option<ID3D12Resource>=None;
         let mut readback:Option<ID3D12Resource>=None;
         unsafe {
@@ -1873,6 +1877,13 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 println!("DR19_SAMPLE_MASK_EXECUTED bits={bits:#x} covered={} expected={}",
                     actual.iter().filter(|&&v|v==u32::MAX).count(),expected.iter().filter(|&&v|v==u32::MAX).count());
                 assert_eq!(actual,expected,"sample-mask coverage mismatch bits={bits:#x}");
+                let ordinary = crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
+                let selected = crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
+                assert_eq!(std::ptr::eq(ordinary,selected),bits==15);
+                assert_eq!(selected.stages[1].translated().host.user_data.iter().any(|u|
+                    u.root==victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK)),bits!=15);
+                let full = crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
+                assert!(std::ptr::eq(ordinary,full));
             }
         });
     }
