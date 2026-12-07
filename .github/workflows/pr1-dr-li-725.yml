@@ -1,0 +1,22 @@
+name: PR frame claim actual host qualification
+on:
+  push:
+    branches: ['pr1/dr-li-reconcile-725-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib frame_pass_claim_preserves_single_claim_and_order -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib frame_pass_claim_paired_benchmark -- --ignored --nocapture --test-threads=1 | tee claim.log
+          test "$(grep -c 'DR14_FRAME_CLAIM threads=' claim.log)" = 144
+          cargo test --locked --release -p victory-gpu --lib pr_frame_claim_production_paired -- --ignored --nocapture --test-threads=1 | tee bind.log
+          test "$(grep -c 'PR_FRAME_BIND period=' bind.log)" = 48
