@@ -562,7 +562,14 @@ impl HostPipeline {
     fn new_inner<const BASELINE: bool>(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
-        super::library::label(format!("{shaders:?}"));
+        let shader_label = if BASELINE {
+            super::library::label(format!("{shaders:?}"));
+            None
+        } else {
+            let label = format!("{shaders:?}");
+            super::library::label_reuse(&label);
+            Some(label)
+        };
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -808,16 +815,16 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             #[cfg(feature = "diagnostics")]
-            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: shader_label.unwrap_or_else(|| format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -871,16 +878,16 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             #[cfg(feature = "diagnostics")]
-            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: shader_label.unwrap_or_else(|| format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -990,9 +997,9 @@ impl HostPipeline {
             }
         };
         tracing::info!(?shaders, "host pipeline");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name(&pso, || shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
         #[cfg(feature = "diagnostics")]
-        crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+        crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -1009,7 +1016,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: shader_label.unwrap_or_else(|| format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1897,6 +1904,9 @@ mod tests {
             };
             let old=make(true);
             let new=make(false);
+            assert_eq!(old.name,format!("{shaders:?}"));
+            assert_eq!(new.name,old.name);
+            assert_eq!(super::super::library::test_label(),new.name);
             assert_eq!(old.rects,new.rects);
             assert_eq!(old.mesh,new.mesh);
             assert_eq!(old.stages.len(),new.stages.len());
@@ -2037,6 +2047,8 @@ void main() {
         }
         for baseline in [true,false] {
             let p=make(baseline);
+            assert_eq!(p.name,format!("{shaders:?}"));
+            assert_eq!(super::super::library::test_label(),p.name);
             let l=host.new_list().unwrap();
             let rtv=host.rtv(Some(&tex),None);
             unsafe {
