@@ -687,78 +687,72 @@ impl Module {
         self.quad_if_conversions.push((head, target));
     }
 
-    /// Convert only a marked native quad's side-effect-free triangle.
-    /// The data shuffle was already evaluated in the all-lane dominator.
-    /// No memory/wave calls, loops, additional predecessors or speculative
-    /// integer division/shift operations are allowed in the moved block.
+    /// Convert only marked, side-effect-free native quad regions.
+    /// Both arms must have unique entry and converge at an exclusive join.
     pub(crate) fn finish_quad_if_conversions(&mut self) -> bool {
         let work = std::mem::take(&mut self.quad_if_conversions);
         let mut changed = false;
         for (head, target) in work {
-            #[cfg(all(test, windows))]
-            {
-                let live = self.reached();
-                eprintln!("DR22_QUAD_CFG head={head} target={target} head_term={:?} target_term={:?} target_phis={:?} target_body={:?} live_edges={:?}",
-                    self.blocks[head].term, self.blocks[target].term,
-                    self.blocks[target].phis,
-                    self.blocks[target].body.iter().map(|&i| &self.insts[i as usize]).collect::<Vec<_>>(),
-                    self.blocks.iter().enumerate().filter(|(i, _)| live[*i])
-                        .map(|(i, b)| (i, b.term, &b.phis)).collect::<Vec<_>>());
-            }
             let Some(Term::CondBr(cond, yes, no)) = self.blocks[head].term else { continue; };
-            let (join, taken) = if yes == target && no != target { (no, true) }
+            let (other, taken) = if yes == target && no != target { (no, true) }
                 else if no == target && yes != target { (yes, false) }
                 else { continue; };
-            if join == head || target == head
-                || !matches!(self.blocks[target].term, Some(Term::Br(to)) if to == join)
-                || !self.blocks[target].phis.is_empty()
+            let Some(Term::Br(join)) = self.blocks[target].term else { continue; };
+            let diamond = other != join;
+            if head == target || head == other || head == join || target == join
+                || (diamond && !matches!(self.blocks[other].term, Some(Term::Br(to)) if to == join))
             { continue; }
-            // The first optimiser pass can prune an edge while retaining
-            // unreachable blocks and their terminators. Only live predecessors
-            // participate in the SSA merge.
             let reached = self.reached();
             let preds = |to| self.blocks.iter().enumerate().filter_map(|(i,b)|
                 (reached[i] && successors(b.term).contains(&to)).then_some(i)).collect::<Vec<_>>();
-            if preds(target) != [head] { continue; }
-            let incoming = preds(join);
-            if incoming.len() != 2 || !incoming.contains(&head) || !incoming.contains(&target) {
+            if !reached[head] || preds(target) != [head] || (diamond && preds(other) != [head]) {
                 continue;
             }
-            if self.blocks[target].body.iter().any(|&i| {
-                let inst = &self.insts[i as usize];
-                !matches!(self.types[inst.ty.0 as usize], TypeDef::Int(_))
-                    || !matches!(inst.op,
-                        Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, ..)
-                        | Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, _)
-                        | Op::Cmp(..) | Op::Select(..) | Op::Extract(..))
-            }) { continue; }
+            let alternate = if diamond { other } else { head };
+            let incoming = preds(join);
+            if incoming.len() != 2 || !incoming.contains(&target) || !incoming.contains(&alternate) {
+                continue;
+            }
+            // No speculative memory, wave operations, division or shifts.
+            let pure = |b: usize| self.blocks[b].phis.is_empty() &&
+                self.blocks[b].body.iter().all(|&i| {
+                    let inst = &self.insts[i as usize];
+                    matches!(self.types[inst.ty.0 as usize], TypeDef::Int(_))
+                        && matches!(inst.op,
+                            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, ..)
+                            | Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, _)
+                            | Op::Cmp(..) | Op::Select(..) | Op::Extract(..))
+                });
+            if !pure(target) || (diamond && !pure(other)) { continue; }
             let mut merges = Vec::new();
             for &id in &self.blocks[join].phis {
                 let Op::Phi(values) = &self.insts[id as usize].op else { break; };
                 if values.len() != 2 { break; }
                 let Some(&(body,_)) = values.iter().find(|(_,b)| *b == target) else { break; };
-                let Some(&(other,_)) = values.iter().find(|(_,b)| *b == head) else { break; };
+                let Some(&(fallback,_)) = values.iter().find(|(_,b)| *b == alternate) else { break; };
                 if !matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Int(_)) { break; }
-                merges.push((id,body,other));
+                merges.push((id,body,fallback));
             }
             if merges.len() != self.blocks[join].phis.len() { continue; }
             let body = std::mem::take(&mut self.blocks[target].body);
             self.blocks[head].body.extend(body);
+            if diamond {
+                let body = std::mem::take(&mut self.blocks[other].body);
+                self.blocks[head].body.extend(body);
+            }
             let on = if taken { cond } else {
                 let one = self.bool(true);
                 self.bin(head, Bin::Xor, cond, one)
             };
-            for (id, body, other) in merges {
+            for (id, body, fallback) in merges {
                 let mut selected = body;
                 let mut active = on;
-                // Two predicates choosing the identical old value can use
-                // one conditional result, rather than a nested phi/select.
                 if let V::Inst(i) = body {
                     if let Op::Select(test, yes, no) = self.insts[i as usize].op {
-                        if no == other {
+                        if no == fallback {
                             active = self.bin(head, Bin::And, on, test);
                             selected = yes;
-                        } else if yes == other {
+                        } else if yes == fallback {
                             let one = self.bool(true);
                             let not = self.bin(head, Bin::Xor, test, one);
                             active = self.bin(head, Bin::And, on, not);
@@ -766,12 +760,13 @@ impl Module {
                         }
                     }
                 }
-                self.insts[id as usize].op = Op::Select(active, selected, other);
+                self.insts[id as usize].op = Op::Select(active, selected, fallback);
                 self.blocks[head].body.push(id);
             }
             self.blocks[join].phis.clear();
             self.blocks[head].term = Some(Term::Br(join));
             self.blocks[target].term = None;
+            if diamond { self.blocks[other].term = None; }
             changed = true;
             #[cfg(all(test, windows))]
             TEST_QUAD_IF_CONVERSION_HITS.set(TEST_QUAD_IF_CONVERSION_HITS.get() + 1);
