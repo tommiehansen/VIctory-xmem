@@ -426,6 +426,43 @@ pub(super) fn raw_lane_eligible(dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize
             && ranges.iter().all(|&(a,b)|!short(a,b-a)))
 }
 
+// The COPY lane admits only raw runs. Do not initialize the scatter
+// pipeline or construct pair work for a plan that cannot use it.
+pub(super) fn take_raw(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+) -> Option<Own> {
+    debug_assert!(raw_lane_eligible(dirty));
+    let began = crate::clock::Instant::now();
+    let mut at = 0u64;
+    let mut copies = Vec::with_capacity(dirty.len());
+    for (_, ranges) in dirty {
+        let mut runs = Vec::with_capacity(ranges.len());
+        for &(a, b) in ranges {
+            runs.push((a, at, b - a));
+            at += ((b - a) as u64).next_multiple_of(16);
+        }
+        copies.push(Copy { runs, pairs: (at, 0) });
+    }
+    if at == 0 { return None; }
+    let memory = memory(host, at)?;
+    let mut moves = Vec::new();
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+        let from = shadow.card_data() as usize;
+        moves.extend(copy.runs.iter().map(|&(a, to, n)|
+            (from + a, memory.data + to as usize, n)));
+    }
+    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    crate::shadow::copy_all(moves);
+    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(Own { memory, copies })
+}
+
+#[cfg(test)]
+pub(super) static DR15_SCATTER_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl Own {
     pub(super) fn copy_only(&self)->bool {
         self.copies.iter().all(|copy|copy.pairs.1==0)
@@ -488,6 +525,8 @@ unsafe fn record_copies<'a>(host:&Host,list:&ID3D12GraphicsCommandList,source:&I
                         let constants = [at as u32 + done * 8, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
+                        #[cfg(test)]
+                        DR15_SCATTER_DISPATCHES.fetch_add(1, Ordering::Relaxed);
                         done += n;
                     }
                 }

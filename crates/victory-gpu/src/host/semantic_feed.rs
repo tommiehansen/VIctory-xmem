@@ -379,7 +379,10 @@ fn dr15_graphics_replica_warp_exact() {
             mixed.list.CopyBufferRegion(&back,0,&bound.buffer,0,N as u64);
             mixed.list.CopyBufferRegion(&legacy_back,0,&legacy.buffer,0,N as u64);
         }
+        let scatter_before=super::send::DR15_SCATTER_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
         mixed.close();host.execute(&[&mixed]);
+        assert_eq!(super::send::DR15_SCATTER_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)-scatter_before,
+            u64::from(i==1),"the exact four-byte update must dispatch scatter on DIRECT");
         assert_eq!(super::DR15_MIXED_COPY_BATCHES.swap(0,std::sync::atomic::Ordering::Relaxed),
             u64::from(i==0),"raw-only batching must not admit scatter");
         unsafe{

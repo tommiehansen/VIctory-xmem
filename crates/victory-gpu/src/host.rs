@@ -4291,7 +4291,7 @@ impl Host {
                         // or an unproven shared destination to the COPY lane.
                         if send::raw_lane_eligible(&dirty) {
                             own_attempted=true;
-                            prepared_own=send::take(self,&dirty);
+                            prepared_own=send::take_raw(self,&dirty);
                         }
                         let batched_legacy=prepared_own.as_ref().is_some_and(send::Own::copy_only);
                         let required=prior.checked_add(1).unwrap_or_else(||fail(format_args!("semantic copy fence exhausted")));
