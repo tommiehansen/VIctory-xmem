@@ -1128,3 +1128,21 @@ New independent developer per user. [Checkpoint](https://github.com/tommiehansen
 - Direct Texture/Readback 7d256a1 CI47720607032 job146307146677 PASS actual resolved production methods on D3D12 placed buffers, exact whole 16384 B and region 8192 B, source offset512 and destination offset1024, overlap/misaligned refusal. Separate paired branch prc/dr14-direct-texture-timing-20261207 head f40002045764d0cbd9b031b0d04e448908cb167d: test seam extracts original place_source body; 48 warmed alternating pairs for staged/direct source whole/region, regional readback direct vs original CPU landing using actual read_backs, output exact. Synthetic resolver, distinct CPU/GPU visibility for readback, no physical mapping or title claim. CI pending.
 - A1 CI47719910582 job146304912463 PASS 32 actual producer/consumer pairs; exclude initial cold pair from each mode due first-arm startup (258.58ms). Warmed 15 pairs admitted pooled 3115.60→2992.40 µs, paired -52.80/-1.70% (9/15); nonadmitted 2898.90→2870.40, -19.30/-0.67% (8/15). Evidence modest; additional copy/graphics/indirect gates outstanding. No publication yet.
 - A2/A3/A6 handoffs accepted at exact pins; final ACO CI47721334627 initially running. A4 CI47720907174 and Mutation CI47720676651 initially running. #608/#670 latest public reports unchanged at inspection; both remain Draft. No HWRT, DR XV, #313, #574 edits, upstream merges or force-pushes.
+
+
+### Dev #2 — final DR XVI ACO handoff (2026-12-07)
+[CI47722120889](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47722120889) PASS, pin 00fedacd, artifact16017509100. 156 unique actual-wave compiler rows / 78 matched pairs, all four exact WARP exports, navi31/gfx1200/gfx1201 Wave32/64. Detailed tables: [Dev2 checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-CHECKPOINT.md). All pairs unchanged allocated SGPR/VGPR/LDS/occupancy; zero spill/scratch.
+
+| Candidate / static metric | Baseline | Candidate | Absolute | Change (%) |
+|---|---:|---:|---:|---:|
+| A2 conditional W32 instructions | 19 | 31 | +12 | +63.16% |
+| A2 conditional W64 instructions | 30 | 41 | +11 | +36.67% |
+| A2 conditional W32 inverse throughput | 18 | 22 | +4 | +22.22% |
+| A2 conditional W64 inverse throughput | 23 | 34 | +11 | +47.83% |
+| A2 dynamic W32 inverse throughput | 18 | 16 | -2 | -11.11% |
+| A2 dynamic W64 inverse throughput | 23 | 24 | +1 | +4.35% |
+| A5 instructions (54 matched pairs) | Matched native prior | Fixed-range | -5 to -1 | -3.85 to -0.84% |
+| A5 code bytes (54 matched pairs) | Matched native prior | Fixed-range | -36 to -16 B | -4.74 to -2.68% |
+| A5 inverse throughput (54 matched pairs) | Matched native prior | Fixed-range | -128 to -12 | -2.86 to -0.28% |
+
+A2 conditional regression on all three targets, LDS remains 1024 B; dynamic W32 instructions +26.32%, W64 unchanged. Do not promote solely on reservation reduction: resolve material static tradeoff or demonstrate credible net benefit. A3 selected mesh-stage and A6 compute-stage ISA metrics neutral in all six pairs each; seek representative benefit, not repeated identical fixtures. A5 positive static change in every pair; still small and scoped, not GPU elapsed. All production ownership remains PR; no production edits after handoff. Dev #2 compiler-only assignment complete. No physical GPU timing/FPS claim.
