@@ -112,14 +112,29 @@ struct Fixture {
 		const VkDeviceSize bytes=VkDeviceSize(count+2*guard)*4,offset=guard*4;
 		const auto start=Clock::now(); begin(); vkCmdResetQueryPool(cmd,queries,0,2);
 		vkCmdFillBuffer(cmd,dst.buffer,0,bytes,sentinel);
-		barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
+		// The native fill is a transfer write, not a shader write. Keep both
+		// dependencies but restrict their stage/access masks to actual work.
+		if(native && mode==0)
+			barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
+		else
+			barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,0);
 		uint32_t operations=0;
 		if(!native){
 			Params p{count,period,value}; vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline[mode]); vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
 			vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p); vkCmdDispatch(cmd,(count+63)/64,1,1); operations=1;
 		}else if(mode==0){
-			vkCmdFillBuffer(cmd,dst.buffer,offset,VkDeviceSize(count)*4,value); operations=1;
+			// Small RADV clears below 4 KiB used a slower path in the physical
+			// A/B. Update inline dwords instead; data preparation is timed.
+			// Vulkan copies the data during recording; no external lifetime.
+			if(count<1024){
+				std::array<uint32_t,1024> words;
+				std::fill_n(words.begin(),count,value);
+				vkCmdUpdateBuffer(cmd,dst.buffer,offset,VkDeviceSize(count)*4,words.data());
+			}else{
+				vkCmdFillBuffer(cmd,dst.buffer,offset,VkDeviceSize(count)*4,value);
+			}
+			operations=1;
 		}else if(mode==1){
 			copy(src.buffer,dst.buffer,0,offset,VkDeviceSize(count)*4); operations=1;
 		}else{
@@ -131,7 +146,10 @@ struct Fixture {
 			}
 		}
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,1);
-		barrier(dst.buffer,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
+		if(native && mode==0)
+			barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
+		else
+			barrier(dst.buffer,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
 		copy(dst.buffer,staging.buffer,0,0,bytes);
 		barrier(staging.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,bytes);
 		const auto recorded=Clock::now(); finish(); const auto completed=Clock::now();
