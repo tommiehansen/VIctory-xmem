@@ -2,7 +2,7 @@ name: HWRT bounded cache production oracle
 on:
   push:
     branches:
-      - hwrt/issue-658-bounded-production-oracle
+      - hwrt/issue-658-bounded-inline-owner
 jobs:
   warp:
     runs-on: windows-latest
@@ -15,3 +15,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --features diagnostics --lib bounded_production_warp -- --ignored --nocapture --test-threads=1
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
