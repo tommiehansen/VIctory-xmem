@@ -1,0 +1,7 @@
+# old_archive.md — Lead historical evidence
+Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.com/tommiehansen/VIctory-xmem/commit/659a8d6da7c795ede6d0e56ffc8fce62f385d8ad). These files retain original Git blob SHAs, including all old benchmarks, failed experiments, handoffs and policies. Do not read the entire archive at startup. Fetch targeted sections only. Active status is in the root registers; archived statuses are historical. Other owner archives are linked from their checkpoints.
+
+- [ACTIVE-CHECKPOINT.md](2026-12-07/ACTIVE-CHECKPOINT.md) — blob `30cbc2f2c406a578b5805526a593abc8af76fca3`
+- [PHASES-8-10.md](2026-12-07/PHASES-8-10.md) — blob `52c6ea7423a0c41cc05de79b16bd10cd553e13bc`
+- [DR-XV-SEMANTIC-MEMORY.md](2026-12-07/DR-XV-SEMANTIC-MEMORY.md) — blob `6ab182a70a6b6839cb7a001563c893577454d87d`
+- [HWRT-ISSUE-658.md](2026-12-07/HWRT-ISSUE-658.md) — blob `10c61c0500028c2b12e7ac18c0a3a3de72ad8eb3`
