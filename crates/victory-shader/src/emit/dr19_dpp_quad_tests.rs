@@ -11,7 +11,7 @@ const THREADS: u32 = 4;
 const OLD: u32 = 42;
 const BASE: u32 = 0x1234_0000;
 
-fn native(fi: bool, bc: bool, swizzle: bool) -> NativeProgram {
+fn native(fi: bool, bc: bool, swizzle: bool, guarded: bool) -> NativeProgram {
     let mov = |dst: u32, src: u32| 0x7E00_0200 | dst << 17 | src;
     let smov = |dst: u32, src: u32| 0xBE80_0300 | dst << 16 | src;
     let mut words = vec![
@@ -21,8 +21,8 @@ fn native(fi: bool, bc: bool, swizzle: bool) -> NativeProgram {
         0x340E_0082,
         0x4A0A_00FF, BASE,
         mov(6, 128 + OLD),
-        smov(126, 2),
     ];
+    if guarded { words.push(smov(126, 2)); }
     // quad permutation [1,0,3,2], all rows and banks
     if swizzle {
         words.extend([0x36 << 26 | 0x35 << 18 | 0x80B1, 6 << 24 | 5]);
@@ -32,8 +32,8 @@ fn native(fi: bool, bc: bool, swizzle: bool) -> NativeProgram {
             0xFF00_0000 | u32::from(bc) << 19 | u32::from(fi) << 18 | 0xB1 << 8 | 5,
         ]);
     }
+    if guarded { words.push(smov(126, 193)); }
     words.extend([
-        smov(126, 193),
         0x38 << 26 | 0x1C << 18 | 1 << 12,
         0x80 << 24 | 2 << 16 | 6 << 8 | 7,
         0xBF81_0000,
@@ -136,10 +136,12 @@ fn dr19_dpp_quad_exec_baseline() {
         ).expect("wave capabilities");
     }
     assert!(options.WaveOps.as_bool() && options.WaveLaneCountMin >= 4);
+    for fix in [false,true] {
+    lower::TEST_DPP_EXEC_FIX.set(fix);
     let mut mismatches = 0;
     for (fi, bc, swizzle) in [(false,false,false),(false,true,false),(true,false,false),(true,true,false),(false,true,true)] {
         let old = lower::TEST_DPP_QUAD_PORTABLE.replace(true);
-        let shader = lowered(&native(fi,bc,swizzle),32);
+        let shader = lowered(&native(fi,bc,swizzle,true),32);
         lower::TEST_DPP_QUAD_PORTABLE.set(old);
         let shader = shader.expect("lower quad");
         let (root,pso) = host.compute_pipeline(&shader).expect("quad pipeline");
@@ -172,5 +174,17 @@ fn dr19_dpp_quad_exec_baseline() {
             }
         }
     }
-    assert_eq!(mismatches,0,"divergent EXEC discrepancies");
+    assert_eq!(mismatches,if fix {0}else{6},"divergent EXEC discrepancies fix={fix}");
+    println!("DR19_DPP_MODE fix={fix} mismatches={mismatches}");
+    }
+    // Static full EXEC and FI paths must be byte-identical.
+    for (fi,bc,guarded) in [(false,false,false),(false,true,false),(true,false,true),(true,true,true)] {
+        let n=native(fi,bc,false,guarded);
+        lower::TEST_DPP_EXEC_FIX.set(false);
+        let baseline=lowered(&n,32).unwrap();
+        lower::TEST_DPP_EXEC_FIX.set(true);
+        let candidate=lowered(&n,32).unwrap();
+        assert_eq!(baseline.dxil,candidate.dxil,"unaffected DPP path");
+        println!("DR19_DPP_UNCHANGED fi={fi} bc={bc} guarded={guarded}");
+    }
 }
