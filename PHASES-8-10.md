@@ -19,11 +19,11 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev critical native occlusion implementation and CI qualification; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR LIV
+## Dev — DR LV
 - [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 40%, Depth 35%, PSO 20%, #709 5%.
-- Native FROZEN 24e35158 CI47921906991 SUCCESS 14/14 per mode +16/16, peak -84.523309% record/-68.327879% total hosted WARP; PR #784 head13b23925 all nine extracted source blobs exact, Draft/mergeable. Guarded checked copy replay 5589e89f CI47927254341 running (supersedes73857818 CI47926932000); arbitrary callbacks/arena excluded. Fused 97480e1a CI47927547590 single ordered body running; prior ad0e0edb16/21 FAIL. Retain all frozen pins.
-- Depth 1415b34f CI47904015277 full14/16 independent13/16 FAIL;80c755f2 CI47918105244 full12/16 independent10/16 REJECT;aa8d89e2 CI47922482087 full14/16 independent12/16 FAIL,131072 exact. 20595204 CI47927321066 stencil buffer promotion running; no-twin and D32 residual open.
-- PSO 048942d5 CI47903780655 13/14 FAIL;aca333f7 CI47918127536 9/14 REJECT;4d4d5894 CI47922511831 12/14 FAIL depth_write +0.792731%/+0.256482%,131072 exact. 00e2978c CI47927351611 stencil promotion running; depth-write still open.
+- Native FROZEN 24e35158 CI47921906991 14/14 per mode +16/16, peak -84.523309% record/-68.327879% total hosted WARP; #784 head13b23925 Draft/mergeable. Unsafe73857818 rejected despite pass; guarded5589e89f CI47927254341 15/15 each,14/16 timing FAIL. Compact publication78ab8d33 CI47929831323 running. Fused97480e1a CI47927547590 8/21 REJECT;4eb93107 CI47930378136 certified fallback state reuse running. Arena/opaque callbacks excluded.
+- Depth 1415b34f full14/16 independent13/16, aa8d89e2 full14/16 independent12/16,20595204 CI47927321066 full14/16 independent11/16 FAIL. e4eadfda CI47930050857 new branch-free legal mask from aa8d89e2 running, preserve131072+4096 exact; no-twin/writable/split still open.
+- PSO048942d5 13/14 FAIL;4d4d5894 12/14 FAIL;00e2978c CI47927351611 9/14 REJECT. 77494bed CI47930079322 new exact mask from048942d5 running; retain131072+4096 exact. No waiver.
 - #774/#779 frozen. #709 new existing-capture offer routed to PR/DR via DR37-709-CAPTURE-HANDOFF.md; no gameplay/new capture request. Prior checkpoints preserve obligations and PR-owned pins.
 
 ## DR external routing
