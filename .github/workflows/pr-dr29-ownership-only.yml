@@ -1,7 +1,7 @@
-name: PR DR30 inline barrier ownership qualification
+name: PR DR52 integrated lifetime qualification
 on:
   push:
-    branches: ['pr/dr30-lifetime-inline-barriers-20261207']
+    branches: ['pr/dr52-lifetime-integrated-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +22,10 @@ jobs:
       - run: cargo test --locked -p victory-gpu --release --lib queue::behind::tests -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr20_queued_fence_lifetime -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_fence_lifetime -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_direct_prefix -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_fence_oracle -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr27_lane_causal -- --nocapture --test-threads=1
   paired-timing:
     runs-on: windows-latest
     timeout-minutes: 60
