@@ -2330,36 +2330,42 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be set
         // after them, with both a view heap and a sampler heap bound.
         if self.host_heaps != self.heaps {
-            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
-            for &h in &self.heaps {
-                if h == 0 {
-                    continue;
-                }
-                let title_heap = crate::descriptor::heap(h as This);
-                if title_heap.samplers()
-                    && let Some(host_heap) = title_heap.host()
-                {
-                    sampler_heap = Some(host_heap.heap.clone());
-                }
-            }
-            let view_heap = canon.host.heap.clone();
-            if COMPACT {
-                // A view heap and at most one sampler heap; retain the
-                // same COM owners and submit the same ordered slice.
-                let heaps=[Some(view_heap),sampler_heap];
-                let count=1+usize::from(heaps[1].is_some());
-                for heap in heaps[..count].iter().flatten() {list.keep(heap);}
-                unsafe {l.SetDescriptorHeaps(&heaps[..count]);}
+            if COMPACT && self.heaps[0]!=0 && self.heaps[1]==0 {
+                // Canon is process-owned; the classified view-only heap
+                // needs neither title-heap lookup nor a second list owner.
+                unsafe { l.SetDescriptorHeaps(&[Some(canon.host.heap.clone())]); }
             } else {
-                let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-                list.keep(&view_heap);
-                heaps.push(Some(view_heap));
-                if let Some(h) = sampler_heap {
-                    list.keep(&h);
-                    heaps.push(Some(h));
+                let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+                for &h in &self.heaps {
+                    if h == 0 {
+                        continue;
+                    }
+                    let title_heap = crate::descriptor::heap(h as This);
+                    if title_heap.samplers()
+                        && let Some(host_heap) = title_heap.host()
+                    {
+                        sampler_heap = Some(host_heap.heap.clone());
+                    }
                 }
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                let view_heap = canon.host.heap.clone();
+                if COMPACT {
+                    // A view heap and at most one sampler heap; retain the
+                    // same COM owners and submit the same ordered slice.
+                    let heaps=[Some(view_heap),sampler_heap];
+                    let count=1+usize::from(heaps[1].is_some());
+                    for heap in heaps[..count].iter().flatten() {list.keep(heap);}
+                    unsafe {l.SetDescriptorHeaps(&heaps[..count]);}
+                } else {
+                    let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+                    list.keep(&view_heap);
+                    heaps.push(Some(view_heap));
+                    if let Some(h) = sampler_heap {
+                        list.keep(&h);
+                        heaps.push(Some(h));
+                    }
+                    // SAFETY: an open list and shader-visible heaps.
+                    unsafe { l.SetDescriptorHeaps(&heaps) };
+                }
             }
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
