@@ -2426,6 +2426,8 @@ struct Deferred {
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: Vec<crate::records::NativeTextureLease>,
     native_raw_cache: std::collections::HashMap<crate::records::NativeRawCacheKey, u32>,
+    #[cfg(test)]
+    legacy_native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6440,6 +6442,22 @@ impl HostList {
 
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
         self.prepare_native_raw_impl::<false>(prepared)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dev2_prepare_native_raw_legacy(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        let key = crate::records::native_raw_key(prepared)?;
+        let mut deferred = self.deferred();
+        if let Some(index) = deferred.legacy_native_raw_cache.get(&key).copied() {
+            return Some(index);
+        }
+        let lease = crate::records::native_raw_publish(prepared)?;
+        let index = lease.index();
+        deferred.native_raw.push(lease);
+        if deferred.legacy_native_raw_cache.len() < 1024 {
+            deferred.legacy_native_raw_cache.insert(key,index);
+        }
+        Some(index)
     }
 
     pub(crate) fn prepare_native_raw_minimum(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
