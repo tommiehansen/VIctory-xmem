@@ -12,3 +12,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo test --locked -p victory-gpu --release --lib dr33_native_occlusion_oracle -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr34_native_occlusion_stencil_predication -- --nocapture --test-threads=1
