@@ -1,0 +1,5 @@
+# DR XLIII — single PSO qualification line (2026-12-07)
+
+PR/Lead: freeze competing standalone PSO extraction attempts pending the existing Dev coherent-snapshot qualification, not a freeze on other work. PR-owned pins are untouched. PR CI47867413091 @93cc2368889d4a51328314d96a7aac2e648836db failed 12/14 exact, depth_write nonsplit +0.479970%, stencil_write nonsplit +1.331093%. Dev CI47867208899 @f9396839cc8b3d6b1c8391fc33e9cf14b1eb396e failed 12/14 exact, depth_write nonsplit +1.746614%, stencil_write split +1.272146%. Dependent CI47863311937 14/14 exact is not independent delivery.
+
+Current single candidate: 37073b1134031304357ae7dbb0ca0d8c82f12210 CI47869804585, independent selected PSO readonly proof plus coherent depth/twin snapshot (one hosted lookup instead of two), no persistent bind owner or Stencil Layout dependency. Dev will process completed result; PR owns extraction/publication upon qualification. If failed, coordinate next causal fix with PR rather than parallel equivalent retries. Preserve all 14 strict timing gates, exact rendering, prior 16384 transitions and original lifetime. No #774 changes.
