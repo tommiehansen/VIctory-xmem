@@ -169,6 +169,39 @@ mod tests {
     }
 
     #[test]
+    fn segmented_and_contiguous_concurrent_publication() {
+        use std::sync::Barrier;
+        struct Concurrent<'a>(&'a Barrier);
+        impl Converter for Concurrent<'_> {
+            fn id(&self) -> &'static str { "test.concurrent" }
+            fn version(&self) -> u32 { 1 }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                self.0.wait();
+                Ok(input.to_vec())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let prefix = [7u8;32];
+        let payload = vec![19u8;65536];
+        let parts = [prefix.as_slice(),payload.as_slice()];
+        let joined = parts.concat();
+        let barrier = Barrier::new(2);
+        let conv = Concurrent(&barrier);
+        let path = cache.path_for(&CacheKey::new(&conv,&joined));
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| cache.get_or_convert(&conv,&joined).unwrap());
+            let b = scope.spawn(|| cache.get_or_convert_parts(&conv,&parts).unwrap());
+            assert_eq!(a.join().unwrap(),path);
+            assert_eq!(b.join().unwrap(),path);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(),joined);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
+        // A hit must not enter the converter's two-party barrier again.
+        assert_eq!(cache.get_or_convert_parts(&conv,&parts).unwrap(),path);
+    }
+
+    #[test]
     fn converts_once_then_hits() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();

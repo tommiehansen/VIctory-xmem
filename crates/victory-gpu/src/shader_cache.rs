@@ -242,6 +242,17 @@ fn shader_key_prefix(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
     key
 }
 
+// Small inputs hash faster as one contiguous slice. Keep them on the
+// stack rather than allocating a Vec or making two hasher updates.
+const INLINE_CONTAINER: usize = 256;
+
+fn inline_input<'a>(scratch: &'a mut [u8; 32 + INLINE_CONTAINER], prefix: &[u8; 32], container: &[u8]) -> Option<&'a [u8]> {
+    if container.len() > INLINE_CONTAINER { return None; }
+    scratch[..32].copy_from_slice(prefix);
+    scratch[32..32+container.len()].copy_from_slice(container);
+    Some(&scratch[..32+container.len()])
+}
+
 pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
     let Some(cache) = CACHE.get() else {
         return false;
@@ -252,7 +263,13 @@ pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
         ran: AtomicBool::new(false),
     };
     let prefix = shader_key_prefix(build, container);
-    let path = cache.path_for(&victory_pipeline::CacheKey::new_parts(&key, &[&prefix, container]));
+    let mut scratch = [0; 32 + INLINE_CONTAINER];
+    let hash = if let Some(input) = inline_input(&mut scratch, &prefix, container) {
+        victory_pipeline::CacheKey::new(&key, input)
+    } else {
+        victory_pipeline::CacheKey::new_parts(&key, &[&prefix, container])
+    };
+    let path = cache.path_for(&hash);
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
@@ -304,7 +321,9 @@ fn cached_by_mode<const LEGACY: bool>(
 ) -> Result<HostShader, String> {
     let prefix = shader_key_prefix(build, container);
     let parts: [&[u8]; 2] = [&prefix, container];
-    let input = if LEGACY { Some(parts.concat()) } else { None };
+    let owned = if LEGACY { Some(parts.concat()) } else { None };
+    let mut scratch = [0; 32 + INLINE_CONTAINER];
+    let input = if LEGACY { owned.as_deref() } else { inline_input(&mut scratch, &prefix, container) };
     let converter = Translate {
         translate,
         source,
@@ -312,7 +331,7 @@ fn cached_by_mode<const LEGACY: bool>(
     };
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = if let Some(input) = &input {
+        let path = if let Some(input) = input {
             cache.get_or_convert(&converter, input)
         } else {
             cache.get_or_convert_parts(&converter, &parts)
@@ -592,7 +611,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let mut failures = Vec::new();
-        for size in [64usize,4096,65536,1048576] {
+        for size in [64usize,256,257,4096,65536,1048576] {
             let container: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let runs = AtomicU64::new(0);
             let translate = |input: &[u8]| {
