@@ -88,6 +88,11 @@ impl Rec {
     #[inline]
     fn access(&self) {
         let state = self.state.load(Relaxed);
+        #[cfg(test)]
+        if super::DR18_RECORD_LEGACY.get() {
+            if state & HELD != 0 { self.flush(); }
+            return;
+        }
         if state != ACCESSED {
             if state & HELD != 0 { self.flush(); }
             self.state.fetch_or(ACCESSED, Relaxed);
@@ -103,6 +108,8 @@ impl Rec {
         let state = self.state.load(Relaxed);
         if state & HELD != 0 { self.flush(); }
         unsafe { self.list.Close()?; }
+        #[cfg(test)]
+        if super::DR18_RECORD_LEGACY.get() { return Ok(()); }
         // Active recordings cannot be empty. Avoid a locked RMW on
         // every ordinary Close; retain the exact atomic empty proof.
         if state == 0 {
@@ -113,6 +120,8 @@ impl Rec {
 
     pub(crate) unsafe fn reset_recording(&self, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
         unsafe { self.list.Reset(allocator, None)?; }
+        #[cfg(test)]
+        if super::DR18_RECORD_LEGACY.get() { return Ok(()); }
         self.state.store(0, Relaxed);
         Ok(())
     }
