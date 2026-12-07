@@ -4,6 +4,8 @@
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+#[cfg(windows)]
+pub(crate) mod guest;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -47,7 +49,12 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         desc,
     });
-    object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
+    let result=object::hand_out(QUERY_HEAP,heap,iid,&HEAP_IIDS,out);
+    #[cfg(windows)]
+    if result==object::S_OK && guest::enabled() && desc.kind==0 && desc.nodes==0 && (1..=256).contains(&desc.count) {
+        guest::register(unsafe {*out},desc.count);
+    }
+    result
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -59,7 +66,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    #[cfg(windows)]
+    let token=guest::token(this,1);
+    let remaining=object::release_boxed::<Heap>(this);
+    #[cfg(windows)]
+    if remaining==0 {guest::unregister(this,token);}
+    remaining
 }
 
 /// IUnknown 3, object 4, device child 1.
