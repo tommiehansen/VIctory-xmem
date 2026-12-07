@@ -82,6 +82,10 @@ pub(super) struct Recording {
 }
 
 impl Recording {
+    pub(super) fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.pending.is_empty()
+    }
+
     pub(super) fn target(&mut self, broad: &mut Vec<(usize, usize)>) -> u64 {
         if let &[range] = self.pending.as_slice() {
             if let Some((_, mask)) = self.targets.iter().find(|(r, _)| *r == range) {

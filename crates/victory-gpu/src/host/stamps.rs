@@ -47,7 +47,11 @@ pub(crate) fn timeline_ready() {
 
 /// The place of the next submission's stamps, if the timeline records.
 pub(super) fn take() -> Option<usize> {
-    if !crate::timeline::on() || STAMPS.get()?.is_none() {
+    #[cfg(test)]
+    let replay=replay_on();
+    #[cfg(not(test))]
+    let replay=false;
+    if !(crate::timeline::on() || replay) || STAMPS.get()?.is_none() {
         return None;
     }
     let at = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -74,6 +78,66 @@ pub(crate) fn timeline_restart() {
         unsafe { std::ptr::write_bytes(stamps.back as *mut u8, 0, 16 * MOST) };
     }
     NEXT.store(0, Ordering::Relaxed);
+}
+
+// Use the existing timestamp command lists and readback ring for replay.
+// Separate diagnostic runs only; the strict uninstrumented ABBA gate stays.
+#[cfg(test)]
+thread_local! {
+    static REPLAY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static REPLAY_WAIT:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+    static REPLAY_QUEUE:std::cell::Cell<[u64;3]>=const{std::cell::Cell::new([0;3])};
+}
+
+#[cfg(test)]
+pub(super) fn replay_on()->bool {REPLAY.get()}
+
+#[cfg(test)]
+pub(super) fn replay_enable(){
+    timeline_ready();
+    assert!(STAMPS.get().is_some_and(Option::is_some),"timestamp ring required");
+    timeline_restart();
+    REPLAY.set(true);
+}
+
+#[cfg(test)]
+pub(super) fn replay_begin()->usize {
+    REPLAY_WAIT.set(0);
+    REPLAY_QUEUE.set([0;3]);
+    NEXT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn replay_wait(ns:u64){REPLAY_WAIT.set(ns);}
+
+#[cfg(test)]
+pub(super) fn replay_queue(ns:u64,pre:bool){
+    let mut m=REPLAY_QUEUE.get();m[usize::from(!pre)]+=ns;REPLAY_QUEUE.set(m);
+}
+#[cfg(test)]
+pub(super) fn replay_signal(ns:u64){let mut m=REPLAY_QUEUE.get();m[2]+=ns;REPLAY_QUEUE.set(m);}
+#[cfg(test)]
+pub(super) fn replay_cpu()->[u64;3]{REPLAY_QUEUE.get()}
+
+#[cfg(test)]
+pub(super) fn replay_end(start:usize)->(u64,u64,u64,u64){
+    let end=NEXT.load(Ordering::Relaxed);
+    assert!((1..=2).contains(&(end-start)) && end<=MOST);
+    let stamps=STAMPS.get().unwrap().as_ref().unwrap();
+    let host=host().unwrap();
+    let frequency=unsafe{host.queue.GetTimestampFrequency().unwrap()};
+    assert!(frequency>0);
+    let ticks=|i:usize|unsafe{
+        let at=stamps.back as *const u64;
+        (at.add(i).read_volatile(),at.add(MOST+i).read_volatile())
+    };
+    let ns=|delta:u64|((delta as u128*1_000_000_000)/frequency as u128) as u64;
+    let (a,b)=ticks(end-1);assert!(a>0 && b>=a);
+    let (upload,gap)=if end-start==2{
+        let (x,y)=ticks(start);assert!(x>0 && y>=x);
+        (ns(y-x),ns(a.saturating_sub(y)))
+    }else{(0,0)};
+    (upload,ns(b-a),gap,REPLAY_WAIT.get())
 }
 
 /// The first `taken` of them.
