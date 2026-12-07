@@ -79,6 +79,8 @@ struct Ticket {
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
+// Raw buffer writebacks use the same allocation-lifetime tickets.
+static RAW_TRACKING: AtomicBool = AtomicBool::new(false);
 
 static KEPT: Mutex<Vec<((usize, usize, usize), Vec<u8>)>> = Mutex::new(Vec::new());
 
@@ -137,6 +139,7 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
+    if owner==0{RAW_TRACKING.store(true,Ordering::Release);}
     ticket
 }
 
@@ -189,6 +192,46 @@ pub(crate) fn remapped_batch(ranges: &[(usize, usize)]) {
             .iter()
             .any(|&(at, len)| at < stop && start < at.saturating_add(len))
     });
+}
+
+/// A recorded GPU-to-CPU buffer copy belongs to the allocation that
+/// existed when its destination was recorded, not a later remap at the
+/// same virtual address. Reuse the texture ticket's invalidation order.
+#[derive(Clone)]
+pub(crate) struct RawWrite(Arc<Ticket>);
+
+impl RawWrite {
+    pub(crate) fn new(at:usize,len:usize)->Option<Self>{
+        let end=at.checked_add(len).filter(|&end|at!=0 && end>at)?;
+        crate::watch::stable_mapping(||{
+            if !crate::texture::committed(at as *const u8,len) ||
+                crate::inplace::semantic_aliased(at,len){return None;}
+            Some(Self(track(0,at,end)))
+        }).flatten()
+    }
+
+    pub(crate) fn range(&self)->(usize,usize){(self.0.at,self.0.end)}
+
+    pub(crate) fn valid(&self)->bool{self.0.valid.load(Ordering::Acquire)}
+
+    // Caller holds the mapping gate before taking this ticket lock.
+    // Free/remap invalidation waits for an active landing to finish.
+    pub(crate) fn with_live<T>(&self,land:impl FnOnce()->T)->Option<T>{
+        let _busy=self.0.busy.lock().unwrap_or_else(|e|e.into_inner());
+        self.valid().then(land)
+    }
+}
+
+pub(crate) fn raw_writes_tracked()->bool{RAW_TRACKING.load(Ordering::Acquire)}
+
+pub(crate) fn raw_memory_replaced(at:usize,len:usize){
+    if !raw_writes_tracked(){return;}
+    let end=at.saturating_add(len);
+    invalidate(|owner,start,stop|owner==0 && at<stop && start<end);
+}
+
+pub(crate) fn raw_unknown_free(){
+    if raw_writes_tracked(){invalidate(|owner,_,_|owner==0);}
 }
 
 pub(crate) struct Target {
@@ -528,6 +571,18 @@ mod tests {
     #[test]
     fn the_phone_photo_readback_buffer_is_pooled() {
         assert!(pooled(960 * 536 * 4));
+    }
+
+    #[test]
+    fn raw_copy_ticket_does_not_follow_reused_address(){
+        let old=RawWrite(track(0,0x80000,0x80100));
+        let other=RawWrite(track(0,0x90000,0x90100));
+        raw_memory_replaced(0x80080,0x80);
+        assert!(old.with_live(||panic!("stale raw write landed")).is_none());
+        assert_eq!(other.with_live(||42),Some(42));
+        let new=RawWrite(track(0,0x80000,0x80100));
+        assert_eq!(new.with_live(||1),Some(1));
+        assert!(!old.valid());
     }
 
     #[test]
