@@ -383,14 +383,21 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
         }else{true}
     };
     if view.cpu_current || lock.is_some_and(|(_,_,mode)|matches!(mode,2|4)){
-        let mut ok=false;
-        with_registry(|r|{
-            let Some(current)=r.piece_view(address,len)else{return;};
-            if current.same_view(&view) && current.version==view.version &&
-                r.piece_readback_allowed(current.version) && current.binding.read_stamp()==Some(stamp){
-                ok=finish(r,&current);
-            }
-        });
+        // Even a CPU-current or write-only access must prove the system
+        // mapping has not changed before publishing the pointer/lock.
+        let ok=crate::watch::stable_mapping(||{
+            if !private_piece_system(view.system,len) ||
+                !crate::texture::committed(view.system as *const u8,len){return false;}
+            let mut ok=false;
+            with_registry(|r|{
+                let Some(current)=r.piece_view(address,len)else{return;};
+                if current.same_view(&view) && current.version==view.version &&
+                    r.piece_readback_allowed(current.version) && current.binding.read_stamp()==Some(stamp){
+                    ok=finish(r,&current);
+                }
+            });
+            ok
+        }).unwrap_or(false);
         return ok.then_some(view.system);
     }
     if !view.gpu_owned || view.read_only{return None;}
@@ -1056,6 +1063,15 @@ fn dr15_gpu_written_piece_warp_exact(){
     unsafe{create(original_object,original_init.as_ptr() as usize,Some(true));}
     let original=piece_view(address,4096).unwrap();
     assert_eq!(piece_readable(address,4096),Some(base as u64));
+    // No CPU pointer or lock may be published inside a mapping change,
+    // including the CPU-current and write-only shortcuts.
+    {
+        let _remap=crate::watch::title_memory_remapping();
+        assert!(unsafe{readback_piece(address,4096)}.is_none());
+        assert!(unsafe{prepare_piece_lock(original_object+0x100,original_object,address,4096,2)}.is_none());
+    }
+    assert_eq!(unsafe{readback_piece(address,4096)},Some(base));
+    assert!(piece_view(address,4096).unwrap().same_view(&original));
     let writer=host.new_list().unwrap();
     let owned=declare_piece_writer(&writer,address+256,512).expect("exact native writer");
     assert!(owned.gpu_owned && !owned.read_only);
