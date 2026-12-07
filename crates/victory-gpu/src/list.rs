@@ -2697,3 +2697,32 @@ pub(crate) fn dr19_record_mask_probe(
     draw(this,3,1,0,0);
     finish(host_list(this).expect("actual recording"));
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_record_native_mask_replay(
+    pipeline:This, mask:u64, handle:u64,
+    setup:impl FnOnce(&crate::host::HostList,&mut crate::draw::State),
+    finish:impl FnOnce(&crate::host::HostList)
+) {
+    let mut list=boxed(0,pipeline,false);
+    let this:This=std::ptr::from_mut(&mut *list).cast();
+    with_state(this,|host,state| {
+        state.set_targets(host,&[handle],0);
+        setup(host,state);
+    });
+    let mask_x:extern "system" fn(This,u64)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[142])};
+    let draw:extern "system" fn(This,u32,u32,u32,u32)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[12])};
+    clear_rtv(this,handle,&[0.0;4],0,std::ptr::null());
+    mask_x(this,mask);
+    draw(this,3,1,0,0);
+    // Exercise the real cut/replay path after a recorded draw. The
+    // artificial wait is always satisfied, so submit the old part first.
+    cut(this,ValueWait {address:0,comparison:8,reference:0,wide:false});
+    assert_eq!(list.earlier.len(),1,"actual host-list cut required");
+    assert!(list.gate.iter().all(ValueWait::met));
+    crate::host::host().unwrap().execute(&[&list.earlier[0].host]);
+    clear_rtv(this,handle,&[0.0;4],0,std::ptr::null());
+    // Do not set mask, topology, viewport, or target again.
+    draw(this,3,1,0,0);
+    finish(host_list(this).expect("actual replay recording"));
+}

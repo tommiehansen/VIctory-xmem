@@ -1951,6 +1951,114 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         }
     }
 
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_native_replay() {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let ps=compile(&dxc,dir.path(),"float main() : SV_Target { return 1.0; }","ps_6_6");
+        let code=compile(&dxc,dir.path(),r#"
+cbuffer Mask : register(b0) { uint low; uint high; }
+float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Target {
+    uint2 xy=(uint2)pos.xy&1;
+    coverage=((xy.y!=0 ? high : low)>>(16*xy.x))&65535;
+    return 1.0;
+}
+"#,"ps_6_6");
+        let stage=|stage, hw_stage, dxil,user_data| Arc::new(Shader {
+            stage,hash:format!("dr19-native-mask-{stage}"),material_fields:None,
+            container:format!("dr19-native-mask-{stage}").into_bytes(),ambient:None,probe:None,bake:false,
+            translated:std::sync::OnceLock::from(Some(Translated {
+                host:victory_shader::emit::HostShader {
+                    stage:hw_stage,dxil,user_data,samplers:Vec::new(),static_samplers:Vec::new(),
+                    root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                    root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false,
+            })),
+        });
+        let plain=stage("pixel",victory_shader::HwStage::Ps,ps,Vec::new());
+        let masked=stage("pixel",victory_shader::HwStage::Ps,code,(0..2).map(|dword|
+            victory_shader::emit::UserData {
+                index:dword,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES),dword
+            }).collect());
+        crate::pipeline::dr19_register_test_multisample(&plain,masked);
+        let shaders=vec![stage("vertex",victory_shader::HwStage::Vs,vs,Vec::new()),plain];
+        let target=crate::resource::dr19_test_render_target(DXGI_FORMAT_R32_FLOAT.0 as u32,4);
+        let color=crate::resource::host_resource(target).expect("actual title render target");
+        assert_eq!(unsafe{color.GetDesc()}.SampleDesc.Count,4);
+        let mut slot=[0u64;16];
+        let handle=slot.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(),target,std::ptr::null(),handle);
+        let make=|desc:&D3D12_RESOURCE_DESC,heap,state| {
+            let mut out:Option<ID3D12Resource>=None;
+            unsafe {device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:heap,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,desc,state,None,&mut out).unwrap();}
+            out.unwrap()
+        };
+        let single=DXGI_SAMPLE_DESC{Count:1,Quality:0};
+        let resolved=make(&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+            MipLevels:1,Format:DXGI_FORMAT_R32_FLOAT,SampleDesc:single,..Default::default()
+        },D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let readback=make(&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+            MipLevels:1,SampleDesc:single,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+        },D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        crate::pipeline::dr19_with_test_native_graphics(shaders,|pipeline| {
+            for lanes in [[15,15,15,15],[0,0,0,0],[5,5,5,5],[1,2,4,8],[0,5,10,15],[15,15,15,15]] {
+                let mask=lanes.into_iter().enumerate().fold(0u64,|m,(i,l)|m|(u64::from(l as u32)<<(16*i)));
+                crate::list::dr19_record_native_mask_replay(pipeline,mask,handle,|list,state| {
+                    state.set_topology(list,4);
+                    state.set_viewports(list,&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,
+                        Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                    state.set_scissors(list,&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                },|list| {
+                    unsafe {
+                        if let Some((_,before))=list.transition(target,D3D12_RESOURCE_STATE_RESOLVE_SOURCE.0 as u32) {
+                            list.list.ResourceBarrier(&[crate::host::transition(color,
+                                D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                        }
+                        list.list.ResolveSubresource(&resolved,0,color,0,DXGI_FORMAT_R32_FLOAT);
+                        list.list.ResourceBarrier(&[crate::host::transition(&resolved,
+                            D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R32_FLOAT,
+                                    Width:4,Height:4,Depth:1,RowPitch:256}}}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&resolved),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        list.list.ResourceBarrier(&[crate::host::transition(&resolved,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
+                    }
+                    list.close();
+                    host.execute(&[list]);
+                });
+                let expected:[u32;16]=std::array::from_fn(|i|
+                    ((lanes[i%2+2*((i/4)%2)] as u32).count_ones() as f32/4.0).to_bits());
+                let mut ptr=std::ptr::null_mut();
+                let actual:[u32;16]=unsafe{
+                    device.GetDeviceRemovedReason().unwrap();
+                    readback.Map(0,None,Some(&mut ptr)).unwrap();
+                    let pixels=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                    readback.Unmap(0,None);
+                    pixels
+                };
+                assert_eq!(actual,expected,"native target/replay mask={mask:#x}");
+                println!("DR19_NATIVE_REPLAY_EXACT mask={mask:#x}");
+            }
+        });
+        crate::object::slot::<extern "system" fn(crate::object::This)->u32>(target,0x10)(target);
+    }
+
     fn dr19_mask_msaa_fixture(static_mask:u32,nonuniform:bool,vary_inactive:bool) {
         let host=host().expect("WARP host");
         let device=&host.device;

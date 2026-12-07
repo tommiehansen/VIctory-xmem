@@ -1281,6 +1281,27 @@ pub(crate) fn dr19_register_test_multisample(plain:&Arc<Shader>,masked:Arc<Shade
 }
 
 #[cfg(all(test,windows))]
+pub(crate) fn dr19_with_test_native_graphics<R>(
+    shaders:Vec<Arc<Shader>>, f:impl FnOnce(This)->R
+)->R {
+    let state=victory_shader::native::RenderState {
+        blend:[0;8],color_control:0xcc0010,target_mask:0xf,clip_cntl:0,mode_cntl:0,
+        poly_offset:[0;3],depth_control:0,stencil_control:0,stencil_ref_mask:0,stencil_ref_mask_bf:0,
+    };
+    let pipeline=Box::new(Pipeline {
+        object:Object::new(&FUNCTIONS),packet:[0;8],shaders,
+        bound:std::sync::atomic::AtomicBool::new(true),
+        host:Arc::new(make::Pending::without_host()),
+        builder:false,native:Some(Box::new(NativeGraphics {
+            key:0x19,state,fixed_triangle:false,variants:OnceLock::new(),
+        })),
+    });
+    let result=f(std::ptr::from_ref(&*pipeline).cast());
+    drop(pipeline);
+    result
+}
+
+#[cfg(all(test,windows))]
 pub(crate) fn dr19_with_test_graphics<R>(
     pso:host::HostPipeline, graphics:host::GraphicsState, f:impl FnOnce(This)->R
 )->R {
