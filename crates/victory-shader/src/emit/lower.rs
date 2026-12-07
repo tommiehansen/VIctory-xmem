@@ -2176,6 +2176,7 @@ pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 #[cfg(all(test, windows))]
 thread_local! {
     pub(super) static TEST_DPP_QUAD_PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_DPP_AFFINE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Override the detected wave width for the current translation worker.
@@ -13364,6 +13365,19 @@ impl<'a> Lower<'a> {
                 let n = u32::from(ctrl & 15);
                 let (src, inside) = match ctrl {
                     0..=0xFF => {
+                        // A constant XOR selector commutes with the quad base.
+                        // Preserve the original expression for every other permutation.
+                        let xor = u32::from(ctrl & 3);
+                        let affine = (0..4).all(|p| (u32::from(ctrl) >> (2*p)) & 3 == p ^ xor);
+                        #[cfg(all(test, windows))]
+                        let affine = affine && TEST_DPP_AFFINE.get();
+                        if affine && self.s.threads.is_some() && self.s.mesh.is_none() && !self.s.pixel {
+                            let s = if xor == 0 { lane } else {
+                                let x = k(self, xor);
+                                self.s.m.bin(c, Bin::Xor, lane, x)
+                            };
+                            (s, None)
+                        } else {
                         let (three, one, not3) = (k(self, 3), k(self, 1), k(self, !3));
                         let p = self.s.m.bin(c, Bin::And, lane, three);
                         let sh = self.s.m.bin(c, Bin::Shl, p, one);
@@ -13372,6 +13386,7 @@ impl<'a> Lower<'a> {
                         let pick = self.s.m.bin(c, Bin::And, pick, three);
                         let base = self.s.m.bin(c, Bin::And, lane, not3);
                         (self.s.m.bin(c, Bin::Or, base, pick), None)
+                        }
                     }
                     0x101..=0x10F | 0x111..=0x11F => {
                         let nn = k(self, n);
