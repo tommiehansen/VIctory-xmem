@@ -15734,12 +15734,11 @@ impl<'a> Lower<'a> {
                     #[cfg(all(test, windows))]
                     let fast = TEST_SAD_ABS.get();
                     let mut diff = if fast && width < 32 {
-                        // Byte/halfword deltas cannot overflow signed i32.
-                        // Canonical abs(sub) permits native SAD pattern selection.
-                        let delta = self.s.m.bin(c, Bin::Sub, x, y);
-                        let neg = self.s.m.bin(c, Bin::Sub, zero, delta);
-                        let negative = self.s.m.cmp(c, pred::SLT, delta, zero);
-                        self.s.m.select(c, negative, neg, delta)
+                        // Both narrow deltas fit signed i32; choose the positive one.
+                        let xy = self.s.m.bin(c, Bin::Sub, x, y);
+                        let yx = self.s.m.bin(c, Bin::Sub, y, x);
+                        let i32t = self.s.t.i32;
+                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[xy, yx])
                     } else {
                         let above = self.s.m.cmp(c, pred::IUGT, x, y);
                         let hi = self.s.m.select(c, above, x, y);
