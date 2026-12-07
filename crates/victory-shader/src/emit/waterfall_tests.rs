@@ -451,3 +451,149 @@ fn immediate_sampler_chosen_by_control_flow() {
         }
     }
 }
+
+
+// Explicit depth-pyramid-style 4x4 footprint from four adjacent 2x2 gathers.
+// Keep every gathered component live and exercise dynamic coordinates/mip.
+fn dr26_mip_gather_shader(case: usize, enabled: bool) -> HostShader {
+    let count = [4usize, 1, 2][case];
+    let mut words = vec![
+        0xBE86_0300, 0xBE87_0380, // s[6:7] = table base
+        0xF40C_0203, 0xFA00_0000, // s[8:15] texture descriptor
+        0xF408_0503, 0xFA00_0040, // s[20:23] raw UAV descriptor
+        0xBF8C_C07F,
+        0x7E02_0201, // v1 = dynamic u
+        0x7E04_0202, // v2 = dynamic v
+        0x7E06_0203, // v3 = explicit mip
+    ];
+    for (i, w) in [0x0000_0092u32, 0x00C0_0000, 0x1850_0000, 0].into_iter().enumerate() {
+        words.extend([0xBE80_03FF | ((16 + i as u32) << 16), w]);
+    }
+    for i in 0..count {
+        if case == 2 && i == 1 {
+            words.push(0x7E06_0280); // distinct explicit mip operand
+        }
+        let offset = [0u32, 2, 0x200, 0x202][i];
+        words.extend([0x7E00_02FF, offset]);
+        words.extend([
+            0x3C << 26 | 0x54 << 18 | 1 << 8 | 1 << 3,
+            (16u32 >> 2) << 21 | (8u32 >> 2) << 16 | ((4 + 4*i as u32) << 8),
+        ]);
+    }
+    words.push(0xBF8C_3F70);
+    for i in 0..count*4 {
+        words.extend([0xE070_0000 | (4*i as u32), 0x8005_0000 | ((4+i as u32)<<8)]);
+    }
+    words.push(0xBF81_0000);
+    let native = NativeProgram {
+        stage: HwStage::Cs, wave64: false, vgprs: 32,
+        layout: vec![
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1,
+                base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 3,
+                base_register: 0, user_data: 1, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table,
+                table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8,
+                user_data: 0, slot: 0 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table,
+                table_offset_dwords: 16, lower_bound: 0, stride: 0, dwords: 4,
+                user_data: 0, slot: 0 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [1,1,1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).expect("IR");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("IO");
+    let passes = super::bitcode::opt::DEFAULT | if enabled { super::bitcode::opt::GATHER_DIMS } else { 0 };
+    super::TEST_GATHER_SHADER_OPT.set(Some(passes));
+    let lowered = lower::lower(&lower::Parts {
+        native: &native, p: &p, st: &st, io: &io, res: &res, inputs: vec![],
+        outputs: vec![], prims: vec![], mesh_stride: 0,
+    });
+    super::TEST_GATHER_SHADER_OPT.set(None);
+    let l = lowered.expect("explicit mip-gather translation");
+    let static_samplers = l.samplers.iter().map(|&w| super::StaticSampler::from_words(w)).collect();
+    let shader = HostShader {
+        stage: HwStage::Cs, dxil: l.dxil, user_data: l.user_data, samplers: l.samplers,
+        static_samplers, root_cbvs: l.root_cbvs, root_srvs: l.root_srvs, root_uavs: l.root_uavs,
+        root_indexed_views: vec![], half_views: l.half_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    shader
+}
+
+#[test]
+#[ignore = "actual WARP mip-gather footprint and explicit mip differential"]
+fn dr26_mip_gather_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("WARP required");
+    let mut checked = 0;
+    for case in 0..3 {
+        let baseline = dr26_mip_gather_shader(case, false);
+        let candidate = dr26_mip_gather_shader(case, true);
+        if case == 0 { assert_ne!(baseline.dxil, candidate.dxil, "real gather optimization activation"); }
+        else { assert_eq!(baseline.dxil, candidate.dxil, "unchanged control {case}"); }
+        let (r0,p0) = host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1) = host.compute_pipeline(&candidate).expect("candidate pipeline");
+        let count = [4usize, 1, 2][case];
+        for (w,h) in [(1u32,1u32),(7,5),(16,16)] {
+            let texels: Vec<[f32;4]> = (0..w*h).map(|i| [(i+1) as f32 * 0.25, 0.5, 0.75, 1.0]).collect();
+            for (u,v,mip) in [
+                (0.0f32,0.0f32,0.0f32), (0.5,0.5,0.0), (1.0,1.0,0.49),
+                (-0.5,1.5,-1.0), (0.25,0.75,0.0), (0.49999997,0.50000006,0.0),
+            ] {
+                let inputs = [u.to_bits(),v.to_bits(),mip.to_bits()];
+                let expected: Vec<u32> = (0..count).flat_map(|i| {
+                    let ox = [0,2,0,2][i] as f32;
+                    let oy = [0,0,2,2][i] as f32;
+                    let x = (u*w as f32-0.5).floor()+ox;
+                    let y = (v*h as f32-0.5).floor()+oy;
+                    let clamp = |p: f32, n: u32| p.max(0.0).min((n-1) as f32) as usize;
+                    [(x,y+1.0),(x+1.0,y+1.0),(x+1.0,y),(x,y)]
+                        .map(|(x,y)| texels[clamp(y,h)*w as usize+clamp(x,w)][0].to_bits())
+                }).collect();
+                for (shader,root,pso) in [(&baseline,&r0,&p0),(&candidate,&r1,&p1)] {
+                    let mut ud = vec![0u32;shader.user_data_dwords().max(1) as usize];
+                    for d in &shader.user_data {
+                        ud[d.index as usize] = match (d.root,d.slot) {
+                            (RootType::Table,0) => 0,
+                            (RootType::Constants,1) => inputs[d.dword as usize],
+                            other => panic!("unexpected user data {other:?}"),
+                        };
+                    }
+                    let out = host.dispatch(root,pso,&Dispatch {
+                        roots: vec![(0,Root::Constants(ud))],
+                        views: &[View::Texture(w,h,&texels),View::Texture(w,h,&texels),View::RawUav((count*4) as u32)],
+                        samplers: &[], groups: [1,1,1],
+                    }).expect("dispatch");
+                    assert_eq!(out[0],expected,"case={case} size={w}x{h} uv={u}/{v} mip={mip}");
+                    checked += count*4;
+                }
+            }
+        }
+    }
+    assert_eq!(checked,1008);
+    println!("DR26_MIP_GATHER_EXACT count={checked}");
+}
+
+#[test]
+#[ignore = "paired explicit mip-gather ACO compiler export"]
+fn dr26_mip_gather_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for case in 0..3 {
+        for mode in [0,1] {
+            let shader = dr26_mip_gather_shader(case, mode==1);
+            let stem = dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR26_MIP_GATHER_EXPORT case={case} mode={mode}");
+        }
+    }
+}
