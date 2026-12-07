@@ -1,0 +1,14 @@
+# DR LII — Dev2 delivery register (2026-12-07)
+50% Multi-Draw/35% replication/10% #769/5% B (blocked effort to Multi-Draw). [DR51](DR51-DEV2-DELIVERY-REGISTER.md) preserves prior results. Physical-first >=70% applicable effort; exact rendering/ownership, strict gates, no gameplay or equivalent retries.
+
+## Multi-Draw
+Reject b4e4bf81: physical45/120,4938624 exact,105 GPU gains; Windows/WARP47937911412 2/37 strict (0/16 clamp,0/16 tail,2/5 State), original exact1064960 CPU,3312+5865 budget/tail,354456+324408 clamp,276480 State,1750 sparse. State3/8/16 fail,24/32 pass. Resume342e9578 / physical982f80b6,46/120,4938624 exact,105 GPU gains max-5.14us. No diagnostic atomic/prefix variants or equivalent reruns. [Structural coordination](DR52-DEV2-STRUCTURAL-MULTIDRAW-HANDOFF.md): Dev's certified full-screen scissor union requires geometry and no observable IA statistics; generic GPU indirect arguments cannot establish these. Sealed-batch direct launch needs exact final table extent before open_batch and proof no later append/producer/query boundary; PR/Dev scope review requested. No new Multi-Draw production change, no qualification.
+
+## Replication
+Direct86529309 resumed, packet2246bc04 remains rejected, all prior exact/ownership evidence preserved. New production candidate dev2/dr52-replication-certified-binding-20261207 @73cf90a9f1849b0dc7f6b316cec2e5a332adb4a0. Certified four canonical root words bijective/distinct/in-range; preserves original first-root resolution order and resolves each once, avoids repeated writable lookup and capture reconstruction; reuses original zero-initialized fallback array. Refused certificate retains original binding. Same vector shader, both dependency barriers and original ownership unchanged. Actual State fixture asserts activation. Windows/WARP47939414557 and private CPU baseline/cross-check pending. No new physical GPU timing for unchanged shader; historical cold22/63,warm14/27,fallback25/42,bypass11/27,vector6/12,paired1/24 remain rejected. No performance claim.
+
+## #769 / B
+Isolated prepared bodies8f2dd7f8 corrected validator formally passes all167961 exact cases and ownership/refusal,2/2 tests, performance not requested. [PR integration request](DR48-DEV2-769-SCOPE-REQUEST.md) updated with formal evidence, explicit shared scope and paired caller-tail/GPU/total qualification. No integration ACK yet; no shared edit or historical p99+21.77% closure. #769 c741a002 and #77865203b38 frozen. Normalized B corpus unavailable; blocked effort redirected.
+
+## Migration
+Corrected origin hybrid completed: Windows1584 exact and14 DXIL+14 words, verified same-run transfer; pinned offline compiler84/84 rows,840/840 metrics exactly match historical reference; original six latency rejections reproduced. Migration parity PASS, candidate performance REJECT. PR/CI owner review before retiring any dependent hosted jobs. Private evidence separate. No speculative FPS.
