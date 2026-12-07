@@ -22,7 +22,7 @@ jobs:
           gpu hwrt -- --test-threads=1 --nocapture
           gpu builder_lean -- --test-threads=1 --nocapture
           cargo test --locked --release -p victory-hle --lib xboxbvh -- --nocapture || status=1
-          for test in hwrt_meshlet_ meshlet_block_retirement_transfer_exact sanitize_graph_native_exact_paired wave_postbuild_singleton_native_paired wave_unique_fast_path_bench sanitize_append_bench wave_monotonic_plan_bench sanitize_outer_storage_bench meshlet_dense_decode_paired_bench meshlet_small_stack_paired_bench refit_layout_benchmark refit_layout_mixed_benchmark stable_slots_rebuild_bench; do
+          for test in hwrt_meshlet_ meshlet_block_retirement_transfer_exact sanitize_admission_single_pass_bench sanitize_graph_native_exact_paired wave_postbuild_singleton_native_paired wave_unique_fast_path_bench sanitize_append_bench wave_monotonic_plan_bench sanitize_outer_storage_bench meshlet_dense_decode_paired_bench meshlet_small_stack_paired_bench refit_layout_benchmark refit_layout_mixed_benchmark stable_slots_rebuild_bench; do
             gpu "$test" -- --ignored --test-threads=1 --nocapture
           done
           gpu quant24 -- --test-threads=1 --nocapture
