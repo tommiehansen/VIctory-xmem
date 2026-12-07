@@ -592,6 +592,38 @@ mod tests {
         }
     }
 
+    // Independently created cold caches, not repeated hits of one cache.
+    // Keep the existing one-allocation paired gate; this additional
+    // blocked A/A and A/B test estimates the size of allocation noise.
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_singleton_blocked_warp_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        let payloads=vec![(0..768usize).map(|i|((i*31)&255) as u8).collect::<Vec<_>>()];
+        let ops=[CacheStep::Read(0)];
+        let arm=|packed:bool| {
+            let mut total=0u128;
+            for _ in 0..16 {
+                let r=actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,packed,false);
+                assert_eq!((r.1,r.2,r.3),(1,BLOCK,1));
+                total+=r.0;
+            }
+            total
+        };
+        arm(false);arm(true);
+        for b in 0..24 {
+            for new in if b%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                // In the control both labels run the same original allocation path.
+                let aa=arm(false);
+                let ab=arm(new);
+                println!("cold_blocked,aa,{b},{new},{aa}");
+                println!("cold_blocked,ab,{b},{new},{ab}");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_revisit_warp_exact() {
