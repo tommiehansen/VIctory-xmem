@@ -3583,6 +3583,7 @@ fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool
     let Some(first)=slots.first() else {return (true,true)};
     let (page,rb,mut off,mut at)=key(first);
     if off%8!=0 || at%8!=0 {return (false,false);}
+    if slots.len() == 1 { return (true,true); }
     for slot in &slots[1..] {
         let (np,nr,no,na)=key(slot);
         if no%8!=0 || na%8!=0 {return (false,false);}
@@ -8507,11 +8508,11 @@ impl HwRtManager {
             };
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
-        Self::record_wave_postbuild_sizes::<true>(&l, &mut sized, batch_sizes);
+        Self::record_wave_postbuild_sizes::<true, true>(&l, &mut sized, batch_sizes);
     }
 
     #[inline]
-    fn record_wave_postbuild_sizes<const FAST_SINGLE: bool>(
+    fn record_wave_postbuild_sizes<const FAST_SINGLE: bool, const FAST_RUN: bool>(
         l: &ID3D12GraphicsCommandList4,
         sized: &mut [(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
         batch_sizes: bool,
@@ -8548,6 +8549,12 @@ impl HwRtManager {
                 (buffer.as_raw() as usize,readback.as_raw() as usize,*off,*at)
             })
         } else {(false,false)};
+        // Reuse the original single-page monotonic proof instead of
+        // probing the layout again. Short gapped waves are equally safe.
+        if FAST_RUN && already_sorted && (2..=16).contains(&sized.len()) {
+            Self::record_single_page_wave_sizes(l, sized);
+            return;
+        }
         if batch_sizes && !can_batch {
             // Queries were deferred, but aliases/duplicate slots forbid
             // reordering. Emit exactly the original sequence.
@@ -8620,6 +8627,56 @@ impl HwRtManager {
             }
             l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
+    }
+
+    // Called only for a proven single-page, strictly monotonic wave.
+    #[inline]
+    fn record_single_page_wave_sizes(
+        l: &ID3D12GraphicsCommandList4,
+        sized: &[(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
+    ) {
+        let (buffer, readback, ..) = &sized[0];
+        let mut sources = [0u64; 16];
+        let mut ends = [0usize; 16];
+        let mut runs = 0;
+        for (i, slot) in sized.iter().enumerate() {
+            sources[i] = slot.4;
+            if i + 1 == sized.len()
+                || slot.2.checked_add(8) != Some(sized[i + 1].2)
+                || slot.3.checked_add(8) != Some(sized[i + 1].3) {
+                ends[runs] = i + 1;
+                runs += 1;
+            }
+        }
+        // SAFETY: all slots share the same retained resources, have
+        // disjoint aligned offsets and GPU addresses, and builds ended.
+        // Each run has exactly the original postbuild/copy extent.
+        unsafe {
+            let mut start = 0;
+            for &end in &ends[..runs] {
+                l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                    &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: sized[start].3,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    },
+                    &sources[start..end],
+                );
+                start = end;
+            }
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            start = 0;
+            for &end in &ends[..runs] {
+                let off = sized[start].2;
+                l.CopyBufferRegion(readback, off, buffer, off, (end - start) as u64 * 8);
+                start = end;
+            }
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        WAVE_SIZE_SAVED.fetch_add((sized.len() - runs) as u64, Ordering::Relaxed);
     }
 
     fn flush_blas_batch(
@@ -10434,46 +10491,61 @@ mod tests {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
         let (readback, rb) = h.shared_buffer(256).unwrap();
         let at = unsafe { page.GetGPUVirtualAddress() };
-        for n in [1u64, 5] {
-            let run = |fast: bool| {
+        for (n, gap) in [(1u64, false), (2, false), (5, false), (8, false), (16, false), (17, false), (5, true)] {
+            let run = |arm: u32| {
                 unsafe { std::ptr::write_bytes(rb, 0xA5, 256); }
                 let list = h.new_list().unwrap();
                 for b in [&blas, &page, &readback] { list.keep(b); }
                 let l = list4(&list).unwrap();
                 let mut slots: Vec<_> = (0..n).map(|i| {
-                    let off = 16 + i * 8;
+                    let off = 16 + i * if gap { 16 } else { 8 };
                     (page.clone(), readback.clone(), off, at + off, source)
                 }).collect();
                 let start = std::time::Instant::now();
                 for _ in 0..64 {
-                    if fast {
-                        HwRtManager::record_wave_postbuild_sizes::<true>(&l, &mut slots, true);
-                    } else {
-                        HwRtManager::record_wave_postbuild_sizes::<false>(&l, &mut slots, true);
+                    match arm {
+                        0 => HwRtManager::record_wave_postbuild_sizes::<false, false>(&l, &mut slots, true),
+                        1 => HwRtManager::record_wave_postbuild_sizes::<true, false>(&l, &mut slots, true),
+                        _ => HwRtManager::record_wave_postbuild_sizes::<true, true>(&l, &mut slots, true),
                     }
                 }
                 let ns = start.elapsed().as_nanos();
                 list.close(); h.execute(&[&list]); list.reset();
                 assert_eq!(h.log_messages(), None);
                 let bytes = unsafe { std::slice::from_raw_parts(rb, 256) };
-                assert!(bytes[..16].iter().chain(&bytes[16 + n as usize * 8..]).all(|&b| b == 0xA5));
                 let value = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
                 assert!(value > 0 && value <= as_bytes(sizes.ResultDataMaxSizeInBytes));
-                for i in 0..n as usize {
-                    assert_eq!(u64::from_le_bytes(bytes[16+i*8..24+i*8].try_into().unwrap()), value);
+                for (i, chunk) in bytes.chunks_exact(8).enumerate() {
+                    let written = (0..n as usize).any(|j| i == 2 + j * if gap { 2 } else { 1 });
+                    if written {
+                        assert_eq!(u64::from_le_bytes(chunk.try_into().unwrap()), value);
+                    } else {
+                        assert!(chunk.iter().all(|&b| b == 0xA5));
+                    }
                 }
                 (ns, bytes.to_vec())
             };
-            let (_, expected) = run(false);
-            assert_eq!(run(true).1, expected);
+            let (_, expected) = run(0);
+            assert_eq!(run(1).1, expected);
+            assert_eq!(run(2).1, expected);
             for block in 0..32 {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let ns = order.map(|arm| {
-                    let (ns, bytes) = run(arm == 1);
-                    assert_eq!(bytes, expected);
-                    ns
-                });
-                println!("WAVE_POSTBUILD_NATIVE n={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                if !gap && (n == 1 || n == 5) {
+                    let ns = order.map(|arm| {
+                        let (ns, bytes) = run(if arm == 0 { 0 } else { 2 });
+                        assert_eq!(bytes, expected);
+                        ns
+                    });
+                    println!("WAVE_POSTBUILD_NATIVE n={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                }
+                for aa in [true, false] {
+                    let ns = order.map(|arm| {
+                        let (ns, bytes) = run(if aa || arm == 0 { 1 } else { 2 });
+                        assert_eq!(bytes, expected);
+                        ns
+                    });
+                    println!("WAVE_CONTIGUOUS_NATIVE n={n} gap={gap} aa={aa} block={block} order={order:?} ns={ns:?} oracle=exact");
+                }
             }
         }
     }
