@@ -3072,6 +3072,61 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore="actual mesh pipeline creation and repeated WARP dispatch"]
+    fn pr_mesh_whole_pass_elapsed(){
+        use super::host::{Draw,Host,Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP required");
+        let ps=constant_color();
+        let cases:[(&[u32],(u32,u32),(u16,u16));3]=[
+            (&[0xBE80_0380,0xBF06_8000,0xBF84_0003,0xBEFC_03FF,0x1003,
+                0xBF82_0002,0xBEFC_03FF,0x1003,0xBF90_0009],(32,32),(32,32)),
+            (&[0x8700_8700,0x887C_FF00,0x1008,0xBF90_0009],(32,32),(32,32)),
+            (&[0xBE80_0380,0xBF06_8000,0xBF84_0003,0xBEFC_03FF,0x20020,
+                0xBF82_0002,0xBEFC_03FF,0x20020,0xBF90_0009],(32,64),(32,32)),
+        ];
+        for mode in [0,1,2]{
+            let measure=|candidate:bool|{
+                let started=std::time::Instant::now();
+                let mut pipes=Vec::new();
+                for &(prefix,before,after) in &cases{
+                    let ms=super::lower::with_mesh_optimizations(candidate,false,||
+                        triangle_mesh_with_prefix_limits(TRIANGLE,4.0,prefix,before.0,before.1).unwrap());
+                    let c=Container::parse(&ms.dxil).unwrap();
+                    let psv=c.part(FourCC::PSV0).unwrap().data;
+                    let read=|at|u16::from_le_bytes([psv[at],psv[at+1]]);
+                    assert_eq!((read(16),read(18)),if candidate{after}else{(before.0 as u16,before.1 as u16)});
+                    let root=host.root_signature_for(&[(&ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                    let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                    pipes.push((root,pso));
+                }
+                let cold=started.elapsed().as_nanos();
+                let started=std::time::Instant::now();
+                for i in 0..8{
+                    let case=match mode{0=>2,1=>i%2,_=>i%3};
+                    let (root,pso)=&pipes[case];
+                    let texels=host.draw(root,pso,&Draw{
+                        roots:vec![(0,Root::Constants(vec![0]))],
+                        textures:&[],samplers:&[],vertices:&[],stride:0,
+                        size:(16,16),mesh_groups:256,
+                    }).unwrap();
+                    assert_eq!(texels.len(),256);
+                    assert!(texels.iter().all(|t|*t==[1.0,0.5,0.25,1.0]));
+                }
+                (cold,started.elapsed().as_nanos())
+            };
+            let _=(measure(false),measure(true));
+            for pair in 0..16{
+                let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+                println!("PR_MESH_PASS mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} draw_base_ns={} draw_candidate_ns={}",b.0,c.0,b.1,c.1);
+            }
+        }
+    }
+
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
     /// barycentrics, `SPI_PS_INPUT_ADDR` bit 0) runs at sample frequency:
     /// DXC's PSV0 says so in PSInfo.SampleFrequency (runtime info byte 1)
