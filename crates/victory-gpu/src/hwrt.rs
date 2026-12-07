@@ -933,33 +933,6 @@ fn sanitize_destinations_overlap(a_base: u64, a: SanitizeTask, b_base: u64, b: S
 }
 
 fn pack_homogeneous_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
-    if tasks.is_empty() || tasks.len() > 7 { return None; }
-    let first = tasks[0];
-    let mut groups = 0u32;
-    let mut useful = 0u32;
-    let mut params = [0; 32];
-    let mut ends = [0u64; 7];
-    for (i,t) in tasks.iter().enumerate() {
-        if (t.kind,t.mode) != (first.kind,first.mode) { return None; }
-        let g=t.groups();
-        useful=useful.checked_add(g)?;
-        if useful>65535 { return None; }
-        groups=groups.max(g);
-        let start=u64::from(t.dst);
-        let end=start+u64::from(t.count)*12;
-        if tasks[..i].iter().zip(&ends[..i]).any(|(other,&other_end)|
-            start<other_end && u64::from(other.dst)<end) { return None; }
-        ends[i]=end;
-        params[i*4..i*4+4].copy_from_slice(&[t.src,t.dst,t.count,t.limit]);
-    }
-    if groups*tasks.len() as u32>useful+useful/4 { return None; }
-    params[28]=first.kind;
-    params[29]=first.mode;
-    Some((params,groups,tasks.len() as u32))
-}
-
-#[cfg(test)]
-fn pack_homogeneous_graph_original(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
     pack_sanitize_graph(tasks)?;
     let first = *tasks.first()?;
     if !tasks.iter().all(|t| (t.kind, t.mode) == (first.kind, first.mode)) { return None; }
@@ -975,7 +948,6 @@ fn pack_homogeneous_graph_original(tasks: &[SanitizeTask]) -> Option<([u32; 32],
     params[29] = first.mode;
     Some((params, groups, tasks.len() as u32))
 }
-
 
 struct SanitizeGraph {
     src: ID3D12Resource,
@@ -10768,38 +10740,40 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_single_pass_matches_original() {
-        let mut seed=53u64;
-        for len in 0..=8 {
-            for mode in 0..6 {
-                for _ in 0..128 {
-                    let tasks:Vec<_>=(0..len).map(|i|{
-                        seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        let count=match mode {0=>65,1=>1,2=>(seed%128+1) as u32,3=>u32::MAX,_=>64};
-                        SanitizeTask {src:i*2048,dst:if mode==4 {(seed%8) as u32*128} else {i*2048},count,limit:12,
-                            mode:if mode==5 {i%2} else {0},kind:0}
-                    }).collect();
-                    assert_eq!(pack_homogeneous_graph(&tasks),pack_homogeneous_graph_original(&tasks));
+    fn checked_nonoverlapping_appends_always_pack() {
+        for len in 1..=7 {
+            let tasks:Vec<_>=(0..len).map(|i| SanitizeTask::checked(
+                i*2048,i*2048,65536,65536,if i%2==0 {65}else{64},20,0,0).unwrap()).collect();
+            for n in 1..=len as usize {
+                assert!(pack_sanitize_graph(&tasks[..n]).is_some());
+                for i in 0..n {
+                    for j in 0..i {
+                        assert!(!sanitize_destinations_overlap(0,tasks[i],0,tasks[j]));
+                    }
                 }
             }
         }
     }
 
     #[test]
-    #[ignore="paired sanitation admission benchmark"]
-    fn sanitize_single_pass_bench() {
+    #[ignore="paired sanitation append benchmark"]
+    fn sanitize_append_bench() {
         use std::{hint::black_box,time::Instant};
-        for (scenario,n) in [("five",5),("seven",7),("mixed",7),("overlap",7)] {
-            let tasks:Vec<_>=(0..n).map(|i|SanitizeTask{src:i*2048,dst:if scenario=="overlap" {0} else {i*2048},
-                count:65,limit:12,mode:if scenario=="mixed" {i%2} else {0},kind:0}).collect();
+        for n in [2,5,7] {
+            let tasks:Vec<_>=(0..n).map(|i|SanitizeTask::checked(i*2048,i*2048,65536,65536,65,20,0,0).unwrap()).collect();
             for block in 0..8 {
                 for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let mut group=Vec::with_capacity(n as usize);
                     let start=Instant::now();
                     for _ in 0..65536 {
-                        let t=black_box(&tasks);
-                        black_box(if new {pack_homogeneous_graph(t)} else {pack_homogeneous_graph_original(t)});
+                        group.clear();
+                        for task in black_box(&tasks) {
+                            group.push(*task);
+                            if !new {assert!(black_box(pack_sanitize_graph(black_box(&group))).is_some());}
+                        }
+                        black_box(&group);
                     }
-                    println!("sanitize_admission,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                    println!("sanitize_append,{n},{block},{new},{}",start.elapsed().as_nanos());
                 }
             }
         }

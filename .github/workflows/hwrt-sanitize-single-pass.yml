@@ -1,8 +1,8 @@
-name: HWRT single pass sanitation admission
+name: HWRT sanitation append elimination
 on:
   push:
     branches:
-      - hwrt/sanitize-single-pass-admission
+      - hwrt/sanitize-no-redundant-append
 jobs:
   windows:
     runs-on: windows-latest
@@ -13,4 +13,4 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
-          cargo test --locked --release -p victory-gpu --lib sanitize_single_pass_bench -- --ignored --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib sanitize_append_bench -- --ignored --nocapture --test-threads=1
