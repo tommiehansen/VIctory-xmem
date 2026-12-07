@@ -1,0 +1,32 @@
+name: Dev2 DR44 replication causal profile
+on:
+  push:
+    branches: ['dev2/dr44-replication-profile-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          VICTORY_REPLICATION_PROFILE=1 cargo test --locked -p victory-gpu --release --lib dr39_replication_state_exact -- --ignored --nocapture --test-threads=1 | tee copy.log
+          VICTORY_REPLICATION_PROFILE=1 VICTORY_REPLICATION_VECTOR=1 cargo test --locked -p victory-gpu --release --lib dr39_replication_state_exact -- --ignored --nocapture --test-threads=1 | tee vector.log
+          for log in copy.log vector.log; do
+            test "$(grep -c '^DR44_REPL_PROFILE ' "$log")" -eq 219
+            grep 'DR39_REPL_STATE_EXACT words=10764288' "$log"
+            grep 'DR44_CAPTURE_BYPASS_EXACT calls=137' "$log"
+          done
+          grep 'DR44_VECTOR_REBIND_EXACT words=49152' vector.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr44-replication-profile
+          path: |
+            copy.log
+            vector.log
