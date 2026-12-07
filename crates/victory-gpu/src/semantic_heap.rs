@@ -2175,7 +2175,11 @@ mod tests {
                 }else if scenario=="sparse"{
                     assert!(compared<(24*N/16) as u64);assert_eq!(asks,24);
                 }else{
-                    assert_eq!(compared,(24*N) as u64);
+                    // The initial mixed event changes only its first
+                    // half; that first query legitimately skips 2 MiB.
+                    // All later events in both arms must compare fully.
+                    let expected=24*N-if scenario=="mixed"{N/2}else{0};
+                    assert_eq!(compared,expected as u64);
                     assert_eq!(asks,1,"only the first warm dense event may query the kernel");
                 }
                 println!("DR15_WATCH_TIMING scenario={scenario} block={block} enabled={} frames=16 capture_ns={} compared={compared} asks={asks} exact=1",u8::from(enabled),timings[block]);
