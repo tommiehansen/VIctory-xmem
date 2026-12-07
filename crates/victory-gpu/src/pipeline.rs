@@ -646,12 +646,16 @@ pub(crate) fn host_pipeline_for_draw<'a>(
 // The legacy pipeline already has the exact graphics state. Native
 // variants must instead wait for the real draw's target binding.
 #[cfg(windows)]
-pub(crate) fn request_sample_mask(this:This,mask:u64) {
-    if this.is_null() || mask==u64::MAX { return; }
+pub(crate) fn request_sample_mask(this:This,mask:u64)->bool {
+    if mask==u64::MAX {return false;}
+    if this.is_null() {return true;}
     let p=pipeline(this);
+    // Native variants depend on the bound target; do not normalize their
+    // raw masks before the actual target and sample count are known.
     if p.native.is_none() && p.host.graphics.is_some() {
-        make::request_coverage(&p.host,mask);
+        return make::request_coverage(&p.host,mask);
     }
+    true
 }
 
 // The raw mask is retained in State across list cuts. Selection is based

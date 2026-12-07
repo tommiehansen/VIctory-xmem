@@ -555,13 +555,14 @@ fn needs_coverage(p:&Pending,mask:u64)->bool {
 }
 
 /// Queue the actual variant as soon as the legacy list records a mask.
-pub(crate) fn request_coverage(p:&Arc<Pending>,mask:u64) {
-    if !needs_coverage(p,mask) { return; }
+pub(crate) fn request_coverage(p:&Arc<Pending>,mask:u64)->bool {
+    if !needs_coverage(p,mask) { return false; }
     if let Some(effective)=p.uniform_mask(mask) {
         if let Some(child)=p.uniform_variant(effective) { start(child,REQUESTED); }
     } else if let Some(child)=p.coverage_variant() {
         start(child,REQUESTED);
     }
+    true
 }
 
 /// The ordinary PSO's readiness is not the masked variant's readiness.

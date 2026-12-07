@@ -486,6 +486,9 @@ pub(crate) struct State {
     pipeline: usize,
     // Raw console coverage; none means all samples.
     sample_mask: Option<u64>,
+    // Only masks that can change the selected PSO. Native targets are
+    // resolved at draw time; immutable legacy PSOs can be classified once.
+    coverage_mask: Option<u64>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1318,6 +1321,7 @@ impl State {
         self.pipeline = pipeline as usize;
         if self.sample_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
             self.sample_mask = None;
+            self.coverage_mask = None;
         }
     }
 
@@ -1330,8 +1334,11 @@ impl State {
         let next=(mask!=u64::MAX).then_some(mask);
         if self.sample_mask!=next {
             self.sample_mask=next;
-            if next.is_some() {
-                crate::pipeline::request_sample_mask(self.pipeline as This,mask);
+            self.coverage_mask=next.filter(|&mask|
+                crate::pipeline::request_sample_mask(self.pipeline as This,mask));
+            #[cfg(test)]
+            if next==Some(0x0001_0001_0001_0001) && self.coverage_mask.is_none() {
+                assert_eq!(self.quad_sample_zero(),15);
             }
         }
     }
@@ -1878,7 +1885,7 @@ impl State {
         if DR19_LEGACY_DRAW.get() {
             return crate::pipeline::host_pipeline_for_draw(self.pipeline as This,&self.native_targets);
         }
-        if let Some(mask) = self.sample_mask {
+        if let Some(mask) = self.coverage_mask {
             return crate::pipeline::host_pipeline_for_draw_mask(
                 self.pipeline as This, &self.native_targets, mask);
         }
