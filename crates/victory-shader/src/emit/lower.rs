@@ -585,6 +585,17 @@ fn export_format_fits(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HandleOrigin {
+    Load(Site, u8),
+    FixedRecord(usize, u32),
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FIXED_RECORD_HANDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -629,7 +640,7 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    handles: HashMap<(usize, HandleOrigin, bool, (u32, u32)), V>,
     based: HashMap<V, (V, Option<V>)>,
     records_view: Option<V>,
     records_table: Option<V>,
@@ -12137,22 +12148,31 @@ impl<'a> Lower<'a> {
         match src {
             Source::Loaded { load, first } => {
                 let entry = self.s.entry;
-                if super::shader::records() != 0
-                    && !sampler
-                    && let Some(&h) = self.handles.get(&(entry, *load, *first, sampler, props))
-                {
-                    return Ok(h);
+                let origin = HandleOrigin::Load(*load, *first);
+                if super::shader::records() != 0 && !sampler {
+                    if let Some(&h) = self.handles.get(&(entry, origin, sampler, props)) {
+                        return Ok(h);
+                    }
+                    if let Some((param, offset)) = self.fixed_locator_address(*load, *first, sampler) {
+                        let canonical = self.scalar.get(load).is_some_and(|a| a.dynamic2.is_none());
+                        #[cfg(test)]
+                        let canonical = canonical && TEST_FIXED_RECORD_HANDLE.get();
+                        let origin = if canonical {
+                            HandleOrigin::FixedRecord(param, offset)
+                        } else { origin };
+                        let key = (entry, origin, sampler, props);
+                        if let Some(&h) = self.handles.get(&key) { return Ok(h); }
+                        if let Some(locator) = self.fixed_locator(param, offset) {
+                            let here = std::mem::replace(&mut self.cur, entry);
+                            let h = self.view_handle(src, locator, sampler, false, props);
+                            self.cur = here;
+                            let h = h?;
+                            self.handles.insert(key, h);
+                            return Ok(h);
+                        }
+                    }
                 }
-                if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
-                    let here = std::mem::replace(&mut self.cur, entry);
-                    let h = self.view_handle(src, locator, sampler, false, props);
-                    self.cur = here;
-                    let h = h?;
-                    self.handles
-                        .insert((entry, *load, *first, sampler, props), h);
-                    return Ok(h);
-                }
-                let key = (self.cur, *load, *first, sampler, props);
+                let key = (self.cur, origin, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
@@ -12272,7 +12292,7 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn fixed_locator(&mut self, load: Site, first: u8, sampler: bool) -> Option<V> {
+    fn fixed_locator_address(&self, load: Site, first: u8, sampler: bool) -> Option<(usize, u32)> {
         if super::shader::records() == 0 || sampler || self.x.res.waterfall.loads.contains(&load) {
             return None;
         }
@@ -12294,11 +12314,15 @@ impl<'a> Lower<'a> {
         ) {
             return None;
         }
-        let Val::I32(base) = self.user(a.param, 0) else {
+        Some((a.param, a.offset.wrapping_add(4 * u32::from(first))))
+    }
+
+    fn fixed_locator(&mut self, param: usize, offset: u32) -> Option<V> {
+        let Val::I32(base) = self.user(param, 0) else {
             return None;
         };
         let entry = self.s.entry;
-        let k = self.s.m.i32(a.offset.wrapping_add(4 * u32::from(first)));
+        let k = self.s.m.i32(offset);
         let at = self.s.m.bin(entry, Bin::Add, base, k);
         let whole = self.s.m.i32(!31);
         Some(self.s.m.bin(entry, Bin::And, at, whole))
