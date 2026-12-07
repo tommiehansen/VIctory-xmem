@@ -229,7 +229,13 @@ fn coverage_cell(shader: &Shader) -> CoverageCell {
 #[cfg(windows)]
 fn coverage_shader(shader: &Arc<Shader>) -> Option<Arc<Shader>> {
     if shader.stage != "pixel" { return None; }
-    coverage_cell(shader).get_or_init(|| {
+    let cell=coverage_cell(shader);
+    if let Some(done)=cell.get() { return done.clone(); }
+    // Never hold the new variant's OnceLock in initialization across
+    // translator/driver work: the crash guard can abandon that worker.
+    // Concurrent first builds may race, but publish only one immutable
+    // result and do not strand other variant users.
+    let translated_shader=(|| {
         let original = shader.translated()?;
         if original.stores || original.stores_by_address || !original.host.root_uavs.is_empty() {
             return None;
@@ -244,17 +250,22 @@ fn coverage_shader(shader: &Arc<Shader>) -> Option<Arc<Shader>> {
                 return None;
             }
         };
-        KEPT[2].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-        KEPT[3].fetch_add(translated.host.dxil.len() as u64,std::sync::atomic::Ordering::Relaxed);
-        KEPT[0].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-        KEPT[1].fetch_add(shader.container.len() as u64,std::sync::atomic::Ordering::Relaxed);
         Some(Arc::new(Shader {
             stage: shader.stage, hash: shader.hash.clone(),
             material_fields: shader.material_fields, container: shader.container.clone(),
             ambient: shader.ambient, probe: shader.probe, bake: shader.bake,
             translated: OnceLock::from(Some(translated)),
         }))
-    }).clone()
+    })();
+    let counts=translated_shader.as_ref().map(|s| (s.container.len() as u64,
+        s.translated.get().and_then(Option::as_ref).map_or(0,|t|t.host.dxil.len() as u64)));
+    if cell.set(translated_shader).is_ok() && let Some((container,dxil))=counts {
+        KEPT[0].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        KEPT[1].fetch_add(container,std::sync::atomic::Ordering::Relaxed);
+        KEPT[2].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_add(dxil,std::sync::atomic::Ordering::Relaxed);
+    }
+    cell.get().and_then(|done|done.clone())
 }
 
 #[cfg(windows)]
