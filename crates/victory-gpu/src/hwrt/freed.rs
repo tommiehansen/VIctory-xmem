@@ -498,6 +498,53 @@ impl<K: AddressKey, V> Partitions<K, V> {
         keys
     }
 
+    #[cfg(test)]
+    fn keys_in_original(&self, (lo, hi): Span) -> Vec<K> {
+        let inside = |key: &K| lo <= key.address() && key.address() < hi;
+        if lo >> BLOCK_SHIFT == (hi - 1) >> BLOCK_SHIFT {
+            if let Some(slot) = self.direct_at(lo) {
+                return self.direct[slot].keys().copied().filter(inside).collect();
+            }
+            return self
+                .overflow
+                .shard(lo)
+                .filter(|shard| lo <= shard.last && shard.first < hi)
+                .into_iter()
+                .flat_map(|shard| shard.map.keys().copied().filter(inside))
+                .collect();
+        }
+        let mut keys = Vec::new();
+        let spans = Spans::One((lo, hi));
+        for slot in shards_in(direct_mask(self.base, &spans)) {
+            keys.extend(self.direct[slot].keys().copied().filter(inside));
+        }
+        let first = lo >> BAND_SHIFT;
+        let last = (hi - 1) >> BAND_SHIFT;
+        match &self.overflow {
+            Overflow::Learning(shard) | Overflow::Flat(shard) => {
+                if lo <= shard.last && shard.first < hi {
+                    keys.extend(shard.map.keys().copied().filter(inside));
+                }
+            }
+            Overflow::Bands(bands) if last - first < bands.len() as u64 => {
+                for band in first..=last {
+                    if let Some(shard) = bands.get(&band) {
+                        keys.extend(shard.map.keys().copied().filter(inside));
+                    }
+                }
+            }
+            Overflow::Bands(bands) => {
+                for (&band, shard) in bands {
+                    if first <= band && band <= last {
+                        keys.extend(shard.map.keys().copied().filter(inside));
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+
     fn invalidate(&mut self, spans: &Spans, mut removed: impl FnMut(u64, &V, Span)) -> usize {
         let mut count = 0;
         for slot in shards_in(direct_mask(self.base, spans)) {
@@ -859,13 +906,7 @@ mod tests {
             let addr = base + (i % 8) * block + (i / 8) * 256;
             parts.insert(addr, addr);
         }
-        let original = |(lo, hi): Span| {
-            let mut keys = Vec::new();
-            for slot in shards_in(direct_mask(base, &Spans::One((lo, hi)))) {
-                keys.extend(parts.direct[slot].keys().copied().filter(|k| lo <= *k && *k < hi));
-            }
-            keys
-        };
+        let original = |span| parts.keys_in_original(span);
         for (scenario, span) in [
             ("partial_two", (base + 256, base + block + 4096)),
             ("full_four", (base, base + 4 * block)),
