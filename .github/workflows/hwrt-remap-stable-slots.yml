@@ -2,7 +2,7 @@ name: HWRT stable remap slot rebuild
 on:
   push:
     branches:
-      - hwrt/remap-stable-slot-rebuild
+      - hwrt/remap-adaptive-stable-slots
 jobs:
   native:
     runs-on: ubuntu-latest

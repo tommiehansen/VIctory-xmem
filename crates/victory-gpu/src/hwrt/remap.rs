@@ -213,6 +213,7 @@ pub(super) struct TableCache<P, R> {
     scratch_live: Vec<(u64, u64)>,
     scratch_named: Vec<usize>,
     scratch_slots: Vec<u32>,
+    slot_cooldown: u32,
     pub(super) left_out: usize,
     pub(super) stats: RemapStats,
 }
@@ -229,6 +230,7 @@ impl<P, R> Default for TableCache<P, R> {
             scratch_live: Vec::new(),
             scratch_named: Vec::new(),
             scratch_slots: Vec::new(),
+            slot_cooldown: 0,
             left_out: 0,
             stats: RemapStats::default(),
         }
@@ -281,8 +283,16 @@ impl<P, R> TableCache<P, R> {
                 true
             });
         if !same_layout {
+            // A failed placement prediction pays for recording slots but
+            // gets no reuse. Back off during sustained key churn.
+            if !self.scratch_slots.is_empty() {
+                self.slot_cooldown=64;
+            }
             self.scratch_slots.clear();
-            if len<=SCRATCH_KEEP_MAX_SLOTS {
+            if self.slot_cooldown!=0 {
+                self.slot_cooldown-=1;
+                build_entries_into(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
+            } else if len<=SCRATCH_KEEP_MAX_SLOTS {
                 self.scratch_slots.reserve(len);
                 build_entries_recorded(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named,
                     |slot|self.scratch_slots.push(slot as u32));
@@ -880,6 +890,20 @@ mod tests {
             assert_eq!(table.build_entries_from_live(|out|{out.extend_from_slice(&live);0}),named.as_slice());
             assert_eq!(table.entries,entries);
         }
+    }
+
+    #[test]
+    fn stable_slots_recover_after_churn_cooldown() {
+        let mut table=TableCache::<(),()>::default();
+        for i in 0..132 {
+            let key=if i==1 {512} else {256};
+            let live=[(key,4096+i)];
+            let (entries,named)=table_entries(table_cap(1),&live);
+            assert_eq!(table.build_entries_from_live(|out|{out.extend_from_slice(&live);0}),named.as_slice());
+            assert_eq!(table.entries,entries);
+        }
+        assert_eq!(table.slot_cooldown,0);
+        assert_eq!(table.scratch_slots.len(),1);
     }
 
     #[test]
