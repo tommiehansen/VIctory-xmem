@@ -14,18 +14,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked -p victory-gpu --all-targets
-      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
-      - run: cargo test --locked -p victory-gpu --release --lib flights_land_in_the_order_they_were_sent
-      - run: cargo test --locked -p victory-gpu --release --lib parts_in_one_call_run_in_order_on_the_card
-      - run: cargo test --locked -p victory-gpu --release --lib dr20_barrier_lifetime -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib queue::behind::tests -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr20_queued_fence_lifetime -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_fence_lifetime -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_direct_prefix -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr20_fence_oracle -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
-      - run: cargo test --locked -p victory-gpu --release --lib dr27_lane_causal -- --nocapture --test-threads=1
+      - id: normal
+        run: cargo check --locked -p victory-gpu --all-targets
+      - id: diagnostics
+        run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib flights_land_in_the_order_they_were_sent
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib parts_in_one_call_run_in_order_on_the_card
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib dr20_barrier_lifetime -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib queue::behind::tests -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib dr20_queued_fence_lifetime -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib dr20_relay_fence_lifetime -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib dr20_relay_direct_prefix -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib dr20_fence_oracle -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() && steps.normal.outcome == 'success' && steps.diagnostics.outcome == 'success' }}
+        run: cargo test --locked -p victory-gpu --release --lib dr27_lane_causal -- --nocapture --test-threads=1
   paired-timing:
     runs-on: windows-latest
     timeout-minutes: 60

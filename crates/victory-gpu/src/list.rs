@@ -894,6 +894,85 @@ fn record_host_barriers(list: &crate::host::HostList, host: &[Barrier]) {
     unsafe { list.list.barriers(host) };
 }
 
+// Keep translation scratch out of the global-UAV entry point.
+#[cfg(windows)]
+#[inline(never)]
+fn record_translated_barriers(list:&crate::host::HostList,barriers:&[Barrier],legacy:bool) {
+    // Keep the 32-entry title batch and its buffer fallback inline.
+    // Legacy still spills at 16, exactly as its original control.
+    let mut stack = [std::mem::MaybeUninit::<Barrier>::uninit(); 33];
+    let capacity=if legacy {16} else {stack.len()};
+    let mut overflow = Vec::new();
+    let mut len = 0usize;
+    let mut push = |b: Barrier| {
+        if overflow.is_empty() && len < capacity {
+            stack[len].write(b);
+            len += 1;
+        } else {
+            if overflow.is_empty() {
+                if !legacy { overflow.reserve_exact(barriers.len().saturating_add(1)); }
+                // SAFETY: only the initialized prefix is read.
+                overflow.extend_from_slice(unsafe{std::slice::from_raw_parts(stack.as_ptr().cast::<Barrier>(),len)});
+            }
+            overflow.push(b);
+        }
+    };
+    let mut buf_uav = false;
+    let mut owners=BarrierOwners::default();
+    for b in barriers {
+        let translated=host_barrier(list,b,&mut owners);
+        if let Some(hb)=translated {push(hb);}
+        if !buf_uav
+            && (legacy || translated.is_none())
+            && b.kind != 1
+            && !b.first.is_null()
+            && crate::resource::buffer_bytes(b.first).is_some()
+        {
+            buf_uav = true;
+        }
+    }
+    owners.finish(list);
+    // Buffers have host copies, not resources the barrier can name:
+    // a barrier on one waits for every shader write before it.
+    if buf_uav {
+        push(UAV_BARRIER);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+    }
+    let host: &[Barrier] = if overflow.is_empty() {
+        // SAFETY: push initialized exactly len elements.
+        unsafe{std::slice::from_raw_parts(stack.as_ptr().cast::<Barrier>(),len)}
+    } else {
+        &overflow
+    };
+    record_host_barriers(list, host);
+}
+
+// A bounded alias-only batch needs neither a fallback UAV barrier nor an
+// overflow vector. Resolve each endpoint under its publication lock and
+// hold precisely the same backing owners as the mixed path.
+#[cfg(windows)]
+#[inline(never)]
+fn record_alias_batch(list:&crate::host::HostList,barriers:&[Barrier]) {
+    debug_assert!(barriers.len()<=32);
+    let mut translated=[std::mem::MaybeUninit::<Barrier>::uninit();32];
+    let mut owners=BarrierOwners::default();
+    let mut len=0;
+    for b in barriers {
+        // Compact successful translations only. The next output position
+        // is never beyond the current input position.
+        if let Some(hb)=host_barrier(list,b,&mut owners) {
+            translated[len].write(hb);
+            len+=1;
+        }
+    }
+    owners.finish(list);
+    // SAFETY: exactly len contiguous entries were initialized.
+    record_host_barriers(list,unsafe{
+        std::slice::from_raw_parts(translated.as_ptr().cast::<Barrier>(),len)
+    });
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -922,54 +1001,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             record_host_barriers(list, barriers);
             return 0;
         }
-        // Keep the 32-entry title batch and its buffer fallback inline.
-        // Legacy still spills at 16, exactly as its original control.
-        let mut stack = [std::mem::MaybeUninit::<Barrier>::uninit(); 33];
-        let capacity=if legacy {16} else {stack.len()};
-        let mut overflow = Vec::new();
-        let mut len = 0usize;
-        let mut push = |b: Barrier| {
-            if overflow.is_empty() && len < capacity {
-                stack[len].write(b);
-                len += 1;
-            } else {
-                if overflow.is_empty() {
-                    if !legacy { overflow.reserve_exact(barriers.len().saturating_add(1)); }
-                    // SAFETY: only the initialized prefix is read.
-                    overflow.extend_from_slice(unsafe{std::slice::from_raw_parts(stack.as_ptr().cast::<Barrier>(),len)});
-                }
-                overflow.push(b);
-            }
-        };
-        let mut buf_uav = false;
-        let mut owners=BarrierOwners::default();
-        for b in barriers {
-            let translated=host_barrier(list,b,&mut owners);
-            if let Some(hb)=translated {push(hb);}
-            if !buf_uav
-                && (legacy || translated.is_none())
-                && b.kind != 1
-                && !b.first.is_null()
-                && crate::resource::buffer_bytes(b.first).is_some()
-            {
-                buf_uav = true;
-            }
-        }
-        owners.finish(list);
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if buf_uav {
-            push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        let host: &[Barrier] = if overflow.is_empty() {
-            // SAFETY: push initialized exactly len elements.
-            unsafe{std::slice::from_raw_parts(stack.as_ptr().cast::<Barrier>(),len)}
+        if !legacy && barriers.len()<=32 && barriers[0].kind==1
+            && barriers.iter().all(|b|b.kind==1)
+        {
+            record_alias_batch(list,barriers);
         } else {
-            &overflow
-        };
-        record_host_barriers(list, host);
+            record_translated_barriers(list,barriers,legacy);
+        }
     }
     0
 }
@@ -2852,6 +2890,42 @@ mod dr20_barrier_lifetime {
         assert_eq!(std::sync::Arc::strong_count(&copy), before);
         assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(target, 0x10)(target), 0);
         println!("DR20_BARRIER_REPEATED_OWNER exact");
+    }
+
+    #[test]
+    fn dr54_alias_batch_bounds_and_lifetime() {
+        let host=crate::host::host().expect("WARP host");
+        let ([a,b],_heap)=crate::resource::dr20_test_alias_pair();
+        let owners=[crate::resource::host_copy(a).unwrap(),crate::resource::host_copy(b).unwrap()];
+        let weak=owners.each_ref().map(std::sync::Arc::downgrade);
+        let mut recordings=Vec::new();
+        for count in [1,32,33] {
+            let mut list=boxed(0,std::ptr::null(),false);
+            let this:This=std::ptr::from_mut(&mut *list).cast();
+            let barriers:Vec<_>=(0..count).map(|i|{
+                let (from,to)=if i%2==0 {(a,b)} else {(b,a)};
+                Barrier{kind:1,flags:0,first:from,second:to as u64,last:0}
+            }).collect();
+            assert_eq!(barrier(this,count as u32,barriers.as_ptr()),0);
+            close(this);
+            recordings.push(list);
+        }
+        drop(owners);
+        for r in [a,b] {
+            assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r),0);
+        }
+        let unrelated=host.new_list().unwrap();
+        unrelated.close();
+        for _ in 0..132 {host.execute(&[&unrelated]);}
+        assert!(weak.iter().all(|w|w.upgrade().is_some()));
+        // Each separate recording starts with alias_a active. Submit only
+        // one even-length batch to avoid cross-list alias-state assumptions.
+        let this:This=std::ptr::from_mut(&mut *recordings[1]).cast();
+        host.execute(&[host_list(this).unwrap()]);
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        drop(recordings);
+        assert!(weak.iter().all(|w|w.upgrade().is_none()));
+        println!("DR54_ALIAS_BATCH_BOUNDS exact");
     }
 
     #[test]
