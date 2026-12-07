@@ -243,7 +243,8 @@ impl HostList {
         let Some(to)=crate::shadow::peek(dst,len).filter(|s|s.in_place()) else { return false; };
         if to.offset_in(dst).is_none() || to.left(dst)<len { return false; }
         let Some(host)=host() else { return false; };
-        let Some(descriptors)=native_fill_descriptors(host,&to.buffer,to.offset(dst),len) else { return false; };
+        let Some(width)=to.native_buffer_width(true) else {return false;};
+        let Some(descriptors)=native_fill_descriptors_owned(&to.buffer,to.offset(dst),len,width) else { return false; };
         // All fallible preparation finished before command-list effects.
         before();
         record_native_fill_owned(host,self,&to.buffer,descriptors,value,false,Some((&to,dst)));
@@ -400,9 +401,13 @@ struct FillPrepared {
 fn native_fill_descriptors(_host: &Host, dst: &ID3D12Resource, at: u64, len: u64)
     -> Option<FillPrepared> {
     let desc=unsafe{dst.GetDesc()};
-    if len==0 || (at|len)&3!=0 || desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER
-        || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        || at.checked_add(len)? > desc.Width { return None; }
+    if desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER
+        || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {return None;}
+    native_fill_descriptors_owned(dst,at,len,desc.Width)
+}
+
+fn native_fill_descriptors_owned(dst:&ID3D12Resource,at:u64,len:u64,width:u64)->Option<FillPrepared>{
+    if len==0 || (at|len)&3!=0 || at.checked_add(len)? > width {return None;}
     u32::try_from(len/4).ok()?;
     let heap=crate::records::canon().host;
     let cpu=heap.fill_staging()?;

@@ -1,7 +1,7 @@
 name: PR DR40 fill guest activation
 on:
   push:
-    branches: ['pr/dr47-fill-paired-barrier-20261207']
+    branches: ['pr/dr50-fill-immutable-desc-20261207']
 permissions:
   contents: read
 jobs:
