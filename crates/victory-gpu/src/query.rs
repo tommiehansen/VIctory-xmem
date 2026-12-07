@@ -309,7 +309,19 @@ pub(crate) mod fused {
     }
 
     impl Recording {
-        pub(crate) fn new(device: &ID3D12Device, plan: Plan) -> Option<Self> {
+        /// Preflight the native route before the engine records either pass.
+        /// None requires the caller's ordinary producer/consumer path.
+        /// No native objects are created for disabled, stale or rejected work.
+        #[inline]
+        pub(crate) fn prepare(device:&ID3D12Device,enabled:bool,current:Certificate,
+            prior:Certificate,consumer:Certificate,count:u32,width:u32,instances:u32,
+            retired:&RetiredGroups)->Option<Self> {
+            if !enabled || current!=consumer {return None;}
+            let plan=Plan::admit(true,current,prior,count,width,instances,retired)?;
+            Self::new(device,plan)
+        }
+
+        fn new(device: &ID3D12Device, plan: Plan) -> Option<Self> {
             let mut heap:Option<ID3D12QueryHeap>=None;
             unsafe {device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
                 Type:D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count:plan.queries, NodeMask:0,
@@ -353,31 +365,18 @@ pub(crate) mod fused {
         }
     }
 
-    /// Ordered mandatory producer and consumer recording. Rejection, failed
-    /// allocation, or invalidated consumer proof executes the original draws.
+    /// Only admitted work enters the native recorder. The caller retains
+    /// its own original path for a rejected or failed preflight.
     /// # Safety
-    /// Caller proves the producer/consumer coverage and side-effect contract,
-    /// no nested predication, and ordered submission with no intervening reset.
-    /// The intermediate callback records only the ordinary pass boundary.
-    #[inline]
-    pub(crate) unsafe fn record_pair(device:&ID3D12Device,producer:&HostList,consumer:&HostList,
-        plan:Option<Plan>,count:u32,consumer_certificate:Certificate,
-        mut producer_draw:impl FnMut(u32),between:impl FnOnce()->Certificate,mut consumer_draw:impl FnMut(u32))
-        ->Option<Resolved> {
-        // Reject before constructing native objects or entering either
-        // predication loop. Keep the ordinary path as one linear block.
-        let recording=plan.filter(|p|p.count==count && p.certificate==consumer_certificate)
-            .and_then(|p|Recording::new(device,p));
-        let Some(recording)=recording else {
-            for i in 0..count {producer_draw(i);}
-            between();
-            for i in 0..count {consumer_draw(i);}
-            return None;
-        };
+    /// Caller proves conservative coverage, side-effect freedom, ordered
+    /// submission and no intervening reset or nested predication.
+    pub(crate) unsafe fn record_admitted_pair(recording:Recording,producer:&HostList,consumer:&HostList,
+        producer_draw:impl FnMut(u32),between:impl FnOnce()->Certificate,consumer_draw:impl FnMut(u32))
+        ->Resolved {
         let resolved=unsafe {recording.produce(producer,producer_draw)};
         let observed=between();
         unsafe {resolved.consume(consumer,observed,consumer_draw)};
-        Some(resolved)
+        resolved
     }
 
     impl Resolved {
