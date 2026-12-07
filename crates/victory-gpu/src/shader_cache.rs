@@ -271,17 +271,20 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
     match CACHE.get() {
-        Some(cache) => cached_id(cache, "shader.dxil", &build(), container, translate),
-        None => translate(container),
+        Some(cache) => cached_id(cache, "shader.dxil", &build(), container, translate_now),
+        None => translate_now(container),
     }
 }
 
 /// The quad sample mask variant of a pixel shader's translation
 /// (`victory_shader::emit::translate_quad_masked`), stored under its own
 /// converter id so it never collides with regular translations.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, String> {
+    let translate = |c: &[u8]| {
+        let shader = victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+        let ray_queries = victory_shader::emit::take_ray_queries();
+        shader.map(|s| (s, ray_queries))
+    };
     match CACHE.get() {
         Some(cache) => cached_id(
             cache,
@@ -420,8 +423,8 @@ fn cached_id(
     id: &'static str,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    translate: impl Fn(&[u8]) -> Result<Translation, String> + Send + Sync,
+) -> Result<Translation, String> {
     cached_by(cache, id, build, SOURCE, container, translate)
 }
 
