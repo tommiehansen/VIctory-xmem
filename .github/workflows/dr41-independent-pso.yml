@@ -1,7 +1,7 @@
 name: DR LIII PSO direct twin entry
 on:
   push:
-    branches: ['btd/dr53-pso-copy-pair-20261207']
+    branches: ['btd/dr54-pso-stencil-promotion-20261207']
 jobs:
   host:
     runs-on: windows-latest
