@@ -1,7 +1,7 @@
-name: Dev2 DR22 CBV row-domain address reuse exact and AMD ISA
+name: Dev2 DR22 independent scalar CBV row address exact and AMD ISA
 on:
   push:
-    branches: ['dev2/dr22-cbv-row-domain-20261207']
+    branches: ['dev2/dr22-cbv-independent-row-address-20261207']
   workflow_dispatch:
 permissions:
   contents: read
