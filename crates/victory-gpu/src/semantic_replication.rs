@@ -175,6 +175,7 @@ thread_local! {
     pub(crate) static STATE_TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static STATE_TEST_CANON: std::cell::Cell<Option<[(u64,u64,u64);2]>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn enabled() -> bool {
@@ -191,6 +192,73 @@ pub(crate) fn placement_available(src:u64,src_len:u64,dst:u64,dst_len:u64) -> bo
     }
     crate::um::placeable(src,src_len) && crate::um::placeable(dst,dst_len)
 }
+// The root constants actually submitted by the normal canonical bind.
+#[derive(Default)]
+pub(crate) struct CanonicalBinding {
+    pub addresses: Option<[u64;2]>,
+    pub destination_id: Option<u64>,
+}
+
+impl CanonicalBinding {
+    pub(crate) fn capture(&mut self, host:&victory_shader::emit::HostShader, values:&[u32]) {
+        use victory_shader::{RootType,emit::USER_ROOT_ADDRESS};
+        self.addresses=None;
+        self.destination_id=None;
+        if !host.root_srvs.is_empty() || !host.root_uavs.is_empty()
+            || !host.root_cbvs.is_empty() || !host.root_indexed_views.is_empty()
+            || !host.samplers.is_empty() || !host.static_samplers.is_empty() {return;}
+        let mut words=[0u32;4];
+        let mut mask=0u32;
+        for u in &host.user_data {
+            let RootType::Other(kind)=u.root else{return;};
+            if u.slot>1 || !(USER_ROOT_ADDRESS..=USER_ROOT_ADDRESS+1).contains(&kind){return;}
+            let n=usize::from(u.slot)*2+(kind-USER_ROOT_ADDRESS) as usize;
+            if mask & (1<<n)!=0{return;}
+            let Some(&word)=values.get(u.index as usize) else{return;};
+            words[n]=word;
+            mask|=1<<n;
+        }
+        if mask==15 {
+            self.addresses=Some([u64::from(words[0])|(u64::from(words[1])<<32),
+                u64::from(words[2])|(u64::from(words[3])<<32)]);
+        }
+    }
+}
+
+// WARP supplies actual canonical GPU descriptors but has no RADV UM coverage.
+#[cfg(test)]
+fn fixture_gpu(address:u64,len:u64)->Option<u64>{
+    STATE_TEST_CANON.get()?.into_iter().find_map(|(base,bytes,gpu)| {
+        let offset=address.checked_sub(base)?;
+        (offset.checked_add(len)?<=bytes).then(||gpu+offset)
+    })
+}
+pub(crate) fn root_covered(address:u64)->bool {
+    #[cfg(test)]
+    if fixture_gpu(address,4).is_some(){return true;}
+    crate::um::covers(address,4)
+}
+
+pub(crate) fn canonical_view(address:u64,len:u64,written:bool,shadow:&crate::shadow::Shadow)->bool {
+    use victory_shader::emit::{records,RECORDS_SPACE,RECORDS_CHUNKS};
+    use windows::core::Interface;
+    let first=records();
+    if first==0 || len==0 || !shadow.in_place() || shadow.offset_in(address).is_none(){return false;}
+    let Some(delta)=address.checked_sub(u64::from(RECORDS_SPACE)) else{return false;};
+    let chunk=delta>>31;
+    let offset=delta&0x7fff_ffff;
+    if chunk>=u64::from(RECORDS_CHUNKS) || offset.checked_add(len).is_none_or(|end|end>1u64<<31)
+        || shadow.offset(address)!=offset || shadow.left(address)<len{return false;}
+    #[cfg(test)]
+    let gpu=fixture_gpu(address,len).or_else(||crate::um::gpu_at(address,len));
+    #[cfg(not(test))]
+    let gpu=crate::um::gpu_at(address,len);
+    if gpu!=Some(shadow.gpu(address)){return false;}
+    let slot=first+chunk as u32+if written{RECORDS_CHUNKS}else{0};
+    crate::records::canon().host.kept_in(slot).is_some_and(|resource|
+        resource.as_raw()==shadow.buffer.as_raw())
+}
+
 const WORDS: [u32; 14] = [
 	0x8F08_8806, // s_lshl_b32 s8, s6 (group x), 8
 	0x3404_0082, // v_lshlrev_b32 v2, 2, v0
