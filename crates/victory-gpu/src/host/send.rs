@@ -669,6 +669,17 @@ pub(crate) struct StagedCapture {
 impl StagedCapture {
     pub(crate) fn len(&self)->usize { self.len }
 
+    /// The reserved slice is exclusively writable until its publication.
+    pub(crate) unsafe fn write_snapshot(&self,bytes:&[u8]){
+        assert_eq!(self.len,bytes.len());
+        let dst=self.memory.data+self.offset;
+        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),dst as *mut u8,bytes.len());}
+        #[cfg(target_arch="x86_64")]
+        unsafe{std::arch::x86_64::_mm_sfence();}
+        #[cfg(not(target_arch="x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
     /// The caller orders this native copy before its first consumer.
     pub(crate) unsafe fn copy_range_to(&self,list:&ID3D12GraphicsCommandList,buffer:&ID3D12Resource,offset:u64,from:usize,len:usize){
         assert!(from.checked_add(len).is_some_and(|end|end<=self.len));
@@ -820,18 +831,22 @@ impl EventStaging {
         None
     }
 
+    // Reserve without copying while holding the event registry.
+    pub(crate) fn reserve_snapshot(&mut self,len:usize)->Option<StagedCapture>{
+        if len==0{return None;}
+        let offset=self.cut_offset(len)?;
+        let end=offset.checked_add(len)?;
+        self.memory.data.checked_add(end)?;
+        self.used=end;
+        Some(StagedCapture{memory:self.memory.clone(),offset,len})
+    }
+
     // Copy an owned event snapshot rather than reading title memory again.
     pub(crate) fn capture_snapshot(&mut self,bytes:&[u8])->Option<StagedCapture>{
-        let offset=self.cut_offset(bytes.len())?;
-        let end=offset.checked_add(bytes.len())?;
-        let dst=self.memory.data.checked_add(offset)?;
-        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),dst as *mut u8,bytes.len());}
-        #[cfg(target_arch="x86_64")]
-        unsafe{std::arch::x86_64::_mm_sfence();}
-        #[cfg(not(target_arch="x86_64"))]
-        std::sync::atomic::fence(Ordering::SeqCst);
-        self.used=end;
-        Some(StagedCapture{memory:self.memory.clone(),offset,len:bytes.len()})
+        let capture=self.reserve_snapshot(bytes.len())?;
+        // This reservation has no other writer or published GPU consumer.
+        unsafe{capture.write_snapshot(bytes);}
+        Some(capture)
     }
 
     // Ok(None) means no room: use the existing immutable CPU capture.
@@ -1109,8 +1124,11 @@ impl EventUpload {
 
     /// Stage detached immutable event bytes into XMEM's existing pool;
     /// no registry/event lock is held during host memory allocation.
-    pub(super) fn from_capture(host:&Host, captured:crate::semantic_heap::Captured, dest:ID3D12Resource) -> Option<Self> {
+    pub(super) fn from_capture(host:&Host, mut captured:crate::semantic_heap::Captured, dest:ID3D12Resource) -> Option<Self> {
         let began=crate::clock::Instant::now();
+        // These disjoint reservations belong to this detached submission.
+        // Complete the immutable CPU copies outside the registry lock.
+        for write in &mut captured.writes{write.finish_reserved_snapshot();}
         let proof=captured.proof;
         // The registry has clipped every capture against its immutable
         // exclusions. Recheck exact bounds and disjointness in one pass;

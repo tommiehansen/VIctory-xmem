@@ -159,7 +159,8 @@ impl std::ops::Deref for CaptureBytes {
 enum Payload {
     Cpu(CaptureBytes),
     // Dense event and comparison cache share a single immutable allocation.
-    Shared{bytes:Arc<Vec<u8>>,from:usize,to:usize},
+    Shared{bytes:Arc<Vec<u8>>,from:usize,to:usize,
+        #[cfg(windows)] reserved:Option<crate::host::send::StagedCapture>},
     #[cfg(windows)]
     Staged(crate::host::send::StagedCapture),
 }
@@ -197,6 +198,26 @@ impl Capture {
             Payload::Shared{bytes,from,to}=>Some(&bytes[*from..*to]),
             #[cfg(windows)]
             Payload::Staged(_)=>None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn reserve_shared_snapshot(&mut self,arena:&mut crate::host::send::EventStaging){
+        if let Payload::Shared{from,to,reserved,..}=&mut self.payload{
+            debug_assert!(reserved.is_none());
+            *reserved=arena.reserve_snapshot(*to-*from);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn finish_reserved_snapshot(&mut self){
+        if let Payload::Shared{bytes,from,to,reserved}=&mut self.payload{
+            if let Some(staged)=reserved.take(){
+                // The detached event owns this exclusive reservation;
+                // neither a later event nor a GPU consumer can write it.
+                unsafe{staged.write_snapshot(&bytes[*from..*to]);}
+                self.payload=Payload::Staged(staged);
+            }
         }
     }
 
@@ -903,7 +924,7 @@ impl Graphics {
             let snapshot=Arc::new(bytes);
             self.pending.push_back(Capture{revision:self.revision,initial_full:false,
                 offset:ticket.span.start()-base+from,
-                payload:Payload::Shared{bytes:snapshot.clone(),from,to}});
+                payload:Payload::Shared{bytes:snapshot.clone(),from,to,#[cfg(windows)] reserved:None}});
             self.pending_bytes+=retained;
             if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
             self.last_sent.push_back(LastSent{span:ticket.span,bytes:snapshot,revision:self.revision});
@@ -1169,7 +1190,7 @@ impl Graphics {
         // vector and moving each capture under the producer mutex.
         // VecDeque -> Vec reuses the allocation, including wrapped queues.
         // Historical cuts still keep later immutable captures in place.
-        let writes=if self.pending.back().is_some_and(|w|w.revision<=target){
+        let mut writes=if self.pending.back().is_some_and(|w|w.revision<=target){
             self.pending_bytes=0;
             Vec::from(std::mem::take(&mut self.pending))
         }else{
@@ -1186,6 +1207,26 @@ impl Graphics {
         self.submitted_revision=target;
         #[cfg(windows)]
         let replenish={
+            // Dense shared snapshots only need a staging slice if they
+            // survived the drain. For disjoint ordered writes reserve
+            // from the existing arena; actual copies occur outside the
+            // registry lock. Overlapping/unordered writes keep the
+            // original final-range overlay path, avoiding stale uploads.
+            if writes.iter().any(|w|matches!(&w.payload,Payload::Shared{..})){
+                let mut end=0;
+                let ordered=writes.iter().all(|w|{
+                    if w.offset<end{return false;}
+                    let Some(next)=w.offset.checked_add(w.len())else{return false;};
+                    end=next;
+                    true
+                });
+                if ordered{
+                    if let Some(arena)=&mut self.staging{
+                        if self.pending.is_empty(){arena.rewind_if_idle();}
+                        for w in &mut writes{w.reserve_shared_snapshot(arena);}
+                    }
+                }
+            }
             // Keep the append-only arena across consumers. Only capacity
             // exhaustion rotates it; older versions/flight references
             // prevent reuse until the real fence has completed.

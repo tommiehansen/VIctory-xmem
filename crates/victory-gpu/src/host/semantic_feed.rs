@@ -731,6 +731,7 @@ fn dr15_heap_dedup_warp_exact(){
     // Measure both high-density and changing-density announcements through
     // the real callback. Keep the original sparse benchmark above intact.
     let _=events::dedup_profile::take();
+    let staged_before=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;
     let mut wall=0u128;
     let mut uploaded=0u64;
@@ -751,6 +752,12 @@ fn dr15_heap_dedup_warp_exact(){
         uploaded+=bytes;
     }
     report_profile("dense");
+    if enabled{
+        // Ordered dense updates must use the existing reserved staging
+        // arena, rather than silently exercise only the CPU fallback.
+        let staged=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed)-staged_before;
+        assert_eq!(staged,uploaded,"dense snapshot arena activation");
+    }
     println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
 
