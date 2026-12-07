@@ -2758,7 +2758,57 @@ mod tests {
         assert!(dest[576..].iter().all(|&b|b==0x42));
         assert_eq!(&second[128..640],&[0xb7;512]);
         assert_eq!(list_release(list),0);
+
+        // A raw CPU destination can be the backing of another native
+        // Piece. Its CPU bytes and native generation must advance together.
+        let mut target=vec![0x63u8;4096];
+        let target_address=unsafe{pieces::test_allocate_piece(2,&target)}.expect("native destination");
+        let prior=pieces::piece_view(target_address,4096).unwrap();
+        let copy=Box::into_raw(boxed(0,std::ptr::null(),false)) as This;
+        copy_memory(copy,target.as_mut_ptr() as u64+64,address+128,512,0);
+        assert_eq!(close(copy),S_OK);
+        crate::queue::test_native_submit(&[copy]);
+        assert_eq!(list_release(copy),0);
+        assert_eq!(&target[64..576],&[0xb7;512]);
+        assert!(target[..64].iter().chain(&target[576..]).all(|&b|b==0x63));
+        let current=pieces::piece_view(target_address,4096).unwrap();
+        assert!(current.same_view(&prior));
+        assert_ne!(current.version.generation,prior.version.generation);
+        let back=host.read_back_buffer(4096).unwrap();
+        let consumer=host.new_list().unwrap();
+        current.binding.retain(&consumer);consumer.keep(&back);
+        unsafe{consumer.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+        consumer.close();host.execute(&[&consumer]);
+        unsafe{
+            let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),4096),target.as_slice());
+            back.Unmap(0,None);
+        }
+
+        // Record another copy, replace its virtual destination before
+        // execution, then submit. The new allocation must not be touched.
+        use windows_sys::Win32::System::Memory::*;
+        let raw=unsafe{VirtualAlloc(std::ptr::null(),4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)} as usize;
+        assert_ne!(raw,0);
+        unsafe{std::ptr::write_bytes(raw as *mut u8,0x46,4096);}
+        let stale=Box::into_raw(boxed(0,std::ptr::null(),false)) as This;
+        copy_memory(stale,raw as u64+64,address+128,512,0);
+        assert_eq!(close(stale),S_OK);
+        {
+            let _changing=crate::watch::title_memory_remapping();
+            crate::watch::title_memory_unmapping(raw,4096);
+            unsafe{
+                assert_ne!(VirtualFree(raw as *mut _,4096,MEM_DECOMMIT),0);
+                assert_eq!(VirtualAlloc(raw as *const _,4096,MEM_COMMIT,PAGE_READWRITE) as usize,raw);
+                std::ptr::write_bytes(raw as *mut u8,0xe1,4096);
+            }
+            crate::watch::title_memory_remapped(raw,4096);
+        }
+        crate::queue::test_native_submit(&[stale]);
+        assert_eq!(list_release(stale),0);
+        assert!(unsafe{std::slice::from_raw_parts(raw as *const u8,4096)}.iter().all(|&b|b==0xe1));
         println!("DR15_NATIVE_CPU_COPY_BOUNDARY_EXACT bytes=512");
+        println!("DR15_NATIVE_CPU_COPY_LIFETIME_EXACT republished=4096 replaced=4096");
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
