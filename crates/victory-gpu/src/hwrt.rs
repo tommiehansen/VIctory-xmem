@@ -504,10 +504,11 @@ fn decode_title_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Result<MeshletIb, &'static str> {
-    if icount / 3 <= 16 {
-        return decode_title_meshlet_ib_small(ib_va,icount,flip_winding,stage);
+    match icount / 3 {
+        0..=16 => decode_title_meshlet_ib_small(ib_va, icount, flip_winding, stage),
+        17..=63 => decode_title_meshlet_ib_impl::<true,true>(ib_va, icount, flip_winding, stage),
+        _ => decode_title_meshlet_ib_impl::<true,false>(ib_va, icount, flip_winding, stage),
     }
-    decode_title_meshlet_ib_impl::<true,true>(ib_va, icount, flip_winding, stage)
 }
 
 fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
@@ -1101,6 +1102,35 @@ fn pack_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 56], u32)> {
 // Standard GPU and CPU recording gains were consistent with five or more
 // small homogeneous tasks. Smaller/mixed/padded groups retain original passes.
 fn admit_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
+    if !(5..=7).contains(&tasks.len()) { return None; }
+    let first = tasks[0];
+    let mut params = [0; 32];
+    let mut groups = 0u32;
+    let mut useful = 0u32;
+    let mut last_end = 0u64;
+    for (i, t) in tasks.iter().enumerate() {
+        let n = t.groups();
+        if n > 2 || (t.kind, t.mode) != (first.kind, first.mode) { return None; }
+        let start = u64::from(t.dst);
+        let end = start + u64::from(t.count) * 12;
+        // Monotonic, disjoint ranges need no previous-task scan.
+        if start < last_end && tasks[..i].iter().any(|other| {
+            start < u64::from(other.dst) + u64::from(other.count) * 12
+                && u64::from(other.dst) < end
+        }) { return None; }
+        last_end = last_end.max(end);
+        groups = groups.max(n);
+        useful += n;
+        params[i*4..i*4+4].copy_from_slice(&[t.src, t.dst, t.count, t.limit]);
+    }
+    if groups * tasks.len() as u32 > useful + useful / 4 { return None; }
+    params[28] = first.kind;
+    params[29] = first.mode;
+    Some((params, groups, tasks.len() as u32))
+}
+
+#[cfg(test)]
+fn admit_sanitize_graph_reference(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
     if !(5..=7).contains(&tasks.len()) || tasks.iter().any(|t| t.groups() > 2) {
         return None;
     }
@@ -11110,6 +11140,68 @@ mod tests {
                     ns
                 });
                 println!("WAVE_POSTBUILD_NATIVE n={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_admission_single_pass_matches_reference() {
+        let mut seed = 0x51984b2au64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        for fixture in 0..20000u32 {
+            let n = (next() % 10) as usize;
+            let mut tasks = Vec::new();
+            for i in 0..n {
+                let dst = match fixture % 5 {
+                    0 => (next() % 512) * 16,
+                    1 => (n-i) as u32 * 2048,
+                    2 => u32::MAX - i as u32 * 2048,
+                    _ => i as u32 * 2048,
+                };
+                tasks.push(SanitizeTask {
+                    src: next(), dst, limit: next(),
+                    count: match fixture % 4 { 0 => next() % 257, 1 => 0, 2 => 64, _ => 1 + next() % 128 },
+                    kind: if fixture % 7 == 0 { next() % 2 } else { 0 },
+                    mode: if fixture % 11 == 0 { next() % 4 } else { fixture % 3 },
+                });
+            }
+            assert_eq!(admit_sanitize_graph(&tasks), admit_sanitize_graph_reference(&tasks));
+        }
+    }
+
+    #[test]
+    #[ignore = "paired native CPU sanitation admission benchmark"]
+    fn sanitize_admission_single_pass_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in 2..=7usize {
+            for mode in 0..6u32 {
+                let mut tasks: Vec<_> = (0..n).map(|i| SanitizeTask {
+                    src: i as u32 * 2048,
+                    dst: i as u32 * 2048,
+                    count: if mode == 4 && i == n-1 { 129 } else if mode == 5 && i == n-1 { 17 } else { 65 },
+                    limit: 32, kind: 0, mode: if mode == 3 && i == n-1 { 1 } else { 0 },
+                }).collect();
+                if mode == 1 { tasks.reverse(); }
+                if mode == 2 { tasks[n-1].dst = 0; }
+                assert_eq!(admit_sanitize_graph(&tasks), admit_sanitize_graph_reference(&tasks));
+                let run = |fast: bool| {
+                    let start = Instant::now();
+                    for _ in 0..32768 {
+                        let input = black_box(tasks.as_slice());
+                        let result = if fast { admit_sanitize_graph(input) } else { admit_sanitize_graph_reference(input) };
+                        black_box(result);
+                    }
+                    start.elapsed().as_nanos()
+                };
+                run(false); run(true);
+                for block in 0..24 {
+                    for new in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                        println!("sanitize_admission,{n}_{mode},{block},{new},{}",run(new));
+                    }
+                }
             }
         }
     }
