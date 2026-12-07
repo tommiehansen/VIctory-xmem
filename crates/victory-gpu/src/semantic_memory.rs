@@ -624,6 +624,61 @@ impl Registry {
         }).collect()
     }
 
+    // Raw GPU readback landing may overlap an existing native Piece's
+    // system backing. Exact default placement only; an open lock, storage
+    // producer, or mapped GPU_UPLOAD alias must not be silently revoked.
+    #[cfg(windows)]
+    pub(crate) fn native_cpu_copy_targets(&self,span:Span)->Option<Vec<(Version,Span)>>{
+        let mut targets=Vec::new();
+        let Some(book)=self.pieces.as_ref()else{return Some(targets);};
+        for key in self.overlapping(span){
+            let a=self.allocations[&key];
+            let v=a.version;
+            if !book.has_published_lifetime(v.lifetime){continue;}
+            if !a.eligible || a.open_writes!=0 || a.storage_write ||
+                !matches!(v.owner,Ownership::Immutable|Ownership::GpuMutable) ||
+                !book.exact_cpu_fill_lifetime(v){return None;}
+            let from=span.start().max(v.span.start());
+            let to=span.end().min(v.span.end());
+            targets.push((v,Span::new(from,to-from)?));
+        }
+        Some(targets)
+    }
+
+    // Called with the destination mapping and recording-time ticket held.
+    // Pre-captured GPU bytes, the CPU write, and new Piece generations are
+    // one registry transaction: no new producer can see an intermediate view.
+    #[cfg(windows)]
+    pub(crate) fn land_native_cpu_copy(&mut self,span:Span,
+        fills:Vec<(Version,Span,crate::host::send::StagedCapture)>,
+        write:impl FnOnce()->bool)->bool{
+        let Some(current)=self.native_cpu_copy_targets(span)else{return false;};
+        if current.len()!=fills.len() || !current.iter().zip(&fills).all(|(&(v,r),(old,range,source))|
+            v==*old && r==*range && source.len()==r.len()){return false;}
+        if !fills.is_empty(){
+            let Some(bytes)=fills.iter().try_fold(0usize,|sum,(_,range,_)|sum.checked_add(range.len()))else{return false;};
+            if !self.pieces.as_mut().is_some_and(|book|book.reserve_fill_batch(bytes,fills.len())){
+                return false;
+            }
+        }
+        // Invalidate ordinary overlaps; the exact published Piece lifetimes
+        // below retain their address and are advanced only after the write.
+        self.graphics.invalidate(span);
+        for key in self.overlapping(span){
+            if !current.iter().any(|(v,_)|key==(v.span.start(),v.lifetime)){
+                self.make_legacy(key);
+            }
+        }
+        if !write(){self.invalidate(span);return false;}
+        for (old,range,source) in fills{
+            let next=Version{generation:self.next(),..old};
+            assert!(self.pieces.as_mut().expect("preflighted book")
+                .queue_fill_captured(old,next,range,source),"preflighted native copy publication");
+            self.allocations.get_mut(&(old.span.start(),old.lifetime)).expect("live native copy target").version=next;
+        }
+        true
+    }
+
     #[cfg(windows)]
     pub(crate) fn piece_fill_needs_staging(&self,old:Version,span:Span)->Option<bool>{
         if !self.current(old) || !old.span.contains(span){return None;}
