@@ -1,7 +1,7 @@
-name: PR DR29 combined draw and binding qualification
+name: PR DR29 root publication token compatibility
 on:
   push:
-    branches: ['pr/dr29-draw-compatibility-20261207']
+    branches: ['pr/dr29-draw-publication-token-20261207']
 permissions:
   contents: read
 jobs:
