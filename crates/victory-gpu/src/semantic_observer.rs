@@ -801,6 +801,14 @@ fn read_exact(at:usize, bytes:&mut[u8])->bool {
 #[cfg(not(windows))]
 fn read_exact(_:usize,_:&mut[u8])->bool { false }
 
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) fn test_reserve_graphics(at:usize,len:usize)->Option<crate::host::send::DeferredEventCopy>{
+    let span=Span::new(at,len)?;
+    let mut owed=None;
+    with_registry(|r|owed=r.graphics.announced_staged(span,None,read_exact));
+    owed
+}
+
 pub fn graphics_written(at:usize,len:usize,_event:u8) {
     if !graphics_on() { return; }
     if let Some(span)=Span::new(at,len) {
