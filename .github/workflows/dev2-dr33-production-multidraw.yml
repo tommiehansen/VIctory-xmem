@@ -56,6 +56,15 @@ jobs:
           VICTORY_MULTIDRAW_TEST_LARGE=1 cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee native-large.log
           grep 'DR33_DRAW_EXACT pixels=3538944' native-large.log
           test "$(grep -c 'DR33_DRAW_GATE ' native-large.log)" -eq 8
+          cargo test --locked -p victory-gpu --release --lib dr40_deferred_prefix_budget -- --ignored --nocapture --test-threads=1 | tee prefix-budget.log
+          grep 'DR40_PREFIX_BUDGET_EXACT' prefix-budget.log
+          cargo test --locked -p victory-gpu --release --lib dr40_deferred_prefix_clamp -- --ignored --nocapture --test-threads=1 | tee prefix.log
+          grep 'DR38_CLAMP_EXACT words=354456' prefix.log
+          test "$(grep -c 'DR38_CLAMP_GATE ' prefix.log)" -eq 16
+          VICTORY_CLAMP_DEFER_PREFIX=1 cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee prefix-state.log
+          grep 'DR34_STATE_EXACT pixels=276480' prefix-state.log
+          VICTORY_CLAMP_DEFER_PREFIX=1 VICTORY_MULTIDRAW_TEST_LARGE=1 cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee prefix-draw.log
+          grep 'DR33_DRAW_EXACT pixels=3538944' prefix-draw.log
           cargo check --locked -p victory-gpu --features diagnostics
       - uses: actions/upload-artifact@v4
         if: always()
@@ -73,6 +82,10 @@ jobs:
             vector-draw.log
             vector-long.log
             native-large.log
+            prefix-budget.log
+            prefix.log
+            prefix-state.log
+            prefix-draw.log
   linux:
     runs-on: ubuntu-latest
     steps:
