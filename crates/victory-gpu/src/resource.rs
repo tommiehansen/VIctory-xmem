@@ -6221,3 +6221,64 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!copy_target_needs_detach(false, false, true, true));
     }
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr24_test_depth(format:u32, flags:u32)->This {
+    let heap=HeapProperties {kind:1,cpu_pages:0,pool:0,creation_nodes:0,visible_nodes:0};
+    let desc=ResourceDesc {dimension:3,alignment:0,width:64,height:64,depth_or_array_size:1,
+        mip_levels:1,format,sample_count:1,sample_quality:0,layout:0,flags};
+    let mut out=std::ptr::null();
+    assert_eq!(create_committed(std::ptr::null(),&heap,0,&desc,0,std::ptr::null(),
+        &RESOURCE_IIDS[0],&mut out),S_OK);
+    out
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr25_test_shared_depth_alias(original:This)->This {
+    let alias=dr24_test_depth(40,6);
+    // Two title wrappers over exactly the same host backing/twin pair.
+    // This tests identity-based ownership, not arbitrary placed-heap aliasing.
+    *resource(alias).host.made.lock().unwrap()=Some(hosted(original,true).unwrap());
+    alias
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr26_test_placed_depth_pair()->([This;2],windows::Win32::Graphics::Direct3D12::ID3D12Heap) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host=crate::host::host().expect("WARP host");
+    let props=HeapProperties {kind:1,cpu_pages:0,pool:0,creation_nodes:0,visible_nodes:0};
+    let d=ResourceDesc {dimension:3,alignment:0,width:64,height:64,depth_or_array_size:1,
+        mip_levels:1,format:40,sample_count:1,sample_quality:0,layout:0,flags:6};
+    let info=footprint(&d).unwrap();
+    let mut title_heap=std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(),&HeapDesc{size:info.size.max(KIB_64),properties:props,
+        alignment:info.alignment,flags:0},&HEAP_IIDS[0],&mut title_heap),S_OK);
+    let hd=D3D12_RESOURCE_DESC {
+        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:64,Height:64,DepthOrArraySize:1,
+        MipLevels:1,Format:DXGI_FORMAT_R32_TYPELESS,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+        Flags:D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,..Default::default()
+    };
+    let alloc=unsafe{host.device.GetResourceAllocationInfo(0,&[hd])};
+    let mut heap:Option<ID3D12Heap>=None;
+    unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
+        SizeInBytes:alloc.SizeInBytes,Alignment:alloc.Alignment,
+        Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+    },&mut heap).unwrap();}
+    let heap=heap.unwrap();
+    let pair=std::array::from_fn(|_|{
+        let mut title=std::ptr::null();
+        assert_eq!(create_placed(std::ptr::null(),title_heap,0,&d,0,std::ptr::null(),
+            &RESOURCE_IIDS[0],&mut title),S_OK);
+        let mut made:Option<ID3D12Resource>=None;
+        unsafe{host.device.CreatePlacedResource(&heap,0,&hd,D3D12_RESOURCE_STATE_COMMON,None,&mut made).unwrap();}
+        let made=made.unwrap();
+        let twin=twin_texture(&d,&made).expect("placed depth twin");
+        *resource(title).host.made.lock().unwrap()=
+            Some((std::sync::Arc::new(HostTexture::new(made,0)),Some(twin)));
+        title
+    });
+    crate::object::slot::<extern "system" fn(This)->u32>(title_heap,0x10)(title_heap);
+    (pair,heap)
+}
