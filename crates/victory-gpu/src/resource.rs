@@ -360,6 +360,17 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
+// Only committed, non-UAV depth textures have a fixed backing here:
+// not title-filled, not mip-grown, not a placed alias or idle eviction.
+// Do not cache replaceable or unusual resource classes.
+#[cfg(windows)]
+pub(crate) fn fixed_depth_without_twin(this: This) -> bool {
+    if this.is_null() { return false; }
+    let r = resource(this);
+    r.desc.dimension != BUFFER && r.desc.flags & 6 == 2
+        && matches!(&r.backing, Backing::Committed(_))
+}
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the

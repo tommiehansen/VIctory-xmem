@@ -493,6 +493,9 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    // The exact committed non-UAV depth backing named by the bound DSV.
+    // Replaced on every bind/replay, released on reset.
+    depth_copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -1445,8 +1448,23 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+        let record = crate::descriptor::dsv_record(depth);
+        #[cfg(test)]
+        let legacy = DR24_TWIN_LEGACY.get();
+        #[cfg(not(test))]
+        let legacy = false;
+        let depth_copy = record.as_ref().and_then(|record| {
+            if !legacy && crate::resource::fixed_depth_without_twin(record.resource) {
+                crate::resource::host_copy(record.resource)
+            } else {
+                None
+            }
+        });
+        let dsv = record.and_then(|record| {
+            let texture = match depth_copy.as_ref() {
+                Some(copy) => &copy.texture,
+                None => crate::resource::host_resource(record.resource)?,
+            };
             self.depth = record.resource as usize;
             let desc = record.depth_desc();
             self.depth_state = depth_state(texture, desc.as_ref());
@@ -1463,6 +1481,7 @@ impl State {
                 .map(|(texture, record, _)| (texture.as_raw() as usize, record.key())),
         );
         if self.host_targets.as_ref() == Some(&now) {
+            self.depth_copy = depth_copy;
             return;
         }
         // Tests can construct a native pipeline directly through the device entry point.
@@ -1507,6 +1526,7 @@ impl State {
             let _ = record;
             host.dsv(texture, desc.as_ref())
         });
+        self.depth_copy = depth_copy;
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2023,11 +2043,20 @@ impl State {
             if legacy {
                 list.twin_use(self.depth as This, false, true);
                 crate::list::ensure_state(list, self.depth as This, state);
+            } else if let Some(copy) = &self.depth_copy {
+                // Use the ordinary state transition, retaining the exact
+                // owner named by OMSetRenderTargets. No second publication.
+                list.bind_cached_depth(copy, state);
             } else {
                 list.bind_depth_target(self.depth as This, state, self.depth_state != DEPTH_READ);
             }
         }
         self.settled = (list.epoch(), self.depth, settled_state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dr30_cached_depth(&self) -> Option<*const crate::resource::HostTexture> {
+        self.depth_copy.as_ref().map(std::sync::Arc::as_ptr)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if

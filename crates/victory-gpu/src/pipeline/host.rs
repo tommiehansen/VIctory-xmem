@@ -1623,6 +1623,27 @@ mod tests {
             host.execute(&[&init]);
             };
             initialize();
+            if !twin_expected {
+                crate::draw::DR24_TWIN_LEGACY.set(false);
+                assert!(crate::resource::fixed_depth_without_twin(resource));
+                let first=host.new_list().unwrap();
+                let mut state=crate::draw::State::default();
+                state.set_targets(&first,&[],handle);
+                assert_eq!(state.dr30_cached_depth(),Some(Arc::as_ptr(&depth)));
+                state.settle_draw_targets(&first);
+                first.close();
+                host.execute(&[&first]);
+                let next=host.new_list().unwrap();
+                state.replay(&next);
+                assert_eq!(state.dr30_cached_depth(),Some(Arc::as_ptr(&depth)));
+                state.settle_draw_targets(&next);
+                next.close();
+                host.execute(&[&next]);
+                state.reset(std::ptr::null());
+                assert!(state.dr30_cached_depth().is_none());
+                println!("DR30_NO_TWIN_OWNER exact bind/replay/reset");
+                initialize();
+            }
             // The extra D32 controls deliberately share the exact backing
             // and use the real bindless UAV shader path.
             let extra = format==40 && flags==1 && twin_expected && !placed;
