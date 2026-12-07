@@ -18,3 +18,5 @@ Pre-cleanup commit [56400992](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR15-CHECKPOINT-e5025787.md](2026-12-07/DR15-CHECKPOINT-e5025787.md) — byte-identical checkpoint, blob `2a00bf1685703f5cba4e2833cf1b103d7aa7169c`
 - [DR15-CHECKPOINT-54ba920b.md](2026-12-07/DR15-CHECKPOINT-54ba920b.md) — byte-identical checkpoint, blob `5ea531f38273409f4146a38cb08a51e5351cdf00`
 - [DR15-CHECKPOINT-fd7477d2.md](2026-12-07/DR15-CHECKPOINT-fd7477d2.md) — byte-identical checkpoint, blob `08a80d33bbdd2994d6a5194f1944807bba7d95ef`
+
+- [DR15-CHECKPOINT-a41a0ed9.md](2026-12-07/DR15-CHECKPOINT-a41a0ed9.md) — byte-identical checkpoint, blob `8d59f61f0446fc20f8dbfdc8d91227ff2a5a632f`
