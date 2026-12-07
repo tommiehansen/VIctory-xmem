@@ -1,6 +1,6 @@
 # DR XV active checkpoint — 2026-12-06
 Owner: Semantic GPU Memory. One fork-only draft #14; no upstream publication, merge or ready status before authorization.
-Branch dev/dr15-semantic-memory-20261206. HEAD d9d88e1bfa22493d7a662e4dcb954ce928d7abcf (107 commits, 47 files). Reconcile live HEAD/CI before edits.
+Branch dev/dr15-semantic-memory-20261206. HEAD aff95f136c328bcc653201d0eeab7574e890258a (116 commits, 48 files). Reconcile live HEAD/CI before edits.
 
 ## Mandatory strategy — fifth independent review
 Primary reference iceboerg00/larp-amd 52b27468d8b3126c0d89d449e978b2af69a61d94 (4.5.1). GitHub compare confirms 138 ahead, zero behind a02f9164. Older reference and Mandy #149–152 are historical/compatibility sources, not architectural targets.
@@ -54,3 +54,11 @@ Historical checkpoint content is retained by Git history (before this commit); h
 - d9d88e1b: port current reference readback destination ABI, including getter construction and row sizing. Native card-written item allocation/copy/free owner is required, not yet wired. No production activation; writable Pieces, alias/CBV classes, renderer copyback and actual title/storage consumer coverage remain actionable blockers. Latest CI [47718274319](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47718274319) pending. No new performance claim; prior strict gate failures remain.
 
 Next: integrate the current reference copyback owner (card-written item block, copy and free, actual fence lifetime; current source apps/larp/src/copyback.rs and crates/larp-gpu/src/copyback/buffers.rs/readbacks.rs), then writable/alias Pieces and full title consumer coverage. The 53-site transaction must include actual readback callbacks; any additional copyback hook sites are a further atomic dependency. Continue strict replay with all samples. Do not mark ready or publish upstream.
+
+
+### Native readback, mutable aliases and direct copies (2026-12-07)
+- 5eac214b/99978c3e: committed native readback blocks, exact row layout, item copy/free ABI, lease retention, 55-site transaction. CI47718995980 portable/native PASS; two-mip exact readback oracle; strict replay FAIL.
+- c748832b/de2b563a/fb5fe502: GPU ownership, exact partial fills preserving GPU-written bytes, stale CPU Map/read refusal, actual DEFAULT root/table UAVs. CI47719458483/47719539753/47719654152 portable/native PASS, replay FAIL.
+- cc341bbe/e2a747aa: lifetime-keyed native placement and explicit title UAV aliases share original placement through release and pointer reuse; CI47719937415/47720077395 portable PASS, native running, replay FAIL at inspection.
+- b306332a/aff95f13: direct native copy paths, same-slot overlapping copies via scratch, native texture readback row payload and source, exact combined WARP oracle. CI47720418893 portable PASS/native running/replay queued; latest [CI47720508947](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47720508947) queued at inspection.
+- Remaining: late DirectStorage write ownership/capture, native writable original admission and CBV alignment, CPU access and noncoherent ordinary copy handoff, indirect/RT consumer completion, full installation and title replay. Full title transaction remains disabled; no FPS claim; strict performance gate not passed. Do not promote.
