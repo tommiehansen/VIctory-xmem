@@ -71,3 +71,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT combined u16 and singleton qualification inputs](2026-12-07/HWRT-ISSUE-658-71a2c115.md) — byte-identical blob `71a2c11526c02179cc4c1d4454bde9dc89811d26`.
 
 - [HWRT combined qualification and independent singleton results](2026-12-07/HWRT-ISSUE-658-23794cb7.md) — byte-identical blob `23794cb712f4acfb7d5d030dfd07b80ccfad57ed`.
+
+- [HWRT regression closure and paired-block analysis](2026-12-07/HWRT-ISSUE-658-c2da2ff2.md) — byte-identical blob `c2da2ff274e3715f6b55ea29da1072e85743ab0a`.
