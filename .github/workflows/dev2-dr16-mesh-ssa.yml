@@ -16,3 +16,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-shader --lib mesh_metadata -- --nocapture
       - run: cargo test --locked -p victory-shader --lib edge_flagged_triangles_draw_as_unflagged_ones -- --nocapture --test-threads=1
+      - name: Strict paired mesh output and export
+        shell: bash
+        env:
+          VICTORY_MESH_SSA_EXPORT: ${{ github.workspace }}/allocation
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib dr16_mesh_allocation_paired_exact -- --nocapture --test-threads=1 | tee allocation.log
+          test "$(grep -c DR16_MESH_SSA_EXACT allocation.log)" = 2
+          test "$(find allocation -name '*.dxil' | wc -l)" = 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-allocation-dxil
+          path: |
+            allocation
+            allocation.log
