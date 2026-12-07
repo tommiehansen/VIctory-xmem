@@ -1,0 +1,49 @@
+name: Dev2 DR49 chunk prefix qualification
+on:
+  push:
+    branches: ['dev2/dr49-clamp-chunk-prefix-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr49_chunk_prefix_oracle -- --nocapture --test-threads=1 | tee oracle.log
+          grep 'DR49_CHUNK_PREFIX_ORACLE_EXACT words=1064960' oracle.log
+          cargo test --locked -p victory-gpu --release --lib dr40_deferred_prefix_budget -- --ignored --nocapture --test-threads=1 | tee exact.log
+          grep 'DR49_CHUNK_BUDGET_EXACT words=3312' exact.log
+          grep 'DR49_CHUNK_TAIL_EXACT words=5865' exact.log
+          cargo test --locked -p victory-gpu --release --lib dr49_chunk_prefix_timing -- --ignored --nocapture --test-threads=1 | tee timing.log
+          grep 'DR38_CLAMP_EXACT words=354456' timing.log
+          test "$(grep -c 'DR38_CLAMP_GATE ' timing.log)" -eq 16
+          cargo test --locked -p victory-gpu --release --lib dr49_chunk_prefix_tail_timing -- --ignored --nocapture --test-threads=1 | tee tail.log
+          grep 'DR38_CLAMP_EXACT words=324408' tail.log
+          test "$(grep -c 'DR38_CLAMP_GATE ' tail.log)" -eq 16
+          cargo test --locked -p victory-gpu --release --lib dr49_state_chunk_exact -- --ignored --nocapture --test-threads=1 | tee state.log
+          grep 'DR49_STATE_CHUNK_EXACT' state.log
+          grep 'DR34_STATE_EXACT pixels=276480' state.log
+          test "$(grep -c 'DR34_STATE_GATE ' state.log)" -eq 5
+          cargo test --locked -p victory-gpu --release --lib dr45_sparse_run_preflight_exact -- --nocapture --test-threads=1 | tee sparse.log
+          grep 'DR45_SPARSE_RUN_EXACT cases=1750' sparse.log
+          cargo check --locked -p victory-gpu --features diagnostics
+          test "$(grep -c 'DR38_CLAMP_GATE .*strict=PASS' timing.log)" -eq 16
+          test "$(grep -c 'DR38_CLAMP_GATE .*strict=PASS' tail.log)" -eq 16
+          test "$(grep -c 'DR34_STATE_GATE .*strict=PASS' state.log)" -eq 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr49-chunk
+          path: |
+            oracle.log
+            exact.log
+            timing.log
+            tail.log
+            state.log
+            sparse.log

@@ -751,6 +751,27 @@ fn aggregate_refusals_clamp()->Option<&'static Clamp>{
     CLAMP.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_aggregate_refusals_source()).ok())).as_ref()
 }
 
+fn batch_chunk_prefix_source()->String {
+    format!("#define CHUNK_PREFIX 1\n{}",batch::SOURCE)
+}
+
+#[cfg(test)]
+thread_local!{
+    pub(crate) static DR49_CHUNK_PREFIX:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+    pub(crate) static DR49_CHUNK_HITS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
+
+fn chunk_prefix_clamp()->Option<&'static Clamp>{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    #[cfg(test)]
+    let on=DR49_CHUNK_PREFIX.get();
+    #[cfg(not(test))]
+    let on:Option<bool>=None;
+    if !on.unwrap_or_else(||*ON.get_or_init(||std::env::var_os("VICTORY_CLAMP_CHUNK_PREFIX").is_some_and(|v|v=="1"))){return None;}
+    static CLAMP:std::sync::OnceLock<Option<Clamp>>=std::sync::OnceLock::new();
+    CLAMP.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_chunk_prefix_source()).ok())).as_ref()
+}
+
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
@@ -845,7 +866,11 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
-    let c=if let Some(aggregate)=aggregate_refusals_clamp(){
+    let c=if let Some(chunk)=chunk_prefix_clamp(){
+        #[cfg(test)]
+        DR49_CHUNK_HITS.set(DR49_CHUNK_HITS.get()+1);
+        chunk
+    }else if let Some(aggregate)=aggregate_refusals_clamp(){
         #[cfg(test)]
         DR48_AGGREGATE_HITS.set(DR48_AGGREGATE_HITS.get()+1);
         aggregate
@@ -4007,6 +4032,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let fixed=make_from(&warp.device,&batch_fixed_skip_empty_source()).unwrap();
         let single=make_from(&warp.device,&batch_single_source()).unwrap();
         let aggregate=make_from(&warp.device,&batch_aggregate_refusals_source()).unwrap();
+        let chunk=make_from(&warp.device,&batch_chunk_prefix_source()).unwrap();
         let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
         let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
         let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
@@ -4048,6 +4074,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     assert_eq!(x,z,"fixed empty groups seed={seed} count={count} expensive={expensive}");
                     assert_eq!(x,run(&single),"single source seed={seed} count={count} expensive={expensive}");
                     assert_eq!(x,run(&aggregate),"aggregate refusal seed={seed} count={count} expensive={expensive}");
+                    assert_eq!(x,run(&chunk),"chunk prefix seed={seed} count={count} expensive={expensive}");
                     exact+=x.len();
                 }
             }
@@ -4056,6 +4083,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         println!("DR42_FIXED_BUDGET_EXACT words={exact}");
         println!("DR46_SINGLE_BUDGET_EXACT words={exact}");
         println!("DR48_AGGREGATE_BUDGET_EXACT words={exact}");
+        println!("DR49_CHUNK_BUDGET_EXACT words={exact}");
         // Independent mixed groups with a one-job tail. The low costs keep
         // group ordering irrelevant, while the last job covers all kinds.
         let mut tail_words=0usize;
@@ -4088,17 +4116,31 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                 let expected=run(&a);
                 assert_eq!(expected,run(&single),"singleton tail count={count} kind={tail_kind}");
                 assert_eq!(expected,run(&aggregate),"aggregate tail count={count} kind={tail_kind}");
+                assert_eq!(expected,run(&chunk),"chunk tail count={count} kind={tail_kind}");
                 tail_words+=expected.len();
             }
         }
         println!("DR47_SINGLETON_TAIL_EXACT words={tail_words}");
         println!("DR48_AGGREGATE_TAIL_EXACT words={tail_words}");
+        println!("DR49_CHUNK_TAIL_EXACT words={tail_words}");
     }
 
     #[test]
     #[ignore = "fixed dispatch: eliminate all empty trailing groups before barriers"]
     fn dr41_fixed_skip_empty_clamp(){
         dr39_clamp_pair(&batch_fixed_skip_empty_source(),false);
+    }
+
+    #[test]
+    #[ignore = "parallel chunk prefix actual GPU and total timing"]
+    fn dr49_chunk_prefix_timing(){
+        dr39_clamp_pair(&batch_chunk_prefix_source(),true);
+    }
+
+    #[test]
+    #[ignore = "parallel chunk prefix singleton and tail timing"]
+    fn dr49_chunk_prefix_tail_timing(){
+        dr47_clamp_pair_counts(&batch_chunk_prefix_source(),true,&[1,65,129,193]);
     }
 
     #[test]

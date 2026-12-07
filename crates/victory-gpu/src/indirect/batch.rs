@@ -47,6 +47,11 @@ static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
+#if CHUNK_PREFIX && PREFIX
+groupshared uint chunk_total[8];
+groupshared uint chunk_biggest[8];
+groupshared uint chunk_before[8];
+#endif
 #if PREFIX
 groupshared uint group_start;
 #if DEFER_PREFIX
@@ -224,10 +229,37 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
     }
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
+#if CHUNK_PREFIX && PREFIX
+    // Eight independent eight-job prefixes. Saturating addition is
+    // associative for nonnegative costs. Every sum is bounded by BUDGET+1,
+    // and a single raw cost is <= 2^26 * 31, so no uint overflow.
+    if (gi < 8u) {
+        uint total = 0u;
+        uint biggest = 0u;
+        uint begin = gi * 8u;
+        [unroll] for (uint j = 0u; j < 8u; ++j) {
+            uint at = begin + j;
+            uint c = costs[at];
+            total = min(BUDGET + 1u, total + c);
+            biggest = max(biggest, c);
+            fits[at] = total;
+        }
+        chunk_total[gi] = total;
+        chunk_biggest[gi] = biggest;
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (gi == 0 && n > 0) {
 #if PREFIX
         uint total = 0;
         uint biggest = 0;
+#if CHUNK_PREFIX
+        [unroll] for (uint j = 0u; j < 8u; ++j) {
+            chunk_before[j] = total;
+            total = min(BUDGET + 1u, total + chunk_total[j]);
+            biggest = max(biggest, chunk_biggest[j]);
+        }
+#else
         for (uint j = 0; j < n; j++) {
             uint c = costs[j];
             biggest = max(biggest, c);
@@ -236,6 +268,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
             fits[j] = total;
 #endif
         }
+#endif
         uint before = 0;
         if (total > 0) {
             budget.InterlockedOr(0, 0, before);
@@ -341,7 +374,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         refused = cost > 0 && fits[gi] > BUDGET - group_start;
     if (refused) {
 #else
+#if CHUNK_PREFIX
+    if (cost > 0 && min(BUDGET + 1u, chunk_before[gi / 8u] + fits[gi]) > BUDGET - group_start) {
+#else
     if (cost > 0 && fits[gi] > BUDGET - group_start) {
+#endif
 #endif
 #if !AGGREGATE_REFUSALS
         uint told;
@@ -888,4 +925,36 @@ fn dr45_sparse_run_preflight_exact() {
         }
     }
     println!("DR45_SPARSE_RUN_EXACT cases={cases}");
+}
+
+#[cfg(test)]
+#[test]
+fn dr49_chunk_prefix_oracle(){
+    const LIMIT:u32=(1<<27)+1;
+    let sat=|a:u32,b:u32|a.saturating_add(b).min(LIMIT);
+    let mut seed=0x5eeda123u32;
+    let mut exact=0usize;
+    for count in 0..=64usize{
+        for _ in 0..256{
+            let mut costs=[0u32;64];
+            for c in &mut costs[..count]{
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *c=match seed%6{0=>0,1=>1,2=>LIMIT-1,3=>LIMIT,4=>(1<<26)*31,_=>seed&((1<<26)-1)};
+            }
+            let mut expected=0;
+            let mut before=0;
+            for part in costs.chunks_exact(8){
+                let mut local=0;
+                for &c in part{
+                    local=sat(local,c);
+                    expected=sat(expected,c);
+                    assert_eq!(sat(before,local),expected);
+                    exact+=1;
+                }
+                before=sat(before,local);
+            }
+            assert_eq!(before,expected);
+        }
+    }
+    println!("DR49_CHUNK_PREFIX_ORACLE_EXACT words={exact}");
 }
