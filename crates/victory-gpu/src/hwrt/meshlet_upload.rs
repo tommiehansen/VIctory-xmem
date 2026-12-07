@@ -100,7 +100,6 @@ pub(super) struct MeshletUploads {
 pub(super) struct MeshletUpload {
     buffer: Option<ID3D12Resource>,
     gpu_va: u64,
-    charge: u64,
     block: Option<Arc<MeshletBlock>>,
 }
 
@@ -115,16 +114,18 @@ impl MeshletUpload {
     pub(super) fn gpu_va(&self) -> u64 { self.gpu_va }
 
     fn packed(block:Arc<MeshletBlock>,gpu_va:u64)->Self {
-        Self {buffer:None,gpu_va,charge:block.charge,block:Some(block)}
+        Self {buffer:None,gpu_va,block:Some(block)}
     }
 
-    pub(super) fn cache_charge(&self)->(Option<u64>,u64) {
-        (self.block.as_ref().map(|b|b.id),self.charge)
+    #[inline(always)]
+    pub(super) fn cache_charge(&self, len: usize)->(Option<u64>,u64) {
+        if let Some(block)=&self.block { (Some(block.id),block.charge) }
+        else { (None,dedicated_charge(len)) }
     }
 
     #[cfg(test)]
-    pub(super) fn allocation(&self)->(u64,u64) {
-        (self.block.as_ref().map_or(self.gpu_va,|b|b.gpu_va),self.charge)
+    pub(super) fn allocation(&self, len: usize)->(u64,u64) {
+        (self.block.as_ref().map_or(self.gpu_va,|b|b.gpu_va),self.cache_charge(len).1)
     }
 }
 
@@ -147,7 +148,12 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
         buffer.Unmap(0, Some(&written));
         buffer.GetGPUVirtualAddress()
     };
-    Ok(MeshletUpload { buffer:Some(buffer), gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
+    Ok(MeshletUpload { buffer:Some(buffer), gpu_va, block:None })
+}
+
+#[inline(always)]
+fn dedicated_charge(len: usize) -> u64 {
+    (len as u64).max(256).next_multiple_of(BLOCK)
 }
 
 #[inline(always)]
@@ -242,7 +248,7 @@ mod tests {
             if packed {
                 let entry = upload(&h.device, bytes, &uploads, (small_started, false)).unwrap();
                 small_started |= is_small(bytes.len());
-                entries.push((entry.buffer().clone(), entry.gpu_va(), entry.allocation().1, Some(entry)));
+                entries.push((entry.buffer().clone(), entry.gpu_va(), entry.allocation(bytes.len()).1, Some(entry)));
             } else {
                 let (buffer, va, charge) = original(&h.device, bytes);
                 entries.push((buffer, va, charge, None));
@@ -285,6 +291,15 @@ mod tests {
     }
 
     #[test]
+    fn compact_upload_charge_matches_aligned_width() {
+        for len in 0..=3 * BLOCK as usize + 257 {
+            let width=(len as u64).max(256).next_multiple_of(256);
+            assert_eq!(dedicated_charge(len),width.next_multiple_of(BLOCK));
+        }
+        assert_eq!(std::mem::size_of::<MeshletUpload>(),24);
+    }
+
+    #[test]
     #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_startup_warp_exact() {
         let h = host().expect("software D3D12 host");
@@ -292,7 +307,7 @@ mod tests {
         let cold_a = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, (false, false)).unwrap();
         let cold_b = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, (false, false)).unwrap();
         assert!(cold_a.block.is_none() && cold_b.block.is_none());
-        assert_eq!(cold_a.cache_charge().1 + cold_b.cache_charge().1, 2 * BLOCK);
+        assert_eq!(cold_a.cache_charge(BLOCK as usize).1 + cold_b.cache_charge(BLOCK as usize).1, 2 * BLOCK);
         assert!(uploads.medium.lock().unwrap().is_none());
         let oversized = upload(&h.device, &vec![0u8; 2 * MEDIUM_MAX as usize], &uploads, (false, true)).unwrap();
         assert!(oversized.block.is_none());
@@ -301,7 +316,7 @@ mod tests {
         let medium_a = upload(&h.device, &vec![1u8; BLOCK as usize], &uploads, (false, true)).unwrap();
         let medium_b = upload(&h.device, &vec![2u8; BLOCK as usize], &uploads, (false, true)).unwrap();
         assert!(Arc::ptr_eq(medium_a.block.as_ref().unwrap(), medium_b.block.as_ref().unwrap()));
-        assert_eq!(medium_a.cache_charge().1, MEDIUM_BLOCK);
+        assert_eq!(medium_a.cache_charge(BLOCK as usize).1, MEDIUM_BLOCK);
         assert_eq!(medium_b.gpu_va()-medium_a.gpu_va(), BLOCK);
         let first = upload(&h.device, &[1; 768], &uploads, (false, false)).unwrap();
         assert!(first.block.is_none());
@@ -391,7 +406,7 @@ mod tests {
                     cache.upload_admission()
                 };
                 let e=upload(&h.device,bytes,&self.uploads,admission).unwrap();
-                let (group,charge)=e.cache_charge();
+                let (group,charge)=e.cache_charge(bytes.len());
                 list.keep(e.buffer());
                 let ret=(e.buffer().clone(),e.gpu_va());
                 {
