@@ -50,6 +50,8 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod semantic_replication;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod jobs;
