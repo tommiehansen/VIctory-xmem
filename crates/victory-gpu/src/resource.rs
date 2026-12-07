@@ -684,6 +684,9 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    #[cfg(test)]
+    pub(crate) fn pr_test_rgba_footprint(height:u32)->Self {Self{offset:0,format:28,width:64,height,depth:1,row_pitch:256}}
+
     /// Describe a linear source footprint for a copy into an existing
     /// private 2D color target. For block formats require complete blocks;
     /// edge, typeless, depth and planar cases keep the original snapshot.

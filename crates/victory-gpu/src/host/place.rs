@@ -359,12 +359,23 @@ impl HostList {
         guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
         private_target:bool, dst:[u32;3], source_box:Option<[u32;6]>,
     ) -> Option<(ID3D12Resource, u64)> {
-        if !self.direct_texture_source_enabled() { return None; }
-        let host = host()?;
+        self.direct_texture_source_resolved(src,len,target,sub,guest,target_span,private_target,dst,source_box,
+            self.direct_texture_source_enabled(), || crate::um::placeable(src,len),
+            || crate::shadow::find(src,len).filter(|s|s.in_place()))
+    }
+
+    fn direct_texture_source_resolved(
+        &self, src:u64,len:u64,target:&ID3D12Resource,sub:u32,
+        guest:&crate::resource::PlacedFootprint,target_span:(u64,u64),private_target:bool,
+        dst:[u32;3],source_box:Option<[u32;6]>,enabled:bool,
+        placeable:impl FnOnce()->bool,resolve:impl FnOnce()->Option<std::sync::Arc<Shadow>>,
+    )->Option<(ID3D12Resource,u64)> {
+        if !enabled {return None;}
+        let host=host()?;
         let desc = unsafe { target.GetDesc() };
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
             || !direct_texture_plane0_subresource(desc.MipLevels, desc.DepthOrArraySize, sub)
-            || !crate::um::placeable(src, len) || self.deferred().cpu_landing()
+            || !placeable() || self.deferred().cpu_landing()
         { return None; }
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut rows = 0;
@@ -382,7 +393,7 @@ impl HostList {
         if !guest.exact_host_copy(&footprint.Footprint)
             || !direct_pitched_source_span(row, rows, footprint.Footprint.RowPitch, len, total)
         { return None; }
-        let from = crate::shadow::find(src, len).filter(|s| s.in_place())?;
+        let from = resolve()?;
         let offset = from.offset(src);
         if !direct_source_span(src, len, offset, from.width(), target_span) { return None; }
         // Keep the exact resource and opened heap until the list retires.
@@ -405,7 +416,18 @@ impl HostList {
         guest:&crate::resource::PlacedFootprint,
         source_box:Option<[u32;6]>, private_source_span:impl FnOnce()->Option<(u64,u64)>,
     )->bool{
-        if !direct_readback_enabled(){return false;}
+        self.texture_to_placed_resolved(dst,len,texture,sub,guest,source_box,private_source_span,
+            direct_readback_enabled(), || crate::um::placeable(dst as u64,len),
+            || crate::shadow::find(dst as u64,len).filter(|s|s.in_place()))
+    }
+
+    fn texture_to_placed_resolved(
+        &self,dst:usize,len:u64,texture:&ID3D12Resource,sub:u32,
+        guest:&crate::resource::PlacedFootprint,source_box:Option<[u32;6]>,
+        private_source_span:impl FnOnce()->Option<(u64,u64)>,enabled:bool,
+        placeable:impl FnOnce()->bool,resolve:impl FnOnce()->Option<std::sync::Arc<Shadow>>,
+    )->bool {
+        if !enabled {return false;}
         // Older CPU landings in this list could otherwise overwrite
         // the GPU copy. Refuse all of them, including unknown aliases.
         if self.deferred().cpu_landing(){return false;}
@@ -433,8 +455,8 @@ impl HostList {
         // No row repacking, partially written footprint or padded span.
         if !guest.exact_host_copy(&footprint.Footprint)
             ||!direct_readback_span(row,rows,footprint.Footprint.RowPitch,len,total)
-            ||!crate::um::placeable(dst as u64,len){return false;}
-        let Some(to)=crate::shadow::find(dst as u64,len).filter(|s|s.in_place()) else{return false;};
+            ||!placeable(){return false;}
+        let Some(to)=resolve() else{return false;};
         let offset=to.offset(dst as u64);
         if !offset.is_multiple_of(512)||offset.checked_add(len).is_none_or(|end|end>to.width()){
             return false;
@@ -571,4 +593,113 @@ mod tests {
         );
         drop((card, pc));
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual placed D3D12 source and readback region execution"]
+fn pr_direct_texture_placed_execution() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT,DXGI_SAMPLE_DESC};
+    let host=host().expect("host");
+    const SIZE:u64=65536;
+    const SOURCE:u64=0x2000000000;
+    const DEST:u64=SOURCE+SIZE;
+    const TEXTURE:u64=DEST+SIZE;
+    let placed=|at:u64| {
+        let mut heap:Option<ID3D12Heap>=None;
+        unsafe {host.device.CreateHeap(&D3D12_HEAP_DESC {
+            SizeInBytes:SIZE,Properties:D3D12_HEAP_PROPERTIES {
+                Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()
+            },Alignment:0,Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+        },&mut heap).unwrap();}
+        let heap=heap.unwrap();
+        let desc=D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:SIZE,Height:1,DepthOrArraySize:1,
+            MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreatePlacedResource(&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,None,&mut buffer).unwrap();}
+        let buffer=buffer.unwrap();
+        let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+        Shadow::test_placed_copy_target(crate::inplace::Placed{buffer,heap,gpu,bias:0},at,SIZE)
+    };
+    let queue:ID3D12CommandQueue=unsafe{host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC{
+        Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()})}.unwrap();
+    let fence:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap();
+    let event=unsafe{CreateEventW(None,false,false,None)}.unwrap();
+    let mut tick=0u64;
+    let mut submit=|list:&HostList| {
+        tick+=1;
+        unsafe{
+            list.list.Close().unwrap();
+            let command:ID3D12CommandList=list.list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(command)]);
+            queue.Signal(&fence,tick).unwrap();
+            fence.SetEventOnCompletion(tick,event).unwrap();
+            assert_eq!(WaitForSingleObject(event,INFINITE).0,0);
+        }
+    };
+    for region in [false,true] {
+        let height=if region {32}else{64};
+        let len=height as u64*256;
+        let x=if region {64}else{0};
+        let texture_width=if region {128}else{64};
+        let source=placed(SOURCE);
+        let dest=placed(DEST);
+        let (upload,ptr)=host.upload_buffer(len).unwrap();
+        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(37)^(i>>6)) as u8).collect();
+        unsafe{std::ptr::copy_nonoverlapping(pattern.as_ptr(),ptr,pattern.len());}
+        let seed=host.new_list().unwrap();
+        unsafe{seed.list.CopyBufferRegion(&source.buffer,512,&upload,0,len);}
+        submit(&seed);
+        let mut texture:Option<ID3D12Resource>=None;
+        unsafe{host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{
+            Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()
+        },D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:texture_width,Height:64,
+            DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT(28),
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+        },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();}
+        let texture=texture.unwrap();
+        let guest=crate::resource::PlacedFootprint::pr_test_rgba_footprint(height);
+        let list=host.new_list().unwrap();
+        assert!(list.direct_texture_source_resolved(SOURCE+512,len,&texture,0,&guest,
+            (SOURCE,SIZE),true,[x,0,0],None,true,||true,||Some(source.clone())).is_none());
+        let (buffer,offset)=list.direct_texture_source_resolved(SOURCE+512,len,&texture,0,&guest,
+            (TEXTURE,SIZE),true,[x,0,0],None,true,||true,||Some(source.clone())).unwrap();
+        assert_eq!(offset,512);
+        let from=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(&buffer)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                Offset:offset,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT(28),Width:64,Height:height,Depth:1,RowPitch:256}
+            }}
+        };
+        let to=D3D12_TEXTURE_COPY_LOCATION{
+            pResource:unsafe{std::mem::transmute_copy(&texture)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+        };
+        unsafe{list.list.CopyTextureRegion(&to,x,0,0,&from,None);}
+        list.finish_direct_texture_source(len);
+        unsafe{list.list.ResourceBarrier(&[transition(&texture,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);}
+        let box_=region.then_some([x,0,0,x+64,height,1]);
+        assert!(!list.texture_to_placed_resolved(DEST as usize+1,len,&texture,0,&guest,box_,
+            ||Some((TEXTURE,SIZE)),true,||true,||Some(dest.clone())));
+        assert!(list.texture_to_placed_resolved(DEST as usize+1024,len,&texture,0,&guest,box_,
+            ||Some((TEXTURE,SIZE)),true,||true,||Some(dest.clone())));
+        submit(&list);
+        let rb=host.read_back_buffer(len).unwrap();
+        let consumer=host.new_list().unwrap();
+        unsafe{consumer.list.CopyBufferRegion(&rb,0,&dest.buffer,1024,len);}
+        submit(&consumer);
+        let mut data=std::ptr::null_mut();
+        unsafe{
+            rb.Map(0,None,Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),len as usize),pattern);
+            rb.Unmap(0,None);
+        }
+        println!("PR_DIRECT_TEXTURE_EXACT region={region} bytes={len} source_offset=512 destination_offset=1024");
+    }
+    unsafe{windows::Win32::Foundation::CloseHandle(event).unwrap();}
 }

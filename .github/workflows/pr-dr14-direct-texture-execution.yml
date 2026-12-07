@@ -1,0 +1,19 @@
+name: PR actual placed texture source and readback
+on:
+  push:
+    branches: ['prc/dr14-direct-texture-execution-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_direct_texture_placed_execution -- --ignored --nocapture --test-threads=1 | tee direct.log
+          test "$(grep -c 'PR_DIRECT_TEXTURE_EXACT region=' direct.log)" = 2
