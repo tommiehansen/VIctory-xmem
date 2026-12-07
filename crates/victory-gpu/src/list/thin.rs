@@ -873,13 +873,16 @@ fn try_indirect_run(list: This, w: &[u64], rest: &[u64], limit: usize) -> Option
     if w.len() != 6 || w[1] != 1 || w[4] != 0 || w[5] != 0 || rest.len() < 7 * 7 || limit < 8 {
         return None;
     }
+    // Infer only a possible stride from the next stream word. Reject short
+    // and incompatible runs before touching the signature or resource.
+    let guessed = u32::try_from(rest[4].checked_sub(w[3])?).ok()?;
+    let count = indirect_run_count(w, rest, guessed, limit);
+    if count == 0 { return None; }
     let (stride, args) = crate::signature::layout(w[0] as This)?;
     let [[kind, ..]] = args else { return None };
-    if !matches!((*kind, stride), (0, 16) | (1, 20)) {
+    if stride != guessed || !matches!((*kind, stride), (0, 16) | (1, 20)) {
         return None;
     }
-    let count = indirect_run_count(w, rest, stride, limit);
-    if count == 0 { return None; }
     let (address, size) = crate::resource::buffer_bytes(w[2] as This)?;
     if w[3].checked_add(u64::from(count * stride))? > size {
         return None;

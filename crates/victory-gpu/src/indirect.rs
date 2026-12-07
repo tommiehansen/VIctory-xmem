@@ -3471,11 +3471,11 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(32*3*2);
         unsafe{for i in 0..96u16{indices_ptr.cast::<u16>().add(i as usize).write(i);}}
         let pass=make_from(&warp.device,batch::SOURCE).expect("existing clamp");
-        let (stamp_back,stamp_ptr,_)=warp.shared_buffer(16);
+        let (stamp_back,stamp_ptr,_)=warp.shared_buffer(32);
         let stamps:ID3D12QueryHeap=unsafe{
             let mut out=None;
             warp.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{
-                Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+                Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:4,NodeMask:0,
             },&mut out).unwrap();
             out.unwrap()
         };
@@ -3484,7 +3484,8 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         for kind in [0u32,1]{
             let stride=batch::words(kind).unwrap()*4;
             let single=warp.signature(kind,stride);
-            let multi=warp.signature(kind,stride);
+            // Same cached signature in both singleton and native execution.
+            let multi=&single;
             for count in [8u32,16,24,32]{
                 unsafe{
                     std::ptr::write_bytes(src_ptr,0,4096);
@@ -3494,13 +3495,15 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         std::ptr::copy_nonoverlapping(words.as_ptr(),at,(stride/4) as usize);
                     }
                 }
-                let mut run=|candidate:bool,warp:&mut WarpHarness|{
+                let mut run=|arm:usize,warp:&mut WarpHarness|{
                     let started=std::time::Instant::now();
                     unsafe{std::ptr::write_bytes(budget_ptr,0,256);}
+                    unsafe { warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0); }
                     batch::record(&pass,&warp.list,(&scratch,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                    unsafe { warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1); }
                     let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
                     assert_eq!(table.place(7,0,kind),Some(0));
-                    let at=if candidate{table.place_run(7,64,kind,stride,count).unwrap()}else{
+                    let at=if arm!=0{table.place_run(7,64,kind,stride,count).unwrap()}else{
                         for i in 0..count{assert_eq!(table.place(7,64+u64::from(i*stride),kind),Some(u64::from((i+1)*batch::SLOT)));}
                         u64::from(batch::SLOT)
                     };
@@ -3514,12 +3517,13 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         warp.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         warp.list.IASetVertexBuffers(0,Some(&[D3D12_VERTEX_BUFFER_VIEW{BufferLocation:vertex_gpu,SizeInBytes:96*12,StrideInBytes:12}]));
                         if kind==1{warp.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW{BufferLocation:indices_gpu,SizeInBytes:192,Format:DXGI_FORMAT_R16_UINT}));}
-                        warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
-                        if candidate{batch::execute_run(&warp.list,&multi,&scratch,at,count);}else{
-                            for i in 0..count{warp.list.ExecuteIndirect(&single,1,&scratch,at+u64::from(i*batch::SLOT),None,0);}
+                        warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,2);
+                        if arm==2 {batch::execute_run(&warp.list,multi,&scratch,at,count);} else {
+                            let pitch=if arm==0 {batch::SLOT} else {stride};
+                            for i in 0..count {warp.list.ExecuteIndirect(&single,1,&scratch,at+u64::from(i*pitch),None,0);}
                         }
-                        warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
-                        warp.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
+                        warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,3);
+                        warp.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,4,&stamp_back,0);
                         warp.list.ResourceBarrier(&[transition(&target,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE),
                             transition(&scratch,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COMMON)]);
                         let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&back),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -3533,28 +3537,45 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     let record=started.elapsed().as_secs_f64()*1e6;
                     warp.submit_and_wait();
                     let total=started.elapsed().as_secs_f64()*1e6;
-                    let gpu=unsafe{(stamp_ptr.cast::<u64>().add(1).read_volatile()-stamp_ptr.cast::<u64>().read_volatile()) as f64*1e6/frequency};
+                    let stamp=|i:usize| unsafe{stamp_ptr.cast::<u64>().add(i).read_volatile()};
+                    let clamp=(stamp(1)-stamp(0)) as f64*1e6/frequency;
+                    let gpu=(stamp(3)-stamp(2)) as f64*1e6/frequency;
                     let image=unsafe{std::slice::from_raw_parts(back_ptr,64*64*4).to_vec()};
                     let spent=unsafe{budget_ptr.cast::<u32>().read_volatile()};
                     assert_eq!(spent,count*3);
                     for i in 0..count as usize{
                         let at=((i/8*8+1)*64+i%8*8+1)*4;
-                        assert_eq!(&image[at..at+4],&[(i+1) as u8,0,0,255],"actual draw {i} kind={kind} candidate={candidate} count={count}");
+                        assert_eq!(&image[at..at+4],&[(i+1) as u8,0,0,255],"actual draw {i} kind={kind} arm={arm} count={count}");
                     }
                     pixels+=4096;
-                    (image,total,gpu,record)
+                    (image,total,gpu,record,clamp)
                 };
-                for _ in 0..3{assert_eq!(run(false,&mut warp).0,run(true,&mut warp).0);}
-                let mut total=Vec::new();let mut gpu=Vec::new();
-                for pair in 0..24{
-                    let(a,b)=if pair%2==0{(run(false,&mut warp),run(true,&mut warp))}else{let b=run(true,&mut warp);(run(false,&mut warp),b)};
-                    assert_eq!(a.0,b.0,"full target");
-                    total.push((b.1/a.1-1.0)*100.0);gpu.push(b.2-a.2);
-                    println!("DR33_DRAW_PAIR kind={kind} count={count} pair={pair} total_us={:.3},{:.3} gpu_us={:.3},{:.3} record_us={:.3},{:.3}",a.1,b.1,a.2,b.2,a.3,b.3);
+                // 0 = padded singletons, 1 = packed singletons, 2 = packed multi.
+                // All six orders, matched source, PSO, signature, clamp and output.
+                let orders=[[0usize,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+                for _ in 0..3 {
+                    let a=run(0,&mut warp);let b=run(1,&mut warp);let c=run(2,&mut warp);
+                    assert_eq!(a.0,b.0);assert_eq!(a.0,c.0);
                 }
-                total.sort_by(f64::total_cmp);gpu.sort_by(f64::total_cmp);
-                let t=(total[11]+total[12])*0.5;let g=(gpu[11]+gpu[12])*0.5;
+                let mut total=Vec::new();let mut gpu=Vec::new();
+                let mut layout_clamp=Vec::new();let mut layout_draw=Vec::new();
+                let mut execute_clamp=Vec::new();let mut execute_draw=Vec::new();
+                for pair in 0..24{
+                    let mut rows=[None,None,None];
+                    for arm in orders[pair%6] { rows[arm]=Some(run(arm,&mut warp)); }
+                    let [Some(a),Some(p),Some(b)]=rows else {unreachable!()};
+                    assert_eq!(a.0,p.0,"packed singleton full target");
+                    assert_eq!(a.0,b.0,"native full target");
+                    total.push((b.1/a.1-1.0)*100.0);gpu.push(b.2-a.2);
+                    layout_clamp.push(p.4-a.4);layout_draw.push(p.2-a.2);
+                    execute_clamp.push(b.4-p.4);execute_draw.push(b.2-p.2);
+                    println!("DR33_DRAW_PAIR kind={kind} count={count} pair={pair} total_us={:.3},{:.3} gpu_us={:.3},{:.3} record_us={:.3},{:.3}",a.1,b.1,a.2,b.2,a.3,b.3);
+                    println!("DR36_DRAW_PHASE kind={kind} count={count} pair={pair} clamp_us={:.3},{:.3},{:.3} draw_us={:.3},{:.3},{:.3} total_us={:.3},{:.3},{:.3}",a.4,p.4,b.4,a.2,p.2,b.2,a.1,p.1,b.1);
+                }
+                let median=|v:&mut Vec<f64>|{v.sort_by(f64::total_cmp);(v[11]+v[12])*0.5};
+                let t=median(&mut total);let g=median(&mut gpu);
                 println!("DR33_DRAW_GATE kind={kind} count={count} calls={count}->1 total_pct={t:.6} gpu_delta_us={g:.3} strict={}",if t<=0.0&&g<=0.0{"PASS"}else{"FAIL"});
+                println!("DR36_DRAW_CAUSE kind={kind} count={count} layout_clamp_us={:.3} layout_draw_us={:.3} execute_clamp_us={:.3} execute_draw_us={:.3}",median(&mut layout_clamp),median(&mut layout_draw),median(&mut execute_clamp),median(&mut execute_draw));
             }
         }
         println!("DR33_DRAW_EXACT pixels={pixels} cases=8");

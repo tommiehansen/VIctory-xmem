@@ -26,6 +26,8 @@ jobs:
           grep 'DR33_DRAW_EXACT' draw.log
           test "$(grep -c 'DR33_DRAW_PAIR ' draw.log)" -eq 192
           test "$(grep -c 'DR33_DRAW_GATE ' draw.log)" -eq 8
+          test "$(grep -c 'DR36_DRAW_PHASE ' draw.log)" -eq 192
+          test "$(grep -c 'DR36_DRAW_CAUSE ' draw.log)" -eq 8
           cargo test --locked -p victory-gpu --release --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
           cargo check --locked -p victory-gpu --features diagnostics
       - uses: actions/upload-artifact@v4
