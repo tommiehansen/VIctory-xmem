@@ -856,7 +856,7 @@ mod tests {
             assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
         }
         assert!(unsafe {std::slice::from_raw_parts(data.add(40),88)}.iter().all(|v|*v==0xa5));
-        if enabled {crate::host::dr52_wait_query_retirement(buffer);}
+        if crate::query::guest::enabled() {crate::host::dr52_wait_query_retirement(buffer);}
         for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
         println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence and safety-lag retirement exact");
     }
