@@ -190,16 +190,41 @@ class TestAssessment(unittest.TestCase):
 			with self.assertRaises(ValueError):
 				load_block(path, "baseline")
 
+def aa_report(blocks):
+	# A/A uses the same executable, route and workload in every arm.
+	# Label processes by their fixed ABBA/BAAB positions only. Environmental
+	# variation is disclosed, never subtracted from the primary A/B gate.
+	lines = ["## Matched baseline A/A environmental control",
+	         "Eight isolated 1024-frame processes, identical production baseline.",
+	         "A/A direction is diagnostic only; it cannot waive an A/B failure.",
+	         "", "| Scenario | Metric | A | A-control | Delta | Direction |",
+	         "|---|---|---:|---:|---:|---|"]
+	for kind in SCENARIOS:
+		rows = [block[kind] for block in blocks]
+		for name in ("wall_ns", "p50", "p95", "prep_us", "announce_ns", "pack_us", "gpu_interval_us"):
+			b, c, status = assess(rows, name)
+			pct = f"{(c/b-1)*100:+.2f}%" if b else ("0.00%" if c == 0 else "N/A")
+			scale = 1000 if name in ("wall_ns", "p50", "p95", "announce_ns") else 1
+			lines.append(f"| {kind} | {name} (us) | {b/scale:.3f} | {c/scale:.3f} | {pct} | {status} |")
+	return "\n".join(lines)+"\n"
+
 def main():
 	p = argparse.ArgumentParser()
 	p.add_argument("--self-test", action="store_true")
 	p.add_argument("--logs", type=pathlib.Path, default=pathlib.Path("."))
 	p.add_argument("--output", type=pathlib.Path, default=pathlib.Path("dr15-replay-assessment.md"))
 	p.add_argument("--require-no-regression", action="store_true")
+	p.add_argument("--aa-control", action="store_true")
 	args = p.parse_args()
 	if args.self_test:
 		suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAssessment)
 		return 0 if unittest.TextTestRunner().run(suite).wasSuccessful() else 1
+	if args.aa_control:
+		blocks = [load_block(args.logs / f"dr15-control-{i}.log", "baseline") for i in range(len(ORDER))]
+		md = aa_report(blocks)
+		args.output.write_text(md, encoding="utf-8")
+		print(md)
+		return 0
 	blocks = [load_block(args.logs / f"dr15-replay-{i}.log", mode) for i, mode in enumerate(ORDER)]
 	md, decision = report(blocks)
 	args.output.write_text(md, encoding="utf-8")
