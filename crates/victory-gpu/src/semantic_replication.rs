@@ -328,6 +328,7 @@ thread_local! {
     pub(crate) static STATE_TEST_DEFERRED:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_ROOT_RESOLVES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_DEFERRED_FALLBACK:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+    pub(crate) static STATE_TEST_DIRECT_LAYOUT:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_CAPTURES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_VECTOR_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_DOUBLING_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -365,6 +366,42 @@ pub(crate) struct CanonicalBinding {
 }
 
 impl CanonicalBinding {
+    // The certificate is valid only for a complete bijection of four
+    // canonical words into distinct in-range root constant positions.
+    pub(crate) fn direct_layout(host:&victory_shader::emit::HostShader,len:usize)->Option<([usize;4],[u8;2])>{
+        use victory_shader::{RootType,emit::USER_ROOT_ADDRESS};
+        if host.user_data.len()!=4 || !host.root_srvs.is_empty() || !host.root_uavs.is_empty()
+            || !host.root_cbvs.is_empty() || !host.root_indexed_views.is_empty()
+            || !host.samplers.is_empty() || !host.static_samplers.is_empty(){return None;}
+        let mut indices=[usize::MAX;4];
+        let mut mask=0u32;
+        let mut order=[0u8;2];
+        let mut roots=0usize;
+        for u in &host.user_data{
+            let RootType::Other(kind)=u.root else{return None;};
+            if u.slot>1 || !(USER_ROOT_ADDRESS..=USER_ROOT_ADDRESS+1).contains(&kind){return None;}
+            let n=usize::from(u.slot)*2+(kind-USER_ROOT_ADDRESS) as usize;
+            let index=u.index as usize;
+            if mask&(1<<n)!=0 || index>=len || indices.contains(&index){return None;}
+            if mask&(3<<(usize::from(u.slot)*2))==0{
+                order[roots]=u.slot;
+                roots+=1;
+            }
+            indices[n]=index;
+            mask|=1<<n;
+        }
+        (mask==15 && roots==2).then_some((indices,order))
+    }
+
+    pub(crate) fn capture_resolved(&mut self,addresses:[u64;2]){
+        #[cfg(test)]
+        STATE_TEST_CAPTURES.set(STATE_TEST_CAPTURES.get()+1);
+        #[cfg(test)]
+        STATE_TEST_DIRECT_LAYOUT.set(STATE_TEST_DIRECT_LAYOUT.get()+1);
+        self.addresses=Some(addresses);
+        self.destination_id=None;
+    }
+
     pub(crate) fn capture(&mut self, host:&victory_shader::emit::HostShader, values:&[u32]) {
         #[cfg(test)]
         STATE_TEST_CAPTURES.set(STATE_TEST_CAPTURES.get()+1);

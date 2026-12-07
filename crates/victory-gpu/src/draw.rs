@@ -2209,6 +2209,22 @@ impl State {
                 // the same 64-bit address into its two submitted words.
                 // All other stages keep their original per-word binding.
                 let mut resolved_roots=[None;2];
+                // A certified four-word binding has no other consumers.
+                // Keep first-occurrence root resolution order for CPU/UM effects.
+                let direct_layout=if defer_guest {
+                    crate::semantic_replication::CanonicalBinding::direct_layout(&t.host,values.len())
+                }else{None};
+                if let Some((indices,order))=direct_layout {
+                    for slot in order {
+                        let writable=t.used.iter().any(|v|v.slot==slot
+                            && v.root==RootType::Descriptor && v.kind==ResourceType::Uav);
+                        let address=self.root_address(list,compute,slot,writable);
+                        resolved_roots[usize::from(slot)]=Some(address);
+                        let i=usize::from(slot)*2;
+                        values[indices[i]]=address as u32;
+                        values[indices[i+1]]=(address>>32) as u32;
+                    }
+                } else {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::USER_ROOT_ADDRESS;
@@ -2238,6 +2254,7 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                }
                 if let Some(fields) = stage.shader.material_fields
                     && t.host
                         .user_data
@@ -2262,14 +2279,22 @@ impl State {
                     self.user.extend_from_slice(values);
                 }
                 if CAPTURE && let Some(binding)=replication.as_deref_mut(){
-                    binding.capture(&t.host,values);
+                    if direct_layout.is_some() {
+                        binding.capture_resolved([
+                            resolved_roots[0].expect("certified source"),
+                            resolved_roots[1].expect("certified destination"),
+                        ]);
+                    }else{
+                        binding.capture(&t.host,values);
+                    }
                 }
                 // The exact canonical vector route needs no guest root commands.
                 // Keep the original computed words for a refused replacement.
                 if defer_guest {
-                    let mut saved=[0u32;64];
-                    saved[..values.len()].copy_from_slice(values);
-                    replication.as_deref_mut().expect("deferred canonical bind").deferred=Some((param,dwords,saved));
+                    // Deferred admission bounds dwords to 64; reuse the
+                    // original zero-initialized fallback storage directly.
+                    debug_assert!(dwords<=64);
+                    replication.as_deref_mut().expect("deferred canonical bind").deferred=Some((param,dwords,room));
                     #[cfg(test)]
                     crate::semantic_replication::STATE_TEST_DEFERRED.set(crate::semantic_replication::STATE_TEST_DEFERRED.get()+1);
                 } else {
@@ -6902,6 +6927,7 @@ fn dr39_replication_state_exact() {
         rep::STATE_TEST_DOUBLING_HITS.set(0);
         rep::STATE_TEST_VECTOR_HITS.set(0);
         rep::STATE_TEST_CAPTURES.set(0);
+        rep::STATE_TEST_DIRECT_LAYOUT.set(0);
         rep::STATE_TEST_DEFERRED.set(0);
         rep::STATE_TEST_ROOT_RESOLVES.set(0);
         rep::STATE_TEST_REFUSAL.set("not attempted");
@@ -6922,6 +6948,7 @@ fn dr39_replication_state_exact() {
         if actual_vector!=0{
             assert_eq!(rep::STATE_TEST_DEFERRED.get(),1,"guest root commands must be deferred");
             assert_eq!(rep::STATE_TEST_ROOT_RESOLVES.get(),2,"each canonical root resolves once");
+            assert_eq!(rep::STATE_TEST_DIRECT_LAYOUT.get(),1,"certified production layout must activate");
             assert_eq!(state.host_heaps,[0;2],"vector must not bind unused guest heaps");
             assert_eq!(state.host_pipeline,0);
             assert_eq!(state.host_roots[1],0);
