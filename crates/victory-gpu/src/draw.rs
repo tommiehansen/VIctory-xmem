@@ -5742,9 +5742,8 @@ impl State {
             // SAFETY: the same contiguous, already-clamped jobs and owner
             // as the original draws; no state commands between these calls.
             unsafe { crate::indirect::batch::execute_run(&list.list, &signature, &bounded, at, count) };
-            for _ in 0..count {
-                self.drew(list, Some(p));
-            }
+            // Admission proved no shader stores or probes. In this
+            // non-diagnostics path drew() is therefore a no-op for every draw.
             ran = count;
         } else {
             // The first prepare failed just as in the original path. The
@@ -5755,7 +5754,7 @@ impl State {
                         list.list.ExecuteIndirect(&signature, 1, &bounded,
                             at + u64::from(i * stride), None, 0)
                     };
-                    self.drew(list, Some(p));
+                    // The same admitted pipeline has no drew() side effects.
                     ran += 1;
                 }
             }
