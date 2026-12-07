@@ -1065,9 +1065,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         let (stamp_back, stamp_ptr, _) = warp.shared_buffer(16);
         let stamps: ID3D12QueryHeap = unsafe {
+            let mut out = None;
             warp.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
                 Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
-            }).unwrap()
+            }, &mut out).unwrap();
+            out.unwrap()
         };
         let frequency = unsafe { warp.queue.GetTimestampFrequency().unwrap() } as f64;
         let compute = |l: &ID3D12GraphicsCommandList, out: &ID3D12Resource, count: u32, period: u32| {
