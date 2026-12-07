@@ -5098,9 +5098,11 @@ mod tests {
         assert_eq!(events::native_wait_value(address+256,8,view.version.lifetime,true),None);
         // A later recorded GPU writer must not prevent a queue from
         // observing the previous submitted value. No system writeback.
+        let before=events::test_wait_readbacks();
         assert_eq!(events::native_queue_wait_value(address+256,8,view.version.lifetime),Some(0x3131_3131_3131_3131));
         assert!(crate::queue::test_native_wait_probe(address+256,0x3131_3131_3131_3131));
         assert!(!crate::queue::test_native_wait_probe(address+256,0xb7b7_b7b7_b7b7_b7b7));
+        assert_eq!(events::test_wait_readbacks()-before,3,"pending writer observations cannot be reused");
         assert_eq!(&system[256..264],&[0x31;8]);
         let mut mapped=std::ptr::null_mut();
         let read=[0usize,4096];
@@ -5112,8 +5114,29 @@ mod tests {
         assert_eq!(map(object,1,read.as_ptr().cast(),std::ptr::null_mut()),E_INVALIDARG);
         assert!(mapped.is_null());
         writer.close();host.execute(&[&writer]);
+        let before=events::test_wait_readbacks();
         assert!(crate::queue::test_native_wait_probe(address+256,0xb7b7_b7b7_b7b7_b7b7));
-        assert!(!crate::queue::test_native_wait_probe(address+256,0x3131_3131_3131_3131));
+        for _ in 0..64{
+            assert!(!crate::queue::test_native_wait_probe(address+256,0x3131_3131_3131_3131));
+        }
+        assert_eq!(events::test_wait_readbacks()-before,1,"64 stable unmet polls must not submit another GPU readback");
+        // Replaying the same closed writer changes its stamp, even if
+        // the ownership version and native placement do not change.
+        let prior=events::piece_view(address+256,8).unwrap();
+        unsafe{into.write_bytes(0xd4,8);}
+        host.execute(&[&writer]);
+        let current=events::piece_view(address+256,8).unwrap();
+        assert_eq!(current.version,prior.version);
+        assert!(current.same_view(&prior));
+        assert!(crate::queue::test_native_wait_probe(address+256,0xd4d4_d4d4_d4d4_d4d4));
+        assert_eq!(events::test_wait_readbacks()-before,2);
+        assert_eq!(events::native_queue_wait_value(address+256,4,view.version.lifetime),Some(0xd4d4_d4d4));
+        assert_eq!(events::test_wait_readbacks()-before,3,"width is part of the proof");
+        unsafe{into.write_bytes(0xb7,8);}
+        host.execute(&[&writer]);
+        assert!(crate::queue::test_native_wait_probe(address+256,0xb7b7_b7b7_b7b7_b7b7));
+        assert_eq!(events::test_wait_readbacks()-before,4);
+        println!("DR15_NATIVE_WAIT_READBACK_ELISION_EXACT polls=65 readbacks=1 replay_invalidated=1 width_exact=1");
         assert_eq!(map(object,1,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
         let invalid=[0usize,4097];
         assert_eq!(map(object,0,invalid.as_ptr().cast(),&mut mapped),E_INVALIDARG);
