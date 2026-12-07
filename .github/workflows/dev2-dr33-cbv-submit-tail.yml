@@ -34,6 +34,8 @@ jobs:
           grep 'DR38_CBV_REPLAY_EXACT' replay.log
           test "$(grep -c 'DR38_CBV_REPLAY_PAIR ' replay.log)" -eq 128
           test "$(grep -c 'DR38_CBV_REPLAY_GATE ' replay.log)" -eq 12
+          test "$(grep -c 'DR39_CBV_CYCLE_PAIR ' replay.log)" -eq 128
+          test "$(grep -c 'DR39_CBV_CYCLE_GATE ' replay.log)" -eq 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:

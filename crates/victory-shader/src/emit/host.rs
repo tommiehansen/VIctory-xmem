@@ -1179,6 +1179,7 @@ thread_local! {
     pub(crate) static DR37_OBSERVED_BACKLOG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static DR38_REPLAY_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static DR38_REPLAY_SAMPLES: std::cell::RefCell<Vec<[f64;3]>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static DR39_REPLAY_CYCLES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     // recording, ExecuteCommandLists, signal+fence wait, close-to-fence
     pub(crate) static DR33_SUBMIT_TIMES: std::cell::Cell<[f64;4]> = const { std::cell::Cell::new([0.0;4]) };
 }
@@ -1758,7 +1759,15 @@ impl Host {
                 out.push(words);
             }
             DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().clear());
+            DR39_REPLAY_CYCLES.with(|v|v.borrow_mut().clear());
             if let Some(command)=replay_cmd {
+                use windows::Win32::System::Threading::{GetCurrentThread,QueryThreadCycleTime};
+                let thread=GetCurrentThread();
+                let cycles=|| -> Result<u64,String> {
+                    let mut value=0u64;
+                    QueryThreadCycleTime(thread,&mut value).map_err(err)?;
+                    Ok(value)
+                };
                 let replay=DR38_REPLAY_COUNT.get();
                 assert!(persistent && depth==0 && replay<=32);
                 assert!(d.views.iter().all(|v|matches!(v,View::Cbv(_)|View::RawUav(_))));
@@ -1769,9 +1778,11 @@ impl Host {
                 let replay_fence:ID3D12Fence=dev.CreateFence(0,D3D12_FENCE_FLAG_NONE).map_err(err)?;
                 let mut last_stamp=0u64;
                 for ticket in 1..=u64::from(replay) {
+                    let before_cycles=cycles()?;
                     let started=std::time::Instant::now();
                     queue.ExecuteCommandLists(&[Some(command.clone())]);
                     let submit=started.elapsed().as_secs_f64()*1e6;
+                    let submit_cycles=cycles()?.checked_sub(before_cycles).expect("monotonic thread cycles");
                     queue.Signal(&replay_fence,ticket).map_err(err)?;
                     while replay_fence.GetCompletedValue()<ticket {
                         if let Err(e)=dev.GetDeviceRemovedReason(){return Err(format!("device removed: {}",err(e)));}
@@ -1794,6 +1805,7 @@ impl Host {
                         rb.Unmap(0,None);
                     }
                     DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().push([submit,total,gpu]));
+                    DR39_REPLAY_CYCLES.with(|v|v.borrow_mut().push(submit_cycles));
                 }
             }
             drop(keep);

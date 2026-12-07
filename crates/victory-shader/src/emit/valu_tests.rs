@@ -3317,7 +3317,7 @@ fn dr37_cbv_matched_depth(depth:u32) {
 #[test]
 #[ignore = "closed-list replay isolates Submit from recording/allocation jitter"]
 fn dr38_cbv_closed_replay() {
-    use super::host::{DR33_BATCH,DR34_PERSISTENT,DR33_SUBMIT_TIMES,DR38_REPLAY_COUNT,DR38_REPLAY_SAMPLES};
+    use super::host::{DR33_BATCH,DR34_PERSISTENT,DR33_SUBMIT_TIMES,DR38_REPLAY_COUNT,DR38_REPLAY_SAMPLES,DR39_REPLAY_CYCLES};
     let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
     DR34_PERSISTENT.set(true);
     DR38_REPLAY_COUNT.set(8);
@@ -3353,10 +3353,13 @@ fn dr38_cbv_closed_replay() {
                 }
                 let replay=DR38_REPLAY_SAMPLES.with(|v|v.borrow().clone());
                 assert_eq!(replay.len(),8);
-                (out,DR33_SUBMIT_TIMES.get()[1],replay)
+                let cycles=DR39_REPLAY_CYCLES.with(|v|v.borrow().clone());
+                assert_eq!(cycles.len(),8);
+                (out,DR33_SUBMIT_TIMES.get()[1],replay,cycles)
             };
             let mut all=[Vec::<[f64;3]>::new(),Vec::new()];
             let mut fresh=[Vec::<f64>::new(),Vec::new()];
+            let mut cycles=[Vec::<f64>::new(),Vec::new()];
             for block in 0..4 {
                 for pair in 0..8 {
                     let input=if pair==7{0x0fff_ffff}else{(block*8+pair) as u32%16};
@@ -3364,6 +3367,9 @@ fn dr38_cbv_closed_replay() {
                     assert_eq!(a.0,b.0);exact+=u64::from(count)*18;
                     fresh[0].push(a.1);fresh[1].push(b.1);
                     all[0].extend_from_slice(&a.2);all[1].extend_from_slice(&b.2);
+                    cycles[0].extend(a.3.iter().map(|&x|x as f64));
+                    cycles[1].extend(b.3.iter().map(|&x|x as f64));
+                    println!("DR39_CBV_CYCLE_PAIR case={case} batch={batch} block={block} pair={pair} a={:?} b={:?}",a.3,b.3);
                     println!("DR38_CBV_REPLAY_PAIR case={case} batch={batch} block={block} pair={pair} fresh={:.3},{:.3} a={:?} b={:?}",a.1,b.1,a.2,b.2);
                 }
             }
@@ -3377,6 +3383,11 @@ fn dr38_cbv_closed_replay() {
                 println!("DR38_CBV_REPLAY_GATE case={case} batch={batch} phase={phase} baseline={a:?} candidate={b:?} strict={}",if b[0]<=a[0]&&b[2]<=a[2]{"PASS"}else{"FAIL"});
             }
             println!("DR38_CBV_FRESH case={case} batch={batch} baseline={:?} candidate={:?}",stats(fresh[0].clone()),stats(fresh[1].clone()));
+            // The thread-cycle counter excludes time the calling thread was
+            // not scheduled, but is frequency-sensitive. Retain the strict
+            // wall-time gate independently; this is causal evidence only.
+            let a=stats(cycles[0].clone());let b=stats(cycles[1].clone());
+            println!("DR39_CBV_CYCLE_GATE case={case} batch={batch} baseline={a:?} candidate={b:?} strict={}",if b[0]<=a[0]&&b[2]<=a[2]{"PASS"}else{"FAIL"});
         }
     }
     DR38_REPLAY_COUNT.set(0);DR33_BATCH.set(1);DR34_PERSISTENT.set(false);
