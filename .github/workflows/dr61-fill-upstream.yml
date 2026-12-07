@@ -1,0 +1,17 @@
+name: Native Fill upstream integration qualification
+on:
+  push:
+    branches: ['pr/dr61-fill-upstream-integration-20261208']
+jobs:
+  guest:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr36_native_fill_guest_activation -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr33_native_fill_lease_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr35_native_fill_preserves_bound_compute -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr32_native_fill_recording_exact -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr43_native_fill_guest_paired -- --nocapture --test-threads=1
