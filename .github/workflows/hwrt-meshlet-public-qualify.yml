@@ -2,7 +2,7 @@ name: HWRT meshlet public-parent isolated qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-first-dedicated-publication
+      - hwrt/issue-658-write-only-early-medium
 jobs:
   integration:
     runs-on: windows-latest
