@@ -1869,7 +1869,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         if clear_depth && let Some(dsv)=dsv {
                             list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAG_DEPTH,1.0,0,None);
                         }
-                        list.list.OMSetRenderTargets(1,Some(&rtv),false,dsv.as_ref());
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,dsv.as_ref().map(std::ptr::from_ref));
                     }
                 },|list| {
                     unsafe {
