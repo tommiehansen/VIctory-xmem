@@ -1269,3 +1269,18 @@ A1 pin e1c2873dcd55f2db19c919bc6005ad61c5df1795, CI47727291969 SUCCESS. 48 exact
 | Sparse | 162.30 | 140.95 | -19.95 | -12.48% | 9/16 |
 | Overlap | 766.70 | 616.95 | -115.35 | -16.42% | 15/16 |
 - Partial failed-run evidence only, not a promotion gate. Cold inconclusive. A2 #469 integration must reconcile 122 commits behind relative to public head, merge base 9469e2a8, not replace entire old source files. A1 CI47729162865 running at check.
+
+## Dev #2 — sampler-table strict regression repair HANDOFF TO PR (2026-12-07)
+Superseding production/test pin 99bcc1baa2f8902e8355ca3e47c3281a2197ea69 on dev2/dr18-sampler-table-heap-20261207. [CI47729537661](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47729537661) job146335488942 SUCCESS; normal/diagnostic compile, actual WARP heap recording, descriptor key and fallback oracle, all eight strict paired median gates pass. Initial singleton regressions eliminated by reusing resolved heap/index for zero-offset entries. No new flag/cache, other-owner branches untouched.
+| Descriptor count / mutation (16 pairs each) | Baseline pooled median ns | Candidate pooled median ns | Paired median delta ns | Paired % | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 unchanged | 177600 | 172700 | -4950 | -2.79% | 13/16 |
+| 1 changing | 206500 | 199650 | -4400 | -2.16% | 13/16 |
+| 4 unchanged | 486950 | 434200 | -51300 | -10.59% | 16/16 |
+| 4 changing | 497550 | 437550 | -61150 | -12.29% | 16/16 |
+| 16 unchanged | 1718650 | 1461500 | -255800 | -14.92% | 15/16 |
+| 16 changing | 1762500 | 1498300 | -268050 | -15.06% | 16/16 |
+| 32 unchanged | 3392500 | 2853600 | -539650 | -15.92% | 16/16 |
+| 32 changing | 3332950 | 2824900 | -515550 | -15.42% | 16/16 |
+121/128 paired wins. PR owns exact pin qualification/integration/publication; verify nonzero-singleton and mixed nonadmitted fallbacks, actual sampled texture output and representative table activation/elapsed. Scope is host descriptor preparation, not physical GPU FPS. Dev2 stops editing pin.
+A5 test-only c8e35237 [CI47728970404](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47728970404) PASS exact readback, but strict gate not met: paired bind -1.02/+0.85/-2.33%, total +0.21/-1.61/-1.33% warm/mixed/alternating. No production handoff. Prior native path retained; shared consumers/lease equivalence not proven by synthetic HLSL/manual descriptor table. Reject publication of both two-root and one-root oracle variants.
