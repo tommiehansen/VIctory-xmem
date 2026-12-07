@@ -1,0 +1,18 @@
+name: Dev2 DR19 helper lane differential
+on:
+  push:
+    branches: ['dev2/dr19-helper-lane-differential-20261207']
+permissions:
+  contents: read
+jobs:
+  structure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib dr19_external_killed_lanes_live_quad -- --nocapture | tee helper.log
+          test "$(grep -c DR19_HELPER_STRUCTURE_EXACT helper.log)" = 2
+          cargo test --locked -p victory-shader --lib
