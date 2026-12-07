@@ -2697,7 +2697,7 @@ impl State {
                 continue;
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
-                if let Some(copy) = self.scan(list, c, group, table, None, false, compute) {
+                if let Some(copy) = self.scan_copied(list, c, group, table, compute) {
                     made.push((group.slot, copy));
                     continue;
                 }
@@ -2717,7 +2717,7 @@ impl State {
                 if self.heap_of(table).is_some_and(|h| {
                     h.index(table)
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some(copy) = self.scan(list, c, group, table, None, false, compute)
+                }) && let Some(copy) = self.scan_copied(list, c, group, table, compute)
                 {
                     made.push((group.slot, copy));
                     continue;
@@ -2732,30 +2732,39 @@ impl State {
             crate::um::heat(table, bytes);
             made.push((
                 group.slot,
-                self.scan(list, c, group, table, Some(direct as u32), true, compute)
+                self.scan::<false>(list, c, group, table, direct as u32, true, compute)
                     .expect("direct table already has an offset"),
             ));
         }
         made
     }
 
+    fn scan_copied(
+        &mut self, list: &HostList, c: &'static crate::records::Canon,
+        group: &TableGroup, table: u64, compute: bool,
+    ) -> Option<u32> {
+        let eager = !group.uavs.is_empty();
+        #[cfg(test)]
+        let eager = eager || TEST_TABLE_EAGER.get();
+        if eager {
+            let offset = self.beside(list, table, group.max_dword / 8 + 1, &[])?;
+            return self.scan::<false>(list, c, group, table, offset, false, compute);
+        }
+        self.scan::<true>(list, c, group, table, 0, false, compute)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn scan(
+    fn scan<const LAZY: bool>(
         &mut self,
         list: &HostList,
         c: &'static crate::records::Canon,
         group: &TableGroup,
         table: u64,
-        direct: Option<u32>,
+        direct: u32,
         is_direct: bool,
         compute: bool,
     ) -> Option<u32> {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
-        // Test the old eager copy using the exact same production scan.
-        #[cfg(test)]
-        let direct = if direct.is_none() && TEST_TABLE_EAGER.get() {
-            Some(self.beside(list, table, group.max_dword / 8 + 1, &[])?)
-        } else { direct };
         let tested = TESTED_DEPTH.get();
         let key = (
             table,
@@ -2791,10 +2800,9 @@ impl State {
         }
         // A read-only scan hit returns the previous offset, not a fresh
         // snapshot. Allocate and copy only when the scan actually needs it.
-        let direct = match direct {
-            Some(offset) => offset,
-            None => self.beside(list, table, group.max_dword / 8 + 1, &[])?,
-        };
+        let direct = if LAZY {
+            self.beside(list, table, group.max_dword / 8 + 1, &[])?
+        } else { direct };
         let uav_only = hit.is_some();
         if !uav_only {
             self.counts[0] += 1;
