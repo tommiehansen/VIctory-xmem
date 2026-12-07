@@ -112,9 +112,40 @@ pub(crate) fn final_ranges(mut ranges:Vec<CopyRange>)->Option<Vec<CopyRange>> {
     // Restore announcement order; source indexes are unique per announcement.
     // Stable sort preserves order for source pieces within one announcement.
     ranges.sort_by_key(|r|r.source);
+    if ranges.len()<=32 {
+        return Some(small_overlay(&ranges));
+    }
     let mut overlay=Copies::default();
     for r in ranges {if !overlay.insert(r) {return None;}}
     Some(overlay.0.into_values().collect())
+}
+
+/// Bounded overlap batches need at most 2*n-1 disjoint pieces.
+/// Keep the ordered intervals in one contiguous allocation rather than
+/// allocating tree nodes and a temporary key list for each announcement.
+fn small_overlay(ranges:&[CopyRange])->Vec<CopyRange>{
+    let mut out:Vec<CopyRange>=Vec::with_capacity(ranges.len()*2);
+    for &next in ranges{
+        let first=out.partition_point(|r|r.end<=next.at);
+        let last=out.partition_point(|r|r.at<next.end);
+        let mut replacement=[next;3];
+        let mut count=0;
+        if first<last && out[first].at<next.at{
+            replacement[count]=CopyRange{end:next.at,..out[first]};
+            count+=1;
+        }
+        replacement[count]=next;
+        count+=1;
+        if first<last && out[last-1].end>next.end{
+            let old=out[last-1];
+            replacement[count]=CopyRange{
+                at:next.end,offset:old.offset+(next.end-old.at),..old
+            };
+            count+=1;
+        }
+        out.splice(first..last,replacement[..count].iter().copied());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -181,6 +212,48 @@ mod tests {
         }
         assert_eq!(outside_iter(3,4,&[]).collect::<Vec<_>>(),[(3,4)]);
         assert_eq!(outside_iter(0,20,&[(2,5),(8,12),(15,30)]).collect::<Vec<_>>(),[(0,2),(5,8),(12,15)]);
+    }
+
+    #[test]
+    fn small_overlay_exact_last_writer_and_split_boundaries(){
+        let mut seed=0x5ca1ab1eu64;
+        for count in 1..=32{
+            for _ in 0..128{
+                let mut ranges=Vec::new();
+                let mut oracle=[None;128];
+                let mut general=Copies::default();
+                for source in 0..count{
+                    seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let at=(seed>>32) as usize%128;
+                    let len=1+((seed>>16) as usize%(128-at));
+                    let offset=source%17;
+                    let r=CopyRange{at,end:at+len,source,offset};
+                    ranges.push(r);
+                    assert!(general.insert(r));
+                    for (i,slot) in oracle[at..at+len].iter_mut().enumerate(){
+                        *slot=Some((source,offset+i));
+                    }
+                }
+                let actual=final_ranges(ranges).unwrap();
+                assert_eq!(actual,general.iter().copied().collect::<Vec<_>>());
+                let mut bytes=[None;128];
+                for r in actual{
+                    for (i,slot) in bytes[r.at..r.end].iter_mut().enumerate(){
+                        assert!(slot.is_none());
+                        *slot=Some((r.source,r.offset+i));
+                    }
+                }
+                assert_eq!(bytes,oracle);
+            }
+        }
+        let at=usize::MAX-100;
+        let outer=CopyRange{at,end:at+50,source:0,offset:1024};
+        let inner=CopyRange{at:at+10,end:at+20,source:1,offset:0};
+        assert_eq!(final_ranges(vec![outer,inner]).unwrap(),[
+            CopyRange{end:at+10,..outer},inner,
+            CopyRange{at:at+20,offset:1044,..outer}
+        ]);
+        assert!(final_ranges(vec![outer,CopyRange{offset:usize::MAX,..inner}]).is_none());
     }
 
     #[test]
