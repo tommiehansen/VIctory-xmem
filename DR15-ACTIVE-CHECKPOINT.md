@@ -1,6 +1,6 @@
 # DR XV active checkpoint — 2026-12-06
 Owner: Semantic GPU Memory. One fork-only draft #14; no upstream publication, merge or ready status before authorization.
-Branch dev/dr15-semantic-memory-20261206. HEAD 303c0f9a8519977d0722c899ed5b83bda1c8e1cb (122 commits, 48 files). Reconcile live HEAD/CI before edits.
+Branch dev/dr15-semantic-memory-20261206. HEAD 59dc730dc010df6639107cec853d7b8a5b1b0c8b (132 commits, 48 files). Reconcile live HEAD/CI before edits.
 
 ## Mandatory strategy — fifth independent review
 Primary reference iceboerg00/larp-amd 52b27468d8b3126c0d89d449e978b2af69a61d94 (4.5.1). GitHub compare confirms 138 ahead, zero behind a02f9164. Older reference and Mandy #149–152 are historical/compatibility sources, not architectural targets.
@@ -73,3 +73,16 @@ Next: integrate the current reference copyback owner (card-written item block, c
 - 06358c31: full 55-site handler assembly and installation function, aligned complete constant-view records, exact write-only CPU locks. Launcher deliberately still does not select full native installer, pending strict qualification. CI47722652356 pending.
 - 303c0f9a: small (1–16 KiB) heap-only, inline-safe events use existing direct prelude; preserve COPY lane for larger transfers/Pieces and 128 KiB async tests. Production scheduling policy is adaptive; no new flag, no relaxed performance gate. Latest CI pending registration.
 - Remaining: qualification of all new commits, writable original admission and partial CBV padding, CPU readback for GPU-written buffers/noncoherent ordinary copy destinations, bound/physical storage routes and actual title execution. No ready or upstream publication; no title FPS evidence.
+
+
+### DR XV continuation: CPU ownership, padded CBV and queue boundaries (2026-12-07)
+- 9176d4cb: native GPU-written buffer readback, exact generation/placement and pending-writer exclusion, real GPU fence and CPU snapshot. CI47724496844 portable/native PASS; strict replay not qualified.
+- 96feb0eb: shared lifecycle read/read-write locks with exact snapshots and native close capture. CI47724787289 portable/native PASS; strict replay FAIL.
+- 0607c1f2: synchronous inline-safe heap events use direct prelude at all sizes; async >16 KiB and Pieces retain COPY lane. CI47724915014 portable/native PASS. Replay wall clean -6.25%, sparse -9.25%, dense -13.24%, burst -9.34%; strict FAIL (dense GPU interval +5.03%, burst +4.07%, other inconclusive metrics). No gate relaxation.
+- 7cf42b94: native-to-ordinary CPU-visible GPU copies land through the queue relay at an explicit nonjoinable submission boundary. CI47725238822 portable/native PASS, replay FAIL.
+- 3af9b86f: mandatory exact CPU boundary WARP oracle; CI47725363513 portable PASS, native FAIL because the test sent an already translated list into the thin-only entrypoint (no submitted recording). 59dc730d fixes the harness to exercise the actual translated jobs_of path and adds native CPU write ranges to late-flight dependency tracking. Corrected oracle pending.
+- d7b97540/00a9aae6: exact logical CBV source with zeroed private 256-byte alignment tail, 272-byte payload + 240-byte padding + untouched neighboring 256-byte placement oracle. CI47725505477/47725760664 portable PASS, native pending; strict replay not qualified.
+- 02a8698c: native exact initialized writable streamed originals and all five title lock modes for supported exact spans; discard/no-overwrite require whole-object spans. Combined WARP oracle extended; CI47725859243 portable PASS, native/replay pending.
+- 06449c63: exclude physical and lazy mappings from private native pieces; reject any detected physical/bound storage destination that overlaps a native piece rather than bypassing ownership.
+- Latest head 59dc730dc010df6639107cec853d7b8a5b1b0c8b, [CI47726445695](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47726445695) queued at inspection. No title installation, no upstream publication, no ready.
+- Remaining: obtain passing corrected CPU boundary/padded CBV/expanded locks and physical/lazy negative oracles, verify native CPU-copy lifetime under remap/concurrency, general persistent/nested D3D12 Map/Unmap semantics, special offset buffer classes, remaining coherent water/region readback parity, full exact pinned title hook transaction and physical AMD gameplay/replay qualification. DEFAULT fallback remains for unsupported GPU_UPLOAD directory reads. Strict replay gate must pass without threshold changes; no target FPS evidence. Launcher deliberately retains legacy path until qualification.
