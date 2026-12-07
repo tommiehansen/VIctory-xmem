@@ -1,0 +1,18 @@
+name: Dev2 DR27 nonzero mip gather proof
+on:
+  push:
+    branches: ['dev2/dr27-mip-gather-nonzero-proof-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  nonzero:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib dr27_mip_gather_nonzero_exact -- --ignored --nocapture --test-threads=1 | tee mip.log
+          grep 'DR27_MIP_GATHER_NONZERO_EXACT count=864' mip.log
