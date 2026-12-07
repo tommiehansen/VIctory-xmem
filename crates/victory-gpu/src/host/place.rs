@@ -483,6 +483,58 @@ fn dr33_native_fill_lease_exact() {
 
 #[cfg(test)]
 #[test]
+fn dr35_native_fill_preserves_bound_compute() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let (dst,data)=host.shared_buffer(131072).unwrap();
+    let source=r#"
+#define RS "UAV(u0), RootConstants(num32BitConstants=1,b0)"
+RWByteAddressBuffer dst:register(u0);
+cbuffer Params:register(b0){uint value;}
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint3 id:SV_DispatchThreadID){dst.Store(id.x*4,value);}
+"#;
+    let (root,pso)=unsafe {
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("dr35-fill"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let list=host.new_list().unwrap();
+    let fill=native_fill_descriptors(host,&dst,0,65536).unwrap();
+    unsafe {
+        std::slice::from_raw_parts_mut(data.cast::<u32>(),32768).fill(0);
+        list.list.SetDescriptorHeaps(&[Some(fill.slot.heap.heap.clone())]);
+        list.list.SetComputeRootSignature(&root);
+        list.list.SetPipelineState(&pso);
+        list.list.SetComputeRootUnorderedAccessView(0,dst.GetGPUVirtualAddress()+65536);
+        list.list.SetComputeRoot32BitConstant(1,0x87654321,0);
+    }
+    record_native_fill(host,&list,&dst,fill,0x12345678,false);
+    // No heap/root/PSO/argument rebinding after the native operation.
+    unsafe {list.list.Dispatch(256,1,1);}
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        let out=std::slice::from_raw_parts(data.cast::<u32>(),32768);
+        assert!(out[..16384].iter().all(|&x|x==0x12345678));
+        assert!(out[16384..].iter().all(|&x|x==0x87654321));
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    println!("DR35_FILL_BOUND_COMPUTE_EXACT");
+}
+
+#[cfg(test)]
+#[test]
 fn dr32_native_fill_recording_timing() {
     use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
     use windows::core::s;
