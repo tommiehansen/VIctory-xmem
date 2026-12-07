@@ -1,7 +1,7 @@
 name: PR762 concurrent lane causal diagnostic
 on:
   push:
-    branches: ['pr/dr27-lane-causal-20261207']
+    branches: ['pr/dr49-lane-inline-head-20261207']
   workflow_dispatch:
 permissions:
   contents: read

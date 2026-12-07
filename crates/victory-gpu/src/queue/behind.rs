@@ -355,6 +355,7 @@ impl<W: Work> Lane<W> {
     /// the original snapshot, eligibility, forced-present and limit rules.
     fn take_ready(&self, limit: u64) -> Option<(Entry<W>, bool)> {
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+        let mut inline_head = None;
         let mut folded = false;
         {
             let mut state = self.lock();
@@ -370,20 +371,25 @@ impl<W: Work> Lane<W> {
                 state.running = Some(entry.queue);
                 return Some((entry, false));
             }
-            heads.push((first.number, first.queue, ask, first.what.shows()));
+            let head=(first.number,first.queue,ask,first.what.shows());
+            #[cfg(test)]
+            let vector_first=legacy || DR49_LANE_VECTOR_FIRST.get();
+            #[cfg(not(test))]
+            let vector_first=false;
+            if vector_first {heads.push(head);} else {inline_head=Some(head);}
             folded |= first.what.folded();
             for e in state.items.iter().skip(1).take_while(|e| e.number < limit) {
-                if !heads.iter().any(|h| h.1 == e.queue) {
+                if !inline_head.iter().chain(heads.iter()).any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
                 }
             }
         }
 
-        let Some(&(first, ..)) = heads.first() else {
+        let Some(&(first, ..)) = inline_head.as_ref().or_else(||heads.first()) else {
             return None;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+        let ready = inline_head.iter().chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first,
@@ -531,6 +537,7 @@ impl<W: Work> Lane<W> {
 #[cfg(test)]
 thread_local! {
     static DR23_LANE_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DR49_LANE_VECTOR_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
@@ -1674,6 +1681,49 @@ mod dr27_lane_causal {
         assert_eq!(l.len(),PRODUCERS*JOBS);assert_eq!(p.len(),PRODUCERS*JOBS);
         [elapsed,quantile(l,99),quantile(p,99),quantile(steps,99),blocked,PRODUCERS as u128*JOBS as u128]
     }
+    #[test]
+    fn dr49_inline_head_blocked_exact_and_elapsed(){
+        let mut failures=Vec::new();
+        for queues in [1usize,2,4,16] {
+            let lane=Lane::<Probe>::new();
+            let next=Arc::new(std::array::from_fn(|_|AtomicUsize::new(0)));
+            let done=Arc::new(AtomicUsize::new(0));
+            let latency=Arc::new(Mutex::new(Vec::new()));
+            let gate=Arc::new(AtomicBool::new(false));
+            // No work may be removed while every head is blocked.
+            for q in 0..queues {
+                lane.push(q+1,[Probe{queue:0,seq:0,born:Instant::now(),
+                    next:next.clone(),done:done.clone(),latency:latency.clone(),gate:Some(gate.clone())}]);
+            }
+            DR23_LANE_LEGACY.set(false);
+            let measure=|vector_first:bool|{
+                DR49_LANE_VECTOR_FIRST.set(vector_first);
+                let start=Instant::now();
+                for _ in 0..1024 {assert!(!std::hint::black_box(&lane).step(u64::MAX));}
+                start.elapsed().as_nanos()
+            };
+            let _=measure(true);let _=measure(false);
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (base,new)=if pair%2==0{(measure(true),measure(false))}
+                    else{let n=measure(false);(measure(true),n)};
+                println!("DR49_LANE_PAIR queues={queues} pair={pair} baseline_ns={base} candidate_ns={new}");
+                deltas.push((new as f64/base as f64-1.0)*100.0);
+            }
+            deltas.sort_by(f64::total_cmp);
+            let pct=(deltas[7]+deltas[8])/2.0;
+            println!("DR49_LANE_GATE queues={queues} pct={pct:+.6}");
+            if pct>0.0 {failures.push((queues,pct));}
+            let state=lane.lock();
+            assert_eq!(state.items.len(),queues);
+            assert!(state.running.is_none());
+            assert!(state.items.iter().enumerate().all(|(i,e)|e.queue==i+1 && e.number==i as u64));
+            assert_eq!(done.load(SeqCst),0);
+        }
+        DR49_LANE_VECTOR_FIRST.set(false);
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
+    }
+
     #[test]
     fn concurrent_lane_tail_diagnostic(){
         for folded in [false,true] {
