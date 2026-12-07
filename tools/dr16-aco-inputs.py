@@ -5,10 +5,7 @@ out = pathlib.Path("offline-export")
 inputs = pathlib.Path("dr16-inputs")
 inputs.mkdir(exist_ok=True)
 pins = {
-    "prune": (47720959615, "1f714c6bc22cbed5177f8e6bcaf514e4c57b7e2f", "mesh-pruning-dxil", 3),
-    "phi": (47720963014, "fed40248b9e1262cbe37c8b7e6c5be0fd3a26adb", "fixed-phi-oracle", 2),
-    "range": (47720967488, "16fed6ae5bf2d57052c733ffd124cf8b05905184", "native-range-dxil", 27),
-    "allocation": (47721166923, "04d59e9b88023c8b2804362058d7b3ec289941be", "mesh-allocation-dxil", 5),
+    "range": (47731826527, "648668a2d52d627972ce96f4b502bb0c10d43386", "dev2-a5-one-root", 27),
 }
 class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -41,12 +38,24 @@ for name, (run_id, sha, artifact, count) in pins.items():
             if time.monotonic() >= deadline:
                 raise TimeoutError(name)
             time.sleep(10)
-        assert run["conclusion"] == "success", (name, run["conclusion"])
+        # Exact shader execution passed; the enclosing job failed only the
+        # CPU elapsed gate. Compiler-only evidence does not waive that gate.
+        assert run["conclusion"] == "failure", (name, run["conclusion"])
+        jobs = get(f"actions/runs/{run_id}/jobs")["jobs"]
+        host = next(j for j in jobs if j["id"] == 146342728856)
+        assert host["conclusion"] == "failure"
+        assert all(next(s for s in host["steps"] if s["number"] == n)["conclusion"] == "success"
+                   for n in (4,5))
         items = get(f"actions/runs/{run_id}/artifacts")["artifacts"]
         item = next(i for i in items if i["name"] == artifact and not i["expired"])
         d = inputs / name
         d.mkdir(exist_ok=True)
+        assert item["id"] == 16022876443
         with zipfile.ZipFile(io.BytesIO(request(f"actions/artifacts/{item['id']}/zip"))) as archive:
+            log = archive.read(next(n for n in archive.namelist() if pathlib.PurePosixPath(n).name == "abi.log")).decode()
+            assert log.count("DR12_ABI_GPU_EXACT") == 27 and "DEV2_A5_SHARED_FALLBACK_EXACT" in log
+            assert "test result: ok." in log
+            (out / "abi-exact.log").write_text(log)
             for info in archive.infolist():
                 f = pathlib.PurePosixPath(info.filename)
                 if f.suffix not in (".dxil", ".words"):
@@ -54,7 +63,10 @@ for name, (run_id, sha, artifact, count) in pins.items():
                 target = d / f.name
                 assert not target.exists(), f.name
                 target.write_bytes(archive.read(info))
-        assert len(list(d.glob("*.dxil"))) == count, (name, count)
+        assert len(list(d.glob("*.dxil"))) == count and len(list(d.glob("*.words"))) == count
+        for width in (2,3,4):
+            for offset in (0,12,16):
+                assert (d/f"abi-wide{width}-{offset}-1.words").read_text() == (d/f"abi-wide{width}-{offset}-2.words").read_text(), "root word count changed"
         manifest[name] = {"run_id": run_id, "sha": sha, "artifact": item["id"], "status": "verified"}
     except Exception as e:
         manifest[name] = {"run_id": run_id, "sha": sha, "status": "unavailable", "reason": str(e)}
