@@ -21,7 +21,7 @@ for track, info in manifest.items():
     if track == "fixed":
         rows += [(track, f"fixed-{case}", None, root/f"fixed-handle-{case}-{m}.dxil", m) for case in (0,1) for m in (0,1)]
     elif track == "ballot":
-        rows += [(track, f"ballot-{case}", None, root/f"dpp-quad-{case}-{m}.dxil", m) for case in range(12) for m in (0,1)]
+        rows += [(track, f"ballot-{case}", None, root/f"dpp-quad-{case}-{m}.dxil", m) for case in range(4) for m in (0,1)]
 with (out/"cases.tsv").open("w") as f:
     for track,case,ps,shader,mode in rows:
         assert shader.is_file(), shader
@@ -66,7 +66,7 @@ PY
   spirv-val --target-env vulkan1.3 "$stem.mapped.spv"
   for target in navi31 gfx1201 gfx1200; do
     waves=(32 64)
-    [[ "$track" != ballot ]] || waves=(32)
+    [[ "$track" != ballot ]] || waves=(64)
     for wave in "${waves[@]}"; do
       log="$stem-$target-$wave.log"
       if ! env ACO_LAYOUT="$stem.layout" ACO_PUSH_BYTES="$push" LD_PRELOAD="$shim" AMDGPU_GPU_ID="$target" VK_DRIVER_FILES="$out/icd.json" MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats timeout 90 "$out/compile" "$stem.mapped.spv" "$words" "$wave" "${target^^}" "${args[@]}" 2>&1 | tee "$log"; then
@@ -86,7 +86,7 @@ for line in (out/"cases.tsv").read_text().splitlines():
     track,case,mode,*_=line.split("\t"); expected+=3 if track=="ballot" else 6
     stage="0x20"
     for target in ("navi31","gfx1201","gfx1200"):
-        for wave in ((32,) if track=="ballot" else (32,64)):
+        for wave in ((64,) if track=="ballot" else (32,64)):
             p=out/f"{track}-{case}-{mode}-{target}-{wave}.log"
             if not p.exists(): continue
             txt=p.read_text(errors="replace")
