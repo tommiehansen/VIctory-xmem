@@ -8861,13 +8861,14 @@ impl HwRtManager {
         ib_va: u64,
         icount: u32,
         flip_winding: bool,
-    ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
+        retained: Option<&mut Vec<ID3D12Resource>>,
+    ) -> Result<(u64, u32, u32), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
         let admission = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get_packed(&key) {
-                list.keep_hwrt_resource(entry.upload.buffer());
-                return Ok((entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone()));
+                entry.upload.keep_for_build(list, retained);
+                return Ok((entry.upload.gpu_va(), entry.icount, entry.max_index));
             }
             cache.upload_admission()
         };
@@ -8878,8 +8879,8 @@ impl HwRtManager {
         let upload = meshlet_upload::upload(&self.device, &bytes, &self.meshlet_uploads, admission).map_err(|_| NO_MEMORY)?;
         let (group, charge) = upload.cache_charge(bytes.len());
         let entry = DecodedIb { upload, icount: decoded.icount, max_index: decoded.max_index };
-        list.keep_hwrt_resource(entry.upload.buffer());
-        let ret = (entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone());
+        entry.upload.keep_for_build(list, retained);
+        let ret = (entry.upload.gpu_va(), entry.icount, entry.max_index);
         let evicted = {
             let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
             cache.note_small_upload(meshlet_upload::is_small(bytes.len()));
@@ -9628,12 +9629,8 @@ impl HwRtManager {
             let (ib, decoded_icount, max_index) = if !b.is_rehydrate {
                 // A skinned BLAS is built again every frame from the same
                 // indices: decoded once.
-                let (ib, icount, max, buffer) =
-                    self.cached_meshlet_ib(list, index_buffer, index_count, flip_winding)?;
-                if let Some(own) = work.own.as_mut() {
-                    own.kept.push(buffer);
-                }
-                (ib, icount, max)
+                self.cached_meshlet_ib(list, index_buffer, index_count, flip_winding,
+                    work.own.as_mut().map(|own| &mut own.kept))?
             } else {
                 // A rehydrated one is built once: into the batch's upload.
                 let d = decode_title_meshlet_ib(index_buffer, index_count, flip_winding, stage)?;
