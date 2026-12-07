@@ -29,4 +29,5 @@ Latest user directive: regressions have highest priority; immediately address fa
 
 ## Other owners
 - [Dev2](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-CHECKPOINT.md), [PR](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md) authoritative for allocations, handoffs and regressions.
+- Dev2 DR XXVII [multi-draw coordination](DR27-DEV2-MULTIDRAW-COORDINATION.md): replay census only; Dev/PR draw.rs ownership clearance requested before production edits.
 - [HWRT](HWRT-ISSUE-658.md) and [Semantic GPU Memory](DR-XV-SEMANTIC-MEMORY.md) exclusive. #313 closed; #467 merged, only concrete new evidence/fixes.
