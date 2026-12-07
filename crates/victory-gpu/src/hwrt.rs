@@ -1005,7 +1005,11 @@ uint index_at(uint at, uint mode) {
 [numthreads(64, 1, 1)]
 void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint4 a = words[gid.y];
+    #ifdef SANITIZE_GRAPH_U16
+    const uint4 b = uint4(0, 0, 0, 0);
+    #else
     uint4 b = words[7];
+    #endif
     uint t = gid.x * 64 + gi;
     if (t >= a.z) return;
         uint3 p;
@@ -1132,6 +1136,21 @@ fn sanitize_homogeneous_pipeline(device: &ID3D12Device) -> windows::core::Result
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code)? };
     let pso = root_pipeline(device, &code, &root)?;
     Ok((root, pso))
+}
+
+fn sanitize_u16_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
+    let source = format!("#define SANITIZE_GRAPH_U16 1\n{SANITIZE_HOMOGENEOUS_HLSL}");
+    let code = crate::host::compile(&source, s!("sanitize_homogeneous"), s!("cs_5_1"))?;
+    root_pipeline(device, &code, root)
+}
+
+fn select_sanitize_homogeneous<'a>(generic: &'a ID3D12PipelineState, u16_pso: Option<&'a ID3D12PipelineState>,
+    params: &[u32; 32]) -> &'a ID3D12PipelineState {
+    if params[28] == 0 && params[29] == 0 {
+        u16_pso.unwrap_or(generic)
+    } else {
+        generic
+    }
 }
 
 fn record_sanitize_homogeneous(l: &ID3D12GraphicsCommandList4, root: &ID3D12RootSignature, pso: &ID3D12PipelineState,
@@ -5779,6 +5798,7 @@ struct HwRtManager {
     clamp_ib_pso: ID3D12PipelineState,
     copy_vb_pso: ID3D12PipelineState,
     sanitize_homogeneous_pso: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    sanitize_u16_pso: Option<ID3D12PipelineState>,
     /// Three NaN vertices (at 0) and a NaN box (at 64): what a null geometry
     /// of the title's (or one that cannot be given, a bug) is built as in
     /// its place, so the geometries after it keep their `GeometryIndex`.
@@ -6923,6 +6943,11 @@ impl HwRtManager {
                 Err(e) => { tracing::warn!(%e, "HWRT homogeneous graph unavailable"); None }
             }
         } else { None };
+        let sanitize_u16_pso = sanitize_homogeneous_pso.as_ref().and_then(|(root, _)| {
+            sanitize_u16_pipeline(device, root).inspect_err(|e| {
+                tracing::warn!(%e, "HWRT u16 graph specialization unavailable; using generic graph");
+            }).ok()
+        });
         let empty_geometry =
             create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         // SAFETY: an upload buffer of 256 bytes, filled once.
@@ -7020,6 +7045,7 @@ impl HwRtManager {
             clamp_ib_pso,
             copy_vb_pso,
             sanitize_homogeneous_pso,
+            sanitize_u16_pso,
             empty_geometry,
             leases: Mutex::new(LeasePool::aging(demote_on())),
             kept_leases: Mutex::new(LeasePool::aging(demote_on())),
@@ -7332,6 +7358,7 @@ impl HwRtManager {
                 list.keep(&pool.stats);
                 unsafe { pool.stats.GetGPUVirtualAddress() + SANITIZE_COUNTS_AT }
             };
+            let pso = select_sanitize_homogeneous(pso, self.sanitize_u16_pso.as_ref(), &params);
             record_sanitize_homogeneous(&l, root, pso, graph.src_base, graph.dst_base, counts, &params, x, y);
             SANITIZE_GRAPH_ADMITTED.fetch_add(graph.tasks.len() as u64, Ordering::Relaxed);
             SANITIZE_GRAPH_SAVED.fetch_add((graph.tasks.len() - 1) as u64, Ordering::Relaxed);
@@ -10973,6 +11000,7 @@ mod tests {
     fn sanitize_graph_native_exact_paired() {
         let host = crate::host::host().expect("native D3D12 device");
         let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
+        let u16_pso = sanitize_u16_pipeline(&host.device, &hroot).expect("u16 specialization");
         let frequency = host.test_timestamp_frequency();
         assert!(frequency > 0);
         let mut stamps = None;
@@ -11051,7 +11079,8 @@ mod tests {
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
-            let run = |graph: bool| {
+            let run = |arm: u32| {
+                let graph = arm != 0;
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
                 let l = list4(&list).unwrap();
@@ -11065,7 +11094,8 @@ mod tests {
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
                 if graph && let Some((params, x, y)) = &admitted {
-                    record_sanitize_homogeneous(&l, &hroot, &homogeneous, src_va, dst_va, counts_va, params, *x, *y);
+                    let pso = select_sanitize_homogeneous(&homogeneous, (arm == 2).then_some(&u16_pso), params);
+                    record_sanitize_homogeneous(&l, &hroot, pso, src_va, dst_va, counts_va, params, *x, *y);
                 } else {
                     for t in &tasks {
                         let va = src_va + u64::from(t.src);
@@ -11108,14 +11138,32 @@ mod tests {
                 list.reset();
                 (ns, gpu_ns, record_ns)
             };
-            run(false); run(true);
+            run(0); run(2);
             for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let times = order.map(|arm| run(arm == 1));
+                let times = order.map(|arm| run(arm * 2));
                 let ns = times.map(|t| t.0);
                 let gpu_ns = times.map(|t| t.1);
                 let record_ns = times.map(|t| t.2);
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
+            }
+            // Only affected admitted graphs need an incremental generic-vs-specialized comparison.
+            if let Some((params, _, _)) = &admitted
+                && params[28] == 0 && params[29] == 0
+            {
+                assert!(std::ptr::eq(select_sanitize_homogeneous(&homogeneous, None, params), &homogeneous));
+                assert!(std::ptr::eq(select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params), &u16_pso));
+                run(1); run(2);
+                for block in 0..24 {
+                    for control in [true, false] {
+                        let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                        let times = order.map(|arm| run(if control { 1 } else { arm + 1 }));
+                        let ns = times.map(|t| t.0);
+                        let gpu_ns = times.map(|t| t.1);
+                        let record_ns = times.map(|t| t.2);
+                        println!("SANITIZE_U16_SPECIALIZED tasks={n} case={case} aa={control} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                    }
+                }
             }
         }
         }
