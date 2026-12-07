@@ -1,8 +1,7 @@
 name: DR XV semantic memory qualification
 on:
-  push:
-    branches:
-      - 'dev/dr15-semantic-*'
+  # An open DR XV PR already receives synchronize on every branch push.
+  # Keep manual dispatch for pre-PR branches; do not duplicate the full suite.
   pull_request:
     paths:
       - 'crates/victory-loader/**'
