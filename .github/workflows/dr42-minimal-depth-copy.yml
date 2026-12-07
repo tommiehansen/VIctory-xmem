@@ -12,6 +12,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-gpu --release --lib dr46_depth_legal_state_exact -- --nocapture --test-threads=1
       - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
       - run: cargo test --locked -p victory-gpu --release --lib dr24_readonly_depth_twin_actual_draws -- --nocapture --test-threads=1
   independent:
     runs-on: windows-latest
