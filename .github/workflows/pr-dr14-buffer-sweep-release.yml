@@ -1,7 +1,7 @@
 name: PR buffer sweep release qualification
 on:
   push:
-    branches: ['prc/dr14-buffer-sweep-two-copy-20261207']
+    branches: ['pr/dr21-buffer-sweep-direct-pair-20261207']
 permissions:
   contents: read
 jobs:
