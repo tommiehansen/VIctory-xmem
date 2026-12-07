@@ -669,6 +669,14 @@ impl Module {
         matches!(self.blocks[block].term, Some(Term::CondBr(_, a, b)) if a != b && (a == target || b == target))
     }
 
+    pub(crate) fn direct_conditional_predicate(&self, block: usize, target: usize) -> Option<(V, bool)> {
+        match self.blocks[block].term {
+            Some(Term::CondBr(cond, a, b)) if a != b && a == target => Some((cond, true)),
+            Some(Term::CondBr(cond, a, b)) if a != b && b == target => Some((cond, false)),
+            _ => None,
+        }
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
