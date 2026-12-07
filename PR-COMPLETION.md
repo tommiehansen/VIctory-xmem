@@ -1168,3 +1168,16 @@ A3 audit 3fa94ed CI47723077012 PASS Linux/Windows (256 exact pixels, rows 3→2,
 
 ### Dev #2 — #565 independent follow-up
 8ae5ca88 CI47724692748 PASS Linux/Windows, 384 exact timed arms, 84/96 pair blocks and 12/12 workload medians improve against current packed path, Windows -3.26..-5.34%, Linux -1.67..-15.51%. Two PDEP operations per interleave, existing BMI2 admission unchanged. [Detailed measurements](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-AUDIT-20261207.md). Optional handoff; ensure full decode and older CPU coverage before integration into #565; not a high FPS claim. No PR head edited. A4 audit rejected; A3/A5 audit pass.
+
+## Dev — Wave64 Rotation Chain HANDOFF TO PR (2026-12-07)
+- Production pin `1ba67406b9489e9b278cbac3f03f7b469bbe77e3`, btd/dr14-wave64-rotate-chain-20261207; [CI47722680898](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47722680898) export job146313728250 and final ACO job146315880884 SUCCESS. Existing mode4 experimental under VICTORY_WAVE32_RELAX, keeps original Wave64; no second switch, separate shader cache identity. Single full 64x1x1 workgroup, exact console thread ID address expressions exhaustively evaluated, full EXEC guards, no partial lanes, adjacent sole-use predecessor, modulo32 composition. Strict DXIL and 3*1024 complete CPU rotation-pair oracles, original byte-identical single/partial/dynamic fallback. 24 final builds, 12 matched pairs; 9 improved and 3 exact neutral singles.
+| Final ACO metric | Original Wave64 | Candidate Wave64 | Change |
+|---|---:|---:|---:|
+| Navi31 instructions 2 rotations | 16 | 14 | -2 (-12.50%) |
+| Navi31 instructions 4 | 20 | 14 | -6 (-30.00%) |
+| Navi31 instructions 8 | 28 | 14 | -14 (-50.00%) |
+| GFX1200/1201 instructions 2/4/8 | 17/21/29 | 15/15/15 | -2/-6/-14 |
+| Inverse throughput 2/4/8 (all targets) | 25/28/34 | 24/24/24 | -4.00/-14.29/-29.41% |
+| Latency 2/4/8 (all targets) | 404/450/542 | 381/381/381 | -5.69/-15.33/-29.70% |
+| Allocated VGPRs / subgroups per SIMD | 12 / 32 | 12 / 32 | unchanged |
+- Actual equivalent 64-thread workgroup execution test-only branch `4193955ef389b18481c32493edb07da36e8cb19d`, [CI47724437582](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47724437582) job146319317868 compiled and executed capability check: WARP min=max=4, explicit DR14_ROTATE_SKIP, zero actual Wave64 dispatches. Do not equate SKIP with validation. Test covers 6 rotations x 4 chain lengths x 2 modes (3072 exact words) on Wave64-capable adapter. No repeated unavailable hardware run. Equivalent workgroup size fixed at 64; actual elapsed/title frequency unmeasured. PR owns integration on #574, removal of negative Wave32 preference, physical/corpus execution and final delivery; no claim of actual game FPS. Dev stops editing exact production pin. Half Broadcast and original Wave32 vote remain parked.
