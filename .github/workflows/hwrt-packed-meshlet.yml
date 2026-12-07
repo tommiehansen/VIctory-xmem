@@ -2,7 +2,7 @@ name: HWRT packed meshlet qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-pressure-cold-oracle
+      - hwrt/issue-658-cache-derived-upload-admission
   workflow_dispatch:
 jobs:
   native-cache:
