@@ -1967,12 +1967,21 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.index_set = direct.is_some().then_some(self.index_stamp);
         }
-        self.settle_draw_targets(list);
+        self.settle_draw_targets_for_pipeline(list,p);
         true
     }
 
     #[inline]
-    pub(crate) fn settle_draw_targets(&mut self, list: &HostList) {
+    pub(crate) fn settle_draw_targets(&mut self,list:&HostList) {
+        self.settle_depth_impl(list,false);
+    }
+
+    pub(crate) fn settle_draw_targets_for_pipeline(&mut self,list:&HostList,p:&HostPipeline) {
+        self.settle_depth_impl(list,p.depth_readonly);
+    }
+
+    #[inline]
+    fn settle_depth_impl(&mut self,list:&HostList,pso_readonly:bool) {
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
         // the depth read state, together with the shader read states
@@ -1991,7 +2000,7 @@ impl State {
         } else {
             DEPTH_WRITE
         };
-        let settled_state = state | 0;
+        let settled_state = state | if pso_readonly {1<<31} else {0};
         if self.settled == (list.epoch(), self.depth, settled_state) {
             return;
         }
@@ -2015,7 +2024,7 @@ impl State {
                 list.twin_use(self.depth as This,false,true);
                 crate::list::ensure_state(list,self.depth as This,state);
             } else {
-                list.settle_depth_target(self.depth as This,state,self.depth_state!=DEPTH_READ);
+                list.settle_depth_target(self.depth as This,state,!pso_readonly && self.depth_state!=DEPTH_READ);
             }
         }
         self.settled = (list.epoch(), self.depth, settled_state);

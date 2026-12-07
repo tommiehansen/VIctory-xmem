@@ -518,6 +518,9 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Derived from the exact selected host PSO description, not guest
+    /// dynamic stencil reference or a cached pipeline address.
+    pub(crate) depth_readonly: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -535,6 +538,17 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+/// All depth and stencil writes are impossible, including either face's
+/// fail/depth-fail/pass operations. A disabled test or zero write mask is
+/// sufficient; all other operations remain conservative.
+fn depth_readonly(d:&D3D12_DEPTH_STENCIL_DESC)->bool {
+    let depth=d.DepthEnable.as_bool() && d.DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ZERO;
+    let stencil=d.StencilEnable.as_bool() && d.StencilWriteMask!=0 &&
+        [d.FrontFace,d.BackFace].iter().any(|f|
+            [f.StencilFailOp,f.StencilDepthFailOp,f.StencilPassOp].iter().any(|op|*op!=D3D12_STENCIL_OP_KEEP));
+    !depth&&!stencil
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -794,6 +808,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                depth_readonly: false,
                 pso,
                 root,
                 stages: bound,
@@ -857,6 +872,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                depth_readonly: depth_readonly(&g.depth),
                 pso,
                 root,
                 stages: bound,
@@ -986,6 +1002,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            depth_readonly: depth_readonly(&g.depth),
             pso,
             root,
             stages: bound,
@@ -2021,6 +2038,285 @@ void main(uint3 id : SV_DispatchThreadID) {
             if let Some((pair,_))=&placement {
                 assert_eq!(slot::<extern "system" fn(This)->u32>(pair[1],0x10)(pair[1]),0);
                 println!("DR26_PLACED_ALIAS actual overlapping host/title heaps, distinct twins, exact pixels");
+            }
+            assert_eq!(slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
+        }
+        assert!(failures.is_empty(),"positive medians {failures:?}");
+    }
+    #[test]
+    fn dr27_pso_ownership_actual_draws() {
+        dr31_pso_independent_fixture(None);
+    }
+
+    #[test]
+    fn dr31_pso_independent_arm() {
+        let arm=std::env::var("VICTORY_DR31_ARM").expect("independent arm");
+        assert!(matches!(arm.as_str(),"baseline"|"candidate"));
+        dr31_pso_independent_fixture(Some(arm=="baseline"));
+    }
+
+    fn dr31_pso_independent_fixture(independent:Option<bool>) {
+        use crate::object::{This,slot};
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_5");
+        let ps=compile(&dxc,dir.path(),PS,"ps_6_5");
+        let (root,_)=root_signature(device,&[],&[],false).unwrap();
+        let count_copies=||crate::resource::TWINS[3].load(Ordering::Relaxed);
+        let mut failures=Vec::new();
+        // All descriptors are writable. Only immutable PSO state proves
+        // absence of writes. This is a test-only activation, not State integration.
+        for (format,kind,readonly) in [
+            (40u32,"depth_mask_zero",true),(40,"depth_disabled",true),(40,"depth_write",false),
+            (45,"stencil_disabled",true),(45,"stencil_mask_zero",true),
+            (45,"stencil_keep",true),(45,"stencil_write",false),
+        ] {
+            let flags=0u32;
+            let twin_expected=true;
+            let resource=crate::resource::dr24_test_depth(format,if twin_expected {6}else{2});
+            let depth=crate::resource::host_copy(resource).expect("actual depth texture");
+            let twin=crate::resource::twin(resource);
+            assert_eq!(twin.is_some(),twin_expected);
+            let dsv_write=host.dsv(&depth.texture,Some(&D3D12_DEPTH_STENCIL_VIEW_DESC{
+                Format:DXGI_FORMAT(format as i32),ViewDimension:D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags:D3D12_DSV_FLAG_NONE,..Default::default()
+            }));
+            let dsv_desc=D3D12_DEPTH_STENCIL_VIEW_DESC{
+                Format:DXGI_FORMAT(format as i32),ViewDimension:D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags:D3D12_DSV_FLAGS(flags as i32),..Default::default()
+            };
+            let dsv=host.dsv(&depth.texture,Some(&dsv_desc));
+            let mut slot_mem=[0u64;16];
+            let handle=slot_mem.as_mut_ptr() as u64;
+            // Title-format descriptor layout, not an already-resolved host view.
+            crate::descriptor::create_dsv(std::ptr::null(),resource,&[format,3,flags,0,0,0],handle);
+            let mut g=GraphicsState::default();
+            g.depth_format=DXGI_FORMAT(format as i32);
+            g.depth.DepthEnable=true.into();
+            g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+            g.depth.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+            g.depth.StencilEnable=(kind.starts_with("stencil") && kind!="stencil_disabled").into();
+            if kind=="depth_disabled" {g.depth.DepthEnable=false.into();g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;}
+            if kind=="depth_write" {g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;}
+            if kind=="stencil_mask_zero" {g.depth.StencilWriteMask=0;}
+            if matches!(kind,"stencil_mask_zero"|"stencil_write") {
+                g.depth.FrontFace.StencilPassOp=D3D12_STENCIL_OP_REPLACE;
+                g.depth.BackFace.StencilPassOp=D3D12_STENCIL_OP_REPLACE;
+            }
+            let writes_depth=g.depth.DepthEnable.as_bool() && g.depth.DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ZERO;
+            let writes_stencil=g.depth.StencilEnable.as_bool() && g.depth.StencilWriteMask!=0
+                && [g.depth.FrontFace,g.depth.BackFace].iter().any(|f|
+                    [f.StencilFailOp,f.StencilDepthFailOp,f.StencilPassOp].iter().any(|op|*op!=D3D12_STENCIL_OP_KEEP));
+            assert_eq!(readonly,!writes_depth&&!writes_stencil);
+            g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+            g.targets.NumRenderTargets=1;
+            g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+            let desc=D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+                pRootSignature:unsafe{std::mem::transmute_copy(&root)},
+                VS:code(&vs),PS:code(&ps),BlendState:g.blend,SampleMask:g.sample_mask,
+                RasterizerState:g.rasterizer,DepthStencilState:g.depth,
+                PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets:1,RTVFormats:g.targets.RTFormats,DSVFormat:g.depth_format,
+                SampleDesc:g.samples,..Default::default()
+            };
+            let pso:ID3D12PipelineState=unsafe{device.CreateGraphicsPipelineState(&desc).unwrap()};
+            let selected=HostPipeline {compute:false,mesh:false,depth_readonly:depth_readonly(&desc.DepthStencilState),
+                pso:pso.clone(),root:root.clone(),stages:Vec::new(),slots:0,inputs:Vec::new(),rects:false,
+                name:String::new(),state:String::new()};
+            assert_eq!(selected.depth_readonly,readonly);
+            let mut color:Option<ID3D12Resource>=None;
+            unsafe{device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:64,Height:64,
+                    DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc:g.samples,Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();}
+            let color=color.unwrap();
+            let rtv=host.rtv(Some(&color),None);
+            let readback=|bytes:u64| {
+                let mut out:Option<ID3D12Resource>=None;
+                unsafe{device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                    D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+                        Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:bytes,Height:1,
+                        DepthOrArraySize:1,MipLevels:1,SampleDesc:g.samples,
+                        Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+                    },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut out).unwrap();}
+                out.unwrap()
+            };
+            let color_read=readback(16384);
+            let twin_read=twin.as_ref().map(|t|{
+                let mut fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                let mut bytes=0;
+                unsafe{device.GetCopyableFootprints(&t.colour.texture.GetDesc(),0,1,0,
+                    Some(&mut fp),None,None,Some(&mut bytes));}
+                (readback(bytes),fp)
+            });
+            let copy_out=|list:&crate::host::HostList,from:&ID3D12Resource,to:&ID3D12Resource,fp:D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+                let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(to)},
+                    Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:fp}};
+                let src=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(from)},
+                    Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                unsafe{list.list.CopyTextureRegion(&dst,0,0,0,&src,None);}
+            };
+            let initialize=|| {
+            let init=host.new_list().unwrap();
+            init.twin_use(resource,false,true);
+            crate::list::ensure_state(&init,resource,0x10);
+            unsafe{init.list.ClearDepthStencilView(dsv_write,if format==45 {D3D12_CLEAR_FLAGS(3)}else{D3D12_CLEAR_FLAG_DEPTH},1.0,37,None);}
+            if twin_expected {assert!(init.twin_use(resource,true,false));}
+            init.close();
+            host.execute(&[&init]);
+            };
+            let profile=std::cell::Cell::new(false);
+            let phases=std::cell::Cell::new([0u128;5]);
+            let run=|legacy:bool,split:bool| {
+                initialize();
+                crate::draw::DR24_TWIN_LEGACY.set(false);
+                let before=count_copies();
+                let began=std::time::Instant::now();
+                let list=host.new_list().unwrap();
+                let mut stamp=profile.get().then(std::time::Instant::now);
+                let mut times=[0u128;5];
+                if let Some(t)=stamp { times[0]=t.duration_since(began).as_nanos(); }
+                let mut state=crate::draw::State::default();
+                state.set_targets(&list,&[],handle);
+                if legacy {state.settle_draw_targets(&list);}
+                else {state.settle_draw_targets_for_pipeline(&list,&selected);}
+                if let Some(t)=stamp {
+                    let now=std::time::Instant::now();
+                    times[1]=now.duration_since(t).as_nanos();
+                    stamp=Some(now);
+                }
+                unsafe {
+                    list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                    list.list.OMSetRenderTargets(1,Some(&rtv),false,Some(&dsv));
+                    list.list.RSSetViewports(&[D3D12_VIEWPORT{Width:64.0,Height:64.0,MaxDepth:1.0,..Default::default()}]);
+                    list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:64,bottom:64}]);
+                    list.list.SetGraphicsRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    list.list.OMSetStencilRef(91);
+                    list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    list.list.DrawInstanced(3,1,0,0);
+                    list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                copy_out(&list,&color,&color_read,D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                    Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:64,Height:64,Depth:1,RowPitch:256}
+                });
+                unsafe{list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);}
+                let consumer_ns=std::cell::Cell::new(0u128);
+                let consume=|list:&crate::host::HostList| {
+                    let started=profile.get().then(std::time::Instant::now);
+                    if let (Some(t),Some((read,fp)))=(&twin,&twin_read) {
+                        assert!(list.twin_use(resource,true,false));
+                        list.settle(&t.colour,0x800);
+                        copy_out(list,&t.colour.texture,read,*fp);
+                        list.settle(&t.colour,8);
+                    }
+                    if let Some(started)=started {consumer_ns.set(started.elapsed().as_nanos());}
+                };
+                if let Some(t)=stamp {
+                    let now=std::time::Instant::now();
+                    times[2]=now.duration_since(t).as_nanos();
+                    stamp=Some(now);
+                }
+                if split {
+                    list.close();
+                    host.execute(&[&list]);
+                    let next=host.new_list().unwrap();
+                    consume(&next);
+                    next.close();
+                    host.execute(&[&next]);
+                } else {
+                    consume(&list);
+                    list.close();
+                    host.execute(&[&list]);
+                }
+                let elapsed=began.elapsed().as_nanos();
+                if let Some(t)=stamp {
+                    times[3]=consumer_ns.get();
+                    times[4]=t.elapsed().as_nanos().saturating_sub(times[3]);
+                    let previous=phases.get();
+                    phases.set(std::array::from_fn(|i|previous[i]+times[i]));
+                }
+                assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
+                let mut ptr=std::ptr::null_mut();
+                unsafe {
+                    color_read.Map(0,None,Some(&mut ptr)).unwrap();
+                    assert!(std::slice::from_raw_parts(ptr.cast::<u32>(),4096).iter().all(|&p|p==u32::MAX));
+                    color_read.Unmap(0,None);
+                }
+                if let Some((read,fp))=&twin_read {
+                    let bytes=if format==55 {2}else if format==40 {4}else{1};
+                    unsafe{
+                        read.Map(0,None,Some(&mut ptr)).unwrap();
+                        let expected: &[u8]=if kind=="depth_write" {&[0,0,0,63]}
+                            else if format==40 {&[0,0,128,63]}
+                            else if kind=="stencil_write" {&[91]}else{&[37]};
+                        for y in 0..64usize {
+                            let row=std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize+y*fp.Footprint.RowPitch as usize),64*bytes);
+                            assert!(row.chunks_exact(bytes).all(|p|p==expected));
+                        }
+                        read.Unmap(0,None);
+                    }
+                }
+                (elapsed,count_copies()-before)
+            };
+            for split in [false,true] {
+                if let Some(legacy)=independent {
+                    // A fresh process for each entire arm. Warm each workload
+                    // identically, then measure eight actual complete paths.
+                    for _ in 0..4 {
+                        let (_,copies)=run(legacy,split);
+                        assert_eq!(copies,u64::from(legacy||!readonly));
+                    }
+                    let mut ns=0u128;
+                    for _ in 0..8 {
+                        let (elapsed,copies)=run(legacy,split);
+                        assert_eq!(copies,u64::from(legacy||!readonly));
+                        ns+=elapsed;
+                    }
+                    println!("DR31_PSO_INDEPENDENT kind={kind} split={split} legacy={legacy} ns={ns} exact");
+                    continue;
+                }
+                let (_,base)=run(true,split);
+                let (_,candidate)=run(false,split);
+                let expected_base=u64::from(twin_expected);
+                let expected_candidate=u64::from(twin_expected&&!readonly);
+                assert_eq!((base,candidate),(expected_base,expected_candidate));
+                println!("DR27_PSO_COPIES kind={kind} format={format} flags={flags} twin={twin_expected} split={split} baseline={base} candidate={candidate} exact");
+                let measure=|legacy| (0..8).map(|_|run(legacy,split).0).sum::<u128>();
+                // Profile separate paired blocks, never time instrumentation
+                // inside the original strict full-path gates.
+                if !readonly {
+                    profile.set(true);
+                    for pair in 0..4 {
+                        for legacy in if pair%2==0 {[true,false]}else{[false,true]} {
+                            phases.set([0;5]);
+                            let _=measure(legacy);
+                            let [create,bind,record,consumer,submit]=phases.get();
+                            println!("DR30_PSO_PHASE kind={kind} split={split} pair={pair} legacy={legacy} create_ns={create} bind_ns={bind} record_ns={record} consumer_ns={consumer} submit_ns={submit}");
+                        }
+                    }
+                    profile.set(false);
+                    
+                }
+                let mut deltas=Vec::new();
+                for pair in 0..16 {
+                    let (b,c)=if pair%2==0 {(measure(true),measure(false))}
+                        else {let c=measure(false);(measure(true),c)};
+                    deltas.push((c as f64/b as f64-1.0)*100.0);
+                    println!("DR27_PSO_PAIR kind={kind} format={format} flags={flags} twin={twin_expected} split={split} pair={pair} baseline_ns={b} candidate_ns={c}");
+                }
+                deltas.sort_by(f64::total_cmp);
+                let median=(deltas[7]+deltas[8])/2.0;
+                println!("DR27_PSO_GATE kind={kind} format={format} flags={flags} twin={twin_expected} split={split} pct={median:+.6}");
+                if median>0.0 {failures.push((format,flags,twin_expected,split,median));}
             }
             assert_eq!(slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
         }
