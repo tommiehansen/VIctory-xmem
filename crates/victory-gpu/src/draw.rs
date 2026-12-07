@@ -663,7 +663,7 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: RootSrvSlots,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, RootUavProof)>,
     /// The list ran and its dynamic slots were given back.
@@ -773,6 +773,64 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+// Two alternating root SRVs are common in mutation-heavy draws. Own the
+// exact slots inline, rather than duplicating their Arc or re-querying a map.
+#[derive(Default)]
+struct RootSrvSlots {
+    first: [Option<((usize,u64),RootSlot)>;2],
+    rest: std::collections::HashMap<(usize,u64),RootSlot>,
+}
+impl RootSrvSlots {
+    fn clear(&mut self) {self.first=[None,None];self.rest.clear();}
+    fn get_or_make(&mut self,key:(usize,u64),inline:bool,make:impl FnOnce()->Option<RootSlot>)->Option<&RootSlot> {
+        if inline || self.first.iter().any(Option::is_some) {
+            if let Some(i)=self.first.iter().position(|p|p.as_ref().is_some_and(|p|p.0==key)){
+                return self.first[i].as_ref().map(|p|&p.1);
+            }
+            if inline && let Some(i)=self.first.iter().position(Option::is_none) {
+                if self.rest.contains_key(&key){return self.rest.get(&key);}
+                self.first[i]=Some((key,make()?));
+                return self.first[i].as_ref().map(|p|&p.1);
+            }
+        }
+        use std::collections::hash_map::Entry;
+        match self.rest.entry(key) {
+            Entry::Occupied(e)=>Some(e.into_mut()),
+            Entry::Vacant(e)=>Some(e.insert(make()?)),
+        }
+    }
+    #[cfg(test)]
+    fn get(&self,key:&(usize,u64))->Option<&RootSlot>{
+        self.first.iter().flatten().find(|p|&p.0==key).map(|p|&p.1).or_else(||self.rest.get(key))
+    }
+    #[cfg(test)]
+    fn insert(&mut self,key:(usize,u64),value:RootSlot){
+        if let Some(p)=self.first.iter_mut().flatten().find(|p|p.0==key){p.1=value;}
+        else{self.rest.insert(key,value);}
+    }
+    #[cfg(test)]
+    fn values(&self)->impl Iterator<Item=&RootSlot>{
+        self.first.iter().flatten().map(|p|&p.1).chain(self.rest.values())
+    }
+}
+#[cfg(test)]
+#[test]
+fn dr30_root_srv_inline_exact(){
+    let mut slots=RootSrvSlots::default();
+    for i in 0..4 {
+        let key=(1,i);
+        assert_eq!(slots.get_or_make(key,true,||Some((i as u32,None))).unwrap().0,i as u32);
+    }
+    for i in 0..4 {
+        assert_eq!(slots.get_or_make((1,i),true,||panic!("duplicate")).unwrap().0,i as u32);
+    }
+    assert_eq!(slots.values().count(),4);
+    assert!(slots.get_or_make((2,0),true,||None).is_none());
+    slots.clear();
+    assert_eq!(slots.values().count(),0);
+}
+
 
 /// Readiness of the exact retained UAV slot, independently of its current
 /// root parameter. Root changes still rebind the driver descriptor.
@@ -3465,16 +3523,12 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        use std::collections::hash_map::Entry;
-        let slot = match self.root_srv_slots.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
+        let dynamic=&mut self.dynamic;
+        let Some(slot)=self.root_srv_slots.get_or_make(key,reuse,||{
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
-                    return false;
-                };
-                self.dynamic.push((key.0, index, 1));
-                let slot = entry.insert((index, shadow.map(|(_,s)|s)));
+                let index=host.dynamic(1)?;
+                dynamic.push((key.0,index,1));
+                let slot=(index,shadow.map(|(_,s)|s));
                 match address.zip(slot.1.as_ref()) {
                     Some((a, s)) => {
                         let offset = root_shadow_offset(s, a);
@@ -3497,9 +3551,8 @@ impl State {
                     }
                     None => host.null_raw_at(index),
                 }
-                slot
-            }
-        };
+                Some(slot)
+        }) else {return false;};
         // As for root descriptors (`root_view`): all that is left of the
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
