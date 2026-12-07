@@ -290,20 +290,52 @@ impl Held<'_> {
 
     // Walk the existing ordered notes once per shard, not one tree lookup
     // for every page. The same locks cover both note publication and masks.
+    #[cfg(test)]
     fn semantic_masks(&self,first:usize,last:usize,prior:u64)->Vec<u16>{
         if prior==0{return vec![WHOLE;last-first];}
         let mut masks=vec![0;last-first];
+        self.semantic_masks_remaining(first,last,prior,&mut masks);
+        masks
+    }
+
+    // Publish the exact same kernel notes under the original held locks.
+    // A freshly written whole page already proves every dirty bit;
+    // neither a second tree traversal nor a per-part hash lookup can
+    // strengthen that proof. Preserve all earlier partial-page history.
+    fn semantic_note_cut(&mut self,first:usize,last:usize,prior:u64,cut:u64,
+        written:&[(usize,u16)])->Vec<u16>{
+        if prior==0{
+            for &(page,parts) in written{self.note(page,parts,cut);}
+            return vec![WHOLE;last-first];
+        }
+        let mut masks=vec![0;last-first];
+        let mut whole=0;
+        for &(page,parts) in written{
+            self.note(page,parts,cut);
+            if cut>prior && parts==WHOLE && first<=page && page<last{
+                let mask=&mut masks[page-first];
+                if *mask!=WHOLE{*mask=WHOLE;whole+=1;}
+            }
+        }
+        if whole!=masks.len(){
+            self.semantic_masks_remaining(first,last,prior,&mut masks);
+        }
+        masks
+    }
+
+    fn semantic_masks_remaining(&self,first:usize,last:usize,prior:u64,masks:&mut[u16]){
         let mut from=first;
         let shard_pages=1usize<<SHARD_SHIFT;
         while from<last{
             let to=last.min(from.saturating_add(shard_pages-(from&(shard_pages-1))));
             let shard=self.shard(from);
             for (&page,&written) in shard.written.range(from..to){
-                if written>prior{masks[page-first]=shard.parts_since(page,prior);}
+                if written>prior && masks[page-first]!=WHOLE{
+                    masks[page-first]=shard.parts_since(page,prior);
+                }
             }
             from=to;
         }
-        masks
     }
 
     /// The notes of pages `[first, last)` in page order; their parts held.
@@ -738,8 +770,7 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u1
     let j=journal();
     let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);
     let cut=next_asking();
-    for &(page,parts) in &written{held.note(page,parts,cut);}
-    let masks=held.semantic_masks(first,last,prior);
+    let masks=held.semantic_note_cut(first,last,prior,cut,&written);
     Some((cut,masks))
 }
 
@@ -5094,6 +5125,45 @@ mod port7_tests {
         }
         assert_eq!(cases,7168);
         println!("DR15_SEMANTIC_JOURNAL_RANGE_EXACT cases={cases}");
+    }
+
+    #[test]
+    fn dr15_semantic_whole_cut_exact(){
+        const P:usize=1<<SHARD_SHIFT;
+        let mut seed=0x5ca1ab1eu64;
+        let mut cases=0;
+        for center in [P,63*P,64*P,129*P]{
+            let first=center-32;
+            let last=center+32;
+            let notes=Notes::new();
+            let oracle=Notes::new();
+            let mut actual=notes.hold(shards_of(first,last),true);
+            let mut reference=oracle.hold(shards_of(first,last),true);
+            for cut in 1..=1024u64{
+                let prior=if cut%11==0{cut+1}else{cut.saturating_sub(rng(&mut seed,32) as u64)};
+                let mut writes=Vec::new();
+                for page in first..last{
+                    let choose=rng(&mut seed,5);
+                    if cut%4==0 || choose==0{
+                        writes.push((page,WHOLE));
+                        if choose==0{writes.push((page,WHOLE));}
+                    }else if choose<3{
+                        writes.push((page,1u16<<rng(&mut seed,16)));
+                    }
+                }
+                for &(page,parts) in &writes{reference.note(page,parts,cut);}
+                let expected=reference.semantic_masks(first,last,prior);
+                assert_eq!(actual.semantic_note_cut(first,last,prior,cut,&writes),expected);
+                for page in first..last{
+                    let a=actual.shard(page);let b=reference.shard(page);
+                    assert_eq!(a.written.get(&page),b.written.get(&page));
+                    assert_eq!(a.parts.get(&page),b.parts.get(&page));
+                }
+                cases+=1;
+            }
+        }
+        println!("DR15_SEMANTIC_WHOLE_CUT_EXACT cases={cases}");
+        assert_eq!(cases,4096);
     }
 
     /// The parts of a range, its pieces, and what is read of it a part at a
