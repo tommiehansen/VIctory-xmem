@@ -1,0 +1,62 @@
+name: HWRT dedicated map safety qualification
+on:
+  push:
+    branches:
+      - hwrt/713-null-map-independent-20261207
+jobs:
+  integration:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib upload_mapping_rejects_null_and_unmaps_exactly_once -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib compact_upload_charge_matches_aligned_width -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib zero_skip_admission_preserves_original_small_padded_and_pressure_routes -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib small_initialization_requires_full_visible_width -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture 2>&1 | tee meshlet.log
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib meshlet_block_retirement_transfer_exact -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a meshlet.log
+          python - <<'PY'
+          import re
+          from collections import defaultdict
+          from statistics import median
+          specs = {"actual_meshlet_cache": (3,8,1), "cold_cache": (5,16,2), "raw_blocked": (2,24,2), "packed_revisit": (3,16,2), "cold_blocked": (2,24,2), "meshlet_upload": (4,8,1), "block_retire": (2,24,2)}
+          data = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [[], []])))
+          for line in open("meshlet.log", encoding="utf-8", errors="replace"):
+              m = re.search(r"\b(" + "|".join(specs) + r"),([^,]+),(\d+),(false|true|original|packed),(\d+)", line)
+              if m:
+                  name, shape, block, variant, ns = m.groups()
+                  data[name][shape][int(block)][int(variant in ("true", "packed"))].append(int(ns))
+          failures = 0
+          for name, (shapes, blocks, samples) in specs.items():
+              assert len(data[name]) == shapes, (name, len(data[name]), shapes)
+              for shape, rows in sorted(data[name].items()):
+                  assert set(rows) == set(range(blocks)), (name,shape)
+                  assert all(len(a)==samples and len(b)==samples and min(a+b)>0 for a,b in rows.values()), (name,shape)
+                  delta = median([(median(b)/median(a)-1)*100 for a,b in rows.values()])
+                  print("CURSOR QUAL",name,shape,delta)
+                  if shape != "aa":
+                      failures += delta > 0
+          print("Map qualification failures:", failures)
+          assert failures == 0
+          PY
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          rustc --edition=2024 --test -O crates/victory-gpu/src/hwrt/native_cache_differential.rs -o /tmp/native_cache
+          /tmp/native_cache --nocapture --test-threads=1
