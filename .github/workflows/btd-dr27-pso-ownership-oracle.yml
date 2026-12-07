@@ -1,0 +1,14 @@
+name: DR XXVII PSO ownership test-only oracle
+on:
+  push:
+    branches: ['btd/dr27-pso-ownership-oracle-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr27_pso_ownership_actual_draws -- --nocapture --test-threads=1
