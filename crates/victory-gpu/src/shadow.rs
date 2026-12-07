@@ -1644,7 +1644,9 @@ pub(crate) fn peek_replication(address:u64,len:u64)->Option<Arc<Shadow>>{
         }
     };
     if !shadow.in_place() || shadow.offset_in(address).is_none() || shadow.left(address)<len{return None;}
-    card_reads(Some(shadow),address,len)
+    // Inspection only. The canonical VA proof and accepted list refresh
+    // request residency; avoid another lazy request on a rejected route.
+    Some(shadow)
 }
 
 #[cfg(test)]
