@@ -1,7 +1,7 @@
-name: Dev2 DR19 native Wave64 correctness
+name: Dev2 DR19 native Wave64 direct scalar mask
 on:
   push:
-    branches: ['dev2/dr19-dpp-native64-fix-20261207']
+    branches: ['dev2/dr19-dpp-native64-scalar-source-20261207']
   workflow_dispatch:
 permissions:
   contents: read
