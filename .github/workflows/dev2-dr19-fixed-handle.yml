@@ -1,0 +1,34 @@
+name: Dev2 DR19 fixed record handle
+on:
+  push:
+    branches: ['dev2/dr19-fixed-record-handle-20261207']
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_NATIVE_ABI_EXPORT: ${{ github.workspace }}/abi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib dr19_fixed_handle_compile_exact_fallback -- --nocapture
+          cargo test --locked -p victory-shader --lib dr19_fixed_handle_gpu_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
+          test "$(grep -c DR19_FIXED_HANDLE_GPU_EXACT abi.log)" = 4
+          test "$(find abi -name '*.dxil' | wc -l)" = 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr19-fixed-handle-dxil
+          path: |
+            abi
+            abi.log
