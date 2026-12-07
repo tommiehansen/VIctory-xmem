@@ -20,6 +20,8 @@ const _: () = assert!(JOBS == 1 << 8);
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
+/// Native packet coalescing is only admitted for the larger profitable runs.
+pub(crate) const NATIVE_MIN: u32 = 24;
 /// The source buffers a pass can read.
 pub(crate) const SOURCES: usize = 4;
 /// The most executions charged by one job: the most a record costs (2^26)
@@ -91,7 +93,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
 #if VECTOR_ARGUMENT_CLAMP
-        if (words >= 3) {
+        // The small/mixed batch regression was isolated in DR39. Long
+        // batches amortize the vector path; preserve the scalar loads below
+        // that threshold and retain all original timing gates.
+        bool vector_record = words >= 3 && (!VECTOR_LONG_ONLY || count >= 128);
+        if (vector_record) {
             uint4 v = load_record(job.x & 3, job.y, words);
             record[0] = v.x; record[1] = v.y; record[2] = v.z; record[3] = v.w;
             if (words == 5) record[4] = load(job.x & 3, job.y + 16);
@@ -243,9 +249,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
 #if VECTOR_ARGUMENT_CLAMP
-    if (words == 3) {
+    bool vector_store = !VECTOR_LONG_ONLY || count >= 128;
+    if (vector_store && words == 3) {
         dst_args.Store3(job.z, uint3(record[0],record[1],record[2]));
-    } else if (words >= 4) {
+    } else if (vector_store && words >= 4) {
         dst_args.Store4(job.z, uint4(record[0],record[1],record[2],record[3]));
         if (words == 5) dst_args.Store(job.z+16, record[4]);
     } else {

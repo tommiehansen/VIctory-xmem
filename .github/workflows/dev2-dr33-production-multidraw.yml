@@ -17,13 +17,14 @@ jobs:
           set -euo pipefail
           cargo test --locked -p victory-gpu --release --lib dr33_ -- --nocapture --test-threads=1 | tee runtime.log
           grep 'DR33_STREAM_EXACT' runtime.log
+          grep 'DR39_NATIVE_STREAM_EXACT' runtime.log
           grep 'DR33_CLAMP_TABLE_EXACT' runtime.log
           grep 'DR37_PADDED_TABLE_EXACT' runtime.log
           cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee draw.log
           cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee state.log
           grep 'DR34_STATE_EXACT' state.log
-          test "$(grep -c 'DR34_STATE_PAIR count=' state.log)" -eq 96
-          test "$(grep -c 'DR34_STATE_GATE count=' state.log)" -eq 4
+          test "$(grep -c 'DR34_STATE_PAIR count=' state.log)" -eq 120
+          test "$(grep -c 'DR34_STATE_GATE count=' state.log)" -eq 5
           grep 'DR33_DRAW_EXACT' draw.log
           test "$(grep -c 'DR33_DRAW_PAIR ' draw.log)" -eq 192
           test "$(grep -c 'DR33_DRAW_GATE ' draw.log)" -eq 8
@@ -32,23 +33,29 @@ jobs:
           test "$(grep -c 'DR37_GROUPED_PAIR ' draw.log)" -eq 192
           test "$(grep -c 'DR37_GROUPED_GATE ' draw.log)" -eq 8
           cargo test --locked -p victory-gpu --release --lib dr37_state_coalesced_exact -- --ignored --nocapture --test-threads=1 | tee grouped.log
-          grep 'DR34_STATE_EXACT pixels=221184' grouped.log
-          test "$(grep -c 'DR34_STATE_GATE count=' grouped.log)" -eq 4
+          grep 'DR34_STATE_EXACT pixels=276480' grouped.log
+          test "$(grep -c 'DR34_STATE_GATE count=' grouped.log)" -eq 5
           cargo test --locked -p victory-gpu --release --lib warp_batch_charges_every_execution -- --nocapture --test-threads=1
           cargo test --locked -p victory-gpu --release --lib dr38_small_instance_clamp -- --ignored --nocapture --test-threads=1 | tee clamp.log
           grep 'DR38_CLAMP_EXACT' clamp.log
           test "$(grep -c 'DR38_CLAMP_BLOCK ' clamp.log)" -eq 48
           test "$(grep -c 'DR38_CLAMP_GATE ' clamp.log)" -eq 16
           VICTORY_CLAMP_SMALL_INSTANCE=1 cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee clamp-state.log
-          grep 'DR34_STATE_EXACT pixels=221184' clamp-state.log
+          grep 'DR34_STATE_EXACT pixels=276480' clamp-state.log
           cargo test --locked -p victory-gpu --release --lib dr39_vector_argument_clamp -- --ignored --nocapture --test-threads=1 | tee vector.log
           grep 'DR38_CLAMP_EXACT words=354456' vector.log
           test "$(grep -c 'DR38_CLAMP_BLOCK ' vector.log)" -eq 48
           test "$(grep -c 'DR38_CLAMP_GATE ' vector.log)" -eq 16
           VICTORY_CLAMP_VECTOR_ARGS=1 cargo test --locked -p victory-gpu --release --lib dr34_state_multidraw_exact -- --ignored --nocapture --test-threads=1 | tee vector-state.log
-          grep 'DR34_STATE_EXACT pixels=221184' vector-state.log
+          grep 'DR34_STATE_EXACT pixels=276480' vector-state.log
           VICTORY_CLAMP_VECTOR_ARGS=1 cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee vector-draw.log
           grep 'DR33_DRAW_EXACT' vector-draw.log
+          cargo test --locked -p victory-gpu --release --lib dr39_vector_long_clamp -- --ignored --nocapture --test-threads=1 | tee vector-long.log
+          grep 'DR38_CLAMP_EXACT words=354456' vector-long.log
+          test "$(grep -c 'DR38_CLAMP_GATE ' vector-long.log)" -eq 16
+          VICTORY_MULTIDRAW_TEST_LARGE=1 cargo test --locked -p victory-gpu --release --lib dr33_multidraw_warp -- --ignored --nocapture --test-threads=1 | tee native-large.log
+          grep 'DR33_DRAW_EXACT pixels=3538944' native-large.log
+          test "$(grep -c 'DR33_DRAW_GATE ' native-large.log)" -eq 8
           cargo check --locked -p victory-gpu --features diagnostics
       - uses: actions/upload-artifact@v4
         if: always()
@@ -64,6 +71,8 @@ jobs:
             vector.log
             vector-state.log
             vector-draw.log
+            vector-long.log
+            native-large.log
   linux:
     runs-on: ubuntu-latest
     steps:

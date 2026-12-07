@@ -686,7 +686,11 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
 }
 
 fn batch_vector_source() -> String {
-    format!("#define VECTOR_ARGUMENT_CLAMP 1\n{}", batch::SOURCE)
+    format!("#define VECTOR_ARGUMENT_CLAMP 1\n#define VECTOR_LONG_ONLY 0\n{}", batch::SOURCE)
+}
+
+fn batch_vector_long_source() -> String {
+    format!("#define VECTOR_ARGUMENT_CLAMP 1\n#define VECTOR_LONG_ONLY 1\n{}",batch::SOURCE)
 }
 
 fn batch_small_instance_source() -> String {
@@ -699,7 +703,9 @@ fn batch_clamp() -> Option<&'static Clamp> {
     CLAMP
         .get_or_init(|| {
             let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| {
-                let source = if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
+                let source = if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="long") {
+                    batch_vector_long_source()
+                } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
                     batch_vector_source()
                 } else if std::env::var_os("VICTORY_CLAMP_SMALL_INSTANCE").is_some_and(|v| v=="1") {
                     batch_small_instance_source()
@@ -3485,7 +3491,9 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         unsafe{for i in 0..32u32 { for (v,(dx,dy)) in [(0f32,0f32),(8.,0.),(0.,8.)].into_iter().enumerate(){ let p=vertex_ptr.add((i as usize*3+v)*12).cast::<u32>(); p.write(((i%8*8) as f32+dx).to_bits());p.add(1).write(((i/8*8) as f32+dy).to_bits());p.add(2).write(i); } }}
         let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(32*3*2);
         unsafe{for i in 0..96u16{indices_ptr.cast::<u16>().add(i as usize).write(i);}}
-        let pass=if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
+        let pass=if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v|v=="long") {
+            make_from(&warp.device,&batch_vector_long_source())
+        } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
             make_from(&warp.device,&batch_vector_source())
         } else {make_from(&warp.device,batch::SOURCE)}.expect("existing clamp");
         let (stamp_back,stamp_ptr,_)=warp.shared_buffer(32);
@@ -3498,6 +3506,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         };
         let frequency=unsafe{warp.queue.GetTimestampFrequency().unwrap()} as f64;
         let mut pixels=0u64;
+        let large_only=std::env::var_os("VICTORY_MULTIDRAW_TEST_LARGE").is_some_and(|v|v=="1");
         for kind in [0u32,1]{
             let stride=batch::words(kind).unwrap()*4;
             let single=warp.signature(kind,stride);
@@ -3520,8 +3529,10 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     unsafe { warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1); }
                     let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
                     assert_eq!(table.place(7,0,kind),Some(0));
+                    let native_admitted=arm==2 && (!large_only || count>=batch::NATIVE_MIN);
+                    let packed=arm==1 || native_admitted;
                     let at=if arm==3 {table.place_run_if(7,64,kind,stride,count,false,||Some(())).unwrap().0}
-                    else if arm!=0{table.place_run(7,64,kind,stride,count).unwrap()}else{
+                    else if packed{table.place_run(7,64,kind,stride,count).unwrap()}else{
                         for i in 0..count{assert_eq!(table.place(7,64+u64::from(i*stride),kind),Some(u64::from((i+1)*batch::SLOT)));}
                         u64::from(batch::SLOT)
                     };
@@ -3536,8 +3547,8 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         warp.list.IASetVertexBuffers(0,Some(&[D3D12_VERTEX_BUFFER_VIEW{BufferLocation:vertex_gpu,SizeInBytes:96*12,StrideInBytes:12}]));
                         if kind==1{warp.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW{BufferLocation:indices_gpu,SizeInBytes:192,Format:DXGI_FORMAT_R16_UINT}));}
                         warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,2);
-                        if arm==2 {batch::execute_run(&warp.list,multi,&scratch,at,count);} else {
-                            let pitch=if arm==0 || arm==3 {batch::SLOT} else {stride};
+                        if native_admitted {batch::execute_run(&warp.list,multi,&scratch,at,count);} else {
+                            let pitch=if packed {stride} else {batch::SLOT};
                             for i in 0..count {warp.list.ExecuteIndirect(&single,1,&scratch,at+u64::from(i*pitch),None,0);}
                         }
                         warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,3);
@@ -3602,7 +3613,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                 }
                 let median=|v:&mut Vec<f64>|{v.sort_by(f64::total_cmp);(v[11]+v[12])*0.5};
                 let t=median(&mut total);let g=median(&mut gpu);
-                println!("DR33_DRAW_GATE kind={kind} count={count} calls={count}->1 total_pct={t:.6} gpu_delta_us={g:.3} strict={}",if t<=0.0&&g<=0.0{"PASS"}else{"FAIL"});
+                println!("DR33_DRAW_GATE kind={kind} count={count} calls={count}->{} total_pct={t:.6} gpu_delta_us={g:.3} strict={}",if large_only&&count<batch::NATIVE_MIN{count}else{1},if t<=0.0&&g<=0.0{"PASS"}else{"FAIL"});
                 println!("DR36_DRAW_CAUSE kind={kind} count={count} layout_clamp_us={:.3} layout_draw_us={:.3} execute_clamp_us={:.3} execute_draw_us={:.3}",median(&mut layout_clamp),median(&mut layout_draw),median(&mut execute_clamp),median(&mut execute_draw));
                 let (t,g,c,r)=(median(&mut grouped_total),median(&mut grouped_gpu),median(&mut grouped_clamp),median(&mut grouped_record));
                 println!("DR37_GROUPED_GATE kind={kind} count={count} calls={count}->{count} total_pct={t:.6} gpu_delta_us={g:.3} clamp_delta_us={c:.3} record_pct={r:.6} strict={}",if t<=0.0&&g<=0.0&&c<=0.0&&r<=0.0{"PASS"}else{"FAIL"});
@@ -3864,21 +3875,28 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
     #[test]
     #[ignore = "matched real clamp shader exactness and separate GPU timestamps"]
     fn dr38_small_instance_clamp() {
-        dr39_clamp_pair(&batch_small_instance_source());
+        dr39_clamp_pair(&batch_small_instance_source(),false);
     }
 
     #[test]
     #[ignore = "exact vector argument loads/stores and GPU timings"]
     fn dr39_vector_argument_clamp() {
-        dr39_clamp_pair(&batch_vector_source());
+        dr39_clamp_pair(&batch_vector_source(),false);
     }
 
-    fn dr39_clamp_pair(candidate: &str) {
+    #[test]
+    #[ignore = "long-batch vector clamp, actual sized dispatch and unchanged small fallback"]
+    fn dr39_vector_long_clamp() {
+        dr39_clamp_pair(&batch_vector_long_source(),true);
+    }
+
+    fn dr39_clamp_pair(candidate: &str,sized:bool) {
         let mut warp=WarpHarness::new().expect("WARP required");
         let a=make_from(&warp.device,batch::SOURCE).unwrap();
         let b=make_from(&warp.device,candidate).unwrap();
         let (_src,src_ptr,src_gpu)=warp.shared_buffer(64<<10);
-        let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
+        let (jobs_buffer,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
+        let dispatch_signature=warp.signature(2,12);
         let (_budget,budget_ptr,budget_gpu)=warp.shared_buffer(256);
         let (back,back_ptr,_)=warp.shared_buffer(64<<10);
         let dst=warp.default_uav(64<<10);
@@ -3906,7 +3924,11 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         unsafe {std::ptr::write_bytes(budget_ptr,0,256);}
                         let mut table=unsafe{batch::Table::new(jobs_ptr,0,[7,0,0,0])};
                         table.place(7,0,kind).unwrap();
-                        batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                        if sized {
+                            batch::record_sized(pass,&warp.list,&dst,Around::States(D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu,Some((&dispatch_signature,&jobs_buffer,0)));
+                        } else {
+                            batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                        }
                         unsafe {
                             warp.list.ResourceBarrier(&[transition(&dst,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                             warp.list.CopyBufferRegion(&back,0,&dst,0,u64::from(batch::words(kind).unwrap()*4));
@@ -3940,7 +3962,11 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     for (i,(kind,_)) in jobs.iter().enumerate(){table.place(7,i as u64*32,*kind).unwrap();}
                     let started=std::time::Instant::now();
                     unsafe{warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);}
-                    batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                    if sized {
+                            batch::record_sized(pass,&warp.list,&dst,Around::States(D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu,Some((&dispatch_signature,&jobs_buffer,0)));
+                        } else {
+                            batch::record(pass,&warp.list,(&dst,D3D12_RESOURCE_STATE_COMMON),budget_gpu,[src_gpu;4],jobs_gpu);
+                        }
                     unsafe{
                         warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
                         warp.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);

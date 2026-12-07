@@ -848,35 +848,54 @@ extern "system" fn copy_texture_region_x(
 
 // No lookahead past a chunk, another opcode, or the abandonment poll.
 #[cfg(not(feature = "diagnostics"))]
+fn indirect_record_matches(w:&[u64],next:&[u64],index:u32,stride:u32)->bool {
+    next[0] == (Plain::EXECUTE_INDIRECT as u64 | (6 << 16))
+        && next[1] == w[0] && next[2] == 1 && next[3] == w[2]
+        && next[5] == 0 && next[6] == 0
+        && w[3].checked_add(u64::from(index * stride)) == Some(next[4])
+}
+
+#[cfg(not(feature = "diagnostics"))]
 fn indirect_run_count(w: &[u64], rest: &[u64], stride: u32, limit: usize) -> u32 {
+    indirect_run_count_min(w,rest,stride,limit,8)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn indirect_run_count_min(w:&[u64],rest:&[u64],stride:u32,limit:usize,minimum:u32)->u32 {
     if w.len() != 6 || w[1] != 1 || w[4] != 0 || w[5] != 0 || !matches!(stride, 16 | 20) {
         return 0;
     }
-    let mut count = 1u32;
-    for next in rest.chunks_exact(7).take(limit.min(64).saturating_sub(1)) {
-        if next[0] != (Plain::EXECUTE_INDIRECT as u64 | (6 << 16))
-            || next[1] != w[0] || next[2] != 1 || next[3] != w[2]
-            || next[5] != 0 || next[6] != 0
-            || w[3].checked_add(u64::from(count * stride)) != Some(next[4])
-        {
-            break;
-        }
-        count += 1;
+    if limit < minimum as usize {return 0;}
+    // A profitable native run must reach its 24th record. Refuse short
+    // and interrupted runs before scanning the interior or touching COM.
+    // The endpoint is only a rejection filter; all interior records still
+    // have to match, and no lookahead crosses the abandonment poll.
+    if minimum>=24 {
+        let end=(minimum as usize-1)*7;
+        let Some(next)=rest.get(end-7..end) else{return 0;};
+        if !indirect_record_matches(w,next,minimum-1,stride){return 0;}
     }
-    if count < 8 { return 0; }
-    let batches = count.div_ceil(32);
-    count.div_ceil(batches)
+    let mut count=1u32;
+    for next in rest.chunks_exact(7).take(limit.min(64).saturating_sub(1)) {
+        if !indirect_record_matches(w,next,count,stride){break;}
+        count+=1;
+    }
+    if count<minimum{return 0;}
+    let balanced=count.div_ceil(count.div_ceil(32));
+    if balanced<minimum {count.min(32)} else {balanced}
 }
 
 #[cfg(not(feature = "diagnostics"))]
 fn try_indirect_run(list: This, w: &[u64], rest: &[u64], limit: usize, native:bool) -> Option<u32> {
-    if w.len() != 6 || w[1] != 1 || w[4] != 0 || w[5] != 0 || rest.len() < 7 * 7 || limit < 8 {
+    let minimum=if native {crate::indirect::batch::NATIVE_MIN} else {8};
+    if w.len() != 6 || w[1] != 1 || w[4] != 0 || w[5] != 0
+        || rest.len() < 7*(minimum as usize-1) || limit < minimum as usize {
         return None;
     }
     // Infer only a possible stride from the next stream word. Reject short
     // and incompatible runs before touching the signature or resource.
     let guessed = u32::try_from(rest[4].checked_sub(w[3])?).ok()?;
-    let count = indirect_run_count(w, rest, guessed, limit);
+    let count = indirect_run_count_min(w,rest,guessed,limit,minimum);
     if count == 0 { return None; }
     let (stride, args) = crate::signature::layout(w[0] as This)?;
     let [[kind, ..]] = args else { return None };
@@ -922,6 +941,15 @@ fn dr33_indirect_stream_boundaries() {
     assert_eq!(indirect_run_count(&first, &rest[..48], 20, 64), 0);
     assert_eq!(indirect_run_count(&first, &rest, 16, 64), 0);
     println!("DR33_STREAM_EXACT boundaries=15");
+    for (limit,expected) in [(7,0),(8,0),(16,0),(23,0),(24,24),(25,25),
+        (32,32),(33,32),(47,24),(48,24),(63,32),(64,32)] {
+        assert_eq!(indirect_run_count_min(&first,&rest,20,limit,24),expected,"limit={limit}");
+    }
+    for i in [0usize,5,21,22] {
+        let mut bad=rest.clone();bad[i*7+1]^=1;
+        assert_eq!(indirect_run_count_min(&first,&bad,20,64,24),0,"interior/endpoint {i}");
+    }
+    println!("DR39_NATIVE_STREAM_EXACT boundaries=16");
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one

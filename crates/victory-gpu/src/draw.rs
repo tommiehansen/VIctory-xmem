@@ -5682,7 +5682,8 @@ impl State {
     pub(crate) fn execute_indirect_run(
         &mut self, list: &HostList, kind: u32, stride: u32, arguments: u64, count: u32, native: bool,
     ) -> Option<u32> {
-        if !(8..=32).contains(&count)
+        let minimum=if native {crate::indirect::batch::NATIVE_MIN} else {8};
+        if !(minimum..=32).contains(&count)
             || !matches!((kind, stride), (0, 16) | (1, 20))
             || self.batch.as_ref().is_none_or(|b| b.wrote != 0)
             || self.depth != 0 || self.topology == RECTANGLES
@@ -6775,7 +6776,8 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
         rects:false,name:"DR34 State fixture".into(),state:String::new()};
     crate::pipeline::with_test_graphics(made,|pipeline|{
         let mut exact=0u64;
-        for count in [3u32,8,16,32]{
+        for count in [3u32,8,16,24,32]{
+            let minimum=if native{crate::indirect::batch::NATIVE_MIN}else{8};
             let mut run=|candidate:bool|{
                 let list=host.new_list().unwrap();
                 let mut state=State::default();state.set_pipeline(pipeline);state.topology=3;
@@ -6789,7 +6791,7 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 assert!(state.execute_indirect(&list,(0,16,1),address,None));
                 let started=std::time::Instant::now();
                 let ran=if candidate{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
-                if count<8||!candidate{assert_eq!(ran,None);}
+                if count<minimum||!candidate{assert_eq!(ran,None);}
                 else{assert_eq!(ran,Some(count),"real State activation");}
                 if ran.is_none(){
                     for i in 0..count{assert!(state.execute_indirect(&list,(0,16,1),address+16+u64::from(i)*16,None));}
@@ -6821,7 +6823,7 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
             }
             recording.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
             let r=(recording[11]+recording[12])*0.5;let t=(total[11]+total[12])*0.5;
-            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",count>=8,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
+            println!("DR34_STATE_GATE count={count} active={} native={native} record_pct={r:.6} total_pct={t:.6} strict={}",count>=minimum,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
         }
         println!("DR34_STATE_EXACT pixels={exact}");
     });
