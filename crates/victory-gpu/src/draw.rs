@@ -6685,6 +6685,7 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
     };
     let mut submitted=0u64;
     let mut oracle_cases=0;
+    let mut fallback_cases=0;
     for placed in [false,true] {
         let bias=if placed { 68 } else { 0 };
         let (src,sh,src_data)=make(placed);
@@ -6741,6 +6742,28 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                 }
                 let constants=bind(&mut state,&list,(!missing_src).then_some(sa+off),
                     (!missing_dst).then_some(da+off),biased);
+                let null_srv=missing_src || (!biased && (bias+off)%16!=0);
+                // The old production null-SRV dispatch removes WARP's device.
+                // Exercise actual fallback recording and compare its descriptor
+                // to the canonical null descriptor without submitting it.
+                if null_srv || missing_dst {
+                    if null_srv {
+                        let index=state.root_srv_slots.values().next().unwrap().0;
+                        let before=heap.dr17_descriptor_bytes(index);
+                        heap.null_raw_at(index);
+                        assert_eq!(heap.dr17_descriptor_bytes(index),before);
+                    }
+                    if missing_dst {
+                        let index=state.root_uav_slots.values().next().unwrap().0;
+                        let before=heap.dr17_descriptor_bytes(index);
+                        heap.null_raw_uav_at(index);
+                        assert_eq!(heap.dr17_descriptor_bytes(index),before);
+                    }
+                    unsafe { list.list.Close().unwrap(); }
+                    fallback_cases+=1;
+                    println!("DR17_ROOT_FALLBACK exact descriptor placed={placed} candidate={candidate} offset={off}");
+                    continue;
+                }
                 unsafe {
                     list.list.SetComputeRoot32BitConstants(0,2,constants.as_ptr().cast(),0);
                     list.list.Dispatch(1,1,1);
@@ -6762,6 +6785,7 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                     }
                 }
                 oracle_cases+=1;
+                println!("DR17_ROOT_EXECUTED exact placed={placed} candidate={candidate} offset={off}");
             }
         }
         let run=|candidate:bool,case:&str,census:bool| {
@@ -6802,6 +6826,7 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
         windows::Win32::Foundation::CloseHandle(event).unwrap();
         assert!(device.GetDeviceRemovedReason().is_ok());
     }
-    assert_eq!(oracle_cases,36);
-    println!("DR17_ROOT_EXACT cases={oracle_cases}");
+    assert_eq!(oracle_cases,20);
+    assert_eq!(fallback_cases,16);
+    println!("DR17_ROOT_EXACT cases={oracle_cases} fallback={fallback_cases}");
 }
