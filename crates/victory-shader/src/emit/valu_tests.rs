@@ -2994,6 +2994,64 @@ fn static_packed_fp16_non_cancelling() {
     }
 }
 
+#[test]
+fn static_packed_fp16_variable_material_scale() {
+    // Independent packed material-like channels, variable normal exponents
+    // and signs, two non-cancelling signed scales. No fixed-exponent proof.
+    let scale = |src: u32, literal: u32| [0xcc104000,
+        (0x12020501 & !0x3ffff) | (src<<9) | literal];
+    let mut body=vec![vop2(0x1b,1,255,1),0x8fff_8fff,
+        vop2(0x1c,1,255,1),0x2000_2000];
+    body.extend(scale(257,244));
+    body.extend(scale(256,245));
+    let build=|body:&[u32],enabled| {
+        let old=super::TEST_NATIVE_FP16.replace(Some(enabled));
+        let cap=super::TEST_NATIVE_FP16_CAPABLE.replace(Some(true));
+        let rdna=lower::TEST_RDNA.replace(Some(1));
+        let shader=build_valu_cs(body);
+        lower::TEST_RDNA.set(rdna);
+        super::TEST_NATIVE_FP16_CAPABLE.set(cap);
+        super::TEST_NATIVE_FP16.set(old);
+        shader
+    };
+    let baseline=build(&body,false);
+    let candidate=build(&body,true);
+    assert_ne!(baseline.dxil,candidate.dxil,"variable exponent admission");
+    let mut cases=Vec::new();
+    for lo in 0u32..4 {
+        for hi in 0u32..4 {
+            for (m0,m1) in [(0u32,0u32),(1023,1),(0x8000,0x83ff),(0x83ff,511)] {
+                cases.push([(m0|(lo<<10))|((m1|(hi<<10))<<16),0,0,0]);
+            }
+        }
+    }
+    let expected_half=|h:u32| ((h^0x8000)&0x83ff)|((((h>>10)&3)+10)<<10);
+    for (arm,shader) in [&baseline,&candidate].into_iter().enumerate() {
+        let mut count=0;
+        run_cases_on(shader,&cases,&[("warp",true)],|_,_,input,got| {
+            assert_eq!(got,expected_half(input[0]&0xffff) | (expected_half(input[0]>>16)<<16));
+            count+=1;
+        });
+        assert_eq!(count,cases.len(),"actual WARP execution required");
+        if let Some(dir)=std::env::var_os("VICTORY_FP16_EXPORT") {
+            let dir=std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("range-scale-chain-{arm}.dxil")),&shader.dxil).unwrap();
+        }
+        println!("STATIC_FP16_VARIABLE arm={arm} cases={count}");
+    }
+    // A single exceptional exponent in the possible interval rejects the
+    // whole instruction. Check byte identity, not just close float output.
+    for (mask,base,literal) in [(0x8fff_8fff,0,244),
+        (0x8fff_8fff,0x7000_7000,240),
+        (0x87ff_87ff,0x7000_7000,246)] {
+        let mut reject=vec![vop2(0x1b,1,255,1),mask,vop2(0x1c,1,255,1),base];
+        reject.extend(scale(257,literal));
+        assert_eq!(build(&reject,false).dxil,build(&reject,true).dxil);
+    }
+    println!("STATIC_FP16_VARIABLE_FALLBACK exact=3");
+}
+
 /// Run against locally available legally obtained shader dumps, without
 /// transmitting or committing title data. Absence of a corpus is an error,
 /// never a passing admission claim.
