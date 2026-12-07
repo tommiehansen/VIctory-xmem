@@ -680,10 +680,10 @@ pub(crate) struct StagedCapture {
 // sources, not just entries in the CPU cache. The existing per-event and
 // pending-byte limits still apply. No new spare pool.
 const CACHED_SNAPSHOT_BUDGET:u64=64<<20;
-static CACHED_SNAPSHOT_LIVE:AtomicU64=AtomicU64::new(0);
+static CACHED_SNAPSHOT_LIVE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn cached_snapshot(len:usize)->Option<StagedCapture>{
-    if !(1<<20..=8<<20).contains(&len){return None;}
+    if !((1<<20)..=(8<<20)).contains(&len){return None;}
     let size=len.checked_next_multiple_of(65536)? as u64;
     let host=super::host()?;
     CACHED_SNAPSHOT_LIVE.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
