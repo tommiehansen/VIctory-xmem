@@ -5675,6 +5675,96 @@ impl State {
         Some((scratch, at))
     }
 
+    /// A known adjacent run in the deferred title command stream. Reuse an
+    /// already open clamp batch, adding exactly the original singleton jobs.
+    /// No deferred draw, speculative clamp or changed budget accounting.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn execute_indirect_run(
+        &mut self, list: &HostList, kind: u32, stride: u32, arguments: u64, count: u32,
+    ) -> Option<u32> {
+        use crate::indirect::batch::SLOT;
+        if !(8..=32).contains(&count)
+            || !matches!((kind, stride), (0, 16) | (1, 20))
+            || self.depth != 0 || self.topology == RECTANGLES
+            || !list.used(usize::MAX - 0x78)
+            || crate::pipeline::fixed_triangle(self.pipeline as This)
+            || crate::pipeline::is_builder(self.pipeline as This)
+        {
+            return None;
+        }
+        let p = self.draw_pipeline()?;
+        // Start with procedural draws with no resource reads or writes,
+        // implicit work, root changes, or observable draw-ID argument.
+        // D3D12's rootless DRAW/DRAW_INDEXED signatures expose no DrawIndex.
+        if p.compute || p.mesh || p.rects || p.slots != 0
+            || self.host_pipeline != p.pso.as_raw() as usize
+            || self.host_roots[0] != p.root.as_raw() as usize
+            || self.host_heaps != self.heaps
+            || self.settled.0 != list.epoch()
+            || (kind == 1 && self.index_set != Some(self.index_stamp))
+            || p.stages.iter().any(|stage| {
+                let t = stage.translated();
+                t.stores || !t.used.is_empty() || !t.tables.groups.is_empty()
+                    || stage.shader.probe.is_some() || stage.shader.ambient.is_some()
+                    || stage.page_param.is_some() || !stage.root_cbvs.is_empty()
+                    || !stage.root_srvs.is_empty() || !stage.root_uavs.is_empty()
+                    || t.host.user_data.iter().any(|u| u.root != RootType::Constants)
+            })
+        {
+            return None;
+        }
+        let len = u64::from(stride) * u64::from(count);
+        let args = crate::shadow::find(arguments, len)?;
+        if args.in_place() || args.left(arguments) < len {
+            return None;
+        }
+        let offset = args.offset(arguments);
+        let batch = self.batch.as_ref().filter(|b| b.wrote == 0)?;
+        let at = batch.table.run_place(args.source(), offset, kind, stride, count)?;
+        let signature = host_signature(kind, SLOT)?;
+        let original = host_signature(kind, stride)?;
+        // Prove the same source identity as each original singleton lookup.
+        for i in 0..count {
+            let address = arguments.checked_add(u64::from(i * stride))?;
+            if crate::shadow::find(address, u64::from(stride))?.id() != args.id() {
+                return None;
+            }
+        }
+        // Keep the original per-record deferred refreshes and lifetime.
+        for i in 0..count {
+            args.refresh(list, arguments + u64::from(i * stride), u64::from(stride));
+        }
+        let batch = self.batch.as_mut().expect("preflighted batch");
+        assert_eq!(batch.table.place_run(args.source(), offset, kind, stride, count), Some(at));
+        let bounded = batch.scratch.clone();
+        self.window = None;
+        let mut ran = 0;
+        if self.prepare(list, kind == 1) {
+            // SAFETY: the same contiguous, already-clamped jobs and owner
+            // as the original draws; no state commands between these calls.
+            unsafe { list.list.ExecuteIndirect(&signature, count, &bounded, at, None, 0) };
+            for _ in 0..count {
+                self.drew(list, Some(p));
+            }
+            ran = count;
+        } else {
+            // The first prepare failed just as in the original path. The
+            // jobs have been charged once; do not re-clamp on the fallback.
+            for i in 1..count {
+                if self.prepare(list, kind == 1) {
+                    unsafe {
+                        list.list.ExecuteIndirect(&original, 1, &bounded,
+                            at + u64::from(i * SLOT), None, 0)
+                    };
+                    self.drew(list, Some(p));
+                    ran += 1;
+                }
+            }
+        }
+        DRAWN.fetch_add(u64::from(ran), Ordering::Relaxed);
+        Some(ran)
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
