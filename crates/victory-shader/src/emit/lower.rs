@@ -30,6 +30,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_DIV_SCALE_FUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static TEST_DIV_SCALE_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -13851,10 +13857,24 @@ impl<'a> Lower<'a> {
                 let flag = self.s.m.bin(c, Bin::And, flag_raw, not_special);
                 let k_up = self.s.m.f32(0x5F80_0000);
                 let k_dn = self.s.m.f32(0x1F80_0000);
-                let a_up = self.s.m.bin(c, Bin::Mul, a, k_up);
-                let a_dn = self.s.m.bin(c, Bin::Mul, a, k_dn);
-                let r = self.s.m.select(c, dn, a_dn, a);
-                let r = self.s.m.select(c, up, a_up, r);
+                let fast = true;
+                #[cfg(all(test, windows))]
+                let fast = TEST_DIV_SCALE_FUSION.get();
+                let r = if fast {
+                    // Select the factor before multiplication. Preserve the
+                    // original unscaled bits when neither predicate is set.
+                    #[cfg(all(test, windows))]
+                    TEST_DIV_SCALE_HITS.set(TEST_DIV_SCALE_HITS.get() + 1);
+                    let factor = self.s.m.select(c, up, k_up, k_dn);
+                    let scaled = self.s.m.bin(c, Bin::Mul, a, factor);
+                    let scale = self.s.m.bin(c, Bin::Or, up, dn);
+                    self.s.m.select(c, scale, scaled, a)
+                } else {
+                    let a_up = self.s.m.bin(c, Bin::Mul, a, k_up);
+                    let a_dn = self.s.m.bin(c, Bin::Mul, a, k_dn);
+                    let r = self.s.m.select(c, dn, a_dn, a);
+                    self.s.m.select(c, up, a_up, r)
+                };
                 let qnan = self.s.m.f32(0x7FC0_0000);
                 let r = self.s.m.select(c, any_zero, qnan, r);
                 float(self, r)?;
