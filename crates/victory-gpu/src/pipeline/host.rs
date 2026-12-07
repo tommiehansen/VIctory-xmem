@@ -552,6 +552,14 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        #[cfg(test)]
+        if TEST_COPY_PSO_CODE.get() {
+            return Self::new_inner::<true>(shaders,g);
+        }
+        Self::new_inner::<false>(shaders,g)
+    }
+
+    fn new_inner<const COPY_CODE: bool>(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -749,36 +757,34 @@ impl HostPipeline {
                     return None;
                 }
             };
-        // Both shaders' translations are immutable and kept by stages.
-        // Name the PSO from those bytes, not temporary copies of its bytecode.
-        let shader_bytes: [Option<&[u8]>; 2] = std::array::from_fn(|i| {
-            stages.get(i).and_then(|(s, _)| s.translated())
-                .map(|t| t.host.dxil.as_slice())
-        });
+        // Keep original descriptor construction and absent-stage semantics.
+        // Borrow bytecode only where the library name consumes it; no eager
+        // stage array, additional preparation, or changed descriptor path.
         let code = |i: usize| {
-            #[cfg(test)]
-            if TEST_COPY_PSO_CODE.get() {
-                // Use the original descriptor construction in the baseline.
-                return stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                    D3D12_SHADER_BYTECODE::default(),
-                    |t| D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                        BytecodeLength: t.host.dxil.len(),
-                    },
-                );
-            }
-            borrowed_shader_code(shader_bytes[i])
+            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+                D3D12_SHADER_BYTECODE::default(),
+                |t| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                },
+            )
+        };
+        let borrow_name = |i: usize| {
+            stages.get(i).and_then(|(s, _)| s.translated())
+                .map_or(&[][..], |t| t.host.dxil.as_slice())
         };
         #[cfg(not(test))]
-        let name_code = |i: usize| shader_bytes[i].unwrap_or(&[]);
+        let name_code = borrow_name;
         #[cfg(test)]
         let name_code = |i: usize| -> std::borrow::Cow<'_, [u8]> {
-            if TEST_COPY_PSO_CODE.get() {
+            // Const specialization isolates the original baseline without
+            // an extra per-stage runtime branch in either arm.
+            if COPY_CODE {
                 let bytes = code_bytes(&code(i));
                 TEST_PSO_CODE_BYTES.set(TEST_PSO_CODE_BYTES.get() + bytes.len());
                 std::borrow::Cow::Owned(bytes)
             } else {
-                std::borrow::Cow::Borrowed(shader_bytes[i].unwrap_or(&[]))
+                std::borrow::Cow::Borrowed(borrow_name(i))
             }
         };
         if compute.is_some() {
@@ -1303,8 +1309,8 @@ fn mesh_pipeline(
     }
 }
 
-/// Keep absent stages distinct from present, zero-length bytecode.
-#[inline]
+/// Test the original descriptor construction for missing/empty stages.
+#[cfg(test)]
 fn borrowed_shader_code(bytes: Option<&[u8]>) -> D3D12_SHADER_BYTECODE {
     bytes.map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
         pShaderBytecode: bytes.as_ptr().cast(),
@@ -1834,6 +1840,15 @@ mod tests {
         let vs = stage("vertex",HwStage::Vs,compile(&dxc,dir.path(),VS,"vs_6_6"));
         let ps = stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),PS,"ps_6_6"));
         let ms = stage("mesh",HwStage::Ms,compile(&dxc,dir.path(),MS,"ms_6_6"));
+        // Larger nonconstant arithmetic body, with real output compared.
+        let mut large = String::from("float4 main(float4 p : SV_Position) : SV_Target { float x=p.x+p.y;");
+        for i in 0..256 {
+            use std::fmt::Write;
+            write!(large,"x=frac(x*{}+{});",1.01+i as f64/100.0,0.11+i as f64/1000.0).unwrap();
+        }
+        large.push_str("return float4(x,x,x,1); }");
+        let large_ps=stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),&large,"ps_6_6"));
+        assert!(large_ps.translated().unwrap().host.dxil.len()>ps.translated().unwrap().host.dxil.len());
         let mut g = GraphicsState::default();
         g.depth.DepthEnable = false.into();
         g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
@@ -1913,6 +1928,7 @@ mod tests {
         assert!(host.mesh_shaders(),"mesh qualification requires actual support");
         for (kind,shaders,state,execute) in [
             ("graphics",vec![vs.clone(),ps.clone()],&g,true),
+            ("large_graphics",vec![vs.clone(),large_ps],&g,true),
             ("mesh",vec![ms,ps.clone()],&g,true),
             ("absent_ps",vec![vs.clone()],&depth,false),
             ("rectangles",vec![vs,ps],&rects,false),
@@ -1930,7 +1946,7 @@ mod tests {
             assert_eq!(old.stages.len(),new.stages.len());
             if execute {
                 let expected=draw(&old);
-                assert!(expected.contains(&u32::MAX),"nonempty GPU output");
+                assert!(expected.iter().any(|&v|v!=0),"nonempty GPU output");
                 assert_eq!(draw(&new),expected);
             }
             println!("DR19_PSO_GRAPHICS_EXACT kind={kind} execute={execute} rects={}",new.rects);
