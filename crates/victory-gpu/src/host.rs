@@ -2419,30 +2419,71 @@ enum Step {
 // without allocating a separate record for every result. Ordinary 4/8
 // byte writes and native tokens remain individual entries.
 #[derive(Default)]
-struct DeferredWrites(Vec<(usize,crate::queue::Written,usize)>);
+struct DeferredWrites {
+    // Common query-only recordings require no enum discriminant, token
+    // resolution or timestamp dispatch. Upgrade once on a general write.
+    constants:Vec<(usize,u64,usize)>,
+    mixed:Vec<(usize,crate::queue::Written,usize)>,
+}
 
 impl DeferredWrites {
+    fn make_mixed(&mut self)->&mut Vec<(usize,crate::queue::Written,usize)> {
+        if !self.constants.is_empty() {
+            debug_assert!(self.mixed.is_empty());
+            self.mixed.extend(std::mem::take(&mut self.constants).into_iter()
+                .map(|(at,value,extent)|(at,crate::queue::Written::Value(value),extent)));
+        }
+        &mut self.mixed
+    }
+
     fn push(&mut self,entry:(usize,crate::queue::Written,usize)) {
         debug_assert!(matches!(entry.2,4|8));
-        self.0.push(entry);
+        self.make_mixed().push(entry);
     }
+
     fn query(&mut self,at:usize,what:crate::queue::Written,count:u32) {
-        debug_assert!(matches!(what,crate::queue::Written::Value(_)));
-        if count!=0 {self.0.push((at,what,count as usize*8));}
+        if count==0 {return;}
+        if let crate::queue::Written::Value(value)=what {
+            let extent=count as usize*8;
+            if self.mixed.is_empty() {
+                self.constants.push((at,value,extent));
+            } else {
+                self.mixed.push((at,what,extent));
+            }
+        } else {
+            // Nonconstant values must retain individual token/clock semantics.
+            self.make_mixed().extend((0..count).map(|i|(at+i as usize*8,what,8)));
+        }
     }
-    fn is_empty(&self)->bool {self.0.is_empty()}
+
+    fn is_empty(&self)->bool {self.constants.is_empty()&&self.mixed.is_empty()}
+
     fn expanded(&self)->impl DoubleEndedIterator<Item=(usize,crate::queue::Written,usize)>+'_ {
-        self.0.iter().flat_map(|&(at,what,extent)|{
-            let bytes=extent.min(8);
-            (0..extent/bytes).map(move |i|(at+i*bytes,what,bytes))
-        })
+        self.constants.iter().map(|&(at,v,n)|(at,crate::queue::Written::Value(v),n))
+            .chain(self.mixed.iter().copied()).flat_map(|(at,what,extent)|{
+                let bytes=extent.min(8);
+                (0..extent/bytes).map(move |i|(at+i*bytes,what,bytes))
+            })
     }
+
     fn expanded_owned(&self)->Vec<(usize,crate::queue::Written,usize)> {
-        if self.0.iter().all(|e|e.2<=8) {return self.0.clone();}
+        if self.constants.is_empty()&&self.mixed.iter().all(|e|e.2<=8) {return self.mixed.clone();}
         self.expanded().collect()
     }
+
     fn publish(&self,snapshot:Option<&crate::query::guest::Submission>,native:bool) {
-        for &(at,what,extent) in &self.0 {
+        for &(at,value,extent) in &self.constants {
+            for i in 0..extent/8 {
+                let dst=(at+i*8) as *mut u8;
+                #[cfg(feature="diagnostics")]
+                crate::queue::Written::Value(value).write(dst,8);
+                #[cfg(not(feature="diagnostics"))]
+                // Each address was validated during recording. Preserve
+                // every individual ordered store, including overlaps.
+                unsafe {dst.cast::<u64>().write_unaligned(value);}
+            }
+        }
+        for &(at,what,extent) in &self.mixed {
             if extent<=8 {
                 let what=if native {crate::query::guest::Submission::resolve_written(what,snapshot)}else{what};
                 what.write(at as *mut u8,extent);
@@ -2470,7 +2511,8 @@ fn dr55_guest_binary_compact_publication_exact() {
     reference.push((at+5,Written::Value(0x12345678),4));
     for i in 0..8 {reference.push((at+9+i*8,Written::Value(0xabcdef),8));}
     reference.push((at+137,Written::Value(0x42),4));
-    assert_eq!(writes.0.len(),4);
+    assert_eq!(writes.mixed.len(),4);
+    assert!(writes.constants.is_empty());
     let entries=writes.expanded_owned();
     assert_eq!(entries.len(),reference.len());
     for ((a,w,n),(b,v,m)) in entries.iter().zip(&reference) {
@@ -2483,6 +2525,22 @@ fn dr55_guest_binary_compact_publication_exact() {
     writes.publish(None,false);
     assert_eq!(actual,expected);
     println!("DR55_COMPACT_PUBLICATION 26 ordered writes, four records, exact overlapping and unaligned sentinels");
+    actual.fill(0xa5);
+    expected=actual;
+    let mut constants=DeferredWrites::default();
+    for (offset,value,count) in [(1usize,1u64,16u32),(5,0xabcd,1),(9,17,8),(137,42,0)] {
+        constants.query(at+offset,Written::Value(value),count);
+        for i in 0..count as usize {
+            Written::Value(value).write(unsafe{expected.as_mut_ptr().add(offset+i*8)},8);
+        }
+    }
+    assert!(constants.mixed.is_empty());
+    assert_eq!(constants.constants.len(),3);
+    assert_eq!(constants.expanded_owned().len(),25);
+    constants.publish(None,true);
+    assert_eq!(actual,expected);
+    assert_eq!(std::mem::size_of::<(usize,u64,usize)>(),24);
+    println!("DR56_TYPED_PUBLICATION 25 exact stores, three 24-byte records");
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -6320,7 +6378,7 @@ impl HostList {
     pub(crate) fn defer_native_query_words(&self,buffer:crate::object::This,dst:*mut u8,first:u64,count:u32) {
         let mut deferred=self.deferred();
         Self::retain_query_destination(&mut deferred,buffer);
-        deferred.writes.0.extend((0..count).map(|i|(dst as usize+i as usize*8,
+        deferred.writes.make_mixed().extend((0..count).map(|i|(dst as usize+i as usize*8,
             crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
     }
 
