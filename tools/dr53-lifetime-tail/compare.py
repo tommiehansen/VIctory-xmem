@@ -12,8 +12,8 @@ root = Path.cwd()
 fixtures = root / "tools/dr53-lifetime-tail"
 pins = {
     "baseline": "8c4e6633098326b94873f86140974306824b0cce",
-    "relay": "c49be1ac74496e984c5e9f493afd1de7970b9a66",
-    "lane": "0990c98a11870a52a308e7b8dfd464e88d1d93e9",
+    "relay": "1900b9ad3f0355ea70734a825a0b4cb78fbdf606",
+    "lane": "d726d64119b38fa070eda71ede6633504570e6c2",
 }
 scratch = Path(tempfile.mkdtemp(prefix="dr53-tail-"))
 trees = {}
