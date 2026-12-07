@@ -1,0 +1,13 @@
+name: DR XIV frame pass claim
+on:
+  push:
+    branches: ['btd/dr14-frame-pass-claim-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --lib frame_pass_claim_preserves_single_claim_and_order -- --nocapture
+      - run: cargo test --locked -p victory-gpu --release --lib frame_pass_claim_paired_benchmark -- --ignored --nocapture --test-threads=1
