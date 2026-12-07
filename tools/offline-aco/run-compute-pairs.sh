@@ -7,10 +7,9 @@ python3 - "$PWD/mesa-build/src/amd/vulkan/libvulkan_radeon.so" "$out/icd.json" <
 import json,sys
 json.dump({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.3.0"}},open(sys.argv[2],"w"))
 PY
-# New independent non-cancelling signed scale pairs. The inverse chain
-# is already qualified and deliberately not repeated.
+# New variable-exponent material-like chain. Fixed-exponent pairs already qualified.
 words=5
-for literal in 240 241 244 245 246 247; do
+for literal in range; do
   if cmp -s "$out/fp16-$literal-0.dxil" "$out/fp16-$literal-1.dxil"; then
     echo "IDENTICAL_DXIL $literal" >&2
     exit 1
@@ -45,5 +44,12 @@ for f in sorted(out.glob('fp16-*-*-*.log')):
     rows.append({'case':f.stem, 'compile_ok':'ACO_COMPILE_ONLY_OK' in txt, 'stats':stats})
 (out/'compute-pairs.json').write_text(json.dumps(rows,indent=2))
 for row in rows: print('COMPUTE_ACO '+json.dumps(row))
-assert len(rows)==36 and all(row['compile_ok'] and row['stats'] for row in rows)
+assert len(rows)==6 and all(row['compile_ok'] and row['stats'] for row in rows)
+PY
+python3 - "$out/compute-pairs.json" <<'PY'
+import json,sys
+rows={r["case"]:r["stats"] for r in json.load(open(sys.argv[1]))}
+for target in ["navi31","gfx1200","gfx1201"]:
+    a,b=(rows[f"fp16-range-{i}-{target}"] for i in [0,1])
+    print("FP16_RANGE_PAIR",target,a,b)
 PY
