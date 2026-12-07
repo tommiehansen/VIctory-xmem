@@ -1,7 +1,7 @@
-name: Dev2 A5 one-root minimum lease
+name: Dev2 A5 permanent raw null
 on:
   push:
-    branches: ['dev2/audit-a5-one-root-publish-20261207']
+    branches: ['dev2/audit-a5-permanent-null-20261207']
 permissions:
   contents: read
 jobs:
