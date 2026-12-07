@@ -2381,7 +2381,7 @@ impl ValueWait {
     pub(crate) fn native_met(&self)->Option<bool>{
         if self.native_lifetime==0{return None;}
         let bytes=if self.wide{8}else{4};
-        Some(crate::semantic_observer::native_wait_value(self.address,bytes,self.native_lifetime,true)
+        Some(crate::semantic_observer::native_queue_wait_value(self.address,bytes,self.native_lifetime)
             .is_some_and(|value|self.holds_for(value)))
     }
 
