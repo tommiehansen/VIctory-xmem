@@ -4529,11 +4529,8 @@ impl State {
             && self.try_native_fill(list, x);
         if native_fill {
             self.copied();
-            // The clear bound its own shader-visible heap. Rebind the
-            // original heaps and both root signatures before the next work.
-            self.host_heaps = [usize::MAX; 2];
-            self.host_roots = [0; 2];
-            self.host_pipeline = 0;
+            // The clear uses the already-bound canonical view heap.
+            // Neither root arguments nor the sampler heap changed.
         } else {
             unsafe { list.list.Dispatch(x, y, z) };
         }
@@ -4565,6 +4562,7 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_FILL").is_some_and(|v| v == "1")) {
             return false;
         }
+        if self.host_heaps != self.heaps || self.host_roots[1] == 0 { return false; }
         let roots=self.roots_ref(true);
         let (Some(Root::View(dst)),Some(Root::Constants(values)))=(roots.first(),roots.get(1)) else { return false; };
         let Some(&value)=values.first() else { return false; };
