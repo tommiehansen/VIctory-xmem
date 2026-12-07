@@ -3104,6 +3104,15 @@ fn packed_bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
+    packed_bc7_refs::<true>(records, out, t)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn packed_bc7_refs<'a, const PACKED_REFS: bool>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+) -> Result<(), Error> {
     // Keep the safe entry point sound even if a future caller omits dispatch.
     if !std::arch::is_x86_feature_detected!("bmi2") {
         return bc7(records, out, t);
@@ -3128,7 +3137,7 @@ fn packed_bc7<'a>(
             .map_err(|_| Error("invalid BC7 record length"))?;
         // SAFETY: this path is entered only on BMI2-capable x86_64.
         unsafe {
-            bc7_fast::decode_block(i, record, block, controls, dictionary, &mut history)?;
+            bc7_fast::decode_block::<PACKED_REFS>(i, record, block, controls, dictionary, &mut history)?;
         }
     }
     Ok(())
@@ -3136,6 +3145,43 @@ fn packed_bc7<'a>(
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "explicit paired packed-reference audit"]
+    fn dev2_bc7_packed_references_paired() {
+        use std::{hint::black_box, time::Instant};
+        assert!(std::arch::is_x86_feature_detected!("bmi2"));
+        let bytes = include_bytes!("bcpack-tables.bin");
+        for dictionary in [false, true] {
+            let t = Tables::parse_with(bytes, dictionary).unwrap();
+            for rounds in [4, 32, 256] {
+                let records = packed_test_records(&t, rounds);
+                let mut expected = vec![0; records.len() * 16];
+                bc7(records.iter().map(|r| r.as_slice()), expected.chunks_exact_mut(16), &t).unwrap();
+                let mut got = vec![0; expected.len()];
+                let mut run = |candidate: bool| {
+                    let begin = Instant::now();
+                    let records = black_box(&records);
+                    if candidate {
+                        packed_bc7_refs::<true>(records.iter().map(|r| r.as_slice()), black_box(&mut got).chunks_exact_mut(16), &t).unwrap();
+                    } else {
+                        packed_bc7_refs::<false>(records.iter().map(|r| r.as_slice()), black_box(&mut got).chunks_exact_mut(16), &t).unwrap();
+                    }
+                    let ns = begin.elapsed().as_nanos();
+                    assert_eq!(got, expected);
+                    ns
+                };
+                run(false);
+                run(true);
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
+                    let ns = order.map(&mut run);
+                    println!("DEV2_BC7_REFS dictionary={dictionary} records={} block={block} order={order:?} ns={ns:?} exact=true", records.len());
+                }
+            }
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
