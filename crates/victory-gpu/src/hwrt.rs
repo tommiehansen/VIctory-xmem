@@ -450,6 +450,13 @@ fn read_title(addr: u64, len: u64) -> Option<Vec<u8>> {
     crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
 }
 
+#[inline]
+fn read_meshlet_stack<const N: usize>(addr: u64) -> Option<[u8;N]> {
+    if addr == 0 || N == 0 { return None; }
+    let mut bytes=[0u8;N];
+    crate::host::read_into(addr as *const u8,&mut bytes).then_some(bytes)
+}
+
 /// The little-endian `u32` at byte `at` of `bytes` (in range).
 fn word_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -511,8 +518,13 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
     if ib == 0 || tris == 0 {
         return Err("meshlet indices: none");
     }
-    let head = read_title(ib, 8).ok_or("meshlet indices: header unreadable")?;
-    let (w0, w1) = (word_at(&head, 0), word_at(&head, 4));
+    let (w0,w1)=if FAST {
+        let head=read_meshlet_stack::<8>(ib).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    } else {
+        let head=read_title(ib,8).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    };
     let (num_meshlets, num_packed_tris) = (w0 & 0x1_FFFF, w1);
     let packed_off = ((w0 << 4) & 0x1F_FFF0) | 12;
     let vi_off = packed_off.wrapping_add(w1 << 2);
@@ -532,8 +544,14 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
         let (m0, m1) = match &heads {
             Some(h) => (word_at(h, id as usize * 16), word_at(h, id as usize * 16 + 4)),
             None => {
-                let h = read_title(ib + 12 + u64::from(id) * 16, 8)?;
-                (word_at(&h, 0), word_at(&h, 4))
+                let addr=ib+12+u64::from(id)*16;
+                if FAST {
+                    let h=read_meshlet_stack::<8>(addr)?;
+                    (word_at(&h,0),word_at(&h,4))
+                } else {
+                    let h=read_title(addr,8)?;
+                    (word_at(&h,0),word_at(&h,4))
+                }
             }
         };
         Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
@@ -560,7 +578,11 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
         let word_off = off & 0x7FFF_FFFC;
         let w = match &words {
             Some(ws) => word_at(ws, (word_off - lo) as usize),
-            None => word_at(&read_title(ib + u64::from(word_off), 4)?, 0),
+            None => {
+                let addr=ib+u64::from(word_off);
+                if FAST { word_at(&read_meshlet_stack::<4>(addr)?,0) }
+                else { word_at(&read_title(addr,4)?,0) }
+            },
         };
         Some(if off & 2 != 0 { (w >> 16) as u16 } else { w as u16 })
     };
@@ -11257,6 +11279,10 @@ mod tests {
     fn meshlet_decoded(ib: &[u8], icount: u32, flip: bool) -> (Vec<u16>, MeshletIb) {
         let mut stage = vec![0xEEu8; 3];
         let d = decode_title_meshlet_ib(ib.as_ptr() as u64, icount, flip, &mut stage).expect("decoded");
+        let mut reference=vec![0xEEu8;3];
+        let old=decode_title_meshlet_ib_impl::<false>(ib.as_ptr() as u64,icount,flip,&mut reference).expect("reference decoded");
+        assert_eq!(d,old);
+        assert_eq!(stage,reference);
         assert_eq!(d.at, 16, "aligned in the stage, after what was there");
         (stage[d.at as usize..].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(), d)
     }
