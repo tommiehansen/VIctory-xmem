@@ -1501,11 +1501,14 @@ mod tests {
         // DSV flags: 1=read-only depth, 2=read-only stencil.
         // Partial flags are controls: neither plane may be assumed writable
         // or read-only based on the other one.
-        for (format,flags,twin_expected,readonly) in [
-            (55u32,1u32,true,true),(40,1,true,true),(45,3,true,true),
-            (45,1,true,false),(45,2,true,false),(40,0,true,false),(40,1,false,true),
+        for (format,flags,twin_expected,readonly,placed) in [
+            (55u32,1u32,true,true,false),(40,1,true,true,false),(45,3,true,true,false),
+            (45,1,true,false,false),(45,2,true,false,false),(40,0,true,false,false),
+            (40,1,false,true,false),(40,1,true,true,true),
         ] {
-            let resource=crate::resource::dr24_test_depth(format,if twin_expected {6}else{2});
+            let placement=placed.then(crate::resource::dr26_test_placed_depth_pair);
+            let resource=placement.as_ref().map(|(pair,_)|pair[0])
+                .unwrap_or_else(||crate::resource::dr24_test_depth(format,if twin_expected {6}else{2}));
             let depth=crate::resource::host_copy(resource).expect("actual depth texture");
             let twin=crate::resource::twin(resource);
             assert_eq!(twin.is_some(),twin_expected);
@@ -1579,6 +1582,32 @@ mod tests {
                 unsafe{list.list.CopyTextureRegion(&dst,0,0,0,&src,None);}
             };
             let initialize=|| {
+            if let Some((pair,_))=&placement {
+                let other=crate::resource::host_copy(pair[1]).unwrap();
+                assert!(!Arc::ptr_eq(&depth,&other));
+                assert!(!Arc::ptr_eq(twin.as_ref().unwrap(),&crate::resource::twin(pair[1]).unwrap()));
+                let switch=host.new_list().unwrap();
+                let alias_barrier=|before:Option<&ID3D12Resource>,after:&ID3D12Resource|D3D12_RESOURCE_BARRIER{
+                    Type:D3D12_RESOURCE_BARRIER_TYPE_ALIASING,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous:D3D12_RESOURCE_BARRIER_0{Aliasing:std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER{
+                        pResourceBefore:unsafe{std::mem::transmute_copy(&before)},
+                        pResourceAfter:unsafe{std::mem::transmute_copy(after)}
+                    })}
+                };
+                unsafe{switch.list.ResourceBarrier(&[alias_barrier(None,&other.texture)]);}
+                switch.twin_use(pair[1],false,true);
+                crate::list::ensure_state(&switch,pair[1],0x10);
+                let other_dsv=host.dsv(&other.texture,Some(&D3D12_DEPTH_STENCIL_VIEW_DESC{
+                    Format:DXGI_FORMAT_D32_FLOAT,ViewDimension:D3D12_DSV_DIMENSION_TEXTURE2D,..Default::default()
+                }));
+                unsafe{switch.list.ClearDepthStencilView(other_dsv,D3D12_CLEAR_FLAG_DEPTH,0.125,0,None);}
+                switch.close();
+                host.execute(&[&switch]);
+                let activate=host.new_list().unwrap();
+                unsafe{activate.list.ResourceBarrier(&[alias_barrier(Some(&other.texture),&depth.texture)]);}
+                activate.close();
+                host.execute(&[&activate]);
+            }
             let init=host.new_list().unwrap();
             init.twin_use(resource,false,true);
             crate::list::ensure_state(&init,resource,0x10);
@@ -1590,7 +1619,7 @@ mod tests {
             initialize();
             // The extra D32 controls deliberately share the exact backing
             // and use the real bindless UAV shader path.
-            let extra = format==40 && flags==1 && twin_expected;
+            let extra = format==40 && flags==1 && twin_expected && !placed;
             let alias=extra.then(||crate::resource::dr25_test_shared_depth_alias(resource));
             let uav=extra.then(|| {
                 let cs=compile(&dxc,dir.path(),r#"
@@ -1618,6 +1647,70 @@ void main(uint3 id : SV_DispatchThreadID) {
                     None,Some(&desc),heap.GetCPUDescriptorHandleForHeapStart());}
                 (root,pso,heap)
             });
+            let hidden_read=extra.then(|| {
+                let cs=compile(&dxc,dir.path(),r#"
+[numthreads(8,8,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    Texture2D<float> src=ResourceDescriptorHeap[0];
+    RWByteAddressBuffer dst=ResourceDescriptorHeap[1];
+    dst.Store((id.y*64+id.x)*4,asuint(src.Load(int3(id.xy,0))));
+}
+"#,"cs_6_6");
+                let (root,_)=root_signature(device,&[],&[],true).unwrap();
+                let pso:ID3D12PipelineState=unsafe{device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                    pRootSignature:std::mem::transmute_copy(&root),CS:code(&cs),..Default::default()
+                }).unwrap()};
+                let heap:ID3D12DescriptorHeap=unsafe{device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+                    Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:2,
+                    Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,NodeMask:0
+                }).unwrap()};
+                let output=host.uav_buffer(16384).unwrap();
+                let read=readback(16384);
+                unsafe {
+                    let mut handle=heap.GetCPUDescriptorHandleForHeapStart();
+                    device.CreateShaderResourceView(&depth.texture,Some(&D3D12_SHADER_RESOURCE_VIEW_DESC{
+                        Format:DXGI_FORMAT_R32_FLOAT,ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0{Texture2D:D3D12_TEX2D_SRV{MipLevels:1,..Default::default()}}
+                    }),handle);
+                    handle.ptr+=device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                    device.CreateUnorderedAccessView(&output,None,Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC{
+                        Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0{Buffer:D3D12_BUFFER_UAV{
+                            NumElements:4096,Flags:D3D12_BUFFER_UAV_FLAG_RAW,..Default::default()
+                        }}
+                    }),handle);
+                }
+                (root,pso,heap,output,read)
+            });
+            let verify_hidden=|| {
+                let (root,pso,heap,output,read)=hidden_read.as_ref().unwrap();
+                let list=host.new_list().unwrap();
+                // No twin_use here: simulate an unenumerated bindless read.
+                // The producer's close must have published the written depth.
+                list.settle(&depth,0x40);
+                unsafe {
+                    list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.list.SetComputeRootSignature(root);
+                    list.list.SetPipelineState(pso);
+                    list.list.ResourceBarrier(&[crate::host::transition(output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    list.list.Dispatch(8,8,1);
+                    list.list.ResourceBarrier(&[crate::host::transition(output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyBufferRegion(read,0,output,0,16384);
+                    list.list.ResourceBarrier(&[crate::host::transition(output,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                list.close();
+                host.execute(&[&list]);
+                let mut ptr=std::ptr::null_mut();
+                unsafe {
+                    read.Map(0,None,Some(&mut ptr)).unwrap();
+                    for (i,&word) in std::slice::from_raw_parts(ptr.cast::<u32>(),4096).iter().enumerate() {
+                        assert_eq!(word,if i%64<32 {0.25f32.to_bits()}else{1.0f32.to_bits()});
+                    }
+                    read.Unmap(0,None);
+                }
+                println!("DR26_HIDDEN_BINDLESS_READ 4096 exact");
+            };
             let run=|legacy:bool,split:bool,mode:&str| {
                 if mode=="uav" {
                     let (root,pso,heap)=uav.as_ref().unwrap();
@@ -1776,8 +1869,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                     for split in [false,true] {
                         initialize();
                         let (_,base)=run(true,split,mode);
+                        if mode=="uav" { verify_hidden(); }
                         initialize();
                         let (_,candidate)=run(false,split,mode);
+                        if mode=="uav" { verify_hidden(); }
                         assert_eq!((base,candidate),(1,u64::from(mode=="partial")));
                         println!("DR25_TWIN_CONTROL {mode} split={split} baseline={base} candidate={candidate} exact");
                     }
@@ -1785,6 +1880,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             if let Some(alias)=alias {
                 assert_eq!(slot::<extern "system" fn(This)->u32>(alias,0x10)(alias),0);
+            }
+            if let Some((pair,_))=&placement {
+                assert_eq!(slot::<extern "system" fn(This)->u32>(pair[1],0x10)(pair[1]),0);
+                println!("DR26_PLACED_ALIAS actual overlapping host/title heaps, distinct twins, exact pixels");
             }
             assert_eq!(slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
         }
