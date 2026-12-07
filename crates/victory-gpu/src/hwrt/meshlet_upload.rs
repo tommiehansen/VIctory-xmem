@@ -216,6 +216,11 @@ fn dedicated(device:&ID3D12Device,bytes:&[u8],width:u64,skip_zero:bool)->windows
         let read=D3D12_RANGE { Begin:0,End:0 };
         let written=D3D12_RANGE { Begin:0,End:bytes.len() };
         buffer.Map(0,Some(&read),Some(&mut ptr))?;
+        if ptr.is_null() {
+            let empty = D3D12_RANGE { Begin: 0, End: 0 };
+            buffer.Unmap(0, Some(&empty));
+            return Err(windows::core::Error::empty());
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
         buffer.Unmap(0,Some(&written));
         buffer.GetGPUVirtualAddress()
@@ -253,26 +258,39 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
     dedicated(device,bytes,width,cold_skip_zero_admitted(uploads.skip_zero,!medium_pressure,width,bytes.len()))
 }
 
-#[inline(never)]
-fn upload_small_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
-    let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
+// A full writer cannot ever serve another slot. Release its own
+// mapping and Arc without touching published slots or recorded lists.
+#[inline(always)]
+fn append_packed_cursor<const RELEASE_FULL: bool>(
+    device: &ID3D12Device, bytes: &[u8], width: u64,
+    cursor: &Mutex<Option<Writer>>, capacity: u64,
+) -> windows::core::Result<MeshletUpload> {
+    let mut current = cursor.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
-        return Ok(MeshletUpload::packed(block,gpu_va));
+        if RELEASE_FULL && current.as_ref().is_some_and(|w| w.used == w.capacity) {
+            *current = None;
+        }
+        return Ok(MeshletUpload::packed(block, gpu_va));
     }
-    // At most one extra partial block is owned by the cursor beyond
-    // the unique cache block budget. No published bytes are overwritten.
     *current = None;
-    match Writer::new(device, BLOCK) {
+    match Writer::new(device, capacity) {
         Ok(mut writer) => {
             let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
-            *current = Some(writer);
-            Ok(MeshletUpload::packed(block,gpu_va))
+            if !RELEASE_FULL || writer.used != writer.capacity {
+                *current = Some(writer);
+            }
+            Ok(MeshletUpload::packed(block, gpu_va))
         }
         Err(_) => {
             drop(current);
-            dedicated(device,bytes,width,false)
+            dedicated(device, bytes, width, false)
         }
     }
+}
+
+#[inline(never)]
+fn upload_small_packed(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
+    append_packed_cursor::<true>(device, bytes, width, &uploads.current, BLOCK)
 }
 
 // a separate cursor prevents small slots from fragmenting medium blocks.
@@ -284,22 +302,7 @@ fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &Mesh
         && !uploads.seen_medium.swap(true, Ordering::Relaxed) {
         return dedicated(device,bytes,width,false);
     }
-    let mut current = uploads.medium.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
-        return Ok(MeshletUpload::packed(block, gpu_va));
-    }
-    *current = None;
-    match Writer::new(device, MEDIUM_BLOCK) {
-        Ok(mut writer) => {
-            let (block, gpu_va) = writer.append(bytes, width).expect("fresh medium block fits");
-            *current = Some(writer);
-            Ok(MeshletUpload::packed(block, gpu_va))
-        }
-        Err(_) => {
-            drop(current);
-            dedicated(device,bytes,width,false)
-        }
-    }
+    append_packed_cursor::<true>(device, bytes, width, &uploads.medium, MEDIUM_BLOCK)
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
@@ -371,6 +374,66 @@ mod tests {
         unsafe { back.Unmap(0, None); }
         list.reset();
         (elapsed, blocks.len(), blocks.values().sum())
+    }
+
+    #[test]
+    #[ignore = "requires WARP; exact cursor retirement and recorded-list lifetime"]
+    fn hwrt_meshlet_full_cursor_retirement_exact() {
+        let h = host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()), 0x1414);
+        fn arm<const RELEASE_FULL: bool>(h: &crate::host::Host, capacity: u64, width: u64, partial: bool) -> u128 {
+            let cursor = Mutex::new(None);
+            let slots = capacity / width * 3 - u64::from(partial);
+            let total = slots * width;
+            let data: Vec<u8> = (0..width as usize).map(|i| (i * 73 + 19) as u8).collect();
+            let back = h.read_back_buffer(total).unwrap();
+            let list = h.new_list().unwrap();
+            let l = list4(&list).unwrap();
+            let mut entries = Vec::with_capacity(slots as usize);
+            let start = Instant::now();
+            for _ in 0..slots {
+                entries.push(append_packed_cursor::<RELEASE_FULL>(&h.device, &data, width, &cursor, capacity).unwrap());
+            }
+            let mut offset = 0;
+            for entry in &entries {
+                let buffer = entry.buffer();
+                let base = unsafe { buffer.GetGPUVirtualAddress() };
+                list.keep_hwrt_resource(buffer);
+                unsafe { l.CopyBufferRegion(&back, offset, buffer, entry.gpu_va() - base, width); }
+                offset += width;
+            }
+            let last = Arc::downgrade(entries.last().unwrap().block.as_ref().unwrap());
+            drop(entries);
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(cursor.lock().unwrap().is_some(), partial || !RELEASE_FULL);
+            assert_eq!(last.upgrade().is_some(), partial || !RELEASE_FULL);
+            drop(cursor);
+            assert!(last.upgrade().is_none());
+            list.keep(&back);
+            list.close();
+            h.execute(&[&list]);
+            assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+            let mut ptr = std::ptr::null_mut();
+            unsafe { back.Map(0, None, Some(&mut ptr)).unwrap(); }
+            assert!(!ptr.is_null());
+            let got = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize) };
+            for chunk in got.chunks_exact(width as usize) { assert_eq!(chunk, data.as_slice()); }
+            unsafe { back.Unmap(0, None); }
+            list.reset();
+            elapsed
+        }
+        for (capacity, width) in [(BLOCK, 256), (BLOCK, 16384), (MEDIUM_BLOCK, BLOCK), (MEDIUM_BLOCK, MEDIUM_MAX)] {
+            for partial in [false, true] {
+                arm::<false>(h, capacity, width, partial);
+                arm::<true>(h, capacity, width, partial);
+                for b in 0..24 {
+                    for new in if b % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] } {
+                        let ns = if new { arm::<true>(h, capacity, width, partial) } else { arm::<false>(h, capacity, width, partial) };
+                        println!("full_cursor,{capacity}_{width}_{partial},{b},{new},{ns}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
