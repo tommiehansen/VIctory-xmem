@@ -2441,13 +2441,29 @@ impl DeferredWrites {
         if self.0.iter().all(|e|e.2<=8) {return self.0.clone();}
         self.expanded().collect()
     }
+    #[inline]
     fn publish(&self,snapshot:Option<&crate::query::guest::Submission>,native:bool) {
+        use crate::queue::Written;
         for &(at,what,extent) in &self.0 {
-            if extent<=8 {
+            if let Written::Value(value)=what {
+                // Constant words need neither token resolution nor the
+                // generic timestamp dispatch. Preserve each ordered store.
+                if extent==4 {
+                    #[cfg(feature="diagnostics")]
+                    crate::timeline::told("written when its list had run",at,value);
+                    unsafe {(at as *mut u32).write_unaligned(value as u32);}
+                } else {
+                    for i in 0..extent/8 {
+                        let address=at+i*8;
+                        #[cfg(feature="diagnostics")]
+                        crate::timeline::told("written when its list had run",address,value);
+                        unsafe {(address as *mut u64).write_unaligned(value);}
+                    }
+                }
+            } else {
+                debug_assert!(matches!(extent,4|8));
                 let what=if native {crate::query::guest::Submission::resolve_written(what,snapshot)}else{what};
                 what.write(at as *mut u8,extent);
-            } else {
-                for i in 0..extent/8 {what.write((at+i*8) as *mut u8,8);}
             }
         }
     }
@@ -2480,8 +2496,11 @@ fn dr55_guest_binary_compact_publication_exact() {
     assert_eq!(writes.expanded().rev().map(|(a,_,n)|(a,n)).collect::<Vec<_>>(),
         reference.iter().rev().map(|&(a,_,n)|(a,n)).collect::<Vec<_>>());
     for (a,w,n) in reference {w.write(unsafe{expected.as_mut_ptr().add(a-at)},n);}
-    writes.publish(None,false);
-    assert_eq!(actual,expected);
+    for native in [false,true] {
+        actual.fill(0xa5);
+        writes.publish(None,native);
+        assert_eq!(actual,expected);
+    }
     println!("DR55_COMPACT_PUBLICATION 26 ordered writes, four records, exact overlapping and unaligned sentinels");
 }
 
