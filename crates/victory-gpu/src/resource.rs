@@ -4152,7 +4152,7 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     #[cfg(windows)]
-    if let Backing::Piece{address,view,..}=&resource(this).backing{
+    if let Backing::Piece{address,view,mapped}=&resource(this).backing{
         if !out.is_null(){unsafe{out.write(std::ptr::null_mut());}}
         if _sub!=0 || map_range(_read,view.len).is_none(){return E_INVALIDARG;}
         // A null output is a residency query, not permission to expose
@@ -4162,29 +4162,26 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
             return if crate::semantic_observer::piece_view(*address,view.len)
                 .is_some_and(|current|current.same_view(view)){S_OK}else{E_INVALIDARG};
         }
+        let len=view.len;
+        let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(active)=state.as_mut(){
+            if !crate::semantic_observer::mapped_piece_current(*address,len,&active.view,active.stamp){
+                return E_INVALIDARG;
+            }
+            let Some(depth)=active.depth.checked_add(1)else{return E_INVALIDARG;};
+            active.depth=depth;
+            unsafe{out.write(active.view.system as *mut u8);}
+        }else{
+            let Some((snapshot,stamp))=(unsafe{
+                crate::semantic_observer::map_piece_snapshot(*address,len,view)
+            })else{return E_INVALIDARG;};
+            let data=snapshot.system as *mut u8;
+            *state=Some(Box::new(PieceMap{view:snapshot,stamp,depth:1}));
+            unsafe{out.write(data);}
+        }
+        return S_OK;
     }
     if !out.is_null() {
-        #[cfg(windows)]
-        if let Backing::Piece{address,view,mapped}=&resource(this).backing{
-            let len=view.len;
-            let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
-            if let Some(active)=state.as_mut(){
-                if !crate::semantic_observer::mapped_piece_current(*address,len,&active.view,active.stamp){
-                    return E_INVALIDARG;
-                }
-                let Some(depth)=active.depth.checked_add(1)else{return E_INVALIDARG;};
-                active.depth=depth;
-                unsafe{out.write(active.view.system as *mut u8);}
-            }else{
-                let Some((snapshot,stamp))=(unsafe{
-                    crate::semantic_observer::map_piece_snapshot(*address,len,view)
-                })else{return E_INVALIDARG;};
-                let data=snapshot.system as *mut u8;
-                *state=Some(Box::new(PieceMap{view:snapshot,stamp,depth:1}));
-                unsafe{out.write(data);}
-            }
-            return S_OK;
-        }
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
     }
