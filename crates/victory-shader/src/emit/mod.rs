@@ -98,6 +98,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 #[cfg(all(test, windows))]
+mod dr19_dpp_quad_tests;
+#[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
