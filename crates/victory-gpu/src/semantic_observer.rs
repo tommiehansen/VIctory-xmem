@@ -329,6 +329,19 @@ pub(crate) fn piece_view(address:u64,len:usize)->Option<crate::semantic_pieces::
     read_registry(|r|r.piece_view(address,len)).flatten()
 }
 
+// Both guest GPU and original system addresses can name the same
+// native value. Resolve both before choosing a raw CPU fallback.
+#[cfg(windows)]
+pub(crate) fn native_value_address(address:u64,len:usize)->Result<Option<(u64,u64)>,()>{
+    if !pieces_open() || address==0{return Ok(None);}
+    if piece_overlaps(address,len){
+        let view=piece_view(address,len).ok_or(())?;
+        return Ok(Some((address,view.version.lifetime)));
+    }
+    let span=Span::new(usize::try_from(address).map_err(|_|())?,len).ok_or(())?;
+    read_registry(|r|r.native_value_address(span)).ok_or(())?
+}
+
 #[cfg(windows)]
 pub(crate) fn piece_directory_revision()->u64{PIECE_DIRECTORY_REVISION.load(Ordering::Acquire)}
 
