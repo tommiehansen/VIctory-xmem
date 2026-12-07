@@ -15,7 +15,5 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib hwrt -- --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib compact_title_layout_paired_bench -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib refit_layout_benchmark -- --ignored --test-threads=1 --nocapture
-          cargo test --locked --release -p victory-gpu --lib refit_layout_mixed_benchmark -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --lib compact_refit_rejection_paired -- --ignored --test-threads=1 --nocapture
           cargo test --locked --release -p victory-hle --lib xboxbvh -- --nocapture
