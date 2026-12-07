@@ -33,3 +33,4 @@ Lead acknowledged: Sync Fence CI47820916103, Barrier Lifetime CI47822047411, Lan
 - Vector CBV Row Fusion HANDOFF 5a598b6b CI47819312979 all SUCCESS, 900 WARP exact, 30/42 ISA and 18/42 throughput improved, no regression. [Exact prior evidence](archive/2026-12-07/PR-COMPLETION-before-DR23-DEV2-handoffs.md); PR-owned.
 
 - [NEW Dev2 handoffs: Cross-row CBV delta 0d6b8a6e CI47824472542, raw SRV row fusion 4749aa53 CI47823918599](archive/2026-12-07/DR23-DEV2-CBV-SRV-HANDOFF.md): both all SUCCESS, 1386/1176 exact WARP, 14/60 and 24/42 ISA improvements, no regression. PR owns extraction/dependencies.
+- [Dev2 canonical cross-instruction CBV HANDOFF](archive/2026-12-07/DR23-DEV2-CANONICAL-CBV-HANDOFF.md) e7d0603f CI47825260275 all SUCCESS; 1440 WARP exact, 24/42 ISA/latency/throughput improved, 18 equal, zero regressions; PR-owned.
