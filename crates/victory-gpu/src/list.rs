@@ -1633,6 +1633,8 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        #[cfg(feature = "diagnostics")]
+        crate::query::audit(false,true,||format!("copy_memory list={this:p} src_addr={src:#x} dst_addr={dst:#x} len={len}"));
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
@@ -2214,6 +2216,9 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
+    #[cfg(feature = "diagnostics")]
+    crate::query::audit(false,true,||format!(
+        "indirect list={this:p} args={arguments:p} address={address:?} stride={stride} max={max} count={count:p} counter={counter:?} ran={ran}"));
     if ran {
         return;
     }
