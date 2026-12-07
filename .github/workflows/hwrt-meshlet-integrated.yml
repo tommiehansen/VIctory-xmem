@@ -1,8 +1,8 @@
-name: HWRT integrated meshlet and lean qualification
+name: HWRT qualified components integration audit
 on:
   push:
     branches:
-      - hwrt/issue-658-write-only-integrated
+      - hwrt/stack-qualified-components-audit
 jobs:
   integration:
     runs-on: windows-latest
@@ -18,3 +18,14 @@ jobs:
           cargo test --locked -p victory-gpu --lib builder_lean -- --nocapture
           cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
           cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib wave_graph_production_exact -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --lib wave_unique_fast_path_bench -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --lib sanitize_append_bench -- --ignored --test-threads=1 --nocapture
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+      - run: cargo test --locked --release -p victory-shader --lib dominator_chain_bench -- --ignored --test-threads=1 --nocapture
