@@ -31,9 +31,21 @@ struct Groups {
 impl Groups {
     fn new()->Self { Self {last_id:0,last_charge:0,last_count:0,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
 
+    // Under pressure, try adding a reference to an already charged block.
+    // A miss must leave accounting completely untouched.
     #[inline]
-    fn contains(&self,id:u64)->bool {
-        self.last_id==id||self.rest.contains_key(&id)
+    fn add_existing(&mut self,id:u64,charge:u64)->bool {
+        if self.last_id==id {
+            debug_assert_eq!(self.last_charge,charge);
+            self.last_count+=1;
+            return true;
+        }
+        if let Some((old,count))=self.rest.get_mut(&id) {
+            debug_assert_eq!(*old,charge);
+            *count+=1;
+            return true;
+        }
+        false
     }
 
     #[inline(always)]
@@ -50,17 +62,20 @@ impl Groups {
     #[cold]
     #[inline(never)]
     fn switch_group(&mut self,id:u64,charge:u64)->u64 {
-        let (old,count,added)=match self.rest.remove(&id) {
-            Some((old,count))=>{debug_assert_eq!(old,charge);(old,count,0)},
-            None=>(charge,0,charge),
-        };
+        // Revisited blocks already have a stable accounting slot. Do not
+        // remove/reinsert both groups just to change which one is inline.
+        if let Some((old,count))=self.rest.get_mut(&id) {
+            debug_assert_eq!(*old,charge);
+            *count+=1;
+            return 0;
+        }
         if self.last_id!=0 {
             self.rest.insert(self.last_id,(self.last_charge,self.last_count));
         }
         self.last_id=id;
-        self.last_charge=old;
-        self.last_count=count+1;
-        added
+        self.last_charge=charge;
+        self.last_count=1;
+        charge
     }
 
     #[inline]
@@ -255,30 +270,34 @@ impl<T> MeshletCache<T> {
 
     #[inline]
     pub(super) fn insert_packed(&mut self,key:Key,value:T,group:Option<u64>,charge:u64)->Removed<T> {
-        let group=group.map(|g|NonZeroU64::new(g).expect("nonzero committed block identity"));
-        // Normal admission never needs the pressure queue or probation.
-        // Cold entries use admission serials; only reused entries need a
-        // recency epoch. Avoid clock/epoch work and repeated peak updates.
-        if charge!=0 && charge<=self.budget && self.bytes<=self.budget-charge && self.eviction.is_none() {
+        // All admitted bytes are bounded by budget. One remaining-capacity
+        // comparison covers both the per-charge and total-charge checks.
+        if charge!=0 && charge<=self.budget-self.bytes && self.eviction.is_none() {
             self.misses+=1;
-            let added=self.add_charge(group,charge);
+            // Dedicated allocations need no group lookup or Option conversion.
+            let (allocation,added)=match group {
+                None=>(charge.checked_mul(2).expect("budget charge"),charge),
+                Some(id)=>{
+                    let id=NonZeroU64::new(id).expect("nonzero committed block identity");
+                    (Self::allocation(Some(id),charge),self.groups.add(id.get(),charge))
+                }
+            };
             self.bytes+=added;
-            let allocation=Self::allocation(group,charge);
             let entry=Entry {value,allocation,used:AtomicU64::new(0),serial:self.misses};
-            let mut dropped=Removed::new();
             if let Some(old)=self.map.insert_inline(key,entry) {
                 Self::release_charge(&mut self.groups,&mut self.bytes,&old);
-                dropped.push(old.value);
                 self.tracking=self.bytes>=self.track_at;
-            } else {
-                self.entries+=1;
+                self.peak=self.peak.max(self.bytes);
+                return Removed::One(old.value);
             }
+            self.entries+=1;
             if added!=0 {
                 self.tracking=self.bytes>=self.track_at;
                 self.peak=self.peak.max(self.bytes);
             }
-            return dropped;
+            return Removed::Empty;
         }
+        let group=group.map(|g|NonZeroU64::new(g).expect("nonzero committed block identity"));
         self.insert_inner(key,value,group,charge,0)
     }
 
@@ -371,8 +390,8 @@ impl<T> MeshletCache<T> {
         // the block is shared and admits it; no duplicate hash lookup.
         let added = if self.bytes <= self.budget - charge {
             self.add_charge(group, charge)
-        } else if let Some(g) = group.filter(|g| self.groups.contains(g.get())) {
-            self.add_charge(Some(g), charge)
+        } else if group.is_some_and(|g| self.groups.add_existing(g.get(),charge)) {
+            0
         } else {
             // One-pass misses must not repeatedly displace useful cached
             // data. At full capacity admit new keys only after a second
@@ -506,6 +525,30 @@ mod tests {
         assert_eq!(Arc::strong_count(&a),1);
         assert_eq!(Arc::strong_count(&b),1);
         assert_eq!(Arc::strong_count(&c),1);
+    }
+
+    #[test]
+    fn hwrt_meshlet_cache_group_revisits_stay_in_place() {
+        let mut g=Groups::new();
+        assert_eq!(g.add(1,64),64);
+        assert_eq!(g.add(2,128),128);
+        assert!(!g.add_existing(3,256));
+        assert!(g.add_existing(1,64));
+        assert!(g.add_existing(2,128));
+        assert_eq!(g.release(1),0);
+        assert_eq!(g.release(2),0);
+        for _ in 0..256 {
+            assert_eq!(g.add(1,64),0);
+            assert_eq!(g.add(2,128),0);
+            assert_eq!(g.last_id,2);
+        }
+        for _ in 0..256 {
+            assert_eq!(g.release(1),0);
+            assert_eq!(g.release(2),0);
+        }
+        assert_eq!(g.release(1),64);
+        assert_eq!(g.release(2),128);
+        assert!(g.is_empty());
     }
 
     #[test]
