@@ -482,12 +482,15 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 
 // Extend the existing recorded IA state, not the resource registry. Shadow
 // contents still refresh every time; only an identical driver binding may be left out.
+#[cfg(test)]
+thread_local! {
+    static PR_SHADOW_IA_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PR_SHADOW_IA_CALLS: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) };
+}
+
 enum VertexBinding {
     Direct(u32, u32),
-    Shadow {
-        count: usize,
-        views: [D3D12_VERTEX_BUFFER_VIEW; 32],
-    },
+    Shadow(Vec<D3D12_VERTEX_BUFFER_VIEW>),
 }
 
 enum IndexBinding {
@@ -497,8 +500,8 @@ enum IndexBinding {
 
 impl VertexBinding {
     fn same_shadow(&self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
-        let Self::Shadow { count, views: previous } = self else { return false };
-        *count == views.len() && previous[..*count].iter().zip(views).all(|(a, b)| {
+        let Self::Shadow(previous) = self else { return false };
+        previous.len() == views.len() && previous.iter().zip(views).all(|(a, b)| {
             a.BufferLocation == b.BufferLocation
                 && a.SizeInBytes == b.SizeInBytes
                 && a.StrideInBytes == b.StrideInBytes
@@ -1903,39 +1906,21 @@ impl State {
         });
     }
 
-    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
-        }
-        let Some(p) = self.draw_pipeline() else {
-            self.probe(if indexed { "indexed" } else { "draw" });
-            return false;
-        };
-        if p.compute || p.mesh != mesh {
-            once!(
-                mesh,
-                "a draw or mesh dispatch with another kind of pipeline"
-            );
-            return false;
-        }
-        if p.rects && self.topology != RECTANGLES {
-            // Its geometry stage would turn each triangle into a rectangle.
-            once!("a rectangle pipeline drawn with another topology");
-        }
-        if !self.bind(list, p, false) {
-            return false;
-        }
+    fn prepare_ia(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
+        #[cfg(test)]
+        let reuse = !PR_SHADOW_IA_BASELINE.get();
+        #[cfg(not(test))]
+        let reuse = true;
         // Vertex buffers the input layout reads.
         if !matches!(&self.vertex_set, Some(VertexBinding::Direct(stamp, slots))
-            if *stamp == self.vertex_stamp && *slots == p.slots)
+            if *stamp == self.vertex_stamp && *slots == slots)
         {
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
             let mut direct = true;
             for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if p.slots & 1 << slot == 0 {
+                if slots & 1 << slot == 0 {
                     continue;
                 }
                 count = slot + 1;
@@ -1965,17 +1950,26 @@ impl State {
                     StrideInBytes: v.stride,
                 };
             }
-            let unchanged = !direct && self.vertex_set.as_ref()
+            let unchanged = reuse && !direct && self.vertex_set.as_ref()
                 .is_some_and(|old| old.same_shadow(&views[..count]));
             // SAFETY: an open list; each shadow has already been retained
             // and scheduled for refresh, even if the exact binding is unchanged.
             if count > 0 && !unchanged {
                 unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+                #[cfg(test)]
+                PR_SHADOW_IA_CALLS.set((PR_SHADOW_IA_CALLS.get().0+1,PR_SHADOW_IA_CALLS.get().1));
             }
             if direct {
-                self.vertex_set = Some(VertexBinding::Direct(self.vertex_stamp, p.slots));
+                self.vertex_set = Some(VertexBinding::Direct(self.vertex_stamp, slots));
+            } else if !reuse {
+                self.vertex_set = None;
             } else if !unchanged {
-                self.vertex_set = Some(VertexBinding::Shadow { count, views });
+                if let Some(VertexBinding::Shadow(old)) = &mut self.vertex_set {
+                    old.clear();
+                    old.extend_from_slice(&views[..count]);
+                } else {
+                    self.vertex_set = Some(VertexBinding::Shadow(views[..count].to_vec()));
+                }
             }
         }
         if indexed && !matches!(&self.index_set, Some(IndexBinding::Direct(stamp))
@@ -2007,18 +2001,47 @@ impl State {
                     }
                 }
             };
-            let unchanged = direct.is_none() && self.index_set.as_ref()
+            let unchanged = reuse && direct.is_none() && self.index_set.as_ref()
                 .is_some_and(|old| old.same_shadow(&view));
             // SAFETY: an open list; the view names a live host buffer.
             if !unchanged {
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
+                #[cfg(test)]
+                PR_SHADOW_IA_CALLS.set((PR_SHADOW_IA_CALLS.get().0,PR_SHADOW_IA_CALLS.get().1+1));
             }
-            self.index_set = Some(if direct.is_some() {
-                IndexBinding::Direct(self.index_stamp)
-            } else {
-                IndexBinding::Shadow(view)
-            });
+            self.index_set = if direct.is_some() {
+                Some(IndexBinding::Direct(self.index_stamp))
+            } else if reuse {
+                Some(IndexBinding::Shadow(view))
+            } else { None };
         }
+        true
+    }
+
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let Some(p) = self.draw_pipeline() else {
+            self.probe(if indexed { "indexed" } else { "draw" });
+            return false;
+        };
+        if p.compute || p.mesh != mesh {
+            once!(
+                mesh,
+                "a draw or mesh dispatch with another kind of pipeline"
+            );
+            return false;
+        }
+        if p.rects && self.topology != RECTANGLES {
+            // Its geometry stage would turn each triangle into a rectangle.
+            once!("a rectangle pipeline drawn with another topology");
+        }
+        if !self.bind(list, p, false) {
+            return false;
+        }
+        if !self.prepare_ia(list,p.slots,indexed) { return false; }
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
         // the depth read state, together with the shader read states
@@ -6577,7 +6600,7 @@ mod tests {
         views[2] = D3D12_VERTEX_BUFFER_VIEW {
             BufferLocation: 0x20000, SizeInBytes: 1024, StrideInBytes: 32,
         };
-        let state = VertexBinding::Shadow { count: 3, views };
+        let state = VertexBinding::Shadow(views[..3].to_vec());
         assert!(state.same_shadow(&views[..3]));
         assert!(!state.same_shadow(&views[..2]));
         assert!(!state.same_shadow(&views[..4]));
