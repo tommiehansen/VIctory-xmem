@@ -385,8 +385,7 @@ fn native_copy_bounds(src: &ID3D12Resource, src_at: u64, dst: &ID3D12Resource, d
 
 fn record_native_copy(host: &Host, list: &HostList, dst: &ID3D12Resource, dst_at: u64,
     src: &ID3D12Resource, src_at: u64, len: u64) {
-    list.keep(src);
-    list.keep(dst);
+    list.deferred().native_copy_owners.push([src.clone(),dst.clone()]);
     unsafe {
         wait_for_all(host, &list.list);
         list.list.CopyBufferRegion(dst,dst_at,src,src_at,len);
@@ -426,6 +425,29 @@ fn dr32_native_copy_recording_exact() {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn dr34_native_copy_owner_exact() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let (src,a)=host.shared_buffer(65536).unwrap();
+    let (dst,b)=host.shared_buffer(65536).unwrap();
+    unsafe {std::slice::from_raw_parts_mut(a.cast::<u32>(),16384).fill(0x721abcd0);}
+    let list=host.new_list().unwrap();
+    record_native_copy(host,&list,&dst,0,&src,0,65536);
+    assert_eq!(list.deferred().native_copy_owners.len(),1);
+    drop(src);
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        assert!(std::slice::from_raw_parts(b.cast::<u32>(),16384).iter().all(|&x|x==0x721abcd0));
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    list.reset();
+    assert!(list.deferred().native_copy_owners.is_empty());
+    println!("DR34_COPY_OWNER_EXACT released source before execution");
+}
 
 #[cfg(test)]
 #[test]
