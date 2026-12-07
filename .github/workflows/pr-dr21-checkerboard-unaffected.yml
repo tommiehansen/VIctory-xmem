@@ -1,7 +1,7 @@
 name: PR DR21 checkerboard unaffected qualification
 on:
   push:
-    branches: ['pr/dr21-checkerboard-unaffected-20261207']
+    branches: ['pr/dr21-checkerboard-fast-search-20261207']
 permissions:
   contents: read
 jobs:
