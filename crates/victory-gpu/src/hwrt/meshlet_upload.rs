@@ -1,10 +1,12 @@
-//! Immutable meshlet uploads share 64 KiB blocks. Slots are never recycled
+//! Immutable meshlet uploads share bounded small and medium blocks. Slots are never recycled
 //! within a live block: recorded lists and retained inputs may keep the
 //! buffer independently of the cache. Dropping the last block owner uses
 //! the original retirement path; no GPU address can alias a newer slot.
 use super::*;
 
 const BLOCK: u64 = 64 << 10;
+const MEDIUM_BLOCK: u64 = 512 << 10;
+const MEDIUM_MAX: u64 = 128 << 10;
 static MADE: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -88,7 +90,8 @@ impl Drop for Writer {
 #[derive(Default)]
 pub(super) struct MeshletUploads {
     current: Mutex<Option<Writer>>,
-    seen_small: std::sync::atomic::AtomicBool,
+    medium: Mutex<Option<Writer>>,
+    seen_medium: std::sync::atomic::AtomicBool,
 }
 
 // Each upload owns exactly one resource lifetime token. Packed slots
@@ -147,14 +150,20 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
     Ok(MeshletUpload { buffer:Some(buffer), gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
-pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
+#[inline(always)]
+pub(super) fn is_small(bytes: usize) -> bool {
+    bytes <= (BLOCK - 256) as usize
+}
+
+pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads, (small_started, medium_pressure): (bool, bool)) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
-    if width >= BLOCK { return dedicated(device, bytes, width); }
-    // The first small allocation stays on the dedicated path, without
-    // acquiring the shared cursor lock. The bit only chooses admission;
-    // no resource contents or lifetime are published through it.
-    if !uploads.seen_small.load(Ordering::Relaxed)
-        && !uploads.seen_small.swap(true, Ordering::Relaxed) {
+    if width >= BLOCK {
+        if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width); }
+        return upload_medium(device, bytes, width, uploads);
+    }
+    // A cold cache keeps the first small upload dedicated. Concurrent
+    // misses may each use that path; charge and lifetime remain exact.
+    if !small_started {
         return dedicated(device, bytes, width);
     }
     let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,6 +178,33 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
             let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
             *current = Some(writer);
             Ok(MeshletUpload::packed(block,gpu_va))
+        }
+        Err(_) => {
+            drop(current);
+            dedicated(device, bytes, width)
+        }
+    }
+}
+
+// a separate cursor prevents small slots from fragmenting medium blocks.
+// one additional partial medium block (512 KiB) may be cursor-owned.
+#[cold]
+#[inline(never)]
+fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
+    if !uploads.seen_medium.load(Ordering::Relaxed)
+        && !uploads.seen_medium.swap(true, Ordering::Relaxed) {
+        return dedicated(device, bytes, width);
+    }
+    let mut current = uploads.medium.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
+        return Ok(MeshletUpload::packed(block, gpu_va));
+    }
+    *current = None;
+    match Writer::new(device, MEDIUM_BLOCK) {
+        Ok(mut writer) => {
+            let (block, gpu_va) = writer.append(bytes, width).expect("fresh medium block fits");
+            *current = Some(writer);
+            Ok(MeshletUpload::packed(block, gpu_va))
         }
         Err(_) => {
             drop(current);
@@ -200,10 +236,12 @@ mod tests {
         let uploads = MeshletUploads::default();
         let mut blocks = HashMap::new();
         let mut entries = Vec::with_capacity(payloads.len());
+        let mut small_started = false;
         let started = Instant::now();
         for bytes in payloads {
             if packed {
-                let entry = upload(&h.device, bytes, &uploads).unwrap();
+                let entry = upload(&h.device, bytes, &uploads, (small_started, false)).unwrap();
+                small_started |= is_small(bytes.len());
                 entries.push((entry.buffer().clone(), entry.gpu_va(), entry.allocation().1, Some(entry)));
             } else {
                 let (buffer, va, charge) = original(&h.device, bytes);
@@ -251,13 +289,25 @@ mod tests {
     fn hwrt_meshlet_startup_warp_exact() {
         let h = host().expect("software D3D12 host");
         let uploads = MeshletUploads::default();
-        let large = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads).unwrap();
+        let cold_a = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, (false, false)).unwrap();
+        let cold_b = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, (false, false)).unwrap();
+        assert!(cold_a.block.is_none() && cold_b.block.is_none());
+        assert_eq!(cold_a.cache_charge().1 + cold_b.cache_charge().1, 2 * BLOCK);
+        assert!(uploads.medium.lock().unwrap().is_none());
+        let oversized = upload(&h.device, &vec![0u8; 2 * MEDIUM_MAX as usize], &uploads, (false, true)).unwrap();
+        assert!(oversized.block.is_none());
+        let large = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, (false, true)).unwrap();
         assert!(large.block.is_none());
-        let first = upload(&h.device, &[1; 768], &uploads).unwrap();
+        let medium_a = upload(&h.device, &vec![1u8; BLOCK as usize], &uploads, (false, true)).unwrap();
+        let medium_b = upload(&h.device, &vec![2u8; BLOCK as usize], &uploads, (false, true)).unwrap();
+        assert!(Arc::ptr_eq(medium_a.block.as_ref().unwrap(), medium_b.block.as_ref().unwrap()));
+        assert_eq!(medium_a.cache_charge().1, MEDIUM_BLOCK);
+        assert_eq!(medium_b.gpu_va()-medium_a.gpu_va(), BLOCK);
+        let first = upload(&h.device, &[1; 768], &uploads, (false, false)).unwrap();
         assert!(first.block.is_none());
         assert!(first.buffer.is_some());
-        let second = upload(&h.device, &[2; 768], &uploads).unwrap();
-        let third = upload(&h.device, &[3; 768], &uploads).unwrap();
+        let second = upload(&h.device, &[2; 768], &uploads, (true, false)).unwrap();
+        let third = upload(&h.device, &[3; 768], &uploads, (true, false)).unwrap();
         assert!(second.buffer.is_none() && third.buffer.is_none());
         assert!(Arc::ptr_eq(second.block.as_ref().unwrap(), third.block.as_ref().unwrap()));
         assert_eq!(third.gpu_va() - second.gpu_va(), 768);
@@ -332,15 +382,23 @@ mod tests {
             ->(ID3D12Resource,u64) {
             let k=key(i);
             if packed {
-                if let Some(e)=self.packed.read().unwrap().get_packed(&k) {
-                    list.keep(e.buffer());
-                    return (e.buffer().clone(),e.gpu_va());
-                }
-                let e=upload(&h.device,bytes,&self.uploads).unwrap();
+                let admission = {
+                    let cache = self.packed.read().unwrap();
+                    if let Some(e)=cache.get_packed(&k) {
+                        list.keep(e.buffer());
+                        return (e.buffer().clone(),e.gpu_va());
+                    }
+                    cache.upload_admission()
+                };
+                let e=upload(&h.device,bytes,&self.uploads,admission).unwrap();
                 let (group,charge)=e.cache_charge();
                 list.keep(e.buffer());
                 let ret=(e.buffer().clone(),e.gpu_va());
-                self.packed.write().unwrap().insert_packed(k,e,group,charge);
+                {
+                    let mut cache=self.packed.write().unwrap();
+                    cache.note_small_upload(is_small(bytes.len()));
+                    cache.insert_packed(k,e,group,charge);
+                }
                 self.misses+=1;
                 ret
             } else {
@@ -430,6 +488,61 @@ mod tests {
         // Unique observed resources are exact for the streaming workloads;
         // the hot workload samples verification reads and reports no total.
         (ns,misses,peak,if hot {made} else {unique.len() as u64})
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_cold_cache_warp_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for (scenario,size,count) in [
+            ("single_small",768usize,1usize),
+            ("single_medium",65536,1),
+            ("pair_medium",65536,2),
+            ("series_medium",98304,16),
+            ("series_large",262144,16),
+        ] {
+            let payloads:Vec<Vec<u8>>=(0..count).map(|id|(0..size).map(|j|((id*71+j*31)&255) as u8).collect()).collect();
+            let ops:Vec<_>=(0..count).map(CacheStep::Read).collect();
+            actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,false,false);
+            actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,true,false);
+            for b in 0..16 {
+                for packed in if b%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let r=actual_arm(h,&payloads,&ops,0,meshlet_cache::BUDGET,packed,false);
+                    assert_eq!(r.1,count as u64);
+                    assert_eq!(r.2,count as u64*(size as u64).next_multiple_of(BLOCK));
+                    assert_eq!(r.3,count as u64);
+                    println!("cold_cache,{scenario},{b},{packed},{},{},{},{}",r.0,r.1,r.2,r.3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_revisit_warp_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for (scenario,budget,size,count) in [
+            ("packed_fits",4u64<<20,768usize,128usize),
+            ("packed_pressure",256u64<<10,4096usize,128usize),
+            ("dedicated_pressure",4u64<<20,65536usize,128usize),
+        ] {
+            let payloads:Vec<Vec<u8>>=(0..count).map(|id|(0..size).map(|j|((id*71+j*31+(id>>8))&255) as u8).collect()).collect();
+            let ops:Vec<_>=(0..count*4).map(|i|CacheStep::Read(i%count)).collect();
+            actual_arm(h,&payloads,&ops,0,budget,false,false);
+            actual_arm(h,&payloads,&ops,0,budget,true,false);
+            for b in 0..16 {
+                for packed in if b%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let r=actual_arm(h,&payloads,&ops,0,budget,packed,false);
+                    assert!(r.1>=count as u64);
+                    if !packed || scenario=="packed_fits" {assert_eq!(r.1,count as u64);}
+                    println!("packed_revisit,{scenario},{b},{packed},{},{},{},{}",r.0,r.1,r.2,r.3);
+                }
+            }
+        }
     }
 
     #[test]
@@ -539,7 +652,7 @@ void main(uint id:SV_DispatchThreadID){
         let root:ID3D12RootSignature=unsafe{h.device.CreateRootSignature(0,&code).unwrap()};
         let pso=root_pipeline(&h.device,&code,&root).unwrap();
         let vertices:[f32;27]=[0.,0.,5.,1.,0.,5.,0.,1.,5.,8.,0.,9.,9.,0.,9.,8.,1.,9.,16.,0.,13.,17.,0.,13.,16.,1.,13.];
-        for packed in [false,true]{
+        for (packed, medium) in [(false,false),(true,false),(false,true),(true,true)]{
             let list=h.new_list().unwrap();
             let l=list4(&list).unwrap();
             let (vb,ptr)=h.upload_buffer((vertices.len()*4) as u64).unwrap();
@@ -548,10 +661,11 @@ void main(uint id:SV_DispatchThreadID){
             let va=unsafe{vb.GetGPUVirtualAddress()};
             let uploads=MeshletUploads::default();
             let mut owners=Vec::new();let mut buffers=Vec::new();let mut ibs=Vec::new();
-            for indices in [[0u16,1,2],[3u16,4,5],[6u16,7,8]]{
-                let bytes:Vec<_>=indices.into_iter().flat_map(u16::to_le_bytes).collect();
+            for (slot,indices) in [[0u16,1,2],[3u16,4,5],[6u16,7,8]].into_iter().enumerate(){
+                let mut bytes:Vec<_>=indices.into_iter().flat_map(u16::to_le_bytes).collect();
+                if medium {bytes.resize(BLOCK as usize,0);}
                 if packed{
-                    let entry=upload(&h.device,&bytes,&uploads).unwrap();
+                    let entry=upload(&h.device,&bytes,&uploads,(slot!=0,medium)).unwrap();
                     ibs.push(entry.gpu_va());buffers.push(entry.buffer().clone());owners.push(entry);
                 }else{
                     let(buffer,va,_)=original(&h.device,&bytes);
@@ -562,7 +676,7 @@ void main(uint id:SV_DispatchThreadID){
                 assert!(owners[0].block.is_none());
                 assert_ne!(unsafe{buffers[0].GetGPUVirtualAddress()},unsafe{buffers[1].GetGPUVirtualAddress()});
                 assert_eq!(unsafe{buffers[1].GetGPUVirtualAddress()},unsafe{buffers[2].GetGPUVirtualAddress()});
-                assert_eq!(ibs[2]-ibs[1],256);
+                assert_eq!(ibs[2]-ibs[1],if medium {BLOCK} else {256});
             }
             for b in &buffers{list.keep(b);}
             let mut blases=Vec::new();
@@ -619,7 +733,7 @@ void main(uint id:SV_DispatchThreadID){
             assert_eq!(got,&[1,10,0,5f32.to_bits(),1,11,0,9f32.to_bits(),1,12,0,13f32.to_bits(),0,0,0,0],"packed={packed}");
             unsafe{back.Unmap(0,None);}
             assert_eq!(h.log_messages(),None);list.reset();
-            println!("MESHLET_DXR_EXACT packed={packed} vendor={vendor:#x}");
+            println!("MESHLET_DXR_EXACT packed={packed} medium={medium} vendor={vendor:#x}");
         }
     }
 
