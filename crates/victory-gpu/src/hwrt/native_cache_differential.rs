@@ -117,6 +117,52 @@ fn native_mixed_admission_differential() {
     }
 }
 
+// Exercise the learning/partitioned transition and dispersed flat maps,
+ // including identical addresses with distinct index count and winding.
+macro_rules! layout_arm {
+    ($module:ident,$dispersed:expr) => {{
+        let budget=512<<20;
+        let mut cache=$module::MeshletCache::<Value>::new_packed(true,budget);
+        let dispersed=$dispersed;
+        let k=|i:u64| {
+            let va=if dispersed {0x100000+(i/4)*(1<<28)} else {0x100000+(i/4)*256};
+            (va,12+((i>>1)&1) as u32,(i&1)!=0)
+        };
+        let start=Instant::now();
+        for i in 0..4096u64 {
+            cache.insert_packed(k(i),value(i),Some(i/64+1),64<<10);
+        }
+        let mut d=0u64;
+        for i in 0..65536u64 {
+            let id=i.wrapping_mul(71)%4096;
+            d=digest(d,*black_box(cache.get_packed(&k(id)).unwrap()));
+        }
+        let ns=start.elapsed().as_nanos();
+        for i in (0..4096u64).step_by(128) {
+            let va=k(i).0;
+            cache.invalidate(&Spans::One((va,va+1)));
+        }
+        let s=cache.stats();
+        let visible:Vec<_>=(0..4096).map(|id|cache.get_packed(&k(id)).copied()).collect();
+        (ns,d,(s.entries,s.bytes,s.peak,s.hits,s.misses,s.evicted,s.freed,s.bypassed),visible)
+    }}
+}
+#[test]
+fn native_hash_layout_differential() {
+    for dispersed in [false,true] {
+        let a=layout_arm!(reference,dispersed);
+        let b=layout_arm!(candidate,dispersed);
+        assert_eq!((&a.1,&a.2,&a.3),(&b.1,&b.2,&b.3));
+        for block in 0..16 {
+            for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let r=if new {layout_arm!(candidate,dispersed)} else {layout_arm!(reference,dispersed)};
+                assert_eq!((&r.1,&r.2,&r.3),(&a.1,&a.2,&a.3));
+                println!("native_replay,layout_{dispersed},{block},{new},{},{}",r.0,r.1);
+            }
+        }
+    }
+}
+
 #[test]
 fn native_cold_and_pressure_differential() {
     for n in [1u64,2,16] {
