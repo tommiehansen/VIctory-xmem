@@ -2,7 +2,7 @@ name: HWRT packed meshlet qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-medium-upload-pages
+      - hwrt/issue-658-medium-pressure-admission
   workflow_dispatch:
 jobs:
   native-cache:
