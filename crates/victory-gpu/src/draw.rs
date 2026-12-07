@@ -4567,11 +4567,30 @@ impl State {
         }
         let roots = self.roots_ref(true);
         let (Some(Root::View(src)), Some(Root::View(dst))) = (roots.first(), roots.get(1)) else { return false; };
-        let Some(source) = crate::shadow::find(*src, 1) else { return false; };
-        if self.heaps[0] == 0 { return false; }
+        // Reuse the exact already-bound descriptor identities. A new shadow
+        // lookup could select a different SRV from the one the shader sees.
+        if self.heaps[0] == 0 || *src == 0 || *dst == 0 || (*src | *dst) & 15 != 0 {
+            return false;
+        }
         let heap = crate::descriptor::heap(self.heaps[0] as This);
-        let key = (std::ptr::from_ref(heap) as usize, *dst);
-        let Some((_, Some(destination))) = self.root_uav_slots.get(&key) else { return false; };
+        let heap_id = std::ptr::from_ref(heap) as usize;
+        let biased = translated.host.user_data.iter().any(|u| {
+            u.slot == 0 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+        });
+        let Some((_, Some(source))) = self.root_srv_slots.get(&(heap_id, *src | (u64::from(biased) << 63))) else {
+            return false;
+        };
+        let Some((_, Some(destination))) = self.root_uav_slots.get(&(heap_id, *dst)) else {
+            return false;
+        };
+        // Conservatively reject null/biased host views and non-placed copies
+        // before any physical mapping or resource-description lookup.
+        if !source.in_place() || !destination.in_place()
+            || source.offset_in(*src).is_none() || destination.offset_in(*dst).is_none()
+            || source.offset(*src) % crate::descriptor::host::RAW_ALIGN != 0
+            || destination.offset(*dst) & 15 != 0 {
+            return false;
+        }
         list.native_replication_in_place(*src, *dst, groups, source.id(), destination.id())
     }
 
