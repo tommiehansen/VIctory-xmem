@@ -173,31 +173,47 @@ struct Fixture {
 	Timing run(bool indexed,bool predicated,uint32_t cap,bool draw_id=false,bool unsafe_control=false,uint32_t run_length=130,bool alias_test=false,bool adaptive=false,bool mixed=false){
 		require(cap>=1 && cap<=max_batch && run_length>=1 && run_length<=n,"invalid batch/run length");
 		// guard all shaders observing DrawIndex; unsafe arm is an explicit negative control only
-		uint32_t actual=draw_id && !unsafe_control?1:cap;
+		uint32_t actual=(draw_id && !unsafe_control) || (adaptive && !mixed && run_length<8)?1:cap;
+		if(actual==1) adaptive=false;
 		auto start=Clock::now(); begin(); vkCmdResetQueryPool(cmd,queries,0,2);
 		VkClearValue clear{}; VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rp.renderPass=pass; rp.framebuffer=fb; rp.renderArea={{0,0},{width,height}}; rp.clearValueCount=1; rp.pClearValues=&clear; vkCmdBeginRenderPass(cmd,&rp,VK_SUBPASS_CONTENTS_INLINE);
 		vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelines[draw_id]);
 		if(indexed) vkCmdBindIndexBuffer(cmd,indices.b,0,VK_INDEX_TYPE_UINT16);
 		uint32_t calls=0,stride=indexed?sizeof(VkDrawIndexedIndirectCommand):sizeof(VkDrawIndirectCommand);
+		// immutable partition lookup, no repeated policy/validation in the emit loop
+		struct Partition { std::array<uint8_t,5> sizes{}; uint8_t count=0; };
+		static constexpr auto partitions=[]{
+			std::array<Partition,n+1> out{};
+			for(uint32_t length=8;length<=n;++length){
+				uint32_t batches=(length+31)/32, base=length/batches, extra=length%batches;
+				out[length].count=uint8_t(batches);
+				for(uint32_t k=0;k<batches;++k) out[length].sizes[k]=uint8_t(base+(k<extra));
+			}
+			return out;
+		}();
 		auto emit=[&](uint32_t first,uint32_t end,VkBuffer arg_buffer){
+			require(first<=end && end<=n,"draw bounds");
+			const uint32_t length=end-first;
 			auto command=[&](uint32_t index,uint32_t count){
 				if(indexed) vkCmdDrawIndexedIndirect(cmd,arg_buffer,VkDeviceSize(index)*stride,count,stride);
 				else vkCmdDrawIndirect(cmd,arg_buffer,VkDeviceSize(index)*stride,count,stride);
 				++calls;
 			};
-			require(first<=end && end<=n,"draw bounds");
-			// shared original path; no per-draw policy check
-			if(actual==1 || (adaptive && end-first<8)){
+			// one original singleton loop; short and DrawIndex fallback use exactly this route
+			if(actual==1 || (adaptive && length<8)){
 				for(;first<end;++first) command(first,1);
 				return;
 			}
-			while(first<end){
-				uint32_t remaining=end-first,count=std::min(actual,remaining);
-				// redistribute a short final tail; never cross a run boundary
-				if(adaptive && remaining>actual && remaining-actual<8) count=remaining-8;
-				require(!adaptive || (count>=8 && count<=32),"balanced cap");
-				command(first,count); first+=count;
+			if(adaptive){
+				const auto& p=partitions[length];
+				if(p.count==1){ command(first,length); return; }
+				for(uint32_t k=0;k<p.count;++k){
+					command(first,p.sizes[k]); first+=p.sizes[k];
+				}
+				return;
 			}
+			// retained unsafe DrawIndex negative-control route
+			while(first<end){ uint32_t count=std::min(actual,end-first); command(first,count); first+=count; }
 		};
 		uint32_t epoch=0,run_index=0;
 		const std::array<uint32_t,12> schedule={1,3,7,8,9,16,24,31,32,33,63,64};
@@ -267,12 +283,12 @@ int main(int argc,char** argv){
 				if((pair+block)%2){ b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); }
 				else{ a=f.run(indexed,predicated,1,false,false,length,true,false,mixed); b=f.run(indexed,predicated,32,false,false,length,true,true,mixed); }
 				calls=b.calls; total.push_back((b.total/a.total-1)*100); record.push_back(b.record-a.record); enqueue.push_back(b.enqueue-a.enqueue); wait.push_back(b.wait-a.wait); gpu.push_back(b.gpu-a.gpu);
-				std::printf("DR31_BAL_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
+				std::printf("DR32_PLAN_PAIR block=%d case=%d length=%u pair=%d total_us=%.3f,%.3f record_us=%.3f,%.3f enqueue_us=%.3f,%.3f wait_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,id,length,pair,a.total,b.total,a.record,b.record,a.enqueue,b.enqueue,a.wait,b.wait,a.gpu,b.gpu);
 			}
 			double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
-			std::printf("DR31_BAL_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
+			std::printf("DR32_PLAN_EXACT block=%d case=%d length=%u calls=130->%u pixels=%u total_pct=%.6f record_delta_us=%.3f enqueue_delta_us=%.3f wait_delta_us=%.3f gpu_delta_us=%.3f\n",block,id,length,calls,width*height*52,t,median(record),median(enqueue),median(wait),g);
 		}
 	}
-	std::printf("DR31_BAL_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
+	std::printf("DR32_PLAN_DIAGNOSTIC block=%d physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
 	return 0;
 }
