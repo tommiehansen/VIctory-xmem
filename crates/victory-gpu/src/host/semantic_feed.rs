@@ -231,7 +231,7 @@ fn dr15_graphics_replica_warp_exact() {
     assert!(events::replica_clean_cut(&replica.proof));
     assert!(events::with_submission_boundary(clean_boundary,||
         events::replica_clean_cut(&replica.proof)));
-    assert!(!events::with_submission_boundary(Boundary::default(),||
+    assert!(!events::with_submission_boundary(crate::semantic_heap::Boundary::default(),||
         events::replica_clean_cut(&replica.proof)));
     assert!(host.card_before().is_none(),"clean submission must not upload");
     title[1024..4096].fill(0x79);
