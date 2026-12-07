@@ -536,7 +536,7 @@ impl Registry {
     pub(crate) fn piece_upload_needs_staging(&self,version:Version)->Option<bool>{
         if !self.current(version) || version.owner!=Ownership::Immutable{return None;}
         let book=self.pieces.as_ref()?;
-        Some(book.existing_default(version).is_none() && book.needs_staging(version.span.len()))
+        Some(book.existing_default(version).is_none() && book.needs_staging(version.span.len().checked_next_multiple_of(256)?))
     }
 
     #[cfg(windows)]

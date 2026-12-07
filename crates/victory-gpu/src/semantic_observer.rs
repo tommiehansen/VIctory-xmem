@@ -451,7 +451,7 @@ pub unsafe fn make_uploaded_piece(object:usize)->Option<u64>{
     let host=crate::host::host()?;
     let version=read_registry(|r|r.version(object)).flatten()?;
     let needs=read_registry(|r|r.piece_upload_needs_staging(version)).flatten()?;
-    let mut arena=if needs{Some(crate::host::send::EventStaging::reserve_piece(host,version.span.len())?)}else{None};
+    let mut arena=if needs{Some(crate::host::send::EventStaging::reserve_piece(host,version.span.len().checked_next_multiple_of(256)?)?)}else{None};
     // Arena contention can consume the predicted room. Retry at most once
     // with an allocation made outside the registry and mapping locks.
     for _ in 0..2{
@@ -466,7 +466,7 @@ pub unsafe fn make_uploaded_piece(object:usize)->Option<u64>{
         }).flatten();
         if result.is_some(){return result;}
         if !read_registry(|r|r.piece_upload_needs_staging(version)).flatten()?{return None;}
-        arena=Some(crate::host::send::EventStaging::reserve_piece(host,version.span.len())?);
+        arena=Some(crate::host::send::EventStaging::reserve_piece(host,version.span.len().checked_next_multiple_of(256)?)?);
     }
     None
 }

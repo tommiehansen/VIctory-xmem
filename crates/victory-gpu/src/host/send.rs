@@ -704,10 +704,17 @@ impl EventStaging {
     // Ok(None) means no room: use the existing immutable CPU capture.
     // Err means incomplete read: poison the proof, never publish bytes.
     pub(crate) fn capture(&mut self,src:usize,len:usize)->Result<Option<StagedCapture>,()> {
+        self.capture_padded(src,len,len)
+    }
+
+    /// The logical title payload is read exactly. Only the placement's
+    /// private trailing padding is initialized to zero.
+    pub(crate) fn capture_padded(&mut self,src:usize,len:usize,total:usize)->Result<Option<StagedCapture>,()> {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        let Some(offset)=self.cut_offset(len) else {return Ok(None);};
-        let end=offset.checked_add(len).ok_or(())?;
+        if total<len || total-len>=256{return Err(());}
+        let Some(offset)=self.cut_offset(total) else {return Ok(None);};
+        let end=offset.checked_add(total).ok_or(())?;
         let dst=self.memory.data.checked_add(offset).ok_or(())?;
         // SAFETY: this append-only piece is not exposed yet, disjoint from
         // earlier captures and live GPU reads. The dedicated failure exit
@@ -722,8 +729,15 @@ impl EventStaging {
         }
         #[cfg(test)]
         if direct {DIRECT_CAPTURE_BYTES.fetch_add(len as u64,Ordering::Relaxed);}
+        if total!=len{
+            unsafe{std::ptr::write_bytes((dst as *mut u8).add(len),0,total-len);}
+            #[cfg(target_arch="x86_64")]
+            unsafe{std::arch::x86_64::_mm_sfence();}
+            #[cfg(not(target_arch="x86_64"))]
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
         self.used=end;
-        Ok(Some(StagedCapture{memory:self.memory.clone(),offset,len}))
+        Ok(Some(StagedCapture{memory:self.memory.clone(),offset,len:total}))
     }
 }
 

@@ -114,6 +114,7 @@ struct Placement {
     // registry generation still controls whether this address is readable.
     version:Version,
     published:bool,
+    padding_initialized:bool,
 }
 
 /// A shader can discover an address through a BVH without a root bind.
@@ -199,7 +200,7 @@ impl Book {
         let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0)});
         // Track the exact reservation before publication so a foreign,
         // retired or already released lease can never alter this book.
-        let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false});
+        let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false,padding_initialized:false});
         assert!(prior.is_none(),"piece allocator reused live units");
         assert!(self.objects.entry(version.lifetime).or_default().insert(address));
         Some(piece)
@@ -354,6 +355,7 @@ pub(crate) mod native {
         pub(crate) gpu_owned:bool,
         pub(crate) cpu_current:bool,
         pub(crate) version:Version,
+        pub(crate) cbv_capacity:usize,
     }
     impl View {
         pub(crate) fn same_view(&self,other:&Self)->bool {
@@ -545,11 +547,17 @@ pub(crate) mod native {
             if version.owner!=Ownership::Immutable || !registry.current(version){return None;}
             if let Some(address)=self.existing_default(version){return Some(address);}
             let len=version.span.len();
-            let bytes=self.upload_bytes.checked_add(len)?;
+            let total=len.checked_next_multiple_of(256)?;
+            let bytes=self.upload_bytes.checked_add(total)?;
             if bytes>crate::semantic_heap::MAX_PENDING{return None;}
             // The caller allocates the upload arena outside the registry.
-            // Recheck its need under the same lock as publication.
-            let source=self.capture(version.span.start(),len,fresh)?;
+            // Capture exact source bytes and initialize private CBV padding.
+            let source=if total>4<<20{
+                fresh?.capture_padded(version.span.start(),len,total).ok().flatten()?
+            }else{
+                if self.needs_staging(total){self.staging=Some(fresh?);}
+                self.staging.as_mut()?.capture_padded(version.span.start(),len,total).ok().flatten()?
+            };
             let pending=self.reserve(host,registry,version)?;
             let address=pending.0.piece.address;
             let binding=pending.0;
@@ -557,6 +565,7 @@ pub(crate) mod native {
                 self.book.release(binding.piece);
                 return None;
             }
+            self.book.live.get_mut(&address).expect("new piece").padding_initialized=true;
             self.uploads.push(PieceUpload{binding,source,relative:0});
             self.upload_bytes=bytes;
             Some(address)
@@ -685,7 +694,10 @@ pub(crate) mod native {
                 gpu:slot.gpu.checked_add(offset)?,system:piece.version.span.start().checked_add(relative)?,
                 len,read_only:slot.mapped.is_some(),gpu_owned:self.book.live.get(&piece.address)?.version.owner==Ownership::GpuMutable,
                 cpu_current:registry.piece_cpu_readable(self.book.live.get(&piece.address)?.version),
-                version:self.book.live.get(&piece.address)?.version})
+                version:self.book.live.get(&piece.address)?.version,
+                cbv_capacity:if self.book.live.get(&piece.address)?.padding_initialized{
+                    (u64::from(piece.units)*UNIT-PAD) as usize-relative
+                }else{piece.version.span.len()-relative}})
         }
 
         pub(crate) fn maintain(&mut self,host:&Host) {

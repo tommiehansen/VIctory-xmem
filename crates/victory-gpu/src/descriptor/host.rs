@@ -4958,7 +4958,9 @@ fn make_descriptor(
     match view {
         &View::Constant(address, size) => {
             if crate::semantic_observer::piece_overlaps(address,(size as usize).max(1)){
-                let view=crate::semantic_observer::piece_view(address,constant_bytes(size) as usize)?;
+                let logical=size.min(64<<10) as usize;
+                let view=crate::semantic_observer::piece_view(address,logical)?;
+                if (constant_bytes(size) as usize)>view.cbv_capacity{return None;}
                 return constant_twinned(view.binding.buffer(),view.gpu,size,at,twin)
                     .then(||Some(SlotResource::Piece(Box::new(view))));
             }
