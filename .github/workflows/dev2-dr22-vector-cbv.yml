@@ -1,7 +1,7 @@
-name: Dev2 DR22 vector CBV row fusion exact and AMD ISA
+name: Dev2 DR22 vector CBV cross-row fusion exact and AMD ISA
 on:
   push:
-    branches: ['dev2/dr22-vector-cbv-row-fusion-20261207']
+    branches: ['dev2/dr22-vector-cbv-cross-row-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,10 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p victory-shader --lib dr22_vector_cbv_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
-          grep 'DR22_VECTOR_CBV_EXACT count=900' exact.log
+          grep 'DR22_VECTOR_CBV_EXACT count=1386' exact.log
           cargo test --locked -p victory-shader --lib dr22_vector_cbv_export -- --ignored --nocapture --test-threads=1 | tee abi.log
-          test "$(grep -c DR22_VECTOR_CBV_EXPORT abi.log)" = 14
-          for i in 5 6; do cmp "abi/dpp-quad-$i-0.dxil" "abi/dpp-quad-$i-1.dxil"; done
+          test "$(grep -c DR22_VECTOR_CBV_EXPORT abi.log)" = 20
+          for i in 6 9; do cmp "abi/dpp-quad-$i-0.dxil" "abi/dpp-quad-$i-1.dxil"; done
       - uses: actions/upload-artifact@v4
         with:
           name: dr19-dpp-quad-dxil
@@ -120,8 +120,8 @@ jobs:
           path: dr16-inputs/ballot
       - name: Compile exact same-run exported physical Wave32 pairs
         run: |
-          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 14
-          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 14
+          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 20
+          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 20
           printf '{"ballot":{"status":"verified"}}' > offline-export/dr16-inputs.json
           bash tools/dr19-dpp-aco.sh
       - uses: actions/upload-artifact@v4
