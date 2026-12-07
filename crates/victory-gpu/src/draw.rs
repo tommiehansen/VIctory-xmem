@@ -1819,18 +1819,18 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    /// Brings the host list up to date for a draw; returns the PSO actually
+    /// bound, or None if the draw cannot run on the host.
+    fn prepare<'a>(&mut self, list: &HostList, indexed: bool) -> Option<&'a HostPipeline> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches. A
     /// depth plane the draw uses before the pass that gives it its twin's
     /// contents is given them first, and the draw prepared again.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for<'a>(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'a HostPipeline> {
         let done = self.prepare_for_once(list, indexed, mesh);
-        if done && self.planes_due(list) {
+        if done.is_some() && self.planes_due(list) {
             return self.prepare_for_once(list, indexed, mesh);
         }
         done
@@ -1892,6 +1892,15 @@ impl State {
         crate::pipeline::host_pipeline_for_draw(self.pipeline as This, &self.native_targets)
     }
 
+    // Account for the PSO that actually recorded the draw, not a second
+    // asynchronous variant lookup that may have changed since binding.
+    #[inline]
+    fn recorded_pipeline<'a>(&self, p: &'a HostPipeline) -> Option<&'a HostPipeline> {
+        #[cfg(test)]
+        if DR19_LEGACY_DRAW.get() { return self.draw_pipeline(); }
+        Some(p)
+    }
+
     fn probe(&self, how: &str) {
         if !crate::pipeline::is_probe(self.pipeline as This) {
             return;
@@ -1915,28 +1924,28 @@ impl State {
         });
     }
 
-    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for_once<'a>(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'a HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
         let Some(p) = self.draw_pipeline() else {
             self.probe(if indexed { "indexed" } else { "draw" });
-            return false;
+            return None;
         };
         if p.compute || p.mesh != mesh {
             once!(
                 mesh,
                 "a draw or mesh dispatch with another kind of pipeline"
             );
-            return false;
+            return None;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
@@ -1998,7 +2007,7 @@ impl State {
                 },
                 None => {
                     let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                        return false;
+                        return None;
                     };
                     shadow.refresh(list, v.address, u64::from(v.size));
                     D3D12_INDEX_BUFFER_VIEW {
@@ -2034,7 +2043,7 @@ impl State {
         };
         let settled_state = state | 0;
         if self.settled == (list.epoch(), self.depth, settled_state) {
-            return true;
+            return Some(p);
         }
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -2045,7 +2054,7 @@ impl State {
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
-        true
+        Some(p)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -5243,8 +5252,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+        let prepared = self.prepare_for(list, false, true);
+        let ran = if let Some(p) = prepared {
+            match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -5275,12 +5285,13 @@ impl State {
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
-                    self.drew(list, self.draw_pipeline());
+                    self.drew(list, self.recorded_pipeline(p));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
                 Err(_) => false,
-            };
+            }
+        } else { false };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5493,15 +5504,15 @@ impl State {
         self.trace("draw", vertices, first);
         let supported = !crate::pipeline::fixed_triangle(self.pipeline as This)
             || (self.topology, vertices, instances, first, first_instance) == (4, 3, 1, 0, 0);
-        let ready = supported && self.prepare(list, false);
+        let prepared = if supported { self.prepare(list, false) } else { None };
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         if rects {
             self.vertex_set = None;
         }
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if ran {
+        let ran = prepared.is_some() && (!rects || self.rectangles(list, vertices, first));
+        if let Some(p) = prepared.filter(|_| ran) {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
@@ -5528,7 +5539,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, self.draw_pipeline());
+            self.drew(list, self.recorded_pipeline(p));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5615,10 +5626,11 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost
-            && !crate::pipeline::fixed_triangle(self.pipeline as This)
-            && self.prepare(list, true);
-        if ran {
+        let prepared = if !lost && !crate::pipeline::fixed_triangle(self.pipeline as This) {
+            self.prepare(list, true)
+        } else { None };
+        let ran = prepared.is_some();
+        if let Some(p) = prepared {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(feature = "diagnostics")]
@@ -5636,7 +5648,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, self.draw_pipeline());
+            self.drew(list, self.recorded_pipeline(p));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5944,8 +5956,8 @@ impl State {
             }
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
+            MESH => self.prepare_for(list, false, true).is_some(),
             DISPATCH => {
                 self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true))
             }
