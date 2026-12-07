@@ -64,3 +64,8 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXXII lazy job 146739743033 raw evidence](2026-12-07/DR32-lazy-146739743033.md)
 - [DR XXXII lazy job 146739743564 raw evidence](2026-12-07/DR32-lazy-146739743564.md)
 - [DR XXXII lazy job 146739743714 raw evidence](2026-12-07/DR32-lazy-146739743714.md)
+
+- [DR XXXII checkpoint 78ddeb6d](2026-12-07/DEV2-CHECKPOINT-DR32-78ddeb6d.md)
+- [DR XXXIII CBV initial Submit/tail](2026-12-07/DR33-cbv-initial-146762777657.md)
+- [DR XXXIII CBV corrected marker CI](2026-12-07/DR33-cbv-146767474235.md)
+- [DR XXXIII replication initial WARP](2026-12-07/DR33-replication-initial-146764950077.md)
