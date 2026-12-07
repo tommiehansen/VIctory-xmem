@@ -2703,7 +2703,7 @@ impl State {
                 let offset = if PR_TABLE_LEGACY_SCAN.get() {
                     self.pr_legacy_scan(list, c, group, table, direct, true, compute)
                 } else {
-                    self.scan::<false>(list, c, group, table, direct, true, compute)
+                    self.scan::<false,false>(list, c, group, table, direct, true, compute)
                 };
                 made.push((group.slot, offset));
                 continue;
@@ -2744,7 +2744,7 @@ impl State {
             crate::um::heat(table, bytes);
             made.push((
                 group.slot,
-                self.scan::<false>(list, c, group, table, direct as u32, true, compute),
+                self.scan::<false,false>(list, c, group, table, direct as u32, true, compute),
             ));
         }
         made
@@ -2754,23 +2754,29 @@ impl State {
         &mut self, list: &HostList, c: &'static crate::records::Canon,
         group: &TableGroup, table: u64, compute: bool,
     ) -> Option<u32> {
-        let eager = !group.uavs.is_empty();
+        let eager_uav = !group.uavs.is_empty();
+        #[cfg(not(test))]
+        let eager = eager_uav;
         #[cfg(test)]
-        let eager = eager || TEST_TABLE_EAGER.get();
+        let eager = eager_uav || TEST_TABLE_EAGER.get();
         if eager {
             let offset = self.beside(list, table, group.max_dword / 8 + 1, &[])?;
             #[cfg(test)]
             if PR_TABLE_LEGACY_SCAN.get() {
                 return Some(self.pr_legacy_scan(list, c, group, table, offset, false, compute));
             }
-            return Some(self.scan::<false>(list, c, group, table, offset, false, compute));
+            return Some(if eager_uav {
+                self.scan::<false,true>(list, c, group, table, offset, false, compute)
+            } else {
+                self.scan::<false,false>(list, c, group, table, offset, false, compute)
+            });
         }
-        let offset = self.scan::<true>(list, c, group, table, 0, false, compute);
+        let offset = self.scan::<true,false>(list, c, group, table, 0, false, compute);
         (offset != u32::MAX).then_some(offset)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan<const LAZY: bool>(
+    fn scan<const LAZY: bool, const EAGER_UAV: bool>(
         &mut self,
         list: &HostList,
         c: &'static crate::records::Canon,
@@ -2782,12 +2788,14 @@ impl State {
     ) -> u32 {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
         let tested = TESTED_DEPTH.get();
-        let key = (
+        // A copied UAV group is never scan-reusable. Do not construct
+        // its key or read the recording epoch merely to reject a hit.
+        let key = if EAGER_UAV { (0,0,false,0) } else { (
             table,
             std::ptr::from_ref(group) as usize,
             STORES.get(),
             tested.0,
-        );
+        ) };
         let mut picked: Few<u32, 16> = Few::default();
         for index in &group.indexed {
             let constant = self.user_value(
@@ -2801,11 +2809,13 @@ impl State {
                 picked.push(k);
             }
         }
-        let start_epoch = list.epoch();
-        let hit = (picked.is_empty() && (group.uavs.is_empty() || is_direct))
-            .then(|| self.scanned.get(&key).copied())
-            .flatten()
-            .filter(|&(epoch, _, _)| epoch == start_epoch);
+        let start_epoch = if EAGER_UAV { 0 } else { list.epoch() };
+        let hit = if EAGER_UAV { None } else {
+            (picked.is_empty() && (group.uavs.is_empty() || is_direct))
+                .then(|| self.scanned.get(&key).copied())
+                .flatten()
+                .filter(|&(epoch, _, _)| epoch == start_epoch)
+        };
         if let Some((_, offset, depth)) = hit
             && group.uavs.is_empty()
         {
@@ -2949,7 +2959,7 @@ impl State {
             self.beside(list, table, group.max_dword / 8 + 1, &uncovered)
                 .unwrap_or(direct)
         };
-        if picked.is_empty()
+        if !EAGER_UAV && picked.is_empty()
             && (group.uavs.is_empty()
                 || (is_direct && uncovered.is_empty() && list.epoch() == start_epoch))
         {
