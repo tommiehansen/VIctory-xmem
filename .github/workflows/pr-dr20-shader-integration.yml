@@ -1,7 +1,7 @@
-name: PR DR20 combined shader qualification
+name: PR DR21 combined shader qualification
 on:
   push:
-    branches: ['pr/dr20-shader-integration-20261207']
+    branches: ['pr/dr21-shader-integration-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +22,8 @@ jobs:
             ref: 4bef496dcf4f6c6823da3b10ec423b8023875594
           - test: dr20_align_shift
             ref: 4c6edae6efa03e3a55cedbce12b1bfce36257c6c
+          - test: dr20_mul_high
+            ref: fc79de71edda193e583f8d33fd9b0dd16
           - test: dr20_dynamic_perm
             ref: 3b144ebc2ad4fa68f5852543f34318f68aba4fcf
     steps:
@@ -35,6 +37,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - shell: bash
         env:
+          COUNT: ${{ matrix.test == 'dr20_mul_high' && 14 || 10 }}
           CASE: ${{ matrix.test }}
         run: |
           set -euo pipefail
@@ -44,8 +47,8 @@ jobs:
               export VICTORY_DPP_EXPORT="$(pwd -W)/abi"
               cargo test --locked -p victory-shader --lib "${CASE}_exact" -- --ignored --nocapture --test-threads=1
               cargo test --locked -p victory-shader --lib "${CASE}_export" -- --ignored --nocapture --test-threads=1
-              test "$(find abi -name '*.dxil' | wc -l)" = 10
-              test "$(find abi -name '*.words' | wc -l)" = 10
+              test "$(find abi -name '*.dxil' | wc -l)" = "$COUNT"
+              test "$(find abi -name '*.words' | wc -l)" = "$COUNT"
             )
           done
           diff -r combined/abi isolated/abi
