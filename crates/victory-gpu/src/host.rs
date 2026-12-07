@@ -2465,7 +2465,7 @@ struct Deferred {
     piece_leases:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::native::Binding>>>,
     piece_directory_reader:Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,
     piece_writers:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::PieceWriter>>>,
-    native_cpu_copies:Vec<(ID3D12Resource,usize,usize)>,
+    native_cpu_copies:Vec<(ID3D12Resource,crate::texback::RawWrite)>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -3406,7 +3406,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 (at, at + rows.saturating_sub(1) * pitch + row)
             }),
         );
-        written.extend(deferred.native_cpu_copies.iter().map(|&(_,at,len)|(at,at+len)));
+        written.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -3936,31 +3936,26 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
-    for (buffer,at,len) in &deferred.native_cpu_copies{
+    for (buffer,ticket) in &deferred.native_cpu_copies{
+        // A replaced allocation is not the destination recorded by this
+        // list. Its new bytes must not be overwritten by the old readback.
+        if !ticket.valid(){continue;}
+        let (at,end)=ticket.range();let len=end-at;
         let mut data=std::ptr::null_mut();
         unsafe{buffer.Map(0,None,Some(&mut data)).unwrap_or_else(|e|fail(format_args!("native CPU copy map: {e}")));}
         if data.is_null(){fail(format_args!("native CPU copy has no mapping"));}
-        let copied=crate::watch::stable_mapping(||{
-            if !crate::texture::committed(*at as *const u8,*len) || crate::inplace::semantic_aliased(*at,*len){
+        let plan=crate::semantic_observer::prepare_native_cpu_copy(host().expect("native copy host"),at,len,data as usize);
+        let copied=crate::watch::stable_mapping(||ticket.with_live(||{
+            if !crate::texture::committed(at as *const u8,len) || crate::inplace::semantic_aliased(at,len){
                 return false;
             }
-            // The destination is ordinary title memory; if it is also
-            // the system backing of a live Piece, its exact fill must
-            // be published rather than silently invalidating the address.
-            let native=crate::semantic_observer::has_piece_fill_targets(*at,*len);
-            let _guard=if native{Some(crate::watch::piece_readback_writing(*at,*len))}else{
-                crate::watch::writing(*at,*len);
-                None
-            };
-            unsafe{std::ptr::copy_nonoverlapping(data.cast::<u8>(),*at as *mut u8,*len);}
-            crate::watch::wrote(*at,*len);
-            true
-        }).unwrap_or(false);
+            plan.is_some_and(|plan|crate::semantic_observer::land_native_cpu_copy(plan,data as usize))
+        }));
         unsafe{buffer.Unmap(0,None);}
-        if !copied{fail(format_args!("native CPU copy destination lifetime changed"));}
-        if crate::semantic_observer::has_piece_fill_targets(*at,*len) &&
-            !unsafe{crate::semantic_observer::fill_piece_memory(*at,*len)}{
-            fail(format_args!("native CPU copy could not republish exact Piece bytes"));
+        match copied{
+            Some(Some(true))|Some(None)=>{},
+            None if !ticket.valid()=>{},
+            _=>fail(format_args!("native CPU copy ownership or mapping proof changed")),
         }
     }
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
@@ -5102,7 +5097,7 @@ impl Host {
             for list in runs {
                 let deferred=list.deferred();
                 texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
-                texture_back_ranges.extend(deferred.native_cpu_copies.iter().map(|&(_,at,len)|(at,at+len)));
+                texture_back_ranges.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
             }
             let writes = runs
                 .iter()
@@ -6456,8 +6451,9 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_native_cpu_copy(&self,buffer:ID3D12Resource,dst:usize,len:usize){
-        assert!(len!=0 && dst.checked_add(len).is_some());
-        self.deferred().native_cpu_copies.push((buffer,dst,len));
+        let ticket=crate::texback::RawWrite::new(dst,len)
+            .unwrap_or_else(||fail(format_args!("native CPU copy has no exact destination mapping")));
+        self.deferred().native_cpu_copies.push((buffer,ticket));
     }
 
     pub(crate) fn needs_native_cpu_boundary(&self)->bool{!self.deferred().native_cpu_copies.is_empty()}
