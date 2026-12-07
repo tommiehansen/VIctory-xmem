@@ -7058,6 +7058,61 @@ impl<'a> Lower<'a> {
         Some(self.s.m.cmp(c, if invert { pred::EQ } else { pred::NE }, bit, zero))
     }
 
+    // Hoist a checked quad read out of a simple native64 lane branch.
+    // Every source lane is physically present before that branch.
+    fn native64_hoisted_quad(&mut self, x: V, lanes: [u8; 4], zero: bool,
+        guard: Option<V>) -> Option<(V, Option<V>)> {
+        if !self.x.native.wave64 || self.s.wave_size != Some(64)
+            || self.counted_dispatch || self.partial_active.is_some()
+            || self.s.pixel || self.s.mesh.is_some() || guard.is_some()
+            || !self.s.threads.is_some_and(|t| t[1..] == [1,1] && t[0] % 4 == 0)
+            || !(lanes.iter().all(|&l| l == lanes[0])
+                || (0..4).all(|i| (i as u8 ^ lanes[i]) == lanes[0]))
+        { return None; }
+        let b = self.cur_ir;
+        if self.x.p.blocks[b].preds.as_slice() != [0]
+            || !self.x.p.blocks[0].preds.is_empty() || !self.all_lane_block(0)
+            || self.x.st.wide.contains(&0) || self.x.st.helped.contains(&0)
+        { return None; }
+        let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[0] else { return None; };
+        if taken == not_taken || (b != taken && b != not_taken) { return None; }
+        let entry = self.block[0]?;
+        let target = self.block[b]?;
+        if !self.s.m.direct_conditional_target(entry, target)
+            || !self.s.m.defined_in_either(x, entry, self.s.entry)
+        { return None; }
+        // Only a simple immutable mask is admitted. No loop, phi,
+        // instruction-local predicate or helper lane is reconstructed.
+        let mask = self.x.st.reach[b];
+        let (atom, lo, hi) = self.x.st.bools.node(mask)?;
+        if !matches!((lo,hi), (Bool::FALSE,Bool::TRUE) | (Bool::TRUE,Bool::FALSE)) { return None; }
+        match atom {
+            Atom::Opaque(lo,hi) if self.params.contains_key(&lo)
+                && self.params.contains_key(&hi) && !self.dead_mask_leaf(lo,hi) => {},
+            Atom::Constant(_) => {},
+            _ => return None,
+        }
+        let was = self.cur;
+        self.cur = entry;
+        let result = (|| {
+            let on = self.boolean(mask, entry).ok()?;
+            if zero {
+                let z = self.s.m.i32(0);
+                let masked = self.s.m.select(entry, on, x, z);
+                Some((self.quad_read(masked, lanes), None))
+            } else {
+                let read = self.quad_read(x, lanes);
+                let bit = self.s.m.cast(entry, Cast::ZExt, on, self.s.t.i32);
+                let bit = self.quad_read(bit, lanes);
+                let z = self.s.m.i32(0);
+                let valid = self.s.m.cmp(entry, pred::NE, bit, z);
+                Some((read, Some(valid)))
+            }
+        })();
+        self.cur = was;
+        result
+    }
+
     /// Whether host lane `src` (in `0..wave_size`) satisfies `cond`, via `waveActiveBallot`.
     fn lane_active(&mut self, cond: V, src: V) -> V {
         self.s.flags |= flags::WAVE_OPS;
@@ -7792,6 +7847,16 @@ impl<'a> Lower<'a> {
                 #[cfg(all(test, windows))]
                 let check_source = check_source && TEST_DPP_EXEC_FIX.get();
                 if check_source {
+                    let lanes = if offset & 0x8000 != 0 {
+                        [0,1,2,3].map(|i| (offset >> (2*i) & 3) as u8)
+                    } else {
+                        [0,1,2,3].map(|i| (((i & offset) | (offset >> 5 & 3)) ^ (offset >> 10 & 3)) as u8 & 3)
+                    };
+                    if let Some((read, None)) = self.native64_hoisted_quad(x, lanes, true, guard) {
+                        let reg = dst_reg.ok_or("a swizzle result")?;
+                        self.write(inst, Reg::V(reg), read, guard);
+                        return Ok(());
+                    }
                     let active = self.active_guard(guard).unwrap_or_else(|| self.s.m.bool(true));
                     // A native64 quad XOR stays in the destination's 32-lane
                     // half even when the safe source falls back to this lane.
@@ -13540,6 +13605,14 @@ impl<'a> Lower<'a> {
         let source_checked = source_checked && TEST_DPP_EXEC_FIX.get();
         let mut direct_quad = None;
         if source_checked {
+            if inside.is_none() && masks == Some((15,15))
+                && let Dpp::Row { ctrl: ctrl @ 0..=0xff, .. } = dpp
+            {
+                let lanes = [0,1,2,3].map(|i| (ctrl >> (2*i) & 3) as u8);
+                if let Some(result) = self.native64_hoisted_quad(x, lanes, zero, guard) {
+                    return Ok(result);
+                }
+            }
             let affine = if self.x.native.wave64 && self.s.wave_size == Some(64) && inside.is_none() {
                 match dpp {
                     Dpp::Row { ctrl: ctrl @ 0..=0xff, .. } => {
