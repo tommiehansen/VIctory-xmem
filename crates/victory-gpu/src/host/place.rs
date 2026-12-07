@@ -311,7 +311,7 @@ impl HostList {
         unsafe {
             record_full_wait(&self.list, enhanced.as_ref());
             if let (Some(kernel),Some((a,b)))=(vector,vector_addresses){
-                rep::record_vector(&self.list,kernel,groups,a,b);
+                rep::record_vector(self,kernel,groups,a,b);
                 #[cfg(test)]
                 rep::STATE_TEST_VECTOR_HITS.set(rep::STATE_TEST_VECTOR_HITS.get()+1);
             }else{

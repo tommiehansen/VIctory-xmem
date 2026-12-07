@@ -240,9 +240,58 @@ pub(crate) fn vector_enabled()->bool{
     *ON.get_or_init(||std::env::var_os("VICTORY_REPLICATION_VECTOR").is_some_and(|v|v=="1"))
 }
 
+pub(crate) fn packet_enabled()->bool{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_REPLICATION_PACKET").is_some_and(|v|v=="1"))
+}
+
 pub(crate) struct VectorKernel{
     root:ID3D12RootSignature,
     pso:ID3D12PipelineState,
+    packet:Option<ID3D12CommandSignature>,
+}
+
+// https://microsoft.github.io/DirectX-Specs/d3d/IndirectDrawing.html
+// Root arguments and dispatch dimensions are tightly packed in order.
+// Keep 64-bit addresses naturally aligned and all bytes initialized.
+fn packet_words(groups:u32,src:u64,dst:u64)->[u32;8]{
+    [src as u32,(src>>32) as u32,dst as u32,(dst>>32) as u32,
+        groups*16,groups.div_ceil(4),1,1]
+}
+
+fn make_vector_packet(device:&ID3D12Device,root:&ID3D12RootSignature)->Option<ID3D12CommandSignature>{
+    let mut args=[D3D12_INDIRECT_ARGUMENT_DESC::default();4];
+    args[0].Type=D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+    args[0].Anonymous.ShaderResourceView=D3D12_INDIRECT_ARGUMENT_DESC_0_3{RootParameterIndex:1};
+    args[1].Type=D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
+    args[1].Anonymous.UnorderedAccessView=D3D12_INDIRECT_ARGUMENT_DESC_0_4{RootParameterIndex:2};
+    args[2].Type=D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    args[2].Anonymous.Constant=D3D12_INDIRECT_ARGUMENT_DESC_0_1{
+        RootParameterIndex:0,DestOffsetIn32BitValues:0,Num32BitValuesToSet:1};
+    args[3].Type=D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    let desc=D3D12_COMMAND_SIGNATURE_DESC{
+        ByteStride:32,NumArgumentDescs:args.len() as u32,pArgumentDescs:args.as_ptr(),NodeMask:0};
+    let mut sig=None;
+    unsafe{device.CreateCommandSignature(&desc,root,&mut sig).ok()?;}
+    sig
+}
+
+#[cfg(test)]
+#[test]
+fn dr49_vector_packet_layout(){
+    let mut cases=0;
+    for groups in 256..=512{
+        for (src,dst) in [(0x123456789ab0,0x76543210fed0),(0x100000000,0x200000000),(0xfffffff0,0x100000010)]{
+            let words=packet_words(groups,src,dst);
+            assert_eq!(u64::from(words[0])|(u64::from(words[1])<<32),src);
+            assert_eq!(u64::from(words[2])|(u64::from(words[3])<<32),dst);
+            assert_eq!(words[4],groups*16);
+            assert_eq!(&words[5..],&[groups.div_ceil(4),1,1]);
+            assert_eq!(std::mem::size_of_val(&words),32);
+            cases+=1;
+        }
+    }
+    println!("DR49_VECTOR_PACKET_LAYOUT_EXACT cases={cases}");
 }
 
 // SAFETY: immutable D3D12 device children are free-threaded.
@@ -269,7 +318,8 @@ pub(crate) fn vector_kernel(device:&ID3D12Device)->Option<&'static VectorKernel>
                 CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
                 ..Default::default()
             }).ok()?;
-            Some(VectorKernel{root,pso})
+            let packet=if packet_enabled(){make_vector_packet(device,&root)}else{None};
+            Some(VectorKernel{root,pso,packet})
         }
     }).as_ref()
 }
@@ -277,17 +327,34 @@ pub(crate) fn vector_kernel(device:&ID3D12Device)->Option<&'static VectorKernel>
 // Only after complete admission and the normal source/destination leases.
 // Exact range and 16-byte alignment make the unbounded root descriptors
 // safe: the shader can read only the 4KiB period and write the proved range.
-pub(crate) unsafe fn record_vector(list:&ID3D12GraphicsCommandList,kernel:&VectorKernel,
+pub(crate) unsafe fn record_vector(list:&crate::host::HostList,kernel:&VectorKernel,
     groups:u32,src_gpu:u64,dst_gpu:u64){
     debug_assert!((256..=512).contains(&groups) && (src_gpu|dst_gpu)&15==0);
+    // Scratch is owned by this list until retirement, remains GENERIC_READ
+    // and is unique per recorded dispatch (including replay). No CPU
+    // writes to guest memory or reuse of a live argument packet.
+    let packet=kernel.packet.as_ref().and_then(|signature|{
+        let (buffer,offset,at)=list.scratch_at(32)?;
+        let words=packet_words(groups,src_gpu,dst_gpu);
+        unsafe{std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(),at,32);}
+        Some((signature,buffer,offset))
+    });
     let vectors=groups*16;
     unsafe{
-        list.SetComputeRootSignature(&kernel.root);
-        list.SetPipelineState(&kernel.pso);
-        list.SetComputeRoot32BitConstant(0,vectors,0);
-        list.SetComputeRootShaderResourceView(1,src_gpu);
-        list.SetComputeRootUnorderedAccessView(2,dst_gpu);
-        list.Dispatch(groups.div_ceil(4),1,1);
+        list.list.SetComputeRootSignature(&kernel.root);
+        list.list.SetPipelineState(&kernel.pso);
+        if let Some((signature,buffer,offset))=packet{
+            list.list.ExecuteIndirect(signature,1,&buffer,offset,None::<&ID3D12Resource>,0);
+            #[cfg(test)]
+            STATE_TEST_PACKET_HITS.set(STATE_TEST_PACKET_HITS.get()+1);
+        }else{
+            // Unsupported signature or exhausted scratch: same direct
+            // vector route, not a partially recorded native command.
+            list.list.SetComputeRoot32BitConstant(0,vectors,0);
+            list.list.SetComputeRootShaderResourceView(1,src_gpu);
+            list.list.SetComputeRootUnorderedAccessView(2,dst_gpu);
+            list.list.Dispatch(groups.div_ceil(4),1,1);
+        }
     }
 }
 
@@ -329,6 +396,7 @@ thread_local! {
     pub(crate) static STATE_TEST_ROOT_RESOLVES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_DEFERRED_FALLBACK:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_CAPTURES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+    pub(crate) static STATE_TEST_PACKET_HITS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_VECTOR_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_DOUBLING_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_REFUSAL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("not attempted") };

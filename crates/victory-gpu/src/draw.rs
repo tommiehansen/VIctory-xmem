@@ -6901,6 +6901,7 @@ fn dr39_replication_state_exact() {
         rep::STATE_TEST_ON.set(Some(on));rep::STATE_TEST_HITS.set(0);
         rep::STATE_TEST_DOUBLING_HITS.set(0);
         rep::STATE_TEST_VECTOR_HITS.set(0);
+        rep::STATE_TEST_PACKET_HITS.set(0);
         rep::STATE_TEST_CAPTURES.set(0);
         rep::STATE_TEST_DEFERRED.set(0);
         rep::STATE_TEST_ROOT_RESOLVES.set(0);
@@ -6919,6 +6920,7 @@ fn dr39_replication_state_exact() {
         let actual_vector=rep::STATE_TEST_VECTOR_HITS.get();
         assert_eq!(actual_vector,u32::from(vector&&expected_hit),"actual vector activation");
         vector_hits+=actual_vector;
+        assert_eq!(rep::STATE_TEST_PACKET_HITS.get(),if rep::packet_enabled(){actual_vector}else{0},"actual packet activation");
         if actual_vector!=0{
             assert_eq!(rep::STATE_TEST_DEFERRED.get(),1,"guest root commands must be deferred");
             assert_eq!(rep::STATE_TEST_ROOT_RESOLVES.get(),2,"each canonical root resolves once");
@@ -7073,6 +7075,40 @@ fn dr39_replication_state_exact() {
             assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
             println!("DR46_DEFERRED_FALLBACK_EXACT words={}",DST_BYTES/4);
         });
+        if rep::packet_enabled(){
+            crate::pipeline::with_replication_fixture(&native,|pipeline|{
+                let list=host.new_list().unwrap();
+                unsafe{
+                    list.list.CopyBufferRegion(&source,0,&initial,0,PAGE);
+                    list.list.CopyBufferRegion(&destination,0,&initial,PAGE,DST_BYTES);
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(&source,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+                        crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+                    ]);
+                }
+                let mut state=State::default();state.set_pipeline(pipeline);
+                state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
+                rep::STATE_TEST_ON.set(Some(true));rep::STATE_TEST_HITS.set(0);rep::STATE_TEST_PACKET_HITS.set(0);
+                state.dispatch(&list,512,1,1,0);
+                state.dispatch(&list,256,1,1,0);
+                assert_eq!(rep::STATE_TEST_HITS.get(),2);
+                assert_eq!(rep::STATE_TEST_PACKET_HITS.get(),2);
+                unsafe{
+                    list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
+                    list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                list.close();host.execute(&[&list]);
+                for i in 0..DST_BYTES/4{
+                    let expected=if i>=8 && i<8+512*64{
+                        (((i-8) as u32)%1024).wrapping_mul(0x9e3779b9)^0x1234abcd
+                    }else{0xfeedface};
+                    assert_eq!(unsafe{back_ptr.cast::<u32>().add(i as usize).read_volatile()},expected,"two packet isolation word {i}");
+                }
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                println!("DR49_VECTOR_PACKET_ISOLATION_EXACT words={}",DST_BYTES/4);
+            });
+        }
     }
     crate::shadow::unregister_replication_window_fixture(src,SOURCE_BYTES);
     rep::STATE_TEST_ON.set(None);rep::STATE_TEST_PLACED.set(None);
@@ -7090,6 +7126,7 @@ fn dr39_replication_state_exact() {
     if vector{
         assert_eq!(vector_hits,82);
         println!("DR44_REPL_VECTOR_EXACT hits={vector_hits} words={exact}");
+        if rep::packet_enabled(){println!("DR49_VECTOR_PACKET_ACTIVATION hits={vector_hits}");}
     }
     if doubling{
         assert_eq!(doubled_hits,82);

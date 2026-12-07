@@ -1,0 +1,41 @@
+name: Dev2 DR49 replication packet qualification
+on:
+  push:
+    branches: ['dev2/dr49-replication-packet-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr49_vector_packet_layout -- --nocapture --test-threads=1 | tee layout.log
+          grep 'DR49_VECTOR_PACKET_LAYOUT_EXACT cases=771' layout.log
+          cargo test --locked -p victory-gpu --release --lib dr44_vector_index_exact -- --nocapture --test-threads=1 | tee index.log
+          grep 'DR44_VECTOR_INDEX_EXACT words=6316032' index.log
+          VICTORY_REPLICATION_VECTOR=1 VICTORY_REPLICATION_PACKET=1 cargo test --locked -p victory-gpu --release --lib dr39_replication_state_exact -- --ignored --nocapture --test-threads=1 | tee packet.log
+          grep 'DR44_REPL_VECTOR_EXACT hits=82 words=10764288' packet.log
+          grep 'DR49_VECTOR_PACKET_ACTIVATION hits=82' packet.log
+          grep 'DR49_VECTOR_PACKET_ISOLATION_EXACT words=49152' packet.log
+          grep 'DR44_VECTOR_REBIND_EXACT words=49152' packet.log
+          grep 'DR46_DEFERRED_FALLBACK_EXACT words=49152' packet.log
+          grep 'DR42_REPL_LOOSE_EXACT words=98304' packet.log
+          grep 'DR47_SHADOW_PAIR_EXACT cases=13' packet.log
+          grep 'DR44_CAPTURE_BYPASS_EXACT calls=137' packet.log
+          test "$(grep -c 'DR39_REPL_STATE_GATE ' packet.log)" -eq 4
+          cargo check --locked -p victory-gpu --features diagnostics
+          test "$(grep -c 'DR39_REPL_STATE_GATE .*strict=PASS' packet.log)" -eq 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr49-packet
+          path: |
+            layout.log
+            index.log
+            packet.log
