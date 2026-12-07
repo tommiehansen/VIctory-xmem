@@ -6687,11 +6687,15 @@ impl HostList {
         !d.native_cpu_copies.is_empty() || !d.native_values.is_empty()
     }
 
-    pub(crate) fn defer_native_piece_value(&self,address:u64,what:crate::queue::Written,bytes:usize)->bool{
+    pub(crate) fn defer_native_piece_value(&self,address:u64,lifetime:u64,what:crate::queue::Written,bytes:usize)->bool{
         if !matches!(bytes,4|8){return false;}
         let Some(view)=crate::semantic_observer::piece_view(address,bytes)else{return false;};
-        if view.read_only{return false;}
+        if view.read_only || view.version.lifetime!=lifetime{return false;}
         let Some(ticket)=crate::texback::RawWrite::new(view.system,bytes)else{return false;};
+        if !ticket.valid() || !crate::semantic_observer::piece_view(address,bytes).is_some_and(|current|
+            current.same_view(&view) && current.version.lifetime==lifetime && current.system==view.system){
+            return false;
+        }
         view.binding.retain(self);
         self.deferred().native_values.push(NativeValueWrite{address,view,ticket,what});
         true
