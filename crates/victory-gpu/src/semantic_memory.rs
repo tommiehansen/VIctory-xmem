@@ -528,6 +528,28 @@ impl Registry {
         self.pieces.as_ref()?.view(self,address,len)
     }
 
+    // Resolve a system-address value operation only when one published
+    // DEFAULT placement owns the complete interval. No ambiguous aliases,
+    // straddling values or revoked generations may use the legacy path.
+    #[cfg(windows)]
+    pub(crate) fn native_value_address(&self,span:Span)->Result<Option<(u64,u64)>,()>{
+        let Some(book)=self.pieces.as_ref()else{return Ok(None);};
+        let mut found=None;
+        for key in self.overlapping_keys(span){
+            let v=self.allocations[&key].version;
+            if !book.has_published_lifetime(v.lifetime){continue;}
+            if found.is_some() || !v.span.contains(span) || !book.exact_cpu_fill_lifetime(v){
+                return Err(());
+            }
+            let base=book.existing_default(v).ok_or(())?;
+            let address=base.checked_add((span.start()-v.span.start()) as u64).ok_or(())?;
+            let view=self.piece_view(address,span.len()).ok_or(())?;
+            if view.system!=span.start() || view.version!=v{return Err(());}
+            found=Some((address,v.lifetime));
+        }
+        Ok(found)
+    }
+
     #[cfg(windows)]
     pub(crate) fn piece_directory_revision(&self)->u64{self.pieces.as_ref().map_or(0,|b|b.directory_revision())}
 
