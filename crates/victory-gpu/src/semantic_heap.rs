@@ -173,6 +173,26 @@ pub(crate) struct Capture {
     payload:Payload,
 }
 
+// A detached immutable source and exclusive mapped reservation. Both
+// remain alive until the synchronous staging join returns.
+#[cfg(windows)]
+pub(crate) struct ReservedSnapshot{
+    staged:crate::host::send::StagedCapture,
+    bytes:Arc<Vec<u8>>,
+    from:usize,
+    to:usize,
+}
+
+#[cfg(windows)]
+impl ReservedSnapshot{
+    pub(crate) fn len(&self)->usize{self.to-self.from}
+    pub(crate) fn finish(&self){
+        // The reservation is disjoint from all other staging writes and
+        // is not available to the GPU until the entire copy batch joins.
+        unsafe{self.staged.write_snapshot(&self.bytes[self.from..self.to]);}
+    }
+}
+
 impl Capture {
     pub(crate) fn len(&self)->usize {
         match &self.payload {
@@ -210,15 +230,17 @@ impl Capture {
     }
 
     #[cfg(windows)]
-    pub(crate) fn finish_reserved_snapshot(&mut self){
-        if let Payload::Shared{bytes,from,to,reserved}=&mut self.payload{
-            if let Some(staged)=reserved.take(){
-                // The detached event owns this exclusive reservation;
-                // neither a later event nor a GPU consumer can write it.
-                unsafe{staged.write_snapshot(&bytes[*from..*to]);}
-                self.payload=Payload::Staged(staged);
-            }
-        }
+    pub(crate) fn has_reserved_snapshot(&self)->bool{
+        matches!(&self.payload,Payload::Shared{reserved:Some(_),..})
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn take_reserved_snapshot(&mut self)->Option<ReservedSnapshot>{
+        let Payload::Shared{bytes,from,to,reserved}=&mut self.payload else{return None;};
+        let staged=reserved.take()?;
+        let work=ReservedSnapshot{staged:staged.clone(),bytes:bytes.clone(),from:*from,to:*to};
+        self.payload=Payload::Staged(staged);
+        Some(work)
     }
 
     #[cfg(windows)]

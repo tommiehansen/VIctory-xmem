@@ -733,6 +733,7 @@ fn dr15_heap_dedup_warp_exact(){
     let _=events::dedup_profile::take();
     let staged_before=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let inplace_before=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let parallel_before=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;
     let mut wall=0u128;
     let mut uploaded=0u64;
@@ -762,7 +763,9 @@ fn dr15_heap_dedup_warp_exact(){
         if std::is_x86_feature_detected!("avx2"){
             assert_eq!(inplace,(16*N) as u64,"recurring dense events must use exclusive snapshots");
         }
-        println!("DR15_DEDUP_INPLACE_EXACT bytes={inplace}");
+        let parallel=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-parallel_before;
+        assert_eq!(parallel,uploaded,"all measured dense reservations exceed the bounded parallel staging threshold");
+        println!("DR15_DEDUP_INPLACE_EXACT bytes={inplace} parallel_snapshot_bytes={parallel}");
     }
     println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);

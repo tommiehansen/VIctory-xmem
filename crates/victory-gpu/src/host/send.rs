@@ -885,6 +885,8 @@ pub(super) static DIRECT_CAPTURE_BYTES:std::sync::atomic::AtomicU64=std::sync::a
 
 #[cfg(test)]
 pub(super) static STAGED_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static PARALLEL_SNAPSHOT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 struct MappedRun {
     at:usize,
@@ -1128,7 +1130,30 @@ impl EventUpload {
         let began=crate::clock::Instant::now();
         // These disjoint reservations belong to this detached submission.
         // Complete the immutable CPU copies outside the registry lock.
-        for write in &mut captured.writes{write.finish_reserved_snapshot();}
+        // Only large independent dense slices use the existing bounded
+        // worker pool. Small/unaffected submissions allocate no work list.
+        let mut reserved_count=0;
+        let mut reserved_bytes=0usize;
+        for write in &captured.writes{
+            if write.has_reserved_snapshot(){
+                reserved_count+=1;
+                reserved_bytes+=write.len();
+            }
+        }
+        if reserved_count>=2 && reserved_bytes>4<<20{
+            let work:Vec<_>=captured.writes.iter_mut()
+                .filter_map(crate::semantic_heap::Capture::take_reserved_snapshot).collect();
+            // wide_each is a synchronous join. Each copy fences its own
+            // write-combined stores before signaling worker completion.
+            // Neither the registry lock nor live title memory is involved.
+            #[cfg(test)]
+            PARALLEL_SNAPSHOT_BYTES.fetch_add(work.iter().map(|w|w.len() as u64).sum(),Ordering::Relaxed);
+            crate::shadow::wide_each(work.len(),move |i|work[i].finish());
+        }else if reserved_count!=0{
+            for write in &mut captured.writes{
+                if let Some(work)=write.take_reserved_snapshot(){work.finish();}
+            }
+        }
         let proof=captured.proof;
         // The registry has clipped every capture against its immutable
         // exclusions. Recheck exact bounds and disjointness in one pass;
