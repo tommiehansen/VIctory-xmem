@@ -2962,8 +2962,8 @@ fn dr21_cbv_rows_exact() {
             let expected_hits=if fast && mode==0 { count-((offset+4*(count-1))/16+1) } else {0};
             assert_eq!(lower::TEST_CBV_ROW_HITS.get(),expected_hits,"row activation case={case}");
             let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
-            for input in 0..16u32 {
-                let value=if mode==1 {input*4} else {input};
+            for input in (0..16u32).chain([0x10000000,0x10000001]) {
+                let value=if mode==1 {(input&15)*4} else {input};
                 let mut ud=vec![0u32;shader.user_data_dwords() as usize];
                 for u in &shader.user_data {
                     if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=value;}
@@ -2973,7 +2973,7 @@ fn dr21_cbv_rows_exact() {
                     views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
                     samplers:&[],groups:[1,1,1],
                 }).expect("dispatch");
-                let byte=offset+match mode {0=>input*16,1=>value,_=>0};
+                let byte=offset.wrapping_add(match mode {0=>input.wrapping_mul(16),1=>value,_=>0});
                 let start=(byte/4) as usize;
                 assert_eq!(out[0],data[start..start+count as usize],"case={case} input={input} fast={fast}");
                 checked+=count;
@@ -2981,7 +2981,7 @@ fn dr21_cbv_rows_exact() {
         }
     }
     lower::TEST_CBV_ROW_REUSE.set(true);
-    assert_eq!(checked,1408);
+    assert_eq!(checked,1584);
     println!("DR21_CBV_ROWS_EXACT count={checked}");
 }
 

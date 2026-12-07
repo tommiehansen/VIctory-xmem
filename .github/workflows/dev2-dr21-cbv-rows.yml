@@ -1,7 +1,7 @@
-name: Dev2 DR21 proven CBV row reuse exact and AMD ISA
+name: Dev2 DR22 CBV row-domain address reuse exact and AMD ISA
 on:
   push:
-    branches: ['dev2/dr21-cbv-proven-row-reuse-20261207']
+    branches: ['dev2/dr22-cbv-row-domain-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p victory-shader --lib dr21_cbv_rows_exact -- --ignored --nocapture --test-threads=1 | tee exact.log
-          grep 'DR21_CBV_ROWS_EXACT count=1408' exact.log
+          grep 'DR21_CBV_ROWS_EXACT count=1584' exact.log
           cargo test --locked -p victory-shader --lib dr21_cbv_rows_export -- --ignored --nocapture --test-threads=1 | tee abi.log
           test "$(grep -c DR21_CBV_ROWS_EXPORT abi.log)" = 14
           for i in 5 6; do cmp "abi/dpp-quad-$i-0.dxil" "abi/dpp-quad-$i-1.dxil"; done

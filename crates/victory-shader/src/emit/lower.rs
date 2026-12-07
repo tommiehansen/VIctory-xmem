@@ -10538,11 +10538,19 @@ impl<'a> Lower<'a> {
                             r
                         }
                         None => {
-                            // Use the actual wrapping byte address for each new row.
-                            let off = self.s.m.i32(4 * k);
-                            let a = self.s.m.bin(c, Bin::Add, addr, off);
+                            // Carry in row units, modulo the 28-bit row domain.
+                            // The proven residue makes this identical to wrapping
+                            // the original byte address before shifting.
                             let four = self.s.m.i32(4);
-                            let ri = self.s.m.bin(c, Bin::LShr, a, four);
+                            let first = self.s.m.bin(c, Bin::LShr, addr, four);
+                            let ri = if byte >> 4 == 0 {
+                                first
+                            } else {
+                                let delta = self.s.m.i32(byte >> 4);
+                                let row = self.s.m.bin(c, Bin::Add, first, delta);
+                                let mask = self.s.m.i32(0x0fff_ffff);
+                                self.s.m.bin(c, Bin::And, row, mask)
+                            };
                             let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly,
                                 self.s.t.cbuf_ret, 59, &[h, ri]);
                             rows.insert(byte >> 4, r);
