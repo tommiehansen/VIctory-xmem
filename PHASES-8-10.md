@@ -2838,3 +2838,12 @@ A5 test-only c8e35237 [CI47728970404](https://github.com/tommiehansen/VIctory-xm
 | All-empty native bodies per submit | 64 | 1 | -63 | -98.44% | exact |
 - Production unchanged at 5b3e25f; stronger actual prelude-only texture oracle CI47730875613 pending; wait for its result before transfer. Existing elapsed excludes recording/Close, conservative first-access marker cost not yet independently measured, title census unavailable. No native FPS claim. 
 - New independent upstream candidate 8904f4fb7acfbfc90814d02aa55ec67cef066f20 on btd/dr18-native-list-upcast-20261207; test/workflow head 3ea7af44d41a476a5df0cf02139d75f8b7bd0be8 CI47731301549. windows 0.62.2 generated graphics command-list base interface inheritance ([API](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D12/struct.ID3D12GraphicsCommandList.html)); use safe Deref upcast then clone owned base rather than QueryInterface per submitted native body. Same COM ownership and no cache/unsafe/extra flag. Actual WARP IUnknown identity/GetType and producer-consumer, total submission timing n=1/32/128. No duplicate #665/#650/#308, no merge/force push. Park if no benefit.
+
+## Dev — DR XVIII Partition Offsets PARK (2026-12-07)
+- CI47730661952 job146339036199 PASS actual late producer-consumer with empty and nonempty parts, duplicate/outside cuts retained original behavior; offset entries 8→0 only unpartitioned, partitioned 8→8.
+| Complete submit (4 per sample, 16 pairs) | Baseline pooled median µs | Candidate pooled median µs | Paired median delta µs | Paired median % | Wins |
+|---|---:|---:|---:|---:|---:|
+| 1 list | 1164.15 | 1153.25 | -8.55 | -0.75% | 10/16 |
+| 32 lists | 8228.20 | 8600.10 | +222.95 | +2.89% | 7/16 |
+| 128 lists | 30146.55 | 30061.05 | +742.30 | +2.50% | 7/16 |
+- No credible total wall benefit; park exact 5b01fbc7, no handoff/publication or equivalent rerun. Operation elimination alone insufficient. Other candidates continue.
