@@ -3004,3 +3004,8 @@ Production aef8b3d36344196a7dd350bdf3b0f278dacbd8da, validated test head ae1164f
 | Paired full build median delta µs | — | — | -29.65 | -1.59% |
 | Options19 queries / sample | 16 | 0 | -16 | -100% |
 12/16 wins. Scoped credible warmed complete construction benefit, no measured regression in this workload; one device-start query replaces per-PSO queries. Actual 0x54 baseline serializer refusal (OPTIONS19=true) separately PR-owned sampler compatibility, test uses valid 0x55, no 0x54 GPU claim. Cold/mixed/multi-stage/title construction distribution and device-start elapsed not measured; PR final qualification should include these, preserve sampler fix ownership and exact library/feature fallback. Not FPS/per-draw gain. PR owns extraction/qualification/publication; Dev stops production edits.
+
+
+### DR XIX latest execution results
+- Checkerboard CI47738425431 SUCCESS job146363802274: all four actual ambient dispatches exact (normal/caustics slot176, CB/CB-caustics slot184); every unrelated sentinel preserved, all 16 target texels equal to normal output; descriptor contract test PASS. Normal/diagnostics PASS. Synthetic contract only, actual title metadata and full table selection remain unverified; no #709 closure.
+- Sample-mask component CI47738907929 SUCCESS job146365305649: actual regular list slot and State::bind with explicit pretranslated HLSL mask form, all 16 mask patterns/256 total pixel checks exact (including zero/full/complementary), normal/diagnostics PASS. Full translated form/thin/replay extension CI47739380893 pending; real title pipeline variant selection, linkage, depth/MSAA and async readiness not qualified. Borrowed PSO code CI47739107436 running. No additional handoff beyond Pipeline Device Facts.
