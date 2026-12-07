@@ -742,6 +742,8 @@ impl HostPipeline {
                 Ok(root) => root,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                    #[cfg(test)]
+                    eprintln!("DR18_ROOT_SIGNATURE_ERROR {e:?}");
                     return None;
                 }
             };
@@ -779,6 +781,8 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    #[cfg(test)]
+                    eprintln!("DR18_PIPELINE_ERROR {e:?}");
                     host.log_messages();
                     return None;
                 }
@@ -1323,6 +1327,8 @@ fn root_signature(
                     error.GetBufferSize(),
                 );
                 tracing::warn!("root signature: {}", String::from_utf8_lossy(text));
+                #[cfg(test)]
+                eprintln!("DR18_ROOT_SERIALIZE_ERROR {}", String::from_utf8_lossy(text));
             }
             return Err(e);
         }
@@ -1763,6 +1769,7 @@ mod tests {
         let device = &host.device;
         let direct = crate::host::aniso_point_mip_support(device);
         assert_eq!(host.aniso_point_mip_supported, direct);
+        println!("DR18_OPTIONS19 supported={direct}");
         for filter in 0..512 {
             let mut s = StaticSampler::from_words([0,0,0,0]);
             s.filter = filter;
