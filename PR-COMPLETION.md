@@ -28,3 +28,5 @@ Read [global compact context policy](https://github.com/tommiehansen/VIctory-xme
 
 
 - #758 Native Carry Chain Ready 0a5fc28ff677c5676619fe5f1abb200fae932586, qualified a440e69685ecabe0adcd7f836ef240c87616b7de CI47815973792 all three SUCCESS. Three exact source/test blobs, 2296 WARP exact, 12/42 ACO improved, 30 equal. Final carry W32 19→18 (-5.26%), W64 20→19 (-5%), size88→84B. Latency/throughput/registers unchanged, borrow/low-result/BFI controls retained. Independent version22; integrate sequentially. Synthetic fixtures, no title FPS.
+
+- Vector CBV Row Fusion HANDOFF `dev2/dr22-vector-cbv-row-fusion-20261207` @ `5a598b6b7bde4085635be04ec8c52f2f63a052fc`, base8c4e663, CI47819312979 all SUCCESS. 900 exact WARP dwords incl raw twin/wrapping; 42 strict ACO pairs, 30 ISA and 18 throughput improvements, 12 ISA equal, no regression. Navi31 W32 x4 80→27 ISA (-66.25%), throughput3648→2304 (-36.84%); raw x4 46→41, throughput equal. Unchanged crossing/unknown controls. PR owns extraction/version22 reconciliation; separate cross-row experiment excluded. No title FPS.
