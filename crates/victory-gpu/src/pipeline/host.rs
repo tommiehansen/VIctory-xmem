@@ -641,20 +641,34 @@ impl HostPipeline {
             && options.AnisoFilterWithPointMipSupported.as_bool();
 
         // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-        // The ranges table parameters point at, alive until the root
-        // signature is made.
+        // A root descriptor/table uses one parameter, with at most one
+        // additional constant parameter per shader. Allocate the exact
+        // parameter count; range storage is bounded by the root slots.
+        let (param_count,range_limit,sampler_count) = if COPY_CODE {
+            (0,0,0)
+        } else {
+            stages.iter().try_fold((0usize,0usize,0usize),|(p,r,n),(s,_)| {
+                let t=&s.translated()?.host;
+                Some((p+usize::from(t.user_data_dwords()>0)+t.root_cbvs.len()+t.root_srvs.len()+t.root_uavs.len(),
+                    r+t.root_srvs.len()+t.root_uavs.len(),n+t.static_samplers.len()))
+            })?
+        };
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::with_capacity(param_count);
+        // Keep the baseline boxed ranges. Candidate contiguous storage
+        // has capacity for every possible SRV/UAV range before pointers
+        // are published, so no subsequent push can relocate a range.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
-        let mut samplers = Vec::new();
-        let mut bound = Vec::new();
+        let mut range_storage:Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::with_capacity(range_limit);
+        let mut samplers = Vec::with_capacity(sampler_count);
+        let mut bound = if COPY_CODE { Vec::new() } else { Vec::with_capacity(stages.len()) };
         for &(shader, visibility) in stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
+                root_cbvs: if COPY_CODE {Vec::new()} else {Vec::with_capacity(t.root_cbvs.len())},
+                root_srvs: if COPY_CODE {Vec::new()} else {Vec::with_capacity(t.root_srvs.len())},
+                root_uavs: if COPY_CODE {Vec::new()} else {Vec::with_capacity(t.root_uavs.len())},
                 page_param: None,
             };
             let dwords = t.user_data_dwords();
@@ -711,7 +725,7 @@ impl HostPipeline {
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
                         // (Our own table of strides stays a descriptor.)
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        let range_desc=D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             } else {
@@ -723,8 +737,17 @@ impl HostPipeline {
                             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                        };
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = if COPY_CODE {
+                            ranges.push(Box::new(range_desc));
+                            &**ranges.last()?
+                        } else {
+                            // Bound is the complete sum of possible root
+                            // SRV/UAV slots, including reserved ones.
+                            assert!(range_storage.len()<range_storage.capacity());
+                            range_storage.push(range_desc);
+                            range_storage.last()?
+                        };
                         out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
