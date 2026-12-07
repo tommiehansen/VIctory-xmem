@@ -5094,6 +5094,8 @@ mod tests {
         assert!(crate::descriptor::View::Shader(object as usize,None).is_buffer());
         assert!(crate::descriptor::View::Unordered(object as usize,0,None).is_buffer());
         assert!(!is_buffer_resource(null));
+        assert_eq!(events::native_wait_value(address+256,8,view.version.lifetime,false),None);
+        assert_eq!(events::native_wait_value(address+256,8,view.version.lifetime,true),None);
         let mut mapped=std::ptr::null_mut();
         let read=[0usize,4096];
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
@@ -5190,8 +5192,11 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4096),expected.as_slice());
             back.Unmap(0,None);
         }
+        let value_expected=u64::from_le_bytes(expected[128..136].try_into().unwrap());
+        assert_eq!(events::native_wait_value(address+128,8,current.version.lifetime,true),Some(value_expected));
+        assert_eq!(events::native_wait_value(address+128,8,current.version.lifetime+1,true),None);
         assert_eq!(resource_release(object),0);
-        println!("DR15_NATIVE_DEFERRED_VALUE_EXACT bytes=8 overlap=4 boundary=1");
+        println!("DR15_NATIVE_DEFERRED_VALUE_EXACT bytes=8 overlap=4 boundary=1 native_wait=1");
         println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
     }
 
