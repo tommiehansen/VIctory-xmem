@@ -734,7 +734,10 @@ fn batch_fixed_skip_empty_source()->String{
 
 fn batch_fixed_skip_empty()->Option<&'static Clamp>{
     static FIXED:std::sync::OnceLock<Option<Clamp>>=std::sync::OnceLock::new();
-    FIXED.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_fixed_skip_empty_source()).ok())).as_ref()
+    FIXED.get_or_init(||{
+        if !std::env::var_os("VICTORY_CLAMP_SKIP_EMPTY").is_some_and(|v|v=="1"){return None;}
+        host().and_then(|h|make_from(&h.device,&batch_fixed_skip_empty_source()).ok())
+    }).as_ref()
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
@@ -755,7 +758,7 @@ pub(crate) fn open_batch(
     let signature = crate::draw::host_signature(2, 12);
     // Only the fixed dispatch variant has provably empty trailing groups.
     // Keep the sized shader unchanged and retain the original fixed fallback.
-    let c=if signature.is_none() && std::env::var_os("VICTORY_CLAMP_SKIP_EMPTY").is_some_and(|v|v=="1"){
+    let c=if signature.is_none(){
         batch_fixed_skip_empty().unwrap_or(c)
     }else{c};
     let (dst, base, before) = list.batch_place()?;
