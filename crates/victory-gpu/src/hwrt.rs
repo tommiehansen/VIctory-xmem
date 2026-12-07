@@ -585,7 +585,9 @@ fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
     let mut out = MeshletIb { at, icount: tris * 3, max_index: 0, past_count: 0, past_meshlets: 0 };
     // Every offset is covered by the successful contiguous read. The original
     // count predicates are both false for all triangles in this domain.
-    if FAST && tris >= 64 && tris <= num_packed_tris && max_id < num_meshlets {
+    // Small inputs already use the isolated stack decoder. Valid contiguous
+    // medium inputs can use the same proven dense output path as large ones.
+    if FAST && tris >= (if SKIP_ZERO {17} else {64}) && tris <= num_packed_tris && max_id < num_meshlets {
         if let Some(ws) = &words {
             let base = ws.as_ptr();
             let read = |off: u32| {
@@ -10495,7 +10497,7 @@ mod tests {
 
     #[test]
     fn meshlet_dense_decode_differential() {
-        for tris in [1,2,7,15,16,17,63,64,65,256,4096] {
+        for tris in [1,2,7,15,16,17,18,31,32,63,64,65,256,4096] {
             for distributed in [false,true] {
                 let ib=meshlet_dense_fixture(tris,distributed);
                 for flip in [false,true] {
