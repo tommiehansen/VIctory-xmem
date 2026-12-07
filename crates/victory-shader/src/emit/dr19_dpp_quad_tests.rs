@@ -80,6 +80,11 @@ fn native(fi: bool, branched: bool) -> NativeProgram {
 fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
     let st = structure::structure(&p).expect("structure");
+    let dpp8 = p.blocks.iter().flat_map(|b| &b.insts).filter(|inst|
+        matches!(&inst.fields, crate::gfx10::Fields::Valu(v)
+            if matches!(v.dpp, Some(crate::gfx10::Dpp::Lanes { .. })))).count();
+    assert_eq!(dpp8,1,"fixture must decode exactly one DPP8 instruction");
+
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
     let io = io::raise(&p, native).expect("io");
     let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
