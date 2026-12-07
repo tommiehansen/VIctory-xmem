@@ -526,6 +526,11 @@ pub(crate) mod native {
             })
         }
 
+        pub(crate) fn has_published_lifetime(&self,lifetime:u64)->bool{
+            self.book.objects.get(&lifetime).is_some_and(|addresses|addresses.iter().any(|a|
+                self.book.live.get(a).is_some_and(|p|p.published)))
+        }
+
         pub(crate) fn prior_default(&self,current:Version)->Option<Version>{
             self.book.objects.get(&current.lifetime)?.iter().find_map(|address|{
                 let p=self.book.live.get(address)?;
@@ -577,17 +582,36 @@ pub(crate) mod native {
             self.staging.as_mut()?.capture(at,len).ok().flatten()
         }
 
+        fn valid_fill(&self,old:Version,next:Version,span:crate::semantic_memory::Span)->Option<u64>{
+            let address=self.existing_default(old)?;
+            (old.object==next.object && old.span==next.span && old.lifetime==next.lifetime &&
+                next.owner==old.owner && matches!(old.owner,Ownership::Immutable|Ownership::GpuMutable) &&
+                old.span.contains(span)).then_some(address)
+        }
+
+        pub(crate) fn reserve_fill_batch(&mut self,bytes:usize,count:usize)->bool{
+            self.upload_bytes.checked_add(bytes).is_some_and(|n|n<=crate::semantic_heap::MAX_PENDING)
+                && self.uploads.try_reserve(count).is_ok()
+        }
+
         // Exact fill of a published DEFAULT piece. An old consumer keeps
         // the placement, while the queue preserves the title's event order.
         // Mapped GPU_UPLOAD placements are deliberately excluded.
         pub(crate) fn queue_fill(&mut self,old:Version,next:Version,span:crate::semantic_memory::Span,
             fresh:Option<crate::host::send::EventStaging>)->bool{
-            let Some(address)=self.existing_default(old)else{return false;};
-            if old.object!=next.object || old.span!=next.span || old.lifetime!=next.lifetime
-                || next.owner!=old.owner || !matches!(old.owner,Ownership::Immutable|Ownership::GpuMutable) || !old.span.contains(span){return false;}
-            let len=span.len();
-            let Some(bytes)=self.upload_bytes.checked_add(len).filter(|&n|n<=crate::semantic_heap::MAX_PENDING)else{return false;};
-            let Some(source)=self.capture(span.start(),len,fresh)else{return false;};
+            if self.valid_fill(old,next,span).is_none() || !self.reserve_fill_batch(span.len(),1){return false;}
+            let Some(source)=self.capture(span.start(),span.len(),fresh)else{return false;};
+            self.queue_fill_captured(old,next,span,source)
+        }
+
+        // A GPU->CPU handoff already has immutable completed readback
+        // bytes. Stage those before landing the CPU destination; do not
+        // sample title memory again after releasing the mapping gate.
+        pub(crate) fn queue_fill_captured(&mut self,old:Version,next:Version,span:crate::semantic_memory::Span,
+            source:crate::host::send::StagedCapture)->bool{
+            let Some(address)=self.valid_fill(old,next,span)else{return false;};
+            if source.len()!=span.len(){return false;}
+            let Some(bytes)=self.upload_bytes.checked_add(span.len()).filter(|&n|n<=crate::semantic_heap::MAX_PENDING)else{return false;};
             let placement=self.book.live.get_mut(&address).expect("live default piece");
             let slot=&self.slots[&placement.piece.slot];
             let binding=Binding::new(&placement.piece,&slot.buffer);
