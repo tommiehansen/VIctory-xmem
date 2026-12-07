@@ -150,6 +150,8 @@ fn dr19_dpp_quad_branch_baseline() {
         ).expect("wave capabilities");
     }
     assert!(options.WaveOps.as_bool() && options.WaveLaneCountMin >= 4);
+    for fix in [false,true] {
+    lower::TEST_DPP_EXEC_FIX.set(fix);
     let mut mismatches = 0;
     for (fi, bc, swizzle) in [(false,false,false),(false,true,false),(false,true,true)] {
         let old = lower::TEST_DPP_QUAD_PORTABLE.replace(true);
@@ -186,5 +188,7 @@ fn dr19_dpp_quad_branch_baseline() {
             }
         }
     }
-    assert_eq!(mismatches,0,"divergent EXEC discrepancies");
+    assert_eq!(mismatches,if fix {0}else{9},"divergent EXEC discrepancies fix={fix}");
+    println!("DR19_DPP_BRANCH_MODE fix={fix} mismatches={mismatches}");
+    }
 }
