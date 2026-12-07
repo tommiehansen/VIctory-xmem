@@ -3414,7 +3414,14 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
-/// A buffer's host memory and size; `None` for textures.
+/// Buffer identity does not depend on CPU ownership or current mapping.
+#[cfg(windows)]
+pub(crate) fn is_buffer_resource(this:This)->bool {
+    !this.is_null() && resource(this).desc.dimension==BUFFER
+}
+
+/// A CPU-readable buffer's host memory and size; `None` for textures
+/// or native buffers whose system copy is not current.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
@@ -5080,6 +5087,13 @@ mod tests {
         unsafe{into.write_bytes(0xb7,512);}
         writer.keep(&upload);
         unsafe{writer.list.CopyBufferRegion(view.binding.buffer(),view.offset,&upload,0,512);}
+        // Native GPU ownership must not turn a buffer descriptor into
+        // a texture descriptor or expose stale system bytes.
+        assert!(is_buffer_resource(object));
+        assert!(buffer_bytes(object).is_none());
+        assert!(crate::descriptor::View::Shader(object as usize,None).is_buffer());
+        assert!(crate::descriptor::View::Unordered(object as usize,0,None).is_buffer());
+        assert!(!is_buffer_resource(null));
         let mut mapped=std::ptr::null_mut();
         let read=[0usize,4096];
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
