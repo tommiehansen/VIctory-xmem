@@ -427,7 +427,184 @@ pub fn mesh_optimization_mask() -> u32 {
 
 /// Recover a single wave's fixed allocation before any control flow or
 /// export. SSA identifies the M0 write actually read by the request.
-fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
+// Known zero/one bits. Unknown inputs are never assumed to be zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MeshBits {
+    zero: u32,
+    one: u32,
+}
+
+impl MeshBits {
+    fn exact(v: u32) -> Self { Self { zero: !v, one: v } }
+    fn value(self) -> Option<u32> {
+        (self.zero | self.one == u32::MAX).then_some(self.one)
+    }
+    fn meet(self, other: Self) -> Self {
+        Self { zero: self.zero & other.zero, one: self.one & other.one }
+    }
+    fn and(self, other: Self) -> Self {
+        Self { zero: self.zero | other.zero, one: self.one & other.one }
+    }
+    fn or(self, other: Self) -> Self {
+        Self { zero: self.zero & other.zero, one: self.one | other.one }
+    }
+    fn xor(self, other: Self) -> Self {
+        Self {
+            zero: (self.zero & other.zero) | (self.one & other.one),
+            one: (self.zero & other.one) | (self.one & other.zero),
+        }
+    }
+    fn shl(self, shift: u32) -> Self {
+        let n = shift & 31;
+        Self { zero: (self.zero << n) | ((1u32 << n) - 1), one: self.one << n }
+    }
+    fn shr(self, shift: u32) -> Self {
+        let n = shift & 31;
+        Self { zero: (self.zero >> n) | !(u32::MAX >> n), one: self.one >> n }
+    }
+    fn min(self, other: Self) -> Self {
+        if !self.zero <= other.one { self }
+        else if !other.zero <= self.one { other }
+        else { Self::default() }
+    }
+    fn max(self, other: Self) -> Self {
+        if self.one >= !other.zero { self }
+        else if other.one >= !self.zero { other }
+        else { Self::default() }
+    }
+}
+
+fn mesh_allocation_bits(p: &Program, threads: u32) -> Option<MeshBits> {
+    let entry = p.blocks.first()?;
+    if threads > if p.wave64 { 64 } else { 32 } || !entry.preds.is_empty() {
+        return None;
+    }
+    let is_request = |i: &Inst| {
+        matches!(i.name(), "s_sendmsg" | "s_sendmsghalt")
+            && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+    };
+    // Visit every path up to its first allocation. Reject cycles, early
+    // exits, partial EXEC, exports before allocation, and repeated requests.
+    let mut color = vec![0u8; p.blocks.len()];
+    let mut requests = Vec::<(usize, usize)>::new();
+    let mut order = Vec::new();
+    fn visit(
+        p: &Program, b: usize, color: &mut [u8], order: &mut Vec<usize>,
+        requests: &mut Vec<(usize, usize)>, is_request: &impl Fn(&Inst) -> bool,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 64 { return None; }
+        match *color.get(b)? {
+            1 => return None,
+            2 => return Some(()),
+            _ => {}
+        }
+        color[b] = 1;
+        let block = &p.blocks[b];
+        let mut found = false;
+        for (i, inst) in block.insts.iter().enumerate() {
+            if is_request(inst) {
+                if found || inst.name() != "s_sendmsg"
+                    || inst.fields != (Fields::Sopp { imm: GS_ALLOC_REQ })
+                {
+                    return None;
+                }
+                requests.push((b, i));
+                found = true;
+            } else if !found && (inst.name() == "exp"
+                || inst.write(Reg::S(EXEC)).is_some()
+                || inst.write(Reg::S(EXEC + 1)).is_some())
+            {
+                return None;
+            }
+        }
+        if !found {
+            if let crate::ir::Exit::Branch { .. } = block.exit {
+                let name = block.insts.last()?.name();
+                if !matches!(name, "s_cbranch_scc0" | "s_cbranch_scc1") { return None; }
+            }
+            let next = block.exit.successors();
+            if next.is_empty() { return None; }
+            for q in next { visit(p, q, color, order, requests, is_request, depth + 1)?; }
+        }
+        color[b] = 2;
+        order.push(b);
+        Some(())
+    }
+    visit(p, 0, &mut color, &mut order, &mut requests, &is_request, 0)?;
+    if requests.is_empty() { return None; }
+    // A later path must never reach an allocation again (including loops).
+    let mut after = Vec::new();
+    for &(b, _) in &requests { after.extend(p.blocks[b].exit.successors()); }
+    let mut seen = vec![false; p.blocks.len()];
+    while let Some(b) = after.pop() {
+        if std::mem::replace(&mut seen[b], true) { continue; }
+        if color[b] != 0 || p.blocks[b].insts.iter().any(&is_request) { return None; }
+        after.extend(p.blocks[b].exit.successors());
+    }
+    // Preserve the original conservative rejection of additional unreachable
+    // allocation sites. All actual requests must belong to the proof.
+    if p.blocks.iter().flat_map(|b| &b.insts).filter(|i| is_request(i)).count()
+        != requests.len()
+    { return None; }
+
+    let mut known = std::collections::BTreeMap::<Value, MeshBits>::new();
+    let mut result = None;
+    for b in order.into_iter().rev() {
+        let block = &p.blocks[b];
+        for phi in &block.phis {
+            if !matches!(phi.reg, Reg::S(_)) || phi.args.len() != block.preds.len() { continue; }
+            let mut args = phi.args.iter().map(|a| known.get(a).copied().unwrap_or_default());
+            if let Some(first) = args.next() {
+                known.insert(phi.value, args.fold(first, MeshBits::meet));
+            }
+        }
+        for inst in &block.insts {
+            if is_request(inst) {
+                let packed = *known.get(&inst.read(Reg::S(crate::ir::M0))?)?;
+                result = Some(result.map_or(packed, |prior: MeshBits| prior.meet(packed)));
+                break;
+            }
+            let Fields::Sop { src, imm, .. } = &inst.fields else { continue; };
+            let op = |n: usize| match src.get(n).cloned() {
+                Some(Operand::Literal(x)) => MeshBits::exact(x),
+                Some(Operand::Const(code)) => crate::resource::inline(code).map_or_else(MeshBits::default, MeshBits::exact),
+                Some(Operand::Scalar { code, dwords: 1 }) if code != NULL => {
+                    inst.read(Reg::S(code)).and_then(|v| known.get(&v).copied()).unwrap_or_default()
+                }
+                _ => MeshBits::default(),
+            };
+            let (x, y) = (op(0), op(1));
+            let bits = match inst.name() {
+                "s_mov_b32" => x,
+                "s_movk_i32" => MeshBits::exact((*imm)? as i16 as i32 as u32),
+                "s_add_u32" | "s_add_i32" => match (x.value(), y.value()) {
+                    (Some(a), Some(b)) => MeshBits::exact(a.wrapping_add(b)),
+                    _ => MeshBits::default(),
+                },
+                "s_sub_u32" | "s_sub_i32" => match (x.value(), y.value()) {
+                    (Some(a), Some(b)) => MeshBits::exact(a.wrapping_sub(b)),
+                    _ => MeshBits::default(),
+                },
+                "s_and_b32" => x.and(y),
+                "s_or_b32" => x.or(y),
+                "s_xor_b32" => x.xor(y),
+                "s_lshl_b32" => y.value().map_or_else(MeshBits::default, |n| x.shl(n)),
+                "s_lshr_b32" => y.value().map_or_else(MeshBits::default, |n| x.shr(n)),
+                "s_min_u32" => x.min(y),
+                "s_max_u32" => x.max(y),
+                _ => continue,
+            };
+            let mut writes = inst.writes.iter().filter(|w| !matches!(w.0, Reg::Scc));
+            if let Some((Reg::S(_), dst)) = writes.next() && writes.next().is_none() {
+                known.insert(*dst, bits);
+            }
+        }
+    }
+    result
+}
+
+fn legacy_fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
     let entry = p.blocks.first()?;
     if threads > if p.wave64 { 64 } else { 32 } || !entry.preds.is_empty() {
         return None;
@@ -457,15 +634,48 @@ fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
     }
     let m0 = Reg::S(crate::ir::M0);
     let value = request.read(m0)?;
-    let def = prefix.iter().find(|i| i.write(m0) == Some(value))?;
-    let (Fields::Sop { src, .. }, "s_mov_b32") = (&def.fields, def.name()) else {
-        return None;
-    };
-    let packed = match src.as_slice() {
-        [Operand::Literal(value)] => *value,
-        [Operand::Const(code)] => crate::resource::inline(*code)?,
-        _ => return None,
-    };
+    // Propagate only exact 32-bit scalar constants through the straight
+    // entry prefix. SSA values make overwrites harmless; unknown input,
+    // implicit carry and lane-dependent values are deliberately not folded.
+    let mut known = std::collections::BTreeMap::<Value, u32>::new();
+    for inst in prefix {
+        let Fields::Sop { src, imm, .. } = &inst.fields else { continue; };
+        let op = |n: usize| match *src.get(n)? {
+            Operand::Literal(x) => Some(x),
+            Operand::Const(code) => crate::resource::inline(code),
+            Operand::Scalar { code, dwords: 1 } if code != NULL => {
+                known.get(&inst.read(Reg::S(code))?).copied()
+            }
+            _ => None,
+        };
+        let result = (|| Some(match inst.name() {
+            "s_mov_b32" => op(0)?,
+            "s_movk_i32" => (*imm)? as i16 as i32 as u32,
+            "s_add_u32" | "s_add_i32" => op(0)?.wrapping_add(op(1)?),
+            "s_sub_u32" | "s_sub_i32" => op(0)?.wrapping_sub(op(1)?),
+            "s_and_b32" => op(0)? & op(1)?,
+            "s_or_b32" => op(0)? | op(1)?,
+            "s_xor_b32" => op(0)? ^ op(1)?,
+            "s_lshl_b32" => op(0)?.wrapping_shl(op(1)? & 31),
+            "s_lshr_b32" => op(0)?.wrapping_shr(op(1)? & 31),
+            _ => return None,
+        }))();
+        // Exactly one ordinary scalar dword output, apart from SCC.
+        let mut writes = inst.writes.iter().filter(|w| !matches!(w.0, Reg::Scc));
+        if let (Some((Reg::S(_), dst)), Some(bits)) = (writes.next(), result)
+            && writes.next().is_none()
+        {
+            known.insert(*dst, bits);
+        }
+    }
+    let packed = *known.get(&value)?;
+    let vertices = packed & 0xfff;
+    let primitives = packed >> 12;
+    (vertices != 0 && primitives != 0).then_some((vertices, primitives))
+}
+
+fn fixed_mesh_counts(bits: MeshBits) -> Option<(u32, u32)> {
+    let packed = bits.value()?;
     let vertices = packed & 0xfff;
     let primitives = packed >> 12;
     (vertices != 0 && primitives != 0).then_some((vertices, primitives))
@@ -7393,16 +7603,30 @@ impl<'a> Lower<'a> {
             self.s.mesh = Some(mesh);
         }
         let mode = mesh_optimization_mask();
-        let allocation = if mode == 0 {
-            None
-        } else {
-            fixed_mesh_counts(self.x.p, threads).filter(|&(vertices, primitives)| {
-                vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
-            })
+        let fits_counts = |&(vertices, primitives): &(u32, u32)| {
+            vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
         };
+        // Preserve the exact existing #469 admission. Only extend it when
+        // a complete initialization pass disappears without introducing
+        // lane bounds or changing the connectivity limit.
+        let legacy = if mode == 0 { None } else {
+            legacy_fixed_mesh_counts(self.x.p, threads).filter(fits_counts)
+        };
+        let allocation = legacy.or_else(|| {
+            if mode & 1 == 0 || threads == 0 || mesh.max_primitives <= threads {
+                return None;
+            }
+            let (vertices, primitives) = fixed_mesh_counts(mesh_allocation_bits(self.x.p, threads)?)?;
+            let old_vertices = mesh.max_vertices.min(threads);
+            if vertices != old_vertices || primitives < threads
+                || !primitives.is_multiple_of(threads)
+                || primitives.div_ceil(threads) >= mesh.max_primitives.div_ceil(threads)
+            {
+                return None;
+            }
+            Some((vertices, primitives))
+        });
         if mode & 1 != 0 && let Some((vertices, primitives)) = allocation {
-            // These declarations also bound the export guards and the
-            // connectivity checks. Use the same limits everywhere.
             mesh.max_vertices = vertices;
             mesh.max_primitives = primitives;
             self.s.mesh = Some(mesh);
@@ -19466,6 +19690,27 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn mesh_known_bits_are_sound_for_unknown_inputs() {
+        use super::MeshBits;
+        let unknown = MeshBits::default();
+        for mask in [0u32, 1, 0xfff, 0xffff, u32::MAX] {
+            for n in [0u32, 1, 12, 31, 32, 63] {
+                let bits = unknown.and(MeshBits::exact(mask)).shl(n);
+                for x in [0u32, 1, 0x12345678, u32::MAX] {
+                    let actual = (x & mask).wrapping_shl(n);
+                    assert_eq!(actual & bits.zero, 0);
+                    assert_eq!(actual & bits.one, bits.one);
+                }
+            }
+        }
+        assert_eq!(unknown.and(MeshBits::exact(0)).or(MeshBits::exact(0x1003)).value(), Some(0x1003));
+        assert_eq!(unknown.min(MeshBits::exact(0)).value(), Some(0));
+        assert_eq!(unknown.max(MeshBits::exact(u32::MAX)).value(), Some(u32::MAX));
+        assert_eq!(MeshBits::exact(0x1003).meet(MeshBits::exact(0x2003)).value(), None);
+    }
+
 
     #[test]
     fn guest_load_clusters_share_a_handle_only_for_proven_ranges() {
