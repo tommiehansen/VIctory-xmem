@@ -1,7 +1,7 @@
 name: PR A1 producer consumer elapsed
 on:
   push:
-    branches: ['prc/dr16-a1-cache-sync-qualified-20261207']
+    branches: ['prc/dr16-a1-cache-sync-mixed-20261207']
 permissions:
   contents: read
 jobs:
@@ -18,5 +18,5 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release -p victory-gpu --features diagnostics --lib pr_cache_sync_elapsed -- --ignored --nocapture --test-threads=1 | tee sync.log
-          test "$(grep -c 'PR_CACHE_SYNC mode=' sync.log)" = 32
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib pr_cache_sync_mixed_elapsed -- --ignored --nocapture --test-threads=1 | tee sync.log
+          test "$(grep -c 'PR_CACHE_SYNC_MIXED mode=' sync.log)" = 48
