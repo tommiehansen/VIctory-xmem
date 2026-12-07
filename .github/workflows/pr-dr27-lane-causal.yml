@@ -1,0 +1,19 @@
+name: PR762 concurrent lane causal diagnostic
+on:
+  push:
+    branches: ['pr/dr27-lane-causal-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lane:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib queue::behind::tests -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr27_lane_causal -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
