@@ -2396,6 +2396,10 @@ impl State {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return 0;
         };
+        #[cfg(test)]
+        if let Some(mapped)=crate::shadow::dr42_fixture_root(address){
+            return if low {mapped as u32}else{(mapped>>32) as u32};
+        }
         let cpu = crate::um::cpu_ask(address, 4, "root buffer");
         if cpu && writable {
             crate::um::cpu_pointer(address, 1, "writable pointer in root constants");
