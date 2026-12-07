@@ -643,6 +643,39 @@ pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceTyp
 mod native_record_tests {
     use super::*;
     #[test]
+    fn native_minimum_null_lease_key_is_distinct() {
+        let host = crate::host::host().expect("WARP required");
+        let (buffer, _) = host.upload_buffer(32).unwrap();
+        let mut slot = [0u64; 4];
+        let handle = slot.as_mut_ptr() as u64;
+        let resource: [u32; 14] = std::array::from_fn(|k| match k {
+            0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+        });
+        let start = 0x32_2100_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, 4, 1);
+        (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+        let words = read_native_record(handle).unwrap();
+        let view = crate::descriptor::view_of(words[1], words[2]).unwrap();
+        assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 16)));
+        let mut p = NativeRawPrepared {handle, words, view, buffer, offset: 0, len: 16};
+        let list = host.new_list().unwrap();
+        let real_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
+        let real = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
+        p.require_minimum(16);
+        assert_eq!(native_raw_key(std::slice::from_ref(&p)).unwrap(), real_key);
+        assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), real);
+        p.require_minimum(20);
+        let null_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
+        assert_ne!(null_key, real_key);
+        let null = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
+        assert_ne!(null, real);
+        assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), null);
+        println!("DEV2_A5_NULL_LEASE_EXACT");
+    }
+
+    #[test]
     fn native_recording_key_requires_exact_identity() {
         let key = NativeRawKey { handle: 32, words: [1; 8], buffer: 64, offset: 16, len: 128 };
         let mut map = HashMap::new();
