@@ -1,0 +1,15 @@
+name: Dev2 DR32 CBV row candidate census
+on:
+  push:
+    branches: ['dev2/dr32-cbv-read-audit-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cd validation/dr32-cbv-audit
+          python3 -m unittest -v test_audit.py
