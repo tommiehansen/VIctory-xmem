@@ -1,0 +1,25 @@
+name: HWRT stable remap slot rebuild
+on:
+  push:
+    branches:
+      - hwrt/remap-stable-slot-rebuild
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/victory-gpu/src/hwrt
+          printf '%s\n' '#[path="remap.rs"] mod remap;' > remap_test.rs
+          rustc --edition=2024 --test -O remap_test.rs -o /tmp/remap-test
+          /tmp/remap-test --nocapture
+          /tmp/remap-test stable_slots_rebuild_bench --ignored --nocapture
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
