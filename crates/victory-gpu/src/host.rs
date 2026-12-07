@@ -6128,6 +6128,13 @@ impl HostList {
         }
     }
 
+    // Native query writes remain individual and in the original order.
+    pub(crate) fn defer_native_query_words(&self,dst:*mut u8,first:u64,count:u32) {
+        let mut deferred=self.deferred();
+        deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,
+            crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
+    }
+
     pub(crate) fn guest_query_mark(&self,id:u64,count:u32,index:u32,begin:bool) {
         let mut state=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner());
         state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
