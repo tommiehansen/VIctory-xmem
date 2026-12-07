@@ -86,6 +86,8 @@ struct WriteWindow {
     generation: u64,
     span: Option<Span>,
     prior_owner:Ownership,
+    mode:u8,
+    prepared:bool,
 }
 
 #[derive(Default)]
@@ -329,7 +331,7 @@ impl Registry {
         }
         // Generation zero is an observed but unqualified open. A later
         // close cannot silently turn it into a valid write window.
-        self.locks.insert(lock,WriteWindow{object,lifetime:0,generation:0,span,prior_owner:Ownership::Legacy});
+        self.locks.insert(lock,WriteWindow{object,lifetime:0,generation:0,span,prior_owner:Ownership::Legacy,mode,prepared:false});
         let Some(span)=span else {self.invalidate_object(object);return;};
         let Some(key)=self.key(object) else {self.invalidate(span);return;};
         let a=self.allocations[&key];
@@ -338,7 +340,7 @@ impl Registry {
         #[cfg(not(windows))]
         let preserve=false;
         let exact=if preserve{self.object_span(object).is_some_and(|own|own.contains(span))}else{a.version.span==span};
-        if !a.eligible || mode!=2 || !exact
+        if !a.eligible || !(mode==2 || (preserve && mode==3)) || !exact
             || a.open_writes!=0 || self.overlapping(span).as_slice()!=[key] {
             self.invalidate(span);
             self.make_legacy(key);
@@ -354,7 +356,7 @@ impl Registry {
         a.version.generation=generation;
         a.version.owner=Ownership::CpuMutable;
         a.open_writes=1;
-        self.locks.insert(lock,WriteWindow{object,lifetime:a.version.lifetime,generation,span:Some(span),prior_owner});
+        self.locks.insert(lock,WriteWindow{object,lifetime:a.version.lifetime,generation,span:Some(span),prior_owner,mode,prepared:false});
     }
 
     pub fn lock_close(&mut self,lock:usize,object:usize,span:Span) {
@@ -374,7 +376,7 @@ impl Registry {
         let key=self.key(window.object);
         let valid=key.is_some_and(|key| {
             let a=self.allocations[&key];
-            mode==2 && window.generation!=0 && window.object==object
+            mode==window.mode && matches!(mode,1|2|3) && window.generation!=0 && window.object==object
                 && window.span==span && a.version.lifetime==window.lifetime
                 && a.version.generation==window.generation && a.eligible && a.open_writes==1
         });
@@ -385,6 +387,10 @@ impl Registry {
             self.invalidate_object(object);
             return;
         }
+        if mode==1{
+            self.allocations.get_mut(&key.expect("validated read lock")).unwrap().open_writes=0;
+            return;
+        }
         let generation=self.next();
         let a=self.allocations.get_mut(&key.expect("validated lock identity")).expect("live allocation");
         a.open_writes=0;
@@ -392,12 +398,45 @@ impl Registry {
         a.version.generation=generation;
     }
 
+    // Modes are pinned in the reference wcheap::Lock ABI: 1 read,
+    // 2 write, 3 read-write. Discard/no-overwrite require their own proof.
+    #[cfg(windows)]
+    pub(crate) fn begin_native_lock(&mut self,lock:usize,object:usize,span:Span,mode:u8,version:Version)->bool{
+        if lock==0 || !matches!(mode,1|2|3) || self.lock_tracking_lost ||
+            self.locks.contains_key(&lock) || self.locks.len()>=65_536 ||
+            !self.piece_readback_allowed(version) || self.version(object)!=Some(version) ||
+            !self.object_span(object).is_some_and(|s|s.contains(span)){return false;}
+        let Some(key)=self.key(object)else{return false;};
+        if self.overlapping(span).as_slice()!=[key] ||
+            !self.pieces.as_ref().is_some_and(|b|b.existing_default(version).is_some()){return false;}
+        if mode==1{
+            self.allocations.get_mut(&key).unwrap().open_writes=1;
+            self.locks.insert(lock,WriteWindow{object,lifetime:version.lifetime,generation:version.generation,
+                span:Some(span),prior_owner:version.owner,mode,prepared:true});
+        }else{
+            self.lock_open_fields(lock,object,Some(span),mode);
+            let Some(w)=self.locks.get_mut(&lock)else{return false;};
+            if w.generation==0{return false;}
+            w.prepared=true;
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn confirm_native_lock(&mut self,lock:usize,object:usize,span:Option<Span>,mode:u8)->bool{
+        let Some(w)=self.locks.get_mut(&lock)else{return false;};
+        if !w.prepared{return false;}
+        assert!(w.object==object && w.span==span && w.mode==mode,"native lock ABI changed after preparation");
+        w.prepared=false;
+        true
+    }
+
     #[cfg(windows)]
     pub(crate) fn piece_unlock_plan(&self,lock:usize,object:usize,span:Option<Span>,mode:u8)->Option<(Version,Span,bool)>{
         let span=span?;
         let w=self.locks.get(&lock)?;
         let a=self.allocations.get(&self.key(object)?)?;
-        if mode!=2 || w.object!=object || w.span!=Some(span) || w.generation==0
+        if !matches!(mode,2|3) || w.mode!=mode || w.object!=object || w.span!=Some(span) || w.generation==0
             || w.lifetime!=a.version.lifetime || w.generation!=a.version.generation
             || a.open_writes!=1 || !a.eligible || !a.version.span.contains(span)
             || a.version.owner!=Ownership::CpuMutable{return None;}
@@ -411,11 +450,12 @@ impl Registry {
     #[cfg(windows)]
     pub(crate) fn close_piece_lock(&mut self,lock:usize,old:Version,span:Span,
         arena:Option<crate::host::send::EventStaging>)->Option<bool>{
-        let object=self.locks.get(&lock)?.object;
-        let (current,range,needs)=self.piece_unlock_plan(lock,object,Some(span),2)?;
+        let w=self.locks.get(&lock)?;
+        let (object,mode)=(w.object,w.mode);
+        let (current,range,needs)=self.piece_unlock_plan(lock,object,Some(span),mode)?;
         if current!=old || range!=span{return None;}
         if needs && arena.is_none(){return Some(false);}
-        self.lock_close_fields(lock,object,Some(span),2);
+        self.lock_close_fields(lock,object,Some(span),mode);
         let next=self.version(object)?;
         if next.owner!=old.owner || next.lifetime!=old.lifetime{return None;}
         if !self.pieces.as_mut()?.queue_fill(old,next,span,arena){return None;}

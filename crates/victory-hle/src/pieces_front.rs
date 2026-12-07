@@ -158,25 +158,19 @@ pub fn lock(original:Four,record:u64,b:u64,c:u64,d:u64)->u64{
                 .unwrap_or_else(||if field!=0{get::<u64>(field as usize)&((1<<40)-1)}else{0})
         }else{field};
         if !victory_gpu::semantic_observer::holds_piece(gpu,1){return original(record,b,c,d);}
-        if !victory_gpu::semantic_observer::piece_cpu_current(gpu,1){
-            // A GPU-owned piece has no CPU-readable snapshot. Exact
-            // exclusive write-only locks can still fill system bytes
-            // and the shared unlock wrapper captures their new contents.
-            if get::<u8>(record as usize+0x3c)!=2{return 0;}
-            let flags=get::<u16>(resource+0x10);
-            if flags&0x2040!=0{return 0;}
-            let Some(bytes)=get::<u32>(resource+8).checked_mul(u32::from(get::<u16>(resource+0xc)&0xfff))else{return 0;};
-            let Some(address)=victory_gpu::semantic_observer::piece_alias_source(resource,bytes as usize)else{return 0;};
-            if address!=gpu{return 0;}
-            let system=get::<u64>(resource+0x18);
-            if system==0 || bytes==0{return 0;}
-            put::<u64>(record as usize,system);
-            put::<u64>(record as usize+8,0);
-            put::<u64>(record as usize+0x10,0);
-            put::<u32>(record as usize+0x18,bytes);
-            return 1;
-        }
-        u64::from(lock_resource(record as usize))
+        let mode=get::<u8>(record as usize+0x3c);
+        let flags=get::<u16>(resource+0x10);
+        if flags&0x2040!=0 || !matches!(mode,1|2|3){return 0;}
+        let Some(bytes)=get::<u32>(resource+8).checked_mul(u32::from(get::<u16>(resource+0xc)&0xfff))else{return 0;};
+        let Some(address)=victory_gpu::semantic_observer::piece_alias_source(resource,bytes as usize)else{return 0;};
+        if address!=gpu || bytes==0{return 0;}
+        let Some(system)=victory_gpu::semantic_observer::prepare_piece_lock(record as usize,resource,gpu,bytes as usize,mode)else{return 0;};
+        assert_eq!(system,get::<u64>(resource+0x18) as usize,"native lock backing");
+        put::<u64>(record as usize,system as u64);
+        put::<u64>(record as usize+8,0);
+        put::<u64>(record as usize+0x10,0);
+        put::<u32>(record as usize+0x18,bytes);
+        1
     }
 }
 

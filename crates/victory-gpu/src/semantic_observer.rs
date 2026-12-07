@@ -197,7 +197,11 @@ unsafe fn lock_fields(lock: usize) -> (usize, Option<Span>, u8) {
 pub unsafe fn locked(lock: usize) {
     if !active() || lock == 0 { return; }
     let (object, span, mode) = unsafe { lock_fields(lock) };
-    with_registry(|r|r.lock_open_fields(lock,object,span,mode));
+    with_registry(|r|{
+        #[cfg(windows)]
+        if r.confirm_native_lock(lock,object,span,mode){return;}
+        r.lock_open_fields(lock,object,span,mode);
+    });
 }
 
 /// # Safety
@@ -350,6 +354,19 @@ pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:u
 /// ordering (Map/lock contract); unsubmitted writers are refused.
 #[cfg(windows)]
 pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
+    unsafe{readback_piece_inner(address,len,None)}
+}
+
+/// Native title lock: reserve the exact access before returning the
+/// pointer, so the shared post-lock observer only confirms the ABI.
+#[cfg(windows)]
+pub unsafe fn prepare_piece_lock(lock:usize,object:usize,address:u64,len:usize,mode:u8)->Option<usize>{
+    if !matches!(mode,1|2|3){return None;}
+    unsafe{readback_piece_inner(address,len,Some((lock,object,mode)))}
+}
+
+#[cfg(windows)]
+unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8)>)->Option<usize>{
     if len==0 || !pieces_open(){return None;}
     let host=crate::host::host()?;
     crate::queue::before_sync();
@@ -359,7 +376,23 @@ pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
         let stamp=view.binding.read_stamp()?;
         Some((view,stamp))
     }).flatten()?;
-    if view.cpu_current{return Some(view.system);}
+    let finish=|r:&mut Registry,current:&crate::semantic_pieces::native::View|{
+        if let Some((lock,object,mode))=lock{
+            let Some(span)=Span::new(current.system,len)else{return false;};
+            r.begin_native_lock(lock,object,span,mode,current.version)
+        }else{true}
+    };
+    if view.cpu_current || lock.is_some_and(|(_,_,mode)|mode==2){
+        let mut ok=false;
+        with_registry(|r|{
+            let Some(current)=r.piece_view(address,len)else{return;};
+            if current.same_view(&view) && current.version==view.version &&
+                r.piece_readback_allowed(current.version) && current.binding.read_stamp()==Some(stamp){
+                ok=finish(r,&current);
+            }
+        });
+        return ok.then_some(view.system);
+    }
     if !view.gpu_owned || view.read_only{return None;}
     let back=host.read_back_buffer(len as u64)?;
     let list=host.new_list().ok()?;
@@ -380,6 +413,7 @@ pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
             if !current.same_view(&view) || current.version!=view.version ||
                 !r.piece_readback_allowed(current.version) ||
                 current.binding.read_stamp()!=Some(stamp){return;}
+            if !finish(r,&current){return;}
             unsafe{std::ptr::copy_nonoverlapping(mapped.cast::<u8>(),view.system as *mut u8,len);}
             copied=true;
         });
@@ -1068,6 +1102,27 @@ fn dr15_gpu_written_piece_warp_exact(){
     assert_eq!(unsafe{readback_piece(address,4096)},Some(base));
     assert_eq!(system,expected);
     assert!(piece_readable(address,1).is_none(),"readback is not CPU ownership");
+    let mut lock=[0u8;0x40];
+    let id=lock.as_mut_ptr() as usize;
+    let alias_address=address+256;
+    let data=unsafe{prepare_piece_lock(id,object,alias_address,512,1)}.expect("read-only native lock");
+    assert_eq!(data,base+256);
+    lock[..8].copy_from_slice(&(data as u64).to_le_bytes());
+    lock[0x18..0x1c].copy_from_slice(&512u32.to_le_bytes());
+    lock[0x30..0x38].copy_from_slice(&(object as u64).to_le_bytes());
+    lock[0x3c]=1;
+    unsafe{locked(id);}
+    let rejected=host.new_list().unwrap();
+    assert!(declare_piece_writer(&rejected,alias_address,512).is_none());
+    unsafe{unlocking(id);}
+    assert!(piece_view(alias_address,512).is_some());
+    lock[0x3c]=3;
+    assert_eq!(unsafe{prepare_piece_lock(id,object,alias_address,512,3)},Some(data));
+    unsafe{locked(id);}
+    system[300..308].fill(0xce);
+    unsafe{unlocking(id);}
+    assert_eq!(unsafe{readback_piece(alias_address,512)},Some(data));
+    assert_eq!(&system[300..308],&[0xce;8]);
     unsafe{buffer_releasing(object);}
     assert!(piece_view(address,1).is_none());
     println!("DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096");
