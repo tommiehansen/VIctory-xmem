@@ -1,7 +1,7 @@
-name: Dev2 DR19 integrated DPP and swizzle qualification
+name: Dev2 DR19 final DPP8 DPP16 and swizzle
 on:
   push:
-    branches: ['dev2/dr19-dpp-quad-integrated-20261207']
+    branches: ['dev2/dr19-dpp-final-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,6 +26,12 @@ jobs:
           test "$(grep -c DR19_DPP_ACO_EXPORT guarded.log)" = 12
           cargo test --locked -p victory-shader --lib dr19_dpp_branch_aco_export -- --ignored --nocapture --test-threads=1 | tee abi.log
           test "$(grep -c DR19_DPP_BRANCH_EXPORT abi.log)" = 6
+          cargo test --locked -p victory-shader --lib dr19_dpp8_quad_exec_baseline -- --ignored --nocapture --test-threads=1 | tee dpp8.log
+          grep 'DR19_DPP8_MODE fix=false mismatches=6' dpp8.log
+          grep 'DR19_DPP8_MODE fix=true mismatches=0' dpp8.log
+          cargo test --locked -p victory-shader --lib dr19_dpp8_aco_export -- --ignored --nocapture --test-threads=1 | tee dpp8-abi.log
+          test "$(grep -c DR19_DPP8_EXPORT dpp8-abi.log)" = 6
+          cmp abi/dpp-quad-4-0.dxil abi/dpp-quad-4-1.dxil
       - uses: actions/download-artifact@v4
         with:
           name: dr19-dpp-quad-dxil
@@ -135,8 +141,8 @@ jobs:
           path: dr16-inputs/ballot
       - name: Compile exact same-run exported physical Wave32 pairs
         run: |
-          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 6
-          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 6
+          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 12
+          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 12
           printf '{"ballot":{"status":"verified"}}' > offline-export/dr16-inputs.json
           bash tools/dr19-dpp-branch-aco.sh
       - uses: actions/upload-artifact@v4
