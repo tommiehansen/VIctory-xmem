@@ -2717,6 +2717,50 @@ mod tests {
         assert_eq!(release(allocator), 0);
     }
 
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="requires WARP and isolated process"]
+    fn dr15_native_cpu_copy_boundary_warp_exact(){
+        use crate::semantic_observer as pieces;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        pieces::hooked();
+        assert!(unsafe{pieces::open_pieces(1<<36,1)});
+        let initial=vec![0x31u8;4096];
+        let address=unsafe{pieces::test_allocate_piece(1,&initial)}.expect("native source");
+        let writer=host.new_list().unwrap();
+        let view=pieces::declare_piece_writer(&writer,address+128,512).unwrap();
+        let (upload,into)=host.upload_buffer(512).unwrap();
+        unsafe{into.write_bytes(0xb7,512);}
+        writer.keep(&upload);
+        unsafe{writer.list.CopyBufferRegion(view.binding.buffer(),view.offset,&upload,0,512);}
+        writer.close();host.execute(&[&writer]);
+        let mut dest=vec![0x42u8;4096];
+        let mut second=vec![0x55u8;4096];
+        let list=Box::into_raw(boxed(0,std::ptr::null(),false)) as This;
+        copy_memory(list,dest.as_mut_ptr() as u64+64,address+128,512,0);
+        assert!(cut_list(list));
+        assert_eq!(unsafe{(*list.cast::<List>()).earlier.len()},1);
+        assert!(unsafe{(*list.cast::<List>()).cpu_boundary});
+        // CPU consumer of the GPU result is prepared only after its
+        // producing part actually completes. No early title execution.
+        let from=dest.as_ptr() as usize+64;
+        let to=second.as_mut_ptr() as usize+128;
+        host_list(list).unwrap().defer(move||unsafe{
+            assert_eq!(std::slice::from_raw_parts(from as *const u8,512),&[0xb7;512]);
+            std::ptr::copy_nonoverlapping(from as *const u8,to as *mut u8,512);
+        });
+        assert_eq!(&dest[64..576],&[0x42;512]);
+        assert_eq!(close(list),S_OK);
+        crate::queue::test_native_submit(&[list]);
+        assert_eq!(&dest[..64],&[0x42;64]);
+        assert_eq!(&dest[64..576],&[0xb7;512]);
+        assert!(dest[576..].iter().all(|&b|b==0x42));
+        assert_eq!(&second[128..640],&[0xb7;512]);
+        assert_eq!(list_release(list),0);
+        println!("DR15_NATIVE_CPU_COPY_BOUNDARY_EXACT bytes=512");
+    }
+
     /// An offset near `u64::MAX` must not overflow and write outside the
     /// query destination buffer.
     #[test]

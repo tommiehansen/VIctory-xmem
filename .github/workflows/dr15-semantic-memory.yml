@@ -91,6 +91,14 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_gpu_written_piece_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-owner.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-piece-owner.log -Pattern 'DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096' -Quiet)) { exit 1 }
+      - name: Native GPU-to-CPU copy boundary exact WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_cpu_copy_boundary_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-cpu-copy-boundary.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-cpu-copy-boundary.log -Pattern 'DR15_NATIVE_CPU_COPY_BOUNDARY_EXACT bytes=512' -Quiet)) { exit 1 }
       - name: Native indirect and unaligned root CBV exact WARP
         shell: pwsh
         env:

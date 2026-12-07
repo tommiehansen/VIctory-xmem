@@ -178,6 +178,19 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
 }
 
+#[cfg(all(test,windows,feature="diagnostics"))]
+pub(crate) fn test_native_submit(lists:&[This]){
+    let null=std::ptr::null();
+    let mut q=null;
+    let desc=QueueDesc{kind:0,priority:0,flags:0,nodes:1};
+    assert_eq!(create(null,&desc,&QUEUE_IIDS[0],&mut q),S_OK);
+    execute(q,lists.len() as u32,lists.as_ptr());
+    before_sync();
+    crate::host::host().unwrap().settle_native_cpu_boundary();
+    let release=crate::object::slot::<extern "system" fn(This)->u32>(q,0x10);
+    assert_eq!(release(q),0);
+}
+
 /// The start of a present plane: frame token, then the plane's resources.
 #[repr(C)]
 pub(crate) struct Plane {
