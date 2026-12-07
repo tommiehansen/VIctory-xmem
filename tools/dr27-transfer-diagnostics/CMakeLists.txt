@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(transfer_probe LANGUAGES CXX)
+add_executable(transfer_probe transfer_probe.cpp)
+target_compile_features(transfer_probe PRIVATE cxx_std_17)
+target_link_libraries(transfer_probe PRIVATE d3d12 dxgi)
