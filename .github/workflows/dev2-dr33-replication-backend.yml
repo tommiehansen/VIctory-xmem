@@ -29,15 +29,18 @@ jobs:
           grep 'DR42_REPL_LOOSE_EXACT words=98304' state.log
           test "$(grep -c 'DR39_REPL_STATE_PAIR ' state.log)" -eq 96
           test "$(grep -c 'DR39_REPL_STATE_GATE ' state.log)" -eq 4
-          VICTORY_REPLICATION_DOUBLING=1 cargo test --locked -p victory-gpu --release --lib dr39_replication_state_exact -- --ignored --nocapture --test-threads=1 | tee doubling.log
-          grep 'DR43_REPL_DOUBLING_EXACT hits=82' doubling.log
-          grep 'DR42_REPL_LOOSE_EXACT words=98304' doubling.log
-          test "$(grep -c 'DR39_REPL_STATE_GATE ' doubling.log)" -eq 4
+          # Rejected DR43 doubling is test-only; do not repeat timing.
+          cargo test --locked -p victory-gpu --release --lib dr44_vector_index_exact -- --nocapture --test-threads=1 | tee vector-index.log
+          grep 'DR44_VECTOR_INDEX_EXACT words=6316032' vector-index.log
+          VICTORY_REPLICATION_VECTOR=1 cargo test --locked -p victory-gpu --release --lib dr39_replication_state_exact -- --ignored --nocapture --test-threads=1 | tee vector.log
+          grep 'DR44_REPL_VECTOR_EXACT hits=82 words=10764288' vector.log
+          grep 'DR42_REPL_LOOSE_EXACT words=98304' vector.log
+          test "$(grep -c 'DR39_REPL_STATE_GATE ' vector.log)" -eq 4
           # A successful executable is not a qualified performance gate.
           test "$(grep -c 'DR33_REPL_GATE .*strict=PASS' replication.log)" -eq 12
           test "$(grep -c 'DR34_GUEST_GATE .*strict=PASS' guest.log)" -eq 3
           test "$(grep -c 'DR39_REPL_STATE_GATE .*strict=PASS' state.log)" -eq 4
-          test "$(grep -c 'DR39_REPL_STATE_GATE .*strict=PASS' doubling.log)" -eq 4
+          test "$(grep -c 'DR39_REPL_STATE_GATE .*strict=PASS' vector.log)" -eq 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -46,7 +49,8 @@ jobs:
             replication.log
             guest.log
             state.log
-            doubling.log
+            vector-index.log
+            vector.log
   linux:
     runs-on: ubuntu-latest
     steps:
