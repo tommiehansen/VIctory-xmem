@@ -1,0 +1,133 @@
+name: PR DR29 combined draw and binding qualification
+on:
+  push:
+    branches: ['pr/dr29-draw-compatibility-20261207']
+permissions:
+  contents: read
+jobs:
+  ia:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib exact_shadow_ia_bindings -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib pr_shadow_ia_indexed_draw_paired -- --ignored --nocapture --test-threads=1 | tee ia.log
+          test "$(grep -c 'PR_SHADOW_IA case=' ia.log)" = 240
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_SHADOW_IA case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('ia.log').read())
+          bad=[]
+          for case in ('warm','mixed','mutation','reset_state','cold','multi_warm','multi_mixed','multi_mutation','multi_reset_state','multi_cold','high_warm','high_mixed','high_mutation','high_reset_state','high_cold'):
+              p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_SHADOW_IA_GATE case={case} pct={pct:.4f}')
+              if pct>0: bad.append((case,pct))
+          assert not bad,bad
+          PY
+  offset:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - name: Actual binding and strict paired time gate
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr17_root_offset_heap_identity -- --nocapture --test-threads=1
+          cargo test --locked -p victory-gpu --release --lib dr17_root_offset_actual_binding -- --nocapture --test-threads=1 2>&1 | tee root-offset.log
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups=defaultdict(list)
+          for line in open("root-offset.log",encoding="utf-8"):
+              m=re.search(r'DR17_ROOT placed=(\S+) case=(\S+) block=\d+ candidate=(true|false) ns=(\d+)',line)
+              if m: groups[(m[1],m[2])].append((m[3]=="true",int(m[4])))
+          assert len(groups)==6
+          failures=[]
+          for kind, samples in groups.items():
+              assert len(samples)==32
+              deltas=[]
+              for i in range(0,32,2):
+                  a,b=samples[i:i+2]
+                  assert a[0]!=b[0]
+                  base,candidate=(b[1],a[1]) if a[0] else (a[1],b[1])
+                  deltas.append(100*(candidate-base)/base)
+              med=statistics.median(deltas)
+              print(f"DR17_ROOT_GATE {kind} paired_median_pct={med:+.4f}")
+              if med>0: failures.append(kind)
+          assert not failures,failures
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: root-offset
+          path: root-offset.log
+  publication:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_root_uav_slot_proof -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib pr_root_table_empty_proof -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib pr_root_table_publication_paired -- --ignored --nocapture --test-threads=1 | tee root.log
+          test "$(grep -c 'PR_ROOT_TABLE case=' root.log)" = 80
+          cargo test --locked --release -p victory-gpu --lib pr_root_graphics_mesh_paired -- --nocapture --test-threads=1 2>&1 | tee graphics.log
+          test "$(grep -c 'PR_ROOT_GRAPHICS kind=' graphics.log)" = 160
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_ROOT_GRAPHICS kind=(\w+) case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('graphics.log').read())
+          bad=[]
+          for kind in ('graphics','mesh'):
+              for case in ('warm','mixed','mutation','epoch','null'):
+                  p=[(int(b),int(c)) for k,v,_,b,c in rows if (k,v)==(kind,case)]
+                  assert len(p)==16
+                  pct=statistics.median(100*(c-b)/b for b,c in p)
+                  print(f'PR_ROOT_GRAPHICS_GATE kind={kind} case={case} pct={pct:.4f}')
+                  if pct>0: bad.append((kind,case,pct))
+          assert not bad,bad
+          PY
+          cargo test --locked --release -p victory-gpu --lib pr_root_uav_publication_paired -- --ignored --nocapture --test-threads=1 | tee uav.log
+          test "$(grep -c 'PR_ROOT_UAV case=' uav.log)" = 96
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_ROOT_UAV case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('uav.log').read())
+          bad=[]
+          for case in ('warm','mixed','mutation','epoch','null','write_upgrade'):
+              p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_ROOT_UAV_GATE case={case} pct={pct:.4f}')
+              if pct>0: bad.append((case,pct))
+          assert not bad,bad
+          PY
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_ROOT_TABLE case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('root.log').read())
+          bad=[]
+          for case in ('warm','mixed','mutation','epoch','null'):
+              p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_ROOT_TABLE_GATE case={case} pct={pct:.4f}')
+              if pct>0: bad.append((case,pct))
+          assert not bad,bad
+          PY
