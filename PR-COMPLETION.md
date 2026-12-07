@@ -40,7 +40,7 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 
 ## Maintenance
 - Discussion audit all 109 open author PRs 2026-12-07: latest external comments checked against subsequent author replies. All Lead-flagged reports answered. #747 reply7482169674; #452 crosspost7454625490 answered7482808910 linking #658 owner reply7468359118. #756 HWRT owner reconciled/mergeable. #402 parked conflict (prior +1.44/+0.85%, #545 slice merged). Full dependency/source/draft qualification incomplete.
-- External maintenance completed; detailed evidence in prior register. #574 Dev-owned, #313 closed development, HWRT/DR XV exclusive. No extra tester requests, upstream merges, force pushes or unsupported FPS claims.
+- External handoff via global policy: PR owns #721/#760/#755/#762 and replies. #574 Dev-owned, #313 closed; HWRT/DR XV exclusive. No extra tester requests, merges, force pushes or FPS claims.
 
 - #758 Ready/mergeable; exact pins and CI47815973792 archived.
 
