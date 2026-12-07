@@ -14,7 +14,7 @@ HWRT owner verified mergeable #756,#714,#713,#691,#634,#633,#602,#595,#452,#429.
 |720|a39cc83fb019db3bb2cd88bcbb6fd1c8c2702600|47947175125|prior CI47944580720 exact 8 arms, paired test absent from public pin; restored original separate fixture and adapted test-only settle API; pending|
 |729|b18b12b24653dfa41eb740826a94a39291f5922a|47943620851|exact passed, reject 5/7 timing, count1/32 mode1 +0.373428/+0.476556%|
 |751|bf5e4703dbc48f756717ce8a835b6cd8217e502c|47945138710|exact PASS, 5/6 timing REJECT compute +0.9151%; fixture metadata corrected|
-|732|bd8f67a7|47944466589/47944466866|eight regular timing gates PASS; nonzero fallback +0.351307% REJECT; missing original separate sample fixture restored on 2507eede CI47945910916 pending|
+|732|bd8f67a7|47944466589/47944466866|eight regular timing gates PASS; nonzero fallback +0.351307% REJECT; missing original separate sample fixture restored on 2507eede CI47945910916 PASS 16/16 exact sampled-output arms; timing regression remains, no promotion|
 |580|de8eeb5ef7083d6d7dad57755ef435456f927f51|47944755476|published clean; debug/release exact,512→1 native queries,paired -99.370083%|
 |381|7904ba37c1296a2a02efa66ff42947bdfda05df1|47944771884|published/clean as above|
 |645|8f757814dd7c28bf3f1f8ce202d6493a74006544|47944792218|published/clean;96 exact dwords,negative control fails as expected,paired isolated guard cost +5.061ns/call (correctness fix)|
