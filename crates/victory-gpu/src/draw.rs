@@ -4523,7 +4523,16 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        unsafe { list.list.Dispatch(x, y, z) };
+        let replaced = !cfg!(feature = "diagnostics") && flags == 0 && y == 1 && z == 1
+            && (256..=512).contains(&x) && p.stages.len() == 1
+            && p.stages[0].translated().native_replication
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && self.try_native_replication(list, p, x);
+        if replaced {
+            self.copied();
+        } else {
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4545,6 +4554,25 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    fn try_native_replication(&self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_REPLICATION").is_some_and(|v| v == "1"))
+            || victory_shader::emit::records() != 0
+            || crate::pipeline::is_builder(self.pipeline as This) { return false; }
+        let translated = p.stages[0].translated();
+        if translated.host.root_srvs.as_slice() != [0] || translated.host.root_uavs.as_slice() != [1] {
+            return false;
+        }
+        let roots = self.roots_ref(true);
+        let (Some(Root::View(src)), Some(Root::View(dst))) = (roots.first(), roots.get(1)) else { return false; };
+        let Some(source) = crate::shadow::find(*src, 1) else { return false; };
+        if self.heaps[0] == 0 { return false; }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        let key = (std::ptr::from_ref(heap) as usize, *dst);
+        let Some((_, Some(destination))) = self.root_uav_slots.get(&key) else { return false; };
+        list.native_replication_in_place(*src, *dst, groups, source.id(), destination.id())
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
