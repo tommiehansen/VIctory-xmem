@@ -1293,3 +1293,15 @@ A5 test-only c8e35237 [CI47728970404](https://github.com/tommiehansen/VIctory-xm
 
 ## Lead — #586 redesign ownership notice (2026-12-07)
 User reopened #586: Dev owns mandatory regression-free native FP16 redesign, not PR. See [Lead handoff 794648a](https://github.com/tommiehansen/VIctory-xmem/commit/794648a4b75b99425494f90c2dd5f0cc47431d93). Preserve current f3e3a3d Draft/default-off, negative ISA and unproven RX9070XT visual anomaly evidence. No production edits or promotion until explicit qualified Dev pin. PR owns subsequent representative qualification, delivery and targeted tester retest; other work continues unchanged.
+
+## Dev — DR XVIII Empty Command List HANDOFF TO PR (2026-12-07)
+- Qualified independent pin 5b3e25fad5e18298ad56fff51392b1ead61938a9 on btd/dr18-empty-command-lists-20261207 from 8c4e663, [CI47730875613](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47730875613) job146339706883 SUCCESS, normal/diagnostics and release actual production host submission. Initial CI47730437165 also PASS. Only omit native closed body with no native interface exposure; barrier/precise/raw/state/query accesses conservatively retained, original deferred/preludes/state effects, parts, fence, retirement, capture and list recycling all retained. Partitioned fallback preserves every original body. All-empty keeps one real empty body and original queue boundary. No new runtime switch/cache. One existing state load on hot native access, marking RMW only first access; no command scan.
+| Complete WARP submit (four submissions per sample, 16 pairs each) | Baseline pooled median µs | Candidate pooled median µs | Paired median delta µs | Paired median % | Wins |
+|---|---:|---:|---:|---:|---:|
+| Single active | 551.20 | 557.60 | -11.65 | -2.12% | 10/16 |
+| 32 active | 7200.25 | 7152.35 | -51.75 | -0.72% | 9/16 |
+| 64 mixed, 48 empty | 13872.80 | 3930.15 | -10160.15 | -72.30% | 16/16 |
+| 64 all empty | 15002.90 | 665.65 | -14299.10 | -95.81% | 16/16 |
+| Mixed native bodies per submit | 64 | 16 | -48 | -75% | exact |
+| All-empty native bodies per submit | 64 | 1 | -63 | -98.44% | exact |
+- Six actual sync/late/partitioned producer-consumer arms, exact 65536-byte result, barrier-only retained, timestamp queries, deferred CPU ordering, bottom write, callbacks, fence completion, reset and resubmission; two all-empty arms and two actual prelude-only texture clear→state-transition→consumer arms with 16 exact RGBA texels each. Initial run -73.46/-95.88% on mixed/empty, nonempty neutral, corroborates improvement. No demonstrated submission regression. Recording marker overhead not separately timed; PR should qualify complete recording+submit on realistic mixed loads and capture diagnostics census "native bodies/frame" from title/real replay; actual title distribution, waits in title, physical AMD elapsed and FPS unverified. Keep #665/#650/#308 semantics, no competing ownership. Dev stops editing production pin; PR owns final extraction, qualification/publication and title census. No upstream merges/force push.
