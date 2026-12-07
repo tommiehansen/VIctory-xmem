@@ -755,7 +755,15 @@ fn dr15_submission_replay_exact() {
         }
         // Full host submission path, including real legacy refresh planning,
         // CardPlan/event preparation, queue execution and consumer fence.
+        let clock_watch_before=super::DR15_CLOCK_WATCH_STARTS.load(Ordering::Relaxed);
         host.execute(&[&list]);
+        let clock_watch_after=super::DR15_CLOCK_WATCH_STARTS.load(Ordering::Relaxed);
+        if semantic {
+            assert_eq!(clock_watch_after,clock_watch_before,
+                "native synchronous submissions must not start a dedicated clock waiter");
+        }else{
+            assert_eq!(clock_watch_after,1,"legacy path must retain its clock waiter");
+        }
         let wall_ns=begin.elapsed().as_nanos() as u64;
         if timed {
             let (upload,consumer,gap,wait)=super::stamps::replay_end(stamp_start);

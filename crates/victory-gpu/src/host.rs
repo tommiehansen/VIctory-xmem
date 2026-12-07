@@ -4168,9 +4168,7 @@ impl Host {
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> Option<&'static CardClock> {
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
-        static WATCH: std::sync::Once = std::sync::Once::new();
-        let clock = CLOCK
-            .get_or_init(|| {
+        CLOCK.get_or_init(|| {
                 // SAFETY: a plain fence on our device.
                 let fence = unsafe {
                     self.device
@@ -4183,13 +4181,20 @@ impl Host {
                     sent: std::sync::Condvar::new(),
                 })
             })
-            .as_ref()?;
+            .as_ref()
+    }
+
+    // Only the legacy/asynchronous clock needs its own waiter. Native
+    // synchronous consumers publish completion on their existing thread.
+    fn start_card_clock_watch(clock: &'static CardClock) {
+        static WATCH: std::sync::Once = std::sync::Once::new();
         WATCH.call_once(|| {
+            #[cfg(test)]
+            DR15_CLOCK_WATCH_STARTS.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
                 tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
             }
         });
-        Some(clock)
     }
 
     /// Lists of ours just went to the queue: the clock's signal goes
@@ -4199,6 +4204,9 @@ impl Host {
         let Some(clock) = self.card_clock() else {
             return;
         };
+        if consumer_fence.is_none() {
+            Self::start_card_clock_watch(clock);
+        }
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
         if let Some(value)=consumer_fence {
@@ -7269,6 +7277,8 @@ static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::A
 static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_CLOCK_WATCH_STARTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static DR15_MIXED_COPY_BATCHES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
