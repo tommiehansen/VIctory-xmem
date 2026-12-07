@@ -2060,7 +2060,12 @@ impl State {
                     if let RootType::Other(root_kind) = u.root
                         && let Some(minimum) = native_raw_minimum(root_kind)
                     {
-                        prepared.require_minimum(minimum);
+                        if prepared.require_minimum(minimum)
+                            && let Some(index) = crate::records::native_raw_null_index(&prepared)
+                        {
+                            bindings.push((u.slot,u.dword,index));
+                            continue;
+                        }
                     }
                     pending.push(prepared);
                     positions.push((u.slot, u.dword));
@@ -6805,10 +6810,12 @@ void main() {{
                 let p=&pipelines[usize::from(candidate)][kind];
                 let begin=std::time::Instant::now();
                 let mut record=prepared[idx].clone();
+                let mut selected=None;
                 if let RootType::Other(kind)=p.stages[0].translated().host.user_data[0].root
                     && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
-                { record.require_minimum(minimum); }
-                let selected=list.prepare_native_raw(std::slice::from_ref(&record)).unwrap();
+                    && record.require_minimum(minimum)
+                { selected=crate::records::native_raw_null_index(&record); }
+                let selected=selected.or_else(|| list.prepare_native_raw(std::slice::from_ref(&record))).unwrap();
                 assert!(state.bind_native(&list,p,true,&[(2,0,selected)]));
                 let ns=begin.elapsed().as_nanos();
                 if i==0 {cold=ns;} else {elapsed+=ns;}
