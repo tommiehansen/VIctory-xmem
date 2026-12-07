@@ -1,7 +1,7 @@
-name: Dev2 DR30 semantic recognition guard
+name: Dev2 DR31 canonical semantic recognition
 on:
   push:
-    branches: ['dev2/dr30-semantic-guard-20261207']
+    branches: ['dev2/dr31-semantic-canonical-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,9 +18,20 @@ jobs:
         run: |
           cd validation/dr29-native-semantic
           glslangValidator -V kernel.comp -o kernel.spv
-          glslangValidator -V kernel.comp -o guest.spv
+          sed -e 's/\<Source\>/InputData/g' -e 's/\<Target\>/OutputData/g' -e 's/\<src\>/input_words/g' -e 's/\<dst\>/output_words/g' kernel.comp > guest.comp
+          sed 's/output_words\[8+i\]=v;/output_words[8+i]=v^1u;/' guest.comp > changed.comp
+          glslangValidator -V -g guest.comp -o guest.spv
+          glslangValidator -V changed.comp -o changed.spv
           spirv-val kernel.spv
           spirv-val guest.spv
+          spirv-val changed.spv
+          for f in kernel guest changed; do
+            spirv-opt --strip-debug --compact-ids "$f.spv" -o "$f.canonical"
+            spirv-val "$f.canonical"
+          done
+          cmp kernel.canonical guest.canonical
+          if cmp -s kernel.canonical changed.canonical; then exit 1; fi
+          if cmp -s kernel.spv guest.spv; then exit 1; fi
           spirv-dis kernel.spv > kernel.spvasm
           g++ -std=c++17 -O2 oracle.cpp -lvulkan -o oracle
       - name: Actual software Vulkan execution (not physical AMD)
@@ -30,13 +41,15 @@ jobs:
           cd validation/dr29-native-semantic
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
           test -n "$VK_DRIVER_FILES"
-          ./oracle kernel.spv guest.spv | tee oracle.log
-          test "$(grep -c '^DR30_GUARD_EXACT ' oracle.log)" -eq 72
-          grep '^DR30_GUARD_RESULT cases=72 activated=2 fallback=70 exact_word_checks=296136' oracle.log
+          ./oracle kernel.canonical guest.canonical guest.spv 0 | tee oracle.log
+          ./oracle kernel.canonical changed.canonical changed.spv 1 | tee -a oracle.log
+          test "$(grep -c '^DR31_CANON_EXACT ' oracle.log)" -eq 36
+          grep '^DR31_CANON_RESULT changed=0 cases=18 activated=6 fallback=12' oracle.log
+          grep '^DR31_CANON_RESULT changed=1 cases=18 activated=0 fallback=18' oracle.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dr30-semantic-guard
+          name: dr31-semantic-canonical
           path: |
             validation/dr29-native-semantic/oracle.log
             validation/dr29-native-semantic/kernel.spvasm
