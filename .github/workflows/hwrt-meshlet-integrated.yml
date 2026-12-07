@@ -2,7 +2,7 @@ name: HWRT qualified components integration audit
 on:
   push:
     branches:
-      - hwrt/stack-final-cache-admission-audit
+      - hwrt/issue-658-compact-upload-owner
 jobs:
   integration:
     runs-on: windows-latest
@@ -17,6 +17,7 @@ jobs:
           cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
           cargo test --locked -p victory-gpu --lib builder_lean -- --nocapture
           cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib compact_upload_charge_matches_aligned_width -- --nocapture
           cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt_meshlet_ -- --ignored --test-threads=1 --nocapture
           cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture
           # wave_graph_production_exact requires physical AMD; covered separately on hardware
