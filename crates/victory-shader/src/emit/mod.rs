@@ -2934,9 +2934,17 @@ mod tests {
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let host = Host::new(true).expect("WARP required");
         let pixel = super::barycentric_tests::pruning_pixel().unwrap();
+        let out = std::env::var_os("VICTORY_PRUNING_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("prune-pixel.dxil"), &pixel.dxil).unwrap();
+        }
         let mut results = Vec::new();
         for prune in [false, true] {
             let ms = mesh_export_pruning_fixture(prune, &pixel.dxil).unwrap();
+            if let Some(dir) = &out {
+                std::fs::write(dir.join(format!("prune-{}.dxil", u32::from(prune))), &ms.dxil).unwrap();
+            }
             let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
             let pso = host.mesh_pipeline_with(&root, &ms.dxil, &pixel.dxil).unwrap();
             let texels = host.draw(&root, &pso, &Draw {

@@ -16,4 +16,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
-      - run: cargo test --locked -p victory-shader --lib mesh_pixel_export_pruning -- --nocapture --test-threads=1
+      - name: Exact render and matched export
+        env:
+          VICTORY_PRUNING_EXPORT: pruning
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib mesh_pixel_export_pruning -- --nocapture --test-threads=1 | tee pruning.log
+          grep -q 'DR16_MESH_EXPORT_RENDER_EXACT pixels=256' pruning.log
+          test "$(find pruning -name '*.dxil' | wc -l)" = 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-pruning-dxil
+          path: |
+            pruning
+            pruning.log
