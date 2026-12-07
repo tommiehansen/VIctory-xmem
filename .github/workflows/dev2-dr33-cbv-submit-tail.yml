@@ -1,0 +1,26 @@
+name: Dev2 DR33 CBV submission tails
+on:
+  push:
+    branches: ['dev2/dr33-cbv-submit-tail-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --release --lib dr33_cbv_submit_tail -- --ignored --nocapture --test-threads=1 | tee cbv.log
+          grep 'DR33_CBV_SUBMIT_EXACT' cbv.log
+          test "$(grep -c '^DR33_CBV_PAIR ' cbv.log)" -eq 256
+          test "$(grep -c '^DR33_CBV_TAIL ' cbv.log)" -eq 32
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr33-cbv-submit-tail
+          path: cbv.log
