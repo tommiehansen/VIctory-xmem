@@ -14,16 +14,16 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev native occlusion activation audit after Depth Twin/PSO; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR XLII (10% Stencil delivered / 30% Depth / 15% PSO / 40% Occlusion / 5% #709)
-Latest directive: delivery and engine integration, strict gates; [DR XLII checkpoint](DR-XLII-DEV-CHECKPOINT.md).
+## Dev — DR XLIII (30% Depth / 20% PSO / 30% Occlusion / 15% Query / 5% #709)
+Latest directive: production delivery; [DR XLIII checkpoint](DR-XLIII-DEV-CHECKPOINT.md).
 - PR-owned Sample Mask cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS; full handoff archived, preserve coverage/fallback, no #709/#747 visual closure.
 - PR-owned Barrier Lifetime `7523e86aeaffeb7d1d1feaa7a9fda90e300efe9f` CI47822047411 four exact, global -0.714761%, UAV -1.361752%, alias -0.718230%. Handoff archived; integrate #755/Sync Fence.
 - PR-owned Sync Fence Retirement 5a67f69066d8cd2fe52c876c6868e2a2b697a7a6 CI47820916103 SUCCESS 3 exact, empty -0.036504%, clear -4.636794% (16 pairs). Exact completion before retirement; MAX excluded. Full handoff archived; integrate #755. No title crash causality.
 - PR-owned Queued Fence 158314f6d714bf236754f72ec238a7e78018756c CI47826032000 SUCCESS 6 exact, five timing gates passed; full handoff archived, coordinate #755/Lane.
 - PR-owned Lane Direct Head 5a1ee11040bc6d8a377418ff389df459911099f2 CI47823562336 SUCCESS; full handoff archived, coordinate Queued Fence.
-- Depth CI47865481962 full 16/16 exact incl ownership, independent 12/16 FAIL. Minimal independent copy elimination c8d426e96c41d9087efee83390a04ae3a319f441 pushed; no binding owner. Stencil Layout PR-owned cd64a6e57db568a302d261de7b62e89ba6946333 CI47865774610 SUCCESS 3/3 exact, [handoff](DR-XLII-STENCIL-LAYOUT-HANDOFF.md).
-- PSO dependent CI47863311937 14/14 exact peak -15.565962%; independent CI47867208899 12/14 exact FAIL depth-write +1.746614%, stencil-write split +1.272146%. New standalone coherent snapshot 37073b1134031304357ae7dbb0ca0d8c82f12210 CI47869804585 pending.
-- Native Occlusion CI47867613986 6 fallback FAIL, 336 exact + 16384 boundary, peak -95.615297%, admission -92.915424%. A/A variability, no waiver. Actual guest ResolveQueryData independent batching be921b0841e1af5d02d65170c1c2bcd1133295ba CI47869146743 pending, exact conservative values/ordering. No proven consumer for real visibility; no engine culling claim. TheCruZ 1d214e2c inspiration.
+- Depth CI47869505659 full 15/16, independent 13/16 FAIL, exact. Single lookup e9c689a8409e3718d7bbcf409f60e012ca324a5f CI47872551971 pending. #774 Stencil PR-owned/delivered; do not edit.
+- PSO dependent 14/14; CI47869804585 12/14 FAIL. Sole standalone f40b6c580309029be38f478014f93d5b1389c50a CI47871739987 pending; [PR coordination](DR-XLIII-PSO-COORDINATION.md).
+- Occlusion 6 fallback FAIL, peak -95.615297%, admission -92.915424%. Prepared route fa18536c CI47872186840 pending; no proven guest consumer. ResolveQueryData thin fixture corrected d58bd2c4 CI47871205331 and 8e5e08bd CI47871216213; standalone preferred. Full evidence in XLIII.
 - PR-owned #751 CI47809801379, #754 CI47811977559, #755 CI47815673084, #743/#744/#747; details archived. Coordinate host.rs overlap and actual owned-fence fixtures. No FPS inference.
 - Parked: Segmented Cache 674f5c17 CI47813535698, Sharded Interning CI47809710638/47811439846, Borrowed PSO CI47809205446 (regressions archived). #586 Draft/off needs representative corpus. Reopen only materially different mechanism.
 
