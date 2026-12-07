@@ -17,8 +17,8 @@ jobs:
           set -euo pipefail
           cargo test --locked -p victory-gpu --release --lib dr33_replication_backend_exact -- --ignored --nocapture --test-threads=1 | tee replication.log
           grep 'DR33_REPL_EXACT' replication.log
-          test "$(grep -c '^DR33_REPL_PAIR ' replication.log)" -eq 144
-          test "$(grep -c '^DR33_REPL_GATE ' replication.log)" -eq 12
+          test "$(grep -c 'DR33_REPL_PAIR ' replication.log)" -eq 144
+          test "$(grep -c 'DR33_REPL_GATE ' replication.log)" -eq 12
       - uses: actions/upload-artifact@v4
         if: always()
         with:
