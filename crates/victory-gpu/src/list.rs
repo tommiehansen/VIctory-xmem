@@ -749,10 +749,39 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+// Hold every resolved backing until ownership has been transferred to
+// the list. The common single-resource and two-endpoint cases allocate
+// nothing. Do not lock Deferred once per barrier in a batch.
+#[cfg(windows)]
+#[derive(Default)]
+struct BarrierOwners {
+    first:Option<std::sync::Arc<crate::resource::HostTexture>>,
+    second:Option<std::sync::Arc<crate::resource::HostTexture>>,
+    rest:Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+#[cfg(windows)]
+impl BarrierOwners {
+    fn push(&mut self,copy:std::sync::Arc<crate::resource::HostTexture>) {
+        for slot in [&mut self.first,&mut self.second] {
+            match slot {
+                Some(held) if std::sync::Arc::ptr_eq(held,&copy)=>return,
+                None=>{*slot=Some(copy);return;}
+                _=>{}
+            }
+        }
+        // Large batches are deduplicated by the list's map, not a
+        // quadratic scan of the temporary array.
+        self.rest.push(copy);
+    }
+    fn finish(self,list:&crate::host::HostList) {
+        list.keep_barrier_copies(self.first.into_iter().chain(self.second).chain(self.rest));
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn host_barrier(list: &crate::host::HostList, b: &Barrier, owners:&mut BarrierOwners) -> Option<Barrier> {
     use windows::core::Interface;
     #[cfg(test)]
     if DR20_BARRIER_LEGACY.get() && matches!(b.kind,1|2) {
@@ -786,7 +815,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             } else {None};
             let first_raw=first.as_ref().map_or(b.first,|h|h.texture.as_raw().cast_const().cast());
             let second_raw=second.as_ref().map_or(b.second,|h|h.texture.as_raw() as u64);
-            list.keep_barrier_copies(first,second);
+            for copy in first.into_iter().chain(second) {owners.push(copy);}
             Some(Barrier{first:first_raw,second:second_raw,..*b})
         }
         _ => None,
@@ -869,8 +898,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
         };
         let mut buf_uav = false;
+        let mut owners=BarrierOwners::default();
         for b in barriers {
-            if let Some(hb) = host_barrier(list, b) {
+            if let Some(hb) = host_barrier(list, b,&mut owners) {
                 push(hb);
             }
             if !buf_uav
@@ -881,6 +911,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 buf_uav = true;
             }
         }
+        owners.finish(list);
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if buf_uav {
@@ -2739,8 +2770,7 @@ mod dr20_barrier_lifetime {
     #[test]
     fn dr20_alias_and_twin_owners_survive_unsubmitted_recording() {
         let host=crate::host::host().expect("WARP host");
-        let a=crate::resource::dr20_test_uav_texture();
-        let b=crate::resource::dr20_test_uav_texture();
+        let ([a,b],_heap)=crate::resource::dr20_test_alias_pair();
         // D32_FLOAT with depth and unordered-access flags: actual colour twin.
         let depth=crate::resource::dr20_test_barrier_texture(40,6);
         let owners=[
@@ -2776,12 +2806,12 @@ mod dr20_barrier_lifetime {
     fn dr20_barrier_full_record_submit_elapsed() {
         let host=crate::host::host().expect("WARP host");
         let a=crate::resource::dr20_test_uav_texture();
-        let b=crate::resource::dr20_test_uav_texture();
+        let ([alias_a,alias_b],_heap)=crate::resource::dr20_test_alias_pair();
         let mut failures=Vec::new();
         for (kind,barrier_value) in [
             ("global",UAV_BARRIER),
             ("uav",Barrier{kind:2,flags:0,first:a,second:0,last:0}),
-            ("alias",Barrier{kind:1,flags:0,first:a,second:b as u64,last:0})
+            ("alias",Barrier{kind:1,flags:0,first:alias_a,second:alias_b as u64,last:0})
         ] {
             let measure=|legacy| {
                 DR20_BARRIER_LEGACY.set(legacy);
@@ -2789,7 +2819,14 @@ mod dr20_barrier_lifetime {
                 for _ in 0..16 {
                     let mut list=boxed(0,std::ptr::null(),false);
                     let this:This=std::ptr::from_mut(&mut *list).cast();
-                    let barriers=[barrier_value;32];
+                    let mut barriers=[barrier_value;32];
+                    if kind=="alias" {
+                        // Alternate overlapping resources, not repeated
+                        // invalid activation of one endpoint.
+                        for i in (1..32).step_by(2) {
+                            barriers[i]=Barrier{kind:1,flags:0,first:alias_b,second:alias_a as u64,last:0};
+                        }
+                    }
                     assert_eq!(barrier(this,32,barriers.as_ptr()),0);
                     close(this);
                     host.execute(&[host_list(this).unwrap()]);
@@ -2812,7 +2849,7 @@ mod dr20_barrier_lifetime {
             println!("DR20_BARRIER_GATE kind={kind} paired_pct={median:+.6}");
             if median>0.0 {failures.push((kind,median));}
         }
-        for r in [a,b] {assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r),0);}
+        for r in [a,alias_a,alias_b] {assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r),0);}
         assert!(failures.is_empty(),"positive medians: {failures:?}");
     }
 

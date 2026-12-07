@@ -6436,11 +6436,10 @@ impl HostList {
         }
     }
 
-    pub(crate) fn keep_barrier_copies(&self,first:Option<std::sync::Arc<crate::resource::HostTexture>>,
-        second:Option<std::sync::Arc<crate::resource::HostTexture>>) {
-        if first.is_none() && second.is_none() {return;}
+    pub(crate) fn keep_barrier_copies(&self,mut copies:impl Iterator<Item=std::sync::Arc<crate::resource::HostTexture>>) {
+        let Some(first)=copies.next() else {return;};
         let mut deferred=self.deferred();
-        for copy in first.into_iter().chain(second) {
+        for copy in std::iter::once(first).chain(copies) {
             let key=std::sync::Arc::as_ptr(&copy) as usize;
             deferred.barrier_copies.entry(key).or_insert(copy);
         }
