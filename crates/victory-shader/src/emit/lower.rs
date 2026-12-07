@@ -15359,17 +15359,8 @@ impl<'a> Lower<'a> {
     /// No new registry or per-lane runtime test; unknown definitions prove nothing.
     fn packed_known_bits(&self, inst: &Inst, op: &Operand, depth: u8) -> (u32, u32) {
         if depth == 0 { return (0, 0); }
-        match *op {
-            Operand::Literal(x) => return (x, !x),
-            Operand::Const(c @ 128..=192) => {
-                let x = u32::from(c) - 128;
-                return (x, !x);
-            }
-            Operand::Const(c @ 193..=208) => {
-                let x = (-(i32::from(c) - 192)) as u32;
-                return (x, !x);
-            }
-            _ => {}
+        if let Some(x) = packed_integer_literal(op) {
+            return (x, !x);
         }
         let Operand::Vector { reg, .. } = *op else { return (0, 0); };
         let Some(value) = inst.read(Reg::V(reg)) else { return (0, 0); };
@@ -15393,10 +15384,19 @@ impl<'a> Lower<'a> {
             return (0, 0);
         }
         let Some(a) = v.src.first() else { return (0, 0); };
-        let (ao, az) = self.packed_known_bits(producer, a, depth - 1);
-        if producer.name() == "v_mov_b32" { return (ao, az); }
+        if producer.name() == "v_mov_b32" {
+            return self.packed_known_bits(producer, a, depth - 1);
+        }
         let Some(b) = v.src.get(1) else { return (0, 0); };
-        let (bo, bz) = self.packed_known_bits(producer, b, depth - 1);
+        // One literal mask per step: bounded linear definition walk, never
+        // recursively traverse an arbitrary binary producer graph.
+        let ((ao, az), (bo, bz)) = if let Some(x) = packed_integer_literal(a) {
+            ((x, !x), self.packed_known_bits(producer, b, depth - 1))
+        } else if let Some(x) = packed_integer_literal(b) {
+            (self.packed_known_bits(producer, a, depth - 1), (x, !x))
+        } else {
+            return (0, 0);
+        };
         match producer.name() {
             "v_and_b32" => (ao & bo, az | bz),
             "v_or_b32" => (ao | bo, az & bz),
@@ -22128,4 +22128,13 @@ fn static_packed_fp16_exponent_oracle() {
     }
     assert_eq!(admitted + rejected, 60 * 65536);
     println!("STATIC_FP16_ORACLE admitted={admitted} rejected={rejected}");
+}
+
+fn packed_integer_literal(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Literal(x) => Some(x),
+        Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+        Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+        _ => None,
+    }
 }
