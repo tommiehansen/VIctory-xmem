@@ -87,16 +87,31 @@ pub(super) fn invalidate<K, V, S>(
     mut removed: impl FnMut(u64, &V, Span),
 ) -> usize {
     let before = map.len();
-    map.retain(|key, value| {
-        let va = address(key);
-        if let Some(span) = spans.containing(va) {
-            removed(va, value, span);
-            false
-        } else {
-            true
+    // Select the overwhelmingly common single-range case once, rather
+    // than dispatching through Spans for each surviving key.
+    match spans {
+        &Spans::One((lo,hi)) => {
+            if lo>=hi { return 0; }
+            map.retain(|key,value| {
+                let va=address(key);
+                if lo<=va && va<hi {
+                    removed(va,value,(lo,hi));
+                    false
+                } else { true }
+            });
         }
-    });
-    before - map.len()
+        Spans::Joined(ranges) if ranges.is_empty() => return 0,
+        Spans::Joined(_) => {
+            map.retain(|key,value| {
+                let va=address(key);
+                if let Some(span)=spans.containing(va) {
+                    removed(va,value,span);
+                    false
+                } else { true }
+            });
+        }
+    }
+    before-map.len()
 }
 
 /// The ordered index sorts by address first, then any additional key fields.
@@ -841,6 +856,45 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_span_specialization_exact_and_paired() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario,spans) in [("empty",Spans::One((7,7))),("miss",Spans::One((1<<40,(1<<40)+1))),
+            ("sparse",Spans::One((4096,4352))),("dense",Spans::One((0,1<<20))),
+            ("joined",Spans::joined(vec![(0,256),(4096,8192)]))] {
+            let source:HashMap<u64,u64>=(0..8192u64).map(|i|(i*256,i)).collect();
+            let original=|map:&mut HashMap<u64,u64>,spans:&Spans,removed:&mut u64|{
+                let before=map.len();
+                map.retain(|key,value|{
+                    if let Some(span)=spans.containing(*key) {
+                        *removed=removed.wrapping_add(*value^span.0^span.1);
+                        false
+                    } else {true}
+                });
+                before-map.len()
+            };
+            let (mut a,mut b)=(source.clone(),source.clone());
+            let (mut da,mut db)=(0u64,0u64);
+            assert_eq!(original(&mut a,&spans,&mut da),invalidate(&mut b,&spans,|k|*k,|_,v,span|db=db.wrapping_add(*v^span.0^span.1)));
+            assert_eq!(a,b);assert_eq!(da,db);
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let mut maps:Vec<_>=(0..32).map(|_|source.clone()).collect();
+                    let mut digest=0u64;
+                    let start=Instant::now();
+                    for map in &mut maps {
+                        let map=black_box(map);
+                        let spans=black_box(&spans);
+                        if new {black_box(invalidate(map,spans,|k|*k,|_,v,span|digest=digest.wrapping_add(*v^span.0^span.1)));}
+                        else {black_box(original(map,spans,&mut digest));}
+                    }
+                    println!("freed_single_span,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                    black_box((maps,digest));
+                }
+            }
+        }
+    }
 
     #[test]
     fn hot_index_paths_match_flat_after_churn_and_eviction() {
