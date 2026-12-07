@@ -1393,7 +1393,7 @@ fn read_back(
         )
     };
     if native{
-        if !list.piece_rows(&buffer,data as u64,row,rows,u64::from(footprint.row_pitch),pitch){
+        if !list.piece_rows(&buffer,data as u64,row,rows,row.max(1).next_multiple_of(256),pitch){
             crate::host::fail(format_args!("native texture readback destination refused"));
         }
     }else{
