@@ -165,7 +165,9 @@ fn dr19_dpp_wave64_portable_baseline() {
     for (fi,bc,swizzle) in [(false,false,false),(false,true,false),(false,true,true)] {
         lower::TEST_DPP_EXEC_FIX.set(fix);
         lower::TEST_DPP_QUAD_PORTABLE.set(true);
+        lower::TEST_DPP_SOURCE_BIT_HITS.set(0);
         let shader=lowered(&native(fi,bc,swizzle,true),64).unwrap();
+        assert_eq!(lower::TEST_DPP_SOURCE_BIT_HITS.get(),u32::from(fix),"portable activation bc={bc} swizzle={swizzle}");
         lower::TEST_DPP_QUAD_PORTABLE.set(false);
         lower::TEST_DPP_EXEC_FIX.set(true);
         let (root,pso)=host.compute_pipeline(&shader).unwrap();
@@ -210,7 +212,11 @@ fn dr19_dpp_wave64_export() {
         cs.threads=[64,1,1];
         for mode in [0,1] {
             lower::TEST_DPP_EXEC_FIX.set(mode==1);
+            lower::TEST_DPP_SOURCE_BIT_HITS.set(0);
             let shader=lowered(&n,64).unwrap();
+            let hits=lower::TEST_DPP_SOURCE_BIT_HITS.get();
+            println!("DR21_DPP_SOURCE_BIT case={case} mode={mode} hits={hits}");
+            assert_eq!(hits, u32::from(mode==1 && case<3), "physical Wave64 activation");
             let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
             std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
             std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
