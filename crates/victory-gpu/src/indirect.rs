@@ -1169,6 +1169,116 @@ void main(uint3 id : SV_DispatchThreadID) {
         println!("DR33_REPL_EXACT words={exact} cases=6");
     }
 
+
+    #[test]
+    #[ignore = "real translated guest replication and native recorder"]
+    fn dr34_replication_guest_exact() {
+        use crate::semantic_replication::{self as rep, Key, View, Route};
+        use victory_shader::{ir,resource,structure,io,emit,Container};
+        let native=rep::fixture_native();
+        assert!(rep::matches(std::slice::from_ref(&native)));
+        let mut container=[0u8;32];
+        container[..4].copy_from_slice(b"DXBC");
+        container[20]=1; container[24]=32;
+        let container=Container::parse(&container).unwrap();
+        let lower=|native:&victory_shader::NativeProgram|{
+            let p=ir::build(&native.code,native.wave64,native.vgprs).expect("native IR");
+            let st=structure::structure(&p).expect("structure");
+            let res=resource::track(&p,&native.layout,native.stage,Some(&st)).expect("resources");
+            let io=io::raise(&p,native).expect("IO");
+            let mut shader=emit::emit_with_retries(&container,native,&p,&st,&io,&res).expect("actual guest translation");
+            if let Ok(mut v)=emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref()){
+                v.validate(&mut shader.dxil).expect("DXIL validation");
+            }
+            assert_eq!(shader.root_srvs,vec![0]);
+            assert_eq!(shader.root_uavs,vec![1]);
+            assert!(shader.root_cbvs.is_empty());
+            shader
+        };
+        let shader=lower(&native);
+        let mut changed=native.clone();
+        changed.code[16..20].copy_from_slice(&2047u32.to_le_bytes());
+        assert!(!rep::matches(std::slice::from_ref(&changed)));
+        let changed=lower(&changed);
+        let mut warp=WarpHarness::new().expect("WARP required");
+        let host=emit::host::Host{device:warp.device.clone()};
+        let (root,pso)=host.compute_pipeline(&shader).expect("guest pipeline");
+        let (changed_root,changed_pso)=host.compute_pipeline(&changed).expect("changed guest pipeline");
+        let max=32768u32;
+        let (source,source_ptr,source_gpu)=warp.shared_buffer(4096);
+        let destination=warp.default_uav(u64::from(max+16)*4);
+        let (guard,guard_ptr,_)=warp.shared_buffer(u64::from(max+16)*4);
+        let (back,back_ptr,_)=warp.shared_buffer(u64::from(max+16)*4);
+        unsafe{
+            for i in 0..1024u32{source_ptr.cast::<u32>().add(i as usize).write_volatile(i.wrapping_mul(0x9e3779b9)^0x1234abcd);}
+            for i in 0..max+16{guard_ptr.cast::<u32>().add(i as usize).write_volatile(0xfeedface);}
+        }
+        let (stamp_back,stamp_ptr,_)=warp.shared_buffer(16);
+        let stamps:ID3D12QueryHeap=unsafe{
+            let mut q=None; warp.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0},&mut q).unwrap();q.unwrap()
+        };
+        let freq=unsafe{warp.queue.GetTimestampFrequency().unwrap()} as f64;
+        let mut exact=0u64;
+        for groups in [256u32,257,512]{
+            let count=groups*64;let bytes=u64::from(count+16)*4;
+            let source_view=View{resource:&source,allocation:1,generation:1,offset:0,bytes:4096};
+            let dst_view=View{resource:&destination,allocation:2,generation:1,offset:32,bytes:u64::from(max)*4};
+            let key=Key{allocation:1,generation:1,offset:0,count,period:1024};
+            let mut run=|arm:u32,warp:&mut WarpHarness|{
+                let started=std::time::Instant::now();
+                unsafe{
+                    warp.list.ResourceBarrier(&[transition(&destination,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    warp.list.CopyBufferRegion(&destination,0,&guard,0,bytes);
+                    warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
+                    if arm==1{
+                        // upload/custom source is in generic-read-compatible common state.
+                        warp.list.ResourceBarrier(&[transition(&source,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        assert_eq!(rep::record(&warp.list,key,&source_view,&dst_view,None),Route::Native(count.div_ceil(1024)));
+                        warp.list.ResourceBarrier(&[transition(&source,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON),
+                            transition(&destination,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    }else{
+                        warp.list.ResourceBarrier(&[transition(&source,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                            transition(&destination,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        let (root,pso,shader)=if arm==2{(&changed_root,&changed_pso,&changed)}else{(&root,&pso,&shader)};
+                        let ud=vec![0u32;shader.user_data_dwords().max(1) as usize];
+                        warp.list.SetComputeRootSignature(root);warp.list.SetPipelineState(pso);
+                        warp.list.SetComputeRoot32BitConstants(0,ud.len() as u32,ud.as_ptr().cast(),0);
+                        warp.list.SetComputeRootShaderResourceView(1,source_gpu);
+                        warp.list.SetComputeRootUnorderedAccessView(2,destination.GetGPUVirtualAddress()+32);
+                        warp.list.Dispatch(groups,1,1);
+                        warp.list.ResourceBarrier(&[transition(&source,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON),
+                            transition(&destination,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    }
+                    warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                    warp.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
+                    warp.list.CopyBufferRegion(&back,0,&destination,0,bytes);
+                    warp.list.ResourceBarrier(&[transition(&destination,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                let record=started.elapsed().as_secs_f64()*1e6;
+                warp.submit_and_wait();let total=started.elapsed().as_secs_f64()*1e6;
+                let gpu=unsafe{(stamp_ptr.cast::<u64>().add(1).read_volatile()-stamp_ptr.cast::<u64>().read_volatile()) as f64*1e6/freq};
+                let period=if arm==2{512}else{1024};
+                for i in 0..count+16{
+                    let expected=if i>=8&&i<count+8{((i-8)%period).wrapping_mul(0x9e3779b9)^0x1234abcd}else{0xfeedface};
+                    assert_eq!(unsafe{back_ptr.cast::<u32>().add(i as usize).read_volatile()},expected,"groups={groups} arm={arm} word={i}");exact+=1;
+                }
+                (total,gpu,record)
+            };
+            run(2,&mut warp);
+            for _ in 0..3{run(0,&mut warp);run(1,&mut warp);}
+            let mut totals=Vec::new();let mut gpus=Vec::new();
+            for pair in 0..24{
+                let(a,b)=if pair%2==0{(run(0,&mut warp),run(1,&mut warp))}else{let b=run(1,&mut warp);(run(0,&mut warp),b)};
+                totals.push((b.0/a.0-1.0)*100.0);gpus.push(b.1-a.1);
+                println!("DR34_GUEST_PAIR groups={groups} pair={pair} total={:.3},{:.3} gpu={:.3},{:.3} record={:.3},{:.3}",a.0,b.0,a.1,b.1,a.2,b.2);
+            }
+            totals.sort_by(f64::total_cmp);gpus.sort_by(f64::total_cmp);
+            let t=(totals[11]+totals[12])*0.5;let g=(gpus[11]+gpus[12])*0.5;
+            println!("DR34_GUEST_GATE groups={groups} total_pct={t:.6} gpu_delta_us={g:.3} strict={}",if t<=0.0&&g<=0.0{"PASS"}else{"FAIL"});
+        }
+        println!("DR34_GUEST_EXACT words={exact}");
+    }
+
     /// What raw loads through views that are not raw give past the view's
     /// end (ignored: a measurement of the card). A buffer view of 4 KiB in a
     /// buffer of 1 MiB whose every dword says where it lies: zeros past the
