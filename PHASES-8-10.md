@@ -19,12 +19,12 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev critical native occlusion implementation and CI qualification; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR LVI
+## Dev — DR LVII
 - [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 40%, Depth 35%, PSO 20%, #709 5%.
-- Native FROZEN24e35158 CI47921906991 14/14 per mode +16/16, peak -84.523309% record/-68.327879% total hosted WARP; #784 head13b23925 Draft/nonmergeable, PR handoff0c994416. Guarded5589e89f 14/16 FAIL;78ab8d33 CI47929831323 16/16 each,15/16 timing FAIL binary singleton+3.063511%. Typed publication66ea6548 CI47932233803 running. Fused4eb93107 CI47930378136 11/21 FAIL, all GPU medians negative; prior ad0e0edb16/21. Arena/opaque callbacks excluded.
-- Depth e4eadfda CI47930050857 full15/16 independent12/16 FAIL; no-twin nonsplit+0.584711% full, independent D24 flags1 nonsplit/flags2 split/D32 writable split/no-twin remain. Exact131072+4096. Isolated legal mask CPU passes ~40% faster; integrated gates remain. DSV immutable shape93465d4e CI47932565152 running.
-- PSO77494bed CI47930079322 13/14 FAIL; depth-write nonsplit-1.243880%, split-0.182501%; remaining stencil_write nonsplit+1.297010%. Exact131072+4096. DSV metadata3478e7e8 CI47932594525 running. No waiver.
-- #774/#779 frozen. #709 new existing-capture offer routed to PR/DR via DR37-709-CAPTURE-HANDOFF.md; no gameplay/new capture request. Prior checkpoints preserve obligations and PR-owned pins.
+- Native FROZEN24e35158 CI47921906991 14/14 per mode +16/16, peak -84.523309% record/-68.327879% total hosted WARP; #784 PR-owned. Reject66ea6548 CI47932233803 (singleton +1.795319/+4.237980% total); resume78ab8d33 15/16. New4a52ed12 CI47934517922 constant publication; exact ordering/diagnostics retained. Fused best ad0e0edb16/21; prior candidates rejected. Arena/opaque callback exclusions pending safety proof.
+- Depth e4eadfda full15/16 independent12/16; reject93465d4e CI47932565152 full14/16 independent14/16, full no-twin +3.236543/+2.589904%; independent +0.704888/+1.932948%. Preserve branch-free CPU mask; no further metadata-equivalent candidates.
+- PSO77494bed 13/14; reject3478e7e8 CI47932594525 10/14, resume best, stencil-write nonsplit +1.297010% remains. No waiver.
+- Native Vulkan mechanism oracle 17/96 strict gates, rejected; new per-pass state command suppression test pending. Independent mechanism, not production GPU qualification. #774/#779 frozen, #709 existing capture handoff unchanged. No gameplay or new capture request.
 
 ## DR external routing
 - Dev P0 #271 [BO histories](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452755858) freed 16/32KiB 2.777/3.758s before SQC fault, no live mapping; [HWRT-off faults](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452658730). #281 [7900XTX](https://github.com/lobomfz/VIctory-xmem/issues/281#issuecomment-7471961622) SQC permission fault, no coredump. Investigate allocator/list reset, submission retirement, fences, retained GPU VA/upload lifetime; no assumption same cause. 8s list parking did not prevent fault.
