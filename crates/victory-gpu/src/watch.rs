@@ -288,6 +288,24 @@ impl Held<'_> {
         self.write[at].note(page, parts, now)
     }
 
+    // Walk the existing ordered notes once per shard, not one tree lookup
+    // for every page. The same locks cover both note publication and masks.
+    fn semantic_masks(&self,first:usize,last:usize,prior:u64)->Vec<u16>{
+        if prior==0{return vec![WHOLE;last-first];}
+        let mut masks=vec![0;last-first];
+        let mut from=first;
+        let shard_pages=1usize<<SHARD_SHIFT;
+        while from<last{
+            let to=last.min(from.saturating_add(shard_pages-(from&(shard_pages-1))));
+            let shard=self.shard(from);
+            for (&page,&written) in shard.written.range(from..to){
+                if written>prior{masks[page-first]=shard.parts_since(page,prior);}
+            }
+            from=to;
+        }
+        masks
+    }
+
     /// The notes of pages `[first, last)` in page order; their parts held.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         match pieces(first, last) {
@@ -721,12 +739,7 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u1
     let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);
     let cut=next_asking();
     for &(page,parts) in &written{held.note(page,parts,cut);}
-    let masks=(first..last).map(|page|{
-        let shard=held.shard(page);
-        if prior==0{WHOLE}
-        else if shard.written.get(&page).is_some_and(|&w|w>prior){shard.parts_since(page,prior)}
-        else{0}
-    }).collect();
+    let masks=held.semantic_masks(first,last,prior);
     Some((cut,masks))
 }
 
@@ -5042,6 +5055,45 @@ mod port7_tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as usize % n.max(1)
+    }
+
+    #[test]
+    fn dr15_semantic_journal_range_masks_exact(){
+        const P:usize=1<<SHARD_SHIFT;
+        let notes=Notes::new();
+        let mut seed=0x5e123_u64;
+        let centers=[0,P,2*P,63*P,64*P,65*P,129*P];
+        for &center in &centers{
+            let start=center.saturating_sub(96);
+            let end=center+96;
+            let mut held=notes.hold(shards_of(start,end),true);
+            // Include partial/whole notes and out-of-order publication.
+            for _ in 0..768{
+                let page=start+rng(&mut seed,end-start);
+                let parts=match rng(&mut seed,4){0=>WHOLE,_=>1u16<<rng(&mut seed,16)};
+                let revision=1+rng(&mut seed,128) as u64;
+                held.note(page,parts,revision);
+            }
+        }
+        let mut cases=0;
+        for &center in &centers{
+            for _ in 0..1024{
+                let first=center.saturating_sub(rng(&mut seed,96));
+                let last=first+rng(&mut seed,192);
+                let prior=rng(&mut seed,144) as u64;
+                let held=notes.hold(shards_of(first,last),false);
+                let expected:Vec<u16>=(first..last).map(|page|{
+                    let shard=held.shard(page);
+                    if prior==0{WHOLE}
+                    else if shard.written.get(&page).is_some_and(|&w|w>prior){shard.parts_since(page,prior)}
+                    else{0}
+                }).collect();
+                assert_eq!(held.semantic_masks(first,last,prior),expected);
+                cases+=1;
+            }
+        }
+        assert_eq!(cases,7168);
+        println!("DR15_SEMANTIC_JOURNAL_RANGE_EXACT cases={cases}");
     }
 
     /// The parts of a range, its pieces, and what is read of it a part at a
