@@ -15,6 +15,8 @@ pub(crate) fn fence_complete(required:u64,completed:u64)->bool {
 
 pub(crate) const MAX_PENDING: usize = 512 << 20;
 const MAX_EVENTS: usize = 262_144;
+#[cfg(windows)]
+const MIN_UNLOCKED:usize=64<<10;
 const AUDIT_BYTES:usize=64<<20;
 const AUDIT_EVENTS:usize=65_536;
 
@@ -549,7 +551,6 @@ impl Graphics {
     #[cfg(windows)]
     fn reserve_unlocked(&mut self,span:Span,dedicated:Option<&mut crate::host::send::EventStaging>)
         ->Option<crate::host::send::DeferredEventCopy>{
-        const MIN_UNLOCKED:usize=64<<10;
         let proof=self.proof.as_ref()?;
         let n=span.len();
         if self.poisoned || self.model.is_some() || n<MIN_UNLOCKED || !proof.span.contains(span){
@@ -579,8 +580,12 @@ impl Graphics {
     #[cfg(windows)]
     pub(crate) fn announced_staged(&mut self,span:Span,mut arena:Option<crate::host::send::EventStaging>,read:impl FnMut(usize,&mut[u8])->bool)
         ->Option<crate::host::send::DeferredEventCopy>{
-        if !self.wait_unlocked(Some(span),None){return None;}
-        if let Some(copy)=self.reserve_unlocked(span,arena.as_mut()){return Some(copy);}
+        if span.len()>=MIN_UNLOCKED{
+            if !self.wait_unlocked(Some(span),None){return None;}
+            if let Some(copy)=self.reserve_unlocked(span,arena.as_mut()){return Some(copy);}
+        }
+        // Small events go directly to the original capture path, which
+        // checks conflicting unfinished copies once, not twice.
         // A dedicated upload was made with the registry unlocked. Recheck
         // current admission, then capture at this announcement boundary.
         if self.proof.is_none() || self.model.is_some() || arena.is_none(){
