@@ -771,15 +771,11 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence.address(), value) {
-                        crate::fence::set(fence.this(), value);
-                    }
+                    crate::host::late_signal_owned(fence, value);
                 }
             }
             Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence.address(), value) {
-                    crate::fence::set(fence.this(), value);
-                }
+                crate::host::late_signal_owned(fence, value);
             }
             Job::Map(apply) => apply(),
             Job::Present(texture, overlay, shown) => {
@@ -1533,6 +1529,38 @@ mod dr20_queued_fence_lifetime {
         assert_eq!(release(gate),0);
         assert_eq!(release(queue),0);
         println!("DR20_QUEUED_FENCE_RELEASE_EVENT exact");
+    }
+
+    #[test]
+    fn wait_snapshot_and_joined_signal_own_their_fences() {
+        let create = || {
+            let mut fence = std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(), 0, 0,
+                &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+            fence
+        };
+        let release = |fence: This| slot::<extern "system" fn(This)->u32>(fence, 0x10)(fence);
+        let gate = create();
+        let wait = Job::Wait(crate::fence::QueuedFence::new(gate), 1);
+        let ask = wait.ask().unwrap();
+        drop(wait);
+        assert_eq!(unsafe { &*gate }.owners(), 2);
+        assert!(!Job::met(&ask));
+        crate::fence::set(gate, 1);
+        assert!(Job::met(&ask));
+        drop(ask);
+        assert_eq!(release(gate), 0);
+
+        let target = create();
+        let mut joined = Job::Run(0, Vec::new(), Vec::new());
+        assert!(matches!(joined.take_along(Job::Signal(
+            crate::fence::QueuedFence::new(target), 7)), Ok(false)));
+        assert_eq!(unsafe { &*target }.owners(), 2);
+        assert!(matches!(&joined, Job::Joined(_, _, _, _, signals)
+            if signals.len() == 1 && signals[0].0.this() == target && signals[0].1 == 7));
+        drop(joined);
+        assert_eq!(release(target), 0);
+        println!("DR20_FENCE_SNAPSHOT_JOIN exact");
     }
 
     #[test]

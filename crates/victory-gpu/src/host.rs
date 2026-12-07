@@ -3360,18 +3360,32 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
 pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+    late_signal_impl(fence, value, |f| crate::fence::QueuedFence::new(f as crate::object::This)).is_ok()
+}
+
+// Transfer the lane's existing owner instead of incrementing and
+// immediately decrementing the same fence reference count.
+pub(crate) fn late_signal_owned(fence: crate::fence::QueuedFence, value: u64) {
+    if let Err(fence) = late_signal_impl(fence, value, |f| f) {
+        crate::fence::set(fence.this(), value);
+    }
+}
+
+fn late_signal_impl<F>(
+    fence: F, value: u64, own: impl FnOnce(F) -> crate::fence::QueuedFence,
+) -> Result<(), F> {
     let mut line = line();
     if line.line.is_empty() && !line.settling {
-        return false;
+        return Err(fence);
     }
-    line.line.push(Late::Signal(crate::fence::QueuedFence::new(fence as crate::object::This), value));
+    line.line.push(Late::Signal(own(fence), value));
     LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
-    true
+    Ok(())
 }
 
 /// Whether `fence` will reach `value` once the flights already sent to the
@@ -10515,6 +10529,33 @@ mod dr20_relay_fence_lifetime {
         assert_eq!(unsafe{WaitForSingleObject(event,5000)},WAIT_OBJECT_0);
         unsafe{CloseHandle(event)};
         println!("DR20_RELAY_FENCE_RELEASE_EVENT exact");
+    }
+
+    #[test]
+    fn owned_signal_transfers_to_real_flight_and_immediate_path() {
+        let host = host().expect("WARP host");
+        host.settle(WHY_SYNC);
+        let mut title: This = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0,
+            &crate::fence::FENCE_IIDS[0], &mut title), S_OK);
+        late_signal_owned(crate::fence::QueuedFence::new(title), 3);
+        assert_eq!(crate::fence::completed(title), 3);
+        assert_eq!(unsafe { &*title }.owners(), 1);
+        let list = host.new_list().unwrap();
+        list.close();
+        let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        unsafe { host.queue.Wait(&gate, 1).unwrap(); }
+        assert!(host.execute_own(&list) > 0);
+        late_signal_owned(crate::fence::QueuedFence::new(title), 7);
+        let retained = unsafe { &*title }.owners();
+        let before = crate::fence::completed(title);
+        unsafe { gate.Signal(1).unwrap(); }
+        host.settle(WHY_SYNC);
+        assert_eq!(retained, 2);
+        assert_eq!(before, 3);
+        assert_eq!(crate::fence::completed(title), 7);
+        assert_eq!(slot::<extern "system" fn(This)->u32>(title, 0x10)(title), 0);
+        println!("DR20_FENCE_OWNER_TRANSFER exact");
     }
 
     #[test]
