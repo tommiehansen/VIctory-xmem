@@ -1053,8 +1053,20 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                         crate::safecopy::copy_event(bytes.as_mut_ptr(),at as *const u8,bytes.len())
                     }) || read_exact(at,bytes)
                 })){
+                    let mut capture=Some(capture);
                     let mut published=false;
-                    with_registry(|r|published=r.graphics.publish_dedup(capture));
+                    with_registry(|r|{
+                        if r.graphics.dedup_requires_full(capture.as_ref().unwrap()){return;}
+                        published=r.graphics.publish_dedup(capture.take().unwrap());
+                    });
+                    if let Some(capture)=capture{
+                        // The immutable prior bytes reconstruct exact gaps
+                        // without another source read or a full Arc clone
+                        // while holding the registry. Publication rechecks
+                        // the original revision and ownership epoch.
+                        let capture=capture.into_full();
+                        with_registry(|r|published=r.graphics.publish_dedup(capture));
+                    }
                     if published{return;}
                 }
             }
