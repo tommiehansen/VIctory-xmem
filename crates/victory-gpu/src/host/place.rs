@@ -240,20 +240,22 @@ impl HostList {
 
     fn native_replication_bound(&self, src:u64,dst:u64,groups:u32,src_id:Option<u64>,dst_id:u64)->bool{
         use crate::semantic_replication::{self as rep, Key, View, Route};
-        if !(256..=512).contains(&groups) || (src | dst) & 15 != 0 { return false; }
+        if !(256..=512).contains(&groups) || (src | dst) & 15 != 0 { return rep::refuse("shape"); }
         let count = groups * 64;
         let src_len = u64::from(rep::PERIOD)*4;
         let dst_len = u64::from(count)*4;
-        if !rep::placement_available(src,src_len,dst,dst_len)
-            || !crate::inplace::replication_disjoint(src,src_len,dst,dst_len) { return false; }
-        let Some(from) = crate::shadow::peek(src,src_len).filter(|s| s.in_place()) else { return false; };
-        let Some(to) = crate::shadow::peek(dst,dst_len).filter(|s| s.in_place()) else { return false; };
+        if !rep::placement_available(src,src_len,dst,dst_len){return rep::refuse("placement");}
+        if !crate::inplace::replication_disjoint(src,src_len,dst,dst_len){return rep::refuse("physical overlap or unknown mapping");}
+        let Some(from) = crate::shadow::peek(src,src_len).filter(|s| s.in_place()) else { return rep::refuse("source shadow"); };
+        let Some(to) = crate::shadow::peek(dst,dst_len).filter(|s| s.in_place()) else { return rep::refuse("destination shadow"); };
         if src_id.is_some_and(|id|from.id()!=id) || to.id() != dst_id || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
-            || from.left(src)<src_len || to.left(dst)<dst_len { return false; }
+            || from.left(src)<src_len || to.left(dst)<dst_len { return rep::refuse("shadow identity or extent"); }
         // Canonical records bind the UM mirror itself, not a root table.
         // Match both real descriptor slots, GPU addresses and exact ranges.
-        if src_id.is_none() && (!rep::canonical_view(src,src_len,false,&from)
-            || !rep::canonical_view(dst,dst_len,true,&to)) {return false;}
+        if src_id.is_none() {
+            if !rep::canonical_view(src,src_len,&from){return rep::refuse("source canonical mirror");}
+            if !rep::canonical_view(dst,dst_len,&to){return rep::refuse("destination canonical mirror");}
+        }
         let source = View {resource:&from.buffer,allocation:from.source(),generation:from.id(),
             offset:from.offset(src),bytes:src_len};
         let destination = View {resource:&to.buffer,allocation:to.source(),generation:to.id(),
@@ -264,7 +266,7 @@ impl HostList {
         // Keep both current identities and the tracked physical disjointness
         // proof above; this replaces COM descriptions, not admission.
         let route = rep::route_placed(key,&source,&destination,|| (from.width(),to.width()));
-        if !matches!(route,Route::Native(_)) { return false; }
+        if !matches!(route,Route::Native(_)) { return rep::refuse("native route identity/extent"); }
         let Some(host) = host() else { return false; };
         // Direct root tables already hold both shadows. Canonical binding
         // registered the destination write but did not retain the root views.
