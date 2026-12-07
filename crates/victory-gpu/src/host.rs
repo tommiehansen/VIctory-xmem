@@ -4007,6 +4007,7 @@ fn read_backs(list: &HostList) {
     // Preserve the existing ordering: readbacks first, then values at
     // the completed command boundary. Native values publish an exact
     // CPU write and queued Piece update together.
+    let mut value_arena=None;
     for write in &deferred.native_values {
         if !write.ticket.valid(){continue;}
         let (at,end)=write.ticket.range();
@@ -4018,7 +4019,7 @@ fn read_backs(list: &HostList) {
         let raw=write.what.value_at(at).to_le_bytes();
         let bytes=&raw[..len];
         let plan=crate::semantic_observer::prepare_native_piece_value(
-            host().expect("native deferred value host"),write.address,&write.view,bytes);
+            host().expect("native deferred value host"),write.address,&write.view,bytes,&mut value_arena);
         let landed=crate::watch::stable_mapping(||write.ticket.with_live(||{
             if !crate::texture::committed(at as *const u8,len) || crate::inplace::semantic_aliased(at,len){
                 return false;
