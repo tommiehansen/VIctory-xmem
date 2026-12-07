@@ -4933,7 +4933,7 @@ impl Host {
                 Vec::new()
             }else{list.run_deferred(&mut batch,&air)};
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
+            if let Some(prelude) = list.prelude(&uploads, &mut pooled, skip_empty_prep) {
                 lists.push(Some(prelude));
             }
             // These writes run in the body, after this list's uploads and
@@ -6032,21 +6032,33 @@ impl HostList {
         &self,
         uploads: &[(crate::texture::PreludeUpload, (bool, u32))],
         pooled: &mut Vec<Pooled>,
+        native_only: bool,
     ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let placed_views: Vec<_> = self
-            .deferred()
-            .placed_views
-            .iter()
-            .filter_map(|(&key, view)| Some((key, view.submitted_copy()?)))
-            .collect();
+        // The native-only preparation proof excludes both deferred
+        // placed views and their copies, and skips run_deferred entirely.
+        // Do not reacquire that mutex just to collect an empty vector.
+        let placed_views: Vec<_> = if native_only {
+            Vec::new()
+        } else {
+            self.deferred().placed_views.iter()
+                .filter_map(|(&key, view)| Some((key, view.submitted_copy()?)))
+                .collect()
+        };
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        // Buffer-only native recordings have no texture state to publish,
+        // no twin to synchronize and no arena to upload. Preserve every
+        // state publication on mixed or texture-consuming recordings.
+        if native_only && states.is_empty() && twins.is_empty()
+            && uploads.is_empty() && !self.arena_uses.load(Ordering::Acquire) {
+            return None;
+        }
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
