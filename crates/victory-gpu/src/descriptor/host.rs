@@ -4625,6 +4625,7 @@ impl HostHeap {
             self.twin_made(index, kept.is_some() && twinned(&view));
             let structure = kept.is_some().then(|| tlas_view_va(&view)).flatten();
             self.keep(index, kept.flatten());
+            self.note_tlas_slot(index, structure);
             self.quick_is(index, if skip || unmade { 0 } else { key });
             drop(held);
             if let Some(t) = eager_make {
@@ -5999,6 +6000,19 @@ fn make_descriptor(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Hardware ray tracing: the view of a console structure is a
+            // view of its host structure (the empty one until it is built,
+            // then made again, `HostHeap::refresh_tlas`), which a lifted
+            // ray query picks from the heap. Without the switch such a view
+            // is made as before.
+            if crate::hwrt::requested()
+                && let Some(console_va) = tlas_view_va(view)
+                && let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va)
+            {
+                // SAFETY: a slot of our heap and a live host structure.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
+                return Some(Some(kept));
+            }
             let direct_source = crate::resource::direct_alias_of(resource);
             let view_resource = direct_source.unwrap_or(resource);
             let copy = if ready_only
