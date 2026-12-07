@@ -1,7 +1,7 @@
-name: DR XLIV depth bind metadata settlement
+name: DR XLV depth hot owner settlement
 on:
   push:
-    branches: ['btd/dr44-depth-bind-metadata-20261207']
+    branches: ['btd/dr45-depth-hot-owner-20261207']
 jobs:
   full:
     runs-on: windows-latest
