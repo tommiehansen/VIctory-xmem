@@ -1,7 +1,7 @@
-name: DR XLVI depth specialized settlement
+name: DR XLVII depth borrowed binding
 on:
   push:
-    branches: ['btd/dr46-depth-specialized-settlement-20261207']
+    branches: ['btd/dr47-depth-borrowed-binding-20261207']
 jobs:
   full:
     runs-on: windows-latest
