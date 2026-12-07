@@ -7061,7 +7061,7 @@ impl<'a> Lower<'a> {
 
     // Hoist only the data shuffle into an all-lane dominator; test the
     // exact source EXEC bit directly rather than shuffling a second value.
-    fn native64_source_bit_quad(&mut self, inst: &Inst, x: V, lanes: [u8; 4],
+    fn native64_source_bit_quad(&mut self, _inst: &Inst, x: V, lanes: [u8; 4],
         zero: bool, guard: Option<V>) -> Option<(V, Option<V>)> {
         if !self.x.native.wave64 || self.s.wave_size != Some(64)
             || self.counted_dispatch || self.partial_active.is_some()
@@ -7082,32 +7082,44 @@ impl<'a> Lower<'a> {
         if !self.s.m.direct_conditional_target(entry, target)
             || !self.s.m.defined_in_either(x, entry, self.s.entry)
         { return None; }
-        // The source is in the same quad, including native Wave64's
-        // upper half. The source bit must be proven, not inferred from
-        // an arbitrary destination predicate.
+        // Reuse the actual all-lane branch predicate, rather than rebuilding
+        // a source index and loading the source EXEC word in the successor.
+        let mask = self.x.st.reach[b];
+        let (atom, lo, hi) = self.x.st.bools.node(mask)?;
+        if !matches!((lo, hi), (Bool::FALSE, Bool::TRUE) | (Bool::TRUE, Bool::FALSE)) { return None; }
+        match atom {
+            Atom::Opaque(lo, hi) if self.params.contains_key(&lo)
+                && self.params.contains_key(&hi) && !self.dead_mask_leaf(lo, hi) => {},
+            Atom::Constant(_) => {},
+            _ => return None,
+        }
+        let (condition, taken) = self.s.m.direct_conditional_predicate(entry, target)?;
         let c = self.cur;
-        let lane = self.lane_index();
-        let src = if lanes.iter().all(|&l| l == lanes[0]) {
-            let mask = self.s.m.i32(!3u32);
-            let base = self.s.m.bin(c, Bin::And, lane, mask);
-            let lo = self.s.m.i32(u32::from(lanes[0]));
-            self.s.m.bin(c, Bin::Or, base, lo)
-        } else {
-            let by = self.s.m.i32(u32::from(lanes[0]));
-            self.s.m.bin(c, Bin::Xor, lane, by)
-        };
-        let valid = self.scalar_source_active(inst, guard, src, 4)?;
         self.cur = entry;
-        let read = self.quad_read(x, lanes);
+        let z = self.s.m.i32(0);
+        let result = if zero {
+            let masked = if taken {
+                self.s.m.select(entry, condition, x, z)
+            } else {
+                self.s.m.select(entry, condition, z, x)
+            };
+            (self.quad_read(masked, lanes), None)
+        } else {
+            let read = self.quad_read(x, lanes);
+            let one = self.s.m.i32(1);
+            let bit = if taken {
+                self.s.m.select(entry, condition, one, z)
+            } else {
+                self.s.m.select(entry, condition, z, one)
+            };
+            let bit = self.quad_read(bit, lanes);
+            let valid = self.s.m.cmp(entry, pred::NE, bit, z);
+            (read, Some(valid))
+        };
         self.cur = c;
         #[cfg(all(test, windows))]
         TEST_DPP_SOURCE_BIT_HITS.set(TEST_DPP_SOURCE_BIT_HITS.get() + 1);
-        if zero {
-            let z = self.s.m.i32(0);
-            Some((self.s.m.select(c, valid, read, z), None))
-        } else {
-            Some((read, Some(valid)))
-        }
+        Some(result)
     }
 
     /// Whether host lane `src` (in `0..wave_size`) satisfies `cond`, via `waveActiveBallot`.
