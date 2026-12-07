@@ -345,12 +345,14 @@ void main() {{output.Store(0,{}.Load(0));output.Store(4,residual.Load(offset-409
         state.set_table(true,2,table);
         state.set_constants(true,3,&[0],0);
         DR36_MIXED_ASIDE.set(Some((copy as usize,4096,0x1000)));
-        if arm==3 {assert!(state.bind_native_with_snapshot(&list,&baseline,true,&[],None));}
+        if matches!(arm,3|4) {assert!(state.bind_native_with_snapshot(&list,&baseline,true,&[],None));}
         let began=std::time::Instant::now();
-        let admitted=if arm==0{None}else{
+        let admitted=if matches!(arm,0|4){None}else{
             state.native_mixed_plans(&list,&baseline.stages[0].translated().tables,false,
                 &native.stages[0].translated().tables,
-                |a,k|if arm==2{None}else{resolve(a,k)},proof,reserve)
+                |a,k|if arm==2{None}else{resolve(a,k)},
+                |a,k|if arm==5{None}else{proof(a,k)},
+                |n|if arm==6{None}else{reserve(n)})
         };
         assert_eq!(admitted.is_some(),arm==1);
         let (p,indices,mixed)=match &admitted{
@@ -378,7 +380,7 @@ void main() {{output.Store(0,{}.Load(0));output.Store(4,residual.Load(offset-409
         }
         (record,total)
     };
-    for arm in 0..4{let _=run(arm);}
+    for arm in 0..7{let _=run(arm);}
     // Each arm records and executes the same payload. Timings include
     // runtime admission, actual State binding, dispatch and completion.
     for arm in [1u8,2,3] {
@@ -388,8 +390,9 @@ void main() {{output.Store(0,{}.Load(0));output.Store(4,residual.Load(offset-409
             sum
         };
         for pair in 0..16 {
-            let (b,c)=if pair%2==0{(measure(0),measure(arm))}
-                else{let c=measure(arm);(measure(0),c)};
+            let control=if arm==3{4}else{0};
+            let (b,c)=if pair%2==0{(measure(control),measure(arm))}
+                else{let c=measure(arm);(measure(control),c)};
             println!("DR36_MIXED_BIND arm={arm} pair={pair} baseline_record_ns={} candidate_record_ns={} baseline_total_ns={} candidate_total_ns={}",b.0,c.0,b.1,c.1);
         }
     }
