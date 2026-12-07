@@ -39,7 +39,8 @@ jobs:
           test ! -e docs/HWRT.md
           git show "$OLD_HEAD:docs/SETTINGS.md" | awk '/^### Hardware ray tracing \(experimental\)/ {p=1} p && /^### / && !/^### Hardware ray tracing \(experimental\)/ {exit} p {print}' > docs/HWRT.md
           grep -q 'VICTORY_HW_RT_LIFT' docs/HWRT.md
-          git add docs/HWRT.md
+          python -c "from pathlib import Path; paths=['crates/victory-shader/src/emit/rayquery.rs','docs/HWRT.md']; [(p.write_bytes(p.read_bytes().rstrip(bytes([10,13]))+bytes([10]))) for p in map(Path,paths)]"
+          git add docs/HWRT.md crates/victory-shader/src/emit/rayquery.rs
           git diff --cached --check
           git diff --cached --stat
           tree=$(git write-tree)
