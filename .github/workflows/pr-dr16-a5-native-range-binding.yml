@@ -1,7 +1,7 @@
 name: PR native fixed range production binder
 on:
   push:
-    branches: ['prc/dr16-a5-native-range-binding-20261207']
+    branches: ['dev2/audit-a5-single-root-null-oracle-20261207']
 permissions:
   contents: read
 jobs:
@@ -17,5 +17,5 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release -p victory-gpu --lib pr_native_range_bind_paired -- --ignored --nocapture --test-threads=1 | tee range.log
-          test "$(grep -c 'PR_NATIVE_RANGE_BIND mode=' range.log)" = 48
+          cargo test --locked --release -p victory-gpu --lib dev2_single_root_null_range_paired -- --ignored --nocapture --test-threads=1 | tee range.log
+          test "$(grep -c 'DEV2_A5_SINGLE_ROOT mode=' range.log)" = 48
