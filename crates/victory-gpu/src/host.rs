@@ -2425,7 +2425,7 @@ struct Deferred {
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: Vec<crate::records::NativeTextureLease>,
-    native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
+    native_raw_cache: std::collections::HashMap<crate::records::NativeRawCacheKey, u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6452,19 +6452,7 @@ impl HostList {
 
     #[inline]
     fn prepare_native_raw_impl<const ONE: bool>(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
-        use crate::records::NativeRawKey;
-        enum Key {
-            One(NativeRawKey),
-            Many(Vec<NativeRawKey>),
-        }
-        impl Key {
-            fn as_slice(&self) -> &[NativeRawKey] {
-                match self { Self::One(k) => std::slice::from_ref(k), Self::Many(k) => k }
-            }
-            fn into_vec(self) -> Vec<NativeRawKey> {
-                match self { Self::One(k) => vec![k], Self::Many(k) => k }
-            }
-        }
+        use crate::records::NativeRawCacheKey as Key;
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let key = if ONE {
@@ -6488,12 +6476,16 @@ impl HostList {
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
         if let Some(index) = hit { return Some(index); }
-        let lease = crate::records::native_raw_publish(prepared)?;
+        let lease = if ONE {
+            crate::records::native_raw_publish_minimum(prepared)?
+        } else {
+            crate::records::native_raw_publish(prepared)?
+        };
         let index = lease.index();
         deferred.native_raw.push(lease);
         // Keep the cache bounded even for long recordings with unique tables.
         if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(key.into_vec(), index);
+            deferred.native_raw_cache.insert(key, index);
         }
         Some(index)
     }
