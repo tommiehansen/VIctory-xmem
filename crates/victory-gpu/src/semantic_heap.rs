@@ -275,7 +275,13 @@ impl DedupTicket {
                 // gaps use immutable, exactly compared prior bytes, never a
                 // second live read. The other scratch pages remain unused.
                 complete_sparse_runs(&mut bytes,last,&masks,&runs);
-                return Some(DedupCapture{ticket:self,bytes,runs,sparse:true});
+                // Large changes or a known competing snapshot reader
+                // use the original full replacement path. Reconstruct
+                // the untouched gaps outside the ownership lock.
+                let changed:usize=runs.iter().map(|&(a,b)|b-a).sum();
+                let sparse=runs.is_empty() || (changed<bytes.len()/2 && Arc::strong_count(last)<=2);
+                if !sparse{complete_sparse_snapshot(&mut bytes,last,&runs);}
+                return Some(DedupCapture{ticket:self,bytes,runs,sparse});
             }
         }
         if !read(self.span.start(),&mut bytes){return None;}
@@ -318,6 +324,16 @@ fn complete_sparse_runs(bytes:&mut[u8],last:&[u8],masks:&[u16],runs:&[(usize,usi
             }
         }
     }
+}
+
+#[cfg(any(windows,test))]
+fn complete_sparse_snapshot(bytes:&mut[u8],last:&[u8],runs:&[(usize,usize)]){
+    let mut at=0;
+    for &(from,to) in runs{
+        bytes[at..from].copy_from_slice(&last[at..from]);
+        at=to;
+    }
+    bytes[at..].copy_from_slice(&last[at..]);
 }
 
 // Compare larger contiguous blocks first. On the common mostly
@@ -1054,6 +1070,9 @@ mod tests {
         let runs=dedup_mask_runs(&masks,n);
         assert_eq!(runs,[(4096,5*4096),(30*4096,31*4096)]);
         complete_sparse_runs(&mut bytes,ticket.last.as_ref().unwrap(),&masks,&runs);
+        let mut full=bytes.clone();
+        complete_sparse_snapshot(&mut full,ticket.last.as_ref().unwrap(),&runs);
+        assert_eq!(full,live);
         assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs,sparse:true}));
         assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
         assert!(observer.last.as_ref().unwrap().iter().all(|&b|b==7));
@@ -1066,6 +1085,15 @@ mod tests {
             assert_eq!(payload,&live[write.offset..write.offset+payload.len()]);
         }
         drop(observer);
+        let cache=Arc::as_ptr(&g.last_sent.front().unwrap().bytes);
+        let mut ticket=g.dedup_ticket(span).unwrap();
+        let mut bytes=std::mem::take(&mut ticket.scratch);
+        bytes.resize(n,0xCC);
+        live[4097]=21;
+        bytes[4096..8192].copy_from_slice(&live[4096..8192]);
+        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs:vec![(4096,8192)],sparse:true}));
+        assert_eq!(Arc::as_ptr(&g.last_sent.front().unwrap().bytes),cache);
+        assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
         let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(next.runs.is_empty());
         assert!(g.publish_dedup(next));
