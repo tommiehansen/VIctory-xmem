@@ -77,3 +77,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT checkpoint before compact layout delivery](2026-12-07/HWRT-ISSUE-658-b9fbcbcd.md) — original blob `b9fbcbcd6ae50ff7609b2ffe14f2f7f8935a0310`; previous integrated CI and negative evidence retained.
 
 - [HWRT before individual reconciliation](2026-12-07/HWRT-ISSUE-658-42a6d65e.md) — original blob `42a6d65ec31dfd8fafa1d31e2fdc52531731ddc8`, integrated source and negative evidence.
+
+- [Pre-cutover active policy](2026-12-08/ACTIVE-CHECKPOINT-pre-cutover-f01c21ae.md) — blob `f01c21ae4fc5abfc018eeb288ccaeaeb85d94525`.
