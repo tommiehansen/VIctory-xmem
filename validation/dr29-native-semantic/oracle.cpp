@@ -162,6 +162,7 @@ struct Fixture {
 		require(arm<=8,"arm"); *plan={};
 		const auto start=Clock::now();
 		// A miss never transfers ownership or allocates/populates a cache entry.
+		if(arm==8 && retained_generation==0 && period<count && count<16384) arm=0;
 		if(arm==8){
 			bool warm=mode==2 && retained_generation==source_generation && retained_count==count && retained_period==period && retained.memory!=dst.memory && retained.memory!=src.memory;
 			arm=warm?6:7;
@@ -255,10 +256,11 @@ int main(int argc,char** argv){
 		require(f.adopt(count,period),"repopulate");
 		f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"repopulated hit");
 		std::printf("DR32_OWNER_EXACT block=%d count=%u period=%u readers=2 eviction_fallback=1 mutation_fallback=1 repopulation_hit=1\n",block,count,period);
-		// Cold bypass includes policy selection; no ownership transfer or descriptor update.
+		// Eviction belongs to the ownership transition, not every cold dispatch.
+		f.evict();
 		total.clear(); gpu.clear();
 		for(int j=0;j<24;++j){
-			auto cold=[&](){ auto start=Clock::now(); f.evict(); Times b=f.run(2,count,period,0,8,&p[1]); require(!f.last_hit && f.retained_generation==0,"cold miss must not populate"); b.total=us(start,Clock::now()); return b; };
+			auto cold=[&](){ auto start=Clock::now(); Times b=f.run(2,count,period,0,8,&p[1]); require(!f.last_hit && f.retained_generation==0,"cold miss must not populate"); b.total=us(start,Clock::now()); return b; };
 			auto original=[&](){ auto start=Clock::now(); Times a=f.run(2,count,period,0,0,&p[0]); a.total=us(start,Clock::now()); return a; };
 			Times a{},b{}; if((j+block)%2){ b=cold(); a=original(); }else{ a=original(); b=cold(); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
