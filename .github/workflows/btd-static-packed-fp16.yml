@@ -21,6 +21,15 @@ jobs:
           test "$(grep -c 'STATIC_FP16_FALLBACK name=' fp16.log)" = 6
           test -s fp16-export/static-scale-chain-0.dxil
           test -s fp16-export/static-scale-chain-1.dxil
+      - name: Non-cancelling signed normal scales
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VICTORY_FP16_EXPORT="$(cygpath -w "$PWD/fp16-export")"
+          cargo test --locked --release -p victory-shader --lib static_packed_fp16_non_cancelling -- --nocapture --test-threads=1 2>&1 | tee fp16-noncancelling.log
+          test "$(grep -c 'STATIC_FP16_NONCANCELLING literal=' fp16-noncancelling.log)" = 12
+          test "$(find fp16-export -name 'static-scale-*-*.dxil' | wc -l)" = 14
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -28,3 +37,4 @@ jobs:
           path: |
             fp16-export/
             fp16.log
+            fp16-noncancelling.log

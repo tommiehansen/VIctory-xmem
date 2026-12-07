@@ -2945,3 +2945,113 @@ fn static_packed_fp16_exact_and_fallback() {
         println!("STATIC_FP16_FALLBACK name={name}");
     }
 }
+
+#[test]
+fn static_packed_fp16_non_cancelling() {
+    // Unlike the inverse-scale chain, these results cannot be folded into
+    // the masked original. Exercise both signs, exponent directions and
+    // independent mantissas in both packed lanes.
+    let mut cases=Vec::new();
+    for lo in [0u32,1,511,512,1023,0x8000,0x8001,0x81ff,0x83ff] {
+        for hi in [0u32,1,1023,0x8000,0x83ff] {
+            cases.push([lo|(hi<<16),0,0,0]);
+        }
+    }
+    for (literal,exp,sign) in [(240u32,14u32,0u32),(241,14,0x8000),
+        (244,16,0),(245,16,0x8000),(246,17,0),(247,17,0x8000)] {
+        let body=[vop2(0x1b,1,255,1),0x83ff_83ff,
+            vop2(0x1c,1,255,1),0x3c00_3c00,
+            0xcc104000,(0x12020501 & !0x3ffff)|(257<<9)|literal];
+        let build=|enabled| {
+            let old=super::TEST_NATIVE_FP16.replace(Some(enabled));
+            let cap=super::TEST_NATIVE_FP16_CAPABLE.replace(Some(true));
+            let rdna=lower::TEST_RDNA.replace(Some(1));
+            let shader=build_valu_cs(&body);
+            lower::TEST_RDNA.set(rdna);
+            super::TEST_NATIVE_FP16_CAPABLE.set(cap);
+            super::TEST_NATIVE_FP16.set(old);
+            shader
+        };
+        let baseline=build(false);
+        let candidate=build(true);
+        assert_ne!(baseline.dxil,candidate.dxil,"static scale admission {literal}");
+        for (arm,shader) in [&baseline,&candidate].into_iter().enumerate() {
+            let mut count=0;
+            run_cases_on(shader,&cases,&[("warp",true)],|_,_,input,got| {
+                let expected=((input[0]&0x83ff_83ff)^(sign|(sign<<16))) |
+                    (exp<<10)|(exp<<26);
+                assert_eq!(got,expected,"literal={literal} arm={arm}");
+                count+=1;
+            });
+            assert_eq!(count,cases.len(),"actual WARP execution required");
+            if let Some(dir)=std::env::var_os("VICTORY_FP16_EXPORT") {
+                let dir=std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(format!("static-scale-{literal}-{arm}.dxil")),&shader.dxil).unwrap();
+            }
+            println!("STATIC_FP16_NONCANCELLING literal={literal} arm={arm} cases={count}");
+        }
+    }
+}
+
+/// Run against locally available legally obtained shader dumps, without
+/// transmitting or committing title data. Absence of a corpus is an error,
+/// never a passing admission claim.
+#[test]
+#[ignore = "requires a local .cdxil corpus; not a synthetic admission claim"]
+fn static_packed_fp16_title_admission() {
+    use std::{path::PathBuf,time::Instant};
+    let root=PathBuf::from(std::env::var_os("VICTORY_FP16_CORPUS").expect("local corpus directory"));
+    let mut dirs=vec![root];
+    let mut inputs=Vec::new();
+    while let Some(dir)=dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e=e.unwrap();
+            if e.file_type().unwrap().is_dir() { dirs.push(e.path()); }
+            else if e.path().extension().is_some_and(|ext| ext=="cdxil") { inputs.push(e.path()); }
+        }
+    }
+    inputs.sort();
+    assert!(!inputs.is_empty(),"no .cdxil inputs");
+    let mut admitted=0;
+    let mut unchanged=0;
+    let mut refused=0;
+    for path in &inputs {
+        let bytes=std::fs::read(path).unwrap();
+        let run=|enabled| {
+            let old=super::TEST_NATIVE_FP16.replace(Some(enabled));
+            let cap=super::TEST_NATIVE_FP16_CAPABLE.replace(Some(true));
+            let rdna=lower::TEST_RDNA.replace(Some(1));
+            let began=Instant::now();
+            let shader=super::translate(&bytes);
+            let elapsed=began.elapsed();
+            lower::TEST_RDNA.set(rdna);
+            super::TEST_NATIVE_FP16_CAPABLE.set(cap);
+            super::TEST_NATIVE_FP16.set(old);
+            (shader,elapsed)
+        };
+        let (baseline,b_time)=run(false);
+        let (candidate,c_time)=run(true);
+        match (baseline,candidate) {
+            (Ok(b),Ok(c)) => {
+                assert_eq!(b.stage,c.stage);
+                assert_eq!(b.user_data,c.user_data);
+                assert_eq!(b.root_cbvs,c.root_cbvs);
+                assert_eq!(b.root_srvs,c.root_srvs);
+                assert_eq!(b.root_uavs,c.root_uavs);
+                assert_eq!(b.samplers,c.samplers);
+                assert_eq!(b.half_views,c.half_views);
+                let changed=b.dxil!=c.dxil;
+                if changed { admitted+=1; } else { unchanged+=1; }
+                println!("STATIC_FP16_CORPUS path={:?} changed={changed} baseline_bytes={} candidate_bytes={} baseline_us={} candidate_us={}",
+                    path.file_name().unwrap(),b.dxil.len(),c.dxil.len(),b_time.as_micros(),c_time.as_micros());
+            }
+            (Err(b),Err(c)) => {
+                assert_eq!(b.to_string(),c.to_string(),"changed refusal {path:?}");
+                refused+=1;
+            }
+            _ => panic!("changed translation acceptance {path:?}"),
+        }
+    }
+    println!("STATIC_FP16_CORPUS_SUMMARY inputs={} admitted={admitted} unchanged={unchanged} refused={refused}",inputs.len());
+}
