@@ -1258,3 +1258,14 @@ A1 pin e1c2873dcd55f2db19c919bc6005ad61c5df1795, CI47727291969 SUCCESS. 48 exact
 - Buffer Sweep d70db2d3 release qualification branch prc/dr14-buffer-sweep-release-20261207 0d4b8e62415c7a097710ec5295cd773f59a59bb6 CI47728615893 pending: 4096 real canonical descriptors, six workloads cold/idle/sparse/overlap/disjoint/dense, 96 paired tests, exact retained spans/visits and four concurrent real descriptor publishers with final authoritative sweep. No actual GPU consumer timing claimed yet.
 - #565 optional PDEP full decode branch prc/bc7-packed-refs-full-decode-20261207 436ec6e24f6e088ba892b5787271350fdde7f2a3 CI47728784818 both Linux/Windows PASS. 96 paired ABBA/BAAB blocks across 300/4096/16384 full decode records, all 384 arms exact against scalar. Linux paired -4.09/+0.84/-0.87% (8/16 wins each), Windows -0.60/-3.03/-2.78% (13/12/11 wins). Scope synthetic full decode, compare current packed vs PDEP not upstream SIMD. Older slow BMI2 CPUs unmeasured; leave #565 unchanged pending safe CPU admission/representative benefit, existing opt-in preserved.
 - #608/#670 still Draft/mergeable, no new tester response since earlier external regression. Wave64 actual Wave64 execution unavailable in WARP, previous ownership restriction on #574 maintained. Dev P1 WARP device removed/fixture recovery fa78af77 CI47728797895, no handoff; Dev2 sampler-table hoist 6850b8f8 CI47728807017 not handed off. DR XVIII empty-list awaits Dev pin. Shadow IA, Root Table, A3/A6 and gameplay regressions remain outstanding; no upstream merge/force-push, no HWRT/DR XV changes, no physical FPS claim.
+
+
+### PR — Buffer Sweep release fixture repair (2026-12-07)
+- CI47728615893 job146332562913 failed exact visit-count check disjoint 768 vs 512; retained span oracle had passed. Source audit: full reset may mark remade descriptors dirty via note_buffer; previous overlap reset can contaminate next disjoint workload. Test-only 459902a1b7f357ef20a3ad2ba27a580c83a0fbbc verifies full reset spans and visits, drains setup-only dirty marks before measured writes (no concurrent publishers in this fixture). Concurrent oracle unchanged. CI47729824816 queued; no production edits or publication yet.
+| Partial release sweep (16 paired samples/mode) | Baseline pooled median µs | Candidate pooled median µs | Paired median delta µs | Paired median % | Wins |
+|---|---:|---:|---:|---:|---:|
+| Cold | 378.25 | 377.65 | +1.65 | +0.44% | 7/16 |
+| Idle | 73.55 | 73.10 | -0.45 | -0.62% | 11/16 |
+| Sparse | 162.30 | 140.95 | -19.95 | -12.48% | 9/16 |
+| Overlap | 766.70 | 616.95 | -115.35 | -16.42% | 15/16 |
+- Partial failed-run evidence only, not a promotion gate. Cold inconclusive. A2 #469 integration must reconcile 122 commits behind relative to public head, merge base 9469e2a8, not replace entire old source files. A1 CI47729162865 running at check.
