@@ -195,7 +195,7 @@ impl Capture {
     pub(crate) fn cpu_bytes(&self)->Option<&[u8]> {
         match &self.payload {
             Payload::Cpu(bytes)=>Some(bytes),
-            Payload::Shared{bytes,from,to}=>Some(&bytes[*from..*to]),
+            Payload::Shared{bytes,from,to,..}=>Some(&bytes[*from..*to]),
             #[cfg(windows)]
             Payload::Staged(_)=>None,
         }
