@@ -227,7 +227,8 @@ std::arch::global_asm!(
     "jmp .Ldr15_next",
     "victory_event_sparse_after:",
     ".Ldr15_done:",
-    "mov eax, r10d",
+    // Low 16 bits are the exact mask; bit 32 is a late-mismatch hint.
+    "mov rax, r10",
     "vzeroupper",
     "ret",
     "victory_event_sparse_failed:",
@@ -378,12 +379,24 @@ pub(crate) fn compare_event_sparse(dst:&mut[u8],src:usize,prior:&[u8])->Option<V
     }
     let mut masks=Vec::new();
     masks.try_reserve_exact(dst.len().div_ceil(64<<10)).ok()?;
+    let mut full_group=false;
     for at in (0..dst.len()).step_by(64<<10){
         let pages=(dst.len()-at).min(64<<10)/4096;
-        let mask=unsafe{victory_event_sparse(dst.as_mut_ptr().add(at),
-            (src+at) as *const u8,prior.as_ptr().add(at),pages)};
+        // A group with dense late mismatches predicts the next group
+        // should use the original full fused loop. This is only a
+        // performance hint, never a skipped comparison or source read.
+        let mask=unsafe{
+            let out=dst.as_mut_ptr().add(at);
+            let live=(src+at) as *const u8;
+            let old=prior.as_ptr().add(at);
+            if full_group{victory_event_compare(out,live,old,pages)}
+            else{victory_event_sparse(out,live,old,pages)}
+        };
         if mask>>63!=0{return None;}
-        masks.push(mask as u16);
+        let late=full_group || mask&(1u64<<32)!=0;
+        let bits=mask as u16;
+        full_group=late && bits.count_ones() as usize*2>=pages;
+        masks.push(bits);
     }
     #[cfg(test)]
     FUSED_EVENT_BYTES.fetch_add(dst.len() as u64,Ordering::Relaxed);
@@ -864,6 +877,24 @@ mod tests {
             assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protect),0);
         }
         assert_eq!(compare_event_sparse(&mut sparse,src.0 as usize,&old).unwrap(),expected);
+        // A dense late-mismatch group selects the original leaf for the
+        // next group. A sparse group then restores mismatch-first capture.
+        let src=Pages::new(48*4096);
+        let old=vec![0x31u8;src.1];
+        unsafe{src.0.write_bytes(0x31,src.1);}
+        for page in (0..16).chain([16,32]){
+            unsafe{src.0.add(page*4096+4095).write(0x92);}
+        }
+        let mut full=vec![0u8;src.1];
+        let mut sparse=vec![0xAAu8;src.1];
+        let expected=compare_event(&mut full,src.0 as usize,&old).unwrap();
+        assert_eq!(expected,[0xffff,1,1]);
+        assert_eq!(compare_event_sparse(&mut sparse,src.0 as usize,&old).unwrap(),expected);
+        for page in (0..16).chain([16,32]){
+            let range=page*4096..(page+1)*4096;
+            assert_eq!(sparse[range.clone()],full[range]);
+        }
+        assert!(sparse[33*4096..34*4096].iter().all(|&b|b==0xAA));
     }
 
     /// Missing, forbidden and read-only pages: the copy fails, at any byte,
