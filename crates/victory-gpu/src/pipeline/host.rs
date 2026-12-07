@@ -579,17 +579,39 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
-        } else {
-            let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
-                (None, None) => return refuse("no vertex or mesh shader", shaders),
+        // The supported stage set is bounded to one or two entries.
+        // Retain the original heap-backed construction in the test arm.
+        let legacy_stages;
+        let stage_storage;
+        let stages: &[(&Arc<Shader>,D3D12_SHADER_VISIBILITY)] = if COPY_CODE {
+            legacy_stages = if let Some(cs) = compute {
+                vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+            } else {
+                let first = match (mesh, find("vertex")) {
+                    (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
+                    (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
+                    (None, None) => return refuse("no vertex or mesh shader", shaders),
+                };
+                let mut stages = vec![first];
+                stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+                stages
             };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
-            stages
+            &legacy_stages
+        } else {
+            let first = if let Some(cs)=compute {
+                (cs,D3D12_SHADER_VISIBILITY_ALL)
+            } else {
+                match (mesh,find("vertex")) {
+                    (Some(ms),_) => (ms,D3D12_SHADER_VISIBILITY_MESH),
+                    (None,Some(vs)) => (vs,D3D12_SHADER_VISIBILITY_VERTEX),
+                    (None,None) => return refuse("no vertex or mesh shader",shaders),
+                }
+            };
+            let second=if compute.is_none() {
+                find("pixel").map(|ps|(ps,D3D12_SHADER_VISIBILITY_PIXEL))
+            } else { None };
+            stage_storage=[first,second.unwrap_or(first)];
+            &stage_storage[..1+usize::from(second.is_some())]
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse(
@@ -599,7 +621,7 @@ impl HostPipeline {
         }
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
-            for (s, _) in &stages {
+            for (s, _) in stages {
                 s.translated()?;
             }
         }
@@ -625,7 +647,7 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
+        for &(shader, visibility) in stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
