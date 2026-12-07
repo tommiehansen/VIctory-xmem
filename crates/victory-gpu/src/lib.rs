@@ -92,6 +92,16 @@ mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+pub mod semantic_copyback;
+pub mod semantic_memory;
+pub mod semantic_pager;
+pub(crate) mod semantic_pieces;
+pub(crate) mod semantic_ranges;
+pub(crate) mod semantic_heap;
+pub mod semantic_observer;
+#[cfg(any(windows, test))]
+pub mod rootsize;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
@@ -150,11 +160,12 @@ pub(crate) fn two(x: f64) -> f64 {
 #[cfg(windows)]
 pub use inplace::{
     page_shown_at, title_memory_freeing, title_memory_section, title_memory_section_gone,
-    title_memory_view,
+    title_memory_view, title_memory_mapping_aliases,
 };
 #[cfg(windows)]
 pub use watch::{
     Coming, Queued, Remapping, kernel_writing, reading as kernel_will_read, stream_completed,
+    begin_native_stream_write, stream_retry,
     title_memory_allocated, title_memory_coming, title_memory_freed, title_memory_mapped_batch,
     title_memory_queued, title_memory_queued_physical, title_memory_remapped,
     title_memory_remapping, title_memory_unmapping, title_memory_unmapping_batch,
