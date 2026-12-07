@@ -1,7 +1,7 @@
-name: Dev2 DR22 vector CBV cross-row fusion exact and AMD ISA
+name: Dev2 DR23 cross-row CBV delta against qualified parent exact and AMD ISA
 on:
   push:
-    branches: ['dev2/dr22-vector-cbv-cross-row-20261207']
+    branches: ['dev2/dr23-cross-row-delta-qualification-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
           grep 'DR22_VECTOR_CBV_EXACT count=1386' exact.log
           cargo test --locked -p victory-shader --lib dr22_vector_cbv_export -- --ignored --nocapture --test-threads=1 | tee abi.log
           test "$(grep -c DR22_VECTOR_CBV_EXPORT abi.log)" = 20
-          for i in 6 9; do cmp "abi/dpp-quad-$i-0.dxil" "abi/dpp-quad-$i-1.dxil"; done
+          for i in 0 1 2 3 4 6 9; do cmp "abi/dpp-quad-$i-0.dxil" "abi/dpp-quad-$i-1.dxil"; done
       - uses: actions/upload-artifact@v4
         with:
           name: dr19-dpp-quad-dxil
