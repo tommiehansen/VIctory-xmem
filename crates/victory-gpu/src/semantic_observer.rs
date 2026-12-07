@@ -590,7 +590,23 @@ pub unsafe fn fill_piece_memory(at:usize,len:usize)->bool{
     if !pieces_open() || len==0{return true;}
     let Some(span)=Span::new(at,len)else{return false;};
     let Some(host)=crate::host::host()else{return false;};
-    let targets=read_registry(|r|r.piece_fill_targets(span)).unwrap_or_default();
+    let targets=read_registry(|r|r.native_cpu_copy_targets(span)).flatten();
+    let Some(targets)=targets else{return false;};
+    if targets.len()>1{
+        let Some(size)=targets.iter().try_fold(0usize,|sum,(_,range)|
+            sum.checked_add(range.len().checked_next_multiple_of(16)?))else{return false;};
+        let Some(arena)=crate::host::send::EventStaging::reserve_piece(host,size)else{return false;};
+        return crate::watch::stable_mapping(||{
+            if targets.iter().any(|(_,range)|!private_piece_system(range.start(),range.len()) ||
+                !crate::texture::committed(range.start() as *const u8,range.len())){return false;}
+            let mut queued=false;
+            with_registry(|r|{
+                queued=r.queue_piece_fill_batch(span,&targets,arena);
+                if queued{PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+            });
+            queued
+        }).unwrap_or(false);
+    }
     for (old,range) in targets{
         let Some(needs)=read_registry(|r|r.piece_fill_needs_staging(old,range)).flatten()else{return false;};
         let mut arena=if needs{
