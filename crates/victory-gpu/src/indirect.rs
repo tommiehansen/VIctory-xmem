@@ -1174,7 +1174,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[ignore = "real translated guest replication and native recorder"]
     fn dr34_replication_guest_exact() {
         use crate::semantic_replication::{self as rep, Key, View, Route};
-        use victory_shader::{ir,resource,structure,io,emit,Container};
+        use victory_shader::{spill,resource,structure,io,emit,Container};
         let native=rep::fixture_native();
         assert!(rep::matches(std::slice::from_ref(&native)));
         let mut container=[0u8;32];
@@ -1182,7 +1182,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         container[20]=1; container[24]=32;
         let container=Container::parse(&container).unwrap();
         let lower=|native:&victory_shader::NativeProgram|{
-            let p=ir::build(&native.code,native.wave64,native.vgprs).expect("native IR");
+            let p=spill::build(native).expect("native IR");
             let st=structure::structure(&p).expect("structure");
             let res=resource::track(&p,&native.layout,native.stage,Some(&st)).expect("resources");
             let io=io::raise(&p,native).expect("IO");
