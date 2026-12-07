@@ -435,6 +435,13 @@ pub(crate) fn depth_owners(this:This)->Option<(std::sync::Arc<HostTexture>,Optio
     hosted(this,true)
 }
 
+/// A full private depth allocation cannot be evicted, mip-grown, or
+/// detached by copy_target. Do not retain replaceable or pooled copies.
+#[cfg(windows)]
+pub(crate) fn stable_depth_owner(this:This,host:&HostTexture)->bool {
+    resource(this).desc.flags&2!=0 && host.base==0 && !host.filled && host.piece.is_none()
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
 pub(crate) fn twin_resource<'a>(

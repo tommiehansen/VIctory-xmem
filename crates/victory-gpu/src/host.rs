@@ -5422,6 +5422,11 @@ impl HostList {
     /// table retains the depth Arc; the twin map retains both when needed.
     pub(crate) fn settle_depth_target(&self,resource:crate::object::This,wanted:u32,write:bool) {
         let Some((depth,twin))=crate::resource::depth_owners(resource) else {return;};
+        self.settle_depth_owned(depth,twin,wanted,write);
+    }
+
+    pub(crate) fn settle_depth_owned(&self,depth:std::sync::Arc<crate::resource::HostTexture>,
+        twin:Option<std::sync::Arc<crate::resource::Twin>>,wanted:u32,write:bool) {
         if let Some(twin)=twin {
             self.twin_use_owned(&depth,&twin,false,write);
         }

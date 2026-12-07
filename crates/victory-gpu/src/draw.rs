@@ -493,6 +493,8 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    // One-shot binding owner, only for stable full private depth resources.
+    depth_bound_owner: Option<(u64, std::sync::Arc<crate::resource::HostTexture>, Option<std::sync::Arc<crate::resource::Twin>>)>,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -1444,9 +1446,27 @@ impl State {
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
+        self.depth_bound_owner = None;
         self.depth_state = DEPTH_WRITE;
+        #[cfg(test)]
+        let legacy = match option_env!("VICTORY_DR35_COMPILE_ARM") {
+            Some("baseline")=>true,Some("candidate")=>false,_=>DR24_TWIN_LEGACY.get(),
+        };
+        #[cfg(not(test))]
+        let legacy=false;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let texture = if legacy {
+                crate::resource::host_resource(record.resource)?
+            } else {
+                let (owner,twin)=crate::resource::depth_owners(record.resource)?;
+                // SAFETY: identical resource-held lifetime to host_resource;
+                // stable depth owners additionally remain held until settlement.
+                let texture=unsafe {&*std::ptr::from_ref(&owner.texture)};
+                if crate::resource::stable_depth_owner(record.resource,&owner) {
+                    self.depth_bound_owner=Some((list.epoch(),owner,twin));
+                }
+                texture
+            };
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
@@ -2015,7 +2035,12 @@ impl State {
                 list.twin_use(self.depth as This,false,true);
                 crate::list::ensure_state(list,self.depth as This,state);
             } else {
-                list.settle_depth_target(self.depth as This,state,self.depth_state!=DEPTH_READ);
+                let write=self.depth_state!=DEPTH_READ;
+                match self.depth_bound_owner.take() {
+                    Some((epoch,depth,twin)) if epoch==list.epoch() =>
+                        list.settle_depth_owned(depth,twin,state,write),
+                    _=>list.settle_depth_target(self.depth as This,state,write),
+                }
             }
         }
         self.settled = (list.epoch(), self.depth, settled_state);
