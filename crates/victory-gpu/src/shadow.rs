@@ -113,6 +113,17 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// they were.
 pub(crate) static CARD_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCAN_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn scan_optimized() -> bool {
+    #[cfg(test)]
+    if TEST_SCAN_BASELINE.get() { return false; }
+    true
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory and their
 /// bytes.
 pub(crate) fn card_stats() -> [u64; 4] {
@@ -120,9 +131,20 @@ pub(crate) fn card_stats() -> [u64; 4] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    for shadow in carded_copies() {
-        out[2] += 1;
-        out[3] += shadow.len;
+    if scan_optimized() {
+        // Count live owners in registry order without an intermediate Vec.
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.retain(|weak| {
+            let Some(shadow) = weak.upgrade() else { return false; };
+            out[2] += 1;
+            out[3] += shadow.len;
+            true
+        });
+    } else {
+        for shadow in carded_copies() {
+            out[2] += 1;
+            out[3] += shadow.len;
+        }
     }
     out
 }
@@ -133,20 +155,25 @@ pub(crate) fn card_stats() -> [u64; 4] {
 /// side (`Host::card_before`).
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
+    let optimized = scan_optimized();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                joined(std::mem::take(&mut *dirty))
-            })
-            .unwrap_or_default();
+        let ranges = if optimized {
+            shadow.card.as_ref()
+                .map(|c| drain_if_touched(&c.touched,&c.dirty))
+                .unwrap_or_default()
+        } else {
+            shadow.card.as_ref()
+                .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+                .map(|c| {
+                    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    joined(std::mem::take(&mut *dirty))
+                })
+                .unwrap_or_default()
+        };
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
@@ -193,6 +220,47 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
         .collect()
 }
 
+fn drain_dirty(
+    touched: &std::sync::atomic::AtomicBool,
+    ranges: &Mutex<Vec<(usize, usize)>>,
+) -> Vec<(usize, usize)> {
+    let mut dirty = ranges.lock().unwrap_or_else(|e| e.into_inner());
+    touched.store(false, Ordering::Release);
+    let ranges = std::mem::take(&mut *dirty);
+    drop(dirty);
+    joined_in_place(ranges)
+}
+
+// The producer holds the dirty-range lock through publication. A clean
+// observation can skip the lock; a later publication survives the scan.
+fn drain_if_touched(
+    touched: &std::sync::atomic::AtomicBool,
+    ranges: &Mutex<Vec<(usize, usize)>>,
+) -> Vec<(usize, usize)> {
+    if !touched.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    drain_dirty(touched, ranges)
+}
+
+fn joined_in_place(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() < 2 { return ranges; }
+    ranges.sort();
+    let mut used = 1;
+    for i in 1..ranges.len() {
+        let (from,to) = ranges[i];
+        let last = &mut ranges[used-1];
+        if from <= last.1 {
+            last.1 = last.1.max(to);
+        } else {
+            ranges[used] = (from,to);
+            used += 1;
+        }
+    }
+    ranges.truncate(used);
+    ranges
+}
+
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
@@ -210,7 +278,24 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod card_tests {
-    use super::joined;
+    use super::{joined,joined_in_place};
+
+    #[test]
+    fn inplace_dirty_ranges_match_original() {
+        let mut rng=7u64;
+        for n in 0..256 {
+            for shape in 0..8 {
+                let mut ranges=Vec::new();
+                for i in 0..n {
+                    rng^=rng<<13; rng^=rng>>7; rng^=rng<<17;
+                    let from=if shape==0 {i*64} else if shape==1 {(n-i)*64} else {(rng as usize)&4095};
+                    ranges.push((from,from+((rng>>32) as usize & 127)+1));
+                }
+                assert_eq!(joined(ranges.clone()),joined_in_place(ranges));
+            }
+        }
+    }
+
 
     #[test]
     fn ranges_join_where_they_touch() {
@@ -2062,4 +2147,162 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod scan_only_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn adaptive_scan_load_preserves_publication() {
+        let touched=AtomicBool::new(false);
+        let ranges=Mutex::new(Vec::new());
+        // A producer can be writing before it publishes its generation.
+        let mut held=ranges.lock().unwrap();
+        held.push((0,64));
+        assert!(drain_if_touched(&touched,&ranges).is_empty());
+        touched.store(true,Ordering::Release);
+        drop(held);
+        assert_eq!(drain_if_touched(&touched,&ranges),vec![(0,64)]);
+        assert!(!touched.load(Ordering::Acquire));
+        assert!(drain_if_touched(&touched,&ranges).is_empty());
+        // Publication racing a dirty drain must either be in that drain
+        // or remain published for the next one.
+        for _ in 0..256 {
+            {
+                let mut held=ranges.lock().unwrap();
+                held.push((64,128));
+                touched.store(true,Ordering::Release);
+            }
+            std::thread::scope(|scope| {
+                let drain=scope.spawn(|| drain_if_touched(&touched,&ranges));
+                {
+                    let mut held=ranges.lock().unwrap();
+                    held.push((128,192));
+                    touched.store(true,Ordering::Release);
+                }
+                let mut consumed=drain.join().unwrap();
+                consumed.extend(drain_if_touched(&touched,&ranges));
+                assert_eq!(joined(consumed),vec![(64,192)]);
+                assert!(!touched.load(Ordering::Acquire));
+                assert!(ranges.lock().unwrap().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "production carded statistics with real D3D12 buffers"]
+    fn pr_event_card_stats_paired() {
+        use std::{hint::black_box,time::Instant};
+        let _host = host().expect("D3D12 device");
+        TEST_SCAN_BASELINE.set(false);
+        let initial = card_stats();
+        for n in [64usize,256,1024] {
+            let copies: Vec<_> = (0..n).map(|i| two_sided((0x2000000000usize + i*65536) as u64,256,false).expect("two sided copy")).collect();
+            let expected = [initial[2] + n as u64, initial[3] + (n*256) as u64];
+            let run = |event: bool| {
+                TEST_SCAN_BASELINE.set(!event);
+                let started = Instant::now();
+                for _ in 0..64 {
+                    let stats = black_box(card_stats());
+                    assert_eq!([stats[2],stats[3]], expected);
+                }
+                started.elapsed().as_nanos()
+            };
+            run(false); run(true);
+            for pair in 0..16 {
+                let (b,c) = if pair%2==0 { (run(false),run(true)) }
+                    else {let c=run(true); (run(false),c)};
+                println!("PR_EVENT_CARD_STATS n={n} pair={pair} baseline_ns={b} candidate_ns={c}");
+            }
+            TEST_SCAN_BASELINE.set(false);
+            drop(copies);
+            let final_stats = card_stats();
+            assert_eq!([final_stats[2],final_stats[3]],[initial[2],initial[3]]);
+        }
+        TEST_SCAN_BASELINE.set(false);
+    }
+
+    #[test]
+    #[ignore = "production upload path with mapped staging, prelude, queue and fence"]
+    fn adaptive_production_upload_paired() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = host().expect("D3D12 device");
+        for n in [64usize,256,1024] {
+            TEST_SCAN_BASELINE.set(false);
+            let copies: Vec<_> = (0..n).map(|i| two_sided((0x2000000000usize + i*65536) as u64,256,false).expect("two sided copy")).collect();
+            let back = host.read_back_buffer((n*256) as u64).unwrap();
+            let list = host.new_list().unwrap();
+            for active in [1,n/4,n] {
+                let run = |event: bool, seed: u8| {
+                    // Previous arm completed and verified.
+                    TEST_SCAN_BASELINE.set(false);
+                    assert!(card_dirty().is_empty());
+                    TEST_SCAN_BASELINE.set(!event);
+                    let mut expected = vec![0u8;n*256];
+                    // Seed all copies outside the measurement with known bytes.
+                    for sh in &copies {
+                        unsafe { std::ptr::write_bytes(sh.data,0,256); }
+                        sh.card_changed_runs(std::iter::once((0,256)));
+                    }
+                    list.close();
+                    host.execute(&[&list]);
+                    list.reset();
+                    // The initial full seed is not part of a measured
+                    // sparse epoch. Use four successive fenced submissions
+                    // to include dense prediction and steady-state costs.
+                    if event {
+                        assert!(card_dirty().is_empty());
+                    }
+                    let before = CARD_STATS[0].load(Ordering::Relaxed);
+                    let start = Instant::now();
+                    for turn in 0..4 {
+                        for i in 0..active {
+                            let at = (turn * active + i) % n;
+                            let value = seed.wrapping_add(at as u8).wrapping_add(turn as u8);
+                            unsafe { std::ptr::write_bytes(copies[at].data,value,256); }
+                            copies[at].card_changed_runs(std::iter::once((0,256)));
+                            expected[at*256..(at+1)*256].fill(value);
+                        }
+                        list.close();
+                        host.execute(&[&list]);
+                        list.reset();
+                    }
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(CARD_STATS[0].load(Ordering::Relaxed)-before,(4*active*256) as u64);
+                    // Read every destination independently after the timed
+                    // submission, including the clean copies.
+                    for (i,sh) in copies.iter().enumerate() {
+                        list.keep(&sh.buffer);
+                        unsafe { list.list.CopyBufferRegion(&back,(i*256) as u64,&sh.buffer,0,256); }
+                    }
+                    list.keep(&back);
+                    list.close();
+                    host.execute(&[&list]);
+                    let mut ptr = std::ptr::null_mut();
+                    unsafe { back.Map(0,None,Some(&mut ptr)).unwrap(); }
+                    assert!(!ptr.is_null());
+                    assert_eq!(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(),n*256) },expected.as_slice());
+                    unsafe { back.Unmap(0,None); }
+                    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+                    assert_eq!(host.log_messages(),None);
+                    list.reset();
+                    ns
+                };
+                run(false,1); run(true,2);
+                for block in 0..8 {
+                    for (arm,event) in (if block%2==0 {[false,true,true,false]} else {[true,false,false,true]}).into_iter().enumerate() {
+                        println!("ADAPTIVE_UPLOAD_EXACT n={n} active={active} block={block} event={event} ns={}",run(event,(block*4+arm+3) as u8));
+                    }
+                }
+            }
+            TEST_SCAN_BASELINE.set(false);
+            drop(copies);
+            let _ = carded_copies();
+            let _ = card_dirty();
+        }
+        TEST_SCAN_BASELINE.set(false);
+    }
 }
