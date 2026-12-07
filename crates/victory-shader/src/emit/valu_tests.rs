@@ -2879,3 +2879,89 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+// Single and chained division scale, including the second (VCC) result.
+fn dr23_div_scale_shader(case: usize) -> HostShader {
+    let scale = |dst, a, d, n| {
+        let mut words = vop3(0x16d, dst, vgpr(a), vgpr(d), vgpr(n));
+        words[0] |= 106 << 8;
+        words
+    };
+    let body = match case {
+        0 => scale(0, 1, 1, 2).to_vec(),
+        1 => scale(0, 2, 1, 2).to_vec(),
+        2 => scale(0, 3, 1, 2).to_vec(),
+        3 => [scale(5, 1, 1, 2), scale(0, 2, 5, 2)].concat(),
+        4 => {
+            let mut words = scale(0, 1, 1, 2).to_vec();
+            // cndmask returns the scale result or a separate value via VCC.
+            words.push(0x01 << 25 | 4 << 9 | u32::from(vgpr(0)));
+            words
+        }
+        5 => vop3(0x15f, 0, vgpr(3), vgpr(1), vgpr(2)).to_vec(),
+        6 => vec![vop1(1, 0, vgpr(1))],
+        _ => unreachable!(),
+    };
+    let shader = build_valu_cs(&body);
+    let hits = if lower::TEST_DIV_SCALE_FUSION.get() && case < 5 {
+        if case == 3 { 2 } else { 1 }
+    } else { 0 };
+    assert_eq!(lower::TEST_DIV_SCALE_HITS.get(), hits, "activation {case}");
+    shader
+}
+
+#[test]
+#[ignore = "actual WARP differential for division scaling and carry"]
+fn dr23_div_scale_exact() {
+    let bits = [
+        0, 0x80000000, 1, 0x007fffff, 0x00800000, 0x0b800000,
+        0x0c000000, 0x3f800000, 0xbf800000, 0x4f800000, 0x73800000,
+        0x74000000, 0x7f7fffff, 0x7f800000, 0x7fc01234, 0x7f801234,
+    ];
+    let mut cases = Vec::new();
+    for (i, &d) in bits.iter().enumerate() {
+        for (j, &n) in bits.iter().enumerate() {
+            cases.push([d, n, bits[(i+3*j)%bits.len()], 0x10203040]);
+        }
+    }
+    let mut checked = 0;
+    for case in 0..7 {
+        let mut expected = Vec::new();
+        for fast in [false, true] {
+            lower::TEST_DIV_SCALE_FUSION.set(fast);
+            lower::TEST_DIV_SCALE_HITS.set(0);
+            let shader = dr23_div_scale_shader(case);
+            let mut seen = 0;
+            run_cases_on(&shader, &cases, &[("warp", true)], |_, i, _, got| {
+                if fast { assert_eq!(got, expected[i], "case={case} input={i}"); }
+                else { expected.push(got); }
+                seen += 1;
+            });
+            assert_eq!(seen, cases.len(), "WARP must execute every case");
+            checked += seen;
+        }
+    }
+    lower::TEST_DIV_SCALE_FUSION.set(true);
+    assert_eq!(checked, 3584);
+    println!("DR23_DIV_SCALE_EXACT count={checked}");
+}
+
+#[test]
+#[ignore = "paired division-scale compiler exports"]
+fn dr23_div_scale_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for case in 0..7 {
+        for mode in [0,1] {
+            lower::TEST_DIV_SCALE_FUSION.set(mode==1);
+            lower::TEST_DIV_SCALE_HITS.set(0);
+            let shader = dr23_div_scale_shader(case);
+            let stem = dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"), &shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"), shader.user_data_dwords().to_string()).unwrap();
+            println!("DR23_DIV_SCALE_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_DIV_SCALE_FUSION.set(true);
+}
