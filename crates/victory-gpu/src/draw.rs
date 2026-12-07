@@ -2009,13 +2009,14 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_with_replication::<false>(list,p,compute,None)
+        self.bind_with_replication::<false>(list,p,compute,None,false)
     }
 
     // Compile the ordinary bind without any capture branches. Only the
     // narrowly admitted canonical replication dispatch instantiates true.
     fn bind_with_replication<const CAPTURE:bool>(&mut self,list:&HostList,p:&HostPipeline,compute:bool,
-        mut replication:Option<&mut crate::semantic_replication::CanonicalBinding>)->bool {
+        mut replication:Option<&mut crate::semantic_replication::CanonicalBinding>,defer_guest:bool)->bool {
+        let defer_guest=CAPTURE && defer_guest;
         if CAPTURE && let Some(binding)=replication.as_deref_mut(){*binding=Default::default();}
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -2075,7 +2076,7 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if !defer_guest && self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2088,7 +2089,7 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if !defer_guest && self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
@@ -2246,12 +2247,22 @@ impl State {
                 if CAPTURE && let Some(binding)=replication.as_deref_mut(){
                     binding.capture(&t.host,values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                // The exact canonical vector route needs no guest root commands.
+                // Keep the original computed words for a refused replacement.
+                if defer_guest {
+                    let mut saved=[0u32;64];
+                    saved[..values.len()].copy_from_slice(values);
+                    replication.as_deref_mut().expect("deferred canonical bind").deferred=Some((param,dwords,saved));
+                    #[cfg(test)]
+                    crate::semantic_replication::STATE_TEST_DEFERRED.set(crate::semantic_replication::STATE_TEST_DEFERRED.get()+1);
+                } else {
+                    // SAFETY: an open list; values covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -4488,10 +4499,23 @@ impl State {
             && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
             && crate::semantic_replication::enabled();
         let canonical=eligible && victory_shader::emit::records()!=0;
+        // No other root arguments, descriptor tables, memory directory or
+        // material/ambient work may depend on the deferred guest binding.
+        let defer_guest=canonical && crate::semantic_replication::vector_enabled() && {
+            let stage=&p.stages[0];
+            let t=stage.translated();
+            stage.page_param.is_none() && stage.shader.material_fields.is_none()
+                && stage.user_data.is_some_and(|(_,n)| n<=64)
+                && stage.root_cbvs.is_empty() && stage.root_srvs.is_empty() && stage.root_uavs.is_empty()
+                && t.tables.groups.is_empty() && !t.stores_by_address
+                && t.host.root_srvs.is_empty() && t.host.root_uavs.is_empty()
+                && t.host.user_data.iter().all(|u|matches!(u.root,RootType::Other(k)
+                    if k==victory_shader::emit::USER_ROOT_ADDRESS || k==victory_shader::emit::USER_ROOT_ADDRESS+1))
+        };
         let mut binding=crate::semantic_replication::CanonicalBinding::default();
         let bound=if canonical {
-            self.bind_with_replication::<true>(list,p,true,Some(&mut binding))
-                && (!self.planes_due(list) || self.bind_with_replication::<true>(list,p,true,Some(&mut binding)))
+            self.bind_with_replication::<true>(list,p,true,Some(&mut binding),defer_guest)
+                && (!self.planes_due(list) || self.bind_with_replication::<true>(list,p,true,Some(&mut binding),defer_guest))
         } else {
             self.bind(list,p,true) && (!self.planes_due(list) || self.bind(list,p,true))
         };
@@ -4559,6 +4583,26 @@ impl State {
         if replaced {
             self.copied();
         } else {
+            if let Some((param,dwords,values))=binding.deferred.as_ref(){
+                // The ordinary bind already performed every CPU-side action.
+                // Restore only the guest commands that were never emitted.
+                let root=p.root.as_raw() as usize;
+                let pipeline=p.pso.as_raw() as usize;
+                unsafe{
+                    if self.host_roots[1]!=root{
+                        list.list.SetComputeRootSignature(&p.root);
+                        self.host_roots[1]=root;
+                    }
+                    if self.host_pipeline!=pipeline{
+                        list.list.SetPipelineState(&p.pso);
+                        self.host_pipeline=pipeline;
+                        list.bind_pipeline(&p.name,&p.pso,&p.root);
+                    }
+                    list.list.SetComputeRoot32BitConstants(*param,*dwords,values.as_ptr().cast(),0);
+                }
+                #[cfg(test)]
+                crate::semantic_replication::STATE_TEST_DEFERRED_FALLBACK.set(crate::semantic_replication::STATE_TEST_DEFERRED_FALLBACK.get()+1);
+            }
             unsafe { list.list.Dispatch(x, y, z) };
         }
         #[cfg(feature = "diagnostics")]
@@ -6824,6 +6868,7 @@ fn dr39_replication_state_exact() {
         rep::STATE_TEST_DOUBLING_HITS.set(0);
         rep::STATE_TEST_VECTOR_HITS.set(0);
         rep::STATE_TEST_CAPTURES.set(0);
+        rep::STATE_TEST_DEFERRED.set(0);
         rep::STATE_TEST_REFUSAL.set("not attempted");
         let started=std::time::Instant::now();
         state.dispatch(&list,groups,1,1,0);
@@ -6840,6 +6885,7 @@ fn dr39_replication_state_exact() {
         assert_eq!(actual_vector,u32::from(vector&&expected_hit),"actual vector activation");
         vector_hits+=actual_vector;
         if actual_vector!=0{
+            assert_eq!(rep::STATE_TEST_DEFERRED.get(),1,"guest root commands must be deferred");
             assert_eq!(state.host_pipeline,0);
             assert_eq!(state.host_roots[1],0);
         }
@@ -6939,6 +6985,44 @@ fn dr39_replication_state_exact() {
             }
             assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
             println!("DR44_VECTOR_REBIND_EXACT words={}",DST_BYTES/4);
+        });
+        // Eligible shader, but changed source refuses the native placement.
+        // The saved original root commands must execute on the same list.
+        crate::pipeline::with_replication_fixture(&native,|pipeline|{
+            let list=host.new_list().unwrap();
+            unsafe{
+                list.list.CopyBufferRegion(&source,0,&initial,0,PAGE);
+                list.list.CopyBufferRegion(&destination,0,&initial,PAGE,DST_BYTES);
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(&source,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+                    crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON),
+                ]);
+            }
+            let mut state=State::default();state.set_pipeline(pipeline);
+            state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
+            rep::STATE_TEST_ON.set(Some(true));rep::STATE_TEST_HITS.set(0);
+            rep::STATE_TEST_DEFERRED.set(0);rep::STATE_TEST_DEFERRED_FALLBACK.set(0);
+            state.dispatch(&list,256,1,1,0);
+            assert_eq!(rep::STATE_TEST_HITS.get(),1);
+            state.set_view(true,0,src+4096);
+            state.dispatch(&list,256,1,1,0);
+            assert_eq!(rep::STATE_TEST_HITS.get(),1);
+            assert_eq!(rep::STATE_TEST_DEFERRED.get(),2);
+            assert_eq!(rep::STATE_TEST_DEFERRED_FALLBACK.get(),1);
+            unsafe{
+                list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
+                list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            list.close();host.execute(&[&list]);
+            for i in 0..DST_BYTES/4{
+                let expected=if i>=8 && i<8+256*64{
+                    (1024+((i-8) as u32)%1024).wrapping_mul(0x9e3779b9)^0x1234abcd
+                }else{0xfeedface};
+                assert_eq!(unsafe{back_ptr.cast::<u32>().add(i as usize).read_volatile()},expected,"deferred fallback word {i}");
+            }
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            println!("DR46_DEFERRED_FALLBACK_EXACT words={}",DST_BYTES/4);
         });
     }
     crate::shadow::unregister_replication_window_fixture(src,SOURCE_BYTES);

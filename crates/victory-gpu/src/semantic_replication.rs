@@ -325,6 +325,8 @@ thread_local! {
     pub(crate) static STATE_TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static STATE_TEST_DEFERRED:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+    pub(crate) static STATE_TEST_DEFERRED_FALLBACK:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_CAPTURES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     pub(crate) static STATE_TEST_VECTOR_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static STATE_TEST_DOUBLING_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -358,6 +360,7 @@ pub(crate) fn placement_available(src:u64,src_len:u64,dst:u64,dst_len:u64) -> bo
 pub(crate) struct CanonicalBinding {
     pub addresses: Option<[u64;2]>,
     pub destination_id: Option<u64>,
+    pub deferred: Option<(u32, u32, [u32; 64])>,
 }
 
 impl CanonicalBinding {
