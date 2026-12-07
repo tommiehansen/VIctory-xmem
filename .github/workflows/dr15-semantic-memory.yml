@@ -346,3 +346,53 @@ jobs:
             dr15-async-*.log
             dr15-replay-diagnostics.md
           if-no-files-found: warn
+
+  # Independent runner, not extra samples inside the original eight blocks.
+  # Both strict replay jobs must pass; no selecting a favorable runner.
+  replay-independent:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_FRAMES: '1024'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Independent ABBA/BAAB and matched baseline A/A
+        shell: pwsh
+        run: |
+          $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-replay-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            $env:DR15_REPLAY_MODE = 'baseline'
+            $log = "dr15-control-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
+          }
+      - name: Preserve strict independent decision and report A/A
+        if: always()
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --aa-control --output dr15-aa-control.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dr15-aa-control.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          python validation/dr15-replay-assess.py --require-no-regression
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
+      - name: Retain every independent block
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr15-independent-replay
+          path: |
+            dr15-replay-*.log
+            dr15-control-*.log
+            dr15-replay-assessment.md
+            dr15-aa-control.md
+          if-no-files-found: warn
