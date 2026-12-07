@@ -4151,12 +4151,22 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(windows)]
+    if let Backing::Piece{address,view,..}=&resource(this).backing{
+        if !out.is_null(){unsafe{out.write(std::ptr::null_mut());}}
+        if _sub!=0 || map_range(_read,view.len).is_none(){return E_INVALIDARG;}
+        // A null output is a residency query, not permission to expose
+        // a retired placement or to acquire a CPU mapping without a pointer.
+        // Do not wait, allocate or change the scoped Map depth here.
+        if out.is_null(){
+            return if crate::semantic_observer::piece_view(*address,view.len)
+                .is_some_and(|current|current.same_view(view)){S_OK}else{E_INVALIDARG};
+        }
+    }
     if !out.is_null() {
         #[cfg(windows)]
         if let Backing::Piece{address,view,mapped}=&resource(this).backing{
-            unsafe{out.write(std::ptr::null_mut());}
             let len=view.len;
-            if _sub!=0 || map_range(_read,len).is_none(){return E_INVALIDARG;}
             let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(active)=state.as_mut(){
                 if !crate::semantic_observer::mapped_piece_current(*address,len,&active.view,active.stamp){
@@ -5077,10 +5087,16 @@ mod tests {
         let read=[0usize,4096];
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
         assert!(mapped.is_null(),"unsubmitted writer cannot expose stale CPU bytes");
+        // Residency-only requests never acquire a scope or land the
+        // pending writer. Invalid subresource/range still must be rejected.
+        assert_eq!(map(object,0,read.as_ptr().cast(),std::ptr::null_mut()),S_OK);
+        assert_eq!(map(object,1,read.as_ptr().cast(),std::ptr::null_mut()),E_INVALIDARG);
+        assert!(mapped.is_null());
         writer.close();host.execute(&[&writer]);
         assert_eq!(map(object,1,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
         let invalid=[0usize,4097];
         assert_eq!(map(object,0,invalid.as_ptr().cast(),&mut mapped),E_INVALIDARG);
+        assert_eq!(map(object,0,invalid.as_ptr().cast(),std::ptr::null_mut()),E_INVALIDARG);
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
         assert_eq!(mapped,system.as_mut_ptr());
         let mut expected=vec![0x31u8;4096];
@@ -5116,6 +5132,24 @@ mod tests {
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
         unmap(object,0,empty.as_ptr().cast());
         assert_eq!(events::piece_view(address,4096).unwrap().version,prior);
+        // Keep a read-only CPU mapping open while a later writer is
+        // recorded. A new Map must refuse the stale snapshot, not increment
+        // nesting or return the old bytes as if they were current.
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        let later=host.new_list().unwrap();
+        let latest=events::declare_piece_writer(&later,address,64).unwrap();
+        let (source,ptr)=host.upload_buffer(64).unwrap();
+        unsafe{ptr.write_bytes(0x43,64);}
+        later.keep(&source);
+        unsafe{later.list.CopyBufferRegion(latest.binding.buffer(),latest.offset,&source,0,64);}
+        let mut stale=std::ptr::null_mut();
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut stale),E_INVALIDARG);
+        assert!(stale.is_null());
+        unmap(object,0,empty.as_ptr().cast());
+        later.close();host.execute(&[&later]);
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(&system[..64],&[0x43;64]);
+        unmap(object,0,empty.as_ptr().cast());
         assert_eq!(resource_release(object),0);
         println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
     }
