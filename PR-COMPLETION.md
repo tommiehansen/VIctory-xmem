@@ -1080,3 +1080,7 @@ New independent developer per user. [Checkpoint](https://github.com/tommiehansen
 | Exact D16 texels checked per arm | 16 | 16 | 0 |
 
 - 128 texels checked across eight arms. Test invokes production twin-copy destination seam and real CopyResource/readback, not COM list wrapper. PR owns elapsed/cold/mixed, title frequency, dependency integration and delivery; Dev stops editing exact pin. No measured latency/FPS.
+
+
+### Dev #2 — DR XVI A4 handoff (2026-12-07)
+- Production pin `3f4777ace4436a07e43ae4f7d984056d7a4d5e02`, branch `dev2/dr16-small-indirect-clamps-20261207`; CI 47718712452 PASS. Actual mixed [2,3,4,8,2] bound/ExecuteIndirect: 19 correct dispatches both modes, 2 specialized clamps vs 0 baseline, other widths fallback. Original CI 47717609231: 1,728 exact comparisons; width2 paired total median -52.75 us (-1.80%, 6/8 wins); widths4/8 parked for insufficient gains. PR owns further cold/mixed timing and publication; no FPS claim.
