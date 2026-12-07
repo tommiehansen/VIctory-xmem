@@ -81,8 +81,11 @@ pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
         let native_alias=victory_gpu::semantic_observer::holds_piece(memory,1);
         let fallback=||if native_alias{0}else{original(buf,init,c,d)};
         let Some(size)=get::<u32>(object+8).checked_mul(u32::from(get::<u16>(object+0xc)&0xfff))else{return fallback();};
-        if size==0 || memory==0 || bind&4!=0 || flags&0x1f80==0x980
-            || (bind&3!=0 && !size.is_multiple_of(16)){
+        if size==0 || memory==0 || flags&0x1f80==0x980
+            || (bind&3!=0 && !size.is_multiple_of(16))
+            // Constant views round up to 256 on the host. Admit only
+            // fully initialized aligned extents, not neighbouring bytes.
+            || (bind&4!=0 && (!size.is_multiple_of(256) || (native_alias && !memory.is_multiple_of(256)))){
             return fallback();
         }
         let (gpu,system)=if native_alias{
@@ -118,6 +121,26 @@ pub fn create(original:Four,buf:u64,init:u64,c:u64,d:u64)->u64{
         }else{put::<u64>(object+0x20,0);}
         put::<u64>(object+0x18,system);
         put::<u64>(object+0x38,gpu);
+        if bind&4!=0{
+            // Reference constant-view record: the object's GPU field is
+            // a view-pool record, not the native buffer address itself.
+            let mut slot=[0u64;7];
+            let alloc:extern "system" fn(*mut u64)->u64=std::mem::transmute(a.f(p.calls.view_pool_alloc));
+            alloc(slot.as_mut_ptr());
+            let record=slot[0];
+            assert_ne!(record,0,"title constant-view pool exhausted");
+            put::<u64>(object+0x38,record);
+            let main=a.global(p.device_main) as usize;
+            if get::<u8>(main+0x18)!=0{
+                let view=[gpu,u64::from(size)];
+                let write:extern "system" fn(usize,*const u64,u64)->u64=
+                    std::mem::transmute(get::<usize>(get::<usize>(main)+0x88));
+                write(main,view.as_ptr(),record);
+            }else{
+                put::<u64>(record as usize,gpu.wrapping_add(1<<52));
+                put::<u64>(record as usize+8,((u64::from(size)+15)>>4)|0x2_403C_0000_0000);
+            }
+        }
         1
     }
 }
@@ -128,11 +151,31 @@ pub fn lock(original:Four,record:u64,b:u64,c:u64,d:u64)->u64{
     unsafe{
         let resource=get::<usize>(record as usize+0x30);
         if resource==0{return original(record,b,c,d);}
-        let gpu=get::<u64>(resource+0x38);
+        let field=get::<u64>(resource+0x38);
+        let bind=get::<u16>(resource+0xe);
+        let gpu=if bind&4!=0{
+            victory_gpu::semantic_observer::piece_alias_source(resource,1)
+                .unwrap_or_else(||if field!=0{get::<u64>(field as usize)&((1<<40)-1)}else{0})
+        }else{field};
         if !victory_gpu::semantic_observer::holds_piece(gpu,1){return original(record,b,c,d);}
-        // CPU readback/lock handoff for GPU-written Pieces is not yet
-        // established. Do not expose their stale system copy.
-        if !victory_gpu::semantic_observer::piece_cpu_current(gpu,1){return 0;}
+        if !victory_gpu::semantic_observer::piece_cpu_current(gpu,1){
+            // A GPU-owned piece has no CPU-readable snapshot. Exact
+            // exclusive write-only locks can still fill system bytes
+            // and the shared unlock wrapper captures their new contents.
+            if get::<u8>(record as usize+0x3c)!=2{return 0;}
+            let flags=get::<u16>(resource+0x10);
+            if flags&0x2040!=0{return 0;}
+            let Some(bytes)=get::<u32>(resource+8).checked_mul(u32::from(get::<u16>(resource+0xc)&0xfff))else{return 0;};
+            let Some(address)=victory_gpu::semantic_observer::piece_alias_source(resource,bytes as usize)else{return 0;};
+            if address!=gpu{return 0;}
+            let system=get::<u64>(resource+0x18);
+            if system==0 || bytes==0{return 0;}
+            put::<u64>(record as usize,system);
+            put::<u64>(record as usize+8,0);
+            put::<u64>(record as usize+0x10,0);
+            put::<u32>(record as usize+0x18,bytes);
+            return 1;
+        }
         u64::from(lock_resource(record as usize))
     }
 }

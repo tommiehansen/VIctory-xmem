@@ -9,6 +9,8 @@ use victory_loader::semantic_pager as table;
 static CONFIG:OnceLock<Config>=OnceLock::new();
 static PAGER:OnceLock<Option<Pager>>=OnceLock::new();
 pub static INIT:AtomicUsize=AtomicUsize::new(0);
+pub static ALLOC_MAP:AtomicUsize=AtomicUsize::new(0);
+pub static FREE_MAP:AtomicUsize=AtomicUsize::new(0);
 pub static SPAN:AtomicUsize=AtomicUsize::new(0);
 pub static READBACK:AtomicUsize=AtomicUsize::new(0);
 pub static ITEM_COPY:AtomicUsize=AtomicUsize::new(0);
@@ -55,6 +57,64 @@ fn reserve_piece_aperture(size:usize)->bool {
 /// Does not install or activate any title hooks.
 pub unsafe fn prepare_native(base:usize,readback:Readback)->bool {
     unsafe{prepare(base,reserve_piece_aperture,victory_gpu::semantic_observer::release_piece_memory,readback)}
+}
+
+/// Fully assembled replacement group. Its root setters replace, not
+/// supplement, the two separate root-size hooks.
+fn native_handlers()->table::Handlers{
+    use crate::pieces_front as pieces;
+    use table::Handler;
+    let handler=|address:usize,original:&'static AtomicUsize|Handler{address,original};
+    table::Handlers{
+        pager_init:handler(pager_init as *const () as usize,&INIT),
+        alloc_map:handler(alloc_map as *const () as usize,&ALLOC_MAP),
+        free_map:handler(free_map as *const () as usize,&FREE_MAP),
+        span_encode:handler(span_encode as *const () as usize,&SPAN),
+        readback_dest:handler(readback_dest as *const () as usize,&READBACK),
+        item_copy:handler(item_copy as *const () as usize,&ITEM_COPY),
+        item_free:handler(item_free as *const () as usize,&ITEM_FREE),
+        graphics_root:handler(pieces::graphics_root_view as *const () as usize,&pieces::GRAPHICS_ROOT),
+        compute_root:handler(pieces::compute_root_view as *const () as usize,&pieces::COMPUTE_ROOT),
+        bvh_geometry:handler(pieces::bvh_geometry as *const () as usize,&pieces::BVH_GEOMETRY),
+        uav_alias:handler(pieces::uav_alias as *const () as usize,&pieces::UAV_ALIAS),
+        fills:[
+            handler(pieces::vertex_copy_filled_0 as *const () as usize,&pieces::FILLS[0]),
+            handler(pieces::vertex_copy_filled_1 as *const () as usize,&pieces::FILLS[1]),
+            handler(pieces::vertex_copy_filled_2 as *const () as usize,&pieces::FILLS[2]),
+        ],
+        lifecycle:victory_loader::semantic_events::Replacements{create:pieces::create,lock:pieces::lock},
+    }
+}
+
+/// One pre-title activation path for all 55 sites. The launcher must use
+/// this instead of either separate root-size or heap/lifecycle install.
+/// Not selected by the launcher until full production qualification passes.
+///
+/// # Safety
+/// Caller owns the validated mapped executable; no title thread has run.
+/// No other installer has claimed these sites.
+pub unsafe fn install_native(hash:&str,base:usize,size:usize)->Result<(),victory_loader::detour::Error>{
+    use victory_loader::detour::Error;
+    use victory_gpu::semantic_observer as events;
+    if hash!=table::BUILD || base==0{return Err(Error::UnsupportedBuild);}
+    if !unsafe{prepare_native(base,native_readback())} || !unsafe{crate::pieces_front::prepare(base)}{
+        return Err(Error::AlreadyAttempted);
+    }
+    let lifecycle=victory_loader::semantic_events::Sinks{
+        create:events::create,locked:events::locked,unlocking:events::unlocking,
+        parts_released:events::parts_released,buffer_releasing:events::buffer_releasing,
+        ring_filling:events::ring,taken_rings_making:events::ring,object_rings_making:events::ring,
+    };
+    let heap=victory_loader::heap_events::Sinks{
+        on:events::graphics_on,written:events::graphics_written,cards_own:events::graphics_cards_own,
+        regions:events::graphics_regions,transient_pool:events::graphics_transient_pool,flipped:events::graphics_flipped,
+    };
+    unsafe{table::install(hash,base,size,native_handlers(),lifecycle,heap)?;}
+    events::hooked();
+    events::graphics_production_hooked();
+    victory_gpu::rootsize::hooked();
+    unsafe{activate_storage_tracking();}
+    Ok(())
 }
 
 /// Start destination tracking before title execution, not after first read.
