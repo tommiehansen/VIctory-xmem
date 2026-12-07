@@ -839,6 +839,7 @@ impl HostPipeline {
                     ).ok()??;
                     (candidate.user_data == original.user_data
                         && candidate.samplers == original.samplers
+                        && candidate.static_samplers == original.static_samplers
                         && candidate.root_cbvs == original.root_cbvs
                         && candidate.root_srvs == original.root_srvs
                         && candidate.root_uavs == original.root_uavs
