@@ -2008,6 +2008,14 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    fn heap_textures_once(&self,list:&HostList,canon:&'static crate::records::Canon){
+        static FRAME:AtomicU64=AtomicU64::new(u64::MAX);
+        let frame=crate::frame::current();
+        if FRAME.swap(frame,Ordering::Relaxed)!=frame{
+            self.heap_textures(list,canon.heap(),canon.host);
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -2023,13 +2031,7 @@ impl State {
             self.walls_census(p, compute);
         }
         let canon = crate::records::canon();
-        {
-            static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-            let frame = crate::frame::current();
-            if FRAME.swap(frame, Ordering::Relaxed) != frame {
-                self.heap_textures(list, canon.heap(), canon.host);
-            }
-        }
+        self.heap_textures_once(list,canon);
         // Heaps first: a root signature with directly indexed heaps must be set
         // after them, with both a view heap and a sampler heap bound.
         if self.host_heaps != self.heaps {
@@ -4466,6 +4468,39 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // The exact full-group copy has no shader-visible side effects
+        // besides its two proved placed buffer ranges. It needs no shader
+        // PSO, root signature, descriptor heap, or root payload recording.
+        // Leave the previous host binding caches untouched. Pending plane
+        // work and any diagnostic/other bindings keep the original route.
+        let eligible=!cfg!(feature="diagnostics") && flags==0 && y==1 && z==1
+            && (256..=32768).contains(&x) && p.stages.len()==1
+            && p.stages[0].translated().native_copy
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && Self::native_copy_enabled();
+        let early=eligible && !crate::host::walls_trace() && self.heaps[0]!=0
+            && p.stages[0].page_param.is_none()
+            && p.stages[0].translated().tables.groups.is_empty()
+            && !p.stages[0].translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+            && !p.stages[0].translated().host.user_data.iter().any(|u|u.root==RootType::Other(victory_shader::emit::USER_MEMORY_CARD))
+            && !list.has_plane_late();
+        if early {
+            self.heap_textures_once(list,crate::records::canon());
+            if self.try_native_copy_with(list,x,||{
+                TESTED_DEPTH.set((0,false));
+                STORES.set(true);
+                WRITE_PAGES.set(false);
+                list.twins_written();
+            }){
+                #[cfg(test)]
+                DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);
+                self.copied();
+                self.buffers_written();
+                DISPATCHED.fetch_add(1,Ordering::Relaxed);
+                self.after_dispatch(list,p);
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
         let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
@@ -4527,10 +4562,7 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        let native_copy = !cfg!(feature = "diagnostics") && flags == 0 && y == 1 && z == 1
-            && p.stages.len() == 1 && p.stages[0].translated().native_copy
-            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
-            && self.try_native_copy(list, x);
+        let native_copy=eligible && !early && self.try_native_copy_with(list,x,||{});
         #[cfg(test)]
         if native_copy {DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);}
         if native_copy {
@@ -4561,17 +4593,18 @@ impl State {
         self.after_dispatch(list, p);
     }
 
-    fn try_native_copy(&self, list: &HostList, groups: u32) -> bool {
+    fn native_copy_enabled()->bool{
         #[cfg(test)]
         if DR43_FORCE_TRANSFER_FALLBACK.get(){return false;}
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_COPY").is_some_and(|v| v == "1")) {
-            return false;
-        }
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ON.get_or_init(||std::env::var_os("VICTORY_NATIVE_SEMANTIC_COPY").is_some_and(|v|v=="1"))
+    }
+
+    fn try_native_copy_with(&self,list:&HostList,groups:u32,before:impl FnOnce())->bool{
         let roots = self.roots_ref(true);
         let (Some(Root::View(src)), Some(Root::View(dst))) = (roots.first(), roots.get(1)) else { return false; };
         let len = u64::from(groups) * 64 * 4;
-        list.native_copy_in_place(*dst, *src, len)
+        list.native_copy_in_place(*dst,*src,len,before)
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
