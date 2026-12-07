@@ -299,11 +299,12 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
+    let (host, ray_queries) = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    crate::hwrt::note_program(container, &ray_queries);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let writes_uav = programs.is_empty() || programs.iter().any(stores_any_uav);
     let threads = programs.iter().find_map(|p| match &p.io {
