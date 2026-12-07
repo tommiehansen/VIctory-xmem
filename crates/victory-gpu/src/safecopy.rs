@@ -245,7 +245,8 @@ pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>
 }
 
 /// Capture each source page exactly once. Only changed pages leave the
-/// reusable L1 scratch page; unchanged bytes in dst are intentionally stale.
+/// reusable L1 scratch page in sparse blocks. Other dst bytes are unspecified.
+/// Dense blocks reuse the original full-capture leaf.
 /// The caller may use the immutable prior snapshot to reconstruct gaps.
 pub(crate) fn compare_event_sparse(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>>{
     if dst.len()!=prior.len() || dst.is_empty() || dst.len()%4096!=0 ||
@@ -257,17 +258,31 @@ pub(crate) fn compare_event_sparse(dst:&mut[u8],src:usize,prior:&[u8])->Option<V
     masks.try_reserve_exact(blocks).ok()?;
     masks.resize(blocks,0u16);
     let mut page=[0u8;4096];
-    for at in (0..dst.len()).step_by(4096){
-        // The same fault-safe leaf reads the source once; a failed page
-        // invalidates the entire capture, including previous changed pages.
-        let mask=unsafe{victory_event_compare(page.as_mut_ptr(),
-            (src+at) as *const u8,prior.as_ptr().add(at),1)};
-        if mask>>63!=0{return None;}
-        if mask!=0{
-            dst[at..at+4096].copy_from_slice(&page);
-            let index=at/4096;
-            masks[index/16]|=1u16<<(index%16);
+    let mut dense=false;
+    for (block,mask) in masks.iter_mut().enumerate(){
+        let start=block*(64<<10);
+        let end=(start+(64<<10)).min(dst.len());
+        let pages=(end-start)/4096;
+        // A dense preceding block selects the original direct capture.
+        // Never sample or reread source bytes to make this decision.
+        if dense{
+            let bits=unsafe{victory_event_compare(dst.as_mut_ptr().add(start),
+                (src+start) as *const u8,prior.as_ptr().add(start),pages)};
+            if bits>>63!=0{return None;}
+            *mask=bits as u16;
+        }else{
+            for at in (start..end).step_by(4096){
+                // Failed page invalidates the entire capture.
+                let bits=unsafe{victory_event_compare(page.as_mut_ptr(),
+                    (src+at) as *const u8,prior.as_ptr().add(at),1)};
+                if bits>>63!=0{return None;}
+                if bits!=0{
+                    dst[at..at+4096].copy_from_slice(&page);
+                    *mask|=1u16<<((at-start)/4096);
+                }
+            }
         }
+        dense=mask.count_ones() as usize*2>=pages;
     }
     #[cfg(test)]
     FUSED_EVENT_BYTES.fetch_add(dst.len() as u64,Ordering::Relaxed);
