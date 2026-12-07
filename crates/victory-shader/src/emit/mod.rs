@@ -264,11 +264,21 @@ thread_local! {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked: `127` includes it). 128 enables dominated raw
+///   SRV reuse; 256 enables dominated explicit Texture2D SRV reuse.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn shader_opt() -> u32 {
+    #[cfg(all(test, windows))]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
