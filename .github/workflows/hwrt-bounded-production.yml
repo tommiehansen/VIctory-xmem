@@ -21,3 +21,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/victory-gpu/src/hwrt
+          printf '%s\n' '#[path="freed.rs"] mod freed;' '#[path="meshlet_cache.rs"] mod meshlet_cache;' > bounded_owner_test.rs
+          rustc --edition=2024 --test -O bounded_owner_test.rs -o /tmp/bounded-owner-test
+          /tmp/bounded-owner-test --nocapture
