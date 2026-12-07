@@ -500,26 +500,44 @@ fn same_scissors(a: &[RECT], b: &[RECT]) -> bool {
     }
 }
 
-// Update the authoritative state in the same pass that detects mutation.
-#[inline(always)]
-fn replace_raster_words<T: Copy,const WORDS:usize>(old:&mut [T],new:&[T])->bool {
-    debug_assert_eq!(size_of::<T>(),WORDS*8);
-    debug_assert_eq!(old.len(),new.len());
-    let mut changed=0u64;
-    for (a,b) in old.iter_mut().zip(new) {
-        let a=(a as *mut T).cast::<u64>();
-        let b=(b as *const T).cast::<u64>();
-        // SAFETY: callers use padding-free 24-byte viewports or 16-byte rects.
-        // Unaligned word access stays within each element.
-        for word in 0..WORDS {
-            unsafe {
-                let v=b.add(word).read_unaligned();
-                changed |= a.add(word).read_unaligned() ^ v;
-                a.add(word).write_unaligned(v);
-            }
-        }
+// Raster state is usually one viewport/rect. Store up to four directly,
+// retaining the ordinary dynamically sized fallback for larger guest arrays.
+struct RasterValues<T: Copy + Default> {
+    inline: [T;4],
+    len: usize,
+    overflow: Vec<T>,
+}
+impl<T: Copy + Default> Default for RasterValues<T> {
+    fn default()->Self { Self {inline:[T::default();4],len:0,overflow:Vec::new()} }
+}
+impl<T: Copy + Default> std::ops::Deref for RasterValues<T> {
+    type Target=[T];
+    fn deref(&self)->&[T] {
+        if self.len<=4 { &self.inline[..self.len] } else { &self.overflow }
     }
-    changed!=0
+}
+impl<T: Copy + Default> RasterValues<T> {
+    fn clear(&mut self) { self.len=0; self.overflow.clear(); }
+    #[inline]
+    fn replace(&mut self, values:&[T], same:impl Fn(&[T],&[T])->bool)->bool {
+        let n=values.len();
+        if n!=0 && self.len==n {
+            let old:&[T]=self;
+            // Last element first avoids a complete equality scan when the
+            // final viewport/scissor changes, a common multi-view case.
+            if same(&old[n-1..],&values[n-1..]) &&
+                (n==1 || same(&old[..n-1],&values[..n-1])) { return false; }
+        }
+        if n<=4 {
+            self.inline[..n].copy_from_slice(values);
+            if self.len>4 { self.overflow.clear(); }
+        } else {
+            self.overflow.clear();
+            self.overflow.extend_from_slice(values);
+        }
+        self.len=n;
+        true
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -556,8 +574,12 @@ pub(crate) struct State {
     /// Formats actually recorded by OMSetRenderTargets. The title may
     /// overwrite its descriptor slots before the next draw.
     native_targets: crate::pipeline::host::Bound,
-    viewports: Vec<D3D12_VIEWPORT>,
-    scissors: Vec<RECT>,
+    viewports: RasterValues<D3D12_VIEWPORT>,
+    scissors: RasterValues<RECT>,
+    #[cfg(test)]
+    prc_baseline_viewports: Vec<D3D12_VIEWPORT>,
+    #[cfg(test)]
+    prc_baseline_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -1561,24 +1583,14 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
-        if self.viewports.len()==viewports.len() && !viewports.is_empty() {
-            if !replace_raster_words::<_,3>(&mut self.viewports,viewports) {return;}
-        } else {
-            self.viewports.clear();
-            self.viewports.extend_from_slice(viewports);
-        }
+        if !self.viewports.replace(viewports,same_viewports) {return;}
         crate::draw::viewports(list, viewports);
         #[cfg(test)]
         { self.raster_publications[1] += 1; }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.scissors.len()==rects.len() && !rects.is_empty() {
-            if !replace_raster_words::<_,2>(&mut self.scissors,rects) {return;}
-        } else {
-            self.scissors.clear();
-            self.scissors.extend_from_slice(rects);
-        }
+        if !self.scissors.replace(rects,same_scissors) {return;}
         crate::draw::scissors(list, rects);
         #[cfg(test)]
         { self.raster_publications[2] += 1; }
@@ -1635,8 +1647,9 @@ impl State {
             { self.raster_publications[1] += 1; }
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list,&self.scissors);
+            #[cfg(test)]
+            { self.raster_publications[2] += 1; }
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -6737,16 +6750,16 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
-        self.viewports.clear();
-        self.viewports.extend_from_slice(viewports);
+        self.prc_baseline_viewports.clear();
+        self.prc_baseline_viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
         self.raster_publications[1] += 1;
     }
 
 
     pub(crate) fn prc_baseline_set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        self.scissors.clear();
-        self.scissors.extend_from_slice(rects);
+        self.prc_baseline_scissors.clear();
+        self.prc_baseline_scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
         self.raster_publications[2] += 1;
     }
@@ -6759,7 +6772,7 @@ impl State {
 #[ignore = "real D3D12 raster recording cost"]
 fn prc_raster_actual_recording_paired() {
     let host=crate::host::host().expect("D3D12 host");
-    for (mode,views) in [(0,1usize),(1,1),(2,1),(0,4),(1,4),(2,4),(3,1)] {
+    for (mode,views) in [(0,1usize),(1,1),(2,1),(0,4),(1,4),(2,4),(3,1),(0,16),(1,16),(2,16)] {
         let measure=|candidate:bool| {
             let list=host.new_list().expect("list");
             let mut state=State::default();
@@ -6785,8 +6798,8 @@ fn prc_raster_actual_recording_paired() {
             let elapsed=began.elapsed().as_nanos();
             let changed=mode==1 || mode==2;
             assert_eq!(state.topology,if changed {5}else{4});
-            assert!(same_viewports(&state.viewports,if changed {&b}else{&a}));
-            assert!(same_scissors(&state.scissors,if changed {&d}else{&c}));
+            assert!(same_viewports(if candidate {&state.viewports}else{&state.prc_baseline_viewports},if changed {&b}else{&a}));
+            assert!(same_scissors(if candidate {&state.scissors}else{&state.prc_baseline_scissors},if changed {&d}else{&c}));
             if candidate {
                 let calls=match mode {0|3=>1,1=>2048,2=>256,_=>unreachable!()};
                 assert_eq!(state.raster_publications,[calls;3]);
@@ -6800,5 +6813,34 @@ fn prc_raster_actual_recording_paired() {
                 else {let c=measure(true);(measure(false),c)};
             println!("PR_RASTER mode={mode} views={views} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pr_raster_inline_overflow_exact() {
+    let v=D3D12_VIEWPORT{TopLeftX:0.0,Width:128.0,Height:64.0,MaxDepth:1.0,..Default::default()};
+    let mut values=RasterValues::<D3D12_VIEWPORT>::default();
+    for n in [1,4,16,2,0,5,4,1] {
+        let mut next=vec![v;n];
+        assert!(values.replace(&next,same_viewports));
+        assert_eq!(values.len(),n);
+        if n!=0 {
+            assert!(same_viewports(&values,&next));
+            assert!(!values.replace(&next,same_viewports));
+            next[n-1].TopLeftX=-0.0;
+            assert!(values.replace(&next,same_viewports));
+            assert!(same_viewports(&values,&next));
+        } else { assert!(values.replace(&[],same_viewports)); }
+    }
+    values.clear();
+    assert!(values.is_empty());
+    assert!(values.replace(&[v],same_viewports));
+    let r=RECT{left:0,top:0,right:128,bottom:64};
+    let mut rects=RasterValues::<RECT>::default();
+    for n in [4,16,1,0,5,4] {
+        let next=vec![r;n];
+        assert!(rects.replace(&next,same_scissors));
+        if n!=0 { assert!(same_scissors(&rects,&next)); assert!(!rects.replace(&next,same_scissors)); }
     }
 }
