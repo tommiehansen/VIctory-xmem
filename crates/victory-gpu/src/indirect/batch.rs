@@ -347,6 +347,20 @@ impl Table {
     }
 }
 
+/// Execute a preflighted contiguous run of the existing clamp's slots.
+/// The caller retains the original scratch and signature through the fence.
+pub(crate) unsafe fn execute_run(
+        list: &ID3D12GraphicsCommandList,
+        signature: &ID3D12CommandSignature,
+        scratch: &ID3D12Resource,
+        offset: u64,
+        count: u32,
+    ) {
+        // SAFETY: the caller proved a live, bound rootless draw signature and
+        // contiguous readable slots, and keeps the scratch alive.
+        unsafe { list.ExecuteIndirect(signature, count, scratch, offset, None, 0) };
+    }
+
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
