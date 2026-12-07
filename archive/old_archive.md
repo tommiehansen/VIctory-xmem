@@ -27,3 +27,6 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXVI checkpoint 94eba8bc](2026-12-07/DEV2-CHECKPOINT-DR26-94eba8bc.md) — byte-identical prior checkpoint.
 
 - [DR XXVII checkpoint e552c3e6](2026-12-07/DEV2-CHECKPOINT-DR27-e552c3e6.md) — byte-identical prior checkpoint.
+
+- [DR XXVIII checkpoint e3a4416b](2026-12-07/DEV2-CHECKPOINT-DR28-e3a4416b.md) — byte-identical prior checkpoint.
+- [DR XXIX causal evidence CI47839933424](2026-12-07/DR29-MULTIDRAW-CAUSAL-47839933424.md) — all 864 original paired timings and all 36 block medians.
