@@ -5719,23 +5719,23 @@ impl State {
             return None;
         }
         let offset = args.offset(arguments);
-        let signature = host_signature(kind, stride)?;
-        // Prove the same source identity as each original singleton lookup.
-        for i in 0..count {
-            let address = arguments.checked_add(u64::from(i * stride))?;
-            if crate::shadow::find(address, u64::from(stride))?.id() != args.id() {
-                return None;
-            }
-        }
-        // Publish only after every fallible identity/signature check. place_run
-        // preflights the complete table before writing; no duplicate hash probes.
         let batch = self.batch.as_mut().filter(|b| b.wrote == 0)?;
-        let at = batch.table.place_run(args.source(), offset, kind, stride, count)?;
+        let (at, signature) = batch.table.place_run_if(args.source(), offset, kind, stride, count, || {
+            let signature = host_signature(kind, stride)?;
+            // Prove the same source identity as each original singleton lookup.
+            for i in 0..count {
+                let address = arguments.checked_add(u64::from(i * stride))?;
+                if crate::shadow::find(address, u64::from(stride))?.id() != args.id() {
+                    return None;
+                }
+            }
+            // Keep the original per-record deferred refreshes and lifetime.
+            for i in 0..count {
+                args.refresh(list, arguments + u64::from(i * stride), u64::from(stride));
+            }
+            Some(signature)
+        })?;
         let bounded = batch.scratch.clone();
-        // refresh only defers submission-time reads and keeps the shadow alive.
-        for i in 0..count {
-            args.refresh(list, arguments + u64::from(i * stride), u64::from(stride));
-        }
         self.window = None;
         let mut ran = 0;
         if self.prepare(list, kind == 1) {

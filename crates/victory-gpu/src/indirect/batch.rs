@@ -285,10 +285,19 @@ impl Table {
 
     /// Append the original jobs with tightly packed destination offsets.
     /// Reserved SLOT capacity, job order, budget and repeat accounting remain.
+    #[cfg(test)]
     pub(crate) fn place_run(&mut self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
+        self.place_run_if(id, offset, kind, stride, count, || Some(())).map(|(at, ())| at)
+    }
+
+    /// Reject bad table ranges before the caller performs resource lookup.
+    /// The callback cannot mutate this table; rejection never publishes a job.
+    pub(crate) fn place_run_if<T>(&mut self, id: u64, offset: u64, kind: u32, stride: u32,
+        count: u32, admit: impl FnOnce() -> Option<T>) -> Option<(u64, T)> {
         let first = self.run_place(id, offset, kind, stride, count)?;
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok()?;
+        let accepted = admit()?;
         let initial = self.times.len() as u32;
         self.times.reserve(count as usize);
         self.known.reserve(count as usize);
@@ -317,7 +326,7 @@ impl Table {
             table.add(1).write_volatile(end.div_ceil(64));
             table.write_volatile(end);
         }
-        Some(first)
+        Some((first, accepted))
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -543,8 +552,15 @@ mod dr33_tests {
                     assert_eq!(a[(4+(i+1)*4) as usize],b[(4+(i+1)*4) as usize]);
                 }
 
-                // Duplicate keys, partial fit and bad ranges must be rejected transactionally.
+                // Callback refusal and bad table admission are transactional.
                 let before=b.clone();
+                assert_eq!(run.place_run_if(7,4096,kind,stride,count,|| None::<()>),None);
+                assert_eq!(b,before);
+                assert_eq!(run.place_run_if(7,64,kind,stride,count,|| -> Option<()> {
+                    panic!("duplicate table key must reject before external admission")
+                }),None);
+                assert_eq!(b,before);
+                // Duplicate keys, partial fit and bad ranges must be rejected transactionally.
                 for (id,off,k,s,n) in [
                     (7,64,kind,stride,count),(8,64,kind,stride,count),
                     (7,65,kind,stride,count),(7,u64::from(u32::MAX)-3,kind,stride,count),
