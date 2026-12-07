@@ -1,0 +1,19 @@
+name: PR mixed remap boundary qualification
+on:
+  push:
+    branches: ['prc/dr14-remap-mixed-boundary-20261207']
+permissions:
+  contents: read
+jobs:
+  mapping:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-hle --all-targets
+      - run: cargo test --locked -p victory-hle --lib bind_slice_groups_preserve_order_and_boundaries
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-hle --lib pr_mixed_mapping_boundary -- --nocapture --test-threads=1 | tee mapping.log
+          test "$(grep -c 'PR_MAPPING_MIXED kind=' mapping.log)" = 64

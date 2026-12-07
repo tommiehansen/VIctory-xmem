@@ -96,6 +96,11 @@ fn group_end(physical: &Physical, ops: &[Op], first: usize, kind: Mode) -> usize
 }
 
 pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
+    apply_with(physical,ops,run)
+}
+
+#[inline]
+fn apply_with(physical: &mut Physical, ops: Vec<Op>, mut execute:impl FnMut(&mut Physical,&[Op],Mode)->bool) -> bool {
     let mut ok = true;
     let mut first = 0;
     while first < ops.len() {
@@ -104,7 +109,7 @@ pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
         // Borrow the existing allocation instead of allocating and copying
         // every run while the global mapping locks are held.
         let group = &ops[first..end];
-        if !run(physical, group, kind) {
+        if !execute(physical, group, kind) {
             tracing::warn!(
                 at = format_args!("{:#x}", group[0].at),
                 pages = group.len(),
@@ -123,6 +128,10 @@ mod tests {
 
     // Original grouping, retained solely as the A/B oracle.
     fn apply_original(physical: &mut Physical, ops: Vec<Op>) -> bool {
+        apply_original_with(physical,ops,run)
+    }
+
+    fn apply_original_with(physical:&mut Physical,ops:Vec<Op>,mut execute:impl FnMut(&mut Physical,&[Op],Mode)->bool)->bool {
         let mut ops = ops.into_iter().peekable();
         let mut ok = true;
         while let Some(first) = ops.next() {
@@ -134,7 +143,7 @@ mod tests {
             {
                 group.push(ops.next().unwrap());
             }
-            if !run(physical, &group, kind) {
+            if !execute(physical, &group, kind) {
                 tracing::warn!(
                     at = format_args!("{:#x}", group[0].at),
                     pages = group.len(),
@@ -189,4 +198,73 @@ mod tests {
         }
         eprintln!("BIND_GROUP_BENCH group_allocations=4096 -> 0 base_ns={:?} candidate_ns={:?}", samples[0], samples[1]);
     }
+    #[test]
+    fn pr_mixed_mapping_boundary() {
+        // Test identities only; these never own actual driver pools. Keep
+        // their two roots alive until process exit so Section::drop cannot
+        // notify the real driver with fabricated handles.
+        let section=|| Arc::new(Section{handle:std::ptr::null_mut(),um:0,pages:256,
+            home:Mutex::new(Home{window:0,settled:true})});
+        let a=section();
+        let b=section();
+        let make=|kind:usize| {
+            let mut initial=Physical::default();
+            let mut ops=Vec::new();
+            for block in 0..64 {
+                let base=block*32*PAGE+PAGE;
+                for i in [0,1,4,5,8,9] {
+                    initial.views.insert(base+i*PAGE,Slice{section:a.clone(),index:i});
+                }
+                let pattern=[(0,Some((1,10))),(1,Some((1,11))),(2,Some((0,2))),
+                    (3,Some((0,3))),(4,None),(5,None),(6,None),(7,None),
+                    (8,Some((0,9))),(8,None),(9,None),(8,Some((1,20)))];
+                for (i,p) in pattern {
+                    ops.push(Op::new(base+i*PAGE,p.map(|(sec,index)| Slice{
+                        section:if sec==0 {a.clone()}else{b.clone()},index})));
+                }
+            }
+            if kind==1 {ops.reverse();}
+            (initial,ops)
+        };
+        let snapshot=|p:&Physical| {
+            let mut rows:Vec<_>=p.views.iter().map(|(&at,s)|
+                (at,usize::from(Arc::ptr_eq(&s.section,&b)),s.index)).collect();
+            rows.sort_unstable();rows
+        };
+        for kind in [0,1] {
+            for fail in [false,true] {
+                let measure=|candidate:bool| {
+                    let (mut physical,ops)=make(kind);
+                    let mut trace=Vec::with_capacity(ops.len());
+                    let exec=|p:&mut Physical,group:&[Op],mode:Mode| {
+                        let m=match mode {Mode::Open=>0,Mode::Replace=>1,Mode::Close=>2,Mode::Empty=>3};
+                        let rejected=fail && trace.len()%17==5;
+                        trace.push((m,group[0].at,group.len(),rejected));
+                        if rejected {return false;}
+                        for op in group {
+                            match &op.slice {Some(s)=>{p.views.insert(op.at,s.clone());},
+                                None=>{p.views.remove(&op.at);}}
+                        }
+                        true
+                    };
+                    let start=std::time::Instant::now();
+                    let ok=if candidate {apply_with(&mut physical,ops,exec)}
+                        else {apply_original_with(&mut physical,ops,exec)};
+                    let elapsed=start.elapsed().as_nanos();
+                    (elapsed,ok,trace,snapshot(&physical))
+                };
+                let _=(measure(false),measure(true));
+                for pair in 0..16 {
+                    let (x,y)=if pair%2==0 {(measure(false),measure(true))}
+                        else {let y=measure(true);(measure(false),y)};
+                    assert_eq!((&x.1,&x.2,&x.3),(&y.1,&y.2,&y.3));
+                    assert_eq!(x.1,!fail);
+                    println!("PR_MAPPING_MIXED kind={kind} fail={fail} pair={pair} baseline_ns={} candidate_ns={} groups={}",x.0,y.0,x.2.len());
+                }
+            }
+        }
+        std::mem::forget(a);
+        std::mem::forget(b);
+    }
+
 }
