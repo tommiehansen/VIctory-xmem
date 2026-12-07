@@ -6740,28 +6740,20 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                         dst_data.cast::<u32>().add(i as usize).write(i^0x98760000);
                     }
                 }
+                let _ = crate::descriptor::host::dr17_take_null_views();
                 let constants=bind(&mut state,&list,(!missing_src).then_some(sa+off),
                     (!missing_dst).then_some(da+off),biased);
                 let null_srv=missing_src || (!biased && (bias+off)%16!=0);
-                // The old production null-SRV dispatch removes WARP's device.
-                // Exercise actual fallback recording and compare its descriptor
-                // to the canonical null descriptor without submitting it.
+                let null_slots=crate::descriptor::host::dr17_take_null_views();
+                let expected_srv=null_srv.then(||state.root_srv_slots.values().next().unwrap().0);
+                let expected_uav=missing_dst.then(||state.root_uav_slots.values().next().unwrap().0);
+                assert_eq!(null_slots,(expected_srv,expected_uav));
+                // The original null-SRV dispatch invalidates WARP's device.
+                // Verify actual null descriptor publication, not opaque handle bytes.
                 if null_srv || missing_dst {
-                    if null_srv {
-                        let index=state.root_srv_slots.values().next().unwrap().0;
-                        let before=heap.dr17_descriptor_bytes(index);
-                        heap.null_raw_at(index);
-                        assert_eq!(heap.dr17_descriptor_bytes(index),before);
-                    }
-                    if missing_dst {
-                        let index=state.root_uav_slots.values().next().unwrap().0;
-                        let before=heap.dr17_descriptor_bytes(index);
-                        heap.null_raw_uav_at(index);
-                        assert_eq!(heap.dr17_descriptor_bytes(index),before);
-                    }
                     unsafe { list.list.Close().unwrap(); }
                     fallback_cases+=1;
-                    println!("DR17_ROOT_FALLBACK exact descriptor placed={placed} candidate={candidate} offset={off}");
+                    println!("DR17_ROOT_FALLBACK exact null publication placed={placed} candidate={candidate} offset={off}");
                     continue;
                 }
                 unsafe {
