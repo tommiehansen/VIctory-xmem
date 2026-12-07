@@ -15,8 +15,8 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 - #768 Sample Mask Ready/mergeable 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and budget. Combined #768 + v28 + lifetime v29 @99336124722493d8f3924642fc15085597b4734a on pr/dr27-sample-mask-integration-20261207; CI47838955416 FAIL effective-all +0.265298%, exact coverage passed. #742/#744/#745 shared draw review outstanding.
 - #753 Ready/mergeable; prior evidence archived.
 - #754 Ready/mergeable eb6975f1 CI47811977559, 80 pairs, five gates -14.31..-99.53%; exact disk bytes, +32B/Shader; recorder only.
-- #747 Ready/mergeable d0f809eb CI47820134511, seven gates pass (classifier -94.19..-98.43%, ordinary recording -0.251%), exact readback. delacor earlier port RX7800XT exact 16 targets/16 sentinels, 4 rejects, #750 driver fix, reply7482169674. #709 causality unproven.
-- #757 Ready/mergeable 85d04af3 CI47817880858, timeout override 60–300s default60 outer600 unchanged, #637 reply7481989750, no cold route completion claimed.
+- #747 Ready/mergeable CI47820134511; external report and exact evidence archived.
+- #757 Ready/mergeable CI47817880858; timeout evidence archived.
 
 - #755 Ready/mergeable b25d215b CI47815673084, exact 96 pairs six gates -6.99..-97.84%; coordinate lifetime/fence changes; CPU prep only.
 
@@ -28,7 +28,7 @@ Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/V
 - Buffer Sweep ec4a40f3 CI47806208090 exact FAIL four gates +0.0984/+0.7674/+0.7661/+0.0879%. Direct pair source 325bdace workflow9ca5df18 CI47818153611 FAIL dense4096 +1.7015%, alternating4096 +0.3742%, alternating_four4096 +1.0444%, alternating_four16384 +0.5255%. Gains idle/sparse/overlap not sufficient; reject, no unchanged rerun.
 
 ## Integration and delivered
-- Lifetime #755/#760/#761/#762/#767 combined pr/dr27-lifetime-integration-20261207 @2df62ac5d25b32d42bd513eb32b7bf602f5573ba: all production hunks applied, real owned fence fixtures, exact original resource/fence blobs. CI47838307433 FAIL UAV +0.899091%, alias +0.095000%; strict hold. Public heads unchanged.
+- Lifetime #755/#760/#761/#762/#767 combined pr/dr27-lifetime-integration-20261207 @2df62ac5d25b32d42bd513eb32b7bf602f5573ba: all production hunks applied, real owned fence fixtures, exact original resource/fence blobs. CI47838307433 FAIL UAV +0.899091%, alias +0.095000%; separate fence A/B PASS. New pr/dr28-lifetime-barrier-20261207 @c9a5ea499e2bf085ee730f71a3cecf9023275451 removes duplicate buffer classification and owner scans; same-backing alias exact test added; full strict CI pending. Public heads unchanged.
 - #763–766 combined v26 @010f7879a291ec1dc2e3818a8d543deca0a9ace9 CI47835407077 all four PASS per Lead; 4002 WARP exact + identical isolated DXIL/words. #764 includes #763; independent #765/#766; then #769. Combined v28 pr/dr23-cbv-srv-integration-20261207 @a550e3deabbcaf9c5fa700f683c4bcc728713298 adds wide scalar batching, exact scalar/wrap fixtures and isolated export gate CI47837710375 queued. Public heads unchanged; #763–766/#769 bodies document order and v26 pass.
 - #746/#748/#749/#752 combined v25 CI47816342764 PASS; exact evidence archived.
 - #743 Device Facts73523428 CI47802340207 and #751 Root Serialization4539dc6e CI47809801379 Ready. Combined 0f40b857b146b64f250fe2287242667eca820e31 CI47817092512 both jobs SUCCESS, original strict PSO suites tested with other change active. Exact bytes/independent roots/zero warm serializations. No whole-stack FPS or all-vs-main performance claim. Public heads unchanged.
