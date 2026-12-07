@@ -1,0 +1,17 @@
+name: DR XIX checkerboard ambient baseline oracle
+on:
+  push:
+    branches: ['btd/dr19-checkerboard-oracle-20261207']
+jobs:
+  exact:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_AMBIENT: 'constant:0.25'
+      VICTORY_BVH_BUILDER: '0'
+      VICTORY_AMBIENT_RT: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr19_checkerboard_actual_ambient_oracle -- --nocapture --test-threads=1
