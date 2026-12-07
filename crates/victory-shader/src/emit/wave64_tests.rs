@@ -2441,3 +2441,57 @@ fn dev_wave64_rotation_export() {
         }
     }
 }
+
+#[test]
+fn dev_wave64_rotation_actual_execution() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("WARP device");
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    unsafe {
+        host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut waves).cast(), size_of_val(&waves) as u32)
+    }.expect("wave support");
+    println!("DR14_ROTATE_DEVICE min={} max={}", waves.WaveLaneCountMin,waves.WaveLaneCountMax);
+    if !waves.WaveOps.as_bool() || waves.WaveLaneCountMin > 64 || waves.WaveLaneCountMax < 64 {
+        println!("DR14_ROTATE_SKIP Wave64 execution unsupported");
+        return;
+    }
+    let mut validator=validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("strict DXIL validator");
+    let mut total=0;
+    for shift in [0u32,1,3,4,16,31] {
+        for count in [1usize,2,4,8] {
+            let mut words=vec![
+                0x4A04_00FF,0x0000_4000,0x3602_009F,0x3402_0282,
+                0x4A02_02FF,0x100+shift*4,0xDACC_0000,0x0300_0201,
+                0x340C_0082,0xE070_1000,0x8002_0306,
+            ];
+            for _ in 1..count {words.splice(8..8,[0xDACC_0000,0x0300_0301]);}
+            let native=native_of(&words,true,64);
+            let ir=ir::build(&native.code,native.wave64,native.vgprs).expect("ir");
+            let expected: Vec<u32>=(0..64u32)
+                .map(|i|0x4000+(i&!31)+((i+shift*count as u32)&31)).collect();
+            for mode in [0u8,4] {
+                let previous=lower::TEST_WAVE32_RELAX.replace(Some(mode));
+                let rdna=lower::TEST_RDNA.replace(Some(1));
+                let result=lowered_sized_details(&native,&ir,&HashSet::new(),64,false);
+                lower::TEST_RDNA.set(rdna);
+                lower::TEST_WAVE32_RELAX.set(previous);
+                let (wave,mut shader,lds)=result.expect("lower");
+                assert_eq!((wave,lds),(Some(64),0));
+                validator.validate(&mut shader.dxil).expect("DXIL");
+                let (root,pso)=host.compute_pipeline(&shader).expect("Wave64 pipeline");
+                let user=vec![0u32;shader.user_data_dwords().max(1) as usize];
+                let out=host.dispatch(&root,&pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(user))],
+                    views:&[View::RawUav(64)],samplers:&[],groups:[1,1,1],
+                }).expect("actual Wave64 dispatch");
+                assert_eq!(&out[0][..64],&expected);
+                total+=64;
+                println!("DR14_ROTATE_GPU shift={shift} count={count} mode={mode} exact=64");
+            }
+        }
+    }
+    assert_eq!(total,3072);
+}

@@ -1,0 +1,13 @@
+name: DR XIV Wave64 rotation real execution
+on:
+  push:
+    branches: ['btd/dr14-wave64-rotate-execution-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --release --lib dev_wave64_rotation_actual_execution -- --nocapture --test-threads=1
+        env:
+          VICTORY_WARP: '1'
