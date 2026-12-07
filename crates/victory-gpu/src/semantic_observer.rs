@@ -354,7 +354,7 @@ pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:u
 /// ordering (Map/lock contract); unsubmitted writers are refused.
 #[cfg(windows)]
 pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
-    unsafe{readback_piece_inner(address,len,None)}
+    unsafe{readback_piece_inner(address,len,None,None)}.map(|(view,_)|view.system)
 }
 
 /// Native title lock: reserve the exact access before returning the
@@ -362,17 +362,19 @@ pub unsafe fn readback_piece(address:u64,len:usize)->Option<usize>{
 #[cfg(windows)]
 pub unsafe fn prepare_piece_lock(lock:usize,object:usize,address:u64,len:usize,mode:u8)->Option<usize>{
     if !matches!(mode,1..=5){return None;}
-    unsafe{readback_piece_inner(address,len,Some((lock,object,mode)))}
+    unsafe{readback_piece_inner(address,len,Some((lock,object,mode)),None)}.map(|(view,_)|view.system)
 }
 
 #[cfg(windows)]
-unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8)>)->Option<usize>{
+unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8)>,
+    expected:Option<&crate::semantic_pieces::native::View>)->Option<(crate::semantic_pieces::native::View,u64)>{
     if len==0 || !pieces_open(){return None;}
     let host=crate::host::host()?;
     crate::queue::before_sync();
     let (view,stamp)=read_registry(|r|{
         let view=r.piece_view(address,len)?;
-        if !r.piece_readback_allowed(view.version){return None;}
+        if !r.piece_readback_allowed(view.version) ||
+            expected.is_some_and(|prior|!view.same_view(prior)){return None;}
         let stamp=view.binding.read_stamp()?;
         Some((view,stamp))
     }).flatten()?;
@@ -398,7 +400,7 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
             });
             ok
         }).unwrap_or(false);
-        return ok.then_some(view.system);
+        return ok.then_some((view,stamp));
     }
     if !view.gpu_owned || view.read_only{return None;}
     let back=host.read_back_buffer(len as u64)?;
@@ -429,7 +431,65 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
         copied
     }).unwrap_or(false);
     unsafe{back.Unmap(0,None);}
-    ok.then_some(view.system)
+    ok.then_some((view,stamp))
+}
+
+// A scoped D3D12 Map is not the title's exclusive lock. Retain the exact
+// placement and GPU-writer stamp until an explicit Unmap announces bytes.
+// The caller must order CPU access against GPU work, as with D3D12 Map.
+#[cfg(windows)]
+pub(crate) unsafe fn map_piece_snapshot(address:u64,len:usize,
+    expected:&crate::semantic_pieces::native::View)->Option<(crate::semantic_pieces::native::View,u64)>{
+    unsafe{readback_piece_inner(address,len,None,Some(expected))}
+}
+
+#[cfg(windows)]
+pub(crate) fn mapped_piece_current(address:u64,len:usize,
+    expected:&crate::semantic_pieces::native::View,stamp:u64)->bool{
+    crate::watch::stable_mapping(||{
+        if !private_piece_system(expected.system,len) ||
+            !crate::texture::committed(expected.system as *const u8,len){return false;}
+        read_registry(|r|r.piece_view(address,len).is_some_and(|view|
+            view.same_view(expected) && view.version==expected.version &&
+            view.binding.read_stamp()==Some(stamp) && r.piece_readback_allowed(view.version))).unwrap_or(false)
+    }).unwrap_or(false)
+}
+
+// Exact explicit written range only. Allocation and staging retry happen
+// outside the mapping/registry locks; publication revalidates the original
+// snapshot and advances its generation as one transaction.
+#[cfg(windows)]
+pub(crate) fn unmap_piece_written(address:u64,len:usize,
+    expected:&crate::semantic_pieces::native::View,stamp:u64,from:usize,to:usize)
+    ->Option<crate::semantic_pieces::native::View>{
+    if from>=to || to>len || expected.read_only{return None;}
+    let span=Span::new(expected.system.checked_add(from)?,to-from)?;
+    let host=crate::host::host()?;
+    let needs=read_registry(|r|r.piece_fill_needs_staging(expected.version,span)).flatten()?;
+    let mut arena=if needs{Some(crate::host::send::EventStaging::reserve_piece(host,span.len())?)}else{None};
+    for _ in 0..2{
+        let mut result=None;
+        let mut retry=false;
+        crate::watch::stable_mapping(||{
+            if !private_piece_system(expected.system,len) ||
+                !crate::texture::committed(expected.system as *const u8,len){return;}
+            with_registry(|r|{
+                let Some(view)=r.piece_view(address,len)else{return;};
+                if !view.same_view(expected) || view.version!=expected.version ||
+                    view.binding.read_stamp()!=Some(stamp) || !r.piece_readback_allowed(view.version){return;}
+                if r.queue_piece_fill(span,view.version,span,arena.take()){
+                    PIECE_UPLOADS_PENDING.store(true,Ordering::Release);
+                    result=r.piece_view(address,len);
+                }else{
+                    retry=r.piece_fill_needs_staging(view.version,span)==Some(true);
+                }
+            });
+        })?;
+        if result.is_some(){return result;}
+        if !retry{return None;}
+        arena=Some(crate::host::send::EventStaging::reserve_piece(host,span.len())?);
+    }
+    None
 }
 
 #[cfg(windows)]
