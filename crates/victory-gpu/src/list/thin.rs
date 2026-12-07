@@ -472,13 +472,13 @@ macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
-        enum Plain { $($op),* , END }
+        enum Plain { $($op),* , SYNC, END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; done on `list`.
         #[inline]
-        fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
+        fn run_plain(op: u64, list: This, w: &[u64], sync_packet: impl FnOnce()) -> bool {
             match op {
                 $(n if n == Plain::$op as u64 => {
                     let mut words = w.iter();
@@ -486,6 +486,7 @@ macro_rules! plain {
                     let _ = words;
                     $was(list $(, $a)*);
                 })*
+                n if n == Plain::SYNC as u64 => sync_packet(),
                 _ => return false,
             }
             true
@@ -521,7 +522,10 @@ plain! {
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
-    SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+}
+
+extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    front(this).put(Plain::SYNC as u64, &[u64::from(flags), u64::from(control), address, size]);
 }
 
 const fn after(n: u64) -> u64 {
@@ -896,27 +900,34 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        // Leave nonadmitted packets on the original dispatch path. Only
-        // a complete adjacent pair reaches the specialized sync path.
-        if cache_sync && op == Plain::SYNC as u64 && w.len() == 4
-            && let Some(next) = stream.get(i..i + 5)
-            && next[0] == ((4u64 << 16) | Plain::SYNC as u64)
-            && full_partial_flush(w)
-            && cache_sync_after_wait(&next[1..])
-        {
-            let issued = super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], false);
-            if issued {
-                i += 5;
-                calls += 1;
-                if calls % 64 == 0 { skip = left(); }
-                #[cfg(feature = "diagnostics")]
-                if !skip {
-                    super::sync_recorded(list, next[1] as u32, next[2] as u32, next[3], next[4], true);
+        // Dispatch first, so ordinary replay packets never execute a
+        // separate SYNC admission branch. Only SYNC can inspect its neighbor.
+        if run_plain(op, list, w, || {
+            if cache_sync && w.len() == 4
+                && let Some(next) = stream.get(i..i + 5)
+                && next[0] == ((4u64 << 16) | Plain::SYNC as u64)
+                && full_partial_flush(w)
+                && cache_sync_after_wait(&next[1..])
+            {
+                let issued = super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], false);
+                if issued {
+                    i += 5;
+                    calls += 1;
+                    if calls % 64 == 0 { skip = left(); }
+                    #[cfg(feature = "diagnostics")]
+                    if !skip {
+                        super::sync_recorded(list, next[1] as u32, next[2] as u32, next[3], next[4], true);
+                    }
                 }
+            } else {
+                let mut words = w.iter();
+                let flags = u32::unword(words.next().copied().unwrap_or(0));
+                let control = u32::unword(words.next().copied().unwrap_or(0));
+                let address = u64::unword(words.next().copied().unwrap_or(0));
+                let size = u64::unword(words.next().copied().unwrap_or(0));
+                super::sync(list, flags, control, address, size);
             }
-            continue;
-        }
-        if run_plain(op, list, w) {
+        }) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
