@@ -408,8 +408,10 @@ pub(crate) struct Graphics {
     proof: Option<HeapProof>,
     pending: VecDeque<Capture>,
     last_sent:VecDeque<LastSent>,
-    // At most one spare allocation, recycled only after its last reader.
-    dedup_scratch:Vec<u8>,
+    // Up to two reusable allocations within the original aggregate
+    // 8 MiB spare limit. Disjoint producer tickets can take separate
+    // scratch without allocating/zeroing a multi-megabyte Vec each time.
+    dedup_scratch:[Vec<u8>;2],
     #[cfg(windows)]
     staging: Option<crate::host::send::EventStaging>,
     #[cfg(windows)]
@@ -696,6 +698,35 @@ impl Graphics {
         self.last_sent.retain(|entry|!entry.span.overlaps(span));
     }
 
+    fn take_dedup_scratch(&mut self,len:usize)->Vec<u8>{
+        let [a,b]=self.dedup_scratch.each_ref().map(Vec::capacity);
+        let index=match (a>=len,b>=len){
+            (true,true)=>usize::from(b<a),
+            (true,false)=>0,
+            (false,true)=>1,
+            (false,false)=>usize::from(b>a),
+        };
+        std::mem::take(&mut self.dedup_scratch[index])
+    }
+
+    fn recycle_dedup_scratch(&mut self,bytes:Vec<u8>){
+        let size=bytes.capacity();
+        if size==0 || size>DEDUP_MAX{return;}
+        let [a,b]=self.dedup_scratch.each_ref().map(Vec::capacity);
+        let small=usize::from(b<a);
+        let other=self.dedup_scratch[1-small].capacity();
+        if other+size<=DEDUP_MAX{
+            if size>=self.dedup_scratch[small].capacity(){
+                self.dedup_scratch[small]=bytes;
+            }
+        }else if size>other{
+            // Keep the larger single buffer rather than exceed the
+            // original total spare capacity.
+            self.dedup_scratch=[bytes,Vec::new()];
+        }
+        debug_assert!(self.dedup_scratch.iter().map(Vec::capacity).sum::<usize>()<=DEDUP_MAX);
+    }
+
     pub(crate) fn dedup_ticket(&mut self,span:Span)->Option<DedupTicket>{
         let proof=self.proof.as_ref()?;
         if self.poisoned || self.model.is_some() || !proof.span.contains(span) ||
@@ -707,8 +738,9 @@ impl Graphics {
         let entry=self.last_sent.iter().find(|entry|entry.span==span);
         let last=entry.map(|entry|entry.bytes.clone());
         let cached_revision=entry.map(|entry|entry.revision);
-        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,cached_revision,
-            scratch:std::mem::take(&mut self.dedup_scratch)})
+        let epoch=proof.epoch;
+        let scratch=self.take_dedup_scratch(span.len());
+        Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch})
     }
 
     // An existing exact snapshot is also the proof that no overlapping
@@ -758,9 +790,7 @@ impl Graphics {
             if let Some(entry)=self.last_sent.iter_mut().find(|entry|entry.span==ticket.span){
                 entry.revision=self.revision;
             }
-            if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
-                self.dedup_scratch=bytes;
-            }
+            self.recycle_dedup_scratch(bytes);
             return true;
         }
         self.forget_sent(ticket.span);
@@ -797,9 +827,7 @@ impl Graphics {
                 updated[from..to].copy_from_slice(&bytes[from..to]);
             }
             self.last_sent.push_back(LastSent{span:ticket.span,bytes:last,revision:self.revision});
-            if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
-                self.dedup_scratch=bytes;
-            }
+            self.recycle_dedup_scratch(bytes);
             return true;
         }
         self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes),revision:self.revision});
@@ -807,9 +835,7 @@ impl Graphics {
         // cache allocation. A competing ticket may still own the old
         // snapshot; in that case do not reuse it.
         if let Some(old)=ticket.last.and_then(|last|Arc::try_unwrap(last).ok()){
-            if old.capacity()<=DEDUP_MAX && old.capacity()>self.dedup_scratch.capacity(){
-                self.dedup_scratch=old;
-            }
+            self.recycle_dedup_scratch(old);
         }
         true
     }
@@ -1199,6 +1225,25 @@ mod tests {
     }
 
     #[test]
+    fn dedup_scratch_pool_is_bounded_and_reuses_disjoint_allocations(){
+        let mut g=Graphics::default();
+        let size=DEDUP_MAX/2;
+        g.recycle_dedup_scratch(vec![0u8;size]);
+        g.recycle_dedup_scratch(vec![1u8;size]);
+        assert_eq!(g.dedup_scratch.iter().map(Vec::capacity).sum::<usize>(),DEDUP_MAX);
+        let a=g.take_dedup_scratch(size);
+        let b=g.take_dedup_scratch(size);
+        assert_eq!(a.capacity(),size);
+        assert_eq!(b.capacity(),size);
+        assert_ne!(a.as_ptr(),b.as_ptr());
+        g.recycle_dedup_scratch(a);
+        g.recycle_dedup_scratch(b);
+        g.recycle_dedup_scratch(vec![0u8;DEDUP_MAX]);
+        assert_eq!(g.dedup_scratch.iter().map(Vec::capacity).sum::<usize>(),DEDUP_MAX);
+        assert_eq!(g.take_dedup_scratch(DEDUP_MAX).capacity(),DEDUP_MAX);
+    }
+
+    #[test]
     fn disjoint_dedup_tickets_preserve_event_order_and_reject_overlap(){
         let n=DEDUP_MIN;
         let a=s(100,n);
@@ -1253,7 +1298,7 @@ mod tests {
         let cached=Arc::as_ptr(&g.last_sent.front().unwrap().bytes);
         let repeated=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(g.publish_dedup(repeated));
-        assert_eq!(g.dedup_scratch.len(),n);
+        assert!(g.dedup_scratch.iter().any(|bytes|bytes.len()==n));
         assert_eq!(cached,Arc::as_ptr(&g.last_sent.front().unwrap().bytes));
         let unchanged=Boundary::at(g.revision());
         live[4097]=9;
