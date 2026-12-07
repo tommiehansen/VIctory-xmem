@@ -1,7 +1,7 @@
-name: PR DR27 combined lifetime qualification
+name: PR DR28 barrier classification and owner closure
 on:
   push:
-    branches: ['pr/dr27-lifetime-integration-20261207']
+    branches: ['pr/dr28-lifetime-barrier-20261207']
   workflow_dispatch:
 permissions:
   contents: read
