@@ -76,6 +76,9 @@ impl Default for State {
     fn default()->Self {Self {identity:0,count:0,heap:None,active:None,ended:[false;256],invalid:false,remaining:256}}
 }
 impl State {
+    pub(crate) fn uncertain(&mut self,list:&HostList) {
+        if self.active.is_some() {self.finish(list);}
+    }
     pub(crate) fn finish(&mut self,list:&HostList) {
         if let Some(index)=self.active.take() {
             if let Some(heap)=&self.heap {
