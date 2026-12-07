@@ -1,7 +1,7 @@
 name: DR XVIII immutable pipeline device facts
 on:
   push:
-    branches: ['btd/dr18-pipeline-device-facts-20261207']
+    branches: ['prc/dr18-pipeline-device-facts-qualification-20261207']
 jobs:
   host:
     runs-on: windows-latest
@@ -19,6 +19,35 @@ jobs:
           cargo test --locked -p victory-gpu --release --lib dr18_pipeline_device_facts_actual -- --nocapture --test-threads=1 2>&1 | tee pipeline-facts.log
           test "$(grep -c 'DR18_PIPELINE_EXACT baseline=' pipeline-facts.log)" = 2
           test "$(grep -c 'DR18_PIPELINE_FACTS block=' pipeline-facts.log)" = 32
+          cargo test --locked -p victory-gpu --release --lib pr_dr18_device_facts_graphics -- --nocapture --test-threads=1 2>&1 | tee -a pipeline-facts.log
+          test "$(grep -c 'PR_DR18_FACTS_GRAPHICS_EXACT kind=' pipeline-facts.log)" = 4
+          test "$(grep -c 'PR_DR18_FACTS_GRAPHICS kind=' pipeline-facts.log)" = 160
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups = defaultdict(list)
+          for line in open('pipeline-facts.log', encoding='utf-8', errors='replace'):
+              m = re.search(r'(?:DR18_PIPELINE_FACTS|PR_DR18_FACTS_GRAPHICS kind=(\w+)) block=(\d+) baseline=(true|false) ns=(\d+) queries=(\d+)', line)
+              if not m: continue
+              kind, block, baseline, ns, queries = m.groups()
+              assert int(queries) == (16 if baseline == 'true' else 0)
+              groups[kind or 'compute', int(block)].append((baseline == 'true', int(ns)))
+          assert len(groups) == 48, groups.keys()
+          pairs = defaultdict(list)
+          for (kind, block), rows in groups.items():
+              assert len(rows) == 4
+              for a,b in (rows[:2], rows[2:]):
+                  assert a[0] != b[0]
+                  base, cand = (a[1],b[1]) if a[0] else (b[1],a[1])
+                  pairs[kind].append(100*(cand-base)/base)
+          failures = []
+          for kind, samples in sorted(pairs.items()):
+              assert len(samples) == 16
+              pct = statistics.median(samples)
+              print(f'PR_DR18_FACTS_GATE {kind} paired_pct={pct:.4f} wins={sum(x<0 for x in samples)}/16')
+              if pct > 0: failures.append((kind,pct))
+          assert not failures, failures
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
