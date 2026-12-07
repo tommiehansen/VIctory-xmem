@@ -354,7 +354,7 @@ impl<W: Work> Lane<W> {
     /// allocating snapshots or scanning later queues. Blocked heads retain
     /// the original snapshot, eligibility, forced-present and limit rules.
     fn take_ready(&self, limit: u64) -> Option<(Entry<W>, bool, Option<u64>)> {
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, usize)> = Vec::new();
         let mut inline_head = None;
         let mut inline_second = None;
         let mut folded = false;
@@ -373,16 +373,16 @@ impl<W: Work> Lane<W> {
                 let floor = entry.what.runs().then(|| state.floor(entry.queue));
                 return Some((entry, false, floor));
             }
-            let head=(first.number,first.queue,ask,first.what.shows());
+            let head=(first.number,first.queue,ask,first.what.shows(),0usize);
             #[cfg(test)]
             let vector_first=legacy || DR49_LANE_VECTOR_FIRST.get();
             #[cfg(not(test))]
             let vector_first=false;
             if vector_first {heads.push(head);} else {inline_head=Some(head);}
             folded |= first.what.folded();
-            for e in state.items.iter().skip(1).take_while(|e| e.number < limit) {
+            for (at,e) in state.items.iter().enumerate().skip(1).take_while(|(_,e)| e.number < limit) {
                 if !inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).any(|h| h.1 == e.queue) {
-                    let head = (e.number, e.queue, e.what.ask(), e.what.shows());
+                    let head = (e.number, e.queue, e.what.ask(), e.what.shows(), at);
                     let guaranteed = head.2.is_none() && !head.3;
                     if !vector_first && inline_second.is_none() {
                         inline_second = Some(head);
@@ -402,13 +402,13 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = inline_head.as_ref().or_else(||heads.first()) else {
             return None;
         };
-        let ready = inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).find(|(number, _, ask, shows)| match ask {
+        let ready = inline_head.iter().chain(inline_second.iter()).chain(heads.iter()).find(|(number, _, ask, shows, _)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first,
         });
-        let (number, forced) = match ready {
-            Some(head) => (head.0, false),
+        let (number, forced, hint) = match ready {
+            Some(head) => (head.0, false, head.4),
             None => {
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
@@ -425,13 +425,20 @@ impl<W: Work> Lane<W> {
                 {
                     return None;
                 }
-                (first, true)
+                (first, true, 0usize)
             }
         };
         let (entry, floor) = {
             let mut state = self.lock();
-            let Some(at) = state.items.iter().position(|e| e.number == number) else {
-                return None;
+            // The snapshot index avoids rescanning an unchanged queue.
+            // Revalidate the identity and first occurrence: unfolding can
+            // produce adjacent entries with the same number.
+            let at = if !legacy && state.items.get(hint).is_some_and(|e| e.number == number)
+                && (hint == 0 || state.items[hint-1].number != number)
+            {
+                hint
+            } else {
+                state.items.iter().position(|e| e.number == number)?
             };
             let Some(entry) = state.items.remove(at) else {
                 return None;
