@@ -362,6 +362,70 @@ mod tests {
         (elapsed, blocks.len(), blocks.values().sum())
     }
 
+    // Separate diagnostic only: time the real API stages, without changing
+    // the production upload or any existing end-to-end benchmark.
+    #[test]
+    #[ignore="requires WARP device; stage diagnosis only"]
+    fn meshlet_singleton_stage_diagnostics() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for size in [768usize,65536] {
+            let bytes:Vec<u8>=(0..size).map(|i|((i*73+11)&255) as u8).collect();
+            let width=(size as u64).max(256).next_multiple_of(256);
+            let arm=|mode:usize| {
+                let mut times=[0u128;6];
+                let mut accepted=0usize;
+                for _ in 0..16 {
+                    let start=Instant::now();
+                    let buffer=if mode&2!=0 {
+                        match try_unzeroed_small(&h.device,width) {
+                            Some(buffer)=>{accepted+=1;buffer}
+                            None=>retry_initialized(&h.device,width).unwrap(),
+                        }
+                    } else {
+                        create_cpu_buffer(&h.device,D3D12_HEAP_TYPE_UPLOAD,width,D3D12_RESOURCE_STATE_GENERIC_READ).unwrap()
+                    };
+                    let created=Instant::now();
+                    let mut ptr=std::ptr::null_mut();
+                    let read=D3D12_RANGE {Begin:0,End:0};
+                    let written=D3D12_RANGE {Begin:0,End:size};
+                    unsafe {buffer.Map(0,if mode&1!=0 {Some(&read)} else {None},Some(&mut ptr)).unwrap();}
+                    let mapped=Instant::now();
+                    assert!(!ptr.is_null());
+                    unsafe {std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),size);}
+                    let copied=Instant::now();
+                    unsafe {buffer.Unmap(0,if mode&1!=0 {Some(&written)} else {None});}
+                    let unmapped=Instant::now();
+                    let va=unsafe {buffer.GetGPUVirtualAddress()};
+                    let addressed=Instant::now();
+                    assert_ne!(va,0);
+                    for (i,(a,b)) in [(start,created),(created,mapped),(mapped,copied),(copied,unmapped),(unmapped,addressed),(start,addressed)].into_iter().enumerate() {
+                        times[i]+=(b-a).as_nanos();
+                    }
+                    // Verify every visible byte outside the measured region.
+                    unsafe {
+                        let mut check=std::ptr::null_mut();
+                        buffer.Map(0,Some(&written),Some(&mut check)).unwrap();
+                        assert!(!check.is_null());
+                        assert_eq!(std::slice::from_raw_parts(check.cast::<u8>(),size),bytes.as_slice());
+                        buffer.Unmap(0,Some(&read));
+                    }
+                }
+                (times,accepted)
+            };
+            for mode in 0..4 {arm(mode);}
+            // Counterbalanced order; two observations per mode in each block.
+            for block in 0..32 {
+                for step in 0..8 {
+                    let mode=(block+if step<4 {step}else{7-step})%4;
+                    let (t,accepted)=arm(mode);
+                    println!("singleton_stage,{size},{block},{mode},{},{},{},{},{},{},{accepted}",t[0],t[1],t[2],t[3],t[4],t[5]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn zero_skip_admission_preserves_original_small_padded_and_pressure_routes() {
         for width in [256u64,768,65536,98304,262144] {
