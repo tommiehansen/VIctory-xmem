@@ -1,0 +1,18 @@
+name: Dev2 DR27 replay multi-draw census
+on:
+  push:
+    branches: ['dev2/dr27-multidraw-census-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  census:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr27_ -- --nocapture --test-threads=1 | tee census.log
+          grep 'DR27_CENSUS_SYNTHETIC calls=130 structural_removed=127' census.log
