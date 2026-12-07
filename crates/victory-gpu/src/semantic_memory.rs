@@ -439,14 +439,20 @@ impl Registry {
     // 2 write, 3 read-write, 4 discard, 5 no-overwrite. The last two
     // use exact full-object extent; no-overwrite keeps prior bytes.
     #[cfg(windows)]
-    pub(crate) fn begin_native_lock(&mut self,lock:usize,object:usize,span:Span,mode:u8,version:Version)->bool{
+    pub(crate) fn can_begin_native_lock(&self,lock:usize,object:usize,span:Span,mode:u8,version:Version)->bool{
         if lock==0 || !matches!(mode,1..=5) || self.lock_tracking_lost ||
             self.locks.contains_key(&lock) || self.locks.len()>=65_536 ||
             !self.piece_readback_allowed(version) || self.version(object)!=Some(version) ||
             !self.accepts_object_lock(object,span,mode){return false;}
         let Some(key)=self.key(object)else{return false;};
-        if !self.overlapping_keys(span).eq(std::iter::once(key)) ||
-            !self.pieces.as_ref().is_some_and(|b|b.existing_default(version).is_some()){return false;}
+        self.overlapping_keys(span).eq(std::iter::once(key)) &&
+            self.pieces.as_ref().is_some_and(|b|b.existing_default(version).is_some())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn begin_native_lock(&mut self,lock:usize,object:usize,span:Span,mode:u8,version:Version)->bool{
+        if !self.can_begin_native_lock(lock,object,span,mode,version){return false;}
+        let key=self.key(object).expect("preflighted lock object");
         if mode==1{
             self.allocations.get_mut(&key).unwrap().open_writes=1;
             self.locks.insert(lock,WriteWindow{object,lifetime:version.lifetime,generation:version.generation,

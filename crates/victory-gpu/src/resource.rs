@@ -5108,6 +5108,80 @@ mod tests {
         println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
     }
 
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="requires WARP and an isolated process"]
+    fn dr15_direct_texture_readback_warp_exact(){
+        use crate::semantic_copyback as readback;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use std::sync::atomic::Ordering;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        crate::semantic_observer::hooked();
+        assert!(unsafe{crate::semantic_observer::open_pieces(1<<36,1)});
+        let null=std::ptr::null();
+        let create=|layout:u32|{
+            let mut image=null;
+            let desc=ResourceDesc{flags:4,layout,..texture(64,4,41,1)};
+            assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x400,
+                null.cast(),&RESOURCE_IIDS[0],&mut image),S_OK);
+            image
+        };
+        let writer=|image:This,value:u8|{
+            let copy=host_copy(image).unwrap();
+            let list=host.new_list().unwrap();
+            let (upload,data)=host.upload_buffer(1024).unwrap();
+            unsafe{data.write_bytes(value,1024);}
+            list.keep(&upload);
+            list.settle(&copy,0x400);
+            unsafe{
+                let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&upload),
+                    Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                        Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{
+                            Format:copy.texture.GetDesc().Format,Width:64,Height:4,Depth:1,RowPitch:256
+                        }
+                    }}};
+                let to=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&copy.texture),
+                    Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                list.list.CopyTextureRegion(&to,0,0,0,&from,None);
+            }
+            // Final state is read-only, but the earlier write must remain
+            // represented in the existing state book.
+            list.settle(&copy,0x800);
+            list.close();
+            list
+        };
+        let image=create(0x100);
+        let recorded=writer(image,0x53);
+        let cpu=readback::direct_texture_buffer(image as usize).expect("exact linear mapped target");
+        assert!(unsafe{std::slice::from_raw_parts(cpu as *const u8,1024)}.iter().all(|&b|b==0));
+        let before=readback::DIRECT_COPIES.load(Ordering::Relaxed);
+        host.execute(&[&recorded]);
+        assert_eq!(readback::DIRECT_COPIES.load(Ordering::Relaxed),before+1);
+        assert!(unsafe{std::slice::from_raw_parts(cpu as *const u8,1024)}.iter().all(|&b|b==0x53));
+        assert_eq!(readback::direct_texture_buffer(image as usize),Some(cpu));
+        let reader=host.new_list().unwrap();
+        reader.settle(&host_copy(image).unwrap(),0x800);
+        reader.close();host.execute(&[&reader]);
+        assert_eq!(readback::DIRECT_COPIES.load(Ordering::Relaxed),before+1,"read-only body must not copy");
+        let later=writer(image,0xb7);
+        host.execute(&[&later]);
+        assert!(unsafe{std::slice::from_raw_parts(cpu as *const u8,1024)}.iter().all(|&b|b==0xb7));
+        let second=create(0x100);
+        let prior=writer(second,0x92);
+        host.execute(&[&prior]);
+        let cpu2=readback::direct_texture_buffer(second as usize).expect("late first read");
+        assert!(unsafe{std::slice::from_raw_parts(cpu2 as *const u8,1024)}.iter().all(|&b|b==0x92));
+        let tiled=create(0);
+        assert!(readback::direct_texture_buffer(tiled as usize).is_none());
+        assert_eq!(resource_release(tiled),0);
+        assert_eq!(resource_release(second),0);
+        assert_eq!(resource_release(image),0);
+        println!("DR15_DIRECT_TEXTURE_READBACK_EXACT bytes=1024 late_request=1 closed_writer=1 read_only_skipped=1");
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "requires WARP"]

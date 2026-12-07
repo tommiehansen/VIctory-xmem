@@ -388,6 +388,10 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
         let view=r.piece_view(address,len)?;
         if !r.piece_readback_allowed(view.version) ||
             expected.is_some_and(|prior|!view.same_view(prior)){return None;}
+        if let Some((lock,object,mode))=lock{
+            let span=Span::new(view.system,len)?;
+            if !r.can_begin_native_lock(lock,object,span,mode,view.version){return None;}
+        }
         let stamp=view.binding.read_stamp()?;
         Some((view,stamp))
     }).flatten()?;
