@@ -4814,6 +4814,11 @@ impl Host {
         submitting(2, runs.len());
         *submitted += 1;
         let sent_at = crate::clock::Instant::now();
+        #[cfg(test)]
+        let legacy=dr20_fence_oracle::legacy_timing();
+        #[cfg(not(test))]
+        let legacy=false;
+        let mut already_completed = None;
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
@@ -4824,16 +4829,27 @@ impl Host {
             if let Err(e)=self.queue.Signal(&self.fence,*submitted) {
                 fail(format_args!("host synchronous submission signal failed ({e})"));
             }
-            let waited = {
-                #[cfg(test)]
-                let injected=dr20_fence_oracle::inject();
-                #[cfg(not(test))]
-                let injected=false;
-                if injected {
-                    Err(windows::core::Error::empty())
-                } else {
-                    self.fence.SetEventOnCompletion(*submitted,self.event)
+            #[cfg(test)]
+            let injected=dr20_fence_oracle::inject();
+            #[cfg(not(test))]
+            let injected=false;
+            // A completed submission needs no kernel event registration or
+            // wait. Reuse this exact fence proof for retirement below.
+            if !legacy && !injected {
+                let observed = self.fence.GetCompletedValue();
+                if valid_completion(observed, *submitted) {
+                    already_completed = Some(observed);
                 }
+            }
+            if already_completed.is_some() {
+                #[cfg(feature = "diagnostics")]
+                crate::timeline::sent(sending, *submitted, stamp);
+                stood(sent_at);
+            } else {
+            let waited = if injected {
+                Err(windows::core::Error::empty())
+            } else {
+                self.fence.SetEventOnCompletion(*submitted,self.event)
             };
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -4851,14 +4867,11 @@ impl Host {
                 }
                 Err(e) => tracing::warn!(error = %e, "host submission event registration failed; verifying fence"),
             }
+            }
         }
         // The event only wakes the CPU; the fence is the ownership proof.
-        // Reuse the completion query already needed for pooled preludes.
-        let completed=unsafe{self.fence.GetCompletedValue()};
-        #[cfg(test)]
-        let legacy=dr20_fence_oracle::legacy_timing();
-        #[cfg(not(test))]
-        let legacy=false;
+        // Reuse an already-proven completion or query after waiting.
+        let completed=already_completed.unwrap_or_else(||unsafe{self.fence.GetCompletedValue()});
         let completed=if !legacy && !valid_completion(completed,*submitted) {
             self.recover_sync_completion(completed,*submitted,runs)
         } else {completed};
