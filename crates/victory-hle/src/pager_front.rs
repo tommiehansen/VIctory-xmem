@@ -96,7 +96,8 @@ fn native_handlers()->table::Handlers{
 
 /// One pre-title activation path for all 60 sites. The launcher must use
 /// this instead of either separate root-size or heap/lifecycle install.
-/// Not selected by the launcher until full production qualification passes.
+/// Selected only by the explicit VICTORY_SEMANTIC_NATIVE=1 launch path;
+/// default activation still requires full production qualification.
 ///
 /// # Safety
 /// Caller owns the validated mapped executable; no title thread has run.

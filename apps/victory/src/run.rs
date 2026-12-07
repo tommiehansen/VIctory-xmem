@@ -450,8 +450,24 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
+    // The full transaction owns all root/lifecycle/graphics/Pager sites.
+    // Keep the existing default path until exact production qualification.
     #[cfg(windows)]
-    if execute && victory_loader::root_sizes::wanted() {
+    let semantic_native=execute && std::env::var("VICTORY_SEMANTIC_NATIVE").as_deref()==Ok("1");
+    #[cfg(windows)]
+    if semantic_native {
+        // SAFETY: mapped image is validated and no title thread has run.
+        if let Err(why)=unsafe{
+            victory_hle::pager_front::install_native(hash.as_str(),image.base(),image.info().size_of_image as usize)
+        }{
+            // The prepare cells are one-shot. Do not retry a partial native
+            // activation or mix independent installers in the same process.
+            anyhow::bail!("semantic memory: full native activation refused ({why})");
+        }
+        tracing::info!("semantic memory: explicit full native hook transaction installed");
+    }
+    #[cfg(windows)]
+    if execute && !semantic_native && victory_loader::root_sizes::wanted() {
         // SAFETY: the mapped title has not executed yet.
         let result = unsafe {
             victory_loader::root_sizes::install(
@@ -466,7 +482,7 @@ pub fn run(
         }
     }
     #[cfg(windows)]
-    if execute && victory_loader::root_sizes::wanted() {
+    if execute && !semantic_native && victory_loader::root_sizes::wanted() {
         use victory_hle::semantic_observer as events;
         let lifecycle=victory_loader::semantic_events::Sinks {
             create:events::create,locked:events::locked,unlocking:events::unlocking,
