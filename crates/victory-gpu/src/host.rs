@@ -2415,6 +2415,76 @@ enum Step {
     Placed(place::Placed),
 }
 
+// Constant query ranges preserve every individual write and its order
+// without allocating a separate record for every result. Ordinary 4/8
+// byte writes and native tokens remain individual entries.
+#[derive(Default)]
+struct DeferredWrites(Vec<(usize,crate::queue::Written,usize)>);
+
+impl DeferredWrites {
+    fn push(&mut self,entry:(usize,crate::queue::Written,usize)) {
+        debug_assert!(matches!(entry.2,4|8));
+        self.0.push(entry);
+    }
+    fn query(&mut self,at:usize,what:crate::queue::Written,count:u32) {
+        debug_assert!(matches!(what,crate::queue::Written::Value(_)));
+        if count!=0 {self.0.push((at,what,count as usize*8));}
+    }
+    fn is_empty(&self)->bool {self.0.is_empty()}
+    fn expanded(&self)->impl DoubleEndedIterator<Item=(usize,crate::queue::Written,usize)>+'_ {
+        self.0.iter().flat_map(|&(at,what,extent)|{
+            let bytes=extent.min(8);
+            (0..extent/bytes).map(move |i|(at+i*bytes,what,bytes))
+        })
+    }
+    fn expanded_owned(&self)->Vec<(usize,crate::queue::Written,usize)> {
+        if self.0.iter().all(|e|e.2<=8) {return self.0.clone();}
+        self.expanded().collect()
+    }
+    fn publish(&self,snapshot:Option<&crate::query::guest::Submission>,native:bool) {
+        for &(at,what,extent) in &self.0 {
+            if extent<=8 {
+                let what=if native {crate::query::guest::Submission::resolve_written(what,snapshot)}else{what};
+                what.write(at as *mut u8,extent);
+            } else {
+                for i in 0..extent/8 {what.write((at+i*8) as *mut u8,8);}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr55_guest_binary_compact_publication_exact() {
+    use crate::queue::Written;
+    let mut actual=[0xa5u8;144];
+    let mut expected=actual;
+    let mut writes=DeferredWrites::default();
+    let at=actual.as_mut_ptr() as usize;
+    writes.query(at+1,Written::Value(1),16);
+    writes.push((at+5,Written::Value(0x12345678),4));
+    writes.query(at+9,Written::Value(0xabcdef),8);
+    writes.push((at+137,Written::Value(0x42),4));
+    let mut reference=Vec::new();
+    for i in 0..16 {reference.push((at+1+i*8,Written::Value(1),8));}
+    reference.push((at+5,Written::Value(0x12345678),4));
+    for i in 0..8 {reference.push((at+9+i*8,Written::Value(0xabcdef),8));}
+    reference.push((at+137,Written::Value(0x42),4));
+    assert_eq!(writes.0.len(),4);
+    let entries=writes.expanded_owned();
+    assert_eq!(entries.len(),reference.len());
+    for ((a,w,n),(b,v,m)) in entries.iter().zip(&reference) {
+        assert_eq!((*a,*n),(*b,*m));
+        assert!(matches!((w,v),(Written::Value(x),Written::Value(y)) if x==y));
+    }
+    assert_eq!(writes.expanded().rev().map(|(a,_,n)|(a,n)).collect::<Vec<_>>(),
+        reference.iter().rev().map(|&(a,_,n)|(a,n)).collect::<Vec<_>>());
+    for (a,w,n) in reference {w.write(unsafe{expected.as_mut_ptr().add(a-at)},n);}
+    writes.publish(None,false);
+    assert_eq!(actual,expected);
+    println!("DR55_COMPACT_PUBLICATION 26 ordered writes, four records, exact overlapping and unaligned sentinels");
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2463,9 +2533,8 @@ struct Deferred {
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     texture_aliases: std::collections::HashMap<usize, usize>,
-    /// Bottom-of-pipe writes, done once the list has run: address, what,
-    /// bytes.
-    writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Bottom-of-pipe writes, including compact constant query ranges.
+    writes: DeferredWrites,
     // Native query destination storage stays alive with the recorded body.
     query_destinations: Vec<crate::resource::Placed>,
     external_query_destination: bool,
@@ -3346,8 +3415,8 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         written.extend(
             deferred
                 .writes
-                .iter()
-                .map(|&(at, _, bytes)| (at, at + bytes)),
+                .expanded()
+                .map(|(at, _, bytes)| (at, at + bytes)),
         );
         written.extend(
             deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
@@ -3367,10 +3436,10 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
     let deferred = list.deferred();
     let last = deferred
         .writes
-        .iter()
+        .expanded()
         .rev()
         .find(|(at, _, n)| *at < address + bytes && address < *at + *n);
-    matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
+    matches!(last, Some((at, crate::queue::Written::Value(v), n)) if at == address && n >= bytes && wait.holds_for(v))
 }
 
 /// A fence signal on a queue ([`Flight`]): goes behind the flights in the
@@ -4896,12 +4965,12 @@ impl Host {
             }
             let writes = if query_enabled {
                 runs.iter().zip(&native_queries).flat_map(|(list,snapshot)| {
-                    list.deferred().writes.clone().into_iter().map(move |(at,what,bytes)| {
+                    list.deferred().writes.expanded_owned().into_iter().map(move |(at,what,bytes)| {
                         (at,crate::query::guest::Submission::rebind(what,snapshot.as_ref()),bytes)
                     })
                 }).collect()
             } else {
-                runs.iter().flat_map(|l| l.deferred().writes.clone()).collect()
+                runs.iter().flat_map(|l| l.deferred().writes.expanded_owned()).collect()
             };
             SUBMISSION_US[0].fetch_add(
                 (prepared - started).saturating_sub(settled).as_micros() as u64,
@@ -5022,18 +5091,14 @@ impl Host {
             for (list,snapshot) in runs.iter().zip(&native_queries) {
                 let deferred=read_backs(list);
                 if let Some(snapshot)=snapshot {snapshot.land(query_completed);}
-                for &(at,what,bytes) in &deferred.writes {
-                    crate::query::guest::Submission::resolve_written(what,snapshot.as_ref()).write(at as *mut u8,bytes);
-                }
+                deferred.writes.publish(snapshot.as_ref(),true);
             }
         } else {
             // Publish readbacks before bottom-of-pipe values, under one
             // deferred guard. No native check per fallback result.
             for list in runs {
                 let deferred=read_backs(list);
-                for &(at,what,bytes) in &deferred.writes {
-                    what.write(at as *mut u8,bytes);
-                }
+                deferred.writes.publish(None,false);
             }
         }
         self.log_messages();
@@ -6255,7 +6320,7 @@ impl HostList {
     pub(crate) fn defer_native_query_words(&self,buffer:crate::object::This,dst:*mut u8,first:u64,count:u32) {
         let mut deferred=self.deferred();
         Self::retain_query_destination(&mut deferred,buffer);
-        deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,
+        deferred.writes.0.extend((0..count).map(|i|(dst as usize+i as usize*8,
             crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
     }
 
@@ -6334,52 +6399,20 @@ impl HostList {
     pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32,owner:Option<crate::object::This>) {
         let mut deferred=self.deferred();
         if let Some(buffer)=owner {Self::retain_query_destination(&mut deferred,buffer);}
-        Self::append_query_values(&mut deferred.writes,dst,what,count);
+        deferred.writes.query(dst as usize,what,count);
     }
 
     /// The translator has verified adjacent commands and their ranges.
     /// Preserve each individual deferred write, including overlaps.
     pub(crate) fn defer_query_ranges<const OWN:bool>(&self,ranges:impl Iterator<Item=((*mut u8,crate::queue::Written,u32),crate::object::This)>) {
         let mut deferred=self.deferred();
-        // One contiguous copy for a run of singleton entries. Flush before
-        // every wider resolve so overlapping write order is unchanged.
-        let mut singles=[(0usize,crate::queue::Written::Value(0),8usize);64];
-        let mut used=0usize;
         let mut last_owner=std::ptr::null();
         for ((dst,what,count),buffer) in ranges {
             if OWN && buffer!=last_owner {
                 Self::retain_query_destination(&mut deferred,buffer);
                 last_owner=buffer;
             }
-            if count==1 {
-                singles[used]=(dst as usize,what,8);
-                used+=1;
-                if used==singles.len() {
-                    deferred.writes.extend_from_slice(&singles);
-                    used=0;
-                }
-            } else {
-                if used!=0 {
-                    deferred.writes.extend_from_slice(&singles[..used]);
-                    used=0;
-                }
-                Self::append_query_values(&mut deferred.writes,dst,what,count);
-            }
-        }
-        if used!=0 {deferred.writes.extend_from_slice(&singles[..used]);}
-    }
-
-    fn append_query_values(writes:&mut Vec<(usize,crate::queue::Written,usize)>,dst:*mut u8,
-        what:crate::queue::Written,count:u32) {
-        if count==1 {
-            writes.push((dst as usize,what,8));
-        } else if count<=8 {
-            let at=dst as usize;
-            let entries:[(usize,crate::queue::Written,usize);8]=
-                std::array::from_fn(|i|(at+i*8,what,8));
-            writes.extend_from_slice(&entries[..count as usize]);
-        } else {
-            writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
+            deferred.writes.query(dst as usize,what,count);
         }
     }
 
