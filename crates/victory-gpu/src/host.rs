@@ -5410,7 +5410,6 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
@@ -5418,10 +5417,33 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
+        self.twin_use_owned(&depth,&twin,colour,write)
+    }
+
+    /// Settle the bound depth texture using a single owner snapshot.
+    /// Both the twin map and the state table retain the original owners.
+    pub(crate) fn settle_depth_draw(&self,resource:crate::object::This,wanted:u32,write:bool) {
+        let Some((depth,twin))=crate::resource::depth_owners(resource) else {return;};
+        if let Some(twin)=twin {
+            self.twin_use_owned(&depth,&twin,false,write);
+        }
+        let wanted=legal_for(depth.flags(),wanted);
+        // Same retention as transition(): move_copy takes the Arc and the
+        // list's states retain it through the barrier and submission.
+        let texture:&'static ID3D12Resource=unsafe {&*std::ptr::from_ref(&depth.texture)};
+        if let Some(before)=self.move_copy(depth,wanted) {
+            let barrier=transition(texture,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(wanted as i32));
+            unsafe {self.list.barriers(&[barrier]);}
+        }
+    }
+
+    fn twin_use_owned(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
+        twin:&std::sync::Arc<crate::resource::Twin>,colour:bool,write:bool)->bool {
+        const UNORDERED_ACCESS:u32=0x8;
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
-            .entry(std::sync::Arc::as_ptr(&twin) as usize)
+            .entry(std::sync::Arc::as_ptr(twin) as usize)
             .or_insert_with(|| TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
@@ -5470,7 +5492,7 @@ impl HostList {
         }
         drop(twins);
         if copy {
-            self.twin_copy(&depth, &twin, colour);
+            self.twin_copy(depth, twin, colour);
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
