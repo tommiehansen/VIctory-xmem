@@ -136,9 +136,12 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
     let buffer = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?;
     let gpu_va = unsafe {
         let mut ptr = std::ptr::null_mut();
-        buffer.Map(0, None, Some(&mut ptr))?;
+        // the upload is write-only; report the exact CPU access range
+        let read = D3D12_RANGE { Begin: 0, End: 0 };
+        let written = D3D12_RANGE { Begin: 0, End: bytes.len() };
+        buffer.Map(0, Some(&read), Some(&mut ptr))?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-        buffer.Unmap(0, None);
+        buffer.Unmap(0, Some(&written));
         buffer.GetGPUVirtualAddress()
     };
     Ok(MeshletUpload { buffer:Some(buffer), gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
