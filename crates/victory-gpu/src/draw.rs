@@ -528,21 +528,31 @@ impl RootTablePublication {
     // No write proof is visible until its table bit is published again.
     fn clear(&mut self) { self.tables = 0; }
 
-    fn prepared(&self, epoch: impl FnOnce() -> u64, param: u32, writes: bool) -> bool {
-        let Some(bit) = 1u64.checked_shl(param) else { return false };
+    #[inline]
+    fn prepared_bit(&self, epoch: impl FnOnce() -> u64, bit: u64, writes: bool) -> bool {
         self.tables & bit != 0 && (!writes || self.writes & bit != 0) && self.epoch == epoch()
     }
 
-    fn publish(&mut self, epoch: u64, param: u32, writes: bool) {
+    #[inline]
+    fn publish_bit(&mut self, epoch: u64, bit: u64, writes: bool) {
         if self.tables == 0 || self.epoch != epoch {
             self.epoch = epoch;
-            let bit = 1u64.checked_shl(param).unwrap_or(0);
             self.tables = bit;
             self.writes = if writes { bit } else { 0 };
-        } else if let Some(bit) = 1u64.checked_shl(param) {
+        } else {
             self.tables |= bit;
             if writes { self.writes |= bit; }
         }
+    }
+
+    #[cfg(test)]
+    fn prepared(&self, epoch: impl FnOnce() -> u64, param: u32, writes: bool) -> bool {
+        self.prepared_bit(epoch, 1u64.checked_shl(param).unwrap_or(0), writes)
+    }
+
+    #[cfg(test)]
+    fn publish(&mut self, epoch: u64, param: u32, writes: bool) {
+        self.publish_bit(epoch, 1u64.checked_shl(param).unwrap_or(0), writes)
     }
 }
 
@@ -3219,9 +3229,13 @@ impl State {
             return self.root_uav_offset_baseline(list,address,param,compute,writes);
         }
         let reuse = root_table_reuse();
-        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, writes) {
-            return true;
-        }
+        let publication_bit = if reuse {
+            let bit = 1u64.checked_shl(param).unwrap_or(0);
+            if self.root_publication[usize::from(compute)].prepared_bit(|| list.epoch(), bit, writes) {
+                return true;
+            }
+            bit
+        } else { 0 };
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -3298,7 +3312,7 @@ impl State {
         #[cfg(test)]
         PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
         if reuse {
-            self.root_publication[usize::from(compute)].publish(list.epoch(),param,writes);
+            self.root_publication[usize::from(compute)].publish_bit(list.epoch(),publication_bit,writes);
         }
         true
     }
@@ -3313,9 +3327,13 @@ impl State {
         writes: bool,
     ) -> bool {
         let reuse = root_table_reuse();
-        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, writes) {
-            return true;
-        }
+        let publication_bit = if reuse {
+            let bit = 1u64.checked_shl(param).unwrap_or(0);
+            if self.root_publication[usize::from(compute)].prepared_bit(|| list.epoch(), bit, writes) {
+                return true;
+            }
+            bit
+        } else { 0 };
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -3403,7 +3421,7 @@ impl State {
         #[cfg(test)]
         PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
         if reuse {
-            self.root_publication[usize::from(compute)].publish(list.epoch(),param,writes);
+            self.root_publication[usize::from(compute)].publish_bit(list.epoch(),publication_bit,writes);
         }
         true
     }
@@ -3426,9 +3444,13 @@ impl State {
             return self.root_srv_offset_baseline(list,address,param,compute,biased);
         }
         let reuse = root_table_reuse();
-        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, false) {
-            return true;
-        }
+        let publication_bit = if reuse {
+            let bit = 1u64.checked_shl(param).unwrap_or(0);
+            if self.root_publication[usize::from(compute)].prepared_bit(|| list.epoch(), bit, false) {
+                return true;
+            }
+            bit
+        } else { 0 };
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3496,7 +3518,7 @@ impl State {
         #[cfg(test)]
         PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
         if reuse {
-            self.root_publication[usize::from(compute)].publish(list.epoch(),param,false);
+            self.root_publication[usize::from(compute)].publish_bit(list.epoch(),publication_bit,false);
         }
         true
     }
@@ -3511,9 +3533,13 @@ impl State {
         biased: bool,
     ) -> bool {
         let reuse = root_table_reuse();
-        if reuse && self.root_publication[usize::from(compute)].prepared(|| list.epoch(), param, false) {
-            return true;
-        }
+        let publication_bit = if reuse {
+            let bit = 1u64.checked_shl(param).unwrap_or(0);
+            if self.root_publication[usize::from(compute)].prepared_bit(|| list.epoch(), bit, false) {
+                return true;
+            }
+            bit
+        } else { 0 };
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3581,7 +3607,7 @@ impl State {
         #[cfg(test)]
         PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
         if reuse {
-            self.root_publication[usize::from(compute)].publish(list.epoch(),param,false);
+            self.root_publication[usize::from(compute)].publish_bit(list.epoch(),publication_bit,false);
         }
         true
     }
