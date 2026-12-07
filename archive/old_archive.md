@@ -61,3 +61,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT pre-CI lean diagnostic checkpoint](2026-12-07/HWRT-ISSUE-658-86f087c8.md) — byte-identical blob `86f087c843363e190a4bdcf405c315c143496dfc`, prior source pins and evidence.
 
 - [HWRT rejected index-word candidate and pre-retirement qualification](2026-12-07/HWRT-ISSUE-658-37872cc5.md) — byte-identical blob `37872cc5bc9b03c2c9357ffa56a8efbad847c201`.
+
+- [HWRT retest and integrated cache checkpoint](2026-12-07/HWRT-ISSUE-658-45b2eb14.md) — byte-identical blob `45b2eb146e6639111510d027c0f40939110f9d7b`.
