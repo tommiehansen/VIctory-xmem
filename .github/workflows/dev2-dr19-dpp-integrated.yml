@@ -1,7 +1,7 @@
-name: Dev2 DR19 exact direct quad operations
+name: Dev2 DR19 native Wave64 correctness
 on:
   push:
-    branches: ['dev2/dr19-dpp-quad-intrinsic-20261207']
+    branches: ['dev2/dr19-dpp-native64-fix-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -42,10 +42,29 @@ jobs:
             rest="${suffix#*-}"
             cp "$file" "abi/dpp-quad-$((case_id+6))-$rest"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: dr19-dpp-branch-dxil
-          path: abi/
+          run-id: 47744095777
+          github-token: ${{ github.token }}
+          path: prior-wave32
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find prior-wave32 -name '*.dxil' | wc -l)" = 24
+          for file in abi/*; do cmp "$file" "prior-wave32/$(basename "$file")"; done
+          cargo test --locked -p victory-shader --lib dr19_dpp_wave64_differential -- --ignored --nocapture --test-threads=1 | tee unchanged64.log
+          test "$(grep -c DR19_WAVE64_UNCHANGED unchanged64.log)" = 10
+          cargo test --locked -p victory-shader --lib dr19_dpp_wave64_portable_baseline -- --ignored --nocapture --test-threads=1 | tee exact64.log
+          grep 'DR19_WAVE64_MODE fix=false mismatches=9' exact64.log
+          grep 'DR19_WAVE64_MODE fix=true mismatches=0' exact64.log
+          VICTORY_DPP_EXPORT="$PWD/abi64" cargo test --locked -p victory-shader --lib dr19_dpp_wave64_export -- --ignored --nocapture --test-threads=1 | tee abi64.log
+          test "$(grep -c DR19_WAVE64_EXPORT abi64.log)" = 8
+          cmp abi64/dpp-quad-3-0.dxil abi64/dpp-quad-3-1.dxil
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dr19-dpp-native64-dxil
+          path: abi64/
   shader:
     runs-on: ubuntu-latest
     steps:
@@ -136,12 +155,12 @@ jobs:
           done
       - uses: actions/download-artifact@v4
         with:
-          name: dr19-dpp-branch-dxil
+          name: dr19-dpp-native64-dxil
           path: dr16-inputs/ballot
       - name: Compile exact same-run exported physical Wave32 pairs
         run: |
-          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 24
-          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 24
+          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 8
+          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 8
           printf '{"ballot":{"status":"verified"}}' > offline-export/dr16-inputs.json
           bash tools/dr19-dpp-branch-aco.sh
       - uses: actions/upload-artifact@v4
