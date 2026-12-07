@@ -830,6 +830,52 @@ mod native_record_tests {
     }
 
     #[test]
+    #[ignore = "WARP real native publication and old/new fallback cache comparison"]
+    fn dev2_native_raw_fallback_paired() {
+        let host=crate::host::host().expect("WARP required");
+        let (buffer,_)=host.upload_buffer(32).unwrap();
+        let _=canon();
+        const N:usize=128;
+        for count in [1usize,4,8] {
+            let mut slots=vec![[0u64;4];N*count];
+            let records:Vec<_>=slots.iter_mut().enumerate().map(|(i,slot)|
+                dev2_minimum_prepared(&buffer,slot,if i%2==0 {16}else{32})).collect();
+            for mode in [0,1,2] {
+                let measure=|candidate:bool| {
+                    let list=host.new_list().unwrap();
+                    let mut indices=[0u32;N];
+                    let begin=std::time::Instant::now();
+                    for i in 0..N {
+                        let j=match mode {0=>0,1=>i/4,_=>i};
+                        let p=&records[j*count..(j+1)*count];
+                        indices[i]=if candidate {
+                            list.prepare_native_raw(std::hint::black_box(p))
+                        } else {
+                            list.dev2_prepare_native_raw_legacy(std::hint::black_box(p))
+                        }.unwrap();
+                    }
+                    let ns=begin.elapsed().as_nanos();
+                    for i in 0..N {
+                        for j in 0..i {
+                            let key=|i:usize|match mode {0=>0,1=>i/4,_=>i};
+                            assert_eq!(indices[i]==indices[j],key(i)==key(j));
+                        }
+                    }
+                    let retire=std::time::Instant::now();
+                    drop(list);
+                    (ns,retire.elapsed().as_nanos())
+                };
+                let _=(measure(false),measure(true));
+                for pair in 0..32 {
+                    let (b,c)=if pair%2==0 {(measure(false),measure(true))}
+                        else {let c=measure(true);(measure(false),c)};
+                    println!("DEV2_A5_FALLBACK count={count} mode={mode} pair={pair} base_ns={} candidate_ns={} base_retire_ns={} candidate_retire_ns={}",b.0,c.0,b.1,c.1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_cbv_inline_record_requires_exact_bounded_header() {
         let start = 0x1234_5670;
         let len = 128;
