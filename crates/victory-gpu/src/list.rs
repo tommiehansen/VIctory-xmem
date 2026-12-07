@@ -683,6 +683,8 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    #[cfg(feature = "diagnostics")]
+    crate::query::audit(false, true, || format!("close list={this:p}"));
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
@@ -694,6 +696,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::query::audit(false, true, || format!("reset list={this:p}"));
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
     #[cfg(not(windows))]
@@ -942,6 +946,9 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        #[cfg(feature = "diagnostics")]
+        crate::query::audit(false, true, || format!(
+            "copy list={this:p} src={src:p} src_addr={from:p} dst={dst:p} dst_addr={to:p} len={len}"));
         buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -1660,9 +1667,17 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// Preserve the original no-op behavior; distinguish the two slots in the audit.
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(feature = "diagnostics")]
+    crate::query::audit(kind <= 1, false, || format!("begin list={this:p} heap={heap:p} kind={kind} index={index}"));
+    let _ = (this, heap, kind, index);
+}
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(feature = "diagnostics")]
+    crate::query::audit(kind <= 1, false, || format!("end list={this:p} heap={heap:p} kind={kind} index={index}"));
+    let _ = (this, heap, kind, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1700,6 +1715,9 @@ extern "system" fn resolve_queries(
     if end > size {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::query::audit(kind <= 1, false, || format!(
+        "resolve list={this:p} heap={_heap:p} kind={kind} first={_first} count={count} buffer={buffer:p} base={data:p} offset={offset} end={end} size={size}"));
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
@@ -2322,6 +2340,9 @@ impl ValueWait {
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    #[cfg(feature = "diagnostics")]
+    crate::query::audit(false, true, || format!(
+        "wait list={this:p} address={address:#x} comparison={comparison} reference={reference:#x} wide={wide}"));
     let wait = ValueWait {
         address,
         comparison,
@@ -2528,8 +2549,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),             // 0xe0 BeginQuery
+    (29, end_query as *const ()),             // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

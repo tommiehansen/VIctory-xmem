@@ -1,0 +1,13 @@
+name: DR XXXIV occlusion activation audit
+on:
+  push:
+    branches: ['btd/dr34-occlusion-activation-audit-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib query::tests -- --nocapture

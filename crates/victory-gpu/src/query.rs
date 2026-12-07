@@ -31,6 +31,28 @@ struct Heap {
     desc: Desc,
 }
 
+// Bounded, opt-in capture of query activation and potential consumers.
+#[cfg(feature = "diagnostics")]
+static AUDIT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn audit(activation: bool, consumer: bool, event: impl FnOnce() -> String) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var("VICTORY_QUERY_AUDIT").ok().as_deref() == Some("1")) {
+        return;
+    }
+    if activation { AUDIT_ACTIVE.store(true, Relaxed); }
+    if consumer && !AUDIT_ACTIVE.load(Relaxed) { return; }
+    let seq = SEQ.fetch_add(1, Relaxed);
+    if seq < 65536 {
+        tracing::info!(seq, event = %event(), "QUERY_AUDIT");
+    } else if seq == 65536 {
+        tracing::warn!("QUERY_AUDIT truncated at 65536 events");
+    }
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,
@@ -47,7 +69,12 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         desc,
     });
-    object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
+    #[cfg(feature = "diagnostics")]
+    let identity = std::ptr::from_ref(heap.as_ref()) as usize;
+    let result = object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out);
+    #[cfg(feature = "diagnostics")]
+    audit(false, false, || format!("heap_create identity={identity:#x} desc={desc:?} result={result:?}"));
+    result
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -59,7 +86,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    let refs = object::release_boxed::<Heap>(this);
+    #[cfg(feature = "diagnostics")]
+    if refs == 0 { audit(false, false, || format!("heap_destroy heap={this:p}")); }
+    refs
 }
 
 /// IUnknown 3, object 4, device child 1.

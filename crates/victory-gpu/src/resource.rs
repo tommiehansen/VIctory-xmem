@@ -4099,7 +4099,10 @@ extern "system" fn resource_release(this: This) -> u32 {
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        let data = resource(this).data();
+        unsafe { out.write(data) };
+        #[cfg(feature = "diagnostics")]
+        crate::query::audit(false, true, || format!("map resource={this:p} data={data:p} sub={_sub}"));
     }
     S_OK
 }

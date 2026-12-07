@@ -168,6 +168,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if crate::host::host().is_some() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        #[cfg(feature = "diagnostics")]
+        crate::query::audit(false, true, || format!("submit queue={this:p} count={count} first_lists={:?}", &lists[..lists.len().min(64)]));
         behind::submit(this, lists);
         return;
     }
