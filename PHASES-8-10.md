@@ -2675,3 +2675,7 @@ User assigned a second Dev, separate from DR XIV Dev. Owns Xbox semantic acceler
 
 ### Dev #2 DR XVI update — 2026-12-07
 A4 transferred to PR at 3f4777a (CI47718712452 PASS actual mixed 19 exact dispatches, width2 only; -1.80% prior paired WARP median, 4/8 parked). A3 production 098dbe0 CI47719523055 PASS 256 exact pixels, DXIL 2598→2373 bytes; paired export CI pending. A2 exact SSA a2cbb04 CI47719258897 PASS; final dynamic bound+cache 24d15481 CI pending. A6 76680bf CI47719111993 PASS exact uniform/divergent WARP32; computed-base paired fixture corrected at 1d56829. A5 c2d3698 Linux PASS, previous native short-view arm device removal; qualified-size fixture restored at 072a2ae. Own checkpoint c3ee4e2; no physical AMD/FPS claims. Other owners untouched.
+
+
+### Dev #2 DR XVI qualification update — 2026-12-07
+A1/A2/A3/A4/A6 transferred to PR. A2 24d15481 strict test head 04d59e9b CI47721166923 PASS exact conditional 32/32→3/1 and dynamic 32/32→15/32, 256 pixels per mode; A3 098dbe0 CI47719523055 PASS and export 1f714c6b CI47720959615 PASS; A6 76680bf strict head fed40248 CI47720963014 PASS same-input WARP32 1→0 nonuniform handles, exact outputs. A5 16fed6ae CI47720967488 Linux PASS, Windows exact test running; prior shorter-view baseline failure recorded. Independent final ACO b9c53076 CI47721334627 in progress (pinned compiler build), verified artifact inputs only. Own checkpoint b0d63f1. All six production candidates implemented; qualification remains for A5 and final ISA. No physical AMD/FPS claims. Other owners untouched.
