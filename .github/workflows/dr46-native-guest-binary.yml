@@ -1,7 +1,7 @@
-name: DR XLVII native query original fallback dispatch
+name: DR XLVIII native query per-submission snapshots
 on:
   push:
-    branches: ['btd/dr47-native-query-legacy-table-20261207']
+    branches: ['btd/dr48-native-query-submission-snapshot-20261207']
 jobs:
   host:
     runs-on: windows-latest

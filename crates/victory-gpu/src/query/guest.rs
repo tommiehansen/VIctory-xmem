@@ -32,9 +32,8 @@ pub(super) fn unregister(heap:This,token:Option<(u64,u32)>) {
     }
 }
 
-// Tokens, not naked GPU pointers, go through the ordinary ordered writes.
-// Missing/unreadable results are visible. A weak registry never extends
-// a recording lifetime and cannot access a freed mapping.
+// Recording tokens are offsets only. A submitted occurrence gets its own
+// readback and registry identity, even when the same body runs twice.
 const CAPACITY:u32=256;
 type Words=HashMap<u64,Weak<Batch>>;
 fn words()->&'static Mutex<Words> {
@@ -43,7 +42,6 @@ fn words()->&'static Mutex<Words> {
 }
 struct Batch {
     id:u64,
-    used:std::sync::atomic::AtomicU32,
     values:[AtomicU64;CAPACITY as usize],
 }
 impl Batch {
@@ -51,7 +49,7 @@ impl Batch {
         static NEXT:AtomicU64=AtomicU64::new(1);
         let id=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
             |n|(n<u64::MAX/256).then_some(n+1)).ok()?;
-        let batch=Arc::new(Self {id,used:Default::default(),values:std::array::from_fn(|_|AtomicU64::new(1))});
+        let batch=Arc::new(Self {id,values:std::array::from_fn(|_|AtomicU64::new(1))});
         words().lock().unwrap_or_else(|e|e.into_inner()).insert(id,Arc::downgrade(&batch));
         Some(batch)
     }
@@ -66,30 +64,76 @@ pub(crate) fn value(token:u64)->u64 {
     entry.and_then(|b|b.upgrade().map(|b|b.values[(token&255) as usize].load(Ordering::Acquire))).unwrap_or(1)
 }
 
-// A recording owns one bounded readback resource and one result registry
-// entry. Each resolve receives a distinct slice, even on repeated indices.
+// The body resolves into device-local storage. An ordered epilogue copies
+// that occurrence into a unique readback before another body can reuse it.
 struct Readback {
     resource:ID3D12Resource,
-    batch:Arc<Batch>,
+    used:u32,
 }
 impl Readback {
-    fn new(list:&HostList)->Option<Self> {
+    fn new()->Option<Self> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         let host=crate::host::host()?;
-        let resource=host.read_back_buffer(u64::from(CAPACITY)*8)?;
-        let batch=Batch::new()?;
-        let readback=resource.clone();
-        let owner=batch.clone();
-        list.after_gpu(move ||{
-            let count=owner.used.load(Ordering::Acquire) as usize;
-            let mut data=std::ptr::null_mut();
-            let mapped=unsafe {readback.Map(0,None,Some(&mut data))}.is_ok();
-            for (i,v) in owner.values[..count].iter().enumerate() {
-                let value=if mapped && !data.is_null() {u64::from(unsafe {data.cast::<u64>().add(i).read_unaligned()}!=0)}else{1};
+        let mut resource:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+            D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:u64::from(CAPACITY)*8,
+                Height:1,DepthOrArraySize:1,MipLevels:1,
+                SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},
+                Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+            },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut resource).ok()?;}
+        Some(Self {resource:resource?,used:0})
+    }
+}
+
+pub(crate) struct Submission {
+    source:ID3D12Resource,
+    resource:ID3D12Resource,
+    batch:Arc<Batch>,
+    count:u32,
+}
+impl Submission {
+    fn new(source:&Readback,host:&crate::host::Host)->Option<Self> {
+        if source.used==0 {return None;}
+        Some(Self {
+            source:source.resource.clone(),
+            resource:host.read_back_buffer(u64::from(source.used)*8)?,
+            batch:Batch::new()?,
+            count:source.used,
+        })
+    }
+
+    pub(crate) fn record(&self,list:&ID3D12GraphicsCommandList) {
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(&self.source,
+                D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&self.resource,0,&self.source,0,u64::from(self.count)*8);
+            list.ResourceBarrier(&[crate::host::transition(&self.source,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+    }
+
+    pub(crate) fn land(&self,completed:bool) {
+        if !completed {return;}
+        let mut data=std::ptr::null_mut();
+        let mapped=unsafe {self.resource.Map(0,None,Some(&mut data))}.is_ok();
+        if mapped && !data.is_null() {
+            for (i,v) in self.batch.values[..self.count as usize].iter().enumerate() {
+                let value=u64::from(unsafe {data.cast::<u64>().add(i).read_unaligned()}!=0);
                 v.store(value,Ordering::Release);
             }
-            if mapped {unsafe {readback.Unmap(0,None);}}
-        });
-        Some(Self {resource,batch})
+        }
+        if mapped {unsafe {self.resource.Unmap(0,None);}}
+    }
+
+    pub(crate) fn rebind(written:Written,snapshot:Option<&Self>)->Written {
+        match written {
+            Written::NativeBinary(offset)=>Written::NativeBinary(snapshot
+                .filter(|s|offset<u64::from(s.count))
+                .map_or(0,|s|(s.batch.id<<8)|offset)),
+            other=>other,
+        }
     }
 }
 
@@ -106,6 +150,9 @@ impl Default for State {
     fn default()->Self {Self {identity:0,count:0,heap:None,active:None,ended:[false;256],invalid:false,readback:None}}
 }
 impl State {
+    pub(crate) fn submission(&self,host:&crate::host::Host)->Option<Submission> {
+        Submission::new(self.readback.as_ref()?,host)
+    }
     pub(crate) fn uncertain(&mut self,list:&HostList) {
         if self.active.is_some() {self.finish(list);}
     }
@@ -146,13 +193,13 @@ impl State {
         if self.invalid || id==0 || self.identity!=id || self.active.is_some() || count==0 ||
             count>CAPACITY || end>self.count || !self.ended[first as usize..end as usize].iter().all(|v|*v) {return false;}
         let Some(heap)=&self.heap else {return false;};
-        if self.readback.is_none() {self.readback=Readback::new(list);}
-        let Some(readback)=&self.readback else {return false;};
-        let at=readback.batch.used.load(Ordering::Relaxed);
+        if self.readback.is_none() {self.readback=Readback::new();}
+        let Some(readback)=&mut self.readback else {return false;};
+        let at=readback.used;
         if count>CAPACITY-at {return false;}
         unsafe {list.list.ResolveQueryData(heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,first,count,&readback.resource,u64::from(at)*8);}
-        readback.batch.used.store(at+count,Ordering::Release);
-        list.defer_native_query_words(dst,(readback.batch.id<<8)|u64::from(at),count);
+        readback.used=at+count;
+        list.defer_native_query_words(dst,u64::from(at),count);
         true
     }
 }
@@ -161,4 +208,21 @@ pub(crate) fn test_heap(count:u32)->This {
     let mut heap=std::ptr::null();
     assert_eq!(super::create(std::ptr::null(),&super::Desc {kind:0,count,nodes:0},&super::HEAP_IIDS[0],&mut heap),crate::object::S_OK);
     heap
+}
+
+#[cfg(test)]
+#[test]
+fn dr48_guest_binary_submission_tokens_exact() {
+    let a=Batch::new().unwrap();
+    let b=Batch::new().unwrap();
+    let ta=(a.id<<8)|17;
+    let tb=(b.id<<8)|17;
+    assert_ne!(ta,tb);
+    a.values[17].store(0,Ordering::Release);
+    assert_eq!((value(ta),value(tb),value(0)),(0,1,1));
+    b.values[17].store(0,Ordering::Release);
+    drop(a);
+    assert_eq!((value(ta),value(tb)),(1,0));
+    drop(b);
+    assert_eq!(value(tb),1);
 }

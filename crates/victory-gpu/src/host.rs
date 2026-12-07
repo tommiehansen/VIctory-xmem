@@ -2727,6 +2727,7 @@ fn placed_landed(finished: u64) {
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    native_queries: Vec<Option<crate::query::guest::Submission>>,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -2785,6 +2786,7 @@ struct Sent {
 /// shaders (as on the console, where the card reads title memory when it
 /// runs, not when the list is submitted).
 struct Flight {
+    native_queries: Vec<Option<crate::query::guest::Submission>>,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -4244,6 +4246,8 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        // Keep submission-local tokens alive through all following ordered writes.
+        let mut native_queries = Vec::new();
         let mut telling = crate::clock::Instant::now();
         for item in items {
             telling = match item {
@@ -4252,6 +4256,13 @@ impl Host {
                     placed_landed(last);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
+                    }
+                    if !flight.native_queries.is_empty() {
+                        let completed = unsafe { self.fence.GetCompletedValue() };
+                        for snapshot in flight.native_queries.iter().flatten() {
+                            snapshot.land(completed != u64::MAX && completed >= flight.fence);
+                        }
+                        native_queries.append(&mut flight.native_queries);
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -4272,6 +4283,7 @@ impl Host {
                 }
             };
         }
+        drop(native_queries);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             if let Some(at) = landed_at {
@@ -4381,6 +4393,7 @@ impl Host {
                 order,
                 card: sent.card,
                 texture_back_ranges: sent.texture_back_ranges,
+                native_queries: sent.native_queries,
             }));
             items.extend(
                 sent.writes
@@ -4433,6 +4446,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 texture_back_ranges: sent.texture_back_ranges,
+                native_queries: sent.native_queries,
             }));
             items.extend(
                 sent.writes
@@ -4490,6 +4504,21 @@ impl Host {
     /// ([`parts_in_one_call`]); the lists of ours join `pooled`, given back
     /// once the submission has run, as preludes are. The lists as they were
     /// if one could not be made.
+    fn native_query_snapshot(&self, body:&HostList,
+        lists:&mut Vec<Option<ID3D12CommandList>>,pooled:&mut Vec<Pooled>)
+        ->Option<crate::query::guest::Submission> {
+        let snapshot = body.guest_queries.lock().unwrap_or_else(|e|e.into_inner())
+            .as_ref()?.submission(self)?;
+        let taken = take_prelude(self)?;
+        unsafe {taken.list.Reset(&taken.allocator.0,None).ok()?;}
+        snapshot.record(&taken.list);
+        unsafe {taken.list.Close().ok()?;}
+        let command = taken.list.cast::<ID3D12CommandList>().ok()?;
+        lists.push(Some(command));
+        pooled.push(taken);
+        Some(snapshot)
+    }
+
     fn parts_in_one(
         &self,
         lists: Vec<Option<ID3D12CommandList>>,
@@ -4666,6 +4695,8 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
+        let query_enabled = crate::query::guest::enabled();
+        let mut native_queries = Vec::new();
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
@@ -4686,6 +4717,9 @@ impl Host {
                 }
             }
             lists.push(list.list.cast().ok());
+            if query_enabled {
+                native_queries.push(self.native_query_snapshot(list, &mut lists, &mut pooled));
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -4793,10 +4827,15 @@ impl Host {
                         .map(crate::texback::Back::range),
                 );
             }
-            let writes = runs
-                .iter()
-                .flat_map(|l| l.deferred().writes.clone())
-                .collect();
+            let writes = if query_enabled {
+                runs.iter().zip(&native_queries).flat_map(|(list,snapshot)| {
+                    list.deferred().writes.clone().into_iter().map(move |(at,what,bytes)| {
+                        (at,crate::query::guest::Submission::rebind(what,snapshot.as_ref()),bytes)
+                    })
+                }).collect()
+            } else {
+                runs.iter().flat_map(|l| l.deferred().writes.clone()).collect()
+            };
             SUBMISSION_US[0].fetch_add(
                 (prepared - started).saturating_sub(settled).as_micros() as u64,
                 Ordering::Relaxed,
@@ -4805,6 +4844,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
+                native_queries,
                 number: this_submission,
                 card,
                 texture_back_ranges,
@@ -4907,11 +4947,20 @@ impl Host {
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        for list in runs {
+        let query_completed = if query_enabled {
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            completed != u64::MAX && completed >= *submitted
+        } else { false };
+        for (i,list) in runs.iter().enumerate() {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
+            let snapshot = native_queries.get(i).and_then(Option::as_ref);
+            if let Some(snapshot) = snapshot { snapshot.land(query_completed); }
             for &(at, what, bytes) in &list.deferred().writes {
+                let what = if query_enabled {
+                    crate::query::guest::Submission::rebind(what,snapshot)
+                } else { what };
                 what.write(at as *mut u8, bytes);
             }
         }
