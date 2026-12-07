@@ -45,3 +45,11 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXXI semantic job 146718510712](2026-12-07/DR31-semantic-146718510712.md) — all paired measurements, exact results and negative gates.
 - [DR XXXI semantic job 146718510991](2026-12-07/DR31-semantic-146718510991.md) — all paired measurements, exact results and negative gates.
 - [DR XXXI semantic job 146718511108](2026-12-07/DR31-semantic-146718511108.md) — all paired measurements, exact results and negative gates.
+
+- [DR XXXI balanced job 146723559840](2026-12-07/DR31-balanced-146723559840.md) — exact controls and timing evidence.
+- [DR XXXI balanced job 146723560258](2026-12-07/DR31-balanced-146723560258.md) — exact controls and timing evidence.
+- [DR XXXI balanced job 146723560494](2026-12-07/DR31-balanced-146723560494.md) — exact controls and timing evidence.
+- [DR XXXI reuse job 146724178767](2026-12-07/DR31-reuse-146724178767.md) — exact controls and timing evidence.
+- [DR XXXI reuse job 146724179218](2026-12-07/DR31-reuse-146724179218.md) — exact controls and timing evidence.
+- [DR XXXI reuse job 146724179567](2026-12-07/DR31-reuse-146724179567.md) — exact controls and timing evidence.
+- [DR XXXI canonical job 146720545498](2026-12-07/DR31-canonical-146720545498.md) — exact controls and timing evidence.
