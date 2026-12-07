@@ -257,7 +257,9 @@ fn drain_dirty(
 ) -> Vec<(usize, usize)> {
     let mut dirty = ranges.lock().unwrap_or_else(|e| e.into_inner());
     touched.store(false, Ordering::Release);
-    joined(std::mem::take(&mut *dirty))
+    let ranges = std::mem::take(&mut *dirty);
+    drop(dirty);
+    joined_in_place(ranges)
 }
 
 #[cfg(test)]
@@ -381,7 +383,11 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
                 .filter(|c| c.touched.swap(false, Ordering::AcqRel))
                 .map(|c| {
                     let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                    joined(std::mem::take(&mut *dirty))
+                    let ranges = std::mem::take(&mut *dirty);
+                    if event {
+                        drop(dirty);
+                        joined_in_place(ranges)
+                    } else { joined(ranges) }
                 })
                 .unwrap_or_default()
         };
@@ -444,6 +450,25 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     carded.iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
+// Compact the owned dirty snapshot instead of allocating a second vector.
+fn joined_in_place(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() < 2 { return ranges; }
+    ranges.sort();
+    let mut used = 1;
+    for i in 1..ranges.len() {
+        let (from,to) = ranges[i];
+        let last = &mut ranges[used-1];
+        if from <= last.1 {
+            last.1 = last.1.max(to);
+        } else {
+            ranges[used] = (from,to);
+            used += 1;
+        }
+    }
+    ranges.truncate(used);
+    ranges
+}
+
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
@@ -461,7 +486,23 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod card_tests {
-    use super::joined;
+    use super::{joined,joined_in_place};
+
+    #[test]
+    fn inplace_dirty_ranges_match_original() {
+        let mut rng=7u64;
+        for n in 0..256 {
+            for shape in 0..8 {
+                let mut ranges=Vec::new();
+                for i in 0..n {
+                    rng^=rng<<13; rng^=rng>>7; rng^=rng<<17;
+                    let from=if shape==0 {i*64} else if shape==1 {(n-i)*64} else {(rng as usize)&4095};
+                    ranges.push((from,from+((rng>>32) as usize & 127)+1));
+                }
+                assert_eq!(joined(ranges.clone()),joined_in_place(ranges));
+            }
+        }
+    }
 
     #[test]
     fn ranges_join_where_they_touch() {
