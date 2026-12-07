@@ -216,6 +216,8 @@ enum Layout<K, V, S> {
     Flat(HashMap<K, V, S>),
     Learning(HashMap<K, V, S>),
     Partitioned(Box<Partitions<K, V>>),
+    // only the explicit meshlet hash policy uses this initial layout
+    First {entry:Option<Box<(K,V)>>,indexed:bool,hasher:S},
 }
 
 // Choose a layout before enough entries accumulate to make moving them
@@ -303,7 +305,8 @@ impl Hasher for DirectHash {
 
 // Only callers explicitly selecting a flat hasher change behavior.
 // The default path preserves the original map on early flattening.
-pub(super) trait FlatHash: BuildHasher + Default {
+pub(super) trait FlatHash: BuildHasher + Default + Clone {
+    const FIRST:bool=false;
     fn from_flat<K: AddressKey,V>(map:HashMap<K,V>)->HashMap<K,V,Self> where Self:Sized;
 }
 impl FlatHash for RandomState {
@@ -313,6 +316,7 @@ impl Default for DirectHashBuilder {
     fn default()->Self {Self::seeded()}
 }
 impl FlatHash for DirectHashBuilder {
+    const FIRST:bool=true;
     fn from_flat<K:AddressKey,V>(map:HashMap<K,V>)->HashMap<K,V,Self> {
         let mut out=HashMap::with_capacity_and_hasher(map.len(),Self::seeded());
         out.extend(map);
@@ -605,6 +609,7 @@ impl<K: AddressKey, V> AddressMap<K,V> {
 }
 impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
     pub(super) fn new_with_hasher(indexed:bool,hasher:S)->Self {
+        if S::FIRST {return Self(Layout::First {entry:None,indexed,hasher});}
         let map=HashMap::with_hasher(hasher);
         Self(if indexed {Layout::Learning(map)} else {Layout::Flat(map)})
     }
@@ -615,6 +620,7 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
     pub(super) fn get_inline(&self, key: &K) -> Option<&V> {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get(key),
+            Layout::First {entry,..}=>entry.as_deref().filter(|(k,_)|k==key).map(|(_,v)|v),
             Layout::Partitioned(parts) => {
                 if let Some(slot) = parts.direct_at(key.address()) {
                     parts.direct[slot].get(key)
@@ -628,6 +634,7 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get_mut(key),
+            Layout::First {entry,..}=>entry.as_deref_mut().filter(|(k,_)|k==key).map(|(_,v)|v),
             Layout::Partitioned(parts) => {
                 if let Some(slot) = parts.direct_at(key.address()) {
                     parts.direct[slot].get_mut(key)
@@ -644,6 +651,7 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
     pub(super) fn insert_inline(&mut self, key: K, value: V) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) => map.insert(key, value),
+            Layout::First {..}=>self.insert_first(key,value),
             Layout::Partitioned(parts) => {
                 let slot = (key.address() >> BLOCK_SHIFT).wrapping_sub(parts.base >> BLOCK_SHIFT);
                 if slot < DIRECT_SHARDS as u64 {
@@ -664,6 +672,26 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
                 old
             }
         }
+    }
+
+    // The first allocation stores only one key/value, with no hash buckets.
+    // Materialize the exact original table on the second distinct key.
+    #[cold]
+    #[inline(never)]
+    fn insert_first(&mut self,key:K,value:V)->Option<V> {
+        let Layout::First {entry,indexed,hasher}=&mut self.0 else {unreachable!()};
+        if let Some(first)=entry.as_mut() {
+            if first.0==key {return Some(std::mem::replace(&mut first.1,value));}
+        } else {
+            *entry=Some(Box::new((key,value)));
+            return None;
+        }
+        let mut map=HashMap::with_capacity_and_hasher(2,hasher.clone());
+        let (old_key,old_value)=*entry.take().expect("first key");
+        map.insert(old_key,old_value);
+        map.insert(key,value);
+        self.0=if *indexed {Layout::Learning(map)} else {Layout::Flat(map)};
+        None
     }
 
     #[cold]
@@ -705,6 +733,9 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
     pub(super) fn remove_inline(&mut self, key: &K) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.remove(key),
+            Layout::First {entry,..}=>{
+                if entry.as_deref().is_some_and(|(k,_)|k==key) {entry.take().map(|b|b.1)} else {None}
+            },
             Layout::Partitioned(parts) => {
                 if let Some(slot) = parts.direct_at(key.address()) {
                     parts.direct[slot].remove(key)
@@ -720,6 +751,9 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
     pub(super) fn take_if(&mut self,key:K,predicate:impl FnOnce(&V)->bool)->Option<V> {
         match &mut self.0 {
             Layout::Flat(map)|Layout::Learning(map)=>take_if(map,key,predicate),
+            Layout::First {entry,..}=>{
+                if entry.as_deref().is_some_and(|(k,v)|*k==key&&predicate(v)) {entry.take().map(|b|b.1)} else {None}
+            },
             Layout::Partitioned(parts)=>{
                 if let Some(slot)=parts.direct_at(key.address()) {
                     take_if(&mut parts.direct[slot],key,predicate)
@@ -734,18 +768,20 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
     pub(super) fn len(&self) -> usize {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.len(),
+            Layout::First {entry,..}=>usize::from(entry.is_some()),
             Layout::Partitioned(parts) => parts.len(),
         }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        let (flat, parts) = match &self.0 {
-            Layout::Flat(map) | Layout::Learning(map) => (Some(map), None),
-            Layout::Partitioned(parts) => (None, Some(parts)),
+        let (flat, parts, first) = match &self.0 {
+            Layout::Flat(map) | Layout::Learning(map) => (Some(map), None,None),
+            Layout::Partitioned(parts) => (None, Some(parts),None),
+            Layout::First {entry,..}=>(None,None,entry.as_deref().map(|(k,v)|(k,v))),
         };
         flat.into_iter().flatten().chain(
             parts.into_iter().flat_map(|parts| parts.iter()),
-        )
+        ).chain(first)
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
@@ -754,6 +790,7 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
 
     pub(super) fn visit<'a>(&'a self, mut entry: impl FnMut(&'a K, &'a V)) {
         match &self.0 {
+            Layout::First {entry:first,..}=>{if let Some((k,v))=first.as_deref(){entry(k,v);}}
             Layout::Flat(map) | Layout::Learning(map) => {
                 for (key, value) in map {
                     entry(key, value);
@@ -790,6 +827,7 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
                 map.keys().copied().filter(inside).collect()
             }
             Layout::Partitioned(parts) => parts.keys_in((lo, hi)),
+            Layout::First {entry,..}=>entry.as_deref().filter(|(k,_)|inside(k)).map(|(k,_)|vec![*k]).unwrap_or_default(),
         }
     }
 
@@ -803,6 +841,17 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
                 invalidate(map, spans, |key| key.address(), removed)
             }
             Layout::Partitioned(parts) => parts.invalidate(spans, &mut removed),
+            Layout::First {entry,..}=>{
+                if let Some((k,v))=entry.as_deref() {
+                    let va=k.address();
+                    if let Some(span)=spans.containing(va) {
+                        removed(va,v,span);
+                        *entry=None;
+                        return 1;
+                    }
+                }
+                0
+            },
         }
     }
 }
@@ -911,6 +960,53 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meshlet_first_layout_preserves_every_operation_and_key_identity() {
+        for indexed in [false,true] {
+            let mut a=AddressMap::new_with_hasher(indexed,DirectHashBuilder::seeded());
+            let mut old=AddressMap::new(indexed);
+            let k=(0x1000u64,3,false);
+            let other=(0x1000u64,6,true);
+            assert_eq!(a.len(),0);
+            assert_eq!(a.get(&k),None);
+            assert_eq!(a.insert(k,1),old.insert(k,1));
+            assert_eq!(a.insert(k,2),old.insert(k,2));
+            assert_eq!(a.get(&other),None);
+            assert_eq!(a.keys_in((0x1000,0x1001)),vec![k]);
+            assert_eq!(a.iter().map(|(k,v)|(*k,*v)).collect::<Vec<_>>(),vec![(k,2)]);
+            *a.get_mut(&k).unwrap()=3;
+            *old.get_mut(&k).unwrap()=3;
+            assert_eq!(a.take_if(k,|v|*v==2),None);
+            assert_eq!(a.remove(&k),old.remove(&k));
+            assert_eq!(a.insert(k,4),old.insert(k,4));
+            let mut x=Vec::new();let mut y=Vec::new();
+            for spans in [Spans::One((0,0x1000)),Spans::One((0x1000,0x1001))] {
+                assert_eq!(a.invalidate(&spans,|va,v,span|x.push((va,*v,span))),
+                    old.invalidate(&spans,|va,v,span|y.push((va,*v,span))));
+            }
+            assert_eq!(x,y);
+            assert_eq!(a.insert(k,5),old.insert(k,5));
+            assert_eq!(a.take_if(k,|v|*v==5),old.remove(&k));
+            assert_eq!(a.insert(k,6),old.insert(k,6));
+            assert_eq!(a.insert(other,7),old.insert(other,7));
+            assert_eq!(a.len(),2);
+            assert_eq!(a.get(&k),old.get(&k));
+            assert_eq!(a.get(&other),old.get(&other));
+            let mut x=Vec::new();let mut y=Vec::new();
+            a.visit(|k,v|x.push((*k,*v)));old.visit(|k,v|y.push((*k,*v)));
+            x.sort_unstable();y.sort_unstable();assert_eq!(x,y);
+            for i in 0..2048u64 {
+                let key=(0x2000+i*256,3,false);
+                assert_eq!(a.insert(key,i as i32),old.insert(key,i as i32));
+            }
+            assert_eq!(a.len(),old.len());
+            for i in 0..2048u64 {
+                let key=(0x2000+i*256,3,false);
+                assert_eq!(a.get(&key),old.get(&key));
+            }
+        }
+    }
 
     #[test]
     fn conditional_removal_matches_original_exact_layouts() {
