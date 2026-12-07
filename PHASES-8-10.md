@@ -3,7 +3,7 @@ Read [ACTIVE-CHECKPOINT.md](ACTIVE-CHECKPOINT.md). [Archive index](archive/old_a
 
 
 ## User directive — external PR regressions and replies (P0)
-[External review handoff ACK + #709/#769](EXTERNAL-PR-REVIEW-HANDOFF-20261207.md): PR owns #721 implementation via [Dev2 ABI audit](DR31-DEV2-721-ABI-HANDOFF.md); #760/#755/#762 Draft/hold. Dev #709 temporal dither (10%); Dev2 #769 hot CBV (10%, #721 advisory delivered). Finish all previous tasks; PR qualified handoff/replies. All ten named reports answered. Dev and PR multi-draw ACK received. DR/Bazzite [adaptive](DR31-DEV2-ADAPTIVE-QUALIFICATION.md) + PR physical + query capture; hardware pending.
+[External review handoff ACK + #709/#769](EXTERNAL-PR-REVIEW-HANDOFF-20261207.md): PR owns #721 implementation via [Dev2 ABI audit](DR31-DEV2-721-ABI-HANDOFF.md); #760/#755/#762 Draft/hold. Dev #709 temporal dither (10%); Dev2 #769 hot CBV (10%, #721 advisory delivered). Finish all previous tasks; PR qualified handoff/replies. All ten named reports answered. Dev and PR multi-draw ACK received. DR/Bazzite [adaptive](DR31-DEV2-ADAPTIVE-QUALIFICATION.md) + PR physical + query capture; hardware pending. [#769 new GPU timing](DR33-769-PHYSICAL-FOLLOWUP.md): Dev2 causal follow-up, comparable p99 +21.77%, Draft.
 
 ## DR — bounded exact normalized formats (awaiting Lead ACK)
 [Split-reciprocal + round-trip elimination](DR-NORMALIZED-FORMAT-FASTPATH-HANDOFF.md): 262138 exhaustive CPU exact results, fast-math negative control; separate 131070 exact integer round trips. Assign one owner when capacity allows (60–120 min target); require representative activation, DXIL/ACO exactness and fallback; no FPS claim.
