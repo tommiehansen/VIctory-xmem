@@ -1915,15 +1915,10 @@ impl State {
             if *stamp == self.vertex_stamp && *bound_slots == slots)
         {
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
             let mut direct = true;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
+            let mut fill = |view: &mut D3D12_VERTEX_BUFFER_VIEW, v: VertexView| {
                 if v.address == 0 || v.size == 0 {
-                    continue;
+                    return;
                 }
                 if !crate::um::cpu_ask(v.address, u64::from(v.size), "vertex buffer")
                     && let Some(gpu) = crate::um::gpu_at(v.address, u64::from(v.size))
@@ -1933,11 +1928,11 @@ impl State {
                         SizeInBytes: v.size,
                         StrideInBytes: v.stride,
                     };
-                    continue;
+                    return;
                 }
                 direct = false;
                 let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                    continue;
+                    return;
                 };
                 shadow.refresh(list, v.address, u64::from(v.size));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
@@ -1947,7 +1942,26 @@ impl State {
                         .min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                     StrideInBytes: v.stride,
                 };
-            }
+            };
+            let count = if reuse {
+                // Preserve ascending slot order and zero-filled holes.
+                // Visit only slots actually read by the pipeline.
+                let mut remaining = slots;
+                while remaining != 0 {
+                    let slot = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    fill(&mut views[slot], self.vertex[slot]);
+                }
+                (u32::BITS - slots.leading_zeros()) as usize
+            } else {
+                let mut count = 0;
+                for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+                    if slots & 1 << slot == 0 { continue; }
+                    count = slot + 1;
+                    fill(view, v);
+                }
+                count
+            };
             let unchanged = reuse && !direct && count == 1 && self.vertex_set.as_ref()
                 .is_some_and(|old| old.same_shadow(&views[..count]));
             // SAFETY: an open list; each shadow has already been retained
@@ -6775,7 +6789,9 @@ float4 ps(V v):SV_Target{return v.col;}
         let single=make(&inputs);
         inputs[1].InputSlot=2;
         let multi=make(&inputs);
-        (root,[single,multi])
+        inputs[1].InputSlot=31;
+        let high=make(&inputs);
+        (root,[single,multi,high])
     };
     let texture=unsafe{
         let mut made:Option<ID3D12Resource>=None;
@@ -6791,10 +6807,11 @@ float4 ps(V v):SV_Target{return v.col;}
     const N:usize=64;
     let rb=host.read_back_buffer((N*1024) as u64).unwrap();
     let rtv=host.rtv(Some(&texture),None);
-    for multi in [false,true] {
+    for (variant,second_slot) in [0u32,2,31].into_iter().enumerate() {
+    let multi=second_slot!=0;
     for case in ["warm","mixed","mutation","reset_state","cold"] {
-        let pso=&psos[usize::from(multi)];
-        let name=if multi {format!("multi_{case}")}else{case.to_owned()};
+        let pso=&psos[variant];
+        let name=match second_slot {0=>case.to_owned(),2=>format!("multi_{case}"),_=>format!("high_{case}")};
         let run=|candidate:bool|{
             PR_SHADOW_IA_BASELINE.set(!candidate);
             PR_SHADOW_IA_CALLS.set((0,0));
@@ -6814,11 +6831,11 @@ float4 ps(V v):SV_Target{return v.col;}
                 let side=match case{"mixed"=>(i/8)%2,"mutation"=>i%2,_=>0};
                 if i==0||case=="mutation"||case=="mixed"&&i%8==0{
                     state.set_vertex_buffers(0,&[VertexView{address:addresses[if multi {0}else{side}],size:72,stride:24}]);
-                    if multi {state.set_vertex_buffers(2,&[VertexView{address:addresses[side],size:72,stride:24}]);}
+                    if multi {state.set_vertex_buffers(second_slot,&[VertexView{address:addresses[side],size:72,stride:24}]);}
                 }
                 if case=="cold"||case=="reset_state"&&i%8==0{state.vertex_set=None;state.index_set=None;}
                 let began=std::time::Instant::now();
-                assert!(state.prepare_ia(&list,if multi {5}else{1},true));
+                assert!(state.prepare_ia(&list,1 | (1 << second_slot),true));
                 ns+=began.elapsed().as_nanos();
                 if candidate{
                     if multi { assert!(state.vertex_set.is_none(),"multi-slot fallback must not allocate"); }
