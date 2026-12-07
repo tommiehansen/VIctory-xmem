@@ -597,3 +597,71 @@ fn dr26_mip_gather_export() {
         }
     }
 }
+
+
+#[test]
+#[ignore = "actual WARP nonzero mip depth pyramid gather"]
+fn dr27_mip_gather_nonzero_exact() {
+    let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let mut checked=0;
+    for case in [0usize,2] {
+        let baseline=dr26_mip_gather_shader(case,false);
+        let candidate=dr26_mip_gather_shader(case,true);
+        let (r0,p0)=host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1)=host.compute_pipeline(&candidate).expect("candidate pipeline");
+        let count=[4usize,1,2][case];
+        for (width,height) in [(7u32,5u32),(16,16),(32,8)] {
+            let levels:Vec<Vec<[f32;4]>>=(0..3u32).map(|m| {
+                let w=(width>>m).max(1);
+                let h=(height>>m).max(1);
+                (0..w*h).map(|i| [(1000*m+i+1) as f32 * 0.25,0.5,0.75,1.0]).collect()
+            }).collect();
+            let texels:Vec<[f32;4]>=levels.iter().flatten().copied().collect();
+            for (u,v,lod,level) in [
+                (0.0f32,0.0f32,1.0f32,1u32),
+                (0.5,0.5,2.0,2),
+                (1.0,1.0,1.49,1),
+                (-0.5,1.5,1.51,2),
+                (0.25,0.75,1.5,2),
+                (0.49999997,0.50000006,0.51,1),
+            ] {
+                let inputs=[u.to_bits(),v.to_bits(),lod.to_bits()];
+                let expected:Vec<u32>=(0..count).flat_map(|i| {
+                    let mip=if case==2 && i==1 {0} else {level};
+                    let w=(width>>mip).max(1);
+                    let h=(height>>mip).max(1);
+                    let tex=&levels[mip as usize];
+                    let x=(u*w as f32-0.5).floor()+[0,2,0,2][i] as f32;
+                    let y=(v*h as f32-0.5).floor()+[0,0,2,2][i] as f32;
+                    let clamp=|p:f32,n:u32| p.max(0.0).min((n-1) as f32) as usize;
+                    [(x,y+1.0),(x+1.0,y+1.0),(x+1.0,y),(x,y)]
+                        .map(|(x,y)|tex[clamp(y,h)*w as usize+clamp(x,w)][0].to_bits())
+                }).collect();
+                for (shader,root,pso) in [(&baseline,&r0,&p0),(&candidate,&r1,&p1)] {
+                    let mut ud=vec![0u32;shader.user_data_dwords().max(1) as usize];
+                    for d in &shader.user_data {
+                        ud[d.index as usize]=match(d.root,d.slot){
+                            (RootType::Table,0)=>0,
+                            (RootType::Constants,1)=>inputs[d.dword as usize],
+                            other=>panic!("unexpected user data {other:?}"),
+                        };
+                    }
+                    let out=host.dispatch(root,pso,&Dispatch {
+                        roots:vec![(0,Root::Constants(ud))],
+                        views:&[
+                            View::TextureMips(width,height,3,&texels),
+                            View::TextureMips(width,height,3,&texels),
+                            View::RawUav((count*4) as u32),
+                        ],
+                        samplers:&[],groups:[1,1,1],
+                    }).expect("dispatch");
+                    assert_eq!(out[0],expected,"case={case} size={width}x{height} lod={lod}");
+                    checked+=count*4;
+                }
+            }
+        }
+    }
+    assert_eq!(checked,864);
+    println!("DR27_MIP_GATHER_NONZERO_EXACT count={checked}");
+}
