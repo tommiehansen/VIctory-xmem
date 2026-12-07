@@ -3115,6 +3115,17 @@ pub(crate) fn is_resource(this: This) -> bool {
 
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
+pub(crate) fn barrier_copy(this: This,uav:bool)->Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {return None;}
+    let (host,twin)=hosted(this,true)?;
+    if uav && let Some(twin)=twin {
+        return Some(twin.colour.clone());
+    }
+    Some(host)
+}
+
+/// The exact owner of the resource's host copy.
+#[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;

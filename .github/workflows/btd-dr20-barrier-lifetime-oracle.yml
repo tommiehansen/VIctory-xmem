@@ -10,4 +10,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-gpu --release --lib unsubmitted_resource_barriers_retain_their_host_copy -- --nocapture --test-threads=1
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_barrier_lifetime -- --nocapture --test-threads=1

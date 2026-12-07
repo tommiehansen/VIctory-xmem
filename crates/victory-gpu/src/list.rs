@@ -754,7 +754,10 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    #[cfg(test)]
+    if DR20_BARRIER_LEGACY.get() && matches!(b.kind,1|2) {
+        return host_barrier_legacy(b);
+    }
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -774,6 +777,31 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
+        1|2 => {
+            let first=if b.first.is_null() {None} else {
+                Some(crate::resource::barrier_copy(b.first,b.kind==2)?)
+            };
+            let second=if b.kind==1 && b.second!=0 {
+                Some(crate::resource::barrier_copy(b.second as This,false)?)
+            } else {None};
+            let first_raw=first.as_ref().map_or(b.first,|h|h.texture.as_raw().cast_const().cast());
+            let second_raw=second.as_ref().map_or(b.second,|h|h.texture.as_raw() as u64);
+            list.keep_barrier_copies(first,second);
+            Some(Barrier{first:first_raw,second:second_raw,..*b})
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(test,windows))]
+thread_local! {
+    static DR20_BARRIER_LEGACY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+}
+#[cfg(all(test,windows))]
+fn host_barrier_legacy(b:&Barrier)->Option<Barrier> {
+    use windows::core::Interface;
+    let host=|r:This|crate::resource::host_resource(r).map(|h|h.as_raw().cast_const().cast());
+    match b.kind {
         1 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -801,7 +829,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
-        _ => None,
+        _=>None,
     }
 }
 
@@ -2699,8 +2727,57 @@ mod dr20_barrier_lifetime {
         for _ in 0..132 {host.execute(&[&unrelated]);}
         let alive=weak.upgrade().is_some();
         println!("DR20_BARRIER_OWNER_AFTER_LAG alive={alive}");
-        // Never submit a possibly dangling command. Release the recording.
-        drop(recorded);
+        // The baseline has already demonstrated failure. Only submit
+        // after verifying that the exact original backing is still alive.
         assert!(alive,"unsubmitted UAV barrier outlived its exact host texture owner");
+        host.execute(&[host_list(this).unwrap()]);
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        drop(recorded);
+        assert!(weak.upgrade().is_none(),"list owner must be released after recording is destroyed");
     }
+
+    #[test]
+    fn dr20_barrier_full_record_submit_elapsed() {
+        let host=crate::host::host().expect("WARP host");
+        let a=crate::resource::dr20_test_uav_texture();
+        let b=crate::resource::dr20_test_uav_texture();
+        let mut failures=Vec::new();
+        for (kind,barrier_value) in [
+            ("global",UAV_BARRIER),
+            ("uav",Barrier{kind:2,flags:0,first:a,second:0,last:0}),
+            ("alias",Barrier{kind:1,flags:0,first:a,second:b as u64,last:0})
+        ] {
+            let measure=|legacy| {
+                DR20_BARRIER_LEGACY.set(legacy);
+                let started=std::time::Instant::now();
+                for _ in 0..16 {
+                    let mut list=boxed(0,std::ptr::null(),false);
+                    let this:This=std::ptr::from_mut(&mut *list).cast();
+                    let barriers=[barrier_value;32];
+                    assert_eq!(barrier(this,32,barriers.as_ptr()),0);
+                    close(this);
+                    host.execute(&[host_list(this).unwrap()]);
+                }
+                let elapsed=started.elapsed().as_nanos();
+                DR20_BARRIER_LEGACY.set(false);
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                elapsed
+            };
+            measure(true);measure(false);
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (baseline,candidate)=if pair%2==0 {(measure(true),measure(false))}
+                    else {let c=measure(false);(measure(true),c)};
+                deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                println!("DR20_BARRIER_PAIR kind={kind} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR20_BARRIER_GATE kind={kind} paired_pct={median:+.6}");
+            if median>0.0 {failures.push((kind,median));}
+        }
+        for r in [a,b] {assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r),0);}
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
+    }
+
 }

@@ -2422,6 +2422,12 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Exact host texture owners named by UAV/alias barriers. Keeping only
+    /// a COM pointer would not keep the texture's pooled backing piece alive.
+    barrier_copies: std::collections::HashMap<
+        usize,std::sync::Arc<crate::resource::HostTexture>,
+        std::hash::BuildHasherDefault<AddressHash>,
+    >,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6427,6 +6433,16 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    pub(crate) fn keep_barrier_copies(&self,first:Option<std::sync::Arc<crate::resource::HostTexture>>,
+        second:Option<std::sync::Arc<crate::resource::HostTexture>>) {
+        if first.is_none() && second.is_none() {return;}
+        let mut deferred=self.deferred();
+        for copy in first.into_iter().chain(second) {
+            let key=std::sync::Arc::as_ptr(&copy) as usize;
+            deferred.barrier_copies.entry(key).or_insert(copy);
         }
     }
 
