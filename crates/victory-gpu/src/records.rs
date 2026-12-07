@@ -34,6 +34,7 @@ type Shard = Mutex<HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::
 pub(crate) struct Canon {
     heap: &'static Heap,
     pub(crate) host: &'static HostHeap,
+    raw_null: Option<u32>,
     start: u64,
     keys: Box<[AtomicU64]>,
     refs: Box<[AtomicU32]>,
@@ -531,8 +532,10 @@ impl NativeRawPrepared {
     // The original record and resource identity are retained in the key.
     // Zero length is otherwise rejected by the snapshot, so it uniquely
     // names a null raw descriptor rather than the original view.
-    pub(crate) fn require_minimum(&mut self, minimum: u32) {
-        if self.len < minimum { self.len = 0; }
+    pub(crate) fn require_minimum(&mut self, minimum: u32) -> bool {
+        if self.len >= minimum { return false; }
+        self.len = 0;
+        true
     }
 }
 
@@ -572,12 +575,24 @@ pub(crate) struct NativeRawKey {
     len: u32,
 }
 
+#[inline]
+fn native_raw_valid(p: &NativeRawPrepared) -> bool {
+    read_native_record(p.handle) == Some(p.words)
+        && crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() == Some(&p.view)
+}
+
+/// Same final snapshot check as publication. No lease is needed when the
+/// complete shader access is known to return zero and the slot is permanent.
+pub(crate) fn native_raw_null_index(p: &NativeRawPrepared) -> Option<u32> {
+    if p.len != 0 { return None; }
+    let index = canon().raw_null?;
+    native_raw_valid(p).then_some(index)
+}
+
 pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
     if prepared.is_empty() || prepared.len() > 8 { return None; }
     prepared.iter().map(|p| {
-        if read_native_record(p.handle) != Some(p.words)
-            || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view)
-        { return None; }
+        if !native_raw_valid(p) { return None; }
         Some(NativeRawKey { handle: p.handle, words: p.words,
             buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
     }).collect()
@@ -682,6 +697,7 @@ mod native_record_tests {
         assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 16)));
         let mut p = NativeRawPrepared {handle, words, view, buffer, offset: 0, len: 16};
         let list = host.new_list().unwrap();
+        assert_eq!(native_raw_null_index(&p), None);
         let real_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
         let real = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
         p.require_minimum(16);
@@ -693,7 +709,18 @@ mod native_record_tests {
         let null = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
         assert_ne!(null, real);
         assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), null);
-        println!("DEV2_A5_NULL_LEASE_EXACT");
+        let permanent = native_raw_null_index(&p);
+        assert_eq!(permanent, canon().raw_null);
+        if let Some(permanent) = permanent {
+            assert_ne!(permanent, real);
+            assert_ne!(permanent, null);
+            // Invalidate only the record, not the original snapshot.
+            unsafe { (handle as *mut u32).write(words[0] ^ 1); }
+            assert_eq!(native_raw_null_index(&p), None);
+            unsafe { (handle as *mut u32).write(words[0]); }
+            assert_eq!(native_raw_null_index(&p), Some(permanent));
+        }
+        println!("DEV2_A5_NULL_LEASE_EXACT permanent={permanent:?}");
     }
 
     #[test]
@@ -849,6 +876,7 @@ impl Canon {
         Canon {
             heap,
             host,
+            raw_null: host.init_native_raw_null(),
             start: heap.start,
             keys: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             refs: cells(SLOTS),
