@@ -10484,3 +10484,34 @@ fn long_frame() {
         }
     }
 }
+
+#[cfg(test)]
+mod dr20_relay_fence_lifetime {
+    use super::*;
+    use crate::object::{This,S_OK,slot};
+
+    #[test]
+    fn late_signal_retains_title_fence_until_actual_gpu_completion() {
+        let host=host().expect("WARP host");
+        let list=host.new_list().unwrap();
+        list.close();
+        let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        let mut title:This=std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut title),S_OK);
+        // Keep a genuine submitted flight pending on a separate fence.
+        unsafe{host.queue.Wait(&gate,1).unwrap();}
+        let sent=host.execute_own(&list);
+        assert!(sent>0);
+        assert!(late_signal(title as usize,7),"signal must wait behind real flight");
+        let owners=unsafe{&*title}.owners();
+        assert_eq!(crate::fence::completed(title),0);
+        println!("DR20_RELAY_FENCE_OWNERS owners={owners}");
+        // No actual stale pointer access: the test retains its caller's
+        // reference until the relay has consumed the signal.
+        unsafe{gate.Signal(1).unwrap();}
+        host.settle(WHY_SYNC);
+        assert_eq!(crate::fence::completed(title),7);
+        assert_eq!(slot::<extern "system" fn(This)->u32>(title,0x10)(title),0);
+        assert!(owners>=2,"relay did not retain fence behind in-flight GPU work");
+    }
+}
