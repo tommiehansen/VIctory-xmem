@@ -109,6 +109,14 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+// Sticky registration proof: no CPU-side card copies can be dirty before
+// the first registration is published. Only the native-only path uses it.
+static CARDED_REGISTERED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn card_dirty_native()->Vec<(Arc<Shadow>,Vec<(usize,usize)>)>{
+    if !CARDED_REGISTERED.load(Ordering::Acquire){return Vec::new();}
+    card_dirty()
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were.
@@ -1917,10 +1925,11 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         on_card,
     });
     let shadow = Arc::new(shadow);
-    CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Arc::downgrade(&shadow));
+    {
+        let mut carded=CARDED.lock().unwrap_or_else(|e|e.into_inner());
+        carded.push(Arc::downgrade(&shadow));
+        CARDED_REGISTERED.store(true,Ordering::Release);
+    }
     Some(shadow)
 }
 

@@ -707,21 +707,25 @@ impl Graphics {
             self.submitted_revision=target;
             return Ok(None);
         }
-        // Capture revisions are appended in nondecreasing order, including
-        // multiple clipped intervals from one announcement. The common full
-        // drain needs no counting walk; an older cut only needs a binary search.
-        let count=if self.pending.back().is_some_and(|w|w.revision<=target){
-            self.pending.len()
+        // larp-amd HeapFeed::take_for_send (GPL-3.0-or-later): detach
+        // the complete queued allocation instead of allocating another
+        // vector and moving each capture under the producer mutex.
+        // VecDeque -> Vec reuses the allocation, including wrapped queues.
+        // Historical cuts still keep later immutable captures in place.
+        let writes=if self.pending.back().is_some_and(|w|w.revision<=target){
+            self.pending_bytes=0;
+            Vec::from(std::mem::take(&mut self.pending))
         }else{
-            self.pending.partition_point(|w|w.revision<=target)
+            let count=self.pending.partition_point(|w|w.revision<=target);
+            let mut writes=Vec::new();
+            writes.try_reserve_exact(count).map_err(|_|())?;
+            for _ in 0..count {
+                let w=self.pending.pop_front().expect("counted capture");
+                self.pending_bytes-=w.len();
+                writes.push(w);
+            }
+            writes
         };
-        let mut writes=Vec::new();
-        writes.try_reserve_exact(count).map_err(|_|())?;
-        for _ in 0..count {
-            let w=self.pending.pop_front().expect("counted capture");
-            self.pending_bytes-=w.len();
-            writes.push(w);
-        }
         self.submitted_revision=target;
         #[cfg(windows)]
         let replenish={
@@ -847,6 +851,29 @@ mod tests {
         assert_eq!(g.clean_cut(),g.revision());
         g.cards_own(&[(130,145)]);
         assert_eq!(g.clean_cut(),0);
+    }
+
+    #[test]
+    fn full_drain_transfers_contiguous_capture_allocation() {
+        let mut g=fixture();
+        let p=g.begin(s(100,100),true,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&p).unwrap();
+        for i in 1..=16u8 {
+            assert!(g.announced(s(100,16),|_,b|{b.fill(i);true}));
+        }
+        let (first,second)=g.pending.as_slices();
+        assert_eq!(first.len(),16);
+        assert!(second.is_empty());
+        let capacity=g.pending.capacity();
+        let allocation=first.as_ptr();
+        let c=g.take(&p).unwrap();
+        assert_eq!(c.writes.as_ptr(),allocation);
+        assert_eq!(c.writes.capacity(),capacity);
+        assert_eq!(g.pending_bytes,0);
+        assert!(g.pending.is_empty());
+        for (i,w) in c.writes.iter().enumerate(){
+            assert_eq!(w.cpu_bytes().unwrap(),&[i as u8+1;16]);
+        }
     }
 
     #[test]

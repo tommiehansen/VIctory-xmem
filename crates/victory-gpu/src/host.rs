@@ -4249,7 +4249,11 @@ impl Host {
     /// use the reference copy lane; mixed legacy/scatter plans stay direct.
     fn card_before_events_after(&self, events: Option<send::EventUpload>, allow_inline: bool, prior:Option<u64>,synchronous:bool) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
-        let dirty = crate::shadow::card_dirty();
+        let dirty=if allow_inline {
+            crate::shadow::card_dirty_native()
+        }else{
+            crate::shadow::card_dirty()
+        };
         gathering.end();
         let piece_uploads=if prior.is_some(){crate::semantic_observer::take_piece_uploads()}else{Vec::new()};
         if dirty.is_empty() && events.is_none() && piece_uploads.is_empty() {
