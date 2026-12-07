@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::detour::Site;
+use crate::semantic_detour::Site;
 
 /// `gbuf_create_resource(buf, init) -> byte`: makes a buffer object's memory (its own allocation when `init` is null
 /// or its +0x10 is 0, with `init`'s +0 source copied in), and the resource it wants. Three pushes are displaced.
@@ -271,10 +271,10 @@ extern "system" fn object_rings<const N: usize>(a: u64, b: u64, c: u64, d: u64) 
 /// Validate every site before patching any, and publish callbacks only when
 /// every hook has succeeded. Failed groups restore earlier entrypoints.
 fn install_all(
-    mut validate: impl FnMut(&Site) -> Result<(), crate::detour::Error>,
-    mut place: impl FnMut(Hook, &Site, usize) -> Result<(), crate::detour::Error>,
+    mut validate: impl FnMut(&Site) -> Result<(), crate::semantic_detour::Error>,
+    mut place: impl FnMut(Hook, &Site, usize) -> Result<(), crate::semantic_detour::Error>,
     publish: impl FnOnce(),
-) -> Result<(), crate::detour::Error> {
+) -> Result<(), crate::semantic_detour::Error> {
     let plan = plan();
     for (_, site, _) in &plan {
         validate(site)?;
@@ -291,16 +291,16 @@ fn install_all(
 /// The original executable identity must be the full BLAKE3 hash.
 pub unsafe fn install(
     hash: &str, base: usize, size: usize, sinks: Sinks,
-) -> Result<(), crate::detour::Error> {
+) -> Result<(), crate::semantic_detour::Error> {
     if hash != crate::root_sizes::BUILD_HASH {
-        return Err(crate::detour::Error::UnsupportedBuild);
+        return Err(crate::semantic_detour::Error::UnsupportedBuild);
     }
     if ATTEMPTED.swap(true, Ordering::AcqRel) {
-        return Err(crate::detour::Error::AlreadyAttempted);
+        return Err(crate::semantic_detour::Error::AlreadyAttempted);
     }
-    let mut transaction=crate::detour::Transaction::new(HOOKS);
+    let mut transaction=crate::semantic_detour::Transaction::new(HOOKS);
     let result=install_all(
-        |site| unsafe { crate::detour::displaced(base, size, site) }.map(|_| ()),
+        |site| unsafe { crate::semantic_detour::displaced(base, size, site) }.map(|_| ()),
         |hook, site, handler| unsafe {
             transaction.place(base, size, site, handler, &ORIGINAL[hook as usize])
         },
@@ -313,12 +313,12 @@ pub unsafe fn install(
 // Used by the unified stopped-image Pager/Pieces transaction. Expose the
 // existing owners, not another installation of CREATE/LOCK.
 #[cfg(windows)]
-pub(crate) fn claim_install()->Result<(),crate::detour::Error>{
-    if ATTEMPTED.swap(true,Ordering::AcqRel){Err(crate::detour::Error::AlreadyAttempted)}else{Ok(())}
+pub(crate) fn claim_install()->Result<(),crate::semantic_detour::Error>{
+    if ATTEMPTED.swap(true,Ordering::AcqRel){Err(crate::semantic_detour::Error::AlreadyAttempted)}else{Ok(())}
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::detour::Transaction)->Result<(),crate::detour::Error>{
+pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::semantic_detour::Transaction)->Result<(),crate::semantic_detour::Error>{
     for (hook,site,handler) in plan(){
         unsafe{transaction.place(base,size,site,handler,&ORIGINAL[hook as usize])?;}
     }
@@ -343,11 +343,11 @@ mod tests {
         let placed = std::cell::Cell::new(0);
         let published = std::cell::Cell::new(false);
         let result = install_all(
-            |site| if site.at == CREATE.at { Err(crate::detour::Error::Differs) } else { Ok(()) },
+            |site| if site.at == CREATE.at { Err(crate::semantic_detour::Error::Differs) } else { Ok(()) },
             |_, _, _| { placed.set(placed.get() + 1); Ok(()) },
             || published.set(true),
         );
-        assert_eq!(result, Err(crate::detour::Error::Differs));
+        assert_eq!(result, Err(crate::semantic_detour::Error::Differs));
         assert_eq!(placed.get(), 0);
         assert!(!published.get());
     }
@@ -360,13 +360,13 @@ mod tests {
             let result = install_all(
                 |_| Ok(()),
                 |hook, _, _| {
-                    if hook as usize == failure { return Err(crate::detour::Error::Protect); }
+                    if hook as usize == failure { return Err(crate::semantic_detour::Error::Protect); }
                     placed.set(placed.get() + 1);
                     Ok(())
                 },
                 || published.set(true),
             );
-            assert_eq!(result, Err(crate::detour::Error::Protect));
+            assert_eq!(result, Err(crate::semantic_detour::Error::Protect));
             assert_eq!(placed.get(), failure);
             assert!(!published.get());
         }
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(plan.len(), HOOKS);
         for (i, (hook, site, handler)) in plan.iter().enumerate() {
             assert_eq!(*hook as usize, i, "the table follows the order");
-            assert_eq!(crate::detour::well_formed(site), Ok(()), "{hook:?}");
+            assert_eq!(crate::semantic_detour::well_formed(site), Ok(()), "{hook:?}");
             assert_ne!(*handler, 0);
             for (other, o, _) in &plan[i + 1..] {
                 assert!(site.at + site.len <= o.at || o.at + o.len <= site.at, "{hook:?} and {other:?} overlap");

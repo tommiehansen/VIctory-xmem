@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      - run: cargo test --locked -p victory-loader --lib detour::tests
+      - run: cargo test --locked -p victory-loader --lib semantic_detour::tests
       - run: cargo test --locked -p victory-loader --lib root_sizes::tests
       - run: cargo test --locked -p victory-loader --lib semantic_events::tests
       - run: cargo test --locked -p victory-loader --lib heap_events::tests

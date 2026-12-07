@@ -102,8 +102,8 @@ fn native_handlers()->table::Handlers{
 /// # Safety
 /// Caller owns the validated mapped executable; no title thread has run.
 /// No other installer has claimed these sites.
-pub unsafe fn install_native(hash:&str,base:usize,size:usize)->Result<(),victory_loader::detour::Error>{
-    use victory_loader::detour::Error;
+pub unsafe fn install_native(hash:&str,base:usize,size:usize)->Result<(),victory_loader::semantic_detour::Error>{
+    use victory_loader::semantic_detour::Error;
     use victory_gpu::semantic_observer as events;
     let handlers=native_handlers();
     // Reject malformed images before consuming either one-shot frontend
@@ -477,7 +477,7 @@ extern "system" fn water_setup(query:usize,slots:usize,a:f32,b:f32,c:f32)->u64{
 #[cfg(test)]
 mod native_activation_tests {
     use super::*;
-    use victory_loader::detour::Error;
+    use victory_loader::semantic_detour::Error;
 
     #[test]
     fn full_launcher_entry_rejects_bad_image_before_claiming_frontend(){

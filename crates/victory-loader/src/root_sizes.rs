@@ -14,7 +14,7 @@
 //! this build, `larp-game/src/hooks.rs`, GPL-3.0).
 //!
 //! Neither setter is replaced: each runs as it was, through a detour
-//! (`crate::detour`), and the address and size it stored are then read
+//! (`crate::semantic_detour`), and the address and size it stored are then read
 //! back from the context and handed on (victory-gpu `rootsize`), where the
 //! next root shader resource view bind of that kind on that thread takes
 //! the size if it binds that very address. The address read back is the one
@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::detour::Site;
+use crate::semantic_detour::Site;
 
 /// One of the engine's setters: where it is, and where in the recording
 /// context it stores the view's address (a qword) and its size (a dword).
@@ -76,20 +76,20 @@ pub fn wanted() -> bool {
     *ON.get_or_init(|| wanted_from(std::env::var("VICTORY_SEMANTIC_MEMORY").ok().as_deref()))
 }
 
-fn check_build(hash: &str) -> Result<(), crate::detour::Error> {
+fn check_build(hash: &str) -> Result<(), crate::semantic_detour::Error> {
     if hash == BUILD_HASH {
         Ok(())
     } else {
-        Err(crate::detour::Error::UnsupportedBuild)
+        Err(crate::semantic_detour::Error::UnsupportedBuild)
     }
 }
 
 /// Publish the event sink only after every hook is installed. A partial
 /// install rolls back all earlier entrypoints before title execution.
 fn activate_after(
-    install: impl FnOnce() -> Result<(), crate::detour::Error>,
+    install: impl FnOnce() -> Result<(), crate::semantic_detour::Error>,
     publish: impl FnOnce(),
-) -> Result<(), crate::detour::Error> {
+) -> Result<(), crate::semantic_detour::Error> {
     install()?;
     publish();
     Ok(())
@@ -148,18 +148,18 @@ pub unsafe fn install(
     base: usize,
     size: usize,
     sink: fn(bool, u64, u64),
-) -> Result<(), crate::detour::Error> {
+) -> Result<(), crate::semantic_detour::Error> {
     use std::sync::atomic::AtomicBool;
     static ATTEMPTED: AtomicBool = AtomicBool::new(false);
     check_build(hash)?;
     if ATTEMPTED.swap(true, Ordering::AcqRel) {
-        return Err(crate::detour::Error::AlreadyAttempted);
+        return Err(crate::semantic_detour::Error::AlreadyAttempted);
     }
-    let mut transaction=crate::detour::Transaction::new(2);
+    let mut transaction=crate::semantic_detour::Transaction::new(2);
     let done = activate_after(|| {
         for setter in [&GRAPHICS, &COMPUTE] {
             // SAFETY: by the caller.
-            unsafe { crate::detour::displaced(base, size, &setter.site) }?;
+            unsafe { crate::semantic_detour::displaced(base, size, &setter.site) }?;
         }
         let hooks = [graphics as *const () as usize, compute as *const () as usize];
         for (kind, setter) in [&GRAPHICS, &COMPUTE].into_iter().enumerate() {
@@ -194,8 +194,8 @@ mod tests {
     #[test]
     fn unsupported_builds_are_refused() {
         assert_eq!(check_build(BUILD_HASH), Ok(()));
-        assert_eq!(check_build("b99f876b"), Err(crate::detour::Error::UnsupportedBuild));
-        assert_eq!(check_build(""), Err(crate::detour::Error::UnsupportedBuild));
+        assert_eq!(check_build("b99f876b"), Err(crate::semantic_detour::Error::UnsupportedBuild));
+        assert_eq!(check_build(""), Err(crate::semantic_detour::Error::UnsupportedBuild));
     }
 
     #[test]
@@ -204,9 +204,9 @@ mod tests {
         let published = std::cell::Cell::new(false);
         let result = activate_after(|| {
             installed.set(1);
-            Err(crate::detour::Error::Protect)
+            Err(crate::semantic_detour::Error::Protect)
         }, || published.set(true));
-        assert_eq!(result, Err(crate::detour::Error::Protect));
+        assert_eq!(result, Err(crate::semantic_detour::Error::Protect));
         assert_eq!(installed.get(), 1);
         assert!(!published.get());
         assert_eq!(activate_after(|| Ok(()), || published.set(true)), Ok(()));
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn the_sites_are_well_formed_and_the_fields_apart() {
         for setter in [GRAPHICS, COMPUTE] {
-            assert_eq!(crate::detour::well_formed(&setter.site), Ok(()), "{setter:?}");
+            assert_eq!(crate::semantic_detour::well_formed(&setter.site), Ok(()), "{setter:?}");
             assert!(setter.size_at >= setter.address_at + 8 || setter.address_at >= setter.size_at + 4);
         }
         assert_ne!(GRAPHICS.site.at, COMPUTE.site.at);

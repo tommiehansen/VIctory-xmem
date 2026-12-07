@@ -3,7 +3,7 @@
 //! Mandy #152 / a02f9164 is retained as a historical compatibility reference.
 //! No hook installation yet: shared CREATE/LOCK/root setters must be
 //! coordinated with existing owners rather than installed twice.
-use crate::detour::{Patch, Site};
+use crate::semantic_detour::{Patch, Site};
 
 /// The build the table is for (1.0.2.1, by the first half of the BLAKE3 of
 /// its executable).
@@ -334,8 +334,8 @@ impl Handlers {
 /// # Safety
 /// The caller owns a readable mapped image of exactly size bytes.
 #[cfg(windows)]
-pub unsafe fn preflight(hash:&str,base:usize,size:usize,handlers:&Handlers)->Result<(),crate::detour::Error>{
-    use crate::detour::{self,Error};
+pub unsafe fn preflight(hash:&str,base:usize,size:usize,handlers:&Handlers)->Result<(),crate::semantic_detour::Error>{
+    use crate::semantic_detour::{self,Error};
     if hash!=BUILD || base==0{return Err(Error::UnsupportedBuild);}
     let extra=handlers.plan();
     // Reject a missing handler or shared trampoline storage, not merely a
@@ -345,13 +345,13 @@ pub unsafe fn preflight(hash:&str,base:usize,size:usize,handlers:&Handlers)->Res
             || extra[..i].iter().any(|(_,p)|std::ptr::eq(p.original,h.original)){
             return Err(Error::AlreadyAttempted);
         }
-        unsafe{detour::displaced(base,size,site)?;}
+        unsafe{semantic_detour::displaced(base,size,site)?;}
     }
     let query=&handlers.water[4];
     if query.address==0 || query.original.load(std::sync::atomic::Ordering::Acquire)!=0
         || extra.iter().any(|(_,h)|std::ptr::eq(h.original,query.original)){return Err(Error::AlreadyAttempted);}
-    if unsafe{detour::call_target(base,size,&WATER_QUERY)?}!=base+0x4FD_2940{return Err(Error::Differs);}
-    for site in crate::semantic_events::sites(){unsafe{detour::displaced(base,size,site)?;}}
+    if unsafe{semantic_detour::call_target(base,size,&WATER_QUERY)?}!=base+0x4FD_2940{return Err(Error::Differs);}
+    for site in crate::semantic_events::sites(){unsafe{semantic_detour::displaced(base,size,site)?;}}
     for patch in &LOADS{unsafe{patch.original(base,size)?;}}
     unsafe{crate::heap_events::preflight(base,size)?;}
     Ok(())
@@ -363,14 +363,14 @@ pub unsafe fn preflight(hash:&str,base:usize,size:usize,handlers:&Handlers)->Res
 /// and observers/storage tracking must be activated before execution.
 #[cfg(windows)]
 pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
-    sinks:crate::semantic_events::Sinks,heap_sinks:crate::heap_events::Sinks)->Result<(),crate::detour::Error>{
-    use crate::detour;
+    sinks:crate::semantic_events::Sinks,heap_sinks:crate::heap_events::Sinks)->Result<(),crate::semantic_detour::Error>{
+    use crate::semantic_detour;
     unsafe{preflight(hash,base,size,&handlers)?;}
     let extra=handlers.plan();
     let query=&handlers.water[4];
     crate::semantic_events::claim_install()?;
     crate::heap_events::claim_install()?;
-    let mut transaction=detour::Transaction::new(60);
+    let mut transaction=semantic_detour::Transaction::new(60);
     unsafe{crate::semantic_events::place_in(base,size,&mut transaction)?;}
     for (site,h) in extra{
         unsafe{transaction.place(base,size,site,h.address,h.original)?;}
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(functions.iter().filter(|(_,s)|owner(s)==Owner::Lifecycle).count(),2);
         assert_eq!(functions.iter().filter(|(_,s)|owner(s)==Owner::Root).count(),2);
         for (i,(name,site)) in functions.iter().enumerate() {
-            assert_eq!(crate::detour::well_formed(site),Ok(()),"{name}");
+            assert_eq!(crate::semantic_detour::well_formed(site),Ok(()),"{name}");
             for (_,other) in &functions[i+1..] {
                 assert!(!overlap(site.at,site.len,other.at,other.len));
             }

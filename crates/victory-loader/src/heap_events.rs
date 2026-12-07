@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use crate::detour::Site;
+use crate::semantic_detour::Site;
 
 /// The kinds of statement the layer is told (victory-gpu `heapfeed::Event`
 /// has the same numbers, and one more of its own: writes of ours).
@@ -412,7 +412,7 @@ pub const TABLE: Table = Table {
 pub const WRITE_BACK_RVA: usize = 0x4e4b670;
 pub const WRITE_BACK_LEN: usize = 30;
 pub const WRITE_BACK_HASH: &str = "64f9fc06c1b628c35b844991221fbf292eea927658a36ef001c88a9e2276732c";
-const WRITE_BACK_LEAF: crate::detour::Leaf = crate::detour::Leaf { at: WRITE_BACK_RVA, len: WRITE_BACK_LEN, hash: WRITE_BACK_HASH };
+const WRITE_BACK_LEAF: crate::semantic_detour::Leaf = crate::semantic_detour::Leaf { at: WRITE_BACK_RVA, len: WRITE_BACK_LEN, hash: WRITE_BACK_HASH };
 
 // Preserve the original cache writeback when merely observing the title.
 // The pinned reference describes a position-independent leaf whose loop
@@ -1703,8 +1703,8 @@ fn handlers() -> [usize; HOOKS] {
 /// The image is mapped at `base` and no title thread runs yet.
 pub unsafe fn install(
     hash: &str, base: usize, size: usize, sinks: Sinks,
-) -> Result<(), crate::detour::Error> {
-    use crate::detour::Error;
+) -> Result<(), crate::semantic_detour::Error> {
+    use crate::semantic_detour::Error;
     if hash != crate::root_sizes::BUILD_HASH {
         return Err(Error::UnsupportedBuild);
     }
@@ -1712,7 +1712,7 @@ pub unsafe fn install(
         return Err(Error::AlreadyAttempted);
     }
     unsafe{preflight(base,size)?;}
-    let mut transaction=crate::detour::Transaction::new(HOOKS+1);
+    let mut transaction=crate::semantic_detour::Transaction::new(HOOKS+1);
     unsafe{place_in(base,size,&mut transaction)?;}
     publish(base,sinks);
     transaction.commit();
@@ -1724,22 +1724,22 @@ pub unsafe fn install(
 /// # Safety
 /// Exact title image, no running title code.
 #[cfg(windows)]
-pub unsafe fn install_with_lifecycle(hash:&str,base:usize,size:usize,lifecycle:crate::semantic_events::Sinks,sinks:Sinks)->Result<(),crate::detour::Error>{
-    use crate::detour::Error;
+pub unsafe fn install_with_lifecycle(hash:&str,base:usize,size:usize,lifecycle:crate::semantic_events::Sinks,sinks:Sinks)->Result<(),crate::semantic_detour::Error>{
+    use crate::semantic_detour::Error;
     if hash!=crate::root_sizes::BUILD_HASH{return Err(Error::UnsupportedBuild);}
     let sites=crate::semantic_events::sites();
-    for site in sites {unsafe{crate::detour::displaced(base,size,site)?;}}
+    for site in sites {unsafe{crate::semantic_detour::displaced(base,size,site)?;}}
     unsafe{preflight(base,size)?;}
     crate::semantic_events::claim_install()?;claim_install()?;
-    let mut transaction=crate::detour::Transaction::new(sites.len()+HOOKS+1);
+    let mut transaction=crate::semantic_detour::Transaction::new(sites.len()+HOOKS+1);
     unsafe{crate::semantic_events::place_in(base,size,&mut transaction)?;place_in(base,size,&mut transaction)?;}
     crate::semantic_events::publish(lifecycle);publish(base,sinks);
     transaction.commit();Ok(())
 }
 
 static ATTEMPTED:AtomicBool=AtomicBool::new(false);
-pub(crate) fn claim_install()->Result<(),crate::detour::Error>{
-    if ATTEMPTED.swap(true,Ordering::AcqRel){Err(crate::detour::Error::AlreadyAttempted)}else{Ok(())}
+pub(crate) fn claim_install()->Result<(),crate::semantic_detour::Error>{
+    if ATTEMPTED.swap(true,Ordering::AcqRel){Err(crate::semantic_detour::Error::AlreadyAttempted)}else{Ok(())}
 }
 
 pub(crate) fn ranges()->impl Iterator<Item=(usize,usize)> {
@@ -1747,14 +1747,14 @@ pub(crate) fn ranges()->impl Iterator<Item=(usize,usize)> {
         .chain(std::iter::once((WRITE_BACK_LEAF.at,WRITE_BACK_LEAF.len)))
 }
 
-pub(crate) unsafe fn preflight(base:usize,size:usize)->Result<(),crate::detour::Error>{
-    for site in &TABLE.sites{unsafe{crate::detour::displaced(base,size,site)?;}}
-    unsafe{crate::detour::leaf_bytes(base,size,&WRITE_BACK_LEAF)?;}
+pub(crate) unsafe fn preflight(base:usize,size:usize)->Result<(),crate::semantic_detour::Error>{
+    for site in &TABLE.sites{unsafe{crate::semantic_detour::displaced(base,size,site)?;}}
+    unsafe{crate::semantic_detour::leaf_bytes(base,size,&WRITE_BACK_LEAF)?;}
     Ok(())
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::detour::Transaction)->Result<(),crate::detour::Error>{
+pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::semantic_detour::Transaction)->Result<(),crate::semantic_detour::Error>{
     let hooks=handlers();
     for (row,site) in TABLE.sites.iter().enumerate(){
         unsafe{transaction.place(base,size,site,hooks[row],&ORIGINALS[row])?;}
@@ -1762,8 +1762,8 @@ pub(crate) unsafe fn place_in(base:usize,size:usize,transaction:&mut crate::deto
     unsafe{transaction.leaf(base,size,&WRITE_BACK_LEAF,write_back_leaf as *const () as usize,&ORIGINAL_WRITE_BACK)}
 }
 #[cfg(not(windows))]
-pub(crate) unsafe fn place_in(_:usize,_:usize,_:&mut crate::detour::Transaction)->Result<(),crate::detour::Error>{
-    Err(crate::detour::Error::NoRoom)
+pub(crate) unsafe fn place_in(_:usize,_:usize,_:&mut crate::semantic_detour::Transaction)->Result<(),crate::semantic_detour::Error>{
+    Err(crate::semantic_detour::Error::NoRoom)
 }
 
 pub(crate) fn publish(base:usize,sinks:Sinks){
@@ -1773,11 +1773,11 @@ pub(crate) fn publish(base:usize,sinks:Sinks){
 }
 
 fn install_all(
-    mut validate: impl FnMut(&Site) -> Result<(), crate::detour::Error>,
-    mut place: impl FnMut(usize, &Site) -> Result<(), crate::detour::Error>,
-    leaf: impl FnOnce() -> Result<(), crate::detour::Error>,
+    mut validate: impl FnMut(&Site) -> Result<(), crate::semantic_detour::Error>,
+    mut place: impl FnMut(usize, &Site) -> Result<(), crate::semantic_detour::Error>,
+    leaf: impl FnOnce() -> Result<(), crate::semantic_detour::Error>,
     publish: impl FnOnce(),
-) -> Result<(), crate::detour::Error> {
+) -> Result<(), crate::semantic_detour::Error> {
     for site in &TABLE.sites { validate(site)?; }
     for (row, site) in TABLE.sites.iter().enumerate() { place(row, site)?; }
     leaf()?;
@@ -1792,7 +1792,7 @@ mod tests {
 
     #[test]
     fn preflight_and_every_partial_install_refuse_event_publication() {
-        use crate::detour::Error;
+        use crate::semantic_detour::Error;
         let placed = Cell::new(0);
         let published = Cell::new(false);
         assert_eq!(install_all(
@@ -1823,14 +1823,14 @@ mod tests {
     #[test]
     fn the_sites_are_well_formed_and_apart() {
         for (i, site) in TABLE.sites.iter().enumerate() {
-            assert_eq!(crate::detour::well_formed(site), Ok(()), "{site:?}");
+            assert_eq!(crate::semantic_detour::well_formed(site), Ok(()), "{site:?}");
             for other in &TABLE.sites[i + 1..] {
                 assert!(site.at + site.len <= other.at || other.at + other.len <= site.at);
             }
             assert!(site.at + site.len <= WRITE_BACK_RVA || WRITE_BACK_RVA + WRITE_BACK_LEN <= site.at);
         }
         assert_eq!(TABLE.sites[FLIP].rip_relative, &[3]);
-        assert!(crate::detour::hash_ok(WRITE_BACK_HASH));
+        assert!(crate::semantic_detour::hash_ok(WRITE_BACK_HASH));
         assert_eq!(event::NAMES.len(), usize::from(event::INSTANCE_LISTS) + 1);
         assert_eq!(HOOK_NAMES.len(), HOOKS + 1);
     }

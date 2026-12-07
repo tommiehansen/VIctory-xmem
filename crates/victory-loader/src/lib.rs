@@ -31,7 +31,7 @@ pub mod descriptor_sites;
 pub mod detour;
 pub mod detail;
 #[cfg(windows)]
-pub mod detour;
+pub mod semantic_detour;
 pub mod dualsense;
 pub mod frame_rate;
 pub mod haptics;
