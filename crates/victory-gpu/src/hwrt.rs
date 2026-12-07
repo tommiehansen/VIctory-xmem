@@ -1103,15 +1103,16 @@ fn pack_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 56], u32)> {
 // Standard GPU and CPU recording gains were consistent with five or more
 // small homogeneous tasks. Smaller/mixed/padded groups retain original passes.
 fn admit_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
-    if !(5..=7).contains(&tasks.len()) { return None; }
+    if !(5..=7).contains(&tasks.len()) || tasks.iter().any(|t| t.count > 128) {
+        return None;
+    }
     let first = tasks[0];
-    let mut params = [0; 32];
     let mut groups = 0u32;
     let mut useful = 0u32;
     let mut last_end = 0u64;
     for (i, t) in tasks.iter().enumerate() {
         let n = t.groups();
-        if n > 2 || (t.kind, t.mode) != (first.kind, first.mode) { return None; }
+        if (t.kind, t.mode) != (first.kind, first.mode) { return None; }
         let start = u64::from(t.dst);
         let end = start + u64::from(t.count) * 12;
         // Monotonic, disjoint ranges need no previous-task scan.
@@ -1122,9 +1123,12 @@ fn admit_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)>
         last_end = last_end.max(end);
         groups = groups.max(n);
         useful += n;
-        params[i*4..i*4+4].copy_from_slice(&[t.src, t.dst, t.count, t.limit]);
     }
     if groups * tasks.len() as u32 > useful + useful / 4 { return None; }
+    let mut params = [0; 32];
+    for (i, t) in tasks.iter().enumerate() {
+        params[i*4..i*4+4].copy_from_slice(&[t.src, t.dst, t.count, t.limit]);
+    }
     params[28] = first.kind;
     params[29] = first.mode;
     Some((params, groups, tasks.len() as u32))
