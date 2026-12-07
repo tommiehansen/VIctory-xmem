@@ -1,7 +1,7 @@
-name: PR DR33 leased native fill production qualification
+name: PR DR34 bound-heap native fill qualification
 on:
   push:
-    branches: ['pr/dr33-native-fill-leased-slot-20261207']
+    branches: ['pr/dr34-native-fill-bound-heap-20261207']
 permissions:
   contents: read
 jobs:
