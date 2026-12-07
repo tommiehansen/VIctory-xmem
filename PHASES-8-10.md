@@ -21,10 +21,10 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 
 ## Dev — DR L
 - [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 55%, Depth 20%, PSO 20%, #709 5%.
-- Native 7bc80110 CI47904350134 7/7 exact on/off actual 0/1/0/1 replay+duplicate; d358ee5a CI47904480415 8/8 exact on/off texture replay, timing FAIL off6/8 on7/8. PR ACK scoped. 82bd4376 CI47905170927 running; a3b35caf pool CI47905252219 running; 993af8a7 split/owner CI47906152019 running; latest 5cfc39e0 singleton CI47906644013 queued. Six fused gates and arena/callback exclusions open.
+- Native 7bc80110 CI47904350134 7/7 exact on/off actual 0/1/0/1 replay+duplicate; d358ee5a CI47904480415 8/8 exact on/off texture replay, timing FAIL off6/8 on7/8. PR ACK scoped. 82bd4376 CI47905170927 PASS16/16 timing, 8/8 exact on/off; qualified scoped handoff to PR (tracking/pr-completion DR-L-NATIVE-QUERY-QUALIFIED-HANDOFF.md); a3b35caf pool CI47905252219 9/9 exact, timing7/8 each FAIL; 993af8a7 split/owner CI47906152019 running; latest 5cfc39e0 singleton CI47906644013 running. Six fused gates and arena/callback exclusions open.
 - Depth 795e175f CI47903324641 full13/16 independent13/16 FAIL; 1415b34f CI47904015277 full14/16 independent13/16 FAIL. DSV lifetime and 131072 legal states exact.
 - PSO 5897ee3e CI47903276910 11/14 FAIL; 048942d5 CI47903780655 13/14 FAIL split +0.160965%, 131072 exact.
-- #774/#779 frozen. #709 no new actionable evidence. No Ready/production handoff. Prior checkpoints preserve obligations and PR-owned pins.
+- #774/#779 frozen. #709 no new actionable evidence. Scoped handoff delivered; no blanket Ready. Prior checkpoints preserve obligations and PR-owned pins.
 
 ## DR external routing
 - Dev P0 #271 [BO histories](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452755858) freed 16/32KiB 2.777/3.758s before SQC fault, no live mapping; [HWRT-off faults](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452658730). #281 [7900XTX](https://github.com/lobomfz/VIctory-xmem/issues/281#issuecomment-7471961622) SQC permission fault, no coredump. Investigate allocator/list reset, submission retirement, fences, retained GPU VA/upload lifetime; no assumption same cause. 8s list parking did not prevent fault.
