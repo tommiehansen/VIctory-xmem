@@ -77,6 +77,8 @@ struct Allocation {
 struct ObjectRef{
     key:(usize,u64),
     span:Span,
+    // CPU locks can name an offset within the same retained allocation.
+    lock_span:Span,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +123,10 @@ impl Registry {
 
     pub(crate) fn object_span(&self,object:usize)->Option<Span>{
         Some(self.by_object.get(&object)?.span)
+    }
+
+    pub(crate) fn object_lock_span(&self,object:usize)->Option<Span>{
+        Some(self.by_object.get(&object)?.lock_span)
     }
 
     pub fn version(&self, object: usize) -> Option<Version> {
@@ -237,7 +243,7 @@ impl Registry {
             #[cfg(windows)]
             storage_write:false,
         });
-        self.by_object.insert(object,ObjectRef{key,span});
+        self.by_object.insert(object,ObjectRef{key,span,lock_span:span});
         Some(version)
     }
 
@@ -262,10 +268,16 @@ impl Registry {
     /// invalidates both groups. An alias is never a second generation.
     #[cfg(any(windows,test))]
     pub(crate) fn attach_alias_owner(&mut self,object:usize,version:Version,span:Span)->bool{
+        self.attach_alias_owner_with_lock(object,version,span,span)
+    }
+
+    #[cfg(any(windows,test))]
+    fn attach_alias_owner_with_lock(&mut self,object:usize,version:Version,span:Span,lock_span:Span)->bool{
         if object==0 || self.lock_tracking_lost || self.by_object.contains_key(&object) ||
-            !self.current(version) || !version.span.contains(span) ||
+            !self.current(version) || !version.span.contains(span) || !version.span.contains(lock_span) ||
+            span.len()!=lock_span.len() ||
             !matches!(version.owner,Ownership::Immutable|Ownership::GpuMutable) ||
-            self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span))){return false;}
+            self.locks.values().any(|w|w.object==object || w.span.is_some_and(|s|s.overlaps(span) || s.overlaps(lock_span))){return false;}
         let key=(version.span.start,version.lifetime);
         let a=self.allocations.get_mut(&key).expect("current lifetime");
         if !a.eligible || a.open_writes!=0{return false;}
@@ -273,7 +285,7 @@ impl Registry {
         if a.storage_write{return false;}
         let Some(owners)=a.owners.checked_add(1)else{return false;};
         a.owners=owners;
-        self.by_object.insert(object,ObjectRef{key,span});
+        self.by_object.insert(object,ObjectRef{key,span,lock_span});
         true
     }
 
@@ -347,7 +359,7 @@ impl Registry {
         let preserve=self.pieces.as_ref().is_some_and(|book|book.existing_default(a.version).is_some());
         #[cfg(not(windows))]
         let preserve=false;
-        let exact=if preserve{self.object_span(object).is_some_and(|own|own.contains(span))}else{a.version.span==span};
+        let exact=if preserve{self.object_lock_span(object).is_some_and(|own|own.contains(span))}else{a.version.span==span};
         if !a.eligible || !(mode==2 || (preserve && matches!(mode,3..=5))) || !exact
             || a.open_writes!=0 || !self.overlapping_keys(span).eq(std::iter::once(key)) {
             self.invalidate(span);
@@ -414,8 +426,8 @@ impl Registry {
         if lock==0 || !matches!(mode,1..=5) || self.lock_tracking_lost ||
             self.locks.contains_key(&lock) || self.locks.len()>=65_536 ||
             !self.piece_readback_allowed(version) || self.version(object)!=Some(version) ||
-            !self.object_span(object).is_some_and(|s|s.contains(span)){return false;}
-        if matches!(mode,4|5) && self.object_span(object)!=Some(span){return false;}
+            !self.object_lock_span(object).is_some_and(|s|s.contains(span)){return false;}
+        if matches!(mode,4|5) && self.object_lock_span(object)!=Some(span){return false;}
         let Some(key)=self.key(object)else{return false;};
         if !self.overlapping_keys(span).eq(std::iter::once(key)) ||
             !self.pieces.as_ref().is_some_and(|b|b.existing_default(version).is_some()){return false;}
@@ -523,11 +535,19 @@ impl Registry {
 
     #[cfg(windows)]
     pub(crate) fn attach_piece_alias(&mut self,object:usize,address:u64,len:usize)->Option<(Version,Span)>{
+        self.attach_piece_alias_offset(object,address,len,0)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn attach_piece_alias_offset(&mut self,object:usize,address:u64,len:usize,offset:usize)->Option<(Version,Span)>{
         let book=self.pieces.as_ref()?;
-        let version=book.writer_version(self,address,len)?;
+        // Both the GPU resource view and the offset CPU lock must fit
+        // inside the same existing placement. No expansion of ownership.
+        let version=book.writer_version(self,address,len.checked_add(offset)?)?;
         let view=book.view(self,address,len)?;
         let span=Span::new(view.system,len)?;
-        self.attach_alias_owner(object,version,span).then_some((version,span))
+        let lock_span=Span::new(view.system.checked_add(offset)?,len)?;
+        self.attach_alias_owner_with_lock(object,version,span,lock_span).then_some((version,span))
     }
 
     #[cfg(windows)]

@@ -62,6 +62,7 @@ struct Resource {
     bind: u16,
     memory: usize,
     len: usize,
+    lock_offset:usize,
 }
 
 impl Resource {
@@ -99,8 +100,10 @@ unsafe fn load<T: Copy>(at: usize) -> T {
 unsafe fn resource_at(object: usize) -> Resource {
     // SAFETY: the title's buffer header is live for the callback.
     unsafe {
+        let flags=load::<u16>(object+0x10);
         Resource {
-            mem_flags: load(object + 0x10),
+            mem_flags:flags,
+            lock_offset:if flags&0x2040!=0{load::<u32>(object+0x14) as usize}else{0},
             bind: load(object + 0xe),
             memory: load::<u64>(object + 0x18) as usize,
             len: (load::<u32>(object + 8) as usize)
@@ -114,7 +117,9 @@ fn created(registry: &mut Registry, object: usize, resource: Resource, before: C
         // The creation replacement prepared the piece before making the
         // resource/view. The wrapper must not allocate a second lifetime.
         assert!(!aliased && registry.version(object)==Some(version) && registry.current(version)
-            && registry.object_span(object)==Some(span) && Span::new(resource.memory,resource.len)==Some(span),"streamed creation identity changed");
+            && registry.object_span(object)==Some(span) && Span::new(resource.memory,resource.len)==Some(span)
+            && resource.memory.checked_add(resource.lock_offset).and_then(|at|Span::new(at,resource.len))==registry.object_lock_span(object),
+            "streamed creation identity changed");
         return;
     }
     if let Some(span) = Span::new(resource.memory, resource.len) {
@@ -581,10 +586,15 @@ pub fn piece_alias_source(object:usize,len:usize)->Option<u64>{
 /// synthetic init address names the same native placement and lifetime.
 #[cfg(windows)]
 pub fn prepare_piece_alias(object:usize,address:u64,len:usize)->Option<usize>{
+    prepare_piece_alias_offset(object,address,len,0)
+}
+
+#[cfg(windows)]
+pub fn prepare_piece_alias_offset(object:usize,address:u64,len:usize,offset:usize)->Option<usize>{
     if !pieces_open(){return None;}
     if !CREATING.with(|s|s.borrow().last().is_some_and(|c|c.object==object && !c.ring && c.streamed.is_none())){return None;}
     let mut attached=None;
-    with_registry(|r|attached=r.attach_piece_alias(object,address,len));
+    with_registry(|r|attached=r.attach_piece_alias_offset(object,address,len,offset));
     let (version,span)=attached?;
     CREATING.with(|s|s.borrow_mut().last_mut().expect("alias creation").streamed=Some((version,span)));
     Some(span.start())
@@ -1091,7 +1101,7 @@ mod tests {
     #[test]
     fn admission_requires_exact_reservation_and_compatible_creation() {
         let mut r = Registry::default();
-        let resource = Resource { mem_flags: 4, bind: 4, memory: 200, len: 40 };
+        let resource = Resource { mem_flags: 4, bind: 4, memory: 200, len: 40,lock_offset:0 };
         let before = Creation { object: 1, allocates: true, initial_data: true, ring: false, streamed:None };
         created(&mut r, 1, resource, before,false);
         assert_eq!(r.version(1).unwrap().owner, Ownership::Legacy);
@@ -1269,6 +1279,29 @@ fn dr15_multi_piece_fill_warp_exact(){
     let new_b=piece_view(b,4096).unwrap();
     assert!(new_a.same_view(&old_a) && new_b.same_view(&old_b));
     assert!(new_a.cpu_current && new_b.cpu_current);
+    // A logical alias at +1024 locks its exact offset range at +1536.
+    // The logical GPU address remains unchanged and both ranges must
+    // be within the same placement.
+    with_registry(|r|{
+        assert!(r.attach_piece_alias_offset(3,a+1024,256,512).is_some());
+        assert!(r.attach_piece_alias_offset(4,a+3840,256,1).is_none());
+        assert_eq!(r.piece_alias_source(3,256),Some(a+1024));
+    });
+    let mut lock=[0u8;0x40];
+    let record=lock.as_mut_ptr() as usize;
+    assert!(unsafe{prepare_piece_lock(record,3,a+1024,256,2)}.is_none());
+    let data=unsafe{prepare_piece_lock(record,3,a+1536,256,2)}.unwrap();
+    assert_eq!(data,base+1536);
+    lock[..8].copy_from_slice(&(data as u64).to_le_bytes());
+    lock[0x18..0x1c].copy_from_slice(&256u32.to_le_bytes());
+    lock[0x30..0x38].copy_from_slice(&3u64.to_le_bytes());
+    lock[0x3c]=2;
+    unsafe{locked(record);}
+    system[1536..1792].fill(0x5d);
+    unsafe{unlocking(record);}
+    with_registry(|r|r.release(3));
+    let new_a=piece_view(a,4096).unwrap();
+    assert!(new_a.same_view(&old_a));
     let expected=system.clone();
     system.fill(0x99);
     let back=host.read_back_buffer(N as u64).unwrap();
