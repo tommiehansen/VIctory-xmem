@@ -1616,6 +1616,21 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     card_reads(found, address, len)
 }
 
+// A run of adjacent singleton requests can use one named-map snapshot.
+// The latest key at the last record must already start before the first
+// and contain the entire run. Then it is the first eligible entry of
+// EVERY original lookup; no other (even unmade) named buffer can win.
+// Loose windows, overlaps and changed identities use the original path.
+pub(crate) fn same_named_indirect_run(shadow:&Arc<Shadow>,address:u64,stride:u32,count:u32)->bool{
+    if shadow.in_place() || count==0 || stride==0{return false;}
+    let Some(end)=address.checked_add(u64::from(stride)*u64::from(count)) else{return false;};
+    let last=end-u64::from(stride);
+    let map=buffers_read();
+    map.range(..=(last,usize::MAX)).next_back().is_some_and(|(key,entry)|
+        key.0<=address && entry.end>=end &&
+        entry.shadow.as_ref().is_some_and(|current|Arc::ptr_eq(current,shadow)))
+}
+
 fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = found(address, len) {
         return Some(shadow);
