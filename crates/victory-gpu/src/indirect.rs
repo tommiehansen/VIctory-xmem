@@ -3484,7 +3484,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         for kind in [0u32,1]{
             let stride=batch::words(kind).unwrap()*4;
             let single=warp.signature(kind,stride);
-            let multi=warp.signature(kind,batch::SLOT);
+            let multi=warp.signature(kind,stride);
             for count in [8u32,16,24,32]{
                 unsafe{
                     std::ptr::write_bytes(src_ptr,0,4096);
