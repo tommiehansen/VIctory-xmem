@@ -276,8 +276,22 @@ pub(crate) mod fused {
                 selected:retired.selected,queries:retired.queries})
         }
 
+        #[cfg(test)]
         fn selected(&self,group:u32)->bool {
             self.selected[(group/64) as usize] & (1u64<<(group%64)) != 0
+        }
+
+        // Skip entire unselected groups; enumerate only set bits in order.
+        fn selected_ranges(&self) -> impl Iterator<Item=std::ops::Range<u32>> + '_ {
+            self.selected.iter().copied().enumerate().flat_map(move |(word,mut bits)| {
+                std::iter::from_fn(move || {
+                    if bits==0 {return None;}
+                    let group=word as u32*64+bits.trailing_zeros();
+                    bits &= bits-1;
+                    debug_assert!(group<self.groups);
+                    Some(group*self.width..((group+1)*self.width).min(self.count))
+                })
+            })
         }
     }
 
@@ -321,18 +335,15 @@ pub(crate) mod fused {
         pub(crate) unsafe fn produce(self, list: &HostList, mut draw: impl FnMut(u32)) -> Resolved {
             list.keep(&self.heap);
             list.keep(&self.result);
-            let mut query=0u32;
-            for group in 0..self.plan.groups {
-                let selected=self.plan.selected(group);
-                if selected {unsafe {list.list.BeginQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,query);}}
-                for index in group*self.plan.width..((group+1)*self.plan.width).min(self.plan.count) {
-                    draw(index);
-                }
-                if selected {
-                    unsafe {list.list.EndQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,query);}
-                    query+=1;
-                }
+            let mut cursor=0;
+            for (query,range) in self.plan.selected_ranges().enumerate() {
+                for index in cursor..range.start {draw(index);}
+                unsafe {list.list.BeginQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,query as u32);}
+                cursor=range.end;
+                for index in range {draw(index);}
+                unsafe {list.list.EndQuery(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,query as u32);}
             }
+            for index in cursor..self.plan.count {draw(index);}
             unsafe {
                 list.list.ResolveQueryData(&self.heap,D3D12_QUERY_TYPE_BINARY_OCCLUSION,0,self.plan.queries,&self.result,0);
                 list.list.ResourceBarrier(&[crate::host::transition(&self.result,
@@ -380,28 +391,62 @@ pub(crate) mod fused {
                 return;
             }
             list.keep(&self.result);
-            let mut query=0u32;
+            let mut cursor=0;
             let mut predicated=false;
-            for group in 0..self.plan.groups {
-                if self.plan.selected(group) {
-                    unsafe {list.list.SetPredication(&self.result,u64::from(query)*8,D3D12_PREDICATION_OP_EQUAL_ZERO);}
-                    query+=1;
-                    predicated=true;
-                } else if predicated {
-                    unsafe {list.list.SetPredication(None::<&ID3D12Resource>,0,D3D12_PREDICATION_OP_EQUAL_ZERO);}
-                    predicated=false;
+            for (query,range) in self.plan.selected_ranges().enumerate() {
+                if cursor<range.start {
+                    if predicated {
+                        unsafe {list.list.SetPredication(None::<&ID3D12Resource>,0,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+                    }
+                    for index in cursor..range.start {draw(index);}
                 }
-                for index in group*self.plan.width..((group+1)*self.plan.width).min(self.plan.count) {
-                    draw(index);
-                }
+                unsafe {list.list.SetPredication(&self.result,query as u64*8,D3D12_PREDICATION_OP_EQUAL_ZERO);}
+                predicated=true;
+                cursor=range.end;
+                for index in range {draw(index);}
             }
             if predicated {unsafe {list.list.SetPredication(None::<&ID3D12Resource>,0,D3D12_PREDICATION_OP_EQUAL_ZERO);}}
+            for index in cursor..self.plan.count {draw(index);}
         }
 
         #[cfg(test)]
         pub(crate) fn result(&self)->&ID3D12Resource {&self.result}
         pub(crate) fn groups(&self)->u32 {self.plan.queries}
     }
+    #[cfg(test)]
+    #[test]
+    fn dr40_selected_ranges_exact() {
+        let cert=Certificate {generation:1,conservative:true,side_effect_free:true};
+        for count in 1u32..=256 {
+            for width in 1u32..=8 {
+                let groups=count.div_ceil(width);
+                for pattern in 0..8 {
+                    let values:Vec<u64>=(0..groups).map(|g| match pattern {
+                        0=>0,1=>1,2=>u64::from(g%2),3=>u64::from((g+1)%2),
+                        4=>u64::from(g!=0),5=>u64::from(g+1!=groups),
+                        6=>u64::from(g%64!=63),_=>u64::from(g%64!=0),
+                    }).collect();
+                    let retired=RetiredGroups::new(count,width,&values).unwrap();
+                    let plan=Plan {certificate:cert,count,width,groups,selected:retired.selected,queries:retired.queries};
+                    let ranges:Vec<_>=plan.selected_ranges().collect();
+                    assert_eq!(ranges.len(),retired.queries as usize);
+                    let expected:Vec<_>=(0..groups).filter(|&g|plan.selected(g))
+                        .map(|g|g*width..((g+1)*width).min(count)).collect();
+                    assert_eq!(ranges,expected);
+                    let mut cursor=0;
+                    let mut observed=Vec::new();
+                    for range in ranges {
+                        observed.extend((cursor..range.start).map(|i|(i,false)));
+                        cursor=range.end;
+                        observed.extend(range.map(|i|(i,true)));
+                    }
+                    observed.extend((cursor..count).map(|i|(i,false)));
+                    assert_eq!(observed,(0..count).map(|i|(i,values[(i/width) as usize]==0)).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn dr39_retired_admission_exact_and_timing() {
