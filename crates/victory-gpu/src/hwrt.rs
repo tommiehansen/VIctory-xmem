@@ -450,6 +450,13 @@ fn read_title(addr: u64, len: u64) -> Option<Vec<u8>> {
     crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
 }
 
+#[inline]
+fn read_meshlet_stack<const N: usize>(addr: u64) -> Option<[u8;N]> {
+    if addr == 0 || N == 0 { return None; }
+    let mut bytes=[0u8;N];
+    crate::host::read_into(addr as *const u8,&mut bytes).then_some(bytes)
+}
+
 /// The little-endian `u32` at byte `at` of `bytes` (in range).
 fn word_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -497,13 +504,30 @@ fn decode_title_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Result<MeshletIb, &'static str> {
+    if icount / 3 <= 16 {
+        return decode_title_meshlet_ib_small(ib_va,icount,flip_winding,stage);
+    }
+    decode_title_meshlet_ib_impl::<true,true>(ib_va, icount, flip_winding, stage)
+}
+
+fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
+    ib_va: u64,
+    icount: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Result<MeshletIb, &'static str> {
     let ib = ib_va & !3;
     let tris = icount / 3;
     if ib == 0 || tris == 0 {
         return Err("meshlet indices: none");
     }
-    let head = read_title(ib, 8).ok_or("meshlet indices: header unreadable")?;
-    let (w0, w1) = (word_at(&head, 0), word_at(&head, 4));
+    let (w0,w1)=if FAST {
+        let head=read_meshlet_stack::<8>(ib).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    } else {
+        let head=read_title(ib,8).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    };
     let (num_meshlets, num_packed_tris) = (w0 & 0x1_FFFF, w1);
     let packed_off = ((w0 << 4) & 0x1F_FFF0) | 12;
     let vi_off = packed_off.wrapping_add(w1 << 2);
@@ -523,8 +547,14 @@ fn decode_title_meshlet_ib(
         let (m0, m1) = match &heads {
             Some(h) => (word_at(h, id as usize * 16), word_at(h, id as usize * 16 + 4)),
             None => {
-                let h = read_title(ib + 12 + u64::from(id) * 16, 8)?;
-                (word_at(&h, 0), word_at(&h, 4))
+                let addr=ib+12+u64::from(id)*16;
+                if FAST {
+                    let h=read_meshlet_stack::<8>(addr)?;
+                    (word_at(&h,0),word_at(&h,4))
+                } else {
+                    let h=read_title(addr,8)?;
+                    (word_at(&h,0),word_at(&h,4))
+                }
             }
         };
         Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
@@ -551,7 +581,159 @@ fn decode_title_meshlet_ib(
         let word_off = off & 0x7FFF_FFFC;
         let w = match &words {
             Some(ws) => word_at(ws, (word_off - lo) as usize),
-            None => word_at(&read_title(ib + u64::from(word_off), 4)?, 0),
+            None => {
+                let addr=ib+u64::from(word_off);
+                if FAST { word_at(&read_meshlet_stack::<4>(addr)?,0) }
+                else { word_at(&read_title(addr,4)?,0) }
+            },
+        };
+        Some(if off & 2 != 0 { (w >> 16) as u16 } else { w as u16 })
+    };
+
+    let at = align_stage(stage);
+    stage.reserve((tris as usize) * 6);
+    let mut out = MeshletIb { at, icount: tris * 3, max_index: 0, past_count: 0, past_meshlets: 0 };
+    // Every offset is covered by the successful contiguous read. The original
+    // count predicates are both false for all triangles in this domain.
+    // Small inputs already use the isolated stack decoder. Valid contiguous
+    // medium inputs can use the same proven dense output path as large ones.
+    if FAST && tris >= (if SKIP_ZERO {17} else {64}) && tris <= num_packed_tris && max_id < num_meshlets {
+        if let Some(ws) = &words {
+            let base = ws.as_ptr();
+            let read = |off: u32| {
+                let rel = ((off & 0x7FFF_FFFC) - lo + (off & 2)) as usize;
+                // SAFETY: lo/hi cover every masked word in offs, and ws has
+                // exactly hi-lo+4 bytes. rel+2 is within that same word.
+                u16::from_le(unsafe { base.add(rel).cast::<u16>().read_unaligned() })
+            };
+            let mut max_index = 0u16;
+            let dst = stage.as_mut_ptr();
+            let start = stage.len();
+            // reserve above ensures space for precisely three u16s per tri.
+            for (i, tri) in offs.iter().enumerate() {
+                let (v0,v1,v2) = (read(tri[0]),read(tri[1]),read(tri[2]));
+                max_index = max_index.max(v0.max(v1).max(v2));
+                let values = if flip_winding { [v2.to_le(),v1.to_le(),v0.to_le()] }
+                    else { [v0.to_le(),v1.to_le(),v2.to_le()] };
+                // SAFETY: each six-byte destination is disjoint and inside
+                // reserved spare capacity; all bytes are initialized here.
+                unsafe { std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.add(start+i*6), 6); }
+            }
+            // SAFETY: all added bytes were initialized, no fallible reads remain.
+            unsafe { stage.set_len(start + offs.len()*6); }
+            out.max_index = u32::from(max_index);
+            if !SKIP_ZERO {
+                SANITY[6].fetch_add(0, Ordering::Relaxed);
+                SANITY[8].fetch_add(0, Ordering::Relaxed);
+            }
+            return Ok(out);
+        }
+    }
+    for (t, tri) in offs.iter().enumerate() {
+        let read = |off: u32| vi(off).ok_or("meshlet indices: a vertex index unreadable");
+        let (mut v0, v1, mut v2) = (read(tri[0])?, read(tri[1])?, read(tri[2])?);
+        if flip_winding {
+            std::mem::swap(&mut v0, &mut v2);
+        }
+        out.max_index = out.max_index.max(u32::from(v0.max(v1).max(v2)));
+        out.past_count += u32::from(t as u64 >= u64::from(num_packed_tris));
+        out.past_meshlets += u32::from(id_of(packed_at(t)) >= num_meshlets);
+        stage.extend_from_slice(&v0.to_le_bytes());
+        stage.extend_from_slice(&v1.to_le_bytes());
+        stage.extend_from_slice(&v2.to_le_bytes());
+    }
+    if !SKIP_ZERO || out.past_count != 0 { SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed); }
+    if !SKIP_ZERO || out.past_meshlets != 0 { SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed); }
+    if out.past_count > 0 || out.past_meshlets > 0 {
+        if MESHLET_PAST.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                ib = format_args!("{ib_va:#x}"),
+                tris,
+                past_count = out.past_count,
+                past_meshlets = out.past_meshlets,
+                num_meshlets,
+                num_packed_tris,
+                "hwrt: meshlet triangles past the buffer's own counts (decoded from the bytes the console reads)"
+            );
+        }
+    }
+    Ok(out)
+}
+
+static MESHLET_PAST: AtomicU64 = AtomicU64::new(0);
+
+#[inline(never)]
+fn decode_title_meshlet_ib_small(
+    ib_va: u64,
+    icount: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Result<MeshletIb, &'static str> {
+    let ib = ib_va & !3;
+    let tris = icount / 3;
+    debug_assert!(tris<=16);
+    if ib == 0 || tris == 0 {
+        return Err("meshlet indices: none");
+    }
+    let head=read_meshlet_stack::<8>(ib).ok_or("meshlet indices: header unreadable")?;
+    let (w0,w1)=(word_at(&head,0),word_at(&head,4));
+    let (num_meshlets, num_packed_tris) = (w0 & 0x1_FFFF, w1);
+    let packed_off = ((w0 << 4) & 0x1F_FFF0) | 12;
+    let vi_off = packed_off.wrapping_add(w1 << 2);
+    if u64::from(packed_off) + u64::from(tris) * 4 > 1 << 32 {
+        return Err("meshlet indices: more triangles than 32-bit offsets reach");
+    }
+    let packed_addr=ib+u64::from(packed_off);
+    let mut packed_stack=[0u8;64];
+    let packed=&mut packed_stack[..tris as usize*4];
+    if packed_addr==0 || !crate::host::read_into(packed_addr as *const u8,packed) {
+        return Err("meshlet indices: packed triangles unreadable");
+    }
+    let packed_at = |t: usize| word_at(packed,t*4);
+    let id_of = |packed: u32| (packed >> 21) & 0x7FF;
+
+    // The meshlet headers the triangles name: in one read up to the last
+    // named, else (a page of that range not there) each on its own.
+    let max_id = (0..tris as usize).map(|t| id_of(packed_at(t))).max().unwrap_or(0);
+    let heads = read_title(ib + 12, u64::from(max_id) * 16 + 8);
+    let base_vi_of = |id: u32| -> Option<u32> {
+        let (m0, m1) = match &heads {
+            Some(h) => (word_at(h, id as usize * 16), word_at(h, id as usize * 16 + 4)),
+            None => {
+                let addr=ib+12+u64::from(id)*16;
+                let h=read_meshlet_stack::<8>(addr)?;
+                (word_at(&h,0),word_at(&h,4))
+            }
+        };
+        Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
+    };
+    // The three vertex-index offsets of each triangle.
+    let mut stack_offs=[[0u32;3];16];
+    let (mut lo, mut hi) = (u32::MAX, 0u32);
+    for t in 0..tris as usize {
+        let p = packed_at(t);
+        let base = base_vi_of(id_of(p)).ok_or("meshlet indices: a meshlet header unreadable")?;
+        let at = |loc: u32| vi_off.wrapping_add(base << 1).wrapping_add(loc << 1);
+        let tri = [at(p & 0x7F), at((p >> 7) & 0x7F), at((p >> 14) & 0x7F)];
+        for o in tri {
+            lo = lo.min(o & 0x7FFF_FFFC);
+            hi = hi.max(o & 0x7FFF_FFFC);
+        }
+        stack_offs[t]=tri;
+    }
+    let offs=&stack_offs[..tris as usize];
+    // The words they lie in: in one read while they are close (a buffer as
+    // the title makes it), else each on its own.
+    const ONE_READ: u32 = 1 << 20;
+    let words = if hi - lo < ONE_READ { read_title(ib + u64::from(lo), u64::from(hi - lo) + 4) } else { None };
+    let vi = |off: u32| -> Option<u16> {
+        let word_off = off & 0x7FFF_FFFC;
+        let w = match &words {
+            Some(ws) => word_at(ws, (word_off - lo) as usize),
+            None => {
+                let addr=ib+u64::from(word_off);
+                word_at(&read_meshlet_stack::<4>(addr)?,0)
+            },
         };
         Some(if off & 2 != 0 { (w >> 16) as u16 } else { w as u16 })
     };
@@ -572,11 +754,10 @@ fn decode_title_meshlet_ib(
         stage.extend_from_slice(&v1.to_le_bytes());
         stage.extend_from_slice(&v2.to_le_bytes());
     }
-    SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed);
-    SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed);
+    if out.past_count != 0 { SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed); }
+    if out.past_meshlets != 0 { SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed); }
     if out.past_count > 0 || out.past_meshlets > 0 {
-        static PAST: AtomicU64 = AtomicU64::new(0);
-        if PAST.fetch_add(1, Ordering::Relaxed) < 8 {
+        if MESHLET_PAST.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::warn!(
                 ib = format_args!("{ib_va:#x}"),
                 tris,
@@ -3702,6 +3883,7 @@ fn wave_size_runs<T>(
 
 // A duplicated output slot must keep its original write order. Never sort
 // such a set, even if a future allocator or aliased view produces it.
+#[cfg(test)]
 fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
     // The usual wave is already a contiguous run in a single page.
     // Strictly increasing offsets and GPU addresses prove all three
@@ -3723,6 +3905,49 @@ fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64
         if monotonic { return true; }
     } else { return true; }
     wave_sizes_unique_scattered(slots, key)
+}
+
+// The normal single-page run also proves that sorting is unnecessary.
+// For other layouts, monotonic offsets and GPU addresses prove uniqueness
+// across pages too, but do not necessarily establish the page sort order.
+fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool,bool) {
+    let Some(first)=slots.first() else {return (true,true)};
+    let (page,rb,mut off,mut at)=key(first);
+    if off%8!=0 || at%8!=0 {return (false,false);}
+    for slot in &slots[1..] {
+        let (np,nr,no,na)=key(slot);
+        if no%8!=0 || na%8!=0 {return (false,false);}
+        if na==at || (no==off && (np==page || nr==rb)) {return (false,false);}
+        if np!=page || nr!=rb || no<=off || na<=at {
+            return (wave_sizes_unique_monotonic_or_hash(slots,&key),false);
+        }
+        off=no;
+        at=na;
+    }
+    (true,true)
+}
+
+#[cold]
+#[inline(never)]
+fn wave_sizes_unique_monotonic_or_hash<T>(slots:&[T],key:&impl Fn(&T)->(usize,usize,u64,u64))->bool {
+    if slots.len()<=1 {return wave_sizes_unique_scattered(slots,key);}
+    let (_,_,mut off,mut at)=key(&slots[0]);
+    let (_,_,second_off,second_at)=key(&slots[1]);
+    let off_up=second_off>off;
+    let at_up=second_at>at;
+    // Strict monotonicity of the offset alone proves both page/offset and
+    // readback/offset uniqueness even when page identities differ.
+    for slot in &slots[1..] {
+        let (_,_,no,na)=key(slot);
+        if no%8!=0 || na%8!=0 {return false;}
+        if na==at {return false;}
+        if no==off || (no>off)!=off_up || (na>at)!=at_up {
+            return wave_sizes_unique_scattered(slots,key);
+        }
+        off=no;
+        at=na;
+    }
+    true
 }
 
 #[cold]
@@ -5529,7 +5754,6 @@ impl OneOff {
 
 struct DecodedIb {
     upload: MeshletUpload,
-    gpu_va: u64,
     icount: u32,
     /// The largest index in it ([`MeshletIb::max_index`]).
     max_index: u32,
@@ -6810,7 +7034,7 @@ impl HwRtManager {
             blas_table: Mutex::new(CachedBlasTable::default()),
             named_blas_table: Mutex::new(NamedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new_packed(freed_index_on(), meshlet_cache::BUDGET)),
-            meshlet_uploads: MeshletUploads::default(),
+            meshlet_uploads: MeshletUploads::new(device),
             validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
@@ -7090,7 +7314,8 @@ impl HwRtManager {
 
 
     fn flush_sanitize_graph(&self, list: &HostList, work: &mut Work) {
-        for graph in std::mem::take(&mut work.sanitize_graphs) {
+        // Retain the bounded batch storage without enlarging individual graphs.
+        for graph in work.sanitize_graphs.drain(..) {
             self.record_graph(list, graph);
         }
     }
@@ -8558,8 +8783,8 @@ impl HwRtManager {
         let admission = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get_packed(&key) {
-                list.keep(entry.upload.buffer());
-                return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.upload.buffer().clone()));
+                list.keep_hwrt_resource(entry.upload.buffer());
+                return Ok((entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone()));
             }
             cache.upload_admission()
         };
@@ -8568,11 +8793,10 @@ impl HwRtManager {
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         const NO_MEMORY: &str = "meshlet indices: no upload memory for them";
         let upload = meshlet_upload::upload(&self.device, &bytes, &self.meshlet_uploads, admission).map_err(|_| NO_MEMORY)?;
-        let gpu_va = upload.gpu_va();
-        let (group, charge) = upload.cache_charge();
-        let entry = DecodedIb { upload, gpu_va, icount: decoded.icount, max_index: decoded.max_index };
-        list.keep(entry.upload.buffer());
-        let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.upload.buffer().clone());
+        let (group, charge) = upload.cache_charge(bytes.len());
+        let entry = DecodedIb { upload, icount: decoded.icount, max_index: decoded.max_index };
+        list.keep_hwrt_resource(entry.upload.buffer());
+        let ret = (entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone());
         let evicted = {
             let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
             cache.note_small_upload(meshlet_upload::is_small(bytes.len()));
@@ -8728,9 +8952,11 @@ impl HwRtManager {
         if sized.is_empty() {
             return;
         }
-        let can_batch = batch_sizes && wave_sizes_unique(&sized, |(buffer, readback, off, at, _)| {
-            (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
-        });
+        let (can_batch,already_sorted)=if batch_sizes {
+            wave_sizes_order(&sized, |(buffer,readback,off,at,_)| {
+                (buffer.as_raw() as usize,readback.as_raw() as usize,*off,*at)
+            })
+        } else {(false,false)};
         if batch_sizes && !can_batch {
             // Queries were deferred, but aliases/duplicate slots forbid
             // reordering. Emit exactly the original sequence.
@@ -8747,9 +8973,11 @@ impl HwRtManager {
         let runs = if can_batch {
             // Ticket and ledger order are unchanged. Only independent
             // postbuild writes are sorted; no intervening build or copy.
-            sized.sort_unstable_by_key(|(buffer, readback, off, ..)| {
-                (buffer.as_raw() as usize, readback.as_raw() as usize, *off)
-            });
+            if !already_sorted {
+                sized.sort_unstable_by_key(|(buffer, readback, off, ..)| {
+                    (buffer.as_raw() as usize, readback.as_raw() as usize, *off)
+                });
+            }
             let runs = wave_size_runs(&sized, |(buffer, readback, off, at, _)| {
                 (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
             });
@@ -10611,6 +10839,76 @@ mod tests {
     }
 
     #[test]
+    fn wave_monotonic_order_matches_original() {
+        let mut seed=17u64;
+        for n in 0..=96u64 {
+            for mode in 0..10 {
+                let mut slots:Vec<_>=(0..n).map(|i|{
+                    seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    match mode {
+                        0|1=>(1,2,i*8,0x10000+i*8),
+                        2=>(i as usize%3,2,i*8,0x10000+i*8),
+                        3=>(1,2,i*8,0x10000+(n-i)*8),
+                        4=>((seed%4) as usize,(seed%8) as usize,i*8,0x10000+(n-i)*8),
+                        5=>(1,2,(seed%32)*8,0x10000+i*8),
+                        6=>((seed%4) as usize,(seed%8) as usize,(seed%32)*8,0x10000+(seed%64)*8),
+                        7=>(1,2,i*8,0x10000+i*8+u64::from(i==3)),
+                        8=>(i as usize%2,2,i/2*8,0x10000+i*8),
+                        _=>(i as usize%2,2,i/2*8,0x10000+i/2*8),
+                    }
+                }).collect();
+                if mode==1 {slots.reverse();}
+                let (unique,sorted)=wave_sizes_order(&slots,|v|*v);
+                assert_eq!(unique,wave_sizes_unique(&slots,|v|*v));
+                assert_eq!(unique,wave_sizes_unique_scattered(&slots,|v|*v));
+                let mut old=slots.clone();
+                if unique {old.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
+                if unique&&!sorted {slots.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
+                assert_eq!(slots,old);
+                assert_eq!(wave_size_runs(&slots,|v|*v),wave_size_runs(&old,|v|*v));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired incremental monotonic wave planning benchmark"]
+    fn wave_monotonic_plan_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [1u64,8,64,256] {
+            for mode in 0..4 {
+                let mut input:Vec<_>=(0..n).map(|i| (if mode==2 {i as usize%3} else {1},2,i*8,0x10000+i*8)).collect();
+                if mode==1 {input.reverse();}
+                if mode==3 && n>1 {input[1].3=input[0].3;}
+                let arm=|new:bool| {
+                    let mut slots=Vec::with_capacity(input.len());
+                    let start=Instant::now();
+                    let mut digest=0u64;
+                    for _ in 0..4096 {
+                        slots.clear();slots.extend_from_slice(black_box(&input));
+                        let (unique,sorted)=if new {wave_sizes_order(&slots,|v|*v)}
+                            else {(wave_sizes_unique(&slots,|v|*v),false)};
+                        if unique {
+                            if !sorted {slots.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
+                            for r in wave_size_runs(&slots,|v|*v) {
+                                digest=digest.wrapping_add(slots[r.start].3+r.len() as u64);
+                            }
+                        } else {digest=digest.wrapping_add(1);}
+                        black_box(&slots);
+                    }
+                    (start.elapsed().as_nanos(),digest)
+                };
+                let expected=arm(false).1;assert_eq!(arm(true).1,expected);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let (ns,digest)=arm(new);assert_eq!(digest,expected);
+                        println!("wave_monotonic,{n}_{mode},{block},{new},{ns},{digest}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave_size_runs_do_not_overwrite_gaps_or_cross_pages() {
         let slots = [
             (1, 2, 0, 0x1000),
@@ -10796,6 +11094,71 @@ mod tests {
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
         }
+        }
+    }
+
+    #[test]
+    fn sanitation_drain_retains_capacity_and_order() {
+        for groups in 0..=8usize {
+            let mut queue=Vec::new();
+            for i in 0..groups {queue.push(vec![i]);}
+            let capacity=queue.capacity();
+            let storage=queue.as_ptr();
+            for _ in 0..32 {
+                assert_eq!(queue.drain(..).flatten().collect::<Vec<_>>(),(0..groups).collect::<Vec<_>>());
+                assert!(queue.is_empty());
+                assert_eq!(queue.capacity(),capacity);
+                assert_eq!(queue.as_ptr(),storage);
+                for i in 0..groups {queue.push(vec![i]);}
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired sanitation outer storage benchmark"]
+    fn sanitize_outer_storage_bench() {
+        use std::{hint::black_box,time::Instant};
+        // The modeled graph retains the same task Vec and four pointer-sized
+        // fields in both arms. Only outer queue ownership differs.
+        type Graph=(usize,usize,u64,u64,Vec<SanitizeTask>);
+        for n in [1usize,2,5,7] {
+            for groups in [1usize,4,8] {
+                let tasks:Vec<_>=(0..n).map(|i| SanitizeTask::checked(
+                    i as u64*2048,i as u64*2048,65536,65536,65,20,0,0).unwrap()).collect();
+                let arm=|reuse:bool| {
+                    let mut queue:Vec<Graph>=Vec::new();
+                    let mut digest=0u64;
+                    let mut record=|g:Graph,i:u64| {
+                        for t in black_box(&g.4) {
+                            digest=digest.wrapping_add(u64::from(t.dst)+i+g.2+g.3);
+                        }
+                        black_box(admit_sanitize_graph(&g.4));
+                    };
+                    let start=Instant::now();
+                    for i in 0..16384u64 {
+                        for g in 0..groups {
+                            let mut group=vec![black_box(tasks[0])];
+                            for &t in &tasks[1..] {group.push(black_box(t));}
+                            queue.push((g,g,g as u64,g as u64,group));
+                        }
+                        if reuse {
+                            for graph in queue.drain(..) {record(graph,i);}
+                        } else {
+                            for graph in std::mem::take(&mut queue) {record(graph,i);}
+                        }
+                    }
+                    (start.elapsed().as_nanos(),digest)
+                };
+                let expected=arm(false).1;
+                assert_eq!(arm(true).1,expected);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let (ns,digest)=arm(new);
+                        assert_eq!(digest,expected);
+                        println!("sanitize_outer,{n}_{groups},{block},{new},{ns},{digest}");
+                    }
+                }
+            }
         }
     }
 
@@ -11308,6 +11671,104 @@ mod tests {
         }
         let (got, d) = meshlet_decoded(&none, 3, false);
         assert_eq!((got, d.past_meshlets), (vec![52, 51, 50], 1));
+    }
+
+    fn meshlet_dense_fixture(tris: u32, distributed: bool) -> Vec<u8> {
+        let bases: Vec<u32> = (0..32).map(|i| if distributed { i*128 } else { i*4 }).collect();
+        let mut ib=meshlet_head(32,tris,&bases);
+        for t in 0..tris {
+            let local=(t*17)&127;
+            let id=if distributed { (t*13)&31 } else { (t/16)&31 };
+            ib.extend_from_slice(&packed_tri(local,(local+1)&127,(local+2)&127,id).to_le_bytes());
+        }
+        for i in 0..(bases[31]+128) { ib.extend_from_slice(&((i*71+13) as u16).to_le_bytes()); }
+        ib
+    }
+
+    #[test]
+    fn meshlet_dense_decode_differential() {
+        for tris in [1,2,7,15,16,17,18,31,32,63,64,65,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                for flip in [false,true] {
+                    for prefix in [0,3,15,16,31] {
+                        let mut a=vec![0xEE;prefix];
+                        let mut b=a.clone();
+                        let mut c=a.clone();
+                        let addr=ib.as_ptr() as u64;
+                        let old=decode_title_meshlet_ib_impl::<false,false>(addr,tris*3,flip,&mut a);
+                        let prior=decode_title_meshlet_ib_impl::<true,false>(addr,tris*3,flip,&mut c);
+                        let new=decode_title_meshlet_ib(addr,tris*3,flip,&mut b);
+                        assert_eq!(old,new);
+                        assert_eq!(old,prior);
+                        assert_eq!(a,b);
+                        assert_eq!(a,c);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark"]
+    fn meshlet_dense_decode_paired_bench() {
+        use std::{hint::black_box,time::Instant};
+        for tris in [1u32,16,64,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                let addr=ib.as_ptr() as u64;
+                let reps=(65536/tris).clamp(16,2048);
+                let arm=|fast:bool| {
+                    let mut stage=Vec::with_capacity(tris as usize*6+16);
+                    let start=Instant::now();
+                    for i in 0..reps {
+                        stage.clear();
+                        let d=if fast { decode_title_meshlet_ib(black_box(addr),tris*3,i&1!=0,&mut stage) }
+                            else { decode_title_meshlet_ib_impl::<false,false>(black_box(addr),tris*3,i&1!=0,&mut stage) };
+                        black_box(d.unwrap());
+                        black_box(&stage);
+                    }
+                    start.elapsed().as_nanos()
+                };
+                arm(false); arm(true);
+                for block in 0..16 {
+                    for fast in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("meshlet_dense,{tris}_{distributed},{block},{fast},{}",arm(fast));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired incremental small decoder benchmark"]
+    fn meshlet_small_stack_paired_bench() {
+        use std::{hint::black_box,time::Instant};
+        for tris in [1u32,2,7,16,17,64,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                let addr=ib.as_ptr() as u64;
+                let reps=(65536/tris).clamp(16,2048);
+                let arm=|new:bool| {
+                    let mut stage=Vec::with_capacity(tris as usize*6+16);
+                    let start=Instant::now();
+                    for i in 0..reps {
+                        stage.clear();
+                        let d=if new {decode_title_meshlet_ib(black_box(addr),tris*3,i&1!=0,&mut stage)}
+                            else {decode_title_meshlet_ib_impl::<true,false>(black_box(addr),tris*3,i&1!=0,&mut stage)};
+                        black_box(d.unwrap());
+                        black_box(&stage);
+                    }
+                    start.elapsed().as_nanos()
+                };
+                arm(false);arm(true);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("meshlet_small,{tris}_{distributed},{block},{new},{}",arm(new));
+                    }
+                }
+            }
+        }
     }
 
     /// The console's rule for positions (`LoadTriangles` tests the X of each
