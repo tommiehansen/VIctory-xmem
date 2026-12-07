@@ -2879,3 +2879,65 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+#[test]
+#[ignore = "signed absolute differences for narrow unsigned SAD operands"]
+fn dr20_sad_abs_exact() {
+    let inputs: Vec<[u32;4]> = (0..256u32).map(|i| {
+        let a=0x9e37_79b9u32.wrapping_mul(i+1);
+        let b=match i%4 {0=>!a,1=>a.rotate_left(i&31),2=>a&0xff00_ff00,_=>a&0x00ff_00ff};
+        [a,b,u32::MAX.wrapping_sub(i),0]
+    }).chain([0,1,0x00ff_00ff,0xff00_ff00,u32::MAX,0x8080_8080].into_iter().flat_map(|a|
+        [0,1,0x00ff_00ff,0xff00_ff00,u32::MAX,0x7f7f_7f7f].into_iter().map(move |b|[a,b,u32::MAX,0]))).collect();
+    let mut ran=0;
+    for fast in [false,true] {
+        lower::TEST_SAD_ABS.set(fast);
+        for opcode in [0x15a,0x15b,0x15c,0x171,0x15d] {
+            let shader=build_valu_cs(&vop3(opcode,0,vgpr(1),vgpr(2),vgpr(3)));
+            run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+                let sum:u32=match opcode {
+                    0x15c => (inp[0]&65535).abs_diff(inp[1]&65535)+(inp[0]>>16).abs_diff(inp[1]>>16),
+                    0x15d => inp[0].abs_diff(inp[1]),
+                    _ => inp[0].to_le_bytes().into_iter().zip(inp[1].to_le_bytes())
+                        .map(|(a,b)|if opcode==0x171 && b==0 {0}else{u32::from(a.abs_diff(b))}).sum(),
+                };
+                let want=inp[2].wrapping_add(if opcode==0x15b {sum<<16}else{sum});
+                assert_eq!(got,want,"opcode={opcode:x} fast={fast} {inp:?}");
+                ran+=1;
+            });
+        }
+    }
+    lower::TEST_SAD_ABS.set(true);
+    assert_eq!(ran,2920);
+    println!("DR20_SAD_ABS_EXACT count={ran}");
+}
+
+#[test]
+#[ignore = "paired canonical SAD exports including chained forms"]
+fn dr20_sad_abs_export() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut chain=vop3(0x171,5,vgpr(1),vgpr(2),vgpr(3)).to_vec();
+    chain.extend(vop3(0x15a,0,vgpr(1),vgpr(4),vgpr(5)));
+    let bodies=[
+        vop3(0x15a,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x15b,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x15c,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x171,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        chain,
+        vop3(0x15d,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x14a,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+    ];
+    for (case,body) in bodies.iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_SAD_ABS.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR20_SAD_ABS_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_SAD_ABS.set(true);
+}
