@@ -575,6 +575,84 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+// Only entire ordinary per-vertex rows with an exact native mapping are
+// removed. Never infer that a declared pixel input is unused from its mask.
+fn unused_mesh_rows(
+    mesh: &crate::native::MeshIo,
+    outputs: &[container::SigElement],
+    prims: &[container::SigElement],
+    consumer: &[container::SigElement],
+) -> Vec<u32> {
+    use crate::native::Usage;
+    if outputs.iter().chain(prims).any(|e| e.half)
+        || mesh.outputs.iter().any(|e| e.fp16 || e.pack2)
+        || container::mesh_output_bytes(outputs, prims, mesh.max_vertices, mesh.max_primitives)
+            > container::MESH_OUTPUT_LIMIT
+    {
+        return Vec::new();
+    }
+    let same_semantic = |a: &container::SigElement, b: &container::SigElement| {
+        a.index == b.index && a.name.eq_ignore_ascii_case(&b.name)
+    };
+    // Do not specialize an unlinked or ambiguous arbitrary consumer.
+    for c in consumer.iter().filter(|e| e.kind == 0) {
+        let matched: Vec<_> = outputs.iter().chain(prims)
+            .filter(|o| same_semantic(o, c)).collect();
+        if matched.len() != 1 || matched[0].kind != 0 || matched[0].comp != c.comp
+            || matched[0].cols < c.cols
+        {
+            return Vec::new();
+        }
+    }
+    outputs.iter().filter_map(|o| {
+        let row = o.row?;
+        if o.kind != 0 || o.name.to_ascii_lowercase().starts_with("sv_")
+            || outputs.iter().filter(|e| e.row == Some(row)).count() != 1
+            || !mesh.outputs.iter().any(|e| e.param & 0x80 == 0
+                && u32::from(e.row) == row && e.usage == Usage::Generic)
+            || consumer.iter().any(|c| same_semantic(o, c))
+        {
+            return None;
+        }
+        // Removing a named generic row cannot change unnamed-row inference.
+        // A non-generic native export on the same row would invalidate that.
+        if mesh.outputs.iter().any(|e| e.param & 0x80 == 0
+            && u32::from(e.row) == row && e.usage != Usage::Generic)
+        {
+            return None;
+        }
+        Some(row)
+    }).collect()
+}
+
+/// Build an optional mesh variant for this actual translated pixel input
+/// signature. The original mesh remains the fallback for every rejection.
+pub fn translate_mesh_for_pixel(
+    mesh_bytes: &[u8],
+    pixel_dxil: &[u8],
+) -> Result<Option<HostShader>, ShaderError> {
+    let c = Container::parse(mesh_bytes)?;
+    let pc = Container::parse(pixel_dxil)?;
+    let Some(pixel_inputs) = pc.part(FourCC::ISG1) else { return Ok(None); };
+    let consumer = signature(pixel_inputs.data)?;
+    let Some(output) = c.part(FourCC::OSG1) else { return Ok(None); };
+    let outputs = signature(output.data)?;
+    let prims = c.part(FourCC::PSG1).map(|p| signature(p.data)).transpose()?.unwrap_or_default();
+    let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let Some(native) = crate::native_programs(part.data)?.into_iter()
+        .find(|p| p.stage == HwStage::Ms) else { return Ok(None); };
+    let crate::native::StageIo::Ms(mesh) = &native.io else { return Ok(None); };
+    let rows = unused_mesh_rows(mesh, &outputs, &prims, &consumer);
+    if rows.is_empty() { return Ok(None); }
+    let p = crate::spill::build(&native)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower::take_needs();
+    emit_program_pruned(&c, &native, &p, &st, &io, &res, &rows).map(|(shader, _)| Some(shader))
+}
+
 /// [`emit`] with the same second tries as [`translate`] (first halves of
 /// interpolations as pairs, mask operations on numbers), for tools that
 /// run the stages themselves.
@@ -898,6 +976,20 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_pruned(c, native, p, st, io, res, &[])
+}
+
+// Preserve the original container and its hash-sensitive lowering rules.
+// Only the exact named output rows proven unused by this pixel stage vary.
+fn emit_program_pruned(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    unused_rows: &[u32],
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -907,6 +999,9 @@ fn emit_program(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
+    if native.stage == HwStage::Ms {
+        outputs.retain(|e| !e.row.is_some_and(|row| unused_rows.contains(&row)));
+    }
     // DXIL reads SV_Coverage via `dx.op.coverage` (NotInSig); keep it out of
     // pixel ISG1 if a console container listed it there.
     if pixel {
@@ -2729,6 +2824,133 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res)
     }
 
+
+    fn mesh_export_pruning_fixture(prune: bool, pixel_dxil: &[u8]) -> Result<HostShader, ShaderError> {
+        // (the second corner's y comes out as 2 x its lane bit: half of it)
+        let prim = TRIANGLE;
+        let [x, y] = [4.0f32.to_bits(), 2.0f32.to_bits()];
+        let words = [
+            0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x0001_00C1,
+            0x3604_0281, // v_and_b32 v2, 1, v1
+            0x3606_0282, // v_and_b32 v3, 2, v1
+            0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+            0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+            0x1008_04FF, // v_mul_f32 v4, reach, v2
+            x,
+            0x0608_08F3, // v_add_f32 v4, -1.0, v4
+            0x100A_06FF, // v_mul_f32 v5, reach / 2, v3
+            y,
+            0x060A_0AF3, // v_add_f32 v5, -1.0, v5
+            0x7E0C_02F0, // v_mov_b32 v6, 0.5
+            0x7E0E_02F2, // v_mov_b32 v7, 1.0
+            0x7E12_02FF, // v_mov_b32 v9, prim
+            prim,
+            0x7E10_02F2, // v_mov_b32 v8, 1.0
+            0xF800_020F, 0x0808_0808, // exp param0 v8
+            0x0610_10F2, // v_add_f32 v8, 1.0, v8
+            0xF800_021F, 0x0808_0808, // exp param1 v8
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+            0x0706_0504,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![
+                    crate::native::VsOutput { usage: crate::native::Usage::Generic, row: 1, param: 0, fp16: false, pack2: false },
+                    crate::native::VsOutput { usage: crate::native::Usage::Generic, row: 2, param: 1, fp16: false, pack2: false },
+                ],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let attr = |index, row| SigElement { name: "TEXCOORD".into(), index, kind: 0,
+            comp: 9, interp: 0, row: Some(row), col: 0, cols: 4, usage: 15, half: false };
+        let outputs = vec![position, attr(0, 1), attr(1, 2)];
+        let osg1 = container::signature(&outputs, false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes)?;
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        let pc = Container::parse(pixel_dxil)?;
+        let consumer = signature(pc.part(FourCC::ISG1).unwrap().data)?;
+        let crate::native::StageIo::Ms(mesh) = &native.io else { unreachable!() };
+        let rows = unused_mesh_rows(mesh, &outputs, &[], &consumer);
+        assert_eq!(rows, vec![2]);
+        emit_program_pruned(&c, &native, &p, &st, &io, &res,
+            if prune { &rows } else { &[] }).map(|(shader, _)| shader)
+    }
+
+
+    #[test]
+    fn mesh_pixel_export_pruning_exact_signature() {
+        let pixel = super::barycentric_tests::pruning_pixel().unwrap();
+        let base = mesh_export_pruning_fixture(false, &pixel.dxil).unwrap();
+        let candidate = mesh_export_pruning_fixture(true, &pixel.dxil).unwrap();
+        let outputs = |shader: &HostShader| {
+            let c = Container::parse(&shader.dxil).unwrap();
+            signature(c.part(FourCC::OSG1).unwrap().data).unwrap()
+        };
+        let before = outputs(&base);
+        let after = outputs(&candidate);
+        assert_eq!(before.len(), 3);
+        assert_eq!(after.len(), 2);
+        assert_eq!(before[..2], after[..]);
+        assert!(candidate.dxil.len() < base.dxil.len());
+        println!("DR16_MESH_EXPORTS rows=3->2 bytes={}->{}", base.dxil.len(), candidate.dxil.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mesh_pixel_export_pruning_render_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP required");
+        let pixel = super::barycentric_tests::pruning_pixel().unwrap();
+        let mut results = Vec::new();
+        for prune in [false, true] {
+            let ms = mesh_export_pruning_fixture(prune, &pixel.dxil).unwrap();
+            let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+            let pso = host.mesh_pipeline_with(&root, &ms.dxil, &pixel.dxil).unwrap();
+            let texels = host.draw(&root, &pso, &Draw {
+                roots: vec![(0, Root::Constants(vec![0]))],
+                textures: &[], samplers: &[], vertices: &[], stride: 0,
+                size: (16, 16), mesh_groups: 1,
+            }).unwrap();
+            assert!(texels.iter().all(|t| *t == [1.0, 1.0, 1.0, 1.0]));
+            results.push(texels);
+        }
+        assert_eq!(results[0], results[1]);
+        println!("DR16_MESH_EXPORT_RENDER_EXACT pixels=256");
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
@@ -3524,6 +3746,12 @@ mod barycentric_tests {
         let io = io::raise(&p, &native)?;
         let st = structure::structure(&p)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    pub(super) fn pruning_pixel() -> Result<HostShader, ShaderError> {
+        let [e0, e1] = exp_mrt0(3);
+        pixel_with_inputs(&[0xC80E_0202, e0, e1, 0xBF81_0000],
+            PERSP_CENTER, &[element("TEXCOORD", 0, 0)])
     }
 
     #[test]

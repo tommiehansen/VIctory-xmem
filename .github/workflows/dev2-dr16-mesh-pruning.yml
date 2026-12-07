@@ -1,0 +1,19 @@
+name: DR XVI mesh pixel export pruning
+on:
+  push:
+    branches: ['dev2/dr16-mesh-pixel-export-pruning-20261207']
+jobs:
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-shader --lib mesh_pixel_export_pruning -- --nocapture --test-threads=1

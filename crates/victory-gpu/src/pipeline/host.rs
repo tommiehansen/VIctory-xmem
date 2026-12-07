@@ -828,21 +828,51 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
-            let pso = match mesh_pipeline(
-                &host.device,
-                &root,
-                code(0),
-                code(1),
-                g,
-                depth_bounds,
-                &name,
-            ) {
+            // A PSO-local specialization: the existing per-shader cache,
+            // root signature, table plan and original fallback stay intact.
+            let variant = if crate::switch::on("VICTORY_MESH_PRUNE_EXPORTS") {
+                stages.get(1).and_then(|(ps, _)| {
+                    let ms = stages[0].0;
+                    let original = &ms.translated()?.host;
+                    let candidate = victory_shader::emit::translate_mesh_for_pixel(
+                        &ms.container, &ps.translated()?.host.dxil,
+                    ).ok()??;
+                    (candidate.user_data == original.user_data
+                        && candidate.samplers == original.samplers
+                        && candidate.root_cbvs == original.root_cbvs
+                        && candidate.root_srvs == original.root_srvs
+                        && candidate.root_uavs == original.root_uavs
+                        && candidate.root_indexed_views == original.root_indexed_views
+                        && candidate.half_views == original.half_views)
+                        .then_some(candidate)
+                })
+            } else { None };
+            let make_mesh = |ms: D3D12_SHADER_BYTECODE| {
+                let name = super::library::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &[&code_bytes(&ms), &code_bytes(&code(1))],
+                    &state,
+                );
+                mesh_pipeline(&host.device, &root, ms, code(1), g, depth_bounds, &name)
+            };
+            let candidate_pso = variant.as_ref().and_then(|v| {
+                let ms = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: v.dxil.as_ptr().cast(),
+                    BytecodeLength: v.dxil.len(),
+                };
+                match make_mesh(ms) {
+                    Ok(pso) => {
+                        tracing::info!(?shaders, "mesh pixel interface export pruning active");
+                        Some(pso)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "mesh export pruning refused; original PSO");
+                        None
+                    }
+                }
+            });
+            let pso = match candidate_pso.map_or_else(|| make_mesh(code(0)), Ok) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
