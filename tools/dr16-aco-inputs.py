@@ -5,7 +5,7 @@ out = pathlib.Path("offline-export")
 inputs = pathlib.Path("dr16-inputs")
 inputs.mkdir(exist_ok=True)
 pins = {
-    "range": (47731826527, "648668a2d52d627972ce96f4b502bb0c10d43386", "dev2-a5-one-root", 27),
+    "range": (47734342325, "a0dc39efd3982ae625e49b99592793e91f663773", "dev2-a5-one-root", 27),
 }
 class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -38,19 +38,12 @@ for name, (run_id, sha, artifact, count) in pins.items():
             if time.monotonic() >= deadline:
                 raise TimeoutError(name)
             time.sleep(10)
-        # Exact shader execution passed; the enclosing job failed only the
-        # CPU elapsed gate. Compiler-only evidence does not waive that gate.
-        assert run["conclusion"] == "failure", (name, run["conclusion"])
-        jobs = get(f"actions/runs/{run_id}/jobs")["jobs"]
-        host = next(j for j in jobs if j["id"] == 146342728856)
-        assert host["conclusion"] == "failure"
-        assert all(next(s for s in host["steps"] if s["number"] == n)["conclusion"] == "success"
-                   for n in (4,5))
+        assert run["conclusion"] == "success", (name, run["conclusion"])
         items = get(f"actions/runs/{run_id}/artifacts")["artifacts"]
         item = next(i for i in items if i["name"] == artifact and not i["expired"])
         d = inputs / name
         d.mkdir(exist_ok=True)
-        assert item["id"] == 16022876443
+        assert item["id"] == 16024005837
         with zipfile.ZipFile(io.BytesIO(request(f"actions/artifacts/{item['id']}/zip"))) as archive:
             log = archive.read(next(n for n in archive.namelist() if pathlib.PurePosixPath(n).name == "abi.log")).decode()
             assert log.count("DR12_ABI_GPU_EXACT") == 27 and "DEV2_A5_SHARED_FALLBACK_EXACT" in log
