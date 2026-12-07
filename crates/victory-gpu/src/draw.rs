@@ -6645,3 +6645,154 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+#[cfg(test)]
+#[test]
+fn dr19_checkerboard_production_table_selection() {
+    use crate::ambient::{DEPTH, LIGHT, LIGHT_CB, Role, Views};
+    use victory_shader::emit::HostShader;
+    use victory_shader::HwStage;
+    let host = crate::host::host().expect("WARP host");
+    let device = &host.device;
+    let old = crate::resource::dr19_test_texture(42);
+    let target = crate::resource::dr19_test_texture(42);
+    let depth = crate::resource::dr19_test_texture(41);
+    let wrong = crate::resource::dr19_test_texture(28);
+    let live = |r| crate::resource::host_resource(r).expect("live title texture");
+    let mut image_table = [0u64; 128];
+    let mut depth_table = [0u64; 256];
+    let image_base = image_table.as_mut_ptr() as u64;
+    let depth_base = depth_table.as_mut_ptr() as u64;
+    let old_at = image_base + 4*u64::from(LIGHT.1);
+    let target_at = image_base + 4*u64::from(LIGHT_CB.1);
+    let depth_at = depth_base + 4*u64::from(DEPTH.1);
+    let null = std::ptr::null();
+    crate::descriptor::create_uav(null,old,null,null,old_at);
+    crate::descriptor::create_uav(null,target,null,null,target_at);
+    crate::descriptor::create_srv(null,depth,null,depth_at);
+    let canon = crate::records::canon();
+    let mirror = |at| {
+        let index = crate::records::slot_at(at).expect("canonical record");
+        canon.host.mirror(index,at,true).expect("mirror actual descriptor");
+        index
+    };
+    let old_slot = mirror(old_at);
+    let target_slot = mirror(target_at);
+    let depth_slot = mirror(depth_at);
+    assert_ne!(old_slot,target_slot);
+    let used = |kind, (slot,table_offset_dwords)| UsedResource {
+        kind, root:RootType::Table, table_offset_dwords, lower_bound:0,
+        stride:0, dwords:8, user_data:0, slot,
+    };
+    let make = |used:Vec<UsedResource>| crate::pipeline::Translated {
+        tables:TablePlan::new(&used,&[]),used,threads:None,stores:false,stores_by_address:false,
+        host:HostShader {
+            stage:HwStage::Cs,dxil:Vec::new(),user_data:Vec::new(),samplers:Vec::new(),
+            static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+            root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new(),
+        },
+    };
+    let t = make(vec![used(ResourceType::Uav,LIGHT),used(ResourceType::Uav,LIGHT_CB),
+        used(ResourceType::Srv,DEPTH)]);
+    let missing = make(vec![used(ResourceType::Uav,LIGHT),used(ResourceType::Srv,DEPTH)]);
+    let mut state = State::default();
+    state.set_table(true,1,image_base);
+    state.set_table(true,0,depth_base);
+    let (of,image) = state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).expect("checkerboard UAV");
+    let (seen,z) = state.checkerboard_view(&t,ResourceType::Srv,DEPTH).expect("checkerboard depth");
+    assert_eq!(image.ptr,canon.host.gpu_handle(target_slot).ptr);
+    assert_eq!(z.ptr,canon.host.gpu_handle(depth_slot).ptr);
+    assert_eq!(state.table_view(&t,ResourceType::Uav,LIGHT).unwrap().1.ptr,
+        canon.host.gpu_handle(old_slot).ptr);
+    assert!(state.checkerboard_view(&missing,ResourceType::Uav,LIGHT_CB).is_none());
+    // Bind the actual canonical heap and use the exact production-selected
+    // handles. The ordinary and checkerboard UAVs have distinct sentinels.
+    let cpu_heap:ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:3,
+        Flags:D3D12_DESCRIPTOR_HEAP_FLAG_NONE,..Default::default()
+    }).unwrap() };
+    let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let cpu = |i:u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr:unsafe{cpu_heap.GetCPUDescriptorHandleForHeapStart()}.ptr+(step*i) as usize
+    };
+    // A separate UAV of the depth resource is needed only for initialization.
+    let mut depth_uav = [0u64;4];
+    let depth_uav_at = depth_uav.as_mut_ptr() as u64;
+    crate::descriptor::create_uav(null,depth,null,null,depth_uav_at);
+    let depth_uav_slot = mirror(depth_uav_at);
+    let mut readback:Option<ID3D12Resource>=None;
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+            D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:2048,Height:1,
+                DepthOrArraySize:1,MipLevels:1,
+                SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+            },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+    }
+    let readback=readback.unwrap();
+    let list=host.new_list().unwrap();
+    let images=[live(old),live(target)];
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(canon.host.heap.clone())]);
+        for (i,(r,slot)) in images.iter().zip([old_slot,target_slot]).enumerate() {
+            device.CreateUnorderedAccessView(*r,None::<&ID3D12Resource>,None,cpu(i as u32));
+            list.list.ClearUnorderedAccessViewUint(canon.host.gpu_handle(slot),cpu(i as u32),*r,
+                &[0xdead0000+i as u32;4],&[]);
+        }
+        device.CreateUnorderedAccessView(live(depth),None::<&ID3D12Resource>,None,cpu(2));
+        list.list.ClearUnorderedAccessViewFloat(canon.host.gpu_handle(depth_uav_slot),cpu(2),live(depth),&[0.5;4],&[]);
+        list.list.ResourceBarrier(&[crate::host::transition(live(depth),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+    }
+    assert!(crate::ambient::after(&list,Role::ResolveCheckerboard,&Views{
+        image,depth:z,size:[of.Width as u32,of.Height],slices:1,depth_size:[seen.Width as u32,seen.Height]
+    }));
+    unsafe {
+        for (i,r) in images.iter().enumerate() {
+            list.list.ResourceBarrier(&[crate::host::transition(r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let dst=D3D12_TEXTURE_COPY_LOCATION{
+                pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                    Offset:1024*i as u64,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{
+                        Format:DXGI_FORMAT(42),Width:4,Height:4,Depth:1,RowPitch:256}
+                }}
+            };
+            let src=D3D12_TEXTURE_COPY_LOCATION{
+                pResource:std::mem::transmute_copy(*r),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+            };
+            list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+            list.list.ResourceBarrier(&[crate::host::transition(r,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+        list.list.ResourceBarrier(&[crate::host::transition(live(depth),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+    }
+    list.close();
+    host.execute(&[&list]);
+    let mut ptr=std::ptr::null_mut();
+    let results:[[u32;16];2]=unsafe {
+        device.GetDeviceRemovedReason().unwrap();
+        readback.Map(0,None,Some(&mut ptr)).unwrap();
+        let data=std::array::from_fn(|i|std::array::from_fn(|p|ptr.cast::<u32>().add(i*256+(p/4)*64+p%4).read_volatile()));
+        readback.Unmap(0,None);
+        data
+    };
+    assert_eq!(results[0],[0xdead0000;16]);
+    assert!(results[1].iter().all(|&x|x!=0xdead0001));
+    // Missing slot, wrong kind, wrong format must never redirect to LIGHT.
+    crate::descriptor::create_srv(null,target,null,target_at);
+    assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
+    crate::descriptor::create_uav(null,wrong,null,null,target_at);
+    mirror(target_at);
+    assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
+    state.set_table(true,1,0);
+    // The title's missing root is modeled as None, not an invalid pointer.
+    state.compute[1]=Root::None;
+    assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
+    println!("DR19_CHECKERBOARD_PRODUCTION exact 16 target texels, 16 sentinel texels and 4 rejection cases");
+    for r in [old,target,depth,wrong] {
+        crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r);
+    }
+}
