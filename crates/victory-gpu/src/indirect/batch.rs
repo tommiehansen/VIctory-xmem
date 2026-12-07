@@ -15,6 +15,7 @@ use crate::host::transition;
 
 /// The jobs of one pass.
 pub(crate) const JOBS: u32 = 256;
+const _: () = assert!(JOBS == 1 << 8);
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
@@ -237,9 +238,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    // A native run packs its records inside the reserved SLOT span.
-    packed_runs: bool,
-    /// The job of a record (source, offset, kind).
+    /// The job index (low 8 bits) and its backward offset from the reserved SLOT.
+    /// Keep the offset in CPU metadata, never read write-combined upload memory.
     known: std::collections::HashMap<(u32, u32, u32), u32>,
 }
 
@@ -299,7 +299,9 @@ impl Table {
             let index = initial + i;
             let source_at = offset + i * stride;
             self.times.push(1);
-            self.known.insert((source, source_at, kind), index);
+            // JOBS is 256; the packed offset delta is at most 31 * SLOT.
+            let delta = i * (SLOT - stride);
+            self.known.insert((source, source_at, kind), index | (delta << 8));
             // SAFETY: preflight checked the complete table extent. The list
             // cannot be submitted until recording and table publication end.
             unsafe {
@@ -310,7 +312,6 @@ impl Table {
                 to.add(3).write_volatile(0);
             }
         }
-        self.packed_runs = true;
         let end = initial + count;
         unsafe {
             table.add(1).write_volatile(end.div_ceil(64));
@@ -330,9 +331,10 @@ impl Table {
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
+        if let Some(&entry) = self.known.get(&key)
+            && self.times[(entry & 255) as usize] < TIMES
         {
+            let i = entry & 255;
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
             unsafe {
@@ -346,11 +348,8 @@ impl Table {
             {
                 self.meshes += u32::from(kind == 10);
             }
-            // A repeated singleton must read the packed record's real offset.
-            if self.packed_runs {
-                return Some(u64::from(unsafe { table.add(4 + 4*i as usize + 2).read_volatile() }));
-            }
-            return Some(place(i));
+            // The CPU-owned metadata also gives the real packed offset.
+            return Some(place(i) - u64::from(entry >> 8));
         }
         let i = self.times.len() as u32;
         if i == JOBS {
@@ -534,8 +533,15 @@ mod dr33_tests {
                     normalized[(4+index*4+2) as usize]=4096+index*SLOT;
                 }
                 assert_eq!(a,normalized,"same jobs, budget order and counters after offset normalization");
-                assert_eq!(run.place(7,64+u64::from((count-1)*stride),kind),
-                    Some(4096+u64::from(SLOT+(count-1)*stride)),"later singleton reads packed job");
+                // Repeat every packed entry and the preceding ordinary slot.
+                assert_eq!(run.place(9,0,kind),Some(4096));
+                assert_eq!(original.place(9,0,kind),Some(4096));
+                for i in 0..count {
+                    let off=64+u64::from(i*stride);
+                    assert_eq!(run.place(7,off,kind),Some(4096+u64::from(SLOT+i*stride)));
+                    assert_eq!(original.place(7,off,kind),Some(4096+u64::from((i+1)*SLOT)));
+                    assert_eq!(a[(4+(i+1)*4) as usize],b[(4+(i+1)*4) as usize]);
+                }
 
                 // Duplicate keys, partial fit and bad ranges must be rejected transactionally.
                 let before=b.clone();
