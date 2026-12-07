@@ -253,6 +253,21 @@ pub(crate) struct DedupCapture {
     sparse:bool,
 }
 
+#[cfg(any(windows,test))]
+impl DedupCapture {
+    // A competing ticket may have acquired the prior snapshot after the
+    // initial capture chose sparse reconstruction. Materialize its gaps
+    // outside the registry lock rather than cloning the entire Arc there.
+    pub(crate) fn into_full(mut self)->Self{
+        if self.sparse{
+            complete_sparse_snapshot(&mut self.bytes,self.ticket.last.as_ref()
+                .expect("sparse capture requires prior snapshot"),&self.runs);
+            self.sparse=false;
+        }
+        self
+    }
+}
+
 impl DedupTicket {
     // Read exactly once outside the registry lock; never re-read a live
     // gap while constructing changed runs or later preparing a submission.
@@ -690,6 +705,18 @@ impl Graphics {
             scratch:std::mem::take(&mut self.dedup_scratch)})
     }
 
+    // Called with the registry locked: no new ticket can acquire a
+    // reference between this check and publication. Only defer a still
+    // current, nonempty sparse capture; stale captures take the existing
+    // revision rejection path without further reconstruction.
+    #[cfg(any(windows,test))]
+    pub(crate) fn dedup_requires_full(&self,capture:&DedupCapture)->bool{
+        capture.sparse && !capture.runs.is_empty()
+            && capture.ticket.last.as_ref().is_some_and(|last|Arc::strong_count(last)>2)
+            && !self.poisoned && self.revision==capture.ticket.revision
+            && self.proof.as_ref().is_some_and(|proof|proof.epoch==capture.ticket.epoch)
+    }
+
     // Commit at the normal announcement boundary only if no intervening
     // event advanced the registry. Never replace or merge older revisions:
     // a queued historical consumer still owns its immutable payload.
@@ -1061,6 +1088,44 @@ mod tests {
                 assert_eq!(dedup_mask_runs(&masks,now.len()),expected,"fused mask pattern {pattern}");
             }
         }
+    }
+
+    #[test]
+    fn late_dedup_reader_defers_full_reconstruction(){
+        let n=DEDUP_MIN;
+        let span=s(100,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let mut live=vec![7u8;n];
+        let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(g.publish_dedup(first));
+        let old_cut=Boundary::at(g.revision());
+        let mut ticket=g.dedup_ticket(span).unwrap();
+        let mut bytes=std::mem::take(&mut ticket.scratch);
+        bytes.resize(n,0xCC);
+        live[4097]=9;
+        bytes[4096..8192].copy_from_slice(&live[4096..8192]);
+        let capture=DedupCapture{ticket,bytes,runs:vec![(4096,8192)],sparse:true};
+        assert!(!g.dedup_requires_full(&capture));
+        // A ticket arrives after capture chose the sparse route.
+        let observer=g.dedup_ticket(span).unwrap();
+        assert!(g.dedup_requires_full(&capture));
+        let capture=capture.into_full();
+        assert_eq!(capture.bytes,live);
+        assert!(!g.dedup_requires_full(&capture));
+        assert!(g.publish_dedup(capture));
+        assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
+        assert!(observer.last.as_ref().unwrap().iter().all(|&b|b==7));
+        let old=g.take_at(&proof,Some(old_cut)).unwrap();
+        assert!(old.writes[0].cpu_bytes().unwrap().iter().all(|&b|b==7));
+        let delta=g.take(&proof).unwrap();
+        assert_eq!(delta.writes.len(),1);
+        assert_eq!(delta.writes[0].offset,4096);
+        assert_eq!(delta.writes[0].cpu_bytes().unwrap(),&live[4096..8192]);
+        // A capture from the older revision must still be rejected.
+        let stale=observer.capture(|_,b|{b.fill(7);true}).unwrap();
+        assert!(!g.publish_dedup(stale));
     }
 
     #[test]
