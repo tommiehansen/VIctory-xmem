@@ -3414,6 +3414,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     #[test]
     #[ignore = "real native draw execution, clamp and timing on WARP"]
     fn dr33_multidraw_warp() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT};
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         const HLSL: &str = r#"
