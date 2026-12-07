@@ -2042,7 +2042,13 @@ fn record_twin_copy(
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
     unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
+        // The private transfer buffer starts and ends in COMMON.
+        // Buffers promote to COPY_DEST on first access; keep the write/read
+        // barrier and explicit return to COMMON for same-submit reuse.
+        #[cfg(test)]
+        if crate::draw::DR42_PSO_LEGACY.get() {
+            list.ResourceBarrier(&[transition(through, common, dest)]);
+        }
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
             list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);

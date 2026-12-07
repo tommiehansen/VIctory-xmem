@@ -1725,6 +1725,40 @@ mod tests {
                 }
                 (elapsed,count_copies()-before)
             };
+            // Exercise the same private staging buffer repeatedly in a single
+            // command list, not just between separate submissions.
+            if kind=="stencil_write" {
+                for legacy in [true,false] {
+                    initialize();
+                    crate::draw::DR42_PSO_LEGACY.set(legacy);
+                    let before=count_copies();
+                    let list=host.new_list().unwrap();
+                    for reference in [17u8,91,37] {
+                        assert!(list.twin_use(resource,false,true));
+                        crate::list::ensure_state(&list,resource,0x10);
+                        unsafe{list.list.ClearDepthStencilView(dsv_write,D3D12_CLEAR_FLAG_STENCIL,1.0,reference,None);}
+                        assert!(list.twin_use(resource,true,false));
+                    }
+                    let (read,fp)=twin_read.as_ref().unwrap();
+                    let t=twin.as_ref().unwrap();
+                    list.settle(&t.colour,0x800);
+                    copy_out(&list,&t.colour.texture,read,*fp);
+                    list.settle(&t.colour,8);
+                    list.close();
+                    host.execute(&[&list]);
+                    assert_eq!(count_copies()-before,3);
+                    let mut ptr=std::ptr::null_mut();
+                    unsafe{
+                        read.Map(0,None,Some(&mut ptr)).unwrap();
+                        for y in 0..64usize {
+                            let row=std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize+y*fp.Footprint.RowPitch as usize),64);
+                            assert!(row.iter().all(|&v|v==37));
+                        }
+                        read.Unmap(0,None);
+                    }
+                    println!("DR58_STENCIL_REUSE legacy={legacy} copies=3 exact");
+                }
+            }
             for split in [false,true] {
                 if let Some(legacy)=independent {
                     // A fresh process for each entire arm. Warm each workload
