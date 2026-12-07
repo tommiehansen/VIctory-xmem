@@ -225,9 +225,16 @@ impl Pending {
                         build()
                     }
                 } else {
-                    super::prepared::restoring(&self.key, || {
-                        HostPipeline::new(&self.shaders,self.graphics.as_deref())
-                    })
+                    // A plain native variant also uses the exact normal
+                    // driver construction path when no prepared cache is
+                    // configured. Otherwise prepared::pipeline refuses
+                    // before calling the driver, even for valid shaders.
+                    let build=||HostPipeline::new(&self.shaders,self.graphics.as_deref());
+                    if super::library::folder().is_some() {
+                        super::prepared::restoring(&self.key, &build).or_else(build)
+                    } else {
+                        build()
+                    }
                 };
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
