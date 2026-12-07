@@ -19,11 +19,11 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev critical native occlusion implementation and CI qualification; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR LII
-- [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 45%, Depth 30%, PSO 20%, #709 5%.
-- Native frozen 82bd4376 CI47905170927 8/8 per mode +16/16; 993af8a7 CI47906152019 11/11 per mode +16/16, #784 PR extraction 67c626e0. Reject 5cfc39e0 CI47906644013 11/16 timing. a1ff6597 CI47916044251 7/11,332d114a CI47916721192 8/12 (four refcount failures, new replay exact). DR LII split active lease/GPU lag ca90e335 CI47919488169 and descriptor exhaustion 2e31e02d CI47919830356 compile FAIL E0425; corrected 99f3bc63 CI47920079684 running. Fused 15/21 historical; ad0e0edb CI47920307921 new actual stencil state elimination running. Arena/callback excluded, no blanket Ready.
-- Depth 1415b34f CI47904015277 full14/16 independent13/16 FAIL, DSV lifetime and 131072 legal states exact. DR LII 80c755f2 CI47918105244 independent10/16 FAIL; full pending. No new baseline.
-- PSO 048942d5 CI47903780655 13/14 FAIL split +0.160965%, 131072 exact. DR LII aca333f7 CI47918127536 9/14 FAIL (split +2.019179%); reject, retain prior baseline.
+## Dev — DR LIV
+- [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 40%, Depth 35%, PSO 20%, #709 5%.
+- Native FROZEN 24e35158 CI47921906991 SUCCESS 14/14 per mode +16/16 strict gates, peak -84.523309% record/-68.327879% total hosted WARP; PR handoff4217a53a for #784 extraction. Retain 993af8a7 and 82bd4376. Exhausted descriptors and destination ownership exact. Fused ad0e0edb CI47920307921 16/21 FAIL; arena/callback/external replay exclusions remain.
+- Depth 1415b34f CI47904015277 full14/16 independent13/16 FAIL. 80c755f2 CI47918105244 full12/16 independent10/16 REJECT. aa8d89e2 CI47922482087 full14/16 independent12/16 FAIL, 131072 legal states exact; no-twin both and D24 flags2/D32 write split remaining.
+- PSO 048942d5 CI47903780655 13/14 FAIL; aca333f7 CI47918127536 9/14 REJECT; 4d4d5894 CI47922511831 12/14 FAIL depth_write +0.792731% nonsplit/+0.256482% split, 131072 exact. No waiver.
 - #774/#779 frozen. #709 no new actionable evidence. Scoped handoff delivered; no blanket Ready. Prior checkpoints preserve obligations and PR-owned pins.
 
 ## DR external routing
