@@ -92,6 +92,13 @@ pub(super) struct MeshletUploads {
     current: Mutex<Option<Writer>>,
     medium: Mutex<Option<Writer>>,
     seen_medium: std::sync::atomic::AtomicBool,
+    skip_zero: bool,
+}
+
+impl MeshletUploads {
+    pub(super) fn new(device: &ID3D12Device) -> Self {
+        Self { skip_zero: device.cast::<ID3D12Device8>().is_ok(), ..Self::default() }
+    }
 }
 
 // Each upload owns exactly one resource lifetime token. Packed slots
@@ -136,8 +143,25 @@ impl Drop for MeshletUpload {
 }
 
 // Keep the original large allocation path and bypass the cursor lock.
-fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::Result<MeshletUpload> {
-    let buffer = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
+    let buffer = if uploads.skip_zero && width == bytes.len() as u64 {
+        // Every visible byte is initialized before publication; padded uploads retain zeroing.
+        let mut res: Option<ID3D12Resource> = None;
+        let created = unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                &buffer_desc(width, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut res,
+            )
+        };
+        match (created, res) {
+            (Ok(()), Some(buffer)) => buffer,
+            _ => create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?,
+        }
+    } else {
+        create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?
+    };
     let gpu_va = unsafe {
         let mut ptr = std::ptr::null_mut();
         // the upload is write-only; report the exact CPU access range
@@ -164,13 +188,13 @@ pub(super) fn is_small(bytes: usize) -> bool {
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads, (small_started, medium_pressure): (bool, bool)) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
     if width >= BLOCK {
-        if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width); }
+        if !medium_pressure || width > MEDIUM_MAX { return dedicated(device, bytes, width, uploads); }
         return upload_medium(device, bytes, width, uploads);
     }
     // A cold cache keeps the first small upload dedicated. Concurrent
     // misses may each use that path; charge and lifetime remain exact.
     if !small_started {
-        return dedicated(device, bytes, width);
+        return dedicated(device, bytes, width, uploads);
     }
     let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
@@ -187,7 +211,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
         }
         Err(_) => {
             drop(current);
-            dedicated(device, bytes, width)
+            dedicated(device, bytes, width, uploads)
         }
     }
 }
@@ -199,7 +223,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
 fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     if !uploads.seen_medium.load(Ordering::Relaxed)
         && !uploads.seen_medium.swap(true, Ordering::Relaxed) {
-        return dedicated(device, bytes, width);
+        return dedicated(device, bytes, width, uploads);
     }
     let mut current = uploads.medium.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
@@ -214,7 +238,7 @@ fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &Mesh
         }
         Err(_) => {
             drop(current);
-            dedicated(device, bytes, width)
+            dedicated(device, bytes, width, uploads)
         }
     }
 }
@@ -239,7 +263,7 @@ mod tests {
     }
 
     fn arm(h: &crate::host::Host, payloads: &[Vec<u8>], packed: bool) -> (u128, usize, u64) {
-        let uploads = MeshletUploads::default();
+        let uploads = MeshletUploads::new(&h.device);
         let mut blocks = HashMap::new();
         let mut entries = Vec::with_capacity(payloads.len());
         let mut small_started = false;
@@ -303,7 +327,7 @@ mod tests {
     #[ignore = "requires WARP device; run explicitly"]
     fn hwrt_meshlet_startup_warp_exact() {
         let h = host().expect("software D3D12 host");
-        let uploads = MeshletUploads::default();
+        let uploads = MeshletUploads::new(&h.device);
         let cold_a = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, (false, false)).unwrap();
         let cold_b = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads, (false, false)).unwrap();
         assert!(cold_a.block.is_none() && cold_b.block.is_none());
@@ -385,10 +409,10 @@ mod tests {
     }
 
     impl ActualCache {
-        fn new(budget:u64)->Self {
+        fn new(device:&ID3D12Device,budget:u64)->Self {
             Self { old:RwLock::new(AddressMap::new(true)),
                 packed:RwLock::new(MeshletCache::new_packed(true,budget)),
-                uploads:MeshletUploads::default(),made:0,misses:0,charged:0,peak:0 }
+                uploads:MeshletUploads::new(device),made:0,misses:0,charged:0,peak:0 }
         }
 
         // Same lock, resource retention, Map/write and admission paths as
@@ -400,14 +424,14 @@ mod tests {
                 let admission = {
                     let cache = self.packed.read().unwrap();
                     if let Some(e)=cache.get_packed(&k) {
-                        list.keep(e.buffer());
+                        list.keep_hwrt_resource(e.buffer());
                         return (e.buffer().clone(),e.gpu_va());
                     }
                     cache.upload_admission()
                 };
                 let e=upload(&h.device,bytes,&self.uploads,admission).unwrap();
                 let (group,charge)=e.cache_charge(bytes.len());
-                list.keep(e.buffer());
+                list.keep_hwrt_resource(e.buffer());
                 let ret=(e.buffer().clone(),e.gpu_va());
                 {
                     let mut cache=self.packed.write().unwrap();
@@ -444,7 +468,7 @@ mod tests {
     fn actual_arm(h:&crate::host::Host,payloads:&[Vec<u8>],ops:&[CacheStep],warm:usize,budget:u64,packed:bool,hot:bool)
         ->(u128,u64,u64,u64) {
         let list=h.new_list().unwrap();
-        let mut cache=ActualCache::new(budget);
+        let mut cache=ActualCache::new(&h.device,budget);
         let before=MADE.load(Ordering::Relaxed);
         for i in 0..warm {
             std::hint::black_box(cache.read(h,&list,i,&payloads[i],packed));
@@ -674,7 +698,7 @@ void main(uint id:SV_DispatchThreadID){
             unsafe{std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(),ptr,vertices.len()*4);}
             list.keep(&vb);
             let va=unsafe{vb.GetGPUVirtualAddress()};
-            let uploads=MeshletUploads::default();
+            let uploads=MeshletUploads::new(&h.device);
             let mut owners=Vec::new();let mut buffers=Vec::new();let mut ibs=Vec::new();
             for (slot,indices) in [[0u16,1,2],[3u16,4,5],[6u16,7,8]].into_iter().enumerate(){
                 let mut bytes:Vec<_>=indices.into_iter().flat_map(u16::to_le_bytes).collect();
