@@ -1,0 +1,19 @@
+name: DR CI startup health
+on:
+  push:
+    branches: ['dr/ci-startup-health-20261207']
+    paths: ['.github/workflows/dr-ci-startup-health.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo CI_STARTUP_HEALTH_LINUX_OK
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo CI_STARTUP_HEALTH_WINDOWS_OK
