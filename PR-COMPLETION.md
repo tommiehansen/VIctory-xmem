@@ -1450,3 +1450,52 @@ No qualified production handoff yet: all completed DPP corrected outputs exact, 
 - A5 exact view match CI47743276253 fallback completed exact PASS 288 pairs, 17/18 nonpositive medians. Warm prepare 1/4/8 -22.22/-23.67/-20.48%; warm total -5.42/-13.87/-14.62%. All totals improved. Sole strict failure singleton unique prepare +0.6214%; host pending. New dev2/audit-a5-singleton-direct-20261207 head9cd9b58b8d2843a185a167614b07e719e2df0fe1 [CI47744704922](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47744704922) specializes singleton borrowed path: direct exact key, shared existing singleton cache lookup (same Vec key map), direct one-descriptor publication without generic slice loop/stack key array; borrowed snapshot cloned on successful miss as before, packed owned transfers existing strong ref. No layout or lifetime change, same strict 128+288 paired and descriptor equivalence gates. No handoff yet. Physical AMD not a blocker; prior strict ISA and timing failures still blockers.
 
 - CI47744523672 Linux and Windows exact/export SUCCESS: integrated 140 actual paired WARP dispatches (21 Wave32+9 native64 original errors -> zero), ten unaffected native64/split32 DXIL comparisons and all 24 Wave32 DXIL/word files identical to prior quad-intrinsic artifact. Eight physical64 compile exports succeeded; ACO running. This is portable subgroup execution, not physical AMD. All 30 reproduced errors now corrected in one pin. A5 singleton direct Linux PASS; Windows host/fallback ongoing. No promotion until strict ISA and timing qualification.
+
+
+## PRC — resumed regression elimination (2026-12-07, 09:20 UTC)
+Re-read live PR and Lead registers. Latest Dev2 integrated 30 WARP baseline errors corrected, but no qualified final ACO/A5 handoff at inspection; Dev remains owner of P1/#586/DR XIX and borrowed PSO bytecode. No other-owner edits, no upstream merges/force push.
+
+### Shadow Input Assembly
+[CI47741943410](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47741943410) SUCCESS at 1b46b184: 80 paired actual indexed draws, exact pixel/driver call oracle and all-targets normal/diagnostics.
+| Workload | Paired IA preparation elapsed change |
+|---|---:|
+| Warm | -59.0426% |
+| Mixed | -57.0194% |
+| Mutation | -2.4887% |
+| Reset state | -57.5807% |
+| Cold | -1.0420% |
+Do not infer GPU or gameplay elapsed. Multi-slot cold Vec allocation and larger state footprint remain unqualified. New independent branch prc/dr14-shadow-ia-allocation-free-20261207 code 81c62c4345b15e009ba0f52a227d76c74ae6f531, workflow pin 393d218078220004574f90abaa2738ca08611868 [CI47789443843](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47789443843) running. Removed multi-view Vec variant completely, single inline vertex view and exact index reuse; multi-slot vertex rebind is original behavior, no allocation, same lifetime/refresh and direct stamp. Real two-slot PSO with sparse slots 0 and 2, all five workload shapes per singleton/multi (160 paired samples), exact pixels and call counts, enum size oracle. Direct native UM timing not available; no hardware-only block. No public PR until expanded gates pass.
+
+### #608
+[CI47741455084](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47741455084) exact PASS, strict timing FAIL eight upload shapes; reject singleton queue candidate 980efd35.
+| Workload | Paired elapsed change |
+|---|---:|
+| Card stats 64 | -8.7167% |
+| Card stats 256 | -5.2597% |
+| Card stats 1024 | -3.5399% |
+| Upload 64/1 | +0.3448% |
+| Upload 64/16 | +2.4113% |
+| Upload 64/64 | +0.5016% |
+| Upload 256/1 | +0.8352% |
+| Upload 256/64 | +0.2506% |
+| Upload 256/256 | +0.8223% |
+| Upload 1024/1 | -5.0211% |
+| Upload 1024/256 | +0.7307% |
+| Upload 1024/1024 | +0.1385% |
+New material change prc/event-dirty-scan-no-pending-lock-20261207 code 3dbddd8416430e0f05947ecd8cf1a4aa70ef2674 on prior 992dafab (not rejected singleton). Workflow pin 37a252c1df4fe6356ca4a933422445fc153d7e87 [CI47789731021](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47789731021) running. Host::card_before runs under existing submitted mutex, one consumer; producers may only transition QUEUE to SCAN. Ordinary SCAN bypasses pending mutex in begin_drain and after_scan when no transition is required; logical pending invalidation, synchronized PROBE and QUEUE transitions retained. Test holds pending lock after SCAN publication and verifies no wait, then exact re-entry via probe; all old generation/order/concurrent/upload gates retained. Public #608 body updated with actual rejected results and next CI, verified head 1ce55c1 unchanged/Draft. No claim title regression fixed.
+
+### Pipeline Device Facts
+[CI47741609958](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47741609958) exact WARP sampler/graphics/mesh PASS, strict FAIL three shapes, 96 paired comparisons.
+| Workload | Paired full construction elapsed change |
+|---|---:|
+| Compute | -0.6136% |
+| Graphics | -0.5051% |
+| Mesh | +1.7733% |
+| Absent PS | +1.4167% |
+| Rectangles | +0.5578% |
+| Mixed | -0.1748% |
+New material candidate prc/dr18-pipeline-device-facts-stage-stack-20261207 production/test 5222a9bc95e0960537d2a313dae8979d62d75b75, workflow d586a610f7a8943715cd8eff71db3850eba05b36 [CI47789541451](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47789541451) running. Replace temporary heap stage list with fixed 2-slot array, unchanged order/admission and actual retained Stage Vec; compile-time baseline uses original heap stage list and per-PSO Options19 query, production cached device fact and stack stage list. No borrowed-bytecode production changes or competing Dev implementation. Same 6 strict gates and exact WARP; cold device startup and rectangle execution not covered. No promotion.
+
+### Root Table
+New isolated prc/dr14-root-table-empty-proof-20261207 code f32f7e9411ce167a43c29cc2cdb48169a6feeaa5, workflow 930893e78fbbe8511f573c7712bcf3682b52edc4 [CI47790115249](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47790115249) queued. Addresses prior mutation +0.1984% by clearing only table-valid mask, lazily reading epoch only after table/write bit proof, overwriting stale write mask upon first publish, retaining epoch and invalid-param guards. New unit oracle covers invalidation, stale write proof, 0/63/64 params, epoch mismatch, no epoch lookup for known miss; existing actual WARP root SRV 80 paired five-case strict gate. Does not import or duplicate Dev's root-offset Arc/entry optimization 73cf5450. Root UAV/graphics/mesh broader actual execution still outstanding. 
+Other open blockers #731/A1/Buffer Sweep/Empty Lists/A2/A3/A6/#670 unchanged; no public promotion or regression waiver. New CI status at final inspection: Shadow IA/Device Facts/#608 running, Root Table queued.
