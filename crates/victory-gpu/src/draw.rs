@@ -6694,3 +6694,119 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+#[test]
+#[ignore = "actual State indirect admission, recording, and rendering"]
+fn dr34_state_multidraw_exact() {
+    use windows::core::s;
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host = crate::host::host().expect("renderer host");
+    const HLSL:&str=r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
+[RootSignature(RS)]
+float4 vs(uint v:SV_VertexID):SV_Position {
+    return float4(v==0?-1.0:3.0,v==2?-3.0:1.0,0,1);
+}
+[RootSignature(RS)]
+float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
+"#;
+    let vs=crate::host::compile(HLSL,s!("vs"),s!("vs_5_1")).unwrap();
+    let ps=crate::host::compile(HLSL,s!("ps"),s!("ps_5_1")).unwrap();
+    let root:ID3D12RootSignature=unsafe{host.device.CreateRootSignature(0,&vs).unwrap()};
+    let mut blend=D3D12_BLEND_DESC::default();
+    blend.RenderTarget[0]=D3D12_RENDER_TARGET_BLEND_DESC{BlendEnable:true.into(),
+        SrcBlend:D3D12_BLEND_ONE,DestBlend:D3D12_BLEND_ONE,BlendOp:D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha:D3D12_BLEND_ONE,DestBlendAlpha:D3D12_BLEND_ONE,BlendOpAlpha:D3D12_BLEND_OP_ADD,
+        RenderTargetWriteMask:15,..Default::default()};
+    let mut formats=[DXGI_FORMAT(0);8];formats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+    let bytecode=|b:&[u8]|D3D12_SHADER_BYTECODE{pShaderBytecode:b.as_ptr().cast(),BytecodeLength:b.len()};
+    let pso:ID3D12PipelineState=unsafe{
+        host.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),VS:bytecode(&vs),PS:bytecode(&ps),
+            BlendState:blend,SampleMask:u32::MAX,RasterizerState:D3D12_RASTERIZER_DESC{
+                FillMode:D3D12_FILL_MODE_SOLID,CullMode:D3D12_CULL_MODE_NONE,DepthClipEnable:true.into(),..Default::default()
+            },DepthStencilState:D3D12_DEPTH_STENCIL_DESC{
+                DepthEnable:false.into(),DepthWriteMask:D3D12_DEPTH_WRITE_MASK_ZERO,DepthFunc:D3D12_COMPARISON_FUNC_ALWAYS,..Default::default()
+            },PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,NumRenderTargets:1,RTVFormats:formats,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+        }).unwrap()
+    };
+    let mut target=None;
+    unsafe {
+        host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+            D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:64,Height:16,
+            DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()},
+            D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut target).unwrap();
+    }
+    let target:ID3D12Resource=target.unwrap();
+    let heap:ID3D12DescriptorHeap=unsafe{host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+        Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV,NumDescriptors:1,..Default::default()}).unwrap()};
+    let rtv=unsafe{heap.GetCPUDescriptorHandleForHeapStart()};
+    unsafe{host.device.CreateRenderTargetView(&target,None,rtv);}
+    let (back,mapped)=host.shared_buffer(64*16*4).unwrap();
+    let mut args=vec![0u32;256];
+    for record in args.chunks_exact_mut(4){record.copy_from_slice(&[3,1,0,0]);}
+    let address=args.as_ptr() as u64;
+    let owner=address as usize;
+    crate::shadow::register(owner,address,args.len() as u64*4);
+    let made=HostPipeline{compute:false,mesh:false,pso,root,stages:Vec::new(),slots:0,inputs:Vec::new(),
+        rects:false,name:"DR34 State fixture".into(),state:String::new()};
+    crate::pipeline::with_test_graphics(made,|pipeline|{
+        let mut exact=0u64;
+        for count in [3u32,8,16,32]{
+            let mut run=|candidate:bool|{
+                let list=host.new_list().unwrap();
+                let mut state=State::default();state.set_pipeline(pipeline);state.topology=3;
+                unsafe{
+                    list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                    list.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                    list.list.RSSetViewports(&[D3D12_VIEWPORT{Width:64.0,Height:16.0,MaxDepth:1.0,..Default::default()}]);
+                    list.list.RSSetScissorRects(&[RECT{right:64,bottom:16,..Default::default()}]);
+                    list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                }
+                assert!(state.execute_indirect(&list,(0,16,1),address,None));
+                let started=std::time::Instant::now();
+                let ran=if candidate{state.execute_indirect_run(&list,0,16,address+16,count)}else{None};
+                if count<8||!candidate{assert_eq!(ran,None);}
+                else{assert_eq!(ran,Some(count),"real State activation");}
+                if ran.is_none(){
+                    for i in 0..count{assert!(state.execute_indirect(&list,(0,16,1),address+16+u64::from(i)*16,None));}
+                }
+                let record=started.elapsed().as_secs_f64()*1e6;
+                unsafe{
+                    list.list.ResourceBarrier(&[crate::host::transition(&target,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&back),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:0,
+                        Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:64,Height:16,Depth:1,RowPitch:256}}}};
+                    let src=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&target),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                    list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                    list.list.ResourceBarrier(&[crate::host::transition(&target,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                }
+                list.close();host.execute(&[&list]);
+                let total=started.elapsed().as_secs_f64()*1e6;
+                let image=unsafe{std::slice::from_raw_parts(mapped,64*16*4)};
+                for pixel in image.chunks_exact(4){assert_eq!(pixel,&[(count+1) as u8,0,0,0],"every draw accumulates");exact+=1;}
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                (record,total)
+            };
+            for _ in 0..3{run(false);run(true);}
+            let mut recording=Vec::new();let mut total=Vec::new();
+            for pair in 0..24{
+                let(a,b)=if pair%2==0{(run(false),run(true))}else{let b=run(true);(run(false),b)};
+                recording.push((b.0/a.0-1.0)*100.0);total.push((b.1/a.1-1.0)*100.0);
+                println!("DR34_STATE_PAIR count={count} pair={pair} recording={:.3},{:.3} total={:.3},{:.3}",a.0,b.0,a.1,b.1);
+            }
+            recording.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
+            let r=(recording[11]+recording[12])*0.5;let t=(total[11]+total[12])*0.5;
+            println!("DR34_STATE_GATE count={count} active={} record_pct={r:.6} total_pct={t:.6} strict={}",count>=8,if r<=0.0&&t<=0.0{"PASS"}else{"FAIL"});
+        }
+        println!("DR34_STATE_EXACT pixels={exact}");
+    });
+    crate::shadow::unregister(owner,address);
+    drop(args);
+}
