@@ -6606,3 +6606,198 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+#[cfg(test)]
+thread_local! {
+    static DR17_QUERY_VA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DR17_VA_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn dr17_root_offset_actual_binding() {
+    use crate::host::transition;
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    use windows::core::s;
+    use std::{hint::black_box,time::Instant};
+    let host = crate::host::host().expect("WARP host");
+    let device = &host.device;
+    let source = r#"
+#define RS "RootConstants(num32BitConstants=2,b0),DescriptorTable(SRV(t0)),DescriptorTable(UAV(u0))"
+cbuffer C : register(b0) { uint src_bias; uint dst_bias; }
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
+"#;
+    let (root,pso,queue,fence,event) = unsafe {
+        let mut code: Option<ID3DBlob> = None;
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("root-offset"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root: ID3D12RootSignature=device.CreateRootSignature(0,bytes).unwrap();
+        let pso: ID3D12PipelineState=device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE {pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        let queue: ID3D12CommandQueue=device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()
+        }).unwrap();
+        let fence:ID3D12Fence=device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        let event=CreateEventW(None,false,false,None).unwrap();
+        (root,pso,queue,fence,event)
+    };
+    let title_heap=crate::descriptor::canon_heap(16).expect("title descriptor heap");
+    let heap=title_heap.host().expect("host descriptor heap");
+    let make = |placed:bool| {
+        if !placed { return (host.uav_buffer(65536).unwrap(),None); }
+        let props=D3D12_HEAP_PROPERTIES {Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()};
+        let mut h:Option<ID3D12Heap>=None;
+        let mut b:Option<ID3D12Resource>=None;
+        unsafe {
+            device.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes:65536,Properties:props,
+                Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,..Default::default()},&mut h).unwrap();
+            let h=h.unwrap();
+            device.CreatePlacedResource(&h,0,&D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:65536,Height:1,DepthOrArraySize:1,
+                MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },D3D12_RESOURCE_STATE_COMMON,None,&mut b).unwrap();
+            (b.unwrap(),Some(h))
+        }
+    };
+    let mut submitted=0u64;
+    let mut oracle_cases=0;
+    for placed in [false,true] {
+        let bias=if placed { 68 } else { 0 };
+        let (src,sh)=make(placed);
+        let (dst,dh)=make(placed);
+        let sa=0x40_1100_0000u64;
+        let da=0x40_1200_0000u64;
+        let len=32768;
+        let ss=crate::shadow::dr17_register_shadow(src.clone(),sh,sa,len,bias);
+        let ds=crate::shadow::dr17_register_shadow(dst.clone(),dh,da,len,bias);
+        for at in [0,4,12,16,256,len-4] {
+            for (s,a) in [(&ss,sa),(&ds,da)] {
+                assert_eq!(s.offset(a+at),s.gpu(a+at)-unsafe{s.buffer.GetGPUVirtualAddress()});
+            }
+        }
+        let (upload,ptr)=host.upload_buffer(65536).unwrap();
+        let readback=host.read_back_buffer(65536).unwrap();
+        unsafe {
+            for i in 0..16384u32 { ptr.cast::<u32>().add(i as usize).write(i^0x98760000); }
+        }
+        let bind = |state:&mut State,list:&HostList,src:Option<u64>,dst:Option<u64>,biased:bool| {
+            let sv=src.map_or(0,|addr|{
+                set(state.roots(true),0,Root::View(addr));
+                state.host_word(true,victory_shader::emit::USER_VIEW_BIAS,0,0,None)
+            });
+            let dv=dst.map_or(0,|addr|{
+                set(state.roots(true),1,Root::View(addr));
+                state.host_word(true,victory_shader::emit::USER_VIEW_BIAS,1,0,None)
+            });
+            assert!(state.root_srv_table(list,src,1,true,biased));
+            assert!(state.root_uav(list,dst,2,true,false));
+            [if biased {sv}else{0},dv]
+        };
+        let setup=|list:&HostList,state:&mut State| {
+            state.heaps=[std::ptr::from_ref(title_heap) as usize,0];
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+            }
+        };
+        for candidate in [false,true] {
+            DR17_QUERY_VA.set(!candidate);
+            for (off,biased,missing_src,missing_dst) in [
+                (0,true,false,false),(4,true,false,false),(12,true,false,false),
+                (256,false,false,false),(4,false,false,false),
+                (16,true,true,false),(16,true,false,true),(len-4,true,false,false)
+            ] {
+                let list=host.new_list().unwrap();
+                let mut state=State::default();
+                setup(&list,&mut state);
+                unsafe {
+                    list.list.CopyBufferRegion(&src,0,&upload,0,65536);
+                    list.list.CopyBufferRegion(&dst,0,&upload,0,65536);
+                    list.list.ResourceBarrier(&[
+                        transition(&src,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        transition(&dst,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    ]);
+                }
+                let constants=bind(&mut state,&list,(!missing_src).then_some(sa+off),
+                    (!missing_dst).then_some(da+off),biased);
+                unsafe {
+                    list.list.SetComputeRoot32BitConstants(0,2,constants.as_ptr().cast(),0);
+                    list.list.Dispatch(1,1,1);
+                    list.list.ResourceBarrier(&[
+                        transition(&dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)
+                    ]);
+                    list.list.CopyBufferRegion(&readback,0,&dst,0,65536);
+                    list.list.Close().unwrap();
+                    let cmd:ID3D12CommandList=list.list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cmd)]);
+                    submitted+=1;
+                    queue.Signal(&fence,submitted).unwrap();
+                    fence.SetEventOnCompletion(submitted,event).unwrap();
+                    WaitForSingleObject(event,INFINITE);
+                    let mut data=std::ptr::null_mut();
+                    readback.Map(0,None,Some(&mut data)).unwrap();
+                    let changed=((bias+off)/4) as u32;
+                    let valid=!missing_src && (biased || (bias+off)%16==0);
+                    let expected=if valid {changed^0x98760000} else {0};
+                    for i in 0..16384u32 {
+                        let want=if i==changed&&!missing_dst {expected^0x12345678} else {i^0x98760000};
+                        assert_eq!(data.cast::<u32>().add(i as usize).read(),want,
+                            "placed={placed} candidate={candidate} offset={off} biased={biased} word={i}");
+                    }
+                    readback.Unmap(0,None);
+                }
+                oracle_cases+=1;
+            }
+        }
+        let run=|candidate:bool,case:&str| {
+            DR17_QUERY_VA.set(!candidate);
+            DR17_VA_QUERIES.set(0);
+            let list=host.new_list().unwrap();
+            let mut state=State::default();
+            setup(&list,&mut state);
+            let began=Instant::now();
+            for n in 0..256u64 {
+                let off=match case {"cold"=>n*16,"mixed"=>(n/16)*16,_=>0};
+                black_box(bind(&mut state,&list,Some(sa+off),Some(da+off),true));
+            }
+            let ns=began.elapsed().as_nanos();
+            let queries=DR17_VA_QUERIES.get();
+            let expected=512+match case {"cold"=>512,"mixed"=>32,_=>2};
+            assert_eq!(queries,if candidate {0}else{expected});
+            unsafe {list.list.Close().unwrap();}
+            (ns,queries)
+        };
+        for case in ["warm","cold","mixed"] {
+            for candidate in [false,true] {run(candidate,case);}
+            for block in 0..8 {
+                for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let (ns,queries)=run(candidate,case);
+                    println!("DR17_ROOT placed={placed} case={case} block={block} candidate={candidate} ns={ns} queries={queries}");
+                }
+            }
+        }
+        crate::shadow::unregister(src.as_raw() as usize,sa);
+        crate::shadow::unregister(dst.as_raw() as usize,da);
+    }
+    DR17_QUERY_VA.set(false);
+    unsafe {
+        windows::Win32::Foundation::CloseHandle(event).unwrap();
+        assert!(device.GetDeviceRemovedReason().is_ok());
+    }
+    assert_eq!(oracle_cases,32);
+    println!("DR17_ROOT_EXACT cases={oracle_cases}");
+}
