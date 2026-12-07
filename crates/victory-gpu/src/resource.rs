@@ -430,7 +430,7 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 #[cfg(windows)]
 pub(crate) fn depth_owners(this:This)->Option<(std::sync::Arc<HostTexture>,Option<std::sync::Arc<Twin>>)> {
     if this.is_null() {return None;}
-    hosted_for::<true>(this,true,None)
+    hosted(this,true)
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -1639,27 +1639,17 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
-    hosted_for::<false>(this, make, None)
+    hosted_for(this, make, None)
 }
 
 #[cfg(windows)]
-fn hosted_for<const DEPTH_DRAW:bool>(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>) -> Option<Made> {
+fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    // Depth settlement never requests a mip fit. The common already-made
-    // case returns under the original lock, with the original use stamp.
-    if DEPTH_DRAW && made.is_some() {
-        debug_assert!(fit.is_none());
-        let now=crate::host::moment();
-        if r.host.used.load(Relaxed)!=now {
-            r.host.used.store(now,Relaxed);
-        }
-        return made.clone();
-    }
     if let Some((first, new)) = fit {
         new.set(made.is_none());
         if !fills(&r.desc) {
@@ -3212,7 +3202,7 @@ pub(crate) fn in_existing_heap(
         _ => return None,
     };
     let new = std::cell::Cell::new(false);
-    hosted_for::<false>(this, true, Some((first, &new))).map(|v| (v.0, new.get()))
+    hosted_for(this, true, Some((first, &new))).map(|v| (v.0, new.get()))
 }
 
 /// A title texture's host copy if it is made; not made here.
