@@ -3553,12 +3553,18 @@ fn wave_size_runs<T>(
 // A duplicated output slot must keep its original write order. Never sort
 // such a set, even if a future allocator or aliased view produces it.
 fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
+    wave_sizes_order(slots,key).0
+}
+
+// Report whether the uniqueness proof also establishes the exact sort order.
+#[inline]
+fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool,bool) {
     // The usual wave is already a contiguous run in a single page.
     // Strictly increasing offsets and GPU addresses prove all three
     // uniqueness conditions without allocating any hash table.
     if let Some(first) = slots.first() {
         let (page, rb, mut off, mut at) = key(first);
-        if off % 8 != 0 || at % 8 != 0 { return false; }
+        if off % 8 != 0 || at % 8 != 0 { return (false,false); }
         let mut monotonic = true;
         for slot in &slots[1..] {
             let (next_page, next_rb, next_off, next_at) = key(slot);
@@ -3570,9 +3576,9 @@ fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64
             off = next_off;
             at = next_at;
         }
-        if monotonic { return true; }
-    } else { return true; }
-    wave_sizes_unique_scattered(slots, key)
+        if monotonic { return (true,true); }
+    } else { return (true,true); }
+    (wave_sizes_unique_scattered(slots, key),false)
 }
 
 #[cold]
@@ -8466,9 +8472,11 @@ impl HwRtManager {
         if sized.is_empty() {
             return;
         }
-        let can_batch = batch_sizes && wave_sizes_unique(&sized, |(buffer, readback, off, at, _)| {
-            (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
-        });
+        let (can_batch,already_sorted)=if batch_sizes {
+            wave_sizes_order(&sized,|(buffer,readback,off,at,_)| {
+                (buffer.as_raw() as usize,readback.as_raw() as usize,*off,*at)
+            })
+        } else {(false,false)};
         if batch_sizes && !can_batch {
             // Queries were deferred, but aliases/duplicate slots forbid
             // reordering. Emit exactly the original sequence.
@@ -8485,9 +8493,11 @@ impl HwRtManager {
         let runs = if can_batch {
             // Ticket and ledger order are unchanged. Only independent
             // postbuild writes are sorted; no intervening build or copy.
-            sized.sort_unstable_by_key(|(buffer, readback, off, ..)| {
-                (buffer.as_raw() as usize, readback.as_raw() as usize, *off)
-            });
+            if !already_sorted {
+                sized.sort_unstable_by_key(|(buffer, readback, off, ..)| {
+                    (buffer.as_raw() as usize, readback.as_raw() as usize, *off)
+                });
+            }
             let runs = wave_size_runs(&sized, |(buffer, readback, off, at, _)| {
                 (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
             });
@@ -10334,6 +10344,63 @@ mod tests {
                         assert!(if new {wave_sizes_unique(slots,|v|*v)} else {wave_sizes_unique_scattered(slots,|v|*v)});
                     }
                     println!("wave_unique,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave_order_proof_matches_original_sort_and_runs() {
+        for n in [0u64,1,8,64,256] {
+            for mode in 0..5 {
+                let mut slots:Vec<_>=(0..n).map(|i| (if mode==2 {i as usize%3} else {1},2,
+                    if mode==4 {i/2*8} else {i*8},0x10000+i*8)).collect();
+                if mode==1 {slots.reverse();}
+                if mode==3 && n>1 {slots[1].3=slots[0].3;}
+                let (unique,sorted)=wave_sizes_order(&slots,|v|*v);
+                assert_eq!(unique,wave_sizes_unique_scattered(&slots,|v|*v));
+                let mut old=slots.clone();
+                if unique {old.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
+                if unique&&!sorted {slots.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
+                assert_eq!(slots,old);
+                assert_eq!(wave_size_runs(&slots,|v|*v),wave_size_runs(&old,|v|*v));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired incremental size planning benchmark"]
+    fn wave_sorted_plan_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [1u64,8,64,256] {
+            for mode in 0..4 {
+                let mut input:Vec<_>=(0..n).map(|i| (if mode==2 {i as usize%3} else {1},2,i*8,0x10000+i*8)).collect();
+                if mode==1 {input.reverse();}
+                if mode==3 && n>1 {input[1].3=input[0].3;}
+                let arm=|new:bool| {
+                    let mut slots=Vec::with_capacity(input.len());
+                    let start=Instant::now();
+                    let mut digest=0u64;
+                    for _ in 0..4096 {
+                        slots.clear();slots.extend_from_slice(black_box(&input));
+                        let (unique,sorted)=if new {wave_sizes_order(&slots,|v|*v)}
+                            else {(wave_sizes_unique(&slots,|v|*v),false)};
+                        if unique {
+                            if !sorted {slots.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
+                            for r in wave_size_runs(&slots,|v|*v) {
+                                digest=digest.wrapping_add(slots[r.start].3+r.len() as u64);
+                            }
+                        } else {digest=digest.wrapping_add(1);}
+                        black_box(&slots);
+                    }
+                    (start.elapsed().as_nanos(),digest)
+                };
+                let expected=arm(false).1;assert_eq!(arm(true).1,expected);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let (ns,digest)=arm(new);assert_eq!(digest,expected);
+                        println!("wave_sorted,{n}_{mode},{block},{new},{ns},{digest}");
+                    }
                 }
             }
         }
