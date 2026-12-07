@@ -2364,6 +2364,17 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn dr19_translated_quad_coverage_exact() {
+        dr19_translated_coverage_form(false);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dr19_translated_quad_coverage_exact_output() {
+        dr19_translated_coverage_form(true);
+    }
+
+    #[cfg(windows)]
+    fn dr19_translated_coverage_form(multisample:bool) {
         use super::host::{Draw, Host, Root};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
@@ -2390,14 +2401,16 @@ mod tests {
             let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
             let io=io::raise(&p,&native).unwrap();
             let run=||emit(&c,&native,&p,&st,&io,&res);
-            if masked {with_quad_coverage(run)} else {run()}
+            if !masked {run()} else if multisample {with_multisample_quad_coverage(run)}
+            else {with_quad_coverage(run)}
         };
         let plain=translate(false).unwrap();
         let masked=translate(true).unwrap();
         assert_eq!(plain.dxil,translate(false).unwrap().dxil);
         assert_ne!(plain.dxil,masked.dxil);
         assert!(!plain.user_data.iter().any(|u|u.root==RootType::Other(USER_PIXEL_MASK)));
-        let index=masked.user_data.iter().find(|u|u.root==RootType::Other(USER_PIXEL_MASK)).unwrap().index;
+        let kind=if multisample {USER_PIXEL_SAMPLES} else {USER_PIXEL_MASK};
+        let index=|dword| masked.user_data.iter().find(|u|u.root==RootType::Other(kind) && u.dword==dword).unwrap().index;
         let ms=triangle_mesh(TRIANGLE).unwrap();
         let host=Host::new(true).expect("actual WARP device");
         let root=host.root_signature_for(&[
@@ -2406,7 +2419,13 @@ mod tests {
         let pso=host.mesh_pipeline_with(&root,&ms.dxil,&masked.dxil).expect("masked mesh PSO");
         for bits in 0..16u32 {
             let mut data=vec![0;masked.user_data_dwords() as usize];
-            data[index as usize]=bits;
+            if multisample {
+                let raw=(0..4).fold(0u64,|m,i|m|((0xfffe|u64::from((bits>>i)&1))<<(i*16)));
+                data[index(0) as usize]=raw as u32;
+                data[index(1) as usize]=(raw>>32) as u32;
+            } else {
+                data[index(0) as usize]=bits;
+            }
             let texels=host.draw(&root,&pso,&Draw {
                 roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(data))],
                 textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1,
@@ -2416,7 +2435,7 @@ mod tests {
                 let lane=(i%2)+2*((i/16)%2);
                 assert_eq!(pixel[0]!=0.0,bits&(1<<lane)!=0,"mask={bits:#x} pixel={i}");
             }
-            println!("DR19_TRANSLATED_MASK bits={bits:#x} pixels={}",texels.len());
+            println!("DR19_TRANSLATED_MASK bits={bits:#x} pixels={} output_coverage={multisample}",texels.len());
         }
     }
 
