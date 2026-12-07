@@ -88,3 +88,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DEV2-CHECKPOINT-DR38-563d94ff.md](../archive/2026-12-07/DEV2-CHECKPOINT-DR38-563d94ff.md) — DR38 checkpoint byte-identical.
 
 - [DR XXXIX checkpoint](2026-12-07/DEV2-CHECKPOINT-DR39-051b543c.md) — blob `051b543cea7baeda21d509572809e6c2a061a704`.
+
+- [DR XL checkpoint](2026-12-07/DEV2-CHECKPOINT-DR40-9622958b.md) — blob `9622958bf46676d5fb5c5361b13de24bc5d32add`.
