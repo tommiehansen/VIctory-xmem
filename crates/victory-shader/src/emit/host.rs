@@ -1170,6 +1170,9 @@ pub enum Stride {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static DR34_PERSISTENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DR34_QUEUE: std::cell::RefCell<Option<(usize,ID3D12CommandQueue,ID3D12Fence,u64)>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static DR34_GPU_US: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     pub(crate) static DR33_BATCH: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     // recording, ExecuteCommandLists, signal+fence wait, close-to-fence
     pub(crate) static DR33_SUBMIT_TIMES: std::cell::Cell<[f64;4]> = const { std::cell::Cell::new([0.0;4]) };
@@ -1199,12 +1202,28 @@ impl Host {
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
         unsafe {
-            let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .map_err(err)?;
+            let make_queue = || -> Result<(ID3D12CommandQueue,ID3D12Fence),String> {
+                Ok((dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()
+                }).map_err(err)?, dev.CreateFence(0,D3D12_FENCE_FLAG_NONE).map_err(err)?))
+            };
+            let persistent = DR34_PERSISTENT.get();
+            let (queue, fence, ticket) = if persistent {
+                DR34_QUEUE.with(|slot| {
+                    let mut held=slot.borrow_mut();
+                    let key=dev.as_raw() as usize;
+                    if held.as_ref().is_none_or(|v|v.0!=key){
+                        let (q,f)=make_queue()?;
+                        *held=Some((key,q,f,0));
+                    }
+                    let (_,q,f,ticket)=held.as_mut().unwrap();
+                    *ticket+=1;
+                    Ok::<_,String>((q.clone(),f.clone(),*ticket))
+                })?
+            } else {
+                let (q,f)=make_queue()?;
+                (q,f,1)
+            };
             let alloc: ID3D12CommandAllocator = dev
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .map_err(err)?;
@@ -1594,7 +1613,13 @@ impl Host {
                     }
                 }
             }
+            let stamps = if persistent {
+                let mut q:Option<ID3D12QueryHeap>=None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0},&mut q).map_err(err)?;
+                Some((q.ok_or("no query heap")?,make(D3D12_HEAP_TYPE_READBACK,&buffer(16,D3D12_RESOURCE_FLAG_NONE),D3D12_RESOURCE_STATE_COPY_DEST)?))
+            } else {None};
             let started = std::time::Instant::now();
+            if let Some((q,_))=&stamps {list.EndQuery(q,D3D12_QUERY_TYPE_TIMESTAMP,0);}
             let [x, y, z] = d.groups;
             let batch = DR33_BATCH.get();
             assert!(batch > 0);
@@ -1607,6 +1632,7 @@ impl Host {
                 }
                 list.Dispatch(x, y, z);
             }
+            if let Some((q,rb))=&stamps {list.EndQuery(q,D3D12_QUERY_TYPE_TIMESTAMP,1);list.ResolveQueryData(q,D3D12_QUERY_TYPE_TIMESTAMP,0,2,rb,0);}
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1626,7 +1652,6 @@ impl Host {
                     None => list.CopyBufferRegion(rb, 0, r, 0, u64::from(*n) * 4),
                 }
             }
-            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
             list.Close().map_err(err)?;
             let recorded = started.elapsed().as_secs_f64()*1e6;
             let command: ID3D12CommandList = list.cast().map_err(err)?;
@@ -1634,8 +1659,8 @@ impl Host {
             queue.ExecuteCommandLists(&[Some(command)]);
             let submit = submitting.elapsed().as_secs_f64()*1e6;
             let waiting = std::time::Instant::now();
-            queue.Signal(&fence, 1).map_err(err)?;
-            while fence.GetCompletedValue() < 1 {
+            queue.Signal(&fence, ticket).map_err(err)?;
+            while fence.GetCompletedValue() < ticket {
                 if let Err(e) = dev.GetDeviceRemovedReason() {
                     return Err(format!("device removed: {}", err(e)));
                 }
@@ -1643,6 +1668,14 @@ impl Host {
             }
             DR33_SUBMIT_TIMES.set([recorded, submit, waiting.elapsed().as_secs_f64()*1e6,
                 submitting.elapsed().as_secs_f64()*1e6]);
+            if let Some((_,rb))=&stamps {
+                let mut p=std::ptr::null_mut();
+                rb.Map(0,None,Some(&mut p)).map_err(err)?;
+                let begin=p.cast::<u64>().read_unaligned();let end=p.cast::<u64>().add(1).read_unaligned();
+                rb.Unmap(0,None);
+                let freq=queue.GetTimestampFrequency().map_err(err)? as f64;
+                DR34_GPU_US.set(end.saturating_sub(begin) as f64*1e6/freq);
+            }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
