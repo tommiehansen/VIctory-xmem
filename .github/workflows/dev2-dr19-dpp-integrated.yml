@@ -1,7 +1,7 @@
-name: Dev2 DR20 native64 hoisted quad
+name: Dev2 DR21 native64 quad source bit
 on:
   push:
-    branches: ['dev2/dr20-native64-hoisted-quad-20261207']
+    branches: ['dev2/dr21-native64-quad-source-bit-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -157,7 +157,7 @@ jobs:
         with:
           name: dr19-dpp-native64-dxil
           path: dr16-inputs/ballot
-      - name: Compile exact same-run exported physical Wave32 pairs
+      - name: Compile exact same-run exported physical Wave64 pairs
         run: |
           test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 8
           test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 8
