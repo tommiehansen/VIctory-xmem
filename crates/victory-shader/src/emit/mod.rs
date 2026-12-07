@@ -2664,6 +2664,16 @@ mod tests {
         reach: f32,
         prefix: &[u32],
     ) -> Result<HostShader, ShaderError> {
+        triangle_mesh_with_prefix_limits(prim, reach, prefix, 32, 32)
+    }
+
+    fn triangle_mesh_with_prefix_limits(
+        prim: u32,
+        reach: f32,
+        prefix: &[u32],
+        max_vertices: u32,
+        max_primitives: u32,
+    ) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2699,8 +2709,8 @@ mod tests {
                 outputs: vec![],
                 clip_cntl: 0,
                 threads: 32,
-                max_vertices: 32,
-                max_primitives: 32,
+                max_vertices,
+                max_primitives,
                 topology: 2,
                 lds_bytes: 0,
             }),
@@ -2745,19 +2755,19 @@ mod tests {
             (&[0xBEFC_03FF, 0x1021, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_0383, 0xBF90_0009][..], (32, 32)),
             (&[0xBEFC_0300, 0xBF90_0009][..], (32, 32)),
-            (&[0xBF82_0000, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+            (&[0xBF82_0000, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
             // SCC diamond: both paths compute the same M0, joined by SSA.
             (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
-                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
             // Different incoming packed counts must remain on the old path.
             (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
                 0xBF82_0002, 0xBEFC_03FF, 0x2003, 0xBF90_0009][..], (32, 32)),
             // Mutually exclusive requests with identical counts.
             (&[0xBE80_0380, 0xBF06_8000, 0xBF84_0004, 0xBEFC_03FF, 0x1003,
-                0xBF90_0009, 0xBF82_0003, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+                0xBF90_0009, 0xBF82_0003, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
             // Unknown group input masked to 3 bits, OR supplies nonzero
             // vertex minimum and exact primitive bits: vertex maximum 15.
-            (&[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009][..], (15, 32)),
+            (&[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009][..], (32, 32)),
             (&[][..], (32, 32)),
         ] {
             let shader = super::lower::with_mesh_optimizations(true, true, || {
@@ -3024,21 +3034,26 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("allocation-pixel.dxil"), &ps).unwrap();
         }
-        let cases: [(&str, &[u32], (u16, u16)); 2] = [
+        let cases: [(&str, &[u32], (u16, u16), (u16, u16)); 3] = [
             ("conditional", &[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
-                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009], (3, 1)),
-            ("dynamic", &[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009], (15, 32)),
+                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009], (32, 32), (32, 32)),
+            ("dynamic", &[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009], (32, 32), (32, 32)),
+            ("whole_pass", &[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x20020,
+                0xBF82_0002, 0xBEFC_03FF, 0x20020, 0xBF90_0009], (32, 64), (32, 32)),
         ];
-        for (name, prefix, expected) in cases {
+        for (name, prefix, before, expected) in cases {
+            let mut original_dxil = None;
             let mut results = Vec::new();
             for enable in [false, true] {
                 let ms = super::lower::with_mesh_optimizations(enable, false, || {
-                    triangle_mesh_with_prefix(TRIANGLE, 4.0, prefix).unwrap()
+                    triangle_mesh_with_prefix_limits(TRIANGLE, 4.0, prefix, u32::from(before.0), u32::from(before.1)).unwrap()
                 });
                 let c = Container::parse(&ms.dxil).unwrap();
                 let psv = c.part(FourCC::PSV0).unwrap().data;
                 let read = |offset| u16::from_le_bytes([psv[offset], psv[offset + 1]]);
-                assert_eq!((read(16), read(18)), if enable { expected } else { (32, 32) });
+                assert_eq!((read(16), read(18)), if enable { expected } else { before });
+                if !enable { original_dxil = Some(ms.dxil.clone()); }
+                else if before == expected { assert_eq!(original_dxil.as_ref().unwrap(), &ms.dxil); }
                 if let Some(dir) = &out {
                     std::fs::write(dir.join(format!("allocation-{name}-{}.dxil", u32::from(enable))), &ms.dxil).unwrap();
                 }
@@ -3053,7 +3068,7 @@ mod tests {
                 results.push(texels);
             }
             assert_eq!(results[0], results[1]);
-            println!("DR16_MESH_SSA_EXACT {name} counts=32,32->{},{} pixels=256", expected.0, expected.1);
+            println!("DR16_MESH_SSA_EXACT {name} counts={},{}->{},{} pixels=256", before.0, before.1, expected.0, expected.1);
         }
     }
 
