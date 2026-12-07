@@ -201,6 +201,9 @@ fn plan_counts(requests: &[Request], runs: &[Run]) -> [u64; 4] {
 }
 
 fn publish_plan_counts(requests: &[Request], runs: &[Run]) {
+    if runs.is_empty() {
+        return;
+    }
     // The usual single kept run needs no request scan or temporary counters.
     if let [run] = runs {
         if run.keep {
@@ -394,8 +397,8 @@ mod tests {
 
         let mut failures = 0;
         for n in [0usize, 1, 8, 64, 256, 1024] {
-            for shape in 0..4 {
-                if n == 0 && shape != 0 {
+            for shape in 0..6 {
+                if (n == 0 && shape != 0) || (n != 1 && shape >= 4) {
                     continue;
                 }
                 let requests: Vec<_> = (0..n).map(|i| {
@@ -404,12 +407,13 @@ mod tests {
                         0 => true,
                         1 => false,
                         2 => i % 2 == 0,
-                        _ => i / 8 % 2 == 0,
+                        3 => i / 8 % 2 == 0,
+                        _ => false,
                     };
                     if keep {
                         blas(va, true)
                     } else {
-                        match i % 3 {
+                        match (i + if shape >= 4 { shape - 3 } else { 0 }) % 3 {
                             0 => blas(va, false),
                             1 => update(va, va, false),
                             _ => tlas(va, false),
@@ -467,7 +471,9 @@ mod tests {
                 let delta = median(&mut deltas);
                 println!("lean_counts n={n} shape={shape} old={:.3}ns new={:.3}ns paired={delta:+.6}% wins={}/32",
                     median(&mut old_times), median(&mut new_times), deltas.iter().filter(|d| **d < 0.0).count());
-                failures += usize::from(delta > 0.0);
+                if delta > 0.0 {
+                    failures += 1;
+                }
             }
         }
         assert_eq!(failures, 0, "positive paired diagnostic medians");
