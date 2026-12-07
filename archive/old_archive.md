@@ -41,3 +41,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT original 26/26 timing closure](2026-12-07/HWRT-ISSUE-658-07a8604b.md) — byte-identical blob `07a8604bd65d280520c032205898444590b35ca1`; two additional blocked singleton gates still fail.
 
 - [HWRT unified committed allocation pre-qualification](2026-12-07/HWRT-ISSUE-658-81f0d248.md) — exact blob `81f0d248655f800229b6a049ebb1114e95a40f06`.
+
+- [DR XXXVII Dev checkpoint 84b46248](2026-12-07/DR-XXXVII-DEV-CHECKPOINT-84b46248.md) — byte-identical prior active checkpoint, all timing negatives and exact source/CI pins.
