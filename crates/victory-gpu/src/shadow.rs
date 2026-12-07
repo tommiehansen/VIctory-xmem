@@ -183,6 +183,7 @@ impl<T> DirtyQueue<T> {
         }
         match self.mode.load(Ordering::SeqCst) {
             // Keep the queue allocation for the common single-dirty epoch.
+            Self::QUEUE if pending.is_empty() => DirtyDrain::Queue(Vec::new()),
             Self::QUEUE if pending.len() == 1 => DirtyDrain::Single(pending.pop().unwrap().1),
             Self::QUEUE => DirtyDrain::Queue(std::mem::take(&mut *pending)),
             Self::PROBE => {
@@ -2588,6 +2589,9 @@ mod adaptive_upload_tests {
             if i == 0 { capacity = pending.capacity(); }
             assert!(capacity > 0);
             assert_eq!(pending.capacity(), capacity);
+            drop(pending);
+            assert!(matches!(q.begin_drain(), DirtyDrain::Queue(empty) if empty.is_empty()));
+            assert_eq!(q.pending.lock().unwrap().capacity(), capacity);
         }
     }
 
