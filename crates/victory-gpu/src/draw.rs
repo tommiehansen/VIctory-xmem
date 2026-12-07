@@ -4478,7 +4478,7 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let binding = crate::clock::Instant::now();
+        let binding_started = crate::clock::Instant::now();
         let eligible = !cfg!(feature = "diagnostics") && flags==0 && y==1 && z==1
             && (256..=512).contains(&x) && p.stages.len()==1
             && p.stages[0].translated().native_replication
@@ -4493,7 +4493,7 @@ impl State {
             self.bind(list,p,true) && (!self.planes_due(list) || self.bind(list,p,true))
         };
         #[cfg(feature = "diagnostics")]
-        BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        BURST_PARTS[0].fetch_add(binding_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
