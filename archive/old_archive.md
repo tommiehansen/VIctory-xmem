@@ -7,3 +7,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT-ISSUE-658.md](2026-12-07/HWRT-ISSUE-658.md) — blob `10c61c0500028c2b12e7ac18c0a3a3de72ad8eb3`
 
 - [Subsequent Dev/Lead delta snapshot](2026-12-07/PHASES-8-10-90d14993.md) — original blob `90d14993107787c466eaeed8eebde170d83be310`; includes lifetime repro and root serialization handoff. Superseded by current register.
+
+- [Dev/Lead register snapshot before second compaction](2026-12-07/PHASES-8-10-1a61611c.md) — byte-identical blob `1a61611cf7fcae75d57ea04d69359f2d5bd18e9e`, pin `d190affdfce36a3f591390c640ba115f8bb01b1a`; full intermediate regressions, handoffs and external maintenance routing retained.
