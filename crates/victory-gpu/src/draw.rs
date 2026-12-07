@@ -6708,7 +6708,7 @@ fn dr34_state_multidraw_exact() {
 #define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
 [RootSignature(RS)]
 float4 vs(uint v:SV_VertexID):SV_Position {
-    return float4(v==0?-1.0:3.0,v==2?-3.0:1.0,0,1);
+    return float4(v==1?3.0:-1.0,v==2?-3.0:1.0,0,1);
 }
 [RootSignature(RS)]
 float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
