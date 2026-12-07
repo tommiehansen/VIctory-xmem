@@ -200,15 +200,30 @@ fn plan_counts(requests: &[Request], runs: &[Run]) -> [u64; 4] {
     counts
 }
 
-/// The build requests of one tapped call, in the title's order: the runs
-/// to give the title's export, kept or between [`skipping`]'s marks.
-pub fn plan(requests: &[Request]) -> Vec<Run> {
-    let (runs, lost) = with(|l| l.plan(requests));
-    for (i, n) in plan_counts(requests, &runs).into_iter().enumerate() {
+fn publish_plan_counts(requests: &[Request], runs: &[Run]) {
+    // The usual single kept run needs no request scan or temporary counters.
+    if let [run] = runs {
+        if run.keep {
+            count(0, run.len as u64);
+            return;
+        }
+        if let [r] = requests {
+            count(if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }, 1);
+            return;
+        }
+    }
+    for (i, n) in plan_counts(requests, runs).into_iter().enumerate() {
         if n != 0 {
             count(i, n);
         }
     }
+}
+
+/// The build requests of one tapped call, in the title's order: the runs
+/// to give the title's export, kept or between [`skipping`]'s marks.
+pub fn plan(requests: &[Request]) -> Vec<Run> {
+    let (runs, lost) = with(|l| l.plan(requests));
+    publish_plan_counts(requests, &runs);
     if runs.len() > 1 {
         count(9, 1);
     }
@@ -359,6 +374,103 @@ mod tests {
         let requests: Vec<_> = (0..1024).map(|i| blas((i + 1) * 256, i % 2 == 0)).collect();
         let (runs, _) = Lean::default().plan(&requests);
         check(&requests, &runs);
+    }
+
+    fn reference_publish_counts(requests: &[Request], runs: &[Run]) {
+        let kept: usize = runs.iter().filter(|r| r.keep).map(|r| r.len).sum();
+        count(0, kept as u64);
+        for (i, r) in requests.iter().enumerate() {
+            if runs.iter().any(|run| run.keep && (run.start..run.start + run.len).contains(&i)) {
+                continue;
+            }
+            count(if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }, 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark; run alone"]
+    fn lean_diagnostic_counts_paired_bench() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut failures = 0;
+        for n in [0usize, 1, 8, 64, 256, 1024] {
+            for shape in 0..4 {
+                if n == 0 && shape != 0 {
+                    continue;
+                }
+                let requests: Vec<_> = (0..n).map(|i| {
+                    let va = (i as u64 + 1) * 256;
+                    let keep = match shape {
+                        0 => true,
+                        1 => false,
+                        2 => i % 2 == 0,
+                        _ => i / 8 % 2 == 0,
+                    };
+                    if keep {
+                        blas(va, true)
+                    } else {
+                        match i % 3 {
+                            0 => blas(va, false),
+                            1 => update(va, va, false),
+                            _ => tlas(va, false),
+                        }
+                    }
+                }).collect();
+                let (runs, lost) = Lean::default().plan(&requests);
+                assert_eq!(lost, 0);
+                let mut expected = [0u64; 4];
+                for r in &requests {
+                    expected[if r.asks { 0 } else if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }] += 1;
+                }
+                let reps = (5_000_000 / (n * runs.len() + 1)).clamp(32, 65_536);
+                let snapshot = || std::array::from_fn::<u64, 4, _>(|i| COUNTS[i].load(Ordering::Relaxed));
+                let measure = |f: fn(&[Request], &[Run])| {
+                    let f = black_box(f);
+                    let before = snapshot();
+                    let t = Instant::now();
+                    for _ in 0..reps {
+                        f(black_box(&requests), black_box(&runs));
+                    }
+                    let ns = t.elapsed().as_nanos() as f64 / reps as f64;
+                    let after = snapshot();
+                    for i in 0..4 {
+                        assert_eq!(after[i].wrapping_sub(before[i]), expected[i] * reps as u64);
+                    }
+                    ns
+                };
+                let _ = measure(reference_publish_counts);
+                let _ = measure(publish_plan_counts);
+                let mut deltas = Vec::new();
+                let mut old_times = Vec::new();
+                let mut new_times = Vec::new();
+                for block in 0..32 {
+                    let (a, b, c, d) = if block % 2 == 0 {
+                        (measure(reference_publish_counts), measure(publish_plan_counts),
+                         measure(publish_plan_counts), measure(reference_publish_counts))
+                    } else {
+                        let b = measure(publish_plan_counts);
+                        let a = measure(reference_publish_counts);
+                        let d = measure(reference_publish_counts);
+                        let c = measure(publish_plan_counts);
+                        (a, b, c, d)
+                    };
+                    let old = (a + d) * 0.5;
+                    let new = (b + c) * 0.5;
+                    old_times.push(old);
+                    new_times.push(new);
+                    deltas.push((new / old - 1.0) * 100.0);
+                }
+                let median = |v: &mut Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    (v[15] + v[16]) * 0.5
+                };
+                let delta = median(&mut deltas);
+                println!("lean_counts n={n} shape={shape} old={:.3}ns new={:.3}ns paired={delta:+.6}% wins={}/32",
+                    median(&mut old_times), median(&mut new_times), deltas.iter().filter(|d| **d < 0.0).count());
+                failures += usize::from(delta > 0.0);
+            }
+        }
+        assert_eq!(failures, 0, "positive paired diagnostic medians");
     }
 
     #[test]
