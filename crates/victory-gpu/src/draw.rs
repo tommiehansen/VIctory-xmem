@@ -2001,7 +2001,11 @@ impl State {
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
             #[cfg(test)]
-            let legacy = DR24_TWIN_LEGACY.get();
+            let legacy = match option_env!("VICTORY_DR35_COMPILE_ARM") {
+                Some("baseline") => true,
+                Some("candidate") => false,
+                _ => DR24_TWIN_LEGACY.get(),
+            };
             #[cfg(not(test))]
             let legacy = false;
             // Only a DSV with every existing plane explicitly read-only
