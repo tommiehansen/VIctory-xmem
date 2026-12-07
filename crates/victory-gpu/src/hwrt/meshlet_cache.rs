@@ -363,14 +363,22 @@ impl<T> MeshletCache<T> {
             for _ in 0..count {
                 if self.bytes <= target { break; }
                 let Some((key,serial))=queue.pop_front() else { break; };
-                let Some(entry)=self.map.get_inline(&key) else { continue; };
-                if entry.serial != serial { continue; }
-                let used=entry.used.load(Ordering::Relaxed);
-                if protect && used & REUSED != 0 && epoch.saturating_sub(used & !REUSED) <= window {
-                    queue.push_back((key,serial));
-                    continue;
+                let mut keep=false;
+                let removed=self.map.take_if(key,|entry| {
+                    if entry.serial!=serial {return false;}
+                    if protect {
+                        let used=entry.used.load(Ordering::Relaxed);
+                        keep=used & REUSED != 0 && epoch.saturating_sub(used & !REUSED)<=window;
+                    }
+                    !keep
+                });
+                if keep {queue.push_back((key,serial));}
+                if let Some(entry)=removed {
+                    self.entries-=1;
+                    Self::release_charge(&mut self.groups,&mut self.bytes,&entry);
+                    dropped.push(entry.value);
+                    self.evicted+=1;
                 }
-                if self.remove(&key,dropped) { self.evicted+=1; }
             }
         }
         debug_assert!(self.bytes<=target);
