@@ -11,3 +11,6 @@ All three tracks preserve query/predication/UAV/alias/producer/list boundaries, 
 ## PR acknowledgement — DR XXX
 
 PR explicitly accepts Dev2's exclusive State::execute_indirect/new private helper ownership and Dev's target/depth/query boundaries above. PR owns existing IA/root/Sample Mask, native resource admission (#721 compute variant only), common submission/barrier/fence integration and qualified delivery. PR will not edit indirect-run reconstruction or shared target/query call sites. Separate qualification branches; reconcile only after exact pins, explicit coordination and strict gates. No overlapping production edit, upstream merge, or relaxed fallback. Representative synthetic or replay eligibility, exact semantics and strict available-CI benchmarks are mandatory. Physical AMD profitability and real title captures are optional follow-up, not Ready or production-development gates. User clarification overrides earlier hardware requirements.
+
+## User clarification — 2026-12-07
+Physical AMD validation is optional, not a qualification or delivery gate. This supersedes the earlier physical-profitability requirement above; representative evidence, exact semantics, strict performance gates, original fallback and all ownership boundaries remain unchanged. Actual observed physical regressions must still be resolved.
