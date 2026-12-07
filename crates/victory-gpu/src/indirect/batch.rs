@@ -93,7 +93,7 @@ uint4 load_record(uint source, uint at, uint words) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
-#if SKIP_EMPTY_GROUPS || SINGLETON_GROUP
+#if SKIP_EMPTY_GROUPS || SINGLETON_GROUP || CHUNK_PREFIX
     , uint3 group : SV_GroupID
 #endif
 ) {
@@ -227,13 +227,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#if CHUNK_PREFIX && PREFIX
+    uint first = group.x * 64u;
+#else
     uint first = id.x - gi;
+#endif
     uint n = count > first ? min(64u, count - first) : 0u;
 #if CHUNK_PREFIX && PREFIX
+    // Short tails retain the original one-leader path without an added
+    // synchronization. Both the count and GroupID are group-uniform.
+    bool parallel_prefix = n >= 8u;
+    uint chunks = (n + 7u) / 8u;
+    [branch] if (parallel_prefix) {
     // Eight independent eight-job prefixes. Saturating addition is
     // associative for nonnegative costs. Every sum is bounded by BUDGET+1,
     // and a single raw cost is <= 2^26 * 31, so no uint overflow.
-    if (gi < 8u) {
+    if (gi < chunks) {
         uint total = 0u;
         uint biggest = 0u;
         uint begin = gi * 8u;
@@ -248,18 +257,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         chunk_biggest[gi] = biggest;
     }
     GroupMemoryBarrierWithGroupSync();
+    }
 #endif
     if (gi == 0 && n > 0) {
 #if PREFIX
         uint total = 0;
         uint biggest = 0;
 #if CHUNK_PREFIX
-        [unroll] for (uint j = 0u; j < 8u; ++j) {
-            chunk_before[j] = total;
-            total = min(BUDGET + 1u, total + chunk_total[j]);
-            biggest = max(biggest, chunk_biggest[j]);
-        }
-#else
+        [branch] if (parallel_prefix) {
+            for (uint j = 0u; j < chunks; ++j) {
+                chunk_before[j] = total;
+                total = min(BUDGET + 1u, total + chunk_total[j]);
+                biggest = max(biggest, chunk_biggest[j]);
+            }
+        } else {
+#endif
         for (uint j = 0; j < n; j++) {
             uint c = costs[j];
             biggest = max(biggest, c);
@@ -267,6 +279,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
 #if !DEFER_PREFIX
             fits[j] = total;
 #endif
+        }
+#if CHUNK_PREFIX
         }
 #endif
         uint before = 0;
@@ -375,7 +389,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
     if (refused) {
 #else
 #if CHUNK_PREFIX
-    if (cost > 0 && min(BUDGET + 1u, chunk_before[gi / 8u] + fits[gi]) > BUDGET - group_start) {
+    uint prefix = fits[gi];
+    [branch] if (parallel_prefix) prefix = min(BUDGET + 1u, chunk_before[gi / 8u] + prefix);
+    if (cost > 0 && prefix > BUDGET - group_start) {
 #else
     if (cost > 0 && fits[gi] > BUDGET - group_start) {
 #endif

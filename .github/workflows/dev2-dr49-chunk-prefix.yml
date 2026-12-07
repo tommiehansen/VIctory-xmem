@@ -1,7 +1,7 @@
-name: Dev2 DR49 chunk prefix qualification
+name: Dev2 DR49 adaptive chunk prefix qualification
 on:
   push:
-    branches: ['dev2/dr49-clamp-chunk-prefix-20261207']
+    branches: ['dev2/dr49-clamp-adaptive-prefix-20261207']
   workflow_dispatch:
 permissions:
   contents: read
