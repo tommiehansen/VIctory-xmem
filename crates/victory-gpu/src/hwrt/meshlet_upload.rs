@@ -140,12 +140,17 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
     let buffer = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)?;
     let gpu_va = unsafe {
         let mut ptr = std::ptr::null_mut();
-        // the upload is write-only; report the exact CPU access range
+        // Persistent CPU-accessible mapping; no CPU reads and no subsequent writes.
+        // The resource remains alive through the existing cache/list/fence ownership.
         let read = D3D12_RANGE { Begin: 0, End: 0 };
-        let written = D3D12_RANGE { Begin: 0, End: bytes.len() };
         buffer.Map(0, Some(&read), Some(&mut ptr))?;
+        if ptr.is_null() {
+            buffer.Unmap(0, Some(&read));
+            return Err(windows::core::Error::empty());
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-        buffer.Unmap(0, Some(&written));
+        // D3D12 permits leaving upload heaps mapped until final resource release.
+        // No mapped pointer escapes this function or is used after publication.
         buffer.GetGPUVirtualAddress()
     };
     Ok(MeshletUpload { buffer:Some(buffer), gpu_va, block:None })
