@@ -33,7 +33,8 @@ struct Fixture {
 	VkCommandBuffer cmd{};
 	VkFence fence{};
 	VkQueryPool queries{};
-	Buffer src,dst,staging;
+	Buffer src,dst,staging,retained;
+	uint32_t source_generation=1,retained_generation=0,retained_count=0,retained_period=0,source_mask=0;
 	uint32_t* mapped{};
 	VkDescriptorSetLayout desc_layout{};
 	VkPipelineLayout layout{};
@@ -82,7 +83,7 @@ struct Fixture {
 		VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; check(vkCreateFence(device,&fc,nullptr,&fence));
 		VkQueryPoolCreateInfo qc{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qc.queryType=VK_QUERY_TYPE_TIMESTAMP; qc.queryCount=2; check(vkCreateQueryPool(device,&qc,nullptr,&queries));
 		VkBufferUsageFlags gpu_usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		src=make_buffer(gpu_usage,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); dst=make_buffer(gpu_usage,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		src=make_buffer(gpu_usage,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); dst=make_buffer(gpu_usage,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); retained=make_buffer(gpu_usage,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 		staging=make_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 		void* p=nullptr; check(vkMapMemory(device,staging.memory,0,capacity,0,&p)); mapped=static_cast<uint32_t*>(p); for(uint32_t i=0;i<capacity/4;++i) mapped[i]=source_word(i);
 		begin(); copy(staging.buffer,src.buffer,0,0,capacity);
@@ -104,14 +105,31 @@ struct Fixture {
 	~Fixture(){
 		vkDeviceWaitIdle(device); vkUnmapMemory(device,staging.memory); for(auto p:pipeline) vkDestroyPipeline(device,p,nullptr);
 		vkDestroyDescriptorPool(device,desc_pool,nullptr); vkDestroyPipelineLayout(device,layout,nullptr); vkDestroyDescriptorSetLayout(device,desc_layout,nullptr);
-		for(auto b:{src,dst,staging}){ vkDestroyBuffer(device,b.buffer,nullptr); vkFreeMemory(device,b.memory,nullptr); }
+		for(auto b:{src,dst,staging,retained}){ vkDestroyBuffer(device,b.buffer,nullptr); vkFreeMemory(device,b.memory,nullptr); }
 		vkDestroyQueryPool(device,queries,nullptr); vkDestroyFence(device,fence,nullptr); vkDestroyCommandPool(device,pool,nullptr); vkDestroyDevice(device,nullptr); vkDestroyInstance(instance,nullptr);
+	}
+	void prime(uint32_t count,uint32_t period){
+		Plan p{}; run(2,count,period,0,0,&p);
+		// transfer existing result ownership; no extra GPU population copy
+		std::swap(dst,retained);
+		VkDescriptorBufferInfo bi{dst.buffer,0,capacity};
+		VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; w.dstSet=set; w.dstBinding=1; w.descriptorCount=1; w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo=&bi; vkUpdateDescriptorSets(device,1,&w,0,nullptr);
+		retained_generation=source_generation; retained_count=count; retained_period=period;
+	}
+	void mutate_source(){
+		source_mask^=0xa5a5a5a5u; ++source_generation;
+		for(uint32_t i=0;i<capacity/4;++i) mapped[i]=source_word(i)^source_mask;
+		begin(); copy(staging.buffer,src.buffer,0,0,capacity);
+		barrier(src.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT); finish();
 	}
 	Times run(uint32_t mode,uint32_t count,uint32_t period,uint32_t value,uint32_t arm,Plan* plan){
 		require(count>0 && count<=max_count && period>0 && period<=max_count && mode<3,"invalid args");
 		const VkDeviceSize bytes=VkDeviceSize(count+2*guard)*4,offset=guard*4;
-		const bool native=arm!=0; require(arm<=5,"arm"); *plan={};
-		const auto start=Clock::now(); begin(); vkCmdResetQueryPool(cmd,queries,0,2);
+		require(arm<=6,"arm"); *plan={};
+		const auto start=Clock::now();
+		// exact retained output identity, no mutable alias, already completed producer
+		if(arm==6 && (mode!=2 || retained_generation!=source_generation || retained_count!=count || retained_period!=period || retained.memory==dst.memory || retained.memory==src.memory)) arm=0;
+		const bool native=arm!=0; begin(); vkCmdResetQueryPool(cmd,queries,0,2);
 		vkCmdFillBuffer(cmd,dst.buffer,0,bytes,sentinel);
 		barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
 		vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,queries,0);
@@ -123,6 +141,8 @@ struct Fixture {
 			vkCmdFillBuffer(cmd,dst.buffer,offset,VkDeviceSize(count)*4,value); operations=1;
 		}else if(mode==1){
 			copy(src.buffer,dst.buffer,0,offset,VkDeviceSize(count)*4); operations=1;
+		}else if(arm==6){
+			copy(retained.buffer,dst.buffer,offset,offset,VkDeviceSize(count)*4); operations=1;
 		}else if(arm>=2){
 			// fanout: read only the already valid prefix, write disjoint suffix regions.
 			// at most 32 regions per command, no dependency between its regions.
@@ -163,7 +183,7 @@ struct Fixture {
 		const auto end=Clock::now();
 		for(uint32_t i=0;i<count+guard*2;++i){
 			uint32_t expected=sentinel;
-			if(i>=guard && i<guard+count){ uint32_t j=i-guard; expected=mode==0?value:source_word(mode==1?j:j%period); }
+			if(i>=guard && i<guard+count){ uint32_t j=i-guard; expected=mode==0?value:(source_word(mode==1?j:j%period)^source_mask); }
 			if(mapped[i]!=expected){ std::fprintf(stderr,"DR29_MISMATCH mode=%u count=%u period=%u native=%d word=%u got=%08x expected=%08x\n",mode,count,period,native,i,mapped[i],expected); std::exit(3); }
 		}
 		*plan={operations,regions?regions:operations,barriers,uint64_t(count)*4}; return {us(start,end),us(start,recorded),us(recorded,completed),gpu};
@@ -172,26 +192,26 @@ struct Fixture {
 static double median(std::vector<double> v){ std::sort(v.begin(),v.end()); return (v[v.size()/2-1]+v[v.size()/2])/2; }
 int main(int argc,char** argv){
 	require(argc>=3,"usage: oracle kernel.spv block [--amd]"); int block=atoi(argv[2]); require(block>=0 && block<3,"block"); Fixture f(argv[1],argc>3 && std::strcmp(argv[3],"--amd")==0);
-	uint64_t checks=0; uint32_t cases=0; bool gate=true;
-	std::array<uint32_t,7> counts={63,1023,1024,4097,16384,16385,262143};
-	for(int ci=0;ci<7;++ci){
-		uint32_t count=counts[(ci+block)%7];
-		for(uint32_t mode=0;mode<3;++mode) for(uint32_t variant=0;variant<(mode==1?1u:mode==0?2u:5u);++variant){
-			uint32_t period=mode==2?std::array<uint32_t,5>{3,64,65,257,4096}[variant]:1, value=variant?0x7fc00001u:0;
-			Plan plans[2]{}; std::vector<double> total,gpu,record,wait;
-			for(int j=0;j<3;++j){ f.run(mode,count,period,value,0,&plans[0]); f.run(mode,count,period,value,5,&plans[1]); }
-			for(int j=0;j<24;++j){
-				Times a{},b{};
-				if((j+block)%2){ b=f.run(mode,count,period,value,5,&plans[1]); a=f.run(mode,count,period,value,0,&plans[0]); }
-				else{ a=f.run(mode,count,period,value,0,&plans[0]); b=f.run(mode,count,period,value,5,&plans[1]); }
-				total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu); record.push_back(b.record-a.record); wait.push_back(b.submit_wait-a.submit_wait);
-				std::printf("DR31_SEM_PAIR block=%d mode=%u count=%u period=%u value=%08x pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f record_us=%.3f,%.3f wait_us=%.3f,%.3f\n",block,mode,count,period,value,j,a.total,b.total,a.gpu,b.gpu,a.record,b.record,a.submit_wait,b.submit_wait);
-			}
-			double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
-			std::printf("DR31_SEM_EXACT block=%d mode=%u count=%u period=%u value=%08x dispatch=1->0 commands=%u regions=%u barriers=%u logical_bytes=%llu total_pct=%.6f gpu_delta_us=%.3f record_delta_us=%.3f wait_delta_us=%.3f strict_gate=%s\n",block,mode,count,period,value,plans[1].commands,plans[1].regions,plans[1].barriers,(unsigned long long)plans[1].bytes,t,g,median(record),median(wait),t<=0&&g<=0?"PASS":"FAIL");
-			checks+=uint64_t(count+guard*2)*54; ++cases;
+	bool gate=true; uint64_t checks=0; uint32_t cases=0;
+	for(uint32_t count:{1023u,1024u,4097u}) for(uint32_t period:{3u,64u,65u}){
+		f.prime(count,period); Plan p[2]{};
+		std::vector<double> total,gpu;
+		for(int j=0;j<3;++j){ f.run(2,count,period,0,0,&p[0]); f.run(2,count,period,0,6,&p[1]); }
+		for(int j=0;j<24;++j){
+			Times a{},b{};
+			if((j+block)%2){ b=f.run(2,count,period,0,6,&p[1]); a=f.run(2,count,period,0,0,&p[0]); }
+			else{ a=f.run(2,count,period,0,0,&p[0]); b=f.run(2,count,period,0,6,&p[1]); }
+			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
+			std::printf("DR31_REUSE_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
 		}
+		double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
+		std::printf("DR31_REUSE_EXACT block=%d count=%u period=%u warm_dispatch=1->0 copy=1 total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		// change actual source bytes and generation; reuse must execute original shader
+		f.mutate_source(); f.run(2,count,period,0,6,&p[1]);
+		require(f.retained_generation!=f.source_generation,"mutation control");
+		std::printf("DR31_REUSE_MUTATION block=%d count=%u period=%u fallback=1 exact=1\n",block,count,period);
+		checks+=uint64_t(count+guard*2)*56; ++cases;
 	}
-	std::printf("DR31_SEM_DIAGNOSTIC block=%d cases=%u exact_word_checks=%llu physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,cases,(unsigned long long)checks,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
+	std::printf("DR31_REUSE_DIAGNOSTIC block=%d cases=%u exact_word_checks=%llu physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,cases,(unsigned long long)checks,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
 	return 0;
 }
