@@ -433,6 +433,81 @@ fn dr32_native_fill_recording_exact() {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn dr32_native_fill_recording_timing() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let source=r#"
+#define RS "UAV(u0), RootConstants(num32BitConstants=1,b0)"
+RWByteAddressBuffer dst : register(u0);
+cbuffer Params : register(b0) { uint value; }
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, value); }
+"#;
+    let (root,pso)=unsafe {
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("dr32-fill"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    for len in [65536u64,65792,262144,262400,1048576,4194304,8388608] {
+        let words=(len/4) as usize;
+        let (dst,b)=host.shared_buffer(len+256).unwrap();
+        
+        for value in [0u32,0x7fc00001] {
+            let run=|native:bool| {
+                unsafe {std::slice::from_raw_parts_mut(b.cast::<u32>(),words+64).fill(0x5a5a5a5a);}
+                let begin=std::time::Instant::now();
+                let list=host.new_list().expect("recording");
+                if native {
+                    let descriptors=native_fill_descriptors(host,&dst,128,len).expect("UAV range");
+                    record_native_fill(host,&list,&dst,descriptors,value);
+                } else {
+                    list.keep(&root);list.keep(&pso);list.keep(&dst);
+                    
+                    unsafe {
+                        wait_for_all(host,&list.list);
+                        list.list.SetComputeRootSignature(&root);
+                        list.list.SetPipelineState(&pso);
+                        list.list.SetComputeRootUnorderedAccessView(0,dst.GetGPUVirtualAddress()+128);
+                        list.list.SetComputeRoot32BitConstant(1,value,0);
+                        list.list.Dispatch((len/256) as u32,1,1);
+                        wait_for_all(host,&list.list);
+                    }
+                }
+                list.close();
+                let record_ns=begin.elapsed().as_nanos();
+                host.execute(&[&list]);
+                let total_ns=begin.elapsed().as_nanos();
+                unsafe {
+                    let out=std::slice::from_raw_parts(b.cast::<u32>(),words+64);
+                    assert!(out[32..32+words].iter().all(|&v|v==value));
+                    assert!(out[..32].iter().chain(&out[32+words..]).all(|&v|v==0x5a5a5a5a));
+                    assert!(host.device.GetDeviceRemovedReason().is_ok());
+                }
+                (record_ns,total_ns)
+            };
+            for _ in 0..3 {run(false);run(true);}
+            for pair in 0..16 {
+                let (base,candidate)=if pair%2==0{(run(false),run(true))}
+                    else{let c=run(true);(run(false),c)};
+                println!("DR32_TRANSFER_PAIR mode=fill bytes={len} value={value} pair={pair} baseline_record_ns={} candidate_record_ns={} baseline_total_ns={} candidate_total_ns={}",base.0,candidate.0,base.1,candidate.1);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// What copies with two sides cost to make: buffers of 64 KiB on the card
