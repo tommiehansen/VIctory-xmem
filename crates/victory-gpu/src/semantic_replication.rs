@@ -167,18 +167,23 @@ pub(crate) fn matches(programs: &[victory_shader::NativeProgram]) -> bool {
 }
 
 #[cfg(test)]
-#[test]
-fn dr34_replication_identity() {
+pub(crate) fn fixture_native() -> victory_shader::NativeProgram {
 	use victory_shader::{NativeProgram,HwStage,RootParam,RootType,UsedResource,ResourceType};
 	use victory_shader::native::{StageIo,ComputeIo};
 	let root = |slot,user_data| RootParam {root:RootType::Descriptor,table_offset_dwords:0,
 		sgprs:2,base_register:0,user_data,slot};
 	let used = |kind,slot,user_data| UsedResource {kind,root:RootType::Descriptor,
 		table_offset_dwords:0,lower_bound:0,stride:1,dwords:4,user_data,slot};
-	let p=NativeProgram {stage:HwStage::Cs,wave64:false,vgprs:4,
+	NativeProgram {stage:HwStage::Cs,wave64:false,vgprs:4,
 		layout:vec![root(0,0),root(1,4)],used:vec![used(ResourceType::Srv,0,0),used(ResourceType::Uav,1,4)],
 		io:StageIo::Cs(ComputeIo{rsrc2:6<<1|1<<7,threads:[64,1,1]}),
-		code:WORDS.into_iter().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect()};
+		code:WORDS.into_iter().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect()}
+}
+
+#[cfg(test)]
+#[test]
+fn dr34_replication_identity() {
+	let p = fixture_native();
 	assert!(matches(std::slice::from_ref(&p)));
 	let decoded=victory_shader::gfx10::decode(&p.code).unwrap();
 	assert_eq!(decoded.iter().map(|i|i.name().unwrap()).collect::<Vec<_>>(),
