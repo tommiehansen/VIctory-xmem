@@ -1,0 +1,101 @@
+#[path="freed.rs"] mod freed;
+#[path="meshlet_cache.rs"] mod candidate;
+#[path="meshlet_cache_reference.rs"] mod reference;
+
+use freed::Spans;
+use std::{hint::black_box,time::Instant};
+
+type Key=(u64,u32,bool);
+type Value=[u64;4];
+fn key(i:u64)->Key {(0x100000+i*256,12,(i&1)!=0)}
+fn value(i:u64)->Value {[i,i.wrapping_mul(71),!i,12]}
+fn digest(d:u64,v:Value)->u64 {d.rotate_left(5)^v[0]^v[1]^v[2]^v[3]}
+
+macro_rules! cold_arm {
+    ($module:ident,$n:expr) => {{
+        let n=$n;
+        let start=Instant::now();
+        let mut caches:Vec<_>=(0..2048).map(|_|$module::MeshletCache::<Value>::new_packed(true,$module::BUDGET)).collect();
+        let setup=start.elapsed().as_nanos();
+        let start=Instant::now();
+        let mut d=0u64;
+        for (c,cache) in caches.iter_mut().enumerate() {
+            for i in 0..n {
+                let id=c as u64*32+i;
+                let k=key(id);
+                assert!(cache.get_packed(&k).is_none());
+                black_box(cache.upload_admission());
+                let v=value(id);
+                cache.note_small_upload(false);
+                black_box(cache.insert_packed(k,v,None,64<<10));
+                d=digest(d,v);
+            }
+        }
+        let ns=start.elapsed().as_nanos();
+        for (c,cache) in caches.iter().enumerate() {
+            assert_eq!(cache.stats().bytes,n*(64<<10));
+            assert_eq!(cache.stats().entries,n as usize);
+            for i in 0..n {
+                let id=c as u64*32+i;
+                assert_eq!(cache.get_packed(&key(id)),Some(&value(id)));
+            }
+        }
+        (setup,ns,d)
+    }}
+}
+macro_rules! replay_arm {
+    ($module:ident,$hot:expr) => {{
+        let hot=$hot;
+        let budget=if hot {512<<20} else {4<<20};
+        let mut cache=$module::MeshletCache::<Value>::new_packed(true,budget);
+        for i in 0..32u64 {
+            cache.insert_packed(key(i),value(i),None,64<<10);
+        }
+        let mut d=0u64;
+        let start=Instant::now();
+        for i in 0..65536u64 {
+            let id=if hot {i%32} else if i%2==0 {i%32} else {32+i%1024};
+            let k=key(id);
+            let v=if let Some(v)=cache.get_packed(&k) {*v}
+                else {
+                    let v=value(id);
+                    black_box(cache.insert_packed(k,v,None,64<<10));
+                    v
+                };
+            d=digest(d,black_box(v));
+            if !hot && i%128==127 {
+                cache.invalidate(&Spans::One((key(32+i%1024).0,key(33+i%1024).0)));
+            }
+        }
+        let ns=start.elapsed().as_nanos();
+        let s=cache.stats();
+        assert!(s.peak<=budget);
+        (ns,d,(s.entries,s.bytes,s.peak,s.hits,s.misses,s.evicted,s.freed,s.bypassed))
+    }}
+}
+
+#[test]
+fn native_cold_and_pressure_differential() {
+    for n in [1u64,2,16] {
+        let a=cold_arm!(reference,n);let b=cold_arm!(candidate,n);
+        assert_eq!(a.2,b.2);
+        for block in 0..16 {
+            for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let r=if new {cold_arm!(candidate,n)} else {cold_arm!(reference,n)};
+                assert_eq!(r.2,a.2);
+                println!("native_cold,{n},{block},{new},{},{},{}",r.0,r.1,r.2);
+            }
+        }
+    }
+    for hot in [true,false] {
+        let a=replay_arm!(reference,hot);let b=replay_arm!(candidate,hot);
+        assert_eq!((a.1,a.2),(b.1,b.2));
+        for block in 0..16 {
+            for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let r=if new {replay_arm!(candidate,hot)} else {replay_arm!(reference,hot)};
+                assert_eq!((r.1,r.2),(a.1,a.2));
+                println!("native_replay,{hot},{block},{new},{},{}",r.0,r.1);
+            }
+        }
+    }
+}
