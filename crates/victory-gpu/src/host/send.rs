@@ -1430,6 +1430,15 @@ fn dr15_event_upload_warp_exact() {
     // A cross-page partial read must not publish or advance the arena.
     assert!(arena.capture(hole as usize,8192).is_err());
     assert_eq!(arena.used,before);
+    let mut tiny=[0u8;64];
+    let inline_before=INLINE_EVENT_BYTES.load(Ordering::Relaxed);
+    assert!(!arena.capture_inline(hole as usize+4096-32,&mut tiny));
+    assert_eq!(INLINE_EVENT_BYTES.load(Ordering::Relaxed),inline_before);
+    assert_eq!(arena.used,before,"failed inline capture must not reserve a GPU slice");
+    assert!(arena.capture_inline(hole as usize,&mut tiny));
+    assert_eq!(tiny,[0x71;64]);
+    assert_eq!(INLINE_EVENT_BYTES.load(Ordering::Relaxed)-inline_before,64);
+    assert_eq!(arena.used,before,"successful inline capture needs no GPU slice");
     let direct_before=DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed);
     let exact=arena.capture(hole as usize,4096).unwrap().unwrap();
     assert_eq!(DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed)-direct_before,4096);
