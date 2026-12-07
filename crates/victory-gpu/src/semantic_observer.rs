@@ -1035,6 +1035,17 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
     if let Some(span)=Span::new(at,len) {
         #[cfg(windows)]
         {
+            // Opt-in larp-amd #248 candidate. Small events retain the
+            // original path without consulting the snapshot registry.
+            static DEDUP:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+            if len>=1<<20 && *DEDUP.get_or_init(||std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1")){
+                let ticket=read_registry(|r|r.graphics.dedup_ticket(span)).flatten();
+                if let Some(capture)=ticket.and_then(|ticket|ticket.capture(read_exact)){
+                    let mut published=false;
+                    with_registry(|r|published=r.graphics.publish_dedup(capture));
+                    if published{return;}
+                }
+            }
             // Same dedicated-upload threshold as larp-amd staging.rs.
             // Allocation is outside the announcement lock.
             let arena=if len>4<<20 && crate::host::semantic_feed::overlaps(at as u64,len as u64){

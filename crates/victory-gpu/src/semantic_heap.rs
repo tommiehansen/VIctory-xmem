@@ -7,6 +7,7 @@
 use crate::semantic_ranges::{intersection, joined, outside, outside_iter, Copies, CopyRange};
 use crate::semantic_memory::Span;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 // D3D12's removed-device sentinel is not a completed fence.
 pub(crate) fn fence_complete(required:u64,completed:u64)->bool {
@@ -157,6 +158,7 @@ impl std::ops::Deref for CaptureBytes {
 // 64-byte CPU snapshot or carry both representations in each queue entry.
 enum Payload {
     Cpu(CaptureBytes),
+    Shared(Arc<Vec<u8>>,usize,usize),
     #[cfg(windows)]
     Staged(crate::host::send::StagedCapture),
 }
@@ -173,6 +175,7 @@ impl Capture {
     pub(crate) fn len(&self)->usize {
         match &self.payload {
             Payload::Cpu(bytes)=>bytes.len(),
+            Payload::Shared(_,from,to)=>to-from,
             #[cfg(windows)]
             Payload::Staged(s)=>s.len(),
         }
@@ -181,6 +184,7 @@ impl Capture {
     pub(crate) fn cpu_bytes(&self)->Option<&[u8]> {
         match &self.payload {
             Payload::Cpu(bytes)=>Some(bytes),
+            Payload::Shared(bytes,from,to)=>Some(&bytes[*from..*to]),
             #[cfg(windows)]
             Payload::Staged(_)=>None,
         }
@@ -189,7 +193,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn staged(&self)->Option<&crate::host::send::StagedCapture> {
         match &self.payload {
-            Payload::Cpu(_)=>None,
+            Payload::Cpu(_) | Payload::Shared(..)=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -197,7 +201,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn into_staged(self)->Option<crate::host::send::StagedCapture> {
         match self.payload {
-            Payload::Cpu(_)=>None,
+            Payload::Cpu(_) | Payload::Shared(..)=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -222,6 +226,56 @@ struct UnlockedEvent {
     ready:std::sync::Arc<std::sync::OnceLock<bool>>,
 }
 
+// larp-amd #248 (GPL-3.0-or-later): exact large-range snapshots,
+// 4 KiB comparisons and at most 64 KiB between changed pages.
+// XMEM additionally requires the original global revision to remain
+// unchanged while reading/comparing; any intervening event falls back.
+const DEDUP_MIN:usize=1<<20;
+const DEDUP_MAX:usize=8<<20;
+const DEDUP_ENTRIES:usize=8;
+
+struct LastSent {
+    span:Span,
+    bytes:Arc<Vec<u8>>,
+}
+
+pub(crate) struct DedupTicket {
+    span:Span,
+    revision:u64,
+    epoch:u64,
+    last:Option<Arc<Vec<u8>>>,
+}
+
+pub(crate) struct DedupCapture {
+    ticket:DedupTicket,
+    bytes:Arc<Vec<u8>>,
+    runs:Vec<(usize,usize)>,
+}
+
+impl DedupTicket {
+    // Read exactly once outside the registry lock; never re-read a live
+    // gap while constructing changed runs or later preparing a submission.
+    pub(crate) fn capture(self,mut read:impl FnMut(usize,&mut[u8])->bool)->Option<DedupCapture>{
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(self.span.len()).ok()?;
+        bytes.resize(self.span.len(),0);
+        if !read(self.span.start(),&mut bytes){return None;}
+        let mut runs:Vec<(usize,usize)>=Vec::new();
+        if let Some(last)=&self.last {
+            for at in (0..bytes.len()).step_by(4096){
+                let end=(at+4096).min(bytes.len());
+                if bytes[at..end]!=last[at..end]{
+                    match runs.last_mut(){
+                        Some(run) if at-run.1<=64<<10=>run.1=end,
+                        _=>runs.push((at,end)),
+                    }
+                }
+            }
+        }else{runs.push((0,bytes.len()));}
+        Some(DedupCapture{ticket:self,bytes:Arc::new(bytes),runs})
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Graphics {
     // Successful XMem reservations/commits with the reference's flags.
@@ -237,6 +291,7 @@ pub(crate) struct Graphics {
     boundary_stats:[u64;4],
     proof: Option<HeapProof>,
     pending: VecDeque<Capture>,
+    last_sent:VecDeque<LastSent>,
     #[cfg(windows)]
     staging: Option<crate::host::send::EventStaging>,
     #[cfg(windows)]
@@ -507,6 +562,7 @@ impl Graphics {
     }
 
     pub(crate) fn announced(&mut self, span: Span, mut read: impl FnMut(usize,&mut[u8])->bool) -> bool {
+        self.forget_sent(span);
         if intersection(&self.parts,span.start(),span.end()).is_some() {self.changed();}
         self.statements=self.statements.saturating_add(1);
         self.announced_bytes=self.announced_bytes.saturating_add(span.len() as u64);
@@ -516,6 +572,60 @@ impl Graphics {
             for (a,b) in ranges {audit.capture(a,b,&mut read);}
         }
         self.capture(span,read)
+    }
+
+    fn forget_sent(&mut self,span:Span){
+        self.last_sent.retain(|entry|!entry.span.overlaps(span));
+    }
+
+    pub(crate) fn dedup_ticket(&self,span:Span)->Option<DedupTicket>{
+        let proof=self.proof.as_ref()?;
+        if self.poisoned || self.model.is_some() || !proof.span.contains(span) ||
+            !(DEDUP_MIN..=DEDUP_MAX).contains(&span.len()){return None;}
+        let at=span.start()-proof.span.start();
+        if intersection(&proof.excluded,at,at+span.len()).is_some(){return None;}
+        #[cfg(windows)]
+        if !self.unlocked.is_empty(){return None;}
+        let last=self.last_sent.iter().find(|entry|entry.span==span).map(|entry|entry.bytes.clone());
+        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last})
+    }
+
+    // Commit at the normal announcement boundary only if no intervening
+    // event advanced the registry. Never replace or merge older revisions:
+    // a queued historical consumer still owns its immutable payload.
+    pub(crate) fn publish_dedup(&mut self,capture:DedupCapture)->bool{
+        let DedupCapture{ticket,bytes,runs}=capture;
+        let Some(proof)=self.proof.as_ref()else{return false;};
+        if self.poisoned || self.revision!=ticket.revision || proof.epoch!=ticket.epoch{return false;}
+        #[cfg(windows)]
+        if !self.unlocked.is_empty(){return false;}
+        let base=proof.span.start();
+        let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
+        if self.pending_bytes.checked_add(total).is_none_or(|v|v>MAX_PENDING) ||
+            self.pending.len().checked_add(runs.len()).is_none_or(|v|v>MAX_EVENTS) ||
+            self.pending.try_reserve(runs.len()).is_err(){return false;}
+        self.forget_sent(ticket.span);
+        self.changed();
+        self.statements=self.statements.saturating_add(1);
+        self.announced_bytes=self.announced_bytes.saturating_add(ticket.span.len() as u64);
+        #[cfg(windows)]
+        if self.pending.is_empty(){
+            if let Some(arena)=&mut self.staging{arena.rewind_if_idle();}
+        }
+        for (from,to) in runs{
+            #[cfg(windows)]
+            let staged=self.staging.as_mut().and_then(|arena|arena.capture_snapshot(&bytes[from..to]));
+            #[cfg(windows)]
+            let payload=staged.map(Payload::Staged).unwrap_or_else(||Payload::Shared(bytes.clone(),from,to));
+            #[cfg(not(windows))]
+            let payload=Payload::Shared(bytes.clone(),from,to);
+            self.pending.push_back(Capture{revision:self.revision,initial_full:false,
+                offset:ticket.span.start()-base+from,payload});
+        }
+        self.pending_bytes+=total;
+        if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes});
+        true
     }
 
     // LARP #1309: a waiter holds the registry lock, so a new reservation
@@ -565,6 +675,7 @@ impl Graphics {
         let arena=dedicated.or(self.staging.as_mut())?;
         if idle{arena.rewind_if_idle();}
         let (staged,copy)=arena.reserve_deferred(span.start(),n)?;
+        self.forget_sent(span);
         // Fix the original event revision before exposing the unfinished
         // copy. Later overlapping events cannot overtake its capture.
         self.changed();
@@ -774,6 +885,42 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn large_dedup_preserves_historical_cuts_and_invalidates_overlap() {
+        let n=DEDUP_MIN;
+        let span=s(100,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let mut live=vec![7u8;n];
+        let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(g.publish_dedup(first));
+        let old=Boundary::at(g.revision());
+        let repeated=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(g.publish_dedup(repeated));
+        let unchanged=Boundary::at(g.revision());
+        live[4097]=9;
+        let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(g.publish_dedup(next));
+        let first=g.take_at(&proof,Some(old)).unwrap();
+        assert_eq!(first.writes.len(),1);
+        assert!(first.writes[0].cpu_bytes().unwrap().iter().all(|&b|b==7));
+        assert!(g.take_at(&proof,Some(unchanged)).unwrap().writes.is_empty());
+        let delta=g.take(&proof).unwrap();
+        assert_eq!(delta.writes.len(),1);
+        assert_eq!(delta.writes[0].offset,4096);
+        assert_eq!(delta.writes[0].cpu_bytes().unwrap(),&live[4096..8192]);
+        let stale=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(g.announced(s(100,4),|_,b|{b.fill(12);true}));
+        assert!(!g.publish_dedup(stale));
+        let fallback=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert_eq!(fallback.runs,[(0,n)]);
+        assert!(g.publish_dedup(fallback));
+        assert_eq!(g.take(&proof).unwrap().writes.len(),2);
+        g.cards_own(&[(100,104)]);
+        assert!(g.dedup_ticket(span).is_none());
     }
 
     #[test]

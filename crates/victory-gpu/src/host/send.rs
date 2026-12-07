@@ -820,6 +820,20 @@ impl EventStaging {
         None
     }
 
+    // Copy an owned event snapshot rather than reading title memory again.
+    pub(crate) fn capture_snapshot(&mut self,bytes:&[u8])->Option<StagedCapture>{
+        let offset=self.cut_offset(bytes.len())?;
+        let end=offset.checked_add(bytes.len())?;
+        let dst=self.memory.data.checked_add(offset)?;
+        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),dst as *mut u8,bytes.len());}
+        #[cfg(target_arch="x86_64")]
+        unsafe{std::arch::x86_64::_mm_sfence();}
+        #[cfg(not(target_arch="x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.used=end;
+        Some(StagedCapture{memory:self.memory.clone(),offset,len:bytes.len()})
+    }
+
     // Ok(None) means no room: use the existing immutable CPU capture.
     // Err means incomplete read: poison the proof, never publish bytes.
     pub(crate) fn capture(&mut self,src:usize,len:usize)->Result<Option<StagedCapture>,()> {
