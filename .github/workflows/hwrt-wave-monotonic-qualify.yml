@@ -1,0 +1,26 @@
+name: HWRT monotonic wave planning qualification
+on:
+  push:
+    branches:
+      - hwrt/wave-monotonic-scattered
+jobs:
+  integration:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib wave_monotonic_plan_bench -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --lib wave_unique_fast_path_bench -- --ignored --test-threads=1 --nocapture
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
