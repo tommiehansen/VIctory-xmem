@@ -248,6 +248,39 @@ fn native_copy_program(programs: &[victory_shader::NativeProgram]) -> bool {
         && p.code.chunks_exact(4).zip(WORDS).all(|(bytes, word)| bytes == word.to_le_bytes())
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn dr32_native_copy_identity() {
+    use victory_shader::{NativeProgram, HwStage, RootParam, RootType, ResourceType, UsedResource};
+    use victory_shader::native::{StageIo, ComputeIo};
+    let root = |slot, user_data| RootParam { root: RootType::Descriptor, table_offset_dwords: 0,
+        sgprs: 2, base_register: 0, user_data, slot };
+    let used = |kind, slot, user_data| UsedResource { kind, root: RootType::Descriptor,
+        table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data, slot };
+    let words: [u32; 9] = [0x8F05_8804,0x3404_0082,0x4A04_0405,0xDC30_8000,0x0100_0002,
+        0xBF8C_0070,0xDC70_8000,0x0002_0102,0xBF81_0000];
+    let native = NativeProgram { stage: HwStage::Cs, wave64: false, vgprs: 3,
+        layout: vec![root(0,0),root(1,2)],
+        used: vec![used(ResourceType::Srv,0,0),used(ResourceType::Uav,1,2)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1 | 1 << 7, threads: [64,1,1] }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect() };
+    assert!(native_copy_program(std::slice::from_ref(&native)));
+    let decoded = victory_shader::gfx10::decode(&native.code).unwrap();
+    let names = decoded.iter().map(|i|i.name().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names, ["s_lshl_b32","v_lshlrev_b32","v_add_nc_u32","global_load_dword",
+        "s_waitcnt","global_store_dword","s_endpgm"]);
+    for i in 0..native.code.len() {
+        let mut changed = native.clone(); changed.code[i] ^= 1;
+        assert!(!native_copy_program(&[changed]));
+    }
+    let mut changed = native.clone(); changed.used[1].slot = 2;
+    assert!(!native_copy_program(&[changed]));
+    let mut changed = native.clone(); changed.wave64 = true;
+    assert!(!native_copy_program(&[changed]));
+    assert!(!native_copy_program(&[native.clone(), native]));
+    println!("DR32_COPY_IDENTITY_EXACT");
+}
+
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
