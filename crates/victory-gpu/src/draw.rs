@@ -1322,7 +1322,13 @@ impl State {
     }
 
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {
-        self.sample_mask = (mask != u64::MAX).then_some(mask);
+        let next=(mask!=u64::MAX).then_some(mask);
+        if self.sample_mask!=next {
+            self.sample_mask=next;
+            if next.is_some() {
+                crate::pipeline::request_sample_mask(self.pipeline as This,mask);
+            }
+        }
     }
 
     pub(crate) fn quad_sample_zero(&self) -> u32 {
