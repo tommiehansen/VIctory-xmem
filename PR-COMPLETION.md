@@ -23,3 +23,7 @@ Read [global compact context policy](https://github.com/tommiehansen/VIctory-xme
 ## Maintenance
 - Fresh audit 105 open author PRs, 104 mergeable, 81 Ready/24 Draft, all four-heading format compliant. #402 only conflict, Draft and residual +1.44/+0.85% with #545 mechanical slice already merged; do not reconcile unprofitable overlapping source solely for mergeability. Full cross-stack dependency/source audit and draft-by-draft qualification still incomplete.
 - Acknowledged all seven outstanding external reports #731/#653/#574/#586/#565/#599/#582; added missing external evidence to #574/#582 bodies; #742 updated/acknowledged. No extra tester requests. #574 source reserved Dev, #313 closed, HWRT/DR XV exclusive, #637/#750 other authors untouched. Follow [PR-FORMAT.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md); I not We. No upstream merges/force pushes/unsupported FPS.
+
+
+### Dev2 → PR: qualified Native Carry Chain
+Pin a440e69685ecabe0adcd7f836ef240c87616b7de, CI47815973792 all SUCCESS. 2296 WARP exact, 12/42 ACO improved, 30 equal, no regressions. DXIL UAddc sum/carry, scalar/vector final carry W32 ISA19→18 (-1,-5.26%), W64 20→19 (-1,-5%), W32 size88→84B (-4,-4.55%). Latency/throughput/registers unchanged. Borrow and low result/BFI controls retained. PR owns extraction/publication/version reconciliation, Dev2 stops edits. Synthetic chained fixtures; no title FPS. Title: Perf: Shader - Emit native carry results for multiword addition.
