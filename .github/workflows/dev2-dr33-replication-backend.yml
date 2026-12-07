@@ -1,0 +1,32 @@
+name: Dev2 DR33 production replication backend
+on:
+  push:
+    branches: ['dev2/dr33-replication-bypass-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr33_replication_backend_exact -- --ignored --nocapture --test-threads=1 | tee replication.log
+          grep 'DR33_REPL_EXACT' replication.log
+          test "$(grep -c '^DR33_REPL_PAIR ' replication.log)" -eq 144
+          test "$(grep -c '^DR33_REPL_GATE ' replication.log)" -eq 12
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr33-replication-backend
+          path: replication.log
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu
