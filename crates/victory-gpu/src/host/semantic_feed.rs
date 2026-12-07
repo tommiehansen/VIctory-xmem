@@ -328,6 +328,36 @@ fn dr15_same_resource_concurrent_remap_warp_exact(){
     let replica=unsafe{admit(Span::new(base,N).unwrap(),host.uav_buffer(N as u64).unwrap(),false,false)}.unwrap();
     let back=host.read_back_buffer(N as u64).unwrap();
     let list=host.new_list().unwrap();
+    // Four exact adjacent announcements share one source arena. A gap
+    // remains untouched even when title memory has already changed there.
+    replica.shadow.refresh(&list,base as u64,N as u64);
+    list.keep(&back);
+    unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
+    list.close();host.execute(&[&list]);list.reset();
+    let _=crate::shadow::card_stats();
+    for i in 0..4usize{
+        unsafe{std::ptr::write_bytes((base+i*64) as *mut u8,0x70+i as u8,64);}
+        events::graphics_written(base+i*64,64,0);
+    }
+    unsafe{std::ptr::write_bytes((base+256) as *mut u8,0xee,64);}
+    unsafe{std::ptr::write_bytes((base+320) as *mut u8,0x99,64);}
+    events::graphics_written(base+320,64,0);
+    replica.shadow.refresh(&list,base as u64,N as u64);
+    list.keep(&back);
+    unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
+    list.close();host.execute(&[&list]);
+    assert_eq!(crate::shadow::card_stats()[..2],[320,2],"five events must become two exact native commands");
+    unsafe{
+        let mut p=std::ptr::null_mut();back.Map(0,None,Some(&mut p)).unwrap();
+        let bytes=std::slice::from_raw_parts(p.cast::<u8>(),N);
+        for i in 0..4usize{assert!(bytes[i*64..(i+1)*64].iter().all(|&x|x==0x70+i as u8));}
+        assert!(bytes[256..320].iter().all(|&x|x==0x31));
+        assert!(bytes[320..384].iter().all(|&x|x==0x99));
+        assert!(bytes[384..].iter().all(|&x|x==0x31));
+        back.Unmap(0,None);
+    }
+    list.reset();
+    println!("DR18_EXACT_COALESCE events=5 copies=2 bytes=320 gap=64");
     for frame in 0..32u8{
         let gate=Barrier::new(2);
         let a=frame.wrapping_add(0x40);let b=frame.wrapping_add(0x80);
