@@ -824,6 +824,9 @@ void copy_vb(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 
 
 const SANITIZE_HOMOGENEOUS_HLSL: &str = r#"
+#ifndef SANITIZE_INDEX_VECTOR
+#define SANITIZE_INDEX_VECTOR 1
+#endif
 #define RS "RootConstants(num32BitConstants=32, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Params : register(b0) { uint4 words[8]; };
 ByteAddressBuffer g_src : register(t0);
@@ -847,9 +850,19 @@ void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         uint cls = 0;
         uint was;
         if (b.x == 0) {
+#if SANITIZE_INDEX_VECTOR
+            // The checked graph proves the format and the complete read range.
+            if (b.y == 1) {
+                p = g_src.Load3(a.x + t * 12u);
+            } else {
+                uint at = a.x + t * 6u;
+                p = uint3(index_at(at, 0), index_at(at + 2u, 0), index_at(at + 4u, 0));
+            }
+#else
             uint step = b.y == 1 ? 4 : 2;
             uint at = a.x + t * 3 * step;
             p = uint3(index_at(at, b.y), index_at(at + step, b.y), index_at(at + 2 * step, b.y));
+#endif
             if (p.x >= a.w || p.y >= a.w || p.z >= a.w) {
                 p = uint3(0, 0, 0);
                 g_counts.InterlockedAdd(0, 1, was);
@@ -10592,6 +10605,9 @@ mod tests {
     fn sanitize_graph_native_exact_paired() {
         let host = crate::host::host().expect("native D3D12 device");
         let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
+        let original_source = format!("#define SANITIZE_INDEX_VECTOR 0\n{SANITIZE_HOMOGENEOUS_HLSL}");
+        let original_code = crate::host::compile(&original_source, s!("sanitize_homogeneous"), s!("cs_5_1")).unwrap();
+        let original_pso = root_pipeline(&host.device, &original_code, &hroot).unwrap();
         let frequency = host.test_timestamp_frequency();
         assert!(frequency > 0);
         let mut stamps = None;
@@ -10607,8 +10623,8 @@ mod tests {
         let copy = root_pipeline(&host.device, &code, &base_root).unwrap();
 
         for n in 2..=7u32 {
-        for case in 0..12u32 {
-            let max_count = match case { 4 | 6 => 1024u32, 5 | 7 => 8192, 3 | 8 => 128, 11 => 64, _ => 65 };
+        for case in 0..16u32 {
+            let max_count = match case { 4 | 6 => 1024u32, 5 | 7 => 8192, 3 | 8 | 14 | 15 => 128, 11 | 13 => 64, 12 => 17, _ => 65 };
             let stride = u64::from(max_count).checked_mul(16).unwrap().next_multiple_of(256);
             let bytes = u64::from(n) * stride;
             let (src, src_ptr) = host.upload_buffer(bytes).unwrap();
@@ -10626,11 +10642,11 @@ mod tests {
             unsafe { std::ptr::write_bytes(src_ptr, 0, bytes as usize); std::ptr::write_bytes(init_ptr, 0xA5, bytes as usize); }
             for j in 0..n {
                 let base = u64::from(j) * stride;
-                let count = if matches!(case, 3 | 8) { [17,65,128,32,96,63,127][j as usize] } else { max_count };
-                let kind = match case { 1 | 6 | 8 | 9 | 11 => 0, 2 | 7 | 10 => 1, _ => j % 2 };
-                let mode = match case { 1 | 8 | 11 => 0, 6 | 9 => 1, 2 => 3, 7 | 10 => 2, _ => if kind == 0 { j % 2 } else { 2 + j % 2 } };
+                let count = if matches!(case, 3 | 8 | 15) { [17,65,128,32,96,63,127][j as usize] } else { max_count };
+                let kind = match case { 1 | 6 | 8 | 9 | 11 | 12..=15 => 0, 2 | 7 | 10 => 1, _ => j % 2 };
+                let mode = match case { 1 | 8 | 11 => 0, 6 | 9 | 12..=15 => 1, 2 => 3, 7 | 10 => 2, _ => if kind == 0 { j % 2 } else { 2 + j % 2 } };
                 let limit = if kind == 0 { 32 } else { mode * 4 };
-                let offset = if kind == 0 && mode == 0 { 2 } else { 0 };
+                let offset = if case >= 12 { (j % 4) as u64 * 4 } else if kind == 0 && mode == 0 { 2 } else { 0 };
                 let task = SanitizeTask::checked(base + offset, base, bytes, bytes, count, limit, mode, kind).unwrap();
                 tasks.push(task);
                 for i in 0..count {
@@ -10665,12 +10681,12 @@ mod tests {
             let compact = pack_homogeneous_graph(&tasks);
             let admitted = admit_sanitize_graph(&tasks);
             assert_eq!(admitted.is_some(), match case {
-                1 | 2 | 9 | 10 | 11 => n >= 5,
-                8 => n == 5,
+                1 | 2 | 9 | 10 | 11 | 12..=14 => n >= 5,
+                8 | 15 => n == 5,
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
-            let run = |graph: bool| {
+            let run = |arm: u32, repeats: u32| {
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
                 let l = list4(&list).unwrap();
@@ -10683,8 +10699,10 @@ mod tests {
                 }
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
-                if graph && let Some((params, x, y)) = &admitted {
-                    record_sanitize_homogeneous(&l, &hroot, &homogeneous, src_va, dst_va, counts_va, params, *x, *y);
+                for repeat in 0..repeats {
+                if arm != 0 && let Some((params, x, y)) = &admitted {
+                    let pso = if arm == 2 { &homogeneous } else { &original_pso };
+                    record_sanitize_homogeneous(&l, &hroot, pso, src_va, dst_va, counts_va, params, *x, *y);
                 } else {
                     for t in &tasks {
                         let va = src_va + u64::from(t.src);
@@ -10701,6 +10719,10 @@ mod tests {
                         }
                     }
                 }
+                if repeat + 1 < repeats {
+                    unsafe { l.ResourceBarrier(&[uav_barrier()]); }
+                }
+                }
                 let record_ns = record_start.elapsed().as_nanos();
                 unsafe {
                     l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -10714,7 +10736,7 @@ mod tests {
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(host.log_messages(), None);
                 assert_eq!(unsafe { std::slice::from_raw_parts(rb_ptr, bytes as usize) }, expected.as_slice());
-                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts.map(|n| n * repeats));
                 let mut ptr = std::ptr::null_mut();
                 let gpu_ns = unsafe {
                     time_rb.Map(0, None, Some(&mut ptr)).unwrap();
@@ -10727,14 +10749,26 @@ mod tests {
                 list.reset();
                 (ns, gpu_ns, record_ns)
             };
-            run(false); run(true);
+            run(0, 1); run(1, 1); run(2, 1);
             for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let times = order.map(|arm| run(arm == 1));
+                let times = order.map(|arm| run(arm * 2, 1));
                 let ns = times.map(|t| t.0);
                 let gpu_ns = times.map(|t| t.1);
                 let record_ns = times.map(|t| t.2);
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
+            }
+            if admitted.is_some() {
+                for block in 0..24 {
+                    for aa in [true, false] {
+                        let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                        let times = order.map(|arm| run(if aa || arm == 0 { 1 } else { 2 }, 32));
+                        let ns = times.map(|t| t.0);
+                        let gpu_ns = times.map(|t| t.1);
+                        let record_ns = times.map(|t| t.2);
+                        println!("SANITIZE_U32_GRAPH tasks={n} case={case} aa={aa} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                    }
+                }
             }
         }
         }
