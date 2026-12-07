@@ -2079,11 +2079,28 @@ pub(crate) fn dr36_fixture_placeable(at:u64,len:u64)->bool {
 pub(crate) struct Dr36Placed {
     pub(crate) address:u64,
     pub(crate) data:*mut u8,
+    chunk:u32,
+}
+
+// Test-only modeled UM range. Real placed buffers and canonical SRV/UAV
+// descriptors are used by the unmodified translated shader.
+#[cfg(test)]
+pub(crate) fn dr42_fixture_root(at:u64)->Option<u64>{
+    DR36_PLACED.with(|ranges|{
+        let ranges=ranges.borrow();
+        let i=ranges.iter().position(|&(a,b)|at>=a&&at<b)?;
+        let start=ranges[i].0;
+        Some(u64::from(victory_shader::emit::RECORDS_SPACE)+(i as u64+1)*(2<<30)+(at-start))
+    })
 }
 
 #[cfg(test)]
 impl Drop for Dr36Placed {
     fn drop(&mut self){
+        let canon=crate::records::canon().host;
+        let first=victory_shader::emit::records();
+        canon.null_raw_at(first+self.chunk);
+        canon.null_raw_uav_at(first+victory_shader::emit::RECORDS_CHUNKS+self.chunk);
         unregister(self.address as usize,self.address);
         DR36_PLACED.with(|r|r.borrow_mut().retain(|&(a,_)|a!=self.address));
     }
@@ -2122,6 +2139,16 @@ pub(crate) fn dr36_placed_fixture(len:u64)->Dr36Placed {
     crate::inplace::counted(false,len);
     let shadow=Arc::new(Shadow::placed(crate::inplace::Placed{buffer,heap,gpu,bias:0},address,len,false));
     buffers().insert((address,address as usize),Entry{end:address+len,shadow:Some(shadow)});
-    DR36_PLACED.with(|r|r.borrow_mut().push((address,address+len)));
-    Dr36Placed{address,data:data.cast()}
+    let chunk=DR36_PLACED.with(|r|{
+        let mut r=r.borrow_mut();
+        let chunk=r.len() as u32+1;
+        r.push((address,address+len));
+        chunk
+    });
+    let canon=crate::records::canon().host;
+    let first=victory_shader::emit::records();
+    let shadow=crate::shadow::find(address,1).expect("fixture shadow");
+    canon.raw_at(first+chunk,&shadow.buffer,0,len);
+    canon.raw_uav_at(first+victory_shader::emit::RECORDS_CHUNKS+chunk,&shadow.buffer,0,len);
+    Dr36Placed{address,data:data.cast(),chunk}
 }
