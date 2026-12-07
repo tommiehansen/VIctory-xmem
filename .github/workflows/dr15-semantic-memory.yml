@@ -239,6 +239,21 @@ jobs:
           $status = $LASTEXITCODE
           if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           exit $status
+      - name: Isolate HeapFeed callback phase costs (diagnostic only)
+        if: always()
+        shell: pwsh
+        env:
+          DR15_DEDUP_PROFILE: '1'
+        run: |
+          $blocks = @('0','1','1','0')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+            $log = "dr15-dedup-profile-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path $log -Pattern 'DR15_DEDUP_PROFILE enabled=').Count -ne 3) { exit 1 }
+          }
+          Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
       - name: Same native route, blocking versus explicit fence wait ABBA and BAAB
         if: always()
         shell: pwsh
