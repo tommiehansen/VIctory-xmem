@@ -4581,7 +4581,7 @@ impl State {
         self.after_dispatch(list, p);
     }
 
-    fn try_native_replication_canonical(&self,list:&HostList,p:&HostPipeline,groups:u32,
+    fn try_native_replication_canonical(&mut self,list:&HostList,p:&HostPipeline,groups:u32,
         binding:&crate::semantic_replication::CanonicalBinding)->bool{
         use crate::semantic_replication as rep;
         if victory_shader::emit::records()==0 || self.heaps[0]==0
@@ -4593,7 +4593,19 @@ impl State {
         if !matches!(roots.first(),Some(Root::View(a)) if *a==src)
             || !matches!(roots.get(1),Some(Root::View(a)) if *a==dst)
             || src==0 || dst==0 || (src|dst)&15!=0 {return rep::refuse("guest root identity");}
-        list.native_replication_canonical(src,dst,groups,dst_id)
+        let vector=if rep::vector_enabled(){
+            let Some(host)=crate::host::host() else{return false;};
+            let Some(kernel)=rep::vector_kernel(&host.device) else{return rep::refuse("vector compile");};
+            Some(kernel)
+        }else{None};
+        let ran=list.native_replication_canonical(src,dst,groups,dst_id,vector);
+        // The helper uses its own root and PSO; the next normal dispatch
+        // must rebind the guest pipeline even on the same host list.
+        if ran && vector.is_some(){
+            self.host_pipeline=0;
+            self.host_roots[1]=0;
+        }
+        ran
     }
 
     fn try_native_replication(&self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
@@ -6780,7 +6792,11 @@ fn dr39_replication_state_exact() {
     rep::STATE_TEST_PLACED.set(Some((src,dst+32,DST_BYTES-32)));
     let mut exact=0u64;
     let mut doubled_hits=0u32;
+    let mut vector_hits=0u32;
+    let vector=rep::vector_enabled();
+    if vector{assert!(rep::vector_kernel(&host.device).is_some(),"vector PSO must compile before timing");}
     let doubling=rep::doubling_enabled();
+    assert!(!(vector&&doubling));
     if doubling{
         let probe=host.new_list().unwrap();
         assert!(rep::doubling_list(&host.device,&probe.list).is_some(),"enhanced self-copy support required; no qualification on fallback");
@@ -6802,6 +6818,7 @@ fn dr39_replication_state_exact() {
         state.set_heaps(&[title_heap]);state.set_view(true,0,src);state.set_view(true,1,dst+32);
         rep::STATE_TEST_ON.set(Some(on));rep::STATE_TEST_HITS.set(0);
         rep::STATE_TEST_DOUBLING_HITS.set(0);
+        rep::STATE_TEST_VECTOR_HITS.set(0);
         rep::STATE_TEST_REFUSAL.set("not attempted");
         let started=std::time::Instant::now();
         state.dispatch(&list,groups,1,1,0);
@@ -6811,10 +6828,17 @@ fn dr39_replication_state_exact() {
         let actual_doubling=rep::STATE_TEST_DOUBLING_HITS.get();
         assert_eq!(actual_doubling,u32::from(doubling&&expected_hit),"actual enhanced copy activation");
         doubled_hits+=actual_doubling;
+        let actual_vector=rep::STATE_TEST_VECTOR_HITS.get();
+        assert_eq!(actual_vector,u32::from(vector&&expected_hit),"actual vector activation");
+        vector_hits+=actual_vector;
+        if actual_vector!=0{
+            assert_eq!(state.host_pipeline,0);
+            assert_eq!(state.host_roots[1],0);
+        }
         unsafe {
             list.list.ResourceBarrier(&[crate::host::transition(&destination,
                 if actual_doubling!=0 {D3D12_RESOURCE_STATE_COMMON}
-                else if expected_hit {D3D12_RESOURCE_STATE_COPY_DEST}else{D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+                else if expected_hit && actual_vector==0 {D3D12_RESOURCE_STATE_COPY_DEST}else{D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
                 D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
             list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
@@ -6875,6 +6899,10 @@ fn dr39_replication_state_exact() {
     crate::inplace::title_memory_section_gone(section);
     for a in [src,dst]{assert_ne!(unsafe{VirtualFree(a as *mut _,0,MEM_RELEASE)},0);}
     println!("DR39_REPL_STATE_EXACT words={exact}");
+    if vector{
+        assert_eq!(vector_hits,82);
+        println!("DR44_REPL_VECTOR_EXACT hits={vector_hits} words={exact}");
+    }
     if doubling{
         assert_eq!(doubled_hits,82);
         println!("DR43_REPL_DOUBLING_EXACT hits={doubled_hits} words={exact}");
