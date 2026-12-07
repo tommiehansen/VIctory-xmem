@@ -3063,3 +3063,68 @@ fn dr26_scalar_cbv_wrap_exact() {
     assert_eq!(paired,96);
     println!("DR26_CBV_WRAP_EXACT valid={valid} paired={paired}");
 }
+
+
+#[test]
+#[ignore = "same executable CBV submission and fence-tail diagnostic"]
+fn dr33_cbv_submit_tail() {
+    use super::host::{DR33_BATCH, DR33_SUBMIT_TIMES};
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let mut exact=0;
+    for case in [4usize,5,6,7] {
+        let (count,offset,mode)=DR21_CBV_CASES[case];
+        lower::TEST_CBV_ROW_REUSE.set(false);
+        let baseline=dr21_cbv_rows_shader(case);
+        lower::TEST_CBV_ROW_REUSE.set(true);
+        let candidate=dr21_cbv_rows_shader(case);
+        if matches!(case,5|6){assert_eq!(baseline.dxil,candidate.dxil,"identical AA controls");}
+        let (r0,p0)=host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1)=host.compute_pipeline(&candidate).expect("candidate pipeline");
+        for batch in [19u32,128] {
+            DR33_BATCH.set(batch);
+            let dispatch=|arm:usize,input:u32| {
+                let (shader,root,pso)=if arm==0 {(&baseline,&r0,&p0)} else {(&candidate,&r1,&p1)};
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                let value=if mode==1 {(input&15)*4}else{input};
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=value;}
+                }
+                let out=host.dispatch(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))], views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                let byte=offset.wrapping_add(match mode {0=>input.wrapping_mul(16),1=>value,_=>0});
+                for k in 0..count {
+                    let at=byte.wrapping_add(4*k)/4;
+                    if at < data.len() as u32 { assert_eq!(out[0][k as usize],data[at as usize]); }
+                }
+                (out,DR33_SUBMIT_TIMES.get())
+            };
+            for i in 0..3 {
+                assert_eq!(dispatch(0,i).0,dispatch(1,i).0);
+                exact+=count*2;
+            }
+            let mut rows=[Vec::<[f64;4]>::new(),Vec::new()];
+            for pair in 0..32 {
+                let input=if matches!(case,4|7) && pair%8==7 {0x0fff_ffff}else{pair%16};
+                let (a,b)=if pair%2==0{(dispatch(0,input),dispatch(1,input))}else{let b=dispatch(1,input); (dispatch(0,input),b)};
+                assert_eq!(a.0,b.0,"case={case} input={input:#x}");
+                exact+=count*2;
+                rows[0].push(a.1);rows[1].push(b.1);
+                println!("DR33_CBV_PAIR case={case} batch={batch} pair={pair} record_us={:.3},{:.3} submit_us={:.3},{:.3} fence_us={:.3},{:.3} tail_us={:.3},{:.3}",a.1[0],b.1[0],a.1[1],b.1[1],a.1[2],b.1[2],a.1[3],b.1[3]);
+            }
+            for phase in 0..4 {
+                let mut a:Vec<_>=rows[0].iter().map(|r|r[phase]).collect();
+                let mut b:Vec<_>=rows[1].iter().map(|r|r[phase]).collect();
+                a.sort_by(f64::total_cmp);b.sort_by(f64::total_cmp);
+                let median=|v:&Vec<f64>| (v[15]+v[16])*0.5;
+                println!("DR33_CBV_TAIL case={case} batch={batch} phase={phase} aa={} median_pct={:.6} p95_pct={:.6} max_pct={:.6}",matches!(case,5|6),(median(&b)/median(&a)-1.0)*100.0,(b[30]/a[30]-1.0)*100.0,(b[31]/a[31]-1.0)*100.0);
+            }
+        }
+    }
+    DR33_BATCH.set(1);
+    lower::TEST_CBV_ROW_REUSE.set(true);
+    println!("DR33_CBV_SUBMIT_EXACT words={exact} cases=8");
+}
