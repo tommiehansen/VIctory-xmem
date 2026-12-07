@@ -248,6 +248,7 @@ pub(crate) struct DedupCapture {
     ticket:DedupTicket,
     bytes:Vec<u8>,
     runs:Vec<(usize,usize)>,
+    sparse:bool,
 }
 
 impl DedupTicket {
@@ -268,20 +269,24 @@ impl DedupTicket {
         bytes.resize(self.span.len(),0);
         #[cfg(windows)]
         if _native && let Some(last)=&self.last{
-            if let Some(masks)=crate::safecopy::compare_event(&mut bytes,self.span.start(),last){
+            if let Some(masks)=crate::safecopy::compare_event_sparse(&mut bytes,self.span.start(),last){
                 let runs=dedup_mask_runs(&masks,bytes.len());
-                return Some(DedupCapture{ticket:self,bytes,runs});
+                // Changed pages are captured from the live source. Coalesced
+                // gaps use immutable, exactly compared prior bytes, never a
+                // second live read. The other scratch pages remain unused.
+                complete_sparse_runs(&mut bytes,last,&masks,&runs);
+                return Some(DedupCapture{ticket:self,bytes,runs,sparse:true});
             }
         }
         if !read(self.span.start(),&mut bytes){return None;}
         let runs=if let Some(last)=&self.last {
             dedup_changed_runs(last,&bytes)
         }else{vec![(0,bytes.len())]};
-        Some(DedupCapture{ticket:self,bytes,runs})
+        Some(DedupCapture{ticket:self,bytes,runs,sparse:false})
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows,test))]
 fn dedup_mask_runs(masks:&[u16],len:usize)->Vec<(usize,usize)>{
     debug_assert_eq!(masks.len(),len.div_ceil(64<<10));
     let mut runs:Vec<(usize,usize)>=Vec::new();
@@ -300,6 +305,19 @@ fn dedup_mask_runs(masks:&[u16],len:usize)->Vec<(usize,usize)>{
         }
     }
     runs
+}
+
+#[cfg(any(windows,test))]
+fn complete_sparse_runs(bytes:&mut[u8],last:&[u8],masks:&[u16],runs:&[(usize,usize)]){
+    for &(from,to) in runs{
+        for at in (from..to).step_by(4096){
+            let page=at/4096;
+            if masks[page/16]&(1u16<<(page%16))==0{
+                let end=(at+4096).min(to);
+                bytes[at..end].copy_from_slice(&last[at..end]);
+            }
+        }
+    }
 }
 
 // Compare larger contiguous blocks first. On the common mostly
@@ -646,7 +664,7 @@ impl Graphics {
     // event advanced the registry. Never replace or merge older revisions:
     // a queued historical consumer still owns its immutable payload.
     pub(crate) fn publish_dedup(&mut self,capture:DedupCapture)->bool{
-        let DedupCapture{ticket,bytes,runs}=capture;
+        let DedupCapture{ticket,bytes,runs,sparse}=capture;
         let Some(proof)=self.proof.as_ref()else{return false;};
         if self.poisoned || self.revision!=ticket.revision || proof.epoch!=ticket.epoch{return false;}
         #[cfg(windows)]
@@ -673,7 +691,7 @@ impl Graphics {
         if self.pending.is_empty(){
             if let Some(arena)=&mut self.staging{arena.rewind_if_idle();}
         }
-        for (from,to) in runs{
+        for &(from,to) in &runs{
             #[cfg(windows)]
             let staged=self.staging.as_mut().and_then(|arena|arena.capture_snapshot(&bytes[from..to]));
             // Charge the exact retained payload, not the entire snapshot.
@@ -692,6 +710,21 @@ impl Graphics {
         }
         self.pending_bytes+=total;
         if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
+        if sparse{
+            // The old entry was removed above. Reuse its allocation only
+            // when exclusively owned; Arc::make_mut preserves concurrent
+            // tickets' immutable snapshots if another reader is alive.
+            let mut last=ticket.last.expect("sparse capture requires prior snapshot");
+            let updated=Arc::make_mut(&mut last);
+            for &(from,to) in &runs{
+                updated[from..to].copy_from_slice(&bytes[from..to]);
+            }
+            self.last_sent.push_back(LastSent{span:ticket.span,bytes:last});
+            if bytes.capacity()<=DEDUP_MAX && bytes.capacity()>=self.dedup_scratch.capacity(){
+                self.dedup_scratch=bytes;
+            }
+            return true;
+        }
         self.last_sent.push_back(LastSent{span:ticket.span,bytes:Arc::new(bytes)});
         // Earlier captures own only their exact changed bytes, never this
         // cache allocation. A competing ticket may still own the old
@@ -994,6 +1027,48 @@ mod tests {
                 assert_eq!(dedup_mask_runs(&masks,now.len()),expected,"fused mask pattern {pattern}");
             }
         }
+    }
+
+    #[test]
+    fn sparse_dedup_reuses_snapshot_and_preserves_concurrent_reader(){
+        let n=DEDUP_MIN;
+        let span=s(100,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let mut live=vec![7u8;n];
+        let first=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(g.publish_dedup(first));
+        let old_cut=Boundary::at(g.revision());
+        let observer=g.dedup_ticket(span).unwrap();
+        let mut ticket=g.dedup_ticket(span).unwrap();
+        let mut bytes=std::mem::take(&mut ticket.scratch);
+        bytes.resize(n,0xCC);
+        // Two nearby changes coalesce; distant changes stay separate.
+        for page in [1usize,4,30]{
+            live[page*4096+17]=9;
+            bytes[page*4096..(page+1)*4096].copy_from_slice(&live[page*4096..(page+1)*4096]);
+        }
+        let mut masks=vec![0u16;n.div_ceil(64<<10)];
+        for page in [1usize,4,30]{masks[page/16]|=1u16<<(page%16);}
+        let runs=dedup_mask_runs(&masks,n);
+        assert_eq!(runs,[(4096,5*4096),(30*4096,31*4096)]);
+        complete_sparse_runs(&mut bytes,ticket.last.as_ref().unwrap(),&masks,&runs);
+        assert!(g.publish_dedup(DedupCapture{ticket,bytes,runs,sparse:true}));
+        assert_eq!(g.last_sent.front().unwrap().bytes.as_slice(),live);
+        assert!(observer.last.as_ref().unwrap().iter().all(|&b|b==7));
+        let first=g.take_at(&proof,Some(old_cut)).unwrap();
+        assert!(first.writes[0].cpu_bytes().unwrap().iter().all(|&b|b==7));
+        let delta=g.take(&proof).unwrap();
+        assert_eq!(delta.writes.len(),2);
+        for write in delta.writes{
+            let payload=write.cpu_bytes().unwrap();
+            assert_eq!(payload,&live[write.offset..write.offset+payload.len()]);
+        }
+        drop(observer);
+        let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
+        assert!(next.runs.is_empty());
+        assert!(g.publish_dedup(next));
     }
 
     #[test]
