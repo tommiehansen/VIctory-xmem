@@ -2005,7 +2005,7 @@ mod tests {
     }
 
     #[test]
-    fn dr36_adaptive_occlusion() {
+    fn dr36_occlusion_state_admission() {
         use crate::query::{Dr35GuestQuery, Dr35VisibilityProof, dr35_admit};
         let host = host().expect("WARP host");
         let device = &host.device;
@@ -2094,13 +2094,21 @@ mod tests {
             list.list.SetPipelineState(&pso);
             list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         };
-        let record = |mode: u8, count: u32, instances: u32, hidden: u32, reverse: bool, history: &[u32], stale: bool| {
+        // Exact fixture state certificate: the synthetic stencil reference layout,
+        // geometry instance count, and immutable depth/stencil configuration.
+        // Not a general title scene recognizer; production must prove actual
+        // geometry, camera, coverage and occluder content versions.
+        let certificate = |count, instances, stencil_prefix, reverse| (count,instances,stencil_prefix,reverse);
+        let record = |mode: u8, count: u32, instances: u32, hidden: u32, reverse: bool,
+                      history: &[u32], prior_state: Option<(u32,u32,u32,bool)>, stale: bool| {
             let start = std::time::Instant::now();
             // Prior visibility only selects fresh queries; never directly suppresses a draw.
             // A stable visible or unknown history takes the unchanged fallback.
             let schedule: Vec<u32> = match mode {
                 1 => (0..count).collect(),
-                2 if instances >= 128 && !stale => history.iter().copied().filter(|&i| i < count).collect(),
+                2 if !stale && !history.is_empty()
+                    && prior_state == Some(certificate(count,instances,hidden,reverse)) =>
+                    history.iter().copied().filter(|&i| i < count).collect(),
                 _ => Vec::new(),
             };
             assert!(schedule.windows(2).all(|p| p[0] < p[1]));
@@ -2268,34 +2276,44 @@ mod tests {
                 (count/2,0,false), (0,count/2,false), (count/2,count/2,true),
                 (count/2,count,false), (count,count/2,true),
             ] {
-                let prior = record(1,count,instances,prev,false,&[],false).5;
+                let prior = record(1,count,instances,prev,false,&[],None,false).5;
+                let prior_state = Some(certificate(count,instances,prev,false));
                 assert_eq!(prior.len(), prev as usize);
-                let stale = record(2,count,instances,hidden,reverse,&prior,true);
+                let stale = record(2,count,instances,hidden,reverse,&prior,prior_state,true);
                 assert_eq!(stale.3, u64::from(count)*u64::from(instances)*3);
                 assert_eq!(stale.4, 0);
-                let _ = record(0,count,instances,hidden,reverse,&prior,false);
-                let _ = record(2,count,instances,hidden,reverse,&prior,false);
+                let _ = record(0,count,instances,hidden,reverse,&prior,prior_state,false);
+                let _ = record(2,count,instances,hidden,reverse,&prior,prior_state,false);
                 let mut total_delta = Vec::new();
+                let mut aa_delta = Vec::new();
                 let mut gpu_delta = Vec::new();
                 for pair in 0..12 {
                     let (a,b) = if pair%2==0 {
-                        (record(0,count,instances,hidden,reverse,&prior,false),record(2,count,instances,hidden,reverse,&prior,false))
+                        (record(0,count,instances,hidden,reverse,&prior,prior_state,false),record(2,count,instances,hidden,reverse,&prior,prior_state,false))
                     } else {
-                        let b=record(2,count,instances,hidden,reverse,&prior,false);
-                        (record(0,count,instances,hidden,reverse,&prior,false),b)
+                        let b=record(2,count,instances,hidden,reverse,&prior,prior_state,false);
+                        (record(0,count,instances,hidden,reverse,&prior,prior_state,false),b)
                     };
                     assert_eq!(a.4, 0);
                     assert_eq!(a.3-b.3,b.5.len() as u64*u64::from(instances)*3);
-                    assert_eq!(b.4, if instances>=128 {prev} else {0});
+                    assert_eq!(b.4, if prev==hidden && !reverse {prev} else {0});
                     total_delta.push((b.0 as f64/a.0 as f64-1.0)*100.0);
                     gpu_delta.push((b.1+b.2) as i128-(a.1+a.2) as i128);
-                    println!("DR36_ADAPTIVE_PAIR count={count} instances={instances} prev={prev} hidden={hidden} reverse={reverse} pair={pair} total_ns={}/{} query_ns={}/{} draw_ns={}/{} vertices={}/{} queries={}",a.0,b.0,a.1,b.1,a.2,b.2,a.3,b.3,b.4);
+                    if pair%3==0 {
+                        let aa=record(0,count,instances,hidden,reverse,&prior,prior_state,false);
+                        let ab=record(0,count,instances,hidden,reverse,&prior,prior_state,false);
+                        aa_delta.push((ab.0 as f64/aa.0 as f64-1.0)*100.0);
+                        println!("DR36_STATE_AA count={count} prev={prev} hidden={hidden} reverse={reverse} pair={pair} total_ns={}/{} gpu_ns={}/{}",aa.0,ab.0,aa.1+aa.2,ab.1+ab.2);
+                    }
+                    println!("DR36_STATE_PAIR count={count} instances={instances} prev={prev} hidden={hidden} reverse={reverse} pair={pair} total_ns={}/{} query_ns={}/{} draw_ns={}/{} vertices={}/{} queries={}",a.0,b.0,a.1,b.1,a.2,b.2,a.3,b.3,b.4);
                 }
                 total_delta.sort_by(f64::total_cmp);
                 gpu_delta.sort();
                 let total=(total_delta[5]+total_delta[6])/2.0;
                 let gpu=(gpu_delta[5]+gpu_delta[6])/2;
-                println!("DR36_ADAPTIVE_GATE count={count} instances={instances} prev={prev} hidden={hidden} reverse={reverse} total_pct={total:+.6} gpu_delta_ns={gpu} exact");
+                aa_delta.sort_by(f64::total_cmp);
+                let aa=(aa_delta[1]+aa_delta[2])/2.0;
+                println!("DR36_STATE_GATE count={count} instances={instances} prev={prev} hidden={hidden} reverse={reverse} total_pct={total:+.6} gpu_delta_ns={gpu} aa_pct={aa:+.6} exact");
                 if total>0.0 || gpu>0 {regressions.push((count,instances,prev,hidden,reverse,total,gpu));}
             }
         }

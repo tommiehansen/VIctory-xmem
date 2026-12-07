@@ -1,0 +1,13 @@
+name: DR XXXVI occlusion exact state admission
+on:
+  push:
+    branches: ['btd/dr36-occlusion-state-admission-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib dr36_occlusion_state_admission -- --nocapture --test-threads=1
