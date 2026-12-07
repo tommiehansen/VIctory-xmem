@@ -241,6 +241,7 @@ pub(crate) struct DedupTicket {
     revision:u64,
     epoch:u64,
     last:Option<Arc<Vec<u8>>>,
+    scratch:Vec<u8>,
 }
 
 pub(crate) struct DedupCapture {
@@ -252,9 +253,9 @@ pub(crate) struct DedupCapture {
 impl DedupTicket {
     // Read exactly once outside the registry lock; never re-read a live
     // gap while constructing changed runs or later preparing a submission.
-    pub(crate) fn capture(self,mut read:impl FnMut(usize,&mut[u8])->bool)->Option<DedupCapture>{
-        let mut bytes=Vec::new();
-        bytes.try_reserve_exact(self.span.len()).ok()?;
+    pub(crate) fn capture(mut self,mut read:impl FnMut(usize,&mut[u8])->bool)->Option<DedupCapture>{
+        let mut bytes=std::mem::take(&mut self.scratch);
+        bytes.try_reserve_exact(self.span.len().saturating_sub(bytes.len())).ok()?;
         bytes.resize(self.span.len(),0);
         if !read(self.span.start(),&mut bytes){return None;}
         let mut runs:Vec<(usize,usize)>=Vec::new();
@@ -289,6 +290,8 @@ pub(crate) struct Graphics {
     proof: Option<HeapProof>,
     pending: VecDeque<Capture>,
     last_sent:VecDeque<LastSent>,
+    // At most one spare allocation, recycled only after its last reader.
+    dedup_scratch:Vec<u8>,
     #[cfg(windows)]
     staging: Option<crate::host::send::EventStaging>,
     #[cfg(windows)]
@@ -575,7 +578,7 @@ impl Graphics {
         self.last_sent.retain(|entry|!entry.span.overlaps(span));
     }
 
-    pub(crate) fn dedup_ticket(&self,span:Span)->Option<DedupTicket>{
+    pub(crate) fn dedup_ticket(&mut self,span:Span)->Option<DedupTicket>{
         let proof=self.proof.as_ref()?;
         if self.poisoned || self.model.is_some() || !proof.span.contains(span) ||
             !(DEDUP_MIN..=DEDUP_MAX).contains(&span.len()){return None;}
@@ -584,7 +587,8 @@ impl Graphics {
         #[cfg(windows)]
         if !self.unlocked.is_empty(){return None;}
         let last=self.last_sent.iter().find(|entry|entry.span==span).map(|entry|entry.bytes.clone());
-        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last})
+        Some(DedupTicket{span,revision:self.revision,epoch:proof.epoch,last,
+            scratch:std::mem::take(&mut self.dedup_scratch)})
     }
 
     // Commit at the normal announcement boundary only if no intervening
@@ -629,6 +633,14 @@ impl Graphics {
         self.pending_bytes+=total;
         if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
         self.last_sent.push_back(LastSent{span:ticket.span,bytes});
+        // Earlier captures own only their exact changed bytes, never this
+        // cache allocation. A competing ticket may still own the old
+        // snapshot; in that case do not reuse it.
+        if let Some(old)=ticket.last.and_then(|last|Arc::try_unwrap(last).ok()){
+            if old.capacity()<=DEDUP_MAX && old.capacity()>self.dedup_scratch.capacity(){
+                self.dedup_scratch=old;
+            }
+        }
         true
     }
 
@@ -904,6 +916,7 @@ mod tests {
         let old=Boundary::at(g.revision());
         let repeated=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();
         assert!(g.publish_dedup(repeated));
+        assert_eq!(g.dedup_scratch.len(),n);
         let unchanged=Boundary::at(g.revision());
         live[4097]=9;
         let next=g.dedup_ticket(span).unwrap().capture(|_,b|{b.copy_from_slice(&live);true}).unwrap();

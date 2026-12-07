@@ -1039,7 +1039,8 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
             // original path without consulting the snapshot registry.
             static DEDUP:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
             if len>=1<<20 && *DEDUP.get_or_init(||std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1")){
-                let ticket=read_registry(|r|r.graphics.dedup_ticket(span)).flatten();
+                let mut ticket=None;
+                with_registry(|r|ticket=r.graphics.dedup_ticket(span));
                 // The snapshot is ordinary owned memory, not a mapped
                 // upload resource. Reuse the fault-safe direct copy with
                 // the same exact kernel fallback as ordinary staging.
