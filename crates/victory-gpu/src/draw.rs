@@ -218,6 +218,12 @@ fn dr34_mixed_runtime_admission_exact() {
     let (indices,mixed)=state.native_mixed_plans(&list,&original,false,&variant,resolve,proof,reserve)
         .expect("runtime admission");
     assert_eq!(indices.len(),1);
+    // Reuse before scan (or after epoch invalidation) must name the same
+    // owned descriptor; a failed residual reservation cannot poison it.
+    assert!(state.native_mixed_plans(&list,&original,false,&variant,resolve,proof,|_|None).is_none());
+    let (again,_)=state.native_mixed_plans(&list,&original,false,&variant,resolve,proof,reserve).unwrap();
+    assert_eq!(again,indices);
+    println!("DR43_MIXED_RETAINED_ENTRY_EXACT");
     unsafe {
         (table as *mut u32).add(17).write(0xfeedface);
         assert_eq!(std::slice::from_raw_parts(copy,96),expected);
@@ -2704,20 +2710,23 @@ impl State {
         for (request,binding) in requests.iter_mut().zip(&translated.native_bindings) {
             if binding.slot!=slot||binding.root!=RootType::Other(USER_NATIVE_RAW_SRV)||binding.dynamic.is_some()
                 ||binding.word%8!=0||binding.word>group.max_dword{return None;}
-            *request=(mixed_snapshot_record(snapshot,binding.word)?,binding.kind?);
+            // The cache identity is the original guest record address, not
+            // this invocation's temporary stack capture address.
+            mixed_snapshot_record(snapshot,binding.word)?;
+            *request=(table.checked_add(u64::from(binding.word)*4)?,binding.kind?);
         }
         let requests=&requests[..count];
-        let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind,mixed_captured_words(snapshot,at)?)).collect::<Option<Vec<_>>>()?;
-        let keys=crate::records::native_raw_key_read(&prepared,|at|mixed_captured_words(snapshot,at))?;
-        let lease=crate::records::native_raw_publish_mixed(&prepared)?;
-        if !requests.iter().zip(&keys).all(|(&(at,kind),key)|mixed_captured_words(snapshot,at).and_then(|words|proof(at,kind,words)).as_ref()==Some(key)){return None;}
-        let indices=(0..requests.len()).map(|i|lease.index().checked_add(i as u32)).collect::<Option<Vec<_>>>()?;
-        // Reserve the legacy GPU-visible snapshot only after the entire raw
-        // lease is proven. All earlier failures drop the uncommitted lease.
-        let (source,offset)=reserve(bytes)?;
-        unsafe{std::ptr::copy_nonoverlapping(snapshot.as_ptr(),source as *mut u8,bytes);}
-        list.retain_mixed_native_lease(lease);
-        Some((indices,MixedNativeSnapshot{group,table,source,offset}))
+        let read=|at:u64|mixed_captured_words(snapshot,(snapshot.as_ptr() as u64).checked_add(at.checked_sub(table)?)?);
+        let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind,read(at)?)).collect::<Option<Vec<_>>>()?;
+        let keys=crate::records::native_raw_key_read(&prepared,read)?;
+        list.prepare_mixed_raw(&keys,&prepared,||{
+            if !requests.iter().zip(&keys).all(|(&(at,kind),key)|read(at).and_then(|words|proof(at,kind,words)).as_ref()==Some(key)){return None;}
+            // Residual reservation remains last. A failed proof or reserve
+            // does not change the existing recording's cache.
+            let (source,offset)=reserve(bytes)?;
+            unsafe{std::ptr::copy_nonoverlapping(snapshot.as_ptr(),source as *mut u8,bytes);}
+            Some(MixedNativeSnapshot{group,table,source,offset})
+        })
     }
 
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
