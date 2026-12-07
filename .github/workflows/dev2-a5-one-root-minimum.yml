@@ -1,7 +1,7 @@
-name: Dev2 A5 singleton direct publication
+name: Dev2 A5 single-probe descriptor cache
 on:
   push:
-    branches: ['dev2/audit-a5-singleton-direct-20261207']
+    branches: ['dev2/audit-a5-single-probe-20261207']
 permissions:
   contents: read
 jobs:
