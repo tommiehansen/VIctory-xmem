@@ -142,6 +142,7 @@ fn build() -> [u8; 32] {
         match victory_shader::emit::wave32_relax_mode() {
             1 => bytes.extend_from_slice(b"wave32_vote_v1"),
             2 => bytes.extend_from_slice(b"wave32_relax"),
+            3 => bytes.extend_from_slice(b"wave64_half_broadcast_v1"),
             _ => {}
         }
         bytes

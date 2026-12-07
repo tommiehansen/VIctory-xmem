@@ -2084,6 +2084,7 @@ pub fn wave32_relax_mode() -> u8 {
     *MODE.get_or_init(|| match crate::envs::var_os("VICTORY_WAVE32_RELAX") {
         Some(v) if v == "1" => 1,
         Some(v) if v == "2" => 2,
+        Some(v) if v == "3" => 3,
         _ => 0,
     })
 }
@@ -7724,6 +7725,43 @@ impl<'a> Lower<'a> {
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
+    /// An adjacent fixed-source backward permute broadcasts one value within
+    /// each half. A second full-EXEC backward permute of that result is the
+    /// identity, irrespective of its address. Keep the original Wave64.
+    fn redundant_half_broadcast(&self, inst: &Inst, b: usize, i: usize) -> bool {
+        if wave32_relax_mode() != 3 || host_rdna() == 0
+            || self.s.wave_size != Some(64) || self.s.threads != Some([64, 1, 1])
+            || self.maybe_partial_wave || self.partial_active.is_some()
+            || self.x.p.blocks.len() != 1 || i == 0
+            || self.x.st.guards[b][i].is_some() || self.x.st.guards[b][i - 1].is_some()
+        {
+            return false;
+        }
+        let block = &self.x.p.blocks[b];
+        let prev = &block.insts[i - 1];
+        if prev.name() != "ds_bpermute_b32" {
+            return false;
+        }
+        let Fields::Ds { dst: Some(Operand::Vector { reg: out, .. }),
+            addr: Some(Operand::Vector { reg: address, .. }), gds: false, .. } = &prev.fields
+        else { return false; };
+        let Fields::Ds { data, .. } = &inst.fields else { return false; };
+        let Some(Operand::Vector { reg: input, .. }) = data.first() else { return false; };
+        let Some(value) = prev.write(Reg::V(*out)) else { return false; };
+        if inst.read(Reg::V(*input)) != Some(value) {
+            return false;
+        }
+        let Some(address_value) = prev.read(Reg::V(*address)) else { return false; };
+        let Some(&(db, di)) = self.idx.def_site.get(&address_value) else { return false; };
+        if db != b || di >= i - 1 || self.x.st.guards[db][di].is_some() {
+            return false;
+        }
+        let def = &block.insts[di];
+        let Fields::Valu(v) = &def.fields else { return false; };
+        def.name() == "v_mov_b32" && v.dpp.is_none() && v.sdwa.is_none()
+            && matches!(v.src.first(), Some(Operand::Literal(_) | Operand::Const(128..=208)))
+    }
+
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
             dst,
@@ -7829,6 +7867,11 @@ impl<'a> Lower<'a> {
             self.cross_lane(false)?;
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
+            if guard.is_none() && self.redundant_half_broadcast(inst, b, i) {
+                let reg = dst_reg.ok_or("a permute result")?;
+                self.write(inst, Reg::V(reg), x, None);
+                return Ok(());
+            }
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, at, o);
             let two = self.s.m.i32(2);
