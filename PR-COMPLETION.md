@@ -1,6 +1,8 @@
 # PR — DR XXI current delivery and qualification (2026-12-07)
 Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md), [prior checkpoint](archive/2026-12-07/PR-COMPLETION-DR21-960463a0.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 25% delivery / 35% regression / 40% integration and maintenance. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
+Lead handoff: global checkpoint now routes three Dev deliveries (#755 integration) and selective transfer diagnostics only; read it before next cycle.
+
 ## Immediate delivery
 - #753 Typed Null SRV Ready/mergeable 77c1ceb4, qualified 3d25c08d CI47812868111 all five SUCCESS, 11 exact blobs relative #693 dependency 209dcaa0; 128 host/288 fallback pairs, 34 improved gates, 54/54 ACO improved, 27 three-way/54 short-view WARP exact. Host mode0 -14.66%, fallback1 warm prep -23.56%, Navi31 wide4 ISA134→126. Opt-in, permanent typed slot, immutable snapshot/lease/exhaustion fallback. Merge #693 first, reconcile translator version.
 - #754 Pipeline Book Digest Ready/mergeable eb6975f1, qualified c7979fbc CI47811977559 SUCCESS, two exact source/test blobs, 80 pairs, 64B/4KiB/64KiB/1MiB/repeated64KiB -14.31/-80.11/-97.97/-99.53/-61.00%. Exact disk bytes/retry/flush/walk. +32B per Windows Shader, reconcile constructors. Recorder batches, not whole pipeline compile.
