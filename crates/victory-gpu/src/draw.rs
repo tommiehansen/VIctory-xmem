@@ -5236,7 +5236,7 @@ impl State {
                     DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);
                     DR45_EARLY_COPY_ACTIVATIONS.set(DR45_EARLY_COPY_ACTIVATIONS.get()+1);
                 }
-                self.copied();
+                self.copied(false);
                 self.buffers_written();
                 DISPATCHED.fetch_add(1,Ordering::Relaxed);
                 self.after_dispatch(list,p);
@@ -5327,7 +5327,7 @@ impl State {
         #[cfg(test)]
         if native_copy {DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);}
         if native_copy {
-            self.copied();
+            self.copied(false);
         } else {
             unsafe { list.list.Dispatch(x, y, z) };
         }
