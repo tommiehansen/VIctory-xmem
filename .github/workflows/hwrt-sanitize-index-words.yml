@@ -1,0 +1,28 @@
+name: HWRT exact two-word sanitation
+on:
+  push:
+    branches:
+      - hwrt/sanitize-two-word-indices
+jobs:
+  integration:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_GRAPH_BLOCKS: "8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
+          cargo test --locked -p victory-hle --lib xboxbvh -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib sanitize_outer_storage_bench -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_index_words_native_exact_paired -- --ignored --test-threads=1 --nocapture
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
