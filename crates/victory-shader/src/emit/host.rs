@@ -1761,11 +1761,19 @@ impl Host {
             DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().clear());
             DR39_REPLAY_CYCLES.with(|v|v.borrow_mut().clear());
             if let Some(command)=replay_cmd {
-                use windows::Win32::System::Threading::{GetCurrentThread,QueryThreadCycleTime};
+                use windows::Win32::System::Threading::GetCurrentThread;
+                // The pinned windows bindings omit this API. Match its
+                // documented HANDLE, PULONG64, BOOL ABI for the test only.
+                #[link(name="kernel32")]
+                unsafe extern "system" {
+                    fn QueryThreadCycleTime(thread:windows::Win32::Foundation::HANDLE, cycles:*mut u64)->i32;
+                }
                 let thread=GetCurrentThread();
                 let cycles=|| -> Result<u64,String> {
                     let mut value=0u64;
-                    QueryThreadCycleTime(thread,&mut value).map_err(err)?;
+                    if QueryThreadCycleTime(thread,&mut value)==0 {
+                        return Err(err(windows::core::Error::from_win32()));
+                    }
                     Ok(value)
                 };
                 let replay=DR38_REPLAY_COUNT.get();
