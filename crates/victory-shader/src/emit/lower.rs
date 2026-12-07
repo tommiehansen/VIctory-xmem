@@ -21473,7 +21473,12 @@ mod tests {
                 }
                 for pattern in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
                     [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
-                    let data = &pattern[..if width == 1 { 2 } else { 4 }];
+                    // Keep the original three-way 16-byte oracle and add
+                    // short-view execution only for the newly admitted null path.
+                    let lengths: &[usize] = if width == 1 { &[2] }
+                        else if mode == 2 { &[4,1,2,3] } else { &[4] };
+                    for &len in lengths {
+                    let data = &pattern[..len];
                     let mut records=vec![0u32;16+data.len()];
                     for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,data.len() as u32*4),
                         (u64::from(RECORDS_SPACE),lanes*width*4)].into_iter().enumerate() {
@@ -21488,11 +21493,12 @@ mod tests {
                         if let RootType::Other(k)=u.root
                             && let Some(end)=super::super::native_raw_minimum(k)
                         {
-                            constants[u.index as usize]=super::super::native_minimum_index(0,data.len() as u32*4,end).unwrap();
+                            constants[u.index as usize]=if super::super::native_minimum_needs_null(data.len() as u32*4,end) {2} else {0};
                         }
                     }
                     views[0]=View::Buffer{data,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[2]=View::NullRaw;
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes*width);
                     let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
                         views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
@@ -21502,7 +21508,11 @@ mod tests {
                         data.get((offset/4) as usize..(offset/4+width) as usize)
                             .map_or_else(|| vec![0; width as usize], |v| v.to_vec())
                     };
-                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode}");
+                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode} len={len}");
+                    if width > 1 && mode == 2 && len < 4 {
+                        println!("DR21_A5_SHORT_NULL_EXACT width={width} offset={offset} len={len}");
+                    }
+                    }
                 }
                 println!("DR12_ABI_GPU_EXACT structured={structured} width={width} offset={offset} mode={mode}");
             }
