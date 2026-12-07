@@ -4482,6 +4482,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let binding_started = crate::clock::Instant::now();
+        #[cfg(test)]
+        let mut profile=crate::semantic_replication::profile_timer();
         let eligible = !cfg!(feature = "diagnostics") && flags==0 && y==1 && z==1
             && (256..=512).contains(&x) && p.stages.len()==1
             && p.stages[0].translated().native_replication
@@ -4497,6 +4499,8 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        #[cfg(test)]
+        profile.mark(0);
         if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -4561,6 +4565,8 @@ impl State {
         } else {
             unsafe { list.list.Dispatch(x, y, z) };
         }
+        #[cfg(test)]
+        profile.mark(8);
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4582,6 +4588,8 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+        #[cfg(test)]
+        profile.mark(9);
     }
 
     fn try_native_replication_canonical(&mut self,list:&HostList,p:&HostPipeline,groups:u32,
@@ -6825,11 +6833,16 @@ fn dr39_replication_state_exact() {
         rep::STATE_TEST_VECTOR_HITS.set(0);
         rep::STATE_TEST_CAPTURES.set(0);
         rep::STATE_TEST_REFUSAL.set("not attempted");
+        rep::profile_reset(std::env::var_os("VICTORY_REPLICATION_PROFILE").is_some_and(|v|v=="1"));
         let started=std::time::Instant::now();
         state.dispatch(&list,groups,1,1,0);
         assert_eq!(rep::STATE_TEST_HITS.get(),u32::from(expected_hit),
             "actual State activation: {}",rep::STATE_TEST_REFUSAL.get());
         let record=started.elapsed().as_secs_f64()*1e6;
+        if let Some(times)=rep::profile_read(){
+            println!("DR44_REPL_PROFILE groups={groups} on={on} native={expected_hit} vector={vector} phases_ns={times:?}");
+        }
+        rep::profile_reset(false);
         assert_eq!(rep::STATE_TEST_CAPTURES.get()!=0,expected_hit,
             "original/fallback must not capture canonical metadata");
         uncaptured+=u32::from(rep::STATE_TEST_CAPTURES.get()==0);
