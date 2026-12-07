@@ -23,7 +23,7 @@ jobs:
           - test: dr20_align_shift
             ref: 4c6edae6efa03e3a55cedbce12b1bfce36257c6c
           - test: dr20_mul_high
-            ref: fc79de71edda193e583f8d33fd9b0dd16
+            ref: fc79de71edda193e583f8d33fd9cbedfd9b0dd16
           - test: dr20_dynamic_perm
             ref: 3b144ebc2ad4fa68f5852543f34318f68aba4fcf
     steps:
