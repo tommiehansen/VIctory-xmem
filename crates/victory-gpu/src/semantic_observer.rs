@@ -811,7 +811,16 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
             let arena=if len>4<<20 && crate::host::semantic_feed::overlaps(at as u64,len as u64){
                 crate::host::host().and_then(|host|crate::host::send::EventStaging::reserve_dedicated(host,len))
             }else{None};
-            with_registry(|r| { r.graphics.announced_staged(span,arena,read_exact); });
+            let mut owed=None;
+            with_registry(|r|{owed=r.graphics.announced_staged(span,arena,read_exact);});
+            // Reserved bytes and their queue position are immutable; the
+            // worker performs no registry operation until readiness is
+            // published, so an overlapping producer/drain can wait safely.
+            if let Some(copy)=owed{
+                if !copy.finish(){
+                    with_registry(|r|r.graphics.invalidate(span));
+                }
+            }
         }
         #[cfg(not(windows))]
         with_registry(|r| { r.graphics.announced(span,read_exact); });
