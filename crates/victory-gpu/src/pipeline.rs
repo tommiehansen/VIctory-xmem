@@ -259,6 +259,7 @@ pub(crate) fn dr36_native_fill_guest_pipeline()->This {
     assert!(translate(&container).expect("actual guest translation").native_fill);
     let mut p=std::ptr::null();
     assert_eq!(create_compute_from(&container,&PIPELINE_IIDS[0],&mut p),crate::object::S_OK);
+    assert!(make::now(&pipeline(p).host),"DR39_GUEST_PIPELINE_BUILD_REFUSED");
     assert!(host_pipeline_for_dispatch(p).is_some());
     p
 }
