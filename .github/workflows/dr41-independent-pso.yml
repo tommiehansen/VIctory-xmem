@@ -1,7 +1,7 @@
-name: DR L PSO direct twin entry
+name: DR LII PSO direct twin entry
 on:
   push:
-    branches: ['btd/dr50-pso-twin-entry-20261207']
+    branches: ['btd/dr52-pso-state-only-prelude-20261207']
 jobs:
   host:
     runs-on: windows-latest

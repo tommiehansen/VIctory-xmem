@@ -5740,6 +5740,21 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
+        // No transfer can change the real state on this route. Publish the
+        // same state swaps and record only the necessary transition barriers.
+        #[cfg(test)]
+        let state_only=!crate::draw::DR42_PSO_LEGACY.get();
+        #[cfg(not(test))]
+        let state_only=true;
+        if state_only && syncs.is_empty() && uploads.is_empty() && placed_views.is_empty()
+            && !self.arena_uses.load(Ordering::Acquire)
+        {
+            let transitions=states.values().filter_map(|(first,last,copy)| {
+                let real=copy.state.swap(*last,Ordering::Relaxed);
+                (real!=*first).then(||transition(&copy.texture,host_state(real),host_state(*first)))
+            });
+            return Self::state_only_prelude(transitions,pooled);
+        }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
@@ -5921,6 +5936,39 @@ impl HostList {
             }
         }
         let out = taken.list.cast().ok();
+        pooled.push(taken);
+        out
+    }
+
+    // Common state-only submissions have zero, one or two transitions.
+    // Avoid the transfer planner and heap allocation in those cases.
+    fn state_only_prelude(mut transitions:impl Iterator<Item=D3D12_RESOURCE_BARRIER>,
+        pooled:&mut Vec<Pooled>)->Option<ID3D12CommandList> {
+        let first=transitions.next()?;
+        let Some(taken)=host().and_then(take_prelude) else {
+            fail(format_args!("no host list for a state-only prelude"));
+        };
+        let record=|barriers:&[D3D12_RESOURCE_BARRIER]| unsafe {
+            taken.list.Reset(&taken.allocator.0,None).and_then(|()| {
+                #[cfg(feature="diagnostics")]
+                let _port=rtstamps::port(|| &taken.list,"port: prelude barriers after");
+                taken.list.ResourceBarrier(barriers);
+                taken.list.Close()
+            })
+        };
+        let result=match transitions.next() {
+            None=>record(&[first]),
+            Some(second)=>match transitions.next() {
+                None=>record(&[first,second]),
+                Some(third)=>{
+                    let mut barriers=vec![first,second,third];
+                    barriers.extend(transitions);
+                    record(&barriers)
+                }
+            },
+        };
+        if let Err(e)=result {fail(format_args!("a state-only prelude did not record ({e})"));}
+        let out=taken.list.cast().ok();
         pooled.push(taken);
         out
     }
