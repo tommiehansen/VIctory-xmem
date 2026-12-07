@@ -1,5 +1,6 @@
 // isolated Vulkan execution oracle; no production integration
 #include <vulkan/vulkan.h>
+#include "semantic_guard.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -147,25 +148,58 @@ struct Fixture {
 };
 static double median(std::vector<double> v){ std::sort(v.begin(),v.end()); return (v[v.size()/2-1]+v[v.size()/2])/2; }
 int main(int argc,char** argv){
-	require(argc>=2,"usage: oracle kernel.spv [--amd]"); Fixture f(argv[1],argc>2 && std::strcmp(argv[2],"--amd")==0);
-	bool qualified=true; uint64_t checks=0; uint32_t cases=0;
-	for(uint32_t count:{63u,4097u,262143u}) for(uint32_t mode=0;mode<3;++mode) for(uint32_t variant=0;variant<(mode==1?1u:mode==0?2u:3u);++variant){
-		uint32_t period=mode==2?std::array<uint32_t,3>{3,64,257}[variant]:1, value=variant?0x7fc00001u:0;
-		uint32_t a_ops=0,b_ops=0;
-		for(int j=0;j<2;++j){ f.run(mode,count,period,value,false,&a_ops); f.run(mode,count,period,value,true,&b_ops); }
-		std::vector<double> total,gpu,record,wait;
-		for(int j=0;j<12;++j){
-			Times a{},b{};
-			if(j%2){ b=f.run(mode,count,period,value,true,&b_ops); a=f.run(mode,count,period,value,false,&a_ops); }
-			else{ a=f.run(mode,count,period,value,false,&a_ops); b=f.run(mode,count,period,value,true,&b_ops); }
-			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu); record.push_back(b.record-a.record); wait.push_back(b.submit_wait-a.submit_wait);
-			std::printf("DR29_PAIR mode=%u count=%u period=%u value=%08x pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f record_us=%.3f,%.3f wait_us=%.3f,%.3f\n",mode,count,period,value,j,a.total,b.total,a.gpu,b.gpu,a.record,b.record,a.submit_wait,b.submit_wait);
+	require(argc>=3,"usage: oracle validated.spv guest.spv [--amd]");
+	auto load=[](const char* path){
+		std::ifstream f(path,std::ios::binary|std::ios::ate); require(bool(f),"module missing"); auto size=static_cast<size_t>(f.tellg());
+		require(size>0 && size%4==0,"module size"); std::vector<uint32_t> words(size/4); f.seekg(0); f.read(reinterpret_cast<char*>(words.data()),size); require(bool(f),"module read"); return words;
+	};
+	const auto verified=load(argv[1]),guest=load(argv[2]);
+	require(verified==guest,"fixture expected same separately compiled module");
+	Fixture f(argv[2],argc>3 && std::strcmp(argv[3],"--amd")==0);
+	uint64_t checks=0; uint32_t cases=0,activated=0,fallback=0;
+	for(uint32_t mode=0;mode<3;++mode){
+		ShaderProof p{verified,1,mode,true};
+		Dispatch d{1,mode,4097,3,65,1,1,64,true,true,true,true,true,true,
+			{1,1,0,capacity,capacity,true,true,true,true},
+			{2,1,32,capacity-32,capacity,true,true,true,true}};
+		for(int fault=-1;fault<23;++fault){
+			auto proof=p; auto dispatch=d; auto module=guest;
+			switch(fault){
+				case 0: module.back()^=1; break;
+				case 1: proof.complete_effect_proof=false; break;
+				case 2: ++dispatch.translation_version; break;
+				case 3: ++proof.specialization_mode; break;
+				case 4: ++dispatch.groups_x; break;
+				case 5: dispatch.groups_y=2; break;
+				case 6: dispatch.threads_x=32; break;
+				case 7: dispatch.no_predication=false; break;
+				case 8: dispatch.no_other_effects=false; break;
+				case 9: dispatch.no_pending_alias_or_producer=false; break;
+				case 10: dispatch.direct_dispatch=false; break;
+				case 11: dispatch.no_observer_boundary=false; break;
+				case 12: dispatch.exact_layout=false; break;
+				case 13: dispatch.destination.current_mapping=false; break;
+				case 14: dispatch.destination.retained_until_fence=false; break;
+				case 15: dispatch.destination.raw_dword=false; break;
+				case 16: dispatch.destination.gpu_owned=false; break;
+				case 17: dispatch.destination.size=4; break;
+				case 18: dispatch.destination.offset=UINT64_MAX; break;
+				case 19: dispatch.destination.generation=0; break;
+				case 20: dispatch.source.allocation=dispatch.destination.allocation; if(mode==0) dispatch.destination.raw_dword=false; break;
+				case 21: dispatch.source.size=4; if(mode==0) dispatch.destination.size=4; break;
+				case 22: dispatch.source.current_mapping=false; if(mode==0) dispatch.destination.current_mapping=false; break;
+			}
+			auto route=recognize(proof,module,dispatch); bool native=route!=NativeRoute::Original;
+			require(native==(fault==-1 && mode<2),"incorrect recognition/fallback");
+			uint32_t ops=0;
+			// metadata fault injection is not an actual unsafe resource use; original trusted shader
+			// executes against the same valid fixture in every fallback, with exact output oracle.
+			f.run(mode,d.count,d.period,0x7fc00001u,native,&ops);
+			checks+=d.count+guard*2; ++cases; activated+=native; fallback+=!native;
+			std::printf("DR30_GUARD_EXACT mode=%u fault=%d native=%d words=%u\n",mode,fault,native,d.count+guard*2);
 		}
-		checks+=uint64_t(count+guard*2)*28; ++cases;
-		const double med=median(total); qualified &= med<=0;
-		std::printf("DR29_EXACT mode=%u count=%u period=%u value=%08x dispatch=1->0 native_commands=%u logical_read_bytes=%llu logical_write_bytes=%llu median_total_pct=%.6f median_gpu_delta_us=%.3f median_record_delta_us=%.3f median_wait_delta_us=%.3f\n",mode,count,period,value,b_ops,(unsigned long long)(mode?uint64_t(count)*4:0),(unsigned long long)count*4,med,median(gpu),median(record),median(wait));
 	}
-	std::printf("DR29_DIAGNOSTIC cases=%u exact_word_checks=%llu timing_gate=%s physical_amd=%s native_driver_isa_unmeasured=true\n",cases,(unsigned long long)checks,qualified?"PASS":"FAIL",f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
-	// retain negative evidence; this is a diagnostic, not a production qualification
+	std::printf("DR30_GUARD_RESULT cases=%u activated=%u fallback=%u exact_word_checks=%llu\n",cases,activated,fallback,(unsigned long long)checks);
+	require(cases==72 && activated==2 && fallback==70,"guard counts");
 	return 0;
 }
