@@ -81,8 +81,17 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Every container seen, by the original full content hash. Independent
+/// containers no longer serialize their allocation and metadata discovery.
+type ShaderTable = Mutex<Option<HashMap<[u8;32],Arc<Shader>>>>;
+const SHADER_SHARDS: usize = 64;
+static SHADERS: [ShaderTable;SHADER_SHARDS] = [const {Mutex::new(None)};SHADER_SHARDS];
+#[cfg(test)]
+static LEGACY_SHADERS: ShaderTable = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_LEGACY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -111,7 +120,10 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = &SHADERS[usize::from(full.as_bytes()[0]) & (SHADER_SHARDS-1)];
+    #[cfg(test)]
+    let bucket = if TEST_SHADER_LEGACY.get() { &LEGACY_SHADERS } else { bucket };
+    let mut shaders = bucket.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
@@ -1079,6 +1091,109 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    #[test]
+    fn dr20_shader_intern_concurrent_identity() {
+        let bytes=b"dr20 concurrent shader identity fixture";
+        let other=b"dr20 concurrent shader distinct fixture";
+        let shaders=std::thread::scope(|scope| {
+            let jobs:Vec<_>=(0..16).map(|_|scope.spawn(||shader("vertex",bytes))).collect();
+            jobs.into_iter().map(|j|j.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(shaders.iter().all(|s|Arc::ptr_eq(s,&shaders[0])));
+        assert_eq!(shaders[0].container,bytes);
+        assert!(!Arc::ptr_eq(&shaders[0],&shader("vertex",other)));
+        println!("DR20_SHADER_INTERN_IDENTITY exact");
+    }
+
+    #[test]
+    fn dr20_shader_intern_full_pipeline_elapsed() {
+        use std::{hint::black_box,sync::Barrier,time::Instant};
+        // Actual title create_graphics and release, including Pending/key
+        // creation on Windows. The same bytes reach the original and new
+        // intern tables independently; only the table selection differs.
+        let mut serial=0u64;
+        let mut failures=Vec::new();
+        for (threads,unique,cold) in [
+            (1usize,true,false),(1,true,true),(8,true,false),(8,true,true),(8,false,false)
+        ] {
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                serial+=1;
+                let inputs:Vec<_>=(0..threads).map(|worker| {
+                    (0..32usize).map(|i| {
+                        let id=if unique {worker*32+i} else {0};
+                        let mut vs=vec![0x31u8;2048];
+                        let mut ps=vec![0x57u8;4096];
+                        for bytes in [&mut vs,&mut ps] {
+                            bytes[..8].copy_from_slice(&serial.to_le_bytes());
+                            bytes[8..16].copy_from_slice(&(id as u64).to_le_bytes());
+                        }
+                        (vs,ps)
+                    }).collect::<Vec<_>>()
+                }).collect();
+                let run=|legacy:bool| {
+                    // Warm both original and candidate with the same
+                    // full content before recording a warm sample.
+                    TEST_SHADER_LEGACY.set(legacy);
+                    if !cold {
+                        for work in &inputs { for (vs,ps) in work {
+                            black_box(shader("vertex",vs));
+                            black_box(shader("pixel",ps));
+                        }}
+                    }
+                    TEST_SHADER_LEGACY.set(false);
+                    let barrier=Barrier::new(threads+1);
+                    std::thread::scope(|scope| {
+                        let jobs:Vec<_>=inputs.iter().map(|work| {
+                            let barrier=&barrier;
+                            scope.spawn(move || {
+                                TEST_SHADER_LEGACY.set(legacy);
+                                barrier.wait();
+                                for (vs,ps) in work {
+                                    let none=||Bytecode{code:std::ptr::null(),size:0};
+                                    let desc=GraphicsHead{root:std::ptr::null(),stages:[
+                                        Bytecode{code:vs.as_ptr(),size:vs.len()},
+                                        Bytecode{code:ps.as_ptr(),size:ps.len()},
+                                        none(),none(),none()
+                                    ]};
+                                    let mut p=std::ptr::null();
+                                    assert_eq!(create_graphics(std::ptr::null(),&desc,&PIPELINE_IIDS[0],&mut p),S_OK);
+                                    let stages=&pipeline(p).shaders;
+                                    assert_eq!(stages.len(),2);
+                                    assert_eq!(stages[0].container,*vs);
+                                    assert_eq!(stages[1].container,*ps);
+                                    black_box(stages);
+                                    assert_eq!(slot::<extern "system" fn(This)->u32>(p,0x10)(p),0);
+                                }
+                                barrier.wait();
+                                TEST_SHADER_LEGACY.set(false);
+                            })
+                        }).collect();
+                        let start=Instant::now();
+                        barrier.wait();
+                        barrier.wait();
+                        let elapsed=start.elapsed().as_nanos();
+                        for job in jobs {job.join().unwrap();}
+                        elapsed
+                    })
+                };
+                let (baseline,candidate)=if pair%2==0 {
+                    (run(true),run(false))
+                } else {
+                    let candidate=run(false);
+                    (run(true),candidate)
+                };
+                deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                println!("DR20_SHADER_INTERN_PAIR threads={threads} unique={unique} cold={cold} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR20_SHADER_INTERN_GATE threads={threads} unique={unique} cold={cold} paired_pct={median:+.6}");
+            if median>0.0 {failures.push((threads,unique,cold,median));}
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
     }
 
     #[test]
