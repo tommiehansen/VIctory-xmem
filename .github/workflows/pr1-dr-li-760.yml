@@ -1,0 +1,15 @@
+name: PR DR29 event-first synchronous retirement
+on:
+  push:
+    branches: ['pr1/dr-li-reconcile-760-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_fence_oracle -- --nocapture --test-threads=1
