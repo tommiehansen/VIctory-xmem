@@ -35,4 +35,4 @@ for arm,(lane,relay) in pins.items():
     path=out/(arm+".rs")
     path.write_text(text)
     print("EXTRACTED",arm,hashlib.sha256(path.read_bytes()).hexdigest(),flush=True)
-    subprocess.run(["rustc","--edition=2024","-O",str(path),"-o",str(out/arm),"-C",f"link-arg={out/'gpu.o'}","-l","vulkan","-l","stdc++"],check=True)
+    subprocess.run(["rustc","--edition=2024","-O",str(path),"-o",str(out/arm),"-C",f"link-arg={out/'gpu.o'}","-C","link-arg=-lvulkan","-C","link-arg=-lstdc++"],check=True)

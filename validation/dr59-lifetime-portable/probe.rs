@@ -39,6 +39,26 @@ mod relay {
     #[derive(Default)]
     struct Line { line:Vec<Late>, in_hand:Vec<(usize,u64,usize)>, settling:bool }
     /* RELAY_SOURCE */
+    pub(crate) fn exact_boundaries() {
+        let flight=|slot,fence|Late::Run(Flight{fence,slot,owners:vec![Box::new(slot)],order:vec![slot],ranges:vec![]});
+        let mut line=Line::default();
+        let mut items=Vec::new();
+        line.line.push(flight(0,1));
+        assert_eq!(relay_take_into(&mut line,0,&mut items),Err(1));
+        assert_eq!(relay_take_into(&mut line,1,&mut items),Ok(1));
+        assert!(line.line.is_empty() && items.len()==1 && line.in_hand.is_empty());
+        items.clear();line.settling=false;
+        line.line.extend([flight(0,2),Late::Write(0,1,8),Late::Signal(0,2),flight(1,3)]);
+        assert_eq!(relay_take_into(&mut line,2,&mut items),Ok(1));
+        assert_eq!(items.len(),3);
+        assert_eq!(line.in_hand,[(0,1,8)]);
+        assert_eq!(line.line.len(),1);
+        items.clear();line.settling=false;line.in_hand.clear();
+        assert_eq!(relay_take_into(&mut line,3,&mut items),Ok(1));
+        assert_eq!(items.len(),1);
+        assert!(line.line.is_empty());
+        println!("DR59_BOUNDARIES exact singleton/blocked/partial/full");
+    }
     pub(crate) struct Batch { line:Line, items:Vec<Late>, count:usize }
     impl Batch {
         pub(crate) fn new(done:&[(usize,u64)])->Self {
@@ -110,6 +130,7 @@ impl lane::Work for Probe {
     }
 }
 fn main(){
+    relay::exact_boundaries();
     unsafe{gpu_init();}
     for (name,gpu,blocked,count) in [("cpu_single",false,false,1),("cpu_burst",false,false,64),("cpu_blocked",false,true,64),("gpu_ready",true,false,8),("gpu_blocked",true,true,8)] {
         for sample in 0..144 {
