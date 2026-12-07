@@ -2723,6 +2723,20 @@ impl State {
                         let index = heap.index(handle).expect("bounded sampler table");
                         Self::table_entry_at(list, u, host, index, handle);
                     }
+                } else if !baseline {
+                    // The group did not qualify for a single heap. Resolve
+                    // each actual entry, preserving earlier-heap precedence.
+                    // Its root table is already known here.
+                    for u in &group.entries {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if handle == table {
+                            if let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) {
+                                Self::table_entry_at(list, u, host, index, handle);
+                            }
+                        } else {
+                            self.table_entry_handle(list, u, handle);
+                        }
+                    }
                 } else {
                     for u in &group.entries {
                         self.table_entry(list, u, compute);
@@ -5360,6 +5374,11 @@ impl State {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
+        self.table_entry_handle(list, u, handle);
+    }
+
+    #[inline]
+    fn table_entry_handle(&self, list: &HostList, u: &UsedResource, handle: u64) {
         let Some(heap) = self.heap_of(handle) else {
             return;
         };
