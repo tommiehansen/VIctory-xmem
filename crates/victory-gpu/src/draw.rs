@@ -2071,8 +2071,8 @@ impl State {
             }
         }
         if !pending.is_empty() {
-            let first = if has_minimum {
-                list.prepare_native_raw_minimum(&pending)?
+            let first = if has_minimum && pending.len() == 1 {
+                list.prepare_native_raw_minimum_owned(pending.pop()?)?
             } else {
                 list.prepare_native_raw(&pending)?
             };
@@ -6749,10 +6749,10 @@ fn dev2_minimum_lease_bind_paired() {
     let _canon=crate::records::canon();
     let (source,ptr)=host.upload_buffer(32).unwrap();
     unsafe {for i in 0..8 {ptr.cast::<u32>().add(i).write((i as u32+1)*17);}}
-    let mut records=[[0u64;4];2];
-    let [a,b]=&mut records;
-    let prepared=[crate::records::dev2_minimum_prepared(&source,a,16),
-        crate::records::dev2_minimum_prepared(&source,b,32)];
+    const N:usize=256;
+    let mut records=vec![[0u64;4];N];
+    let prepared:Vec<_>=records.iter_mut().enumerate().map(|(i,slot)|
+        crate::records::dev2_minimum_prepared(&source,slot,if i%2==0 {16}else{32})).collect();
     let heap_desc=[1u64 | (1 << 32),1,0,0];
     let mut heap=std::ptr::null();
     assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
@@ -6773,8 +6773,8 @@ void main() {{
     uint length=0;
     {}
     uint at={address};
-    uint2 v=0;
-    if(at!=0xfffffff0) v=input.Load2(at);
+    // match the translated native raw load: sentinel selection, no branch
+    uint2 v=input.Load2(at);
     output.Store2(0,v);
 }}
 "#,if candidate {""}else{"input.GetDimensions(length);"});
@@ -6799,8 +6799,7 @@ void main() {{
         }
     };
     let pipelines:[Vec<_>;2]=[false,true].map(|candidate|[0,12,16].map(|offset|make(candidate,offset)).into());
-    const N:usize=256;
-    for mode in [0,1,2] {
+    for mode in [0,1,2,3] {
         let measure=|candidate:bool| {
             let list=host.new_list().unwrap();
             let out=host.uav_buffer((N*256) as u64).unwrap();
@@ -6815,19 +6814,19 @@ void main() {{
             for i in 0..N {
                 let kind=if mode==0 {0}else{i%3};
                 let offset=[0u32,12,16][kind];
-                let idx=if mode==2 {i%2}else{0};
-                let len=if idx==0 {16}else{32};
+                let idx=match mode {2=>i%2,3=>i,_=>0};
+                let len=prepared[idx].len();
                 let p=&pipelines[usize::from(candidate)][kind];
                 let begin=std::time::Instant::now();
                 let record=prepared[idx].clone();
                 let selected=if candidate {
-                    list.prepare_native_raw_minimum(std::slice::from_ref(&record))
+                    list.prepare_native_raw_minimum_owned(record)
                 } else {
                     list.prepare_native_raw(std::slice::from_ref(&record))
                 }.unwrap();
                 let selected=if let RootType::Other(kind)=p.stages[0].translated().host.user_data[0].root
                     && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
-                { victory_shader::emit::native_minimum_index(selected,record.len(),minimum).unwrap() }
+                { victory_shader::emit::native_minimum_index(selected,len,minimum).unwrap() }
                 else { selected };
                 assert!(state.bind_native(&list,p,true,&[(2,0,selected)]));
                 let ns=begin.elapsed().as_nanos();
@@ -6858,7 +6857,7 @@ void main() {{
             (cold,elapsed,submit)
         };
         let _=(measure(false),measure(true));
-        for pair in 0..16 {
+        for pair in 0..32 {
             let (base,cand)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
             println!("DEV2_A5_MINIMUM_LEASE mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} bind_base_ns={} bind_candidate_ns={} submit_base_ns={} submit_candidate_ns={}",base.0,cand.0,base.1,cand.1,base.2,cand.2);
         }
