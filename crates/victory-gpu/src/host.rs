@@ -3868,17 +3868,19 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`Flight`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
-fn read_backs(list: &HostList) {
+fn read_backs(list: &HostList) -> std::sync::MutexGuard<'_, Deferred> {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     let mut deferred = list.deferred();
     for observe in &deferred.after_gpu {
         observe();
     }
-    if list.replay_sequence.load(Ordering::Acquire)!=0 {
-        crate::texback::land_reusable(&deferred.texture_backs);
-    } else {
-        crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+    if !deferred.texture_backs.is_empty() {
+        if list.replay_sequence.load(Ordering::Acquire)!=0 {
+            crate::texback::land_reusable(&deferred.texture_backs);
+        } else {
+            crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+        }
     }
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
@@ -3916,6 +3918,7 @@ fn read_backs(list: &HostList) {
             }
         }
     }
+    deferred
 }
 
 impl Host {
@@ -4269,7 +4272,7 @@ impl Host {
                     last = flight.number;
                     placed_landed(last);
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        drop(read_backs(flight.lists[i].host()));
                     }
                     if !flight.native_queries.is_empty() {
                         let completed = unsafe { self.fence.GetCompletedValue() };
@@ -4983,18 +4986,18 @@ impl Host {
         } else { false };
         if query_enabled {
             for (list,snapshot) in runs.iter().zip(&native_queries) {
-                read_backs(list);
+                let deferred=read_backs(list);
                 if let Some(snapshot)=snapshot {snapshot.land(query_completed);}
-                for &(at,what,bytes) in &list.deferred().writes {
+                for &(at,what,bytes) in &deferred.writes {
                     crate::query::guest::Submission::resolve_written(what,snapshot.as_ref()).write(at as *mut u8,bytes);
                 }
             }
         } else {
-            // Keep frozen #779's original publication loop, with no
-            // per-word native check or snapshot indexing on fallback.
+            // Publish readbacks before bottom-of-pipe values, under one
+            // deferred guard. No native check per fallback result.
             for list in runs {
-                read_backs(list);
-                for &(at,what,bytes) in &list.deferred().writes {
+                let deferred=read_backs(list);
+                for &(at,what,bytes) in &deferred.writes {
                     what.write(at as *mut u8,bytes);
                 }
             }
