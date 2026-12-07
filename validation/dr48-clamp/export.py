@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Translate only resource-binding annotations for the isolated Vulkan oracle."""
+"""Translate binding annotations and explicit unsigned atomic literals for Vulkan."""
 from pathlib import Path
 import hashlib
 
@@ -14,6 +14,15 @@ for binding, name in enumerate(("src0", "src1", "src2", "src3", "jobs", "dst_arg
     old = f"{kind} {name} : register({register});"
     assert source.count(old) == 1, old
     source = source.replace(old, f"[[vk::binding({binding}, 0)]] {old}")
+# HLSL accepts implicit signed-to-unsigned conversion here; glslang
+# emitted a signed OpAtomicOr operand for a uint result. Preserve the
+# numerical values and operations, explicitly type the literal operands.
+for old, new, count in (
+    ("budget.InterlockedOr(0, 0, before)", "budget.InterlockedOr(0u, 0u, before)", 3),
+    ("budget.InterlockedAdd(12, 1, told)", "budget.InterlockedAdd(12u, 1u, told)", 2),
+):
+    assert source.count(old) == count, old
+    source = source.replace(old, new)
 common = "#define WIDEST 1048576u\n#define REST 1\n#define PREFIX 1\n#define ONE_DIM 1\n"
 variants = {
     "original": "",
