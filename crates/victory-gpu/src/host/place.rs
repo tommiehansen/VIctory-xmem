@@ -247,7 +247,10 @@ impl HostList {
             || from.left(src) < len || to.left(dst) < len { return false; }
         let Some(host) = host() else { return false; };
         let (from_at, to_at) = (from.offset(src), to.offset(dst));
-        if !native_copy_bounds(&from.buffer, from_at, &to.buffer, to_at, len) { return false; }
+        if (from_at | to_at | len)&3!=0 || from.buffer.as_raw()==to.buffer.as_raw()
+            || !from.native_buffer_width(false).is_some_and(|width|from_at.checked_add(len).is_some_and(|end|end<=width))
+            || !to.native_buffer_width(false).is_some_and(|width|to_at.checked_add(len).is_some_and(|end|end<=width))
+        {return false;}
         // All refusals occur before recording or binder maintenance.
         before();
         // Refresh retains the actual placed owners through retirement.

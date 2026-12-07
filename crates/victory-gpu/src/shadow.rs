@@ -31,6 +31,8 @@ use crate::watch::PAGE;
 pub(crate) struct Shadow {
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
+    // Immutable descriptor facts for native transfer admission.
+    native_buffer: std::sync::OnceLock<Option<(u64,bool)>>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -1045,6 +1047,17 @@ impl Shadow {
     }
 
     /// The bytes of the host buffer.
+    pub(crate) fn native_buffer_width(&self, uav:bool) -> Option<u64> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        let (width, writable)=(*self.native_buffer.get_or_init(|| {
+            // SAFETY: immutable metadata of this retained resource.
+            let desc=unsafe {self.buffer.GetDesc()};
+            (desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER).then_some(
+                (desc.Width,desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+        }))?;
+        (!uav || writable).then_some(width)
+    }
+
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
         *self
@@ -1058,6 +1071,7 @@ impl Shadow {
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
             width: Default::default(),
+            native_buffer: Default::default(),
             buffer,
             data,
             gpu,
