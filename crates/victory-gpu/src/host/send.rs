@@ -83,6 +83,9 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    // Cached snapshots request explicit WRITE_BACK system memory. They
+    // are never returned to the ordinary upload pool.
+    cached_snapshot: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -92,6 +95,9 @@ impl Drop for Memory {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Ordering::Relaxed);
         COUNTS[ALIVE_BYTES].fetch_sub(self.size, Ordering::Relaxed);
+        if self.cached_snapshot {
+            CACHED_SNAPSHOT_LIVE.fetch_sub(self.size, Ordering::AcqRel);
+        }
     }
 }
 
@@ -268,6 +274,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
                 buffer,
                 data: data as usize,
                 size,
+                cached_snapshot:false,
             }
         }
     };
@@ -283,6 +290,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 /// needed in that time. Those are spare, with no submission, and the ones
 /// they were with have run: dropped here.
 pub(super) fn give_back(memory: Memory) {
+    // All queued consumers have retired. Never mix WRITE_BACK snapshots
+    // into the ordinary UPLOAD allocation pool.
+    if memory.cached_snapshot {return;}
     let mut gone = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -666,8 +676,64 @@ pub(crate) struct StagedCapture {
     len: usize,
 }
 
+// Count every live mapped snapshot including pending/historical GPU
+// sources, not just entries in the CPU cache. The existing per-event and
+// pending-byte limits still apply. No new spare pool.
+const CACHED_SNAPSHOT_BUDGET:u64=64<<20;
+static CACHED_SNAPSHOT_LIVE:AtomicU64=AtomicU64::new(0);
+
+pub(crate) fn cached_snapshot(len:usize)->Option<StagedCapture>{
+    if !(1<<20..=8<<20).contains(&len){return None;}
+    let size=len.checked_next_multiple_of(65536)? as u64;
+    let host=super::host()?;
+    CACHED_SNAPSHOT_LIVE.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+        n.checked_add(size).filter(|&v|v<=CACHED_SNAPSHOT_BUDGET)).ok()?;
+    // Request WRITE_BACK explicitly, never use texture_staging's generic
+    // upload fallback: the CPU must be able to compare previous bytes.
+    let Some((buffer,data))=host.upload_in(size,true)else{
+        CACHED_SNAPSHOT_LIVE.fetch_sub(size,Ordering::AcqRel);
+        return None;
+    };
+    if data.is_null() || (data as usize)%64!=0{
+        CACHED_SNAPSHOT_LIVE.fetch_sub(size,Ordering::AcqRel);
+        return None;
+    }
+    name(&buffer,||"semantic cached snapshot (write-back host memory)".into());
+    COUNTS[LARGEST].fetch_max(size,Ordering::Relaxed);
+    COUNTS[ALIVE].fetch_add(1,Ordering::Relaxed);
+    COUNTS[ALIVE_BYTES].fetch_add(size,Ordering::Relaxed);
+    COUNTS[MADE].fetch_add(1,Ordering::Relaxed);
+    let memory=Memory{buffer,data:data as usize,size,cached_snapshot:true};
+    Some(StagedCapture{memory:std::sync::Arc::new(memory),offset:0,len:size as usize})
+}
+
 impl StagedCapture {
     pub(crate) fn len(&self)->usize { self.len }
+
+    pub(crate) fn retained_bytes(&self)->usize{
+        if self.memory.cached_snapshot{self.memory.size as usize}else{self.len}
+    }
+
+    pub(crate) fn cached_unique(&self)->bool{
+        self.memory.cached_snapshot && std::sync::Arc::strong_count(&self.memory)==1
+    }
+
+    pub(crate) fn cached_ptr(&self)->*mut u8{
+        assert!(self.memory.cached_snapshot);
+        (self.memory.data+self.offset) as *mut u8
+    }
+
+    // Only the caller's initialized logical subrange may be exposed.
+    // The returned Arc also prohibits mutation/reuse of this allocation
+    // until the actual GPU consumer fence has completed.
+    pub(crate) fn cached_slice(&self,from:usize,to:usize)->Option<Self>{
+        if !self.memory.cached_snapshot || from>=to || to>self.len{return None;}
+        #[cfg(target_arch="x86_64")]
+        unsafe{std::arch::x86_64::_mm_sfence();}
+        #[cfg(not(target_arch="x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Some(Self{memory:self.memory.clone(),offset:self.offset.checked_add(from)?,len:to-from})
+    }
 
     /// The reserved slice is exclusively writable until its publication.
     pub(crate) unsafe fn write_snapshot(&self,bytes:&[u8]){
@@ -887,6 +953,10 @@ pub(super) static DIRECT_CAPTURE_BYTES:std::sync::atomic::AtomicU64=std::sync::a
 pub(super) static STAGED_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static PARALLEL_SNAPSHOT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static CACHED_SNAPSHOT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static SERIAL_SNAPSHOT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 struct MappedRun {
     at:usize,
@@ -1152,6 +1222,8 @@ impl EventUpload {
             }
             crate::shadow::wide_each(work.len(),move |i|work[i].finish());
         }else if reserved_count!=0{
+            #[cfg(test)]
+            SERIAL_SNAPSHOT_BYTES.fetch_add(reserved_bytes as u64,Ordering::Relaxed);
             for write in &mut captured.writes{
                 write.finish_reserved_snapshot();
             }
