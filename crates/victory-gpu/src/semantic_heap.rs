@@ -222,16 +222,14 @@ impl Capture {
     }
 
     #[cfg(windows)]
-    fn reserve_shared_snapshot(&mut self,arena:&mut crate::host::send::EventStaging){
+    fn reserve_shared_snapshot(&mut self,arena:&mut crate::host::send::EventStaging)->usize{
         if let Payload::Shared{from,to,reserved,..}=&mut self.payload{
             debug_assert!(reserved.is_none());
-            *reserved=arena.reserve_snapshot(*to-*from);
+            let len=*to-*from;
+            *reserved=arena.reserve_snapshot(len);
+            if reserved.is_some(){return len;}
         }
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn has_reserved_snapshot(&self)->bool{
-        matches!(&self.payload,Payload::Shared{reserved:Some(_),..})
+        0
     }
 
     #[cfg(windows)]
@@ -265,6 +263,9 @@ pub(crate) struct Captured {
     pub(crate) writes: Vec<Capture>,
     #[cfg(windows)]
     pub(crate) replenish: bool,
+    // Exact successful reservations, counted during the existing drain.
+    #[cfg(windows)]
+    pub(crate) reserved: (usize,usize),
 }
 
 // Only outstanding large captures are tracked. They already own a
@@ -1232,7 +1233,7 @@ impl Graphics {
     }
 
     pub(crate) fn take_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Captured,()> {
-        Ok(self.take_upload_at(proof,boundary)?.unwrap_or_else(||Captured{proof:proof.clone(),writes:Vec::new(),#[cfg(windows)] replenish:false}))
+        Ok(self.take_upload_at(proof,boundary)?.unwrap_or_else(||Captured{proof:proof.clone(),writes:Vec::new(),#[cfg(windows)] replenish:false,#[cfg(windows)] reserved:(0,0)}))
     }
 
     pub(crate) fn take_upload_at(&mut self,proof:&HeapProof,boundary:Option<Boundary>)->Result<Option<Captured>,()> {
@@ -1277,6 +1278,8 @@ impl Graphics {
         };
         self.submitted_revision=target;
         #[cfg(windows)]
+        let mut reserved=(0usize,0usize);
+        #[cfg(windows)]
         let replenish={
             // Dense shared snapshots only need a staging slice if they
             // survived the drain. For disjoint ordered writes reserve
@@ -1294,7 +1297,10 @@ impl Graphics {
                 if ordered{
                     if let Some(arena)=&mut self.staging{
                         if self.pending.is_empty(){arena.rewind_if_idle();}
-                        for w in &mut writes{w.reserve_shared_snapshot(arena);}
+                        for w in &mut writes{
+                            let bytes=w.reserve_shared_snapshot(arena);
+                            if bytes!=0{reserved.0+=1;reserved.1+=bytes;}
+                        }
                     }
                 }
             }
@@ -1306,7 +1312,7 @@ impl Graphics {
             }
             self.model.is_none() && self.staging.is_none()
         };
-        Ok(Some(Captured {proof:proof.clone(),writes,#[cfg(windows)] replenish}))
+        Ok(Some(Captured {proof:proof.clone(),writes,#[cfg(windows)] replenish,#[cfg(windows)] reserved}))
     }
 
     /// Independent diagnostic comparison, not a production refresh path.

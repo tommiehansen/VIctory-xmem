@@ -1132,22 +1132,20 @@ impl EventUpload {
         // Complete the immutable CPU copies outside the registry lock.
         // Only large independent dense slices use the existing bounded
         // worker pool. Small/unaffected submissions allocate no work list.
-        let mut reserved_count=0;
-        let mut reserved_bytes=0usize;
-        for write in &captured.writes{
-            if write.has_reserved_snapshot(){
-                reserved_count+=1;
-                reserved_bytes+=write.len();
-            }
-        }
+        // The drain already knows which reservations succeeded. In the
+        // ordinary no-reservation path there is no extra walk of the writes.
+        let (reserved_count,reserved_bytes)=captured.reserved;
         if reserved_count>=2 && reserved_bytes>4<<20{
-            let work:Vec<_>=captured.writes.iter_mut()
-                .filter_map(crate::semantic_heap::Capture::take_reserved_snapshot).collect();
+            let mut work=Vec::with_capacity(reserved_count);
+            work.extend(captured.writes.iter_mut()
+                .filter_map(crate::semantic_heap::Capture::take_reserved_snapshot));
+            debug_assert_eq!(work.len(),reserved_count);
+            debug_assert_eq!(work.iter().map(|w|w.len()).sum::<usize>(),reserved_bytes);
             // wide_each is a synchronous join. Each copy fences its own
             // write-combined stores before signaling worker completion.
             // Neither the registry lock nor live title memory is involved.
             #[cfg(test)]
-            PARALLEL_SNAPSHOT_BYTES.fetch_add(work.iter().map(|w|w.len() as u64).sum(),Ordering::Relaxed);
+            PARALLEL_SNAPSHOT_BYTES.fetch_add(reserved_bytes as u64,Ordering::Relaxed);
             crate::shadow::wide_each(work.len(),move |i|work[i].finish());
         }else if reserved_count!=0{
             for write in &mut captured.writes{
