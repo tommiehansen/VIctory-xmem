@@ -1499,3 +1499,69 @@ New material candidate prc/dr18-pipeline-device-facts-stage-stack-20261207 produ
 ### Root Table
 New isolated prc/dr14-root-table-empty-proof-20261207 code f32f7e9411ce167a43c29cc2cdb48169a6feeaa5, workflow 930893e78fbbe8511f573c7712bcf3682b52edc4 [CI47790115249](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47790115249) queued. Addresses prior mutation +0.1984% by clearing only table-valid mask, lazily reading epoch only after table/write bit proof, overwriting stale write mask upon first publish, retaining epoch and invalid-param guards. New unit oracle covers invalidation, stale write proof, 0/63/64 params, epoch mismatch, no epoch lookup for known miss; existing actual WARP root SRV 80 paired five-case strict gate. Does not import or duplicate Dev's root-offset Arc/entry optimization 73cf5450. Root UAV/graphics/mesh broader actual execution still outstanding. 
 Other open blockers #731/A1/Buffer Sweep/Empty Lists/A2/A3/A6/#670 unchanged; no public promotion or regression waiver. New CI status at final inspection: Shadow IA/Device Facts/#608 running, Root Table queued.
+
+
+## PRC — regression repair continuation (2026-12-07)
+Re-read live PR and Lead registers. Latest prior 09:20 UTC checkpoint supersedes 5caf4625. Dev2 A5 CI47744704922 host/fallback failed, shader passed; native64 DPP CI47744523672 exact/export and Linux pass, final ACO failed. No qualified handoff at inspection; no other-owner edits.
+
+### Root Table
+[CI47790115249](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47790115249) SUCCESS at 930893e7, exact unit proof and 80 paired actual root SRV GPU dispatch arms. Paired preparation elapsed changes:
+| Workload | Paired elapsed change |
+|---|---:|
+| Warm | -69.5025% |
+| Mixed | -63.7161% |
+| Mutation | -0.4385% |
+| Epoch | -62.8758% |
+| Null | -66.4322% |
+Prior mutation regression cleared. Production source unchanged. Expanded test-only prc/dr14-root-table-uav-qualification-20261207 code 7397d2da2401e40a7b60a47a4d393afac071a60f, workflow pin c68534cbd9d55d4f693c440f0e350ede3dbee0db [CI47801837547](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47801837547) running. Actual root UAV dispatch with independent post-barrier readback of stored words, six cases incl. null and read-to-write proof upgrade, 96 paired UAV timings and original 80 SRV gates. Copied shadow writes observed in GPU readback, not native placed-memory CPU visibility. Actual graphics/mesh and placed write visibility remain unqualified; no promotion yet.
+
+### Shadow IA
+[CI47789443843](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47789443843) exact PASS, 160 pairs, strict FAIL two small positive medians.
+| Workload | Paired IA preparation change |
+|---|---:|
+| Warm | -64.9954% |
+| Mixed | -59.8650% |
+| Mutation | -4.9928% |
+| Reset state | -59.6374% |
+| Cold | -0.1776% |
+| Multi warm | -1.7630% |
+| Multi mixed | -1.5749% |
+| Multi mutation | -2.9203% |
+| Multi reset state | +0.0048% |
+| Multi cold | +0.0009% |
+New material prc/dr14-shadow-ia-active-slots-20261207 code a0a5fba4cbe923724addfaab9a36a1a1b52c23ff, workflow ca2bfacf51c4dfff3ce90179c0e2bfa4d7996314 [CI47801995781](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47801995781) running. Visit set bits only (ascending trailing_zeros), retain zero-filled holes and exact highest-slot count, baseline original full array scan. No change to lifetime, direct stamp or actual bindings. Add real two-slot PSO using slot31, 240 pairs across 15 strict workload medians. No hardware-only blocker, no publication until qualified.
+
+### #608
+[CI47789731021](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47789731021) exact PASS, strict FAIL.
+| Workload | Paired elapsed change |
+|---|---:|
+| Card stats 64 | -22.7511% |
+| Card stats 256 | -25.0469% |
+| Card stats 1024 | -24.1236% |
+| Upload 64/1 | +4.6534% |
+| Upload 64/16 | -2.1494% |
+| Upload 64/64 | +3.1111% |
+| Upload 256/1 | -5.4078% |
+| Upload 256/64 | +1.1638% |
+| Upload 256/256 | -1.2552% |
+| Upload 1024/1 | -6.1087% |
+| Upload 1024/256 | -2.0316% |
+| Upload 1024/1024 | -2.6044% |
+New material prc/event-dirty-scan-load-drain-20261207 production/test f619a2c97b939849d18845330653a9471d9e6d88 workflow 9ab59a47aa9a876b2fe959e5d3aacc5282b56dc4 [CI47802130847](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47802130847) running. Ordinary scan candidate replaces per-entry atomic exchange with acquire load; only touched entries lock dirty ranges and clear flag under same lock as publication. Clean-race publication retained for next scan, synchronized transition probe unchanged. New 256 race oracle and prior exact/concurrent/12 timing gates. Public body updated, verified head 1ce55c1 unchanged/Draft. No title repair claim.
+
+### Device Facts
+[CI47789541451](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47789541451) exact PASS, strict FAIL.
+| Workload | Paired full PSO construction change |
+|---|---:|
+| Absent PS | 0.0000% |
+| Compute | +0.1590% |
+| Graphics | -0.2941% |
+| Mesh | +0.3379% |
+| Mixed | -0.4210% |
+| Rectangles | +0.0311% |
+New prc/dr18-pipeline-device-facts-label-20261207 bba285ef library label storage, e218e86939a746ba90828f8c738f1f4659f504fa HostPipeline label reuse, workflow aedf503bf1b1e841c1f6e07c2a0e5f1fe8faba52 [CI47802340207](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47802340207) running. Format immutable shader display label once, reuse existing thread-local label capacity, exact HostPipeline.name and library diagnostic text oracle; binary library cache key unchanged. No borrowed-bytecode production overlap. Same six strict workload medians.
+
+### #731
+New prc/dr14-lazy-table-original-fallback-20261207 code 32ee5e6b1d40657e98d1543f157c93d1dad5dd38, workflow 4888fa9227fb3145325cff2206714dd21748ceab [CI47802640910](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47802640910) queued. Exact original upstream direct/eager scan restored (verified textual equality of full 6778-character function against 8c4e663); separate copied-read lazy function eliminates unreachable UAV-only hit path, sentinel and direct branches. No widened admission. Direct/eager test arms share identical production scan; timing differences on identical code alone do not prove causal regression, no gate relaxed. 72 paired direct/eager and 64 copied full binds, exact recording and output gates. Public body updated, verified facb756 unchanged/Draft. Gameplay zero reuse unresolved.
+
+Other outstanding A1, Buffer Sweep, Empty Lists, A2/A3/A6 and #670 unchanged. No public promotion, no upstream merges/force push. New CI at final inspection: four running, #731 queued.
