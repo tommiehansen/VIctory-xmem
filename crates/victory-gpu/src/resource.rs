@@ -5170,7 +5170,13 @@ mod tests {
             let measure=|candidate:bool|{
                 let heap=heaps[usize::from(candidate)];
                 for slot in 0..N{put(heap,slot,buffers[0]);}
-                crate::draw::test_buffer_sweep(heap,!candidate,true);
+                let (reset_spans,reset_visits,_)=crate::draw::test_buffer_sweep(heap,!candidate,true);
+                assert_eq!(reset_spans,vec![(base[0],base[0]+u64::from(N)*64)]);
+                assert_eq!(reset_visits,N as usize);
+                // The full pass can publish dirty marks while remaking reset views.
+                // Drain only these setup marks after verifying the complete reset;
+                // no concurrent publishers exist in this measured fixture.
+                heap.host().expect("host heap").buffer_changes();
                 let changed=|slot:u32|match mode{
                     "sparse"=>slot%128==0,
                     "overlap"=>slot%16==0,
