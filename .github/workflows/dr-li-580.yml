@@ -1,0 +1,22 @@
+name: Placeholder region native requalification
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-580-20261208']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib placeholder_region_cache_ -- --nocapture --test-threads=1
+      - run: cargo test --locked --release -p victory-gpu --lib placeholder_region_cache_ -- --nocapture --test-threads=1
+      - run: cargo check --locked -p victory-hle --lib
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib placeholder_region_cache_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee native-evidence.txt
+          git fetch --no-tags origin 49aa1dcd8fe3ab8f40fe159310e2abb3f2904548
+          git show 49aa1dcd8fe3ab8f40fe159310e2abb3f2904548:tools/benchmark-suite/portable-gpu/native_ports_report.py > native_ports_report.py
+          python native_ports_report.py --pr 580 --log native-evidence.txt --out native-summary.json
