@@ -5486,7 +5486,7 @@ impl State {
             self.drew(list, self.draw_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        if crate::query::guest::enabled() && (!ran || rects) {list.guest_query_uncertain();}
+        if (!ran || rects) && crate::query::guest::enabled() {list.guest_query_uncertain();}
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5595,7 +5595,7 @@ impl State {
             self.drew(list, self.draw_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        if crate::query::guest::enabled() && (!ran || self.topology==RECTANGLES) {list.guest_query_uncertain();}
+        if (!ran || self.topology==RECTANGLES) && crate::query::guest::enabled() {list.guest_query_uncertain();}
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
