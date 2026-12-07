@@ -359,6 +359,29 @@ pub(crate) mod native {
                 .iter().any(|r|r.start<end && start<r.end)
         }
 
+        // A second alias can reuse fully covered CPU bytes without another
+        // GPU copy. Validate and extend the lease under the same mutex.
+        pub(crate) fn map_scope_covered(&self,start:usize,len:usize,stamp:u64)->Option<MapLease>{
+            let end=start.checked_add(len)?;
+            if start>=end{return None;}
+            let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|
+                r.start<end && start<r.end && r.stamp!=stamp){return None;}
+            let mut at=start;
+            for r in &*mapped{
+                if r.end<=at{continue;}
+                if r.start>at{break;}
+                at=at.max(r.end);
+                if at>=end{break;}
+            }
+            if at<end{return None;}
+            mapped.try_reserve(1).ok()?;
+            let range=MapRange{start,end,stamp};
+            let index=mapped.partition_point(|r|r.start<=start);
+            mapped.insert(index,range);
+            Some(MapLease{piece:self.piece.clone(),range})
+        }
+
         // Called only after validating the live Registry and writer stamp.
         // Overlapping CPU scopes already own their system bytes. A newly
         // mapped view may land GPU bytes only in uncovered gaps.

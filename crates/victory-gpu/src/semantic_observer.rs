@@ -382,6 +382,12 @@ pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:u
     Some(view)
 }
 
+#[cfg(all(windows,test))]
+static PIECE_MAP_READBACKS:AtomicU64=AtomicU64::new(0);
+
+#[cfg(all(windows,test))]
+pub(crate) fn test_piece_map_readbacks()->u64{PIECE_MAP_READBACKS.load(Ordering::Relaxed)}
+
 /// Explicit synchronized readback only. No ordinary CPU probe may trigger
 /// a GPU wait or turn GPU ownership into immutable CPU ownership.
 /// The caller owns a live, CPU-accessible title allocation and its access
@@ -447,12 +453,30 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
         return ok.then_some((view,stamp,lease));
     }
     if !view.gpu_owned || view.read_only{return None;}
+    if map && lock.is_none(){
+        // A still-live alias already owns the complete requested CPU
+        // interval. Keep the existing synchronization and mapping proofs,
+        // but do not allocate, submit or overwrite any covered bytes.
+        let covered=crate::watch::stable_mapping(||{
+            if !private_piece_system(view.system,len) ||
+                !crate::texture::committed(view.system as *const u8,len){return None;}
+            read_registry(|r|{
+                let current=r.piece_view(address,len)?;
+                if !current.same_view(&view) || current.version!=view.version ||
+                    !r.piece_readback_allowed(current.version){return None;}
+                current.binding.map_scope_covered(current.system,len,stamp)
+            }).flatten()
+        }).flatten();
+        if let Some(covered)=covered{return Some((view,stamp,Some(covered)));}
+    }
     let back=host.read_back_buffer(len as u64)?;
     let list=host.new_list().ok()?;
     view.binding.retain(&list);list.keep(&back);
     unsafe{list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset,len as u64);}
     list.close();
     host.execute(&[&list]);
+    #[cfg(test)]
+    if map{PIECE_MAP_READBACKS.fetch_add(1,Ordering::Relaxed);}
     if unsafe{host.device.GetDeviceRemovedReason()}.is_err(){return None;}
     let mut mapped=std::ptr::null_mut();
     unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}

@@ -5153,6 +5153,19 @@ mod tests {
         assert_eq!(map(object,0,empty.as_ptr().cast(),&mut nested),S_OK);
         assert_eq!(nested,mapped);
         assert_eq!(&system[128..192],&[0x67;64]);
+        // A distinct resource with the complete interval already mapped
+        // must reuse its live CPU bytes, including unannounced writes.
+        let mut covered=null;
+        assert_eq!(create_at_address(null,address+128,&buffer(256),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut covered),S_OK);
+        let count=events::test_piece_map_readbacks();
+        let mut covered_data=std::ptr::null_mut();
+        let covered_read=[0usize,256];
+        assert_eq!(map(covered,0,covered_read.as_ptr().cast(),&mut covered_data),S_OK);
+        assert_eq!(covered_data,unsafe{mapped.add(128)});
+        assert_eq!(unsafe{std::slice::from_raw_parts(covered_data,64)},&[0x67;64]);
+        assert_eq!(events::test_piece_map_readbacks(),count);
+        unmap(covered,0,empty.as_ptr().cast());
+        assert_eq!(resource_release(covered),0);
         let first=[128usize,192];
         unmap(object,0,first.as_ptr().cast());
         expected[128..192].fill(0x67);
@@ -5171,7 +5184,9 @@ mod tests {
         // and require GPU landing to preserve the dirty overlap exactly.
         assert_eq!(map(alias,0,alias_read.as_ptr().cast(),&mut alias_data),S_OK);
         unsafe{alias_data.add(16).write_bytes(0x6e,32);}
+        let count=events::test_piece_map_readbacks();
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(events::test_piece_map_readbacks()-count,1,"partially covered Map must still read the uncovered GPU bytes");
         assert_eq!(alias_data,unsafe{mapped.add(1024)});
         assert_eq!(unsafe{std::slice::from_raw_parts(alias_data.add(16),32)},&[0x6e;32]);
         assert_eq!(unsafe{std::slice::from_raw_parts(mapped.add(256),8)},&[0xb7;8]);
