@@ -30,6 +30,10 @@ jobs:
           test "$(grep -c 'DR35_CBV_MATCHED case=' backlog.log)" -eq 40
           grep 'DR35_CBV_MATCHED_EXACT words=24960 groups=384 depth=2' backlog.log
           grep 'DR35_CBV_MATCHED_EXACT words=24960 groups=384 depth=8' backlog.log
+          cargo test --locked -p victory-shader --release --lib dr38_cbv_closed_replay -- --ignored --nocapture --test-threads=1 | tee replay.log
+          grep 'DR38_CBV_REPLAY_EXACT' replay.log
+          test "$(grep -c 'DR38_CBV_REPLAY_PAIR ' replay.log)" -eq 128
+          test "$(grep -c 'DR38_CBV_REPLAY_GATE ' replay.log)" -eq 12
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -38,3 +42,4 @@ jobs:
             cbv.log
             matched.log
             backlog.log
+            replay.log

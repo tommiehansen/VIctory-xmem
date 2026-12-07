@@ -1177,6 +1177,8 @@ thread_local! {
     // Test-only controlled prefix submissions, never used by the renderer.
     pub(crate) static DR37_BACKLOG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static DR37_OBSERVED_BACKLOG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static DR38_REPLAY_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static DR38_REPLAY_SAMPLES: std::cell::RefCell<Vec<[f64;3]>> = const { std::cell::RefCell::new(Vec::new()) };
     // recording, ExecuteCommandLists, signal+fence wait, close-to-fence
     pub(crate) static DR33_SUBMIT_TIMES: std::cell::Cell<[f64;4]> = const { std::cell::Cell::new([0.0;4]) };
 }
@@ -1703,6 +1705,7 @@ impl Host {
                 DR37_OBSERVED_BACKLOG.set(depth);
                 Some((gate,done,held,source,dest))
             } else { None };
+            let replay_cmd=(DR38_REPLAY_COUNT.get()!=0).then(||command.clone());
             let submitting = std::time::Instant::now();
             queue.ExecuteCommandLists(&[Some(command)]);
             let submit = submitting.elapsed().as_secs_f64()*1e6;
@@ -1753,6 +1756,45 @@ impl Host {
                 };
                 rb.Unmap(0, None);
                 out.push(words);
+            }
+            DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().clear());
+            if let Some(command)=replay_cmd {
+                let replay=DR38_REPLAY_COUNT.get();
+                assert!(persistent && depth==0 && replay<=32);
+                assert!(d.views.iter().all(|v|matches!(v,View::Cbv(_)|View::RawUav(_))));
+                // Buffer states decay to COMMON after completed submission.
+                // Keep the original allocator, resources and descriptors.
+                let (_,query_readback)=stamps.as_ref().expect("timestamps");
+                let frequency=queue.GetTimestampFrequency().map_err(err)? as f64;
+                let replay_fence:ID3D12Fence=dev.CreateFence(0,D3D12_FENCE_FLAG_NONE).map_err(err)?;
+                let mut last_stamp=0u64;
+                for ticket in 1..=u64::from(replay) {
+                    let started=std::time::Instant::now();
+                    queue.ExecuteCommandLists(&[Some(command.clone())]);
+                    let submit=started.elapsed().as_secs_f64()*1e6;
+                    queue.Signal(&replay_fence,ticket).map_err(err)?;
+                    while replay_fence.GetCompletedValue()<ticket {
+                        if let Err(e)=dev.GetDeviceRemovedReason(){return Err(format!("device removed: {}",err(e)));}
+                        std::thread::yield_now();
+                    }
+                    let total=started.elapsed().as_secs_f64()*1e6;
+                    let mut p=std::ptr::null_mut();
+                    query_readback.Map(0,None,Some(&mut p)).map_err(err)?;
+                    let first=p.cast::<u64>().read_unaligned();
+                    let last=p.cast::<u64>().add(1).read_unaligned();
+                    query_readback.Unmap(0,None);
+                    assert!(last>=first && last>last_stamp,"replayed timestamp advances");
+                    last_stamp=last;
+                    let gpu=(last-first) as f64*1e6/frequency;
+                    for ((_,size,n,rb),expected) in uavs.iter().zip(&out) {
+                        assert!(size.is_none());
+                        let mut p=std::ptr::null_mut();
+                        rb.Map(0,None,Some(&mut p)).map_err(err)?;
+                        assert_eq!(std::slice::from_raw_parts(p.cast::<u32>(),*n as usize),expected.as_slice(),"closed list replay readback");
+                        rb.Unmap(0,None);
+                    }
+                    DR38_REPLAY_SAMPLES.with(|v|v.borrow_mut().push([submit,total,gpu]));
+                }
             }
             drop(keep);
             Ok(out)

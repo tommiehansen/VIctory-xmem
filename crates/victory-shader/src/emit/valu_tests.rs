@@ -3313,3 +3313,73 @@ fn dr37_cbv_matched_depth(depth:u32) {
     DR37_BACKLOG.set(0);
     println!("DR35_CBV_MATCHED_EXACT words={exact} groups=384 depth={depth}");
 }
+
+#[test]
+#[ignore = "closed-list replay isolates Submit from recording/allocation jitter"]
+fn dr38_cbv_closed_replay() {
+    use super::host::{DR33_BATCH,DR34_PERSISTENT,DR33_SUBMIT_TIMES,DR38_REPLAY_COUNT,DR38_REPLAY_SAMPLES};
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    DR34_PERSISTENT.set(true);
+    DR38_REPLAY_COUNT.set(8);
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let mut exact=0u64;
+    for case in [4usize,7] {
+        let (count,offset,mode)=DR21_CBV_CASES[case];
+        lower::TEST_CBV_ROW_REUSE.set(false);
+        let baseline=dr21_cbv_rows_shader(case);
+        lower::TEST_CBV_ROW_REUSE.set(true);
+        let candidate=dr21_cbv_rows_shader(case);
+        assert_ne!(baseline.dxil,candidate.dxil);
+        let (r0,p0)=host.compute_pipeline(&baseline).unwrap();
+        let (r1,p1)=host.compute_pipeline(&candidate).unwrap();
+        for batch in [19u32,128] {
+            DR33_BATCH.set(batch);
+            let dispatch=|arm:usize,input:u32|{
+                let (shader,root,pso)=if arm==0{(&baseline,&r0,&p0)}else{(&candidate,&r1,&p1)};
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                let value=if mode==1{(input&15)*4}else{input};
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0{ud[u.index as usize]=value;}
+                }
+                let out=host.dispatch(root,pso,&Dispatch{
+                    roots:vec![(0,Root::Constants(ud))],views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("closed-list replay");
+                let byte=offset.wrapping_add(match mode{0=>input.wrapping_mul(16),1=>value,_=>0});
+                for k in 0..count {
+                    let at=byte.wrapping_add(4*k)/4;
+                    if at<data.len() as u32{assert_eq!(out[0][k as usize],data[at as usize]);}
+                }
+                let replay=DR38_REPLAY_SAMPLES.with(|v|v.borrow().clone());
+                assert_eq!(replay.len(),8);
+                (out,DR33_SUBMIT_TIMES.get()[1],replay)
+            };
+            let mut all=[Vec::<[f64;3]>::new(),Vec::new()];
+            let mut fresh=[Vec::<f64>::new(),Vec::new()];
+            for block in 0..4 {
+                for pair in 0..8 {
+                    let input=if pair==7{0x0fff_ffff}else{(block*8+pair) as u32%16};
+                    let (a,b)=if (block+pair)%2==0{(dispatch(0,input),dispatch(1,input))}else{let b=dispatch(1,input);(dispatch(0,input),b)};
+                    assert_eq!(a.0,b.0);exact+=u64::from(count)*18;
+                    fresh[0].push(a.1);fresh[1].push(b.1);
+                    all[0].extend_from_slice(&a.2);all[1].extend_from_slice(&b.2);
+                    println!("DR38_CBV_REPLAY_PAIR case={case} batch={batch} block={block} pair={pair} fresh={:.3},{:.3} a={:?} b={:?}",a.1,b.1,a.2,b.2);
+                }
+            }
+            let stats=|mut v:Vec<f64>|{
+                v.sort_by(f64::total_cmp);
+                let n=v.len();[(v[(n-1)/2]+v[n/2])*0.5,v[(n*95).div_ceil(100)-1],v[(n*99).div_ceil(100)-1]]
+            };
+            for phase in 0..3 {
+                let a=stats(all[0].iter().map(|x|x[phase]).collect());
+                let b=stats(all[1].iter().map(|x|x[phase]).collect());
+                println!("DR38_CBV_REPLAY_GATE case={case} batch={batch} phase={phase} baseline={a:?} candidate={b:?} strict={}",if b[0]<=a[0]&&b[2]<=a[2]{"PASS"}else{"FAIL"});
+            }
+            println!("DR38_CBV_FRESH case={case} batch={batch} baseline={:?} candidate={:?}",stats(fresh[0].clone()),stats(fresh[1].clone()));
+        }
+    }
+    DR38_REPLAY_COUNT.set(0);DR33_BATCH.set(1);DR34_PERSISTENT.set(false);
+    assert_eq!(exact,1152*u64::from(DR21_CBV_CASES[4].0+DR21_CBV_CASES[7].0));
+    println!("DR38_CBV_REPLAY_EXACT words={exact}");
+}
