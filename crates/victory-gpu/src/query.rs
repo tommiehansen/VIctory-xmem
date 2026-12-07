@@ -136,6 +136,20 @@ static FUNCTIONS: Table<24> = {
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that lies in the heap.
 /// `None` if not an occlusion resolve on one of our occlusion heaps.
+pub(crate) fn has_resolved_answers(this: This, kind: u32) -> bool {
+    kind == OCCLUSION && heap(this).is_some_and(|h| h.desc.kind == HEAP_OCCLUSION)
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr61_test_resolved_heap() -> This {
+    let desc=Desc {kind:HEAP_OCCLUSION,count:1,nodes:0};
+    let mut result=std::ptr::null();
+    assert_eq!(create(std::ptr::null(),&desc,&HEAP_IIDS[0],&mut result),S_OK);
+    let (_answers,at)=resolved(result,OCCLUSION,0,1).unwrap();
+    crate::queue::Written::Own(37).write(at[0] as *mut u8,8);
+    result
+}
+
 pub(crate) fn resolved(
     this: This,
     kind: u32,
