@@ -2358,6 +2358,68 @@ mod tests {
         drawn
     }
 
+
+    // Independently exercise the new guest shader lowering, not the HLSL
+    // fixture used to verify the command-list ABI and root binding.
+    #[test]
+    #[cfg(windows)]
+    fn dr19_translated_quad_coverage_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let words = [
+            0x7E00_02F2u32, 0x7E02_02F2, 0x7E04_02F2, 0x7E06_02F2,
+            0xF800_180F, 0x0302_0100, 0xBF81_0000,
+        ];
+        let sig = |name: &str, kind, interp, usage| SigElement {
+            name:name.into(), index:0, kind, comp:9, interp,
+            row:Some(0), col:0, cols:4, usage, half:false,
+        };
+        let position = sig("SV_Position",3,4,3);
+        let target = sig("SV_Target",16,0,15);
+        let translate = |masked:bool| {
+            let native=emit_native(&words,1<<1 | 1<<8 | 1<<9);
+            let isg1=container::signature(std::slice::from_ref(&position),true);
+            let osg1=container::signature(std::slice::from_ref(&target),false);
+            let bytes=crate::dxbc::build(&[(FourCC::ISG1,&isg1),(FourCC::OSG1,&osg1)]);
+            let c=Container::parse(&bytes).unwrap();
+            let p=ir::build(&native.patched_code(),native.wave64,native.vgprs).unwrap();
+            let st=structure::structure(&p).unwrap();
+            let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+            let io=io::raise(&p,&native).unwrap();
+            let run=||emit(&c,&native,&p,&st,&io,&res);
+            if masked {with_quad_coverage(run)} else {run()}
+        };
+        let plain=translate(false).unwrap();
+        let masked=translate(true).unwrap();
+        assert_eq!(plain.dxil,translate(false).unwrap().dxil);
+        assert_ne!(plain.dxil,masked.dxil);
+        assert!(!plain.user_data.iter().any(|u|u.root==RootType::Other(USER_PIXEL_MASK)));
+        let index=masked.user_data.iter().find(|u|u.root==RootType::Other(USER_PIXEL_MASK)).unwrap().index;
+        let ms=triangle_mesh(TRIANGLE).unwrap();
+        let host=Host::new(true).expect("actual WARP device");
+        let root=host.root_signature_for(&[
+            (&ms,D3D12_SHADER_VISIBILITY_MESH),(&masked,D3D12_SHADER_VISIBILITY_PIXEL)
+        ]).expect("masked root signature");
+        let pso=host.mesh_pipeline_with(&root,&ms.dxil,&masked.dxil).expect("masked mesh PSO");
+        for bits in 0..16u32 {
+            let mut data=vec![0;masked.user_data_dwords() as usize];
+            data[index as usize]=bits;
+            let texels=host.draw(&root,&pso,&Draw {
+                roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(data))],
+                textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+            }).expect("actual masked draw");
+            assert_eq!(texels.len(),256);
+            for (i,pixel) in texels.iter().enumerate() {
+                let lane=(i%2)+2*((i/16)%2);
+                assert_eq!(pixel[0]!=0.0,bits&(1<<lane)!=0,"mask={bits:#x} pixel={i}");
+            }
+            println!("DR19_TRANSLATED_MASK bits={bits:#x} pixels={}",texels.len());
+        }
+    }
+
     /// A wave32 pixel program's own lane number is 0 to 31 also where the
     /// host runs it in waves of 64, the upper half of them as the lower: each
     /// number is taken by as many pixels. (The window glass dithers with it;

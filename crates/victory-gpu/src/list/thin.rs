@@ -1054,6 +1054,25 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn dr19_thin_sample_mask_order_and_reset() {
+        let list=super::super::boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_ref(&*list).cast();
+        assert!(super::super::host_list(this).is_some());
+        assert_ne!(table(true)[142],super::super::NEWER_LIST_FUNCTIONS.0[142]);
+        let mask=0x0001_0000_0001_0000u64;
+        let stream=[SAMPLE_MASK_X | 1<<16,mask];
+        assert_eq!(translate(this,&stream,||false),(1,false));
+        super::super::with_state(this,|host,state| {
+            assert_eq!(state.quad_sample_zero(),0b1010);
+            state.replay(host);
+            assert_eq!(state.quad_sample_zero(),0b1010);
+            state.reset(std::ptr::null());
+            assert_eq!(state.quad_sample_zero(),15);
+        });
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
