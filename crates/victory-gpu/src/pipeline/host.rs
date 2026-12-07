@@ -1356,6 +1356,8 @@ fn root_signature(
     let hit = BLOBS.lock().unwrap_or_else(|e|e.into_inner()).get(&key).cloned();
     if let Some(bytes) = hit {
         // A failure follows the original serializer path, including diagnostics.
+        #[cfg(test)]
+        TEST_ROOT_CREATES.set(TEST_ROOT_CREATES.get()+1);
         if let Ok(root) = unsafe { device.CreateRootSignature(0,&bytes) } {
             return Ok((root,bytes.to_vec()));
         }
@@ -1414,6 +1416,8 @@ fn root_signature_uncached(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        #[cfg(test)]
+        TEST_ROOT_CREATES.set(TEST_ROOT_CREATES.get()+1);
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
 }
@@ -1840,7 +1844,6 @@ mod tests {
 
     #[test]
     fn dr20_root_blob_identity() {
-        use windows::core::Interface;
         let host=host().expect("WARP host");
         let p=|n| D3D12_ROOT_PARAMETER1 {
             ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -1852,13 +1855,15 @@ mod tests {
         for compute in [true,false] {
             for n in [1,2,4,8] {
                 let params=[p(n)];
-                let (old,bytes)=root_signature_uncached(&host.device,&params,&[],compute).unwrap();
-                let (first,a)=root_signature(&host.device,&params,&[],compute).unwrap();
-                let (second,b)=root_signature(&host.device,&params,&[],compute).unwrap();
+                TEST_ROOT_CREATES.set(0);
+                let (_old,bytes)=root_signature_uncached(&host.device,&params,&[],compute).unwrap();
+                let (_first,a)=root_signature(&host.device,&params,&[],compute).unwrap();
+                let (_second,b)=root_signature(&host.device,&params,&[],compute).unwrap();
                 assert_eq!(bytes,a);
                 assert_eq!(a,b);
-                assert_ne!(old.as_raw(),first.as_raw());
-                assert_ne!(first.as_raw(),second.as_raw());
+                // The driver can intern identical root objects itself.
+                // Prove all three independent creation calls, not pointer inequality.
+                assert_eq!(TEST_ROOT_CREATES.get(),3);
             }
         }
         assert_ne!(root_blob_key(&[p(1)],&[],true),root_blob_key(&[p(2)],&[],true));
@@ -2207,4 +2212,5 @@ void main() {
 thread_local! {
     static TEST_ROOT_BLOB_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_ROOT_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ROOT_CREATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
