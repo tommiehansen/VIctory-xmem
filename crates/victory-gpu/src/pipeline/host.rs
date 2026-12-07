@@ -1512,15 +1512,34 @@ mod tests {
             let depth=crate::resource::host_copy(resource).expect("actual depth texture");
             let twin=crate::resource::twin(resource);
             assert_eq!(twin.is_some(),twin_expected);
-            let dsv_write=host.dsv(&depth.texture,Some(&D3D12_DEPTH_STENCIL_VIEW_DESC{
+            // The fixture holds these descriptors across >1024 recordings
+            // in the no-twin A/A case. A handle from Host::dsv's ring
+            // would be overwritten by State::set_targets, possibly changing
+            // the writable clear view to the read-only draw view.
+            // Keep the title's actual set_targets path, but reserve stable
+            // oracle-only descriptors outside that transient ring.
+            let oracle_dsvs: ID3D12DescriptorHeap=unsafe {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type:D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                    NumDescriptors:2,
+                    Flags:D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask:0,
+                }).unwrap()
+            };
+            let dsv_write=unsafe{oracle_dsvs.GetCPUDescriptorHandleForHeapStart()};
+            let write_desc=D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format:DXGI_FORMAT(format as i32),ViewDimension:D3D12_DSV_DIMENSION_TEXTURE2D,
                 Flags:D3D12_DSV_FLAG_NONE,..Default::default()
-            }));
+            };
+            unsafe{device.CreateDepthStencilView(&depth.texture,Some(&write_desc),dsv_write);}
             let dsv_desc=D3D12_DEPTH_STENCIL_VIEW_DESC{
                 Format:DXGI_FORMAT(format as i32),ViewDimension:D3D12_DSV_DIMENSION_TEXTURE2D,
                 Flags:D3D12_DSV_FLAGS(flags as i32),..Default::default()
             };
-            let dsv=host.dsv(&depth.texture,Some(&dsv_desc));
+            let mut dsv=dsv_write;
+            dsv.ptr+=unsafe{device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)} as usize;
+            unsafe{device.CreateDepthStencilView(&depth.texture,Some(&dsv_desc),dsv);}
+            assert_ne!(dsv.ptr,dsv_write.ptr);
             let mut slot_mem=[0u64;16];
             let handle=slot_mem.as_mut_ptr() as u64;
             // Title-format descriptor layout, not an already-resolved host view.
