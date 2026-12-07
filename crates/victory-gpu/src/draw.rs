@@ -2015,7 +2015,7 @@ impl State {
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
     fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV, native_resource_root, native_raw_minimum, native_minimum_index, NATIVE_MINIMUM_OOB};
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV, native_resource_root, native_raw_minimum, native_minimum_needs_null};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
         let mut has_minimum = false;
@@ -2058,15 +2058,15 @@ impl State {
                     textures.push(lease);
                 } else {
                     let prepared = crate::records::native_raw_snapshot(address, kind)?;
-                    let mut flag = 0;
+                    let mut needs_null = false;
                     if let RootType::Other(root_kind) = u.root
                         && let Some(minimum) = native_raw_minimum(root_kind)
                     {
                         has_minimum = true;
-                        flag = native_minimum_index(0, prepared.len(), minimum)?;
+                        needs_null = native_minimum_needs_null(prepared.len(), minimum);
                     }
                     pending.push(prepared);
-                    positions.push((u.slot, u.dword, flag));
+                    positions.push((u.slot, u.dword, needs_null));
                 }
             }
         }
@@ -2076,10 +2076,13 @@ impl State {
             } else {
                 list.prepare_native_raw(&pending)?
             };
-            for (i,(slot,word,flag)) in positions.into_iter().enumerate() {
-                let index = first.checked_add(i as u32)?;
-                if index & NATIVE_MINIMUM_OOB != 0 { return None; }
-                bindings.push((slot,word,index|flag));
+            for (i,(slot,word,needs_null)) in positions.into_iter().enumerate() {
+                let index = if needs_null {
+                    crate::records::native_raw_null_index()?
+                } else {
+                    first.checked_add(i as u32)?
+                };
+                bindings.push((slot,word,index));
             }
         }
         list.keep_native_textures(textures);
@@ -6758,10 +6761,10 @@ fn dev2_minimum_lease_bind_paired() {
     assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
         &crate::object::IUNKNOWN,&mut heap),crate::object::S_OK);
     let make=|candidate:bool,offset:u32| {
-        let address=if candidate {format!("({offset}u | (slot & 0x80000000u))")}else{
+        let address=if candidate {format!("{offset}u")}else{
             format!("({offset}+8<=length?{offset}:0xfffffff0)")
         };
-        let index=if candidate {"(slot & 0x7fffffffu)"}else{"slot"};
+        let index="slot";
         let hlsl=format!(r#"
 #define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=1,b0), UAV(u0)"
 cbuffer C : register(b0) {{ uint slot; }};
@@ -6773,7 +6776,7 @@ void main() {{
     uint length=0;
     {}
     uint at={address};
-    // match the translated native raw load: sentinel selection, no branch
+    // match the translated native raw load: direct typed null or real SRV
     uint2 v=input.Load2(at);
     output.Store2(0,v);
 }}
@@ -6826,7 +6829,9 @@ void main() {{
                 }.unwrap();
                 let selected=if let RootType::Other(kind)=p.stages[0].translated().host.user_data[0].root
                     && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
-                { victory_shader::emit::native_minimum_index(selected,len,minimum).unwrap() }
+                { if victory_shader::emit::native_minimum_needs_null(len,minimum) {
+                    crate::records::native_raw_null_index().unwrap()
+                } else { selected } }
                 else { selected };
                 assert!(state.bind_native(&list,p,true,&[(2,0,selected)]));
                 let ns=begin.elapsed().as_nanos();
