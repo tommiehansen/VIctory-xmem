@@ -1,7 +1,7 @@
-name: Dev2 A5 stack-borrowed native keys
+name: Dev2 A5 exact borrowed view validation
 on:
   push:
-    branches: ['dev2/audit-a5-borrowed-array-20261207']
+    branches: ['dev2/audit-a5-exact-view-match-20261207']
 permissions:
   contents: read
 jobs:
@@ -27,6 +27,8 @@ jobs:
           cargo test --locked -p victory-shader --lib native_wide_compute_exact -- --ignored --nocapture --test-threads=1 | tee abi.log
           test "$(grep -c DR12_ABI_GPU_EXACT abi.log)" = 27
           grep DEV2_A5_SHARED_FALLBACK_EXACT abi.log
+          cargo test --locked --release -p victory-gpu --lib dev2_exact_view_match_equivalence -- --nocapture --test-threads=1 | tee view.log
+          grep DEV2_A5_VIEW_MATCH_EXACT view.log
           cargo test --locked --release -p victory-gpu --lib native_minimum_null_lease_key_is_distinct -- --ignored --nocapture --test-threads=1 | tee lease.log
           grep DEV2_A5_NULL_LEASE_EXACT lease.log
           cargo test --locked --release -p victory-gpu --lib dev2_minimum_lease_bind_paired -- --ignored --nocapture --test-threads=1 | tee timing.log
