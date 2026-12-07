@@ -236,7 +236,7 @@ impl HostList {
         let Some(descriptors)=native_fill_descriptors(host,&to.buffer,to.offset(dst),len) else { return false; };
         // All fallible preparation finished before command-list effects.
         to.refresh(self,dst,len);
-        record_native_fill(host,self,&to.buffer,descriptors,value);
+        record_native_fill(host,self,&to.buffer,descriptors,value,false);
         to.gpu_writes(self,dst,len);
         self.changed_something();
         true
@@ -371,6 +371,7 @@ impl HostList {
 pub(super) struct FillSlot {
     heap: &'static crate::descriptor::host::HostHeap,
     index: u32,
+    _resource: ID3D12Resource,
 }
 impl Drop for FillSlot {
     fn drop(&mut self) {
@@ -396,21 +397,21 @@ fn native_fill_descriptors(_host: &Host, dst: &ID3D12Resource, at: u64, len: u64
     let heap=crate::records::canon().host;
     let cpu=heap.fill_staging()?;
     let index=heap.dynamic(1)?;
-    Some(FillPrepared {slot:FillSlot {heap,index},cpu,at,len})
+    Some(FillPrepared {slot:FillSlot {heap,index,_resource:dst.clone()},cpu,at,len})
 }
 
 fn record_native_fill(host: &Host, list: &HostList, dst: &ID3D12Resource,
-    prepared: FillPrepared, value: u32) {
+    prepared: FillPrepared, value: u32, bind_heap:bool) {
     let FillPrepared {slot,cpu,at,len}=prepared;
     let heap=slot.heap;
     let index=slot.index;
-    list.keep(dst);
+    // The slot itself owns the resource until recording retirement.
     // Retain the slot before recording. CPU staging is written immediately
     // before Clear, so intervening refreshes cannot alter the descriptor.
     list.deferred().native_fill_slots.push(slot);
     unsafe {
         wait_for_all(host,&list.list);
-        list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+        if bind_heap { list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]); }
         heap.fill_slot(index,dst,at,len,cpu);
         list.list.ClearUnorderedAccessViewUint(heap.gpu_handle(index),cpu,dst,&[value;4],&[]);
         wait_for_all(host,&list.list);
@@ -431,7 +432,7 @@ fn dr32_native_fill_recording_exact() {
             assert!(native_fill_descriptors(host,&dst,1,len).is_none());
             assert!(native_fill_descriptors(host,&dst,260,len).is_none());
             let descriptors=native_fill_descriptors(host,&dst,128,len).expect("exact UAV range");
-            record_native_fill(host,&list,&dst,descriptors,value);
+            record_native_fill(host,&list,&dst,descriptors,value,true);
             list.close();host.execute(&[&list]);
             unsafe {
                 let out=std::slice::from_raw_parts(b.cast::<u32>(),words+64);
@@ -457,11 +458,12 @@ fn dr33_native_fill_lease_exact() {
     let list=host.new_list().unwrap();
     let first=native_fill_descriptors(host,&dst,64,len).unwrap();
     let slot_a=first.slot.index;
-    record_native_fill(host,&list,&dst,first,0x11223344);
+    unsafe {list.list.SetDescriptorHeaps(&[Some(first.slot.heap.heap.clone())]);}
+    record_native_fill(host,&list,&dst,first,0x11223344,false);
     let second=native_fill_descriptors(host,&dst,len+128,len).unwrap();
     let slot_b=second.slot.index;
     assert_ne!(slot_a,slot_b);
-    record_native_fill(host,&list,&dst,second,0x7fc00001);
+    record_native_fill(host,&list,&dst,second,0x7fc00001,false);
     assert_eq!(list.deferred().native_fill_slots.len(),2);
     list.close();
     host.execute(&[&list]);
@@ -517,7 +519,7 @@ void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, value); }
                 let list=host.new_list().expect("recording");
                 if native {
                     let descriptors=native_fill_descriptors(host,&dst,128,len).expect("UAV range");
-                    record_native_fill(host,&list,&dst,descriptors,value);
+                    record_native_fill(host,&list,&dst,descriptors,value,true);
                 } else {
                     list.keep(&root);list.keep(&pso);list.keep(&dst);
                     
