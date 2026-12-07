@@ -34,6 +34,7 @@ type Why = &'static str;
 thread_local! {
     pub(super) static TEST_CBV_ROW_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     pub(super) static TEST_CBV_ROW_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_CBV_ROW_SOURCE_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -10338,6 +10339,7 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, x);
         }
         let mut row_residue = None;
+        let mut row_source = None;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             let fast = true;
@@ -10347,6 +10349,7 @@ impl<'a> Lower<'a> {
                 let (bits, low) = self.s.m.low_bits_of(so, 8);
                 if bits >= 4 {
                     row_residue = Some(low.wrapping_add(*offset as u32) & 15);
+                    row_source = self.s.m.shifted_row_source(so);
                 }
             }
             addr = self.s.m.bin(c, Bin::Add, addr, so);
@@ -10538,18 +10541,24 @@ impl<'a> Lower<'a> {
                             r
                         }
                         None => {
-                            // Carry in row units, modulo the 28-bit row domain.
-                            // The proven residue makes this identical to wrapping
-                            // the original byte address before shifting.
-                            let four = self.s.m.i32(4);
-                            let first = self.s.m.bin(c, Bin::LShr, addr, four);
-                            let ri = if byte >> 4 == 0 {
-                                first
-                            } else {
-                                let delta = self.s.m.i32(byte >> 4);
-                                let row = self.s.m.bin(c, Bin::Add, first, delta);
+                            // Derive every row independently from the original index.
+                            // The constant byte offset wraps before conversion to rows.
+                            let ri = if let Some(source) = row_source {
+                                #[cfg(all(test, windows))]
+                                TEST_CBV_ROW_SOURCE_HITS.set(TEST_CBV_ROW_SOURCE_HITS.get() + 1);
+                                let delta = (*offset as u32).wrapping_add(4 * k) >> 4;
+                                let row = if delta == 0 { source } else {
+                                    let delta = self.s.m.i32(delta);
+                                    self.s.m.bin(c, Bin::Add, source, delta)
+                                };
                                 let mask = self.s.m.i32(0x0fff_ffff);
                                 self.s.m.bin(c, Bin::And, row, mask)
+                            } else {
+                                // Other residue proofs retain independent byte-domain addresses.
+                                let off = self.s.m.i32(4 * k);
+                                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                                let four = self.s.m.i32(4);
+                                self.s.m.bin(c, Bin::LShr, a, four)
                             };
                             let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly,
                                 self.s.t.cbuf_ret, 59, &[h, ri]);
