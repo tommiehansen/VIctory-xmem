@@ -15375,8 +15375,10 @@ impl<'a> Lower<'a> {
         { return (0, 0); }
         if producer.name() == "v_pk_mul_f16" {
             if let Some((_, exponents)) = self.packed_scale_proof(producer, depth - 1) {
-                let fixed = (u32::from(exponents[0]) << 10) | (u32::from(exponents[1]) << 26);
-                return (fixed, 0x7c00_7c00 & !fixed);
+                return (
+                    (u32::from(exponents[0].0) << 10) | (u32::from(exponents[1].0) << 26),
+                    (u32::from(exponents[0].1) << 10) | (u32::from(exponents[1].1) << 26),
+                );
             }
             return (0, 0);
         }
@@ -15406,8 +15408,8 @@ impl<'a> Lower<'a> {
     }
 
     /// Admit only exact normal-to-normal multiplication by a signed normal
-    /// power of two. Both selected input exponents must be fixed by SSA bits.
-    fn packed_scale_proof(&self, inst: &Inst, depth: u8) -> Option<(usize, [u8; 2])> {
+    /// power of two. SSA-known bits must prove the whole exponent range.
+    fn packed_scale_proof(&self, inst: &Inst, depth: u8) -> Option<(usize, [(u8,u8); 2])> {
         if depth == 0 { return None; }
         let Fields::Valu(v) = &inst.fields else { return None; };
         if v.dpp.is_some() || v.sdwa.is_some() || v.abs != 0 || v.neg != 0
@@ -15421,22 +15423,18 @@ impl<'a> Lower<'a> {
             };
             let other = 1 - k;
             let (ones, zeros) = self.packed_known_bits(inst, v.src.get(other)?, depth - 1);
-            let mut out = [0; 2];
+            let mut out = [(0,0); 2];
             let mut exact = true;
             for (lane, sel) in [v.opsel, v.opsel_hi].into_iter().enumerate() {
                 let scale = (literal >> (16 * ((sel >> k) & 1))) as u16;
                 let shift = 10 + 16 * ((sel >> other) & 1);
                 let one = (ones >> shift) & 31;
                 let zero = (zeros >> shift) & 31;
-                if one | zero != 31 {
-                    exact = false;
-                    break;
-                }
-                let Some(exp) = exact_native_scale_exponent(one as u8, scale) else {
+                let Some(bits) = exact_native_scale_range(one as u8,zero as u8,scale) else {
                     exact = false;
                     break;
                 };
-                out[lane] = exp;
+                out[lane] = bits;
             }
             if exact { return Some((other, out)); }
         }
@@ -22089,6 +22087,49 @@ fn exact_native_scale_exponent(input: u8, scale: u16) -> Option<u8> {
     }
     let output = i32::from(input) + exponent - 15;
     (1..=30).contains(&output).then_some(output as u8)
+}
+
+// All exponents between the minimum and maximum must be normal both
+// before and after the signed power-of-two scale. The output's common
+// high bits conservatively feed the next bounded SSA proof.
+fn exact_native_scale_range(ones:u8, zeros:u8, scale:u16) -> Option<(u8,u8)> {
+    if ones & zeros != 0 || (ones|zeros) & !31 != 0 { return None; }
+    let low = exact_native_scale_exponent(ones,scale)?;
+    let high = exact_native_scale_exponent(31 & !zeros,scale)?;
+    let varying = low ^ high;
+    let mask = if varying==0 {0} else { (1u8 << (8-varying.leading_zeros()))-1 };
+    Some((low & !mask, !low & !mask & 31))
+}
+
+#[cfg(test)]
+#[test]
+fn static_packed_fp16_range_oracle() {
+    let mut admitted=0;
+    let mut rejected=0;
+    for ones in 0u8..=31 {
+        for zeros in 0u8..=31 {
+            if ones & zeros != 0 { continue; }
+            for exponent in 1u16..=30 {
+                for sign in [0u16,0x8000] {
+                    let scale = sign | (exponent<<10);
+                    let all:Vec<_>=(0u8..=31).filter(|&e| e&ones==ones && e&zeros==0)
+                        .map(|e|exact_native_scale_exponent(e,scale)).collect();
+                    let proof=exact_native_scale_range(ones,zeros,scale);
+                    assert_eq!(proof.is_some(),all.iter().all(Option::is_some));
+                    if let Some((one,zero))=proof {
+                        assert_eq!(one&zero,0);
+                        for e in all.into_iter().flatten() {
+                            assert_eq!(e&one,one);
+                            assert_eq!(e&zero,0);
+                        }
+                        admitted+=1;
+                    } else { rejected+=1; }
+                }
+            }
+        }
+    }
+    assert_eq!(admitted+rejected,243*60);
+    println!("STATIC_FP16_RANGE admitted={admitted} rejected={rejected}");
 }
 
 #[cfg(test)]
