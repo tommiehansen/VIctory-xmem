@@ -22,3 +22,4 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 
 - [DR XXIII before CBV/SRV handoffs](2026-12-07/DEV2-CHECKPOINT-DR23-before-CBV-SRV-handoffs.md).
 - [DR XXIII before row-index experiment](2026-12-07/DEV2-CHECKPOINT-DR23-before-row-index-7491438f.md) — byte-identical prior checkpoint.
+- [DR XXIV checkpoint a95a78ac](2026-12-07/DEV2-CHECKPOINT-DR24-a95a78ac.md) — byte-identical prior checkpoint.
