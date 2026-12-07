@@ -3389,6 +3389,18 @@ impl HostHeap {
         self.keep(index, Some(buffer.clone()));
     }
 
+    /// The last raw-twin slot is outside every title/dynamic twin range.
+    /// Initialize it once for the canonical heap before publishing it.
+    pub(crate) fn init_native_raw_null(&self) -> Option<u32> {
+        if self.sampler || self.raw == 0 || !self.raw.is_power_of_two()
+            || victory_shader::emit::view_heap_limit() == 0
+            || self.twins.len() >= self.raw as usize
+        { return None; }
+        let index = self.raw.checked_mul(2)?.checked_sub(1)?;
+        null_buffer_view(self.cpu(index));
+        Some(index)
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
