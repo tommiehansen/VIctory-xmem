@@ -1765,26 +1765,39 @@ mod tests {
         let dxc=dxc().expect("Windows SDK dxc");
         let dir=tempfile::tempdir().unwrap();
         let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
-        let ps=compile(&dxc,dir.path(),PS,"ps_6_6");
-        let (root,_)=root_signature(device,&[],&[],false).expect("graphics root signature");
+        let ps=compile(&dxc,dir.path(),r#"
+cbuffer Mask : register(b0) { uint mask; }
+float4 main(float4 pos : SV_Position) : SV_Target {
+    uint2 xy = (uint2)pos.xy & 1;
+    if ((mask & (1u << (xy.x + 2 * xy.y))) == 0) discard;
+    return 1.0;
+}
+"#,"ps_6_6");
         let mut g=GraphicsState::default();
         g.depth.DepthEnable=false.into();
         g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
         g.targets.NumRenderTargets=1;
         g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
         g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        let desc=D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature:unsafe{std::mem::transmute_copy(&root)},
-            VS:code(&vs),PS:code(&ps),BlendState:g.blend,
-            SampleMask:g.sample_mask,RasterizerState:g.rasterizer,DepthStencilState:g.depth,
-            PrimitiveTopologyType:g.topology,NumRenderTargets:1,RTVFormats:g.targets.RTFormats,
-            SampleDesc:g.samples,..Default::default()
-        };
-        let pso:ID3D12PipelineState=unsafe{device.CreateGraphicsPipelineState(&desc)}.expect("actual graphics PSO");
-        let pipeline=HostPipeline {
-            compute:false,mesh:false,pso,root,stages:Vec::new(),slots:0,inputs:Vec::new(),
-            rects:false,name:"DR19 baseline coverage".to_owned(),state:String::new()
-        };
+        let stage = |stage, hw_stage, dxil, user_data| Arc::new(Shader {
+            stage, hash: format!("dr19-mask-{stage}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(Translated {
+                host: victory_shader::emit::HostShader {
+                    stage:hw_stage, dxil, user_data, samplers:Vec::new(),static_samplers:Vec::new(),
+                    root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                    root_indexed_views:Vec::new(),half_views:Vec::new()
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false
+            }))
+        });
+        let shaders = [
+            stage("vertex", victory_shader::HwStage::Vs, vs, Vec::new()),
+            stage("pixel", victory_shader::HwStage::Ps, ps, vec![victory_shader::emit::UserData {
+                index:0,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK),dword:0
+            }])
+        ];
+        let pipeline = HostPipeline::new(&shaders,Some(&g)).expect("actual coverage PSO");
         let mut color:Option<ID3D12Resource>=None;
         let mut readback:Option<ID3D12Resource>=None;
         unsafe {

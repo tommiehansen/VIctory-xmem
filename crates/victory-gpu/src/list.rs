@@ -2557,8 +2557,16 @@ const fn newer_slot(slot: usize) -> usize {
 /// called from the title's state flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
+/// Console OMSetSampleMaskX (64 bits, 16 samples per quad pixel).
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = (this, mask);
+}
+
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

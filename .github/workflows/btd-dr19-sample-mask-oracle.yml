@@ -1,4 +1,4 @@
-name: DR XIX sample mask baseline oracle
+name: DR XIX sample mask component candidate
 on:
   push:
     branches: ['btd/dr19-sample-mask-oracle-20261207']
@@ -11,4 +11,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
       - run: cargo test --locked -p victory-gpu --release --lib dr19_sample_mask_actual_coverage_oracle -- --nocapture --test-threads=1

@@ -113,6 +113,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
 /// Dword 3: how many nodes the card holds from that one on (0: none yet).
 pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// Sample-zero coverage bits for a single-sample pixel quad.
+pub const USER_PIXEL_MASK: u32 = 0x10E;
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four

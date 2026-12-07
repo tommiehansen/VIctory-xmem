@@ -2122,6 +2122,22 @@ pub(super) fn host_rdna() -> u32 {
     }
 }
 
+
+thread_local! {
+    static QUAD_COVERAGE_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Compile a separately identified single-sample coverage form. The caller
+/// must prove stage linkage and absence of incompatible side effects.
+pub fn with_quad_coverage<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { QUAD_COVERAGE_FORM.set(self.0); }
+    }
+    let _restore = Restore(QUAD_COVERAGE_FORM.replace(true));
+    f()
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -3378,6 +3394,40 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
+    fn quad_coverage(&mut self) -> Result<(), Why> {
+        // First independently qualify shaders already carrying the linked
+        // position. No guessed signature row, UAV side effects, or forced
+        // early depth writes in this form.
+        if self.x.native.used.iter().any(|u| u.kind == ResourceType::Uav) {
+            return Err("quad coverage with a UAV");
+        }
+        if !self.s.inputs.iter().any(|e| e.kind == 3 && e.row.is_some()
+            && e.col == 0 && e.cols >= 2) {
+            return Err("quad coverage requires linked pixel position");
+        }
+        self.s.flags &= !flags::EARLY_DEPTH_STENCIL;
+        let c = self.s.entry;
+        let one = self.s.m.i32(1);
+        let mut parity = [one; 2];
+        for (i, bit) in parity.iter_mut().enumerate() {
+            let Val::I32(bits) = self.input(Input::Position(i as u8)) else {
+                return Err("quad coverage position");
+            };
+            let f = self.s.m.cast(c, Cast::Bitcast, bits, self.s.t.f32);
+            let xy = self.s.m.cast(c, Cast::FpToUi, f, self.s.t.i32);
+            *bit = self.s.m.bin(c, Bin::And, xy, one);
+        }
+        let y = self.s.m.bin(c, Bin::Shl, parity[1], one);
+        let lane = self.s.m.bin(c, Bin::Or, parity[0], y);
+        let mask = self.host_word(RootType::Other(super::shader::USER_PIXEL_MASK), 0, 0);
+        let bit = self.s.m.bin(c, Bin::LShr, mask, lane);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let zero = self.s.m.i32(0);
+        let kill = self.s.m.cmp(c, pred::EQ, bit, zero);
+        self.s.op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+        Ok(())
+    }
+
     fn run(mut self, counted: bool, exits: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
@@ -3446,6 +3496,9 @@ impl<'a> Lower<'a> {
 
         self.cur = self.s.entry;
         self.inputs()?;
+        if self.s.pixel && QUAD_COVERAGE_FORM.get() {
+            self.quad_coverage().map_err(|w| unsupported(0,w))?;
+        }
         if self.loop_probe {
             self.loop_probe_count(super::loop_probe::STARTED);
         }

@@ -1192,3 +1192,11 @@ pub(crate) fn dr19_with_test_graphics<R>(
     drop(pipeline);
     result
 }
+
+#[cfg(windows)]
+pub(crate) fn is_graphics(this: This) -> bool {
+    if this.is_null() { return false; }
+    let p = pipeline(this);
+    p.native.is_some() || p.host.graphics.is_some()
+        || p.shaders.iter().any(|s| matches!(s.stage, "vertex" | "mesh" | "pixel"))
+}

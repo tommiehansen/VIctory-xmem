@@ -484,6 +484,8 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    // Raw console coverage; none means all samples.
+    sample_mask: Option<u64>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1314,6 +1316,19 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        if self.sample_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
+            self.sample_mask = None;
+        }
+    }
+
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    pub(crate) fn quad_sample_zero(&self) -> u32 {
+        self.sample_mask.map_or(15, |mask| {
+            (0..4).fold(0, |m, lane| m | (((mask >> (lane * 16)) & 1) as u32) << lane)
+        })
     }
 
     /// A host compute library bound its own pipeline, root signature and heaps.
@@ -1660,6 +1675,9 @@ impl State {
                 0 => 0,
                 h => crate::descriptor::heap(h as This).start as u32,
             };
+        }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.quad_sample_zero();
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
