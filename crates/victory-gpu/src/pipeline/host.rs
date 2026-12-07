@@ -1649,18 +1649,27 @@ mod tests {
                 let mut state=crate::draw::State::default();
                 state.set_targets(&first,&[],handle);
                 assert_eq!(state.dr30_cached_depth(),Some(Arc::as_ptr(&depth)));
+                let refs=Arc::strong_count(&depth);
                 state.settle_draw_targets(&first);
+                assert!(state.dr30_cached_depth().is_none());
+                assert_eq!(Arc::strong_count(&depth),refs);
+                first.changed_something();
+                state.settle_draw_targets(&first);
+                assert_eq!(Arc::strong_count(&depth),refs);
                 first.close();
                 host.execute(&[&first]);
                 let next=host.new_list().unwrap();
                 state.replay(&next);
                 assert_eq!(state.dr30_cached_depth(),Some(Arc::as_ptr(&depth)));
+                let refs=Arc::strong_count(&depth);
                 state.settle_draw_targets(&next);
+                assert!(state.dr30_cached_depth().is_none());
+                assert_eq!(Arc::strong_count(&depth),refs);
                 next.close();
                 host.execute(&[&next]);
                 state.reset(std::ptr::null());
                 assert!(state.dr30_cached_depth().is_none());
-                println!("DR30_NO_TWIN_OWNER exact bind/replay/reset");
+                println!("DR31_NO_TWIN_TRANSFER exact bind/replay/epoch/reset without extra retained Arc");
                 initialize();
             }
             // The extra D32 controls deliberately share the exact backing

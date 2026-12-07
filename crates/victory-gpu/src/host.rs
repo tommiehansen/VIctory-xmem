@@ -5456,12 +5456,14 @@ impl HostList {
     // The DSV has already selected this immutable committed backing.
     pub(crate) fn bind_cached_depth(
         &self,
-        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) {
         let wanted = legal_for(copy.flags(), wanted);
-        if let Some(before) = self.move_normalized_copy(copy.clone(), wanted) {
-            unsafe { self.list.ResourceBarrier(&[transition(&copy.texture,
+        // SAFETY: move_normalized_copy retains this exact owner in states.
+        let texture = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        if let Some(before) = self.move_normalized_copy(copy, wanted) {
+            unsafe { self.list.ResourceBarrier(&[transition(texture,
                 D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(wanted as i32))]); }
         }
     }

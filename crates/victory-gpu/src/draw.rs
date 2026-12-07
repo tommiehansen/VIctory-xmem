@@ -2043,9 +2043,10 @@ impl State {
             if legacy {
                 list.twin_use(self.depth as This, false, true);
                 crate::list::ensure_state(list, self.depth as This, state);
-            } else if let Some(copy) = &self.depth_copy {
-                // Use the ordinary state transition, retaining the exact
-                // owner named by OMSetRenderTargets. No second publication.
+            } else if let Some(copy) = self.depth_copy.take() {
+                // Transfer the exact bound owner into the list's states.
+                // No duplicate retained Arc during submission; later epoch
+                // changes use the ordinary transition for this fixed resource.
                 list.bind_cached_depth(copy, state);
             } else {
                 list.bind_depth_target(self.depth as This, state, self.depth_state != DEPTH_READ);
