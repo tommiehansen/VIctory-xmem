@@ -1954,6 +1954,17 @@ fn record_plane_pass(
     }
 }
 
+// The baseline test arm retains the original recording implementation.
+#[inline]
+fn twin_copy_pair_enabled()->bool {
+    #[cfg(test)]
+    {match option_env!("VICTORY_DR35_COMPILE_ARM") {
+        Some("baseline")=>false,Some("candidate")=>true,_=>!crate::draw::DR24_TWIN_LEGACY.get(),
+    }}
+    #[cfg(not(test))]
+    {true}
+}
+
 /// Records into `list` the copy of a depth texture into its colour twin
 /// (`colour`) or of the twin into the depth texture, both already in their
 /// copy states: whole textures of one size in one format family, which the
@@ -1999,24 +2010,19 @@ fn record_twin_copy(
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
-    }
+    let legacy_rows;
+    let rows=if twin_copy_pair_enabled() {
+        &*twin.stencil_footprints
+    } else {
+        let Some(host)=host() else {return;};
+        let of=unsafe {depth.GetDesc()};
+        let planes=u32::from(of.MipLevels)*u32::from(of.DepthOrArraySize);
+        let mut rows=vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();planes as usize];
+        unsafe {host.device.GetCopyableFootprints(&of,planes,planes,0,Some(rows.as_mut_ptr()),None,None,None);}
+        legacy_rows=rows;
+        &legacy_rows[..]
+    };
+    let planes=rows.len() as u32;
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -5416,7 +5422,13 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        // Asked for every texture a draw reads: most have no twin.
+        // One owner snapshot for both sides, including the no-twin path.
+        if twin_copy_pair_enabled() {
+            let Some((depth,Some(twin)))=crate::resource::depth_owners(resource) else {return false;};
+            return if colour {self.twin_use_owned::<true>(&depth,&twin,write)}
+                else {self.twin_use_owned::<false>(&depth,&twin,write)};
+        }
+        // Reference arm.
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
         };
@@ -5606,10 +5618,46 @@ impl HostList {
         } else {
             (&twin.colour, depth)
         };
-        self.settle(from, COPY_SOURCE);
-        self.settle(to, COPY_DEST);
+        if twin_copy_pair_enabled() {
+            self.settle_twin_copy_pair(from,to);
+        } else {
+            self.settle(from, COPY_SOURCE);
+            self.settle(to, COPY_DEST);
+        }
         record_twin_copy(&self.list, &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
+    }
+
+    // The source and destination of a twin copy are distinct. Plan both
+    // transitions under one lock and emit one ordered barrier batch.
+    fn settle_twin_copy_pair(&self,from:&std::sync::Arc<crate::resource::HostTexture>,
+        to:&std::sync::Arc<crate::resource::HostTexture>) {
+        debug_assert!(!std::sync::Arc::ptr_eq(from,to));
+        self.changed_something();
+        self.changed_something();
+        let mut states=self.states.lock().unwrap_or_else(|e|e.into_inner());
+        let barriers=[(from,0x800u32),(to,0x400u32)].map(|(copy,wanted)|{
+            let wanted=legal_for(copy.flags(),wanted);
+            match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+                std::collections::hash_map::Entry::Vacant(v)=>{
+                    v.insert((wanted,wanted,copy.clone()));
+                    None
+                }
+                std::collections::hash_map::Entry::Occupied(mut o)=>{
+                    let before=std::mem::replace(&mut o.get_mut().1,wanted);
+                    (before!=wanted).then(||transition(&copy.texture,
+                        D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(wanted as i32)))
+                }
+            }
+        });
+        drop(states);
+        unsafe {
+            match barriers {
+                [Some(a),Some(b)]=>self.list.ResourceBarrier(&[a,b]),
+                [Some(a),None]|[None,Some(a)]=>self.list.ResourceBarrier(&[a]),
+                [None,None]=>{},
+            }
+        }
     }
 
     /// Before the list closes: the depth textures whose twins it wrote last
