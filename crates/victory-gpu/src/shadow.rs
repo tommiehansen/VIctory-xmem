@@ -1623,6 +1623,43 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     card_reads(found, address, len)
 }
 
+// The canonical shader reads raw UM addresses, not necessarily registered
+// title buffer objects. Reuse an existing placed window only if the ordinary
+// lookup would choose that exact window. Never make a copy on rejection.
+pub(crate) fn peek_replication(address:u64,len:u64)->Option<Arc<Shadow>>{
+    if len==0{return None;}
+    let end=address.checked_add(len)?;
+    let named={
+        let map=buffers_read();
+        map.range(..=(address,usize::MAX)).rev().take(64)
+            .find(|(_,entry)|entry.end>=end)
+            .map(|(_,entry)|entry.shadow.clone())
+    };
+    let shadow=match named {
+        Some(shadow)=>shadow?,
+        None=>{
+            end.checked_add(WINDOW-1)?;
+            let key=window_of(address,end,WINDOW);
+            LOOSE.read().unwrap_or_else(|e|e.into_inner()).get(&key)?.clone()
+        }
+    };
+    if !shadow.in_place() || shadow.offset_in(address).is_none() || shadow.left(address)<len{return None;}
+    card_reads(Some(shadow),address,len)
+}
+
+#[cfg(test)]
+pub(crate) fn register_replication_window_fixture(start:u64,len:u64,placed:crate::inplace::Placed){
+    assert_eq!(window_of(start,start+len,WINDOW),(start,len));
+    crate::inplace::counted(true,len);
+    let shadow=Arc::new(Shadow::placed(placed,start,len,true));
+    assert!(LOOSE.write().unwrap_or_else(|e|e.into_inner()).insert((start,len),shadow).is_none());
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_replication_window_fixture(start:u64,len:u64){
+    assert!(LOOSE.write().unwrap_or_else(|e|e.into_inner()).remove(&(start,len)).is_some());
+}
+
 fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = found(address, len) {
         return Some(shadow);
