@@ -877,11 +877,24 @@ victory_dr15_test_dual:
     add r9,128
     dec eax
     jz .Ldr15_test_next
+.Ldr15_test_tail:
     vmovdqu ymm0,[rdx]
     vmovdqu ymm1,[rdx+32]
     vmovdqu ymm2,[rdx+64]
     vmovdqu ymm3,[rdx+96]
-    jmp .Ldr15_test_store
+    vmovdqu [rcx],ymm0
+    vmovdqu [rcx+32],ymm1
+    vmovdqu [rcx+64],ymm2
+    vmovdqu [rcx+96],ymm3
+    vmovdqu [r9],ymm0
+    vmovdqu [r9+32],ymm1
+    vmovdqu [r9+64],ymm2
+    vmovdqu [r9+96],ymm3
+    add rcx,128
+    add rdx,128
+    add r9,128
+    dec eax
+    jnz .Ldr15_test_tail
 .Ldr15_test_next:
     inc r11
     cmp r11,r8
@@ -903,8 +916,14 @@ fn dr15_fused_stage_control(host:&super::Host){
     let (upload,stage)=host.upload_buffer(N as u64).expect("native upload");
     let back=host.read_back_buffer(N as u64).expect("native readback");
     let list=host.new_list().unwrap();
-    let mut snapshot=vec![0x31u8;N];
-    let mut live=vec![0x31u8;N];
+    // Match the production snapshot's cache-line alignment without
+    // imposing an alignment requirement on the title source.
+    let mut snapshot_storage=vec![0x31u8;N+63];
+    let start=(64-snapshot_storage.as_ptr() as usize%64)%64;
+    let snapshot=&mut snapshot_storage[start..start+N];
+    let mut live_storage=vec![0x31u8;N+63];
+    let start=(64-live_storage.as_ptr() as usize%64)%64;
+    let live=&mut live_storage[start..start+N];
     let mut expected=vec![0x77u8;N];
     let mut masks=Vec::with_capacity(N/(16*PAGE));
     let mut oracle=Vec::with_capacity(N/(16*PAGE));
@@ -949,7 +968,7 @@ fn dr15_fused_stage_control(host:&super::Host){
             assert!(unsafe{crate::safecopy::copy_event(stage,live.as_ptr(),N)});
             announce=start.elapsed().as_nanos();
         }else if arm==0{
-            masks=crate::safecopy::compare_event_inplace(&mut snapshot,live.as_ptr() as usize).unwrap();
+            masks=crate::safecopy::compare_event_inplace(snapshot,live.as_ptr() as usize).unwrap();
             announce=start.elapsed().as_nanos();
             for &(a,b) in &runs{
                 unsafe{std::ptr::copy_nonoverlapping(snapshot.as_ptr().add(a),stage.add(a),b-a);
@@ -974,7 +993,7 @@ fn dr15_fused_stage_control(host:&super::Host){
             announce=start.elapsed().as_nanos();
         }
         let full=start.elapsed().as_nanos();
-        if arm!=2{assert_eq!(masks,oracle);assert_eq!(snapshot,live);}
+        if arm!=2{assert_eq!(masks,oracle);assert_eq!(&*snapshot,&*live);}
         list.keep(&upload);list.keep(&back);
         unsafe{list.list.CopyBufferRegion(&back,0,&upload,0,N as u64);}
         list.close();host.execute(&[&list]);
