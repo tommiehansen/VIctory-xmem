@@ -1,0 +1,64 @@
+name: DR XX root signature serialization cache
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-751-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - name: Actual sampler compute PSO creation and execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr20_root_blob_actual -- --nocapture --test-threads=1 2>&1 | tee pso-code.log
+          test "$(grep -c 'DR20_ROOT_BLOB_CODE_EXACT baseline=' pso-code.log)" = 2
+          test "$(grep -c 'DR20_ROOT_BLOB_CODE block=' pso-code.log)" = 32
+      - name: Exact library identity and actual graphics and mesh PSOs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr20_root_blob_identity -- --nocapture --test-threads=1 2>&1 | tee -a pso-code.log
+          cargo test --locked -p victory-gpu --release --lib dr20_root_blob_graphics -- --nocapture --test-threads=1 2>&1 | tee -a pso-code.log
+          test "$(grep -c 'DR20_ROOT_BLOB_CODE_IDENTITY exact' pso-code.log)" = 1
+          test "$(grep -c 'DR20_ROOT_BLOB_GRAPHICS_EXACT kind=' pso-code.log)" = 5
+          test "$(grep -c 'DR20_ROOT_BLOB_GRAPHICS kind=' pso-code.log)" = 160
+      - name: Strict paired elapsed-time qualification
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups = defaultdict(list)
+          for line in open("pso-code.log", encoding="utf-8"):
+              match = re.search(r'DR20_ROOT_BLOB_CODE block=(\d+) baseline=(true|false) ns=(\d+)', line)
+              if match:
+                  groups["compute"].append((match[2] == "true", int(match[3])))
+              match = re.search(r'DR20_ROOT_BLOB_GRAPHICS kind=(\S+) block=(\d+) baseline=(true|false) ns=(\d+)', line)
+              if match:
+                  groups[match[1]].append((match[3] == "true", int(match[4])))
+          assert len(groups) == 6, groups.keys()
+          failed = []
+          for kind, samples in groups.items():
+              assert len(samples) == 32, (kind, len(samples))
+              deltas = []
+              for i in range(0,len(samples),2):
+                  a,b = samples[i:i+2]
+                  assert a[0] != b[0]
+                  base,candidate = (a[1],b[1]) if a[0] else (b[1],a[1])
+                  deltas.append(100*(candidate-base)/base)
+              median = statistics.median(deltas)
+              print(f"DR20_ROOT_BLOB_GATE {kind} paired_median_pct={median:+.4f}")
+              if median > 0: failed.append(kind)
+          assert not failed, failed
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pso-code
+          path: pso-code.log
