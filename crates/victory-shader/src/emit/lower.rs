@@ -7793,10 +7793,29 @@ impl<'a> Lower<'a> {
                 let check_source = check_source && TEST_DPP_EXEC_FIX.get();
                 if check_source {
                     let active = self.active_guard(guard).unwrap_or_else(|| self.s.m.bool(true));
+                    // A native64 quad XOR stays in the destination's 32-lane
+                    // half even when the safe source falls back to this lane.
+                    let affine = if self.x.native.wave64 && self.s.wave_size == Some(64) {
+                        let lanes = if offset & 0x8000 != 0 {
+                            [0,1,2,3].map(|i| (offset >> (2*i)) & 3)
+                        } else {
+                            [0,1,2,3].map(|i| ((i & offset) | (offset >> 5 & 3)) ^ (offset >> 10 & 3))
+                        };
+                        (0..4).all(|i| (i as u32 ^ lanes[i]) == lanes[0]).then_some(lanes[0])
+                    } else { None };
+                    let src = if let Some(by) = affine {
+                        let by = k(self, by);
+                        self.s.m.bin(c, Bin::Xor, lane, by)
+                    } else { src };
                     let valid = if let Some(valid) = self.scalar_source_active(inst, guard, src, 4) {
                         valid
                     } else { self.lane_active(active, src) };
-                    let safe = self.s.m.select(c, valid, src, lane);
+                    let safe = if let Some(by) = affine {
+                        let by = k(self, by);
+                        let zero = k(self, 0);
+                        let delta = self.s.m.select(c, valid, by, zero);
+                        self.s.m.bin(c, Bin::Xor, lane, delta)
+                    } else { self.s.m.select(c, valid, src, lane) };
                     let read = self.read_lane(x, safe);
                     let zero = self.s.m.i32(0);
                     self.s.m.select(c, valid, read, zero)
@@ -13521,6 +13540,19 @@ impl<'a> Lower<'a> {
         let source_checked = source_checked && TEST_DPP_EXEC_FIX.get();
         let mut direct_quad = None;
         if source_checked {
+            let affine = if self.x.native.wave64 && self.s.wave_size == Some(64) && inside.is_none() {
+                match dpp {
+                    Dpp::Row { ctrl: ctrl @ 0..=0xff, .. } => {
+                        let lanes = [0,1,2,3].map(|i| u32::from(ctrl >> (2*i) & 3));
+                        (0..4).all(|i| (i as u32 ^ lanes[i]) == lanes[0]).then_some(lanes[0])
+                    }
+                    _ => None,
+                }
+            } else { None };
+            if let Some(by) = affine {
+                let by = k(self, by);
+                safe_src = self.s.m.bin(c, Bin::Xor, lane, by);
+            }
             let active = self.active_guard(guard).unwrap_or_else(|| self.s.m.bool(true));
             // In a complete subgroup that reaches this instruction together,
             // source validity is exactly its guest guard, not a reconstructed ballot.
@@ -13569,7 +13601,12 @@ impl<'a> Lower<'a> {
                     Some(ok) => self.s.m.bin(c, Bin::And, ok, valid),
                     None => valid,
                 });
-                safe_src = self.s.m.select(c, inside.unwrap(), safe_src, lane);
+                safe_src = if let Some(by) = affine {
+                    let by = k(self, by);
+                    let zero = k(self, 0);
+                    let delta = self.s.m.select(c, inside.unwrap(), by, zero);
+                    self.s.m.bin(c, Bin::Xor, lane, delta)
+                } else { self.s.m.select(c, inside.unwrap(), safe_src, lane) };
             }
         }
         let mut r = if mesh_quad {
