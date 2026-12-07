@@ -53,3 +53,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXXVIII continuation ff2dd417](2026-12-07/DR-XXXVIII-DEV-CHECKPOINT-ff2dd417.md) — byte-identical prior checkpoint.
 
 - [HWRT #756 delivery and #634 qualification](2026-12-07/HWRT-ISSUE-658-a600896a.md) — exact blob `a600896acb8d91f225fb73aae536da43295155da`.
+
+- [HWRT #634 delivery and #633/#713 diagnostic candidates](2026-12-07/HWRT-ISSUE-658-ca89e672.md) — exact blob `ca89e672d10ef201df003c9d5a100182ae4b3d54`.
