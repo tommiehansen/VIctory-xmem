@@ -1760,6 +1760,15 @@ mod tests {
 
     #[test]
     fn dr19_sample_mask_actual_coverage_oracle() {
+        dr19_mask_oracle(false);
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_depth() {
+        dr19_mask_oracle(true);
+    }
+
+    fn dr19_mask_oracle(depth_on:bool) {
         let host=host().expect("WARP host");
         let device=&host.device;
         let dxc=dxc().expect("Windows SDK dxc");
@@ -1775,14 +1784,19 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 }
 "#,"ps_6_6");
         let mut g=GraphicsState::default();
-        g.depth.DepthEnable=false.into();
+        g.depth.DepthEnable=depth_on.into();
+        if depth_on {
+            g.depth_format=DXGI_FORMAT_D32_FLOAT;
+            g.depth.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+            g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;
+        }
         g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
         g.targets.NumRenderTargets=1;
         g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
         g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         let stage = |stage, hw_stage, dxil, user_data| Arc::new(Shader {
             stage, hash: format!("dr19-mask-{stage}"), material_fields: None,
-            container: format!("dr19-mask-{stage}").into_bytes(), ambient: None, probe: None, bake: false,
+            container: format!("dr19-mask-{stage}-{depth_on}").into_bytes(), ambient: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(Translated {
                 host: victory_shader::emit::HostShader {
                     stage:hw_stage, dxil, user_data, samplers:Vec::new(),static_samplers:Vec::new(),
@@ -1822,6 +1836,20 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         }
         let color=color.unwrap();
         let readback=readback.unwrap();
+        let depth=depth_on.then(|| {
+            let mut resource:Option<ID3D12Resource>=None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                    D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                        MipLevels:1,Format:DXGI_FORMAT_D32_FLOAT,SampleDesc:g.samples,
+                        Flags:D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,..Default::default()
+                    },D3D12_RESOURCE_STATE_DEPTH_WRITE,None,&mut resource).unwrap();
+            }
+            resource.unwrap()
+        });
+        let dsv=depth.as_ref().map(|r|host.dsv(r,None));
         crate::pipeline::dr19_with_test_graphics(pipeline,g,|pipeline| {
             // The all-on control must execute correctly before testing the
             // missing slot. Then exercise complementary masks, empty, and
@@ -1829,6 +1857,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             for bits in [15u32,5,10,0,1,2,4,8,3,6,9,12,7,11,13,14] {
                 let mask=(0..4).fold(0u64,|m,i|m|(u64::from((bits>>i)&1)<<(16*i)));
                 let rtv=host.rtv(Some(&color),None);
+                let draw = |mask:u64,clear_depth:bool| {
                 crate::list::dr19_record_mask_probe(pipeline,mask,|list,state| {
                     let vp=D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0};
                     let rect=windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4};
@@ -1837,7 +1866,10 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     state.set_scissors(list,&[rect]);
                     unsafe {
                         list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
-                        list.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                        if clear_depth && let Some(dsv)=dsv {
+                            list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAG_DEPTH,1.0,0,None);
+                        }
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,dsv.as_ref());
                     }
                 },|list| {
                     unsafe {
@@ -1870,6 +1902,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     readback.Unmap(0,None);
                     pixels
                 };
+                actual
+                };
+                let actual=draw(mask,true);
                 let expected:[u32;16]=std::array::from_fn(|i| {
                     let lane=(i%2)+2*((i/4)%2);
                     if bits&(1<<lane)!=0 {u32::MAX}else{0}
@@ -1877,6 +1912,13 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 println!("DR19_SAMPLE_MASK_EXECUTED bits={bits:#x} covered={} expected={}",
                     actual.iter().filter(|&&v|v==u32::MAX).count(),expected.iter().filter(|&&v|v==u32::MAX).count());
                 assert_eq!(actual,expected,"sample-mask coverage mismatch bits={bits:#x}");
+                if depth_on {
+                    // Same depth and strict LESS: only samples that the
+                    // masked draw did not write can pass the second draw.
+                    let complement=expected.map(|p|!p);
+                    assert_eq!(draw(u64::MAX,false),complement,"masked depth writes bits={bits:#x}");
+                    println!("DR19_MASK_DEPTH_EXACT bits={bits:#x}");
+                }
                 let ordinary = crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
                 let selected = crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
                 assert_eq!(std::ptr::eq(ordinary,selected),bits==15);
