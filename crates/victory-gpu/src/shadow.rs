@@ -123,15 +123,26 @@ static DIRTY_CARDED: DirtyQueue<Shadow> = DirtyQueue::new();
 /// shared, and every marked copy must be consumed by either path.
 struct DirtyQueue<T> {
     pending: Mutex<Vec<(u64, std::sync::Weak<T>)>>,
-    dense: std::sync::atomic::AtomicBool,
+    mode: std::sync::atomic::AtomicU8,
     registered: std::sync::atomic::AtomicUsize,
 }
 
+enum DirtyDrain<T> {
+    Queue(Vec<(u64, std::sync::Weak<T>)>),
+    Scan,
+    Probe,
+}
+
 impl<T> DirtyQueue<T> {
+    const SCAN: u8 = 0;
+    const PROBE: u8 = 1;
+    const QUEUE: u8 = 2;
+    const SMALL: usize = 128;
+
     const fn new() -> Self {
         Self {
             pending: Mutex::new(Vec::new()),
-            dense: std::sync::atomic::AtomicBool::new(false),
+            mode: std::sync::atomic::AtomicU8::new(Self::SCAN),
             registered: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -140,42 +151,46 @@ impl<T> DirtyQueue<T> {
         (self.registered.load(Ordering::Relaxed) / 8).max(4)
     }
 
-    /// The caller holds the per-copy dirty lock. A publisher that observes
-    /// dense=true has already set touched before the drain changes mode,
-    /// so the ensuing full scan must see it under that same dirty lock.
+    /// The caller holds the per-copy dirty mutex. Scan epochs use the
+    /// original release publication. The transition probe locks every copy
+    /// once, so an old scan-mode publisher cannot escape into a sparse epoch.
     fn publish(&self, touched: &std::sync::atomic::AtomicBool, owner: &std::sync::Weak<T>, order: impl FnOnce() -> u64) {
-        // The dirty lock serializes publishers and drain_dirty. Repeated
-        // writes to this generation need no locked atomic exchange.
-        if touched.load(Ordering::Relaxed) {
+        if touched.load(Ordering::Relaxed) { return; }
+        if self.mode.load(Ordering::Acquire) != Self::QUEUE {
+            touched.store(true, Ordering::Release);
             return;
         }
-        // Keep the first-publication/scan transition sequentially consistent.
         touched.store(true, Ordering::SeqCst);
-        if self.dense.load(Ordering::SeqCst) {
-            return;
-        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if self.dense.load(Ordering::SeqCst) {
-            return;
-        }
-        // Registry order is immutable before the copy becomes visible.
+        if self.mode.load(Ordering::SeqCst) != Self::QUEUE { return; }
         pending.push((order(), owner.clone()));
         if pending.len() >= self.limit() {
-            self.dense.store(true, Ordering::SeqCst);
+            self.mode.store(Self::SCAN, Ordering::SeqCst);
             pending.clear();
         }
     }
 
-    /// Reset to sparse BEFORE scanning: writes racing the scan must be
-    /// published for the next epoch if their copy has already been visited.
+    /// Small/dense epochs retain the original registry walk. Transition
+    /// to queue publication before a full mutex-synchronized probe.
     /// No registry/dirty lock is acquired while holding pending's lock.
-    fn begin_drain(&self) -> Option<Vec<(u64, std::sync::Weak<T>)>> {
+    fn begin_drain(&self) -> DirtyDrain<T> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if self.dense.swap(false, Ordering::SeqCst) {
+        if self.registered.load(Ordering::Relaxed) <= Self::SMALL {
+            self.mode.store(Self::SCAN, Ordering::SeqCst);
             pending.clear();
-            None
-        } else {
-            Some(std::mem::take(&mut *pending))
+            return DirtyDrain::Scan;
+        }
+        match self.mode.load(Ordering::SeqCst) {
+            Self::QUEUE => DirtyDrain::Queue(std::mem::take(&mut *pending)),
+            Self::PROBE => {
+                self.mode.store(Self::QUEUE, Ordering::SeqCst);
+                pending.clear();
+                DirtyDrain::Probe
+            }
+            _ => {
+                pending.clear();
+                DirtyDrain::Scan
+            }
         }
     }
 
@@ -184,15 +199,28 @@ impl<T> DirtyQueue<T> {
         pending.dedup_by(|a, b| a.1.ptr_eq(&b.1));
     }
 
-    /// Repeated dense epochs need no per-copy queue insertion. Writes
-    /// already queued while scanning will be covered by the next scan.
-    fn after_scan(&self, dirty: usize, registered: usize) {
+    fn after_scan(&self, dirty: usize, registered: usize, probe: bool) {
         self.registered.store(registered, Ordering::Relaxed);
-        if dirty >= self.limit() {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            self.dense.store(true, Ordering::SeqCst);
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if registered <= Self::SMALL || dirty >= self.limit() {
+            self.mode.store(Self::SCAN, Ordering::SeqCst);
+            pending.clear();
+        } else if !probe && dirty != 0 {
+            // An empty pass is not evidence that the next busy epoch is
+            // sparse. A nonempty low-density pass requests one full probe.
+            self.mode.store(Self::PROBE, Ordering::SeqCst);
             pending.clear();
         }
+        // A successful probe leaves any later queue publications intact.
+        // If they already forced SCAN, do not overwrite that transition.
+    }
+
+    #[cfg(test)]
+    fn reset_for_test(&self, registered: usize) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.registered.store(registered, Ordering::Relaxed);
+        self.mode.store(Self::SCAN, Ordering::SeqCst);
+        pending.clear();
     }
 }
 
@@ -305,8 +333,10 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let event = event_dirty_on();
     #[cfg(feature = "diagnostics")]
     let census = event_dirty_census_on().then(std::time::Instant::now);
+    let mut probe = false;
     if event {
-        if let Some(mut pending) = DIRTY_CARDED.begin_drain() {
+        match DIRTY_CARDED.begin_drain() {
+        DirtyDrain::Queue(mut pending) => {
             // A publisher racing a dense scan can leave a stale pending
             // entry; deduplicate identities before taking their ranges.
             #[cfg(feature = "diagnostics")]
@@ -328,6 +358,9 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             }
             return out;
         }
+        DirtyDrain::Scan => {},
+        DirtyDrain::Probe => probe = true,
+        }
     }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
@@ -336,13 +369,14 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = if event {
+        let ranges = if probe {
+            // Do not skip clean-looking copies: synchronize even with a
+            // publisher that read the old scan mode before our transition.
             shadow.card.as_ref()
-                .filter(|c| c.touched.load(Ordering::Acquire))
                 .map(|c| drain_dirty(&c.touched, &c.dirty))
                 .unwrap_or_default()
         } else {
-            // Keep the original non-opt-in path intact.
+            // Original full-scan path, also used in dense/small epochs.
             shadow.card.as_ref()
                 .filter(|c| c.touched.swap(false, Ordering::AcqRel))
                 .map(|c| {
@@ -359,7 +393,7 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let count = carded.len();
     drop(carded);
     if event {
-        DIRTY_CARDED.after_scan(out.len(), count);
+        DIRTY_CARDED.after_scan(out.len(), count, probe);
     }
     #[cfg(feature = "diagnostics")]
     if let Some(started) = census {event_dirty_census_record(false,visited,out.len(),count,started);}
@@ -2407,34 +2441,83 @@ mod adaptive_upload_tests {
     #[test]
     fn adaptive_dense_transition_preserves_pending_generations() {
         let q = DirtyQueue::<AtomicBool>::new();
-        q.registered.store(64, Ordering::Relaxed);
-        let copies: Vec<_> = (0..64).map(|_| Arc::new(AtomicBool::new(false))).collect();
-        for (i,c) in copies[..8].iter().enumerate() {
-            q.publish(c, &Arc::downgrade(c), || i as u64);
-        }
-        assert!(q.begin_drain().is_none());
-        // A write after scan start, to an already visited copy, must be
-        // queued for next time, even while the old dense scan is running.
-        copies[0].store(false, Ordering::SeqCst);
+        q.registered.store(256, Ordering::Relaxed);
+        let copies: Vec<_> = (0..256).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        assert!(matches!(q.begin_drain(), DirtyDrain::Scan));
+        q.after_scan(1,256,false);
+        assert!(matches!(q.begin_drain(), DirtyDrain::Probe));
+        q.after_scan(1,256,true);
+        // A sparse notification is retained after a probe has visited it.
         q.publish(&copies[0], &Arc::downgrade(&copies[0]), || 0);
-        for c in &copies[1..8] { c.store(false, Ordering::SeqCst); }
-        q.after_scan(1,64);
-        let queued = q.begin_drain().unwrap();
+        let DirtyDrain::Queue(queued)=q.begin_drain() else { panic!("queue expected"); };
         assert_eq!(queued.len(),1);
         assert!(Arc::ptr_eq(&queued[0].1.upgrade().unwrap(),&copies[0]));
         assert!(copies[0].swap(false, Ordering::SeqCst));
-        q.after_scan(64,64);
+        // Crossing the threshold returns to the original full scan.
+        for (i,c) in copies[..32].iter().enumerate() {
+            q.publish(c, &Arc::downgrade(c), || i as u64);
+        }
+        assert!(matches!(q.begin_drain(), DirtyDrain::Scan));
+        for c in &copies[..32] { assert!(c.swap(false,Ordering::AcqRel)); }
+        q.after_scan(32,256,false);
+        assert!(matches!(q.begin_drain(), DirtyDrain::Scan));
+        q.after_scan(0,256,false);
+        assert!(matches!(q.begin_drain(), DirtyDrain::Scan));
+        q.after_scan(1,256,false);
+        assert!(matches!(q.begin_drain(), DirtyDrain::Probe));
+        // A publication after the probe's visit must survive into the queue.
         q.publish(&copies[1], &Arc::downgrade(&copies[1]), || 1);
-        assert!(q.begin_drain().is_none());
-        assert!(copies[1].swap(false,Ordering::SeqCst));
-        q.after_scan(1,64);
-        assert!(q.begin_drain().unwrap().is_empty());
+        q.after_scan(1,256,true);
+        let DirtyDrain::Queue(queued)=q.begin_drain() else { panic!("queue expected"); };
+        assert_eq!(queued.len(),1);
+        assert!(Arc::ptr_eq(&queued[0].1.upgrade().unwrap(),&copies[1]));
+        assert!(copies[1].swap(false,Ordering::AcqRel));
+        q.registered.store(64,Ordering::Relaxed);
+        assert!(matches!(q.begin_drain(), DirtyDrain::Scan));
+        q.after_scan(1,64,false);
+        assert!(matches!(q.begin_drain(), DirtyDrain::Scan));
+    }
+
+    #[test]
+    fn adaptive_probe_synchronizes_old_scan_publisher() {
+        struct CopyState {
+            touched: AtomicBool,
+            ranges: Mutex<Vec<(usize,usize)>>,
+        }
+        let q = DirtyQueue::<CopyState>::new();
+        q.registered.store(256,Ordering::Relaxed);
+        q.after_scan(1,256,false);
+        let copy=Arc::new(CopyState { touched:AtomicBool::new(false), ranges:Mutex::new(Vec::new()) });
+        // The writer holds the dirty lock and has observed old scan mode.
+        let mut held=copy.ranges.lock().unwrap();
+        assert_eq!(q.mode.load(Ordering::Acquire),DirtyQueue::<CopyState>::PROBE);
+        assert!(matches!(q.begin_drain(), DirtyDrain::Probe));
+        std::thread::scope(|scope| {
+            let drain=scope.spawn(|| drain_dirty(&copy.touched,&copy.ranges));
+            held.push((0,64));
+            copy.touched.store(true,Ordering::Release);
+            drop(held);
+            assert_eq!(drain.join().unwrap(),vec![(0,64)]);
+        });
+        // A writer after that mutex synchronization must use the queue.
+        {
+            let mut held=copy.ranges.lock().unwrap();
+            held.push((64,128));
+            q.publish(&copy.touched,&Arc::downgrade(&copy),|| 0);
+        }
+        q.after_scan(1,256,true);
+        let DirtyDrain::Queue(queued)=q.begin_drain() else { panic!("queue expected"); };
+        assert_eq!(queued.len(),1);
+        assert_eq!(drain_dirty(&copy.touched,&copy.ranges),vec![(64,128)]);
     }
 
     #[test]
     fn adaptive_pending_order_deduplicates_stale_generation() {
         let q = DirtyQueue::<AtomicBool>::new();
-        q.registered.store(64, Ordering::Relaxed);
+        q.registered.store(256, Ordering::Relaxed);
+        q.after_scan(1,256,false);
+        assert!(matches!(q.begin_drain(),DirtyDrain::Probe));
+        q.after_scan(1,256,true);
         let copies: Vec<_> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
         for i in [3usize, 0, 2, 1] {
             q.publish(&copies[i], &Arc::downgrade(&copies[i]), || i as u64);
@@ -2442,7 +2525,7 @@ mod adaptive_upload_tests {
         // A stale notification and a new generation name the same owner.
         copies[2].store(false, Ordering::SeqCst);
         q.publish(&copies[2], &Arc::downgrade(&copies[2]), || 2);
-        let mut pending = q.begin_drain().unwrap();
+        let DirtyDrain::Queue(mut pending)=q.begin_drain() else { panic!("queue expected"); };
         assert_eq!(pending.len(), 5);
         DirtyQueue::order_pending(&mut pending);
         assert_eq!(pending.len(), 4);
@@ -2503,7 +2586,7 @@ mod adaptive_upload_tests {
                     // queue entries can depend on the previous admission mode.
                     TEST_EVENT_MODE.with(|m| m.set(Some(true)));
                     assert!(card_dirty().is_empty());
-                    DIRTY_CARDED.after_scan(0,n);
+                    DIRTY_CARDED.reset_for_test(n);
                     TEST_EVENT_MODE.with(|m| m.set(Some(event)));
                     let mut expected = vec![0u8;n*256];
                     // Seed all copies outside the measurement with known bytes.
@@ -2519,7 +2602,6 @@ mod adaptive_upload_tests {
                     // to include dense prediction and steady-state costs.
                     if event {
                         assert!(card_dirty().is_empty());
-                        DIRTY_CARDED.after_scan(0,n);
                     }
                     let before = CARD_STATS[0].load(Ordering::Relaxed);
                     let start = Instant::now();
