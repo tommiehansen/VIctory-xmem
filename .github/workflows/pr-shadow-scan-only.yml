@@ -1,0 +1,49 @@
+name: PR event dirty shadow regression repair
+on:
+  push:
+    branches: ['prc/dr18-shadow-scan-only-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib adaptive_scan_load_preserves_publication -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib inplace_dirty_ranges_match_original -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib pr_event_card_stats_paired -- --ignored --nocapture --test-threads=1 | tee stats.log
+          test "$(grep -c 'PR_EVENT_CARD_STATS n=' stats.log)" = 48
+          cargo test --locked --release -p victory-gpu --lib adaptive_production_upload_paired -- --ignored --nocapture --test-threads=1 | tee upload.log
+          test "$(grep -c 'ADAPTIVE_UPLOAD_EXACT n=' upload.log)" = 288
+          python - <<'PY'
+          import re,statistics
+          bad=[]
+          stats=re.findall(r'PR_EVENT_CARD_STATS n=(\d+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('stats.log').read())
+          for n in ('64','256','1024'):
+              p=[(int(b),int(c)) for k,_,b,c in stats if k==n]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_EVENT_GATE stats n={n} pct={pct:.4f}')
+              if pct>0: bad.append(('stats',n,pct))
+          rows=re.findall(r'ADAPTIVE_UPLOAD_EXACT n=(\d+) active=(\d+) block=(\d+) event=(true|false) ns=(\d+)',open('upload.log').read())
+          for n in (64,256,1024):
+              for active in (1,n//4,n):
+                  p=[]
+                  for k in range(8):
+                      b=[int(t) for a,d,i,e,t in rows if (int(a),int(d),int(i),e)==(n,active,k,'false')]
+                      c=[int(t) for a,d,i,e,t in rows if (int(a),int(d),int(i),e)==(n,active,k,'true')]
+                      assert len(b)==len(c)==2
+                      p.append(100*(sum(c)-sum(b))/sum(b))
+                  pct=statistics.median(p)
+                  print(f'PR_EVENT_GATE upload n={n} active={active} pct={pct:.4f}')
+                  if pct>0: bad.append(('upload',n,active,pct))
+          assert not bad,bad
+          PY
