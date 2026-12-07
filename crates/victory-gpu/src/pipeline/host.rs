@@ -556,13 +556,26 @@ impl HostPipeline {
         if TEST_COPY_PSO_CODE.get() {
             return Self::new_inner::<true>(shaders,g);
         }
+        // Rectangle GS construction/retry remains the original path.
+        // Do not admit a class with demonstrated elapsed regressions.
+        if g.is_some_and(|g|g.topology.0==RECTANGLES) {
+            return Self::new_inner::<true>(shaders,g);
+        }
         Self::new_inner::<false>(shaders,g)
     }
 
     fn new_inner<const COPY_CODE: bool>(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
-        super::library::label(format!("{shaders:?}"));
+        let label=if COPY_CODE {
+            super::library::label(format!("{shaders:?}"));
+            None
+        } else {
+            let text=format!("{shaders:?}");
+            super::library::label(text.clone());
+            Some(text)
+        };
+        let pipeline_label=||label.clone().unwrap_or_else(||format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -822,12 +835,10 @@ impl HostPipeline {
                 unsafe { std::slice::from_raw_parts(d.pShaderBytecode.cast::<u8>(),d.BytecodeLength) }
             }
         };
-        #[cfg(not(test))]
-        let name_code = |_: usize, d: &D3D12_SHADER_BYTECODE| name_bytes(d);
-        #[cfg(test)]
         let name_code = |i: usize, d: &D3D12_SHADER_BYTECODE| -> std::borrow::Cow<'_, [u8]> {
             if COPY_CODE {
                 let bytes = code_bytes(&code(i));
+                #[cfg(test)]
                 TEST_PSO_CODE_BYTES.set(TEST_PSO_CODE_BYTES.get() + bytes.len());
                 std::borrow::Cow::Owned(bytes)
             } else {
@@ -864,16 +875,16 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, &pipeline_label);
             #[cfg(feature = "diagnostics")]
-            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &pipeline_label());
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: label.unwrap_or_else(||format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -929,16 +940,16 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, &pipeline_label);
             #[cfg(feature = "diagnostics")]
-            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &pipeline_label());
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: label.unwrap_or_else(||format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1052,9 +1063,9 @@ impl HostPipeline {
             }
         };
         tracing::info!(?shaders, "host pipeline");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name(&pso, &pipeline_label);
         #[cfg(feature = "diagnostics")]
-        crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+        crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &pipeline_label());
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -1071,7 +1082,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: label.unwrap_or_else(||format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1371,8 +1382,7 @@ fn borrowed_shader_code(bytes: Option<&[u8]>) -> D3D12_SHADER_BYTECODE {
     })
 }
 
-/// The bytes of shader code (none for an absent stage).
-#[cfg(test)]
+/// The original owned bytecode path (rectangle fallback and test baseline).
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
@@ -2003,6 +2013,7 @@ mod tests {
                 assert_eq!(draw(&new),expected);
             }
             println!("DR19_PSO_GRAPHICS_EXACT kind={kind} execute={execute} rects={}",new.rects);
+            if kind=="rectangles" {println!("DR19_PSO_RECTANGLE_LEGACY exact");}
             for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
             for block in 0..8 {
                 for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
@@ -2011,7 +2022,8 @@ mod tests {
                     for _ in 0..16 {black_box(make(baseline));}
                     let ns=start.elapsed().as_nanos();
                     let copied=TEST_PSO_CODE_BYTES.get();
-                    if baseline { assert!(copied>0); } else { assert_eq!(copied,0); }
+                    if baseline || kind=="rectangles" { assert!(copied>0); }
+                    else { assert_eq!(copied,0); }
                     println!("DR19_PSO_GRAPHICS kind={kind} block={block} baseline={baseline} ns={ns} copied_bytes={copied}");
                 }
             }
