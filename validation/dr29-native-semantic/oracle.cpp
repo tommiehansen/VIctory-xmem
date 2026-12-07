@@ -35,6 +35,7 @@ struct Fixture {
 	VkQueryPool queries{};
 	Buffer src,dst,staging,retained;
 	uint32_t source_generation=1,retained_generation=0,retained_count=0,retained_period=0,source_mask=0;
+	uint32_t active_owners=0; bool last_hit=false;
 	uint32_t* mapped{};
 	VkDescriptorSetLayout desc_layout{};
 	VkPipelineLayout layout{};
@@ -108,13 +109,46 @@ struct Fixture {
 		for(auto b:{src,dst,staging,retained}){ vkDestroyBuffer(device,b.buffer,nullptr); vkFreeMemory(device,b.memory,nullptr); }
 		vkDestroyQueryPool(device,queries,nullptr); vkDestroyFence(device,fence,nullptr); vkDestroyCommandPool(device,pool,nullptr); vkDestroyDevice(device,nullptr); vkDestroyInstance(instance,nullptr);
 	}
-	void prime(uint32_t count,uint32_t period){
-		Plan p{}; run(2,count,period,0,0,&p);
-		// transfer existing result ownership; no extra GPU population copy
+	bool adopt(uint32_t count,uint32_t period){
+		if(active_owners) return false;
+		// transfer existing result ownership only after the producer fence, no extra GPU copy
 		std::swap(dst,retained);
 		VkDescriptorBufferInfo bi{dst.buffer,0,capacity};
 		VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; w.dstSet=set; w.dstBinding=1; w.descriptorCount=1; w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo=&bi; vkUpdateDescriptorSets(device,1,&w,0,nullptr);
-		retained_generation=source_generation; retained_count=count; retained_period=period;
+		retained_generation=source_generation; retained_count=count; retained_period=period; return true;
+	}
+	void evict(){ retained_generation=0; retained_count=0; retained_period=0; }
+	void prime(uint32_t count,uint32_t period){ Plan p{}; run(2,count,period,0,0,&p); require(adopt(count,period),"prime owner"); }
+	// two independently recorded, submitted readers of the same immutable output.
+	// logical eviction happens before waiting; physical allocation remains pinned.
+	void concurrent_readers(uint32_t count,uint32_t period){
+		require(retained_generation==source_generation && retained_count==count && retained_period==period,"reader key");
+		const uint32_t expected_mask=source_mask;
+		const VkDeviceSize bytes=VkDeviceSize(count+2*guard)*4;
+		std::array<Buffer,2> outputs{}; std::array<VkCommandBuffer,2> commands{}; std::array<VkFence,2> fences{};
+		VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ai.commandPool=pool; ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount=2; check(vkAllocateCommandBuffers(device,&ai,commands.data()));
+		for(uint32_t k=0;k<2;++k){
+			outputs[k]=make_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; check(vkCreateFence(device,&fi,nullptr,&fences[k]));
+			VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; check(vkBeginCommandBuffer(commands[k],&bi));
+			VkBufferCopy region{0,0,bytes}; vkCmdCopyBuffer(commands[k],retained.buffer,outputs[k].buffer,1,&region);
+			VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}; b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask=VK_ACCESS_HOST_READ_BIT; b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED; b.buffer=outputs[k].buffer; b.size=bytes;
+			vkCmdPipelineBarrier(commands[k],VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&b,0,nullptr);
+			check(vkEndCommandBuffer(commands[k])); VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount=1; si.pCommandBuffers=&commands[k]; ++active_owners; check(vkQueueSubmit(queue,1,&si,fences[k]));
+		}
+		evict(); require(!adopt(count,period),"evicted backing still owned");
+		for(uint32_t k=0;k<2;++k){
+			check(vkWaitForFences(device,1,&fences[k],VK_TRUE,60000000000ull));
+			void* data=nullptr; check(vkMapMemory(device,outputs[k].memory,0,bytes,0,&data));
+			auto words=static_cast<uint32_t*>(data);
+			for(uint32_t i=0;i<count+guard*2;++i){
+				uint32_t expected=i>=guard && i<guard+count?(source_word((i-guard)%period)^expected_mask):sentinel;
+				require(words[i]==expected,"retained reader word");
+			}
+			vkUnmapMemory(device,outputs[k].memory); vkDestroyFence(device,fences[k],nullptr); vkDestroyBuffer(device,outputs[k].buffer,nullptr); vkFreeMemory(device,outputs[k].memory,nullptr); --active_owners;
+			if(k==0) require(!adopt(count,period),"second reader still owns backing");
+		}
+		vkFreeCommandBuffers(device,pool,2,commands.data()); require(active_owners==0 && retained_generation==0,"retirement");
 	}
 	void mutate_source(){
 		source_mask^=0xa5a5a5a5u; ++source_generation;
@@ -125,10 +159,13 @@ struct Fixture {
 	Times run(uint32_t mode,uint32_t count,uint32_t period,uint32_t value,uint32_t arm,Plan* plan){
 		require(count>0 && count<=max_count && period>0 && period<=max_count && mode<3,"invalid args");
 		const VkDeviceSize bytes=VkDeviceSize(count+2*guard)*4,offset=guard*4;
-		require(arm<=6,"arm"); *plan={};
+		require(arm<=7,"arm"); *plan={};
 		const auto start=Clock::now();
 		// exact retained output identity, no mutable alias, already completed producer
 		if(arm==6 && (mode!=2 || retained_generation!=source_generation || retained_count!=count || retained_period!=period || retained.memory==dst.memory || retained.memory==src.memory)) arm=0;
+		// cold policy: avoid region-heavy tiny transfers; direct copy when period covers output
+		if(arm==7 && mode==2 && period<count && count<16384) arm=0;
+		last_hit=arm==6;
 		const bool native=arm!=0; begin(); vkCmdResetQueryPool(cmd,queries,0,2);
 		vkCmdFillBuffer(cmd,dst.buffer,0,bytes,sentinel);
 		barrier(dst.buffer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,bytes);
@@ -146,7 +183,7 @@ struct Fixture {
 		}else if(arm>=2){
 			// fanout: read only the already valid prefix, write disjoint suffix regions.
 			// at most 32 regions per command, no dependency between its regions.
-			const uint32_t fanout=arm==5?((count>=1024 && count<=16384 && period<=64)?4:32):arm==2?32:arm==3?4:8;
+			const uint32_t fanout=arm==7?((count<=16384 && period<=64)?4:32):arm==5?((count>=1024 && count<=16384 && period<=64)?4:32):arm==2?32:arm==3?4:8;
 			uint32_t written=0;
 			while(written<count){
 				uint32_t prefix=written?written:period;
@@ -192,26 +229,54 @@ struct Fixture {
 static double median(std::vector<double> v){ std::sort(v.begin(),v.end()); return (v[v.size()/2-1]+v[v.size()/2])/2; }
 int main(int argc,char** argv){
 	require(argc>=3,"usage: oracle kernel.spv block [--amd]"); int block=atoi(argv[2]); require(block>=0 && block<3,"block"); Fixture f(argv[1],argc>3 && std::strcmp(argv[3],"--amd")==0);
-	bool gate=true; uint64_t checks=0; uint32_t cases=0;
+	bool warm_gate=true,cold_gate=true,population_gate=true; uint64_t checks=0; uint32_t cases=0,populations=0;
 	for(uint32_t count:{1023u,1024u,4097u}) for(uint32_t period:{3u,64u,65u}){
 		f.prime(count,period); Plan p[2]{};
 		std::vector<double> total,gpu;
-		for(int j=0;j<3;++j){ f.run(2,count,period,0,0,&p[0]); f.run(2,count,period,0,6,&p[1]); }
+		for(int j=0;j<3;++j){ f.run(2,count,period,0,0,&p[0]); f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"warm hit"); }
 		for(int j=0;j<24;++j){
 			Times a{},b{};
-			if((j+block)%2){ b=f.run(2,count,period,0,6,&p[1]); a=f.run(2,count,period,0,0,&p[0]); }
-			else{ a=f.run(2,count,period,0,0,&p[0]); b=f.run(2,count,period,0,6,&p[1]); }
+			if((j+block)%2){ b=f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"warm hit"); a=f.run(2,count,period,0,0,&p[0]); }
+			else{ a=f.run(2,count,period,0,0,&p[0]); b=f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"warm hit"); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
-			std::printf("DR31_REUSE_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
+			std::printf("DR32_WARM_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
 		}
-		double t=median(total),g=median(gpu); gate &= t<=0 && g<=0;
-		std::printf("DR31_REUSE_EXACT block=%d count=%u period=%u warm_dispatch=1->0 copy=1 total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
-		// change actual source bytes and generation; reuse must execute original shader
-		f.mutate_source(); f.run(2,count,period,0,6,&p[1]);
-		require(f.retained_generation!=f.source_generation,"mutation control");
-		std::printf("DR31_REUSE_MUTATION block=%d count=%u period=%u fallback=1 exact=1\n",block,count,period);
-		checks+=uint64_t(count+guard*2)*56; ++cases;
+		double t=median(total),g=median(gpu); warm_gate &= t<=0 && g<=0;
+		std::printf("DR32_WARM_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		f.concurrent_readers(count,period);
+		f.run(2,count,period,0,6,&p[1]); require(!f.last_hit,"evicted fallback");
+		require(f.adopt(count,period),"cold population");
+		f.mutate_source(); f.run(2,count,period,0,6,&p[1]); require(!f.last_hit,"mutated fallback");
+		require(f.adopt(count,period),"repopulate");
+		f.run(2,count,period,0,6,&p[1]); require(f.last_hit,"repopulated hit");
+		std::printf("DR32_OWNER_EXACT block=%d count=%u period=%u readers=2 eviction_fallback=1 mutation_fallback=1 repopulation_hit=1\n",block,count,period);
+		// cold population cost, including ownership transfer and descriptor update; no free prime
+		total.clear(); gpu.clear();
+		for(int j=0;j<24;++j){
+			auto cold=[&](){ f.evict(); auto start=Clock::now(); Times b=f.run(2,count,period,0,6,&p[1]); require(!f.last_hit && f.adopt(count,period),"cold adoption"); b.total=us(start,Clock::now()); return b; };
+			auto original=[&](){ auto start=Clock::now(); Times a=f.run(2,count,period,0,0,&p[0]); a.total=us(start,Clock::now()); return a; };
+			Times a{},b{}; if((j+block)%2){ b=cold(); a=original(); }else{ a=original(); b=cold(); }
+			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
+			std::printf("DR32_POP_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
+		}
+		t=median(total); g=median(gpu); population_gate &= t<=0 && g<=0; ++populations;
+		std::printf("DR32_POP_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		checks+=uint64_t(count+guard*2)*110; ++cases;
 	}
-	std::printf("DR31_REUSE_DIAGNOSTIC block=%d cases=%u exact_word_checks=%llu physical_amd=%s strict_total_gpu_gate=%s no_qualification=true\n",block,cases,(unsigned long long)checks,f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false",gate?"PASS":"FAIL");
+	uint32_t cold_cases=0;
+	for(uint32_t count:{63u,1023u,1024u,4097u,16384u,16385u,262143u}) for(uint32_t period:{3u,64u,65u,257u,4096u}){
+		Plan p[2]{}; std::vector<double> total,gpu;
+		bool native=period>=count || count>=16384;
+		for(int j=0;j<3;++j){ f.run(2,count,period,0,0,&p[0]); f.run(2,count,period,0,7,&p[1]); }
+		for(int j=0;j<24;++j){
+			Times a{},b{}; if((j+block)%2){ b=f.run(2,count,period,0,7,&p[1]); a=f.run(2,count,period,0,0,&p[0]); }else{ a=f.run(2,count,period,0,0,&p[0]); b=f.run(2,count,period,0,7,&p[1]); }
+			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
+			std::printf("DR32_COLD_PAIR block=%d count=%u period=%u pair=%d total_us=%.3f,%.3f gpu_us=%.3f,%.3f\n",block,count,period,j,a.total,b.total,a.gpu,b.gpu);
+		}
+		double t=median(total),g=median(gpu); cold_gate &= t<=0 && g<=0;
+		std::printf("DR32_COLD_EXACT block=%d count=%u period=%u native=%d commands=%u regions=%u barriers=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,native,p[1].commands,p[1].regions,p[1].barriers,t,g,t<=0&&g<=0?"PASS":"FAIL");
+		checks+=uint64_t(count+guard*2)*54; ++cold_cases;
+	}
+	std::printf("DR32_OWNER_RESULT block=%d warm_cases=%u populations=%u cold_cases=%u words=%llu warm_gate=%s population_gate=%s cold_gate=%s physical_amd=%s\n",block,cases,populations,cold_cases,(unsigned long long)checks,warm_gate?"PASS":"FAIL",population_gate?"PASS":"FAIL",cold_gate?"PASS":"FAIL",f.props.vendorID==0x1002 && f.props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU?"true":"false");
 	return 0;
 }
