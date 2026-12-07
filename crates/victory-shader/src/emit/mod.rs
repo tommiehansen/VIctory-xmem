@@ -2397,7 +2397,11 @@ mod tests {
         let position = sig("SV_Position",3,4,3);
         let target = sig("SV_Target",16,0,15);
         let translate = |masked:bool| {
-            let native=emit_native(&words,1<<1 | 1<<8 | 1<<9);
+            // The multisample form needs only position; the existing
+            // single-sample fixture also declares perspective-center
+            // barycentrics, which the multisample admission rejects.
+            let input_addr=(1<<8)|(1<<9)|if multisample {0} else {1<<1};
+            let native=emit_native(&words,input_addr);
             let isg1=container::signature(std::slice::from_ref(&position),true);
             let osg1=container::signature(std::slice::from_ref(&target),false);
             let bytes=crate::dxbc::build(&[(FourCC::ISG1,&isg1),(FourCC::OSG1,&osg1)]);
