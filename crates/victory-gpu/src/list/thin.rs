@@ -866,7 +866,7 @@ fn cache_sync_after_wait(words: &[u64]) -> bool {
 #[cfg(test)]
 static PR_CACHE_SYNC_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn adjacent_cache_sync() -> bool {
+pub(super) fn adjacent_cache_sync() -> bool {
     #[cfg(test)]
     match PR_CACHE_SYNC_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
         1=>return false, 2=>return true, _=>{}
