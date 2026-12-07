@@ -404,6 +404,18 @@ impl<K: AddressKey, V> Overflow<K, V> {
         }
     }
 
+    fn take_if(&mut self,key:K,predicate:impl FnOnce(&V)->bool)->Option<V> {
+        match self {
+            Self::Learning(shard)|Self::Flat(shard)=>take_if(&mut shard.map,key,predicate),
+            Self::Bands(bands)=>{
+                let Entry::Occupied(mut entry)=bands.entry(key.address()>>BAND_SHIFT) else {return None;};
+                let old=take_if(&mut entry.get_mut().map,key,predicate);
+                if entry.get().map.is_empty() {entry.remove();}
+                old
+            }
+        }
+    }
+
     fn iter(&self) -> impl Iterator<Item = &Shard<K, V>> {
         let (flat, bands) = match self {
             Self::Learning(shard) | Self::Flat(shard) => (Some(shard), None),
@@ -580,6 +592,12 @@ impl<K: AddressKey, V> Partitions<K, V> {
     }
 }
 
+#[inline]
+fn take_if<K:AddressKey,V,S:BuildHasher>(map:&mut HashMap<K,V,S>,key:K,predicate:impl FnOnce(&V)->bool)->Option<V> {
+    let Entry::Occupied(entry)=map.entry(key) else {return None;};
+    if predicate(entry.get()) {Some(entry.remove())} else {None}
+}
+
 impl<K: AddressKey, V> AddressMap<K,V> {
     pub(super) fn new(indexed:bool)->Self {
         Self::new_with_hasher(indexed,RandomState::new())
@@ -692,6 +710,21 @@ impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
                     parts.direct[slot].remove(key)
                 } else {
                     parts.overflow.remove(key)
+                }
+            }
+        }
+    }
+
+    // Inspect the exact generation and remove it with a single hash probe.
+    #[inline]
+    pub(super) fn take_if(&mut self,key:K,predicate:impl FnOnce(&V)->bool)->Option<V> {
+        match &mut self.0 {
+            Layout::Flat(map)|Layout::Learning(map)=>take_if(map,key,predicate),
+            Layout::Partitioned(parts)=>{
+                if let Some(slot)=parts.direct_at(key.address()) {
+                    take_if(&mut parts.direct[slot],key,predicate)
+                } else {
+                    parts.overflow.take_if(key,predicate)
                 }
             }
         }
@@ -878,6 +911,32 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_removal_matches_original_exact_layouts() {
+        for indexed in [false,true] {
+            let mut a=AddressMap::new(indexed);
+            let mut b=AddressMap::new(indexed);
+            for i in 0..1024u64 {
+                let key=(i*64,3,false);
+                a.insert(key,i);b.insert(key,i);
+            }
+            for i in 0..512u64 {
+                let key=((64+i%4)*(1u64<<BLOCK_SHIFT)+i*64,9,true);
+                a.insert(key,i);b.insert(key,i);
+            }
+            for i in 0..2048u64 {
+                for key in [(i*64,3,false),((64+i%4)*(1u64<<BLOCK_SHIFT)+i*64,9,true)] {
+                    let old=if a.get(&key).is_some_and(|v|*v%3==0) {a.remove(&key)} else {None};
+                    assert_eq!(b.take_if(key,|v|*v%3==0),old);
+                }
+            }
+            let mut x:Vec<_>=a.iter().map(|(k,v)|(*k,*v)).collect();
+            let mut y:Vec<_>=b.iter().map(|(k,v)|(*k,*v)).collect();
+            x.sort_unstable();y.sort_unstable();
+            assert_eq!(x,y);
+        }
+    }
 
     #[test]
     fn hot_index_paths_match_flat_after_churn_and_eviction() {
