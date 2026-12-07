@@ -11,3 +11,5 @@ Pre-cleanup commit [4f897103](https://github.com/tommiehansen/VIctory-xmem/commi
 - [DR XXI prior snapshot](2026-12-07/DEV2-CHECKPOINT-DR21-14bc5873.md) — earlier compact state
 - [DR XXI negative qualification snapshot](2026-12-07/DEV2-CHECKPOINT-DR21-c9494760.md) — blob `c9494760b09b0cc5599a32e17888989383c33126`
 - [DR XXI pre-A5-delivery checkpoint](2026-12-07/DEV2-CHECKPOINT-DR21-bd60dd48.md) — blob `bd60dd48e5c85b6ba5350b98119e833591401591`
+
+- [DR XXI pre-CBV checkpoint](2026-12-07/DEV2-CHECKPOINT-DR21-12ca1c3c.md) — blob `12ca1c3c18cb31c3d6a7b15b22b52db43c513cae`
