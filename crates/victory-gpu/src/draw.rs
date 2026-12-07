@@ -7356,6 +7356,8 @@ thread_local! {
 #[cfg(test)]
 #[test]
 fn dr17_root_offset_actual_binding() {
+    // Isolate actual root binding work; epoch reuse has its own strict suites.
+    PR_ROOT_TABLE_BASELINE.set(true);
     use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -7565,6 +7567,7 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
         crate::shadow::unregister(dst.as_raw() as usize,da);
     }
     DR17_OFFSET_MODE.set(0);
+    PR_ROOT_TABLE_BASELINE.set(false);
     unsafe {
         windows::Win32::Foundation::CloseHandle(event).unwrap();
         assert!(device.GetDeviceRemovedReason().is_ok());
