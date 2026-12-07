@@ -5900,106 +5900,115 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
-        // A window of records clamped in one pass (`windows`): for single
-        // records without a count buffer, drawn by shaders that store to no
-        // buffer. Anything else ends the window: it uses the scratch buffer
-        // or may write the arguments.
-        const WINDOW_USE: usize = usize::MAX - 0x77;
-        let offset = args.offset(arguments);
-        let windowed = !ordered
-            && kind != DISPATCH
-            && max == 1
-            && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
-        // Another host list (a new one after a cut, or this one after its
-        // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
-            self.window = None;
-        }
-        let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
-        let hit = self
-            .window
-            .as_ref()
-            .filter(|w| same(w) && offset >= w.base)
-            .filter(|w| {
-                (offset - w.base) % u64::from(w.step) == 0
-                    && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
-            })
-            .map(|w| (w.scratch.clone(), offset - w.base));
-        let (bounded, at) = match batch.or(hit) {
-            Some(hit) => hit,
-            None => {
-                // A record a short step after the last window's last one
-                // (the same step as that window's, if it had one): the
-                // title walks the buffer, so the ones that step apart
-                // after it are clamped with it.
-                let (step, records) = match &self.window {
-                    Some(w) if windowed && same(w) => {
-                        let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
-                        let step = offset.saturating_sub(last);
-                        let walks = step >= u64::from(stride)
-                            && step <= 256
-                            && step % 4 == 0
-                            && (w.records == 1 || step == u64::from(w.step));
-                        if walks {
-                            let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
-                            (
-                                step as u32,
-                                (if w.records == 1 { 16 } else { w.records * 2 })
-                                    .min(fit)
-                                    .max(1),
-                            )
-                        } else {
-                            (stride, max)
+        // A successful batch already cleared self.window. The window path
+        // cannot win, open a clamp, or contribute a lifetime in this case.
+        // Leave its first_use marker untouched until a real window lookup.
+        let skip_window = batch.is_some()
+            && self.batch.as_ref().is_some_and(|b|b.table.single_lookup);
+        let (bounded, at) = if skip_window {
+            batch.expect("admitted batch")
+        } else {
+            // A window of records clamped in one pass (`windows`): for single
+            // records without a count buffer, drawn by shaders that store to no
+            // buffer. Anything else ends the window: it uses the scratch buffer
+            // or may write the arguments.
+            const WINDOW_USE: usize = usize::MAX - 0x77;
+            let offset = args.offset(arguments);
+            let windowed = !ordered
+                && kind != DISPATCH
+                && max == 1
+                && count.is_none()
+                && !p.stages.iter().any(|stage| stage.translated().stores);
+            // Another host list (a new one after a cut, or this one after its
+            // reset) has another scratch buffer, or this one's with old bytes.
+            if !windowed || list.first_use(WINDOW_USE) {
+                self.window = None;
+            }
+            let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
+            let hit = self
+                .window
+                .as_ref()
+                .filter(|w| same(w) && offset >= w.base)
+                .filter(|w| {
+                    (offset - w.base) % u64::from(w.step) == 0
+                        && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
+                })
+                .map(|w| (w.scratch.clone(), offset - w.base));
+            match batch.or(hit) {
+                Some(hit) => hit,
+                None => {
+                    // A record a short step after the last window's last one
+                    // (the same step as that window's, if it had one): the
+                    // title walks the buffer, so the ones that step apart
+                    // after it are clamped with it.
+                    let (step, records) = match &self.window {
+                        Some(w) if windowed && same(w) => {
+                            let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
+                            let step = offset.saturating_sub(last);
+                            let walks = step >= u64::from(stride)
+                                && step <= 256
+                                && step % 4 == 0
+                                && (w.records == 1 || step == u64::from(w.step));
+                            if walks {
+                                let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
+                                (
+                                    step as u32,
+                                    (if w.records == 1 { 16 } else { w.records * 2 })
+                                        .min(fit)
+                                        .max(1),
+                                )
+                            } else {
+                                (stride, max)
+                            }
                         }
+                        _ => (stride, max),
+                    };
+                    args.refresh(
+                        list,
+                        arguments,
+                        len.max(u64::from(step) * u64::from(records)),
+                    );
+                    if let Some((s, at)) = &counter {
+                        s.refresh(list, *at, 4);
                     }
-                    _ => (stride, max),
-                };
-                args.refresh(
-                    list,
-                    arguments,
-                    len.max(u64::from(step) * u64::from(records)),
-                );
-                if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4);
+                    // Bounded first: the clamp binds a compute pipeline of its
+                    // own and copies clamped active records into a scratch
+                    // buffer at offset 0.
+                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    // More than the record asked for: a window clamped ahead,
+                    // whose unfilled slots must not spend the list's budget.
+                    let bounded = if windowed && records > 1 {
+                        crate::indirect::bound_ahead(
+                            list,
+                            (&args.buffer, offset),
+                            (kind, step, records),
+                        )
+                    } else {
+                        crate::indirect::bound(
+                            list,
+                            (&args.buffer, offset),
+                            count_arg,
+                            (kind, step, records),
+                        )
+                    };
+                    let Some(bounded) = bounded else {
+                        self.window = None;
+                        why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                        return false;
+                    };
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    self.window = windowed.then(|| Window {
+                        copy: args.id(),
+                        kind,
+                        stride,
+                        step,
+                        base: offset,
+                        records,
+                        scratch: bounded.clone(),
+                    });
+                    (bounded, 0)
                 }
-                // Bounded first: the clamp binds a compute pipeline of its
-                // own and copies clamped active records into a scratch
-                // buffer at offset 0.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-                // More than the record asked for: a window clamped ahead,
-                // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(
-                        list,
-                        (&args.buffer, offset),
-                        (kind, step, records),
-                    )
-                } else {
-                    crate::indirect::bound(
-                        list,
-                        (&args.buffer, offset),
-                        count_arg,
-                        (kind, step, records),
-                    )
-                };
-                let Some(bounded) = bounded else {
-                    self.window = None;
-                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                    return false;
-                };
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-                self.window = windowed.then(|| Window {
-                    copy: args.id(),
-                    kind,
-                    stride,
-                    step,
-                    base: offset,
-                    records,
-                    scratch: bounded.clone(),
-                });
-                (bounded, 0)
             }
         };
         let ran = match kind {
@@ -6817,7 +6826,12 @@ float4 ps():SV_Target { return float4(1.0/255.0,0,0,0); }
                 }
                 assert!(state.execute_indirect(&list,(0,16,1),address,None));
                 let started=std::time::Instant::now();
-                if single_lookup{assert_eq!(state.batch.as_ref().unwrap().table.single_lookup,candidate);}
+                if single_lookup{
+                    assert_eq!(state.batch.as_ref().unwrap().table.single_lookup,candidate);
+                    assert_eq!(list.used(usize::MAX-0x77),!candidate,
+                        "the unused window marker is not touched by a successful batch");
+                    assert!(state.window.is_none());
+                }
                 if fixed_empty{assert_eq!(crate::indirect::DR42_FIXED_HITS.get(),u32::from(candidate));}
                 let ran=if candidate&&!single_lookup&&!fixed_empty{state.execute_indirect_run(&list,0,16,address+16,count,native)}else{None};
                 if count<minimum||!candidate||single_lookup||fixed_empty{assert_eq!(ran,None);}
