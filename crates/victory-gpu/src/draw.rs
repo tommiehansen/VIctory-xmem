@@ -3127,7 +3127,7 @@ impl State {
         if let Some((a, s)) = &shadow {
             ready(*a, s);
         }
-        let handle = host.gpu_handle(index);
+        let handle = host.dr17_gpu_handle_baseline(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3287,7 +3287,7 @@ impl State {
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, s.left(*a));
         }
-        let handle = host.gpu_handle(index);
+        let handle = host.dr17_gpu_handle_baseline(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
