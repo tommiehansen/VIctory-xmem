@@ -1,0 +1,25 @@
+name: Dev2 BC7 packed references
+on:
+  push:
+    branches: ['dev2/audit-pr565-packed-references-20261207']
+jobs:
+  exact:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact production and paired reference paths
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-formats packed_bc7 -- --nocapture
+          cargo test --locked --release -p victory-formats dev2_bc7_packed_references_paired -- --ignored --nocapture --test-threads=1 | tee paired.log
+          test "$(grep -c 'DEV2_BC7_REFS dictionary=' paired.log)" = 48
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bc7-packed-references-${{ matrix.os }}
+          path: paired.log
