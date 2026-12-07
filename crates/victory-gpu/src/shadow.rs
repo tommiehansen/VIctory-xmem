@@ -276,6 +276,18 @@ fn drain_dirty(
     joined_in_place(ranges)
 }
 
+// The producer holds the dirty-range lock through publication. A clean
+// observation can skip the lock; a later publication survives the scan.
+fn drain_if_touched(
+    touched: &std::sync::atomic::AtomicBool,
+    ranges: &Mutex<Vec<(usize, usize)>>,
+) -> Vec<(usize, usize)> {
+    if !touched.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    drain_dirty(touched, ranges)
+}
+
 #[cfg(test)]
 fn take_pending<T>(queue: &Mutex<Vec<std::sync::Weak<T>>>) -> Vec<std::sync::Weak<T>> {
     std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()))
@@ -391,17 +403,19 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             shadow.card.as_ref()
                 .map(|c| drain_dirty(&c.touched, &c.dirty))
                 .unwrap_or_default()
+        } else if event {
+            // Avoid an atomic read-modify-write on each registry entry.
+            // Dirty entries clear their flag under the same lock as publication.
+            shadow.card.as_ref()
+                .map(|c| drain_if_touched(&c.touched, &c.dirty))
+                .unwrap_or_default()
         } else {
-            // Original full-scan path, also used in dense/small epochs.
+            // Original full-scan path.
             shadow.card.as_ref()
                 .filter(|c| c.touched.swap(false, Ordering::AcqRel))
                 .map(|c| {
                     let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                    let ranges = std::mem::take(&mut *dirty);
-                    if event {
-                        drop(dirty);
-                        joined_in_place(ranges)
-                    } else { joined(ranges) }
+                    joined(std::mem::take(&mut *dirty))
                 })
                 .unwrap_or_default()
         };
@@ -2600,6 +2614,43 @@ mod adaptive_upload_tests {
         assert!(matches!(q.begin_drain(),DirtyDrain::Probe));
         q.after_scan(1,256,true);
         assert!(matches!(q.begin_drain(),DirtyDrain::Queue(p) if p.is_empty()));
+    }
+
+    #[test]
+    fn adaptive_scan_load_preserves_publication() {
+        let touched=AtomicBool::new(false);
+        let ranges=Mutex::new(Vec::new());
+        // A producer can be writing before it publishes its generation.
+        let mut held=ranges.lock().unwrap();
+        held.push((0,64));
+        assert!(drain_if_touched(&touched,&ranges).is_empty());
+        touched.store(true,Ordering::Release);
+        drop(held);
+        assert_eq!(drain_if_touched(&touched,&ranges),vec![(0,64)]);
+        assert!(!touched.load(Ordering::Acquire));
+        assert!(drain_if_touched(&touched,&ranges).is_empty());
+        // Publication racing a dirty drain must either be in that drain
+        // or remain published for the next one.
+        for _ in 0..256 {
+            {
+                let mut held=ranges.lock().unwrap();
+                held.push((64,128));
+                touched.store(true,Ordering::Release);
+            }
+            std::thread::scope(|scope| {
+                let drain=scope.spawn(|| drain_if_touched(&touched,&ranges));
+                {
+                    let mut held=ranges.lock().unwrap();
+                    held.push((128,192));
+                    touched.store(true,Ordering::Release);
+                }
+                let mut consumed=drain.join().unwrap();
+                consumed.extend(drain_if_touched(&touched,&ranges));
+                assert_eq!(joined(consumed),vec![(64,192)]);
+                assert!(!touched.load(Ordering::Acquire));
+                assert!(ranges.lock().unwrap().is_empty());
+            });
+        }
     }
 
     #[test]
