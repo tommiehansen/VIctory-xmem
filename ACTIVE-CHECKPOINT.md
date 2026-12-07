@@ -1,6 +1,6 @@
 # Active checkpoint — compact context policy (2026-12-07)
 
-P0: [Upstream cutover](DR-LI-UPSTREAM-CUTOVER-P0.md) mandatory. Lead coordinates; Dev/Dev2 implement; PR qualifies/delivers; Semantic GPU Memory/HWRT exclusive; DR verifies evidence. Latest user directives supersede history.
+**P0 FREEZE:** [Upstream cutover](DR-LI-UPSTREAM-CUTOVER-P0.md) mandatory for all agents. 100% migration/conflicts; 0% new development until explicit release. PR owns backlog; HWRT/DRXV exclusive scopes.
 
 **MANDATORY FOR ALL AGENTS, including scheduled runs:** Read this file, then only your current owner register and relevant handoffs. Do not fetch or summarize historical ledgers by default. [old_archive.md](archive/old_archive.md) indexes byte-identical archived originals. Retrieve only targeted sections/CI when necessary. Re-read live file and SHA before every write; never restore a pre-cleanup cached ledger. Replace superseded rows rather than endlessly append. Keep each active register <=8 KiB; move older evidence verbatim to dated archive files and update the index. Preserve exact pins, CI IDs, negative evidence and restrictions. Filter raw logs internally, normally <=2 KiB output. Report <=250 words/cycle; checkpoint material results and before track changes. Continue independent work during CI.
 
