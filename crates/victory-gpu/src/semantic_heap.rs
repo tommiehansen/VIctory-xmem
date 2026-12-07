@@ -1546,6 +1546,24 @@ impl Graphics {
                 self.poisoned=true;
                 return false;
             }
+            // Small immutable values fit in the already allocated queue
+            // record. Retain them in CPU memory until the historical cut
+            // is resolved; overwritten values never enter upload memory.
+            // Larger captures keep the existing event-time mapped route.
+            #[cfg(windows)]
+            if !initial_full && n<=INLINE_CAPTURE && self.model.is_none(){
+                if let Some(arena)=&self.staging{
+                    let mut bytes=CaptureBytes::new(n).expect("inline capture");
+                    if !arena.capture_inline(base+a,bytes.as_mut_slice()){
+                        self.poisoned=true;
+                        return false;
+                    }
+                    self.pending.push_back(Capture{revision:self.revision,initial_full,offset:a,
+                        payload:Payload::Cpu(bytes)});
+                    self.pending_bytes+=n;
+                    continue;
+                }
+            }
             #[cfg(windows)]
             if let Some(arena)=&mut self.staging {
                 match arena.capture(base+a,n) {

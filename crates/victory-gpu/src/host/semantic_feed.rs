@@ -322,6 +322,32 @@ fn dr15_graphics_replica_warp_exact() {
         assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
         back.Unmap(0,None);
     }
+    // Actual packed tiny announcements: adjacent, unaligned overlapping
+    // last writers, and a later title mutation. The GPU-owned interval
+    // and all bytes not announced must remain untouched.
+    let before_inline=send::INLINE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let before_packed=send::PACKED_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let _=crate::shadow::card_stats();
+    for (from,to,value) in [(256usize,320usize,0x81u8),(320,384,0x82),(272,336,0x83)]{
+        title[from..to].fill(value);
+        expected[from..to].fill(value);
+        events::graphics_written(base+from,to-from,0);
+    }
+    title[256..384].fill(0xff);
+    let packed=host.new_list().expect("packed immutable values");
+    packed.mark_semantic_use();packed.keep(&bound.buffer);packed.keep(&back);
+    unsafe{packed.list.CopyBufferRegion(&back,0,&bound.buffer,0,N as u64);}
+    packed.close();host.execute(&[&packed]);
+    let [uploaded,runs,_,_]=crate::shadow::card_stats();
+    assert_eq!((uploaded,runs),(128,1),"one packed final range, not three announcements");
+    assert_eq!(send::INLINE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-before_inline,192);
+    assert_eq!(send::PACKED_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-before_packed,128);
+    unsafe{
+        let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+        assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected.as_slice());
+        back.Unmap(0,None);
+    }
+    println!("DR15_INLINE_OVERLAY_EXACT captured=192 packed=128 regions=1");
     // A native-only recording can still have CPU completion obligations.
     // The empty landing shortcut must not discard callbacks, actual readback
     // or bottom-of-pipe values, even when there are no deferred CPU steps.
@@ -954,6 +980,8 @@ fn dr15_submission_replay_exact() {
         let _=crate::shadow::card_stats();
         for v in &send::STATS {v.store(0,Ordering::Relaxed);}
         send::STAGED_BYTES.store(0,Ordering::Relaxed);
+        send::INLINE_EVENT_BYTES.store(0,Ordering::Relaxed);
+        send::PACKED_EVENT_BYTES.store(0,Ordering::Relaxed);
         super::SUBMISSION_US[0].store(0,Ordering::Relaxed);
         super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
         super::DR15_EMPTY_PREP_SKIPPED.store(0,Ordering::Relaxed);
@@ -1045,8 +1073,13 @@ fn dr15_submission_replay_exact() {
             assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
         }
         if semantic {
-            assert_eq!(send::STAGED_BYTES.swap(0,Ordering::Relaxed),bytes,
-                "initial fill and every announced byte in this bounded replay must use event-time upload memory");
+            // Preserve event-time immutable capture and actual GPU-source
+            // activation separately. Only the exact small values may use
+            // packed CPU records; initial/dense bytes remain mapped.
+            let inline_bytes=if kind==1 || kind==3{announce_calls*64}else{0};
+            assert_eq!(send::INLINE_EVENT_BYTES.swap(0,Ordering::Relaxed),inline_bytes);
+            assert_eq!(send::PACKED_EVENT_BYTES.swap(0,Ordering::Relaxed),inline_bytes);
+            assert_eq!(send::STAGED_BYTES.swap(0,Ordering::Relaxed),bytes-inline_bytes);
             assert_eq!(send::DIRECT_CAPTURE_BYTES.swap(0,Ordering::Relaxed),bytes,
                 "readable mapped event payloads must avoid kernel copies");
         }
