@@ -2707,6 +2707,8 @@ impl State {
                     })
                     && let Some(host) = heap.host()
                 {
+                    #[cfg(test)]
+                    DR18_SAMPLER_HOISTED.set(true);
                     for u in &group.entries {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
                         // All entries were bounded by the maximum above.
@@ -5359,6 +5361,7 @@ impl State {
         Self::table_entry_at(list, u, host, index, handle);
     }
 
+    #[inline]
     fn table_entry_at(
         list: &HostList,
         u: &UsedResource,
@@ -6198,6 +6201,7 @@ impl<T, const N: usize> std::ops::Deref for Few<T, N> {
 #[cfg(test)]
 thread_local! {
     static DR18_SAMPLER_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DR18_SAMPLER_HOISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn table_readable(list: &HostList, kind: ResourceType, view: &View, slot: u8, word: u32) {
@@ -6639,4 +6643,107 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires WARP and actual sampler heaps"]
+fn dr18_sampler_table_paired() {
+    use std::{hint::black_box, time::Instant};
+    let host = crate::host::host().expect("WARP required");
+    let canon = crate::records::canon();
+    let make_heap = |kind: u64, count: u64, visible: u64, at: u64, size: u64| {
+        let desc = [kind | (count << 32), visible, at, size];
+        let mut out = std::ptr::null();
+        assert_eq!(crate::descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(),
+            &crate::object::IUNKNOWN, &mut out), crate::object::S_OK);
+        out
+    };
+    let sampler = make_heap(1, 64, 1, 0, 0);
+    let heap = crate::descriptor::heap(sampler);
+    let start = heap.start;
+    // A real, disjoint title resource heap and an overlapping nonvisible
+    // heap to verify earlier-heap precedence on malformed tables.
+    let other = make_heap(0, 4, 0, 0, 0);
+    let overlap = make_heap(0, 1, 0, start + 16, 32);
+    let release = |h: This| crate::object::slot::<extern "system" fn(This)->u32>(h, 0x10)(h);
+    let desc = |alternate| {
+        let d = D3D12_SAMPLER_DESC {
+            Filter: if alternate { D3D12_FILTER_MIN_MAG_MIP_LINEAR } else { D3D12_FILTER_MIN_MAG_MIP_POINT },
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxAnisotropy: 1,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        // Same thirteen DWORDs as the title sampler record.
+        unsafe { std::mem::transmute::<D3D12_SAMPLER_DESC, [u32; 13]>(d) }
+    };
+    let words = [desc(false), desc(true)];
+    let write = |i: u32, alternate: bool| {
+        crate::descriptor::create_sampler(std::ptr::null(), &words[usize::from(alternate)], heap.handle(i).unwrap());
+    };
+    for i in 0..64 { write(i, i % 2 != 0); }
+    let mirrored = heap.host().expect("real host sampler heap");
+    let check = |i: u32| {
+        let handle = heap.handle(i).unwrap();
+        let [_, index, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        assert_eq!(mirrored.quick_key(i), u64::from(generation) << 32 | u64::from(index));
+        assert!(matches!(crate::descriptor::view(handle), Some(View::Sampler(_))));
+    };
+    let make_plan = |entries: u32| TablePlan::new(&(0..entries).map(|i| UsedResource {
+        kind: ResourceType::Sampler, root: RootType::Table, table_offset_dwords: i * 4,
+        lower_bound: i, stride: 0, dwords: 4, user_data: 0, slot: 0,
+    }).collect::<Vec<_>>(), &[]);
+    let mut state = State::default();
+    let list = host.new_list().expect("real recording");
+    let plan = make_plan(4);
+    for (resource, at, expected) in [(other, start, true), (overlap, start, false), (other, start + 63 * 16, false)] {
+        state.set_heaps(&[resource,sampler]);
+        state.compute = vec![Root::Table(at)];
+        for baseline in [true,false] {
+            DR18_SAMPLER_BASELINE.set(baseline);
+            DR18_SAMPLER_HOISTED.set(false);
+            assert!(state.record_tables(&list,canon,&plan,true).is_empty());
+            assert_eq!(DR18_SAMPLER_HOISTED.get(), !baseline && expected);
+        }
+    }
+    state.set_heaps(&[other,sampler]);
+    state.compute = vec![Root::Table(start)];
+    for n in [1u32,4,16,32] {
+        let plan = make_plan(n);
+        for changing in [false,true] {
+            let mut measure = |baseline: bool| {
+                DR18_SAMPLER_BASELINE.set(baseline);
+                for i in 0..n { write(i, i % 2 != 0); }
+                let began = Instant::now();
+                for i in 0..4096u32 {
+                    if changing && i % 32 == 0 { write(i / 32 % n, i / 32 & 1 != 0); }
+                    black_box(state.record_tables(black_box(&list),canon,black_box(&plan),true));
+                }
+                let ns = began.elapsed().as_nanos();
+                for i in 0..n { check(i); }
+                ns
+            };
+            measure(true); measure(false);
+            for pair in 0..16 {
+                let (base,candidate) = if pair % 2 == 0 {
+                    (measure(true),measure(false))
+                } else {
+                    let c = measure(false);
+                    (measure(true),c)
+                };
+                println!("DR18_SAMPLER_PAIRED n={n} changing={changing} pair={pair} base_ns={base} candidate_ns={candidate}");
+            }
+        }
+    }
+    DR18_SAMPLER_BASELINE.set(false);
+    drop(state);
+    drop(list);
+    release(overlap);
+    release(other);
+    release(sampler);
 }
