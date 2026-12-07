@@ -51,3 +51,6 @@ A2 conditional code size +53.57/+33.33%, latency +42.00/+18.31% (W32/W64); dynam
 
 ## Post-handoff audit
 [DEV2-AUDIT-20261207.md](DEV2-AUDIT-20261207.md) records all six reviews and three independent follow-ups: A3 CI47723077012, A4 CI47723292320, A5 CI47723117735 pending. Dev #2 owns audit CI only; PR-owned pins unchanged.
+
+## DR XVIII — coordination notice (2026-12-07)
+[External FPS handoff](https://github.com/tommiehansen/VIctory-xmem/commit/8b68abf46d578ed83e5f4c47fe3b390cedd3e5b9): Dev owns new empty-list candidate; DR XV owns heapfeed #936/#1309; HWRT owns #995 diagnostic audit. Continue existing DR XVI work; #248 thread scheduling overlaps XMEM #369/#432/#612, #1229 overlaps DR XVII and ABI work. No competing implementation; notify Lead if independent candidate with proof emerges.
