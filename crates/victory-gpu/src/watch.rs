@@ -664,6 +664,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
+#[cfg(test)]
+pub(crate) static SEMANTIC_EVENT_ASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
 /// Fresh exact 4 KiB dirty masks for an immutable event snapshot.
 /// Share the existing reset authority and page journal; another refresh
 /// may have reset the kernel's bits since the snapshot. Its journal
@@ -711,6 +714,8 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u1
         let j=journal();
         if j.kept || j.ahead.ranges.iter().any(|&(a,b)|a<last && first<b){return None;}
     }
+    #[cfg(test)]
+    SEMANTIC_EVENT_ASKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let written=kernel_written(first,last)?;
     let j=journal();
     let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);
