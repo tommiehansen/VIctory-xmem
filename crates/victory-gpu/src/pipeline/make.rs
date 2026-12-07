@@ -216,7 +216,10 @@ impl Pending {
                     // Without one, use the normal driver pipeline path.
                     // Do not turn a cache configuration into a draw refusal.
                     if super::library::folder().is_some() {
-                        super::prepared::restoring(&self.key, build)
+                        // A cached blob may fail even when ordinary PSO
+                        // creation works. Retry only the exact same coverage
+                        // variant via the normal library, never the plain PSO.
+                        super::prepared::restoring(&self.key, &build).or_else(build)
                     } else {
                         build()
                     }
@@ -534,10 +537,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 fn needs_coverage(p:&Pending,mask:u64)->bool {
     const SAMPLE_ZERO:u64=0x0001_0001_0001_0001;
-    mask!=u64::MAX && !p.graphics.as_ref().is_some_and(|g|
-        (g.samples.Count==1 && g.rasterizer.ForcedSampleCount==0
-        && mask&SAMPLE_ZERO==SAMPLE_ZERO)
-        || p.uniform_mask(mask).is_some_and(|m| m==(g.sample_mask&((1u32<<g.samples.Count)-1))))
+    let Some(g)=p.graphics.as_deref() else { return false; };
+    if mask==u64::MAX { return false; }
+    if g.samples.Count==1 && g.rasterizer.ForcedSampleCount==0
+        && (g.sample_mask&1==0 || mask&SAMPLE_ZERO==SAMPLE_ZERO) {
+        return false;
+    }
+    !p.uniform_mask(mask).is_some_and(|m| m==(g.sample_mask&((1u32<<g.samples.Count)-1)))
 }
 
 /// Queue the actual variant as soon as the legacy list records a mask.
