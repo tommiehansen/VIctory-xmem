@@ -227,7 +227,7 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 impl HostList {
     // Shader-equivalent copies may not update the CPU mirror ahead of the
     // dispatch. Admit only complete, already-owned in-place ranges.
-    pub(crate) fn native_copy_in_place(&self, dst: u64, src: u64, len: u64) -> bool {
+    pub(crate) fn native_copy_in_place(&self, dst: u64, src: u64, len: u64, before:impl FnOnce()) -> bool {
         if len < 64 << 10 || len > 8 << 20 || (dst | src | len) & 3 != 0 { return false; }
         let (Some(dst_end), Some(src_end)) = (dst.checked_add(len), src.checked_add(len)) else { return false; };
         if dst < src_end && src < dst_end { return false; }
@@ -239,8 +239,9 @@ impl HostList {
         let Some(host) = host() else { return false; };
         let (from_at, to_at) = (from.offset(src), to.offset(dst));
         if !native_copy_bounds(&from.buffer, from_at, &to.buffer, to_at, len) { return false; }
-        // All refusals occur before recording. Retain the actual placed
-        // owners, not just COM pointers, through the list's retirement.
+        // All refusals occur before recording or binder maintenance.
+        before();
+        // Refresh retains the actual placed owners through retirement.
         from.refresh(self, src, len);
         to.refresh(self, dst, len);
         // refresh() retains both placed Shadow owners (and their heap and
