@@ -2004,6 +2004,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (root,_)=root_signature(device,&[],&[],false).unwrap();
         let count_copies=||crate::resource::TWINS[3].load(Ordering::Relaxed);
         let mut failures=Vec::new();
+        let target=std::env::var("VICTORY_DR37_PSO_TARGET").ok();
+        let target_split=std::env::var("VICTORY_DR37_PSO_SPLIT").ok();
+        let prefix=std::env::var("VICTORY_DR37_PSO_PREFIX").ok();
+        let mut reached=false;
         // All descriptors are writable. Only immutable PSO state proves
         // absence of writes. This is a test-only activation, not State integration.
         for (format,kind,readonly) in [
@@ -2011,6 +2015,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             (45,"stencil_disabled",true),(45,"stencil_mask_zero",true),
             (45,"stencil_keep",true),(45,"stencil_write",false),
         ] {
+            if target.is_some() && reached {break;}
+            let is_target=target.as_deref()==Some(kind);
+            if is_target {reached=true;}
+            if target.is_some() && !is_target && prefix.as_deref()==Some("none") {continue;}
             let flags=0u32;
             let twin_expected=true;
             let resource=crate::resource::dr24_test_depth(format,if twin_expected {6}else{2});
@@ -2208,6 +2216,12 @@ void main(uint3 id : SV_DispatchThreadID) {
             };
             for split in [false,true] {
                 if let Some(legacy)=independent {
+                    if is_target && target_split.as_ref().is_some_and(|s|s != if split {"true"} else {"false"}) {continue;}
+                    // Prefix arms are explicitly independent of the target arm.
+                    let is_prefix=target.is_some() && !is_target;
+                    let legacy=if is_prefix {
+                        match prefix.as_deref() {Some("baseline")=>true,Some("candidate")=>false,_=>panic!("invalid prefix")}
+                    } else {legacy};
                     // A fresh process for each entire arm. Warm each workload
                     // identically, then measure eight actual complete paths.
                     for _ in 0..4 {
@@ -2220,7 +2234,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         assert_eq!(copies,u64::from(legacy||!readonly));
                         ns+=elapsed;
                     }
-                    println!("DR31_PSO_INDEPENDENT kind={kind} split={split} legacy={legacy} ns={ns} exact");
+                    if !is_prefix {println!("DR31_PSO_INDEPENDENT kind={kind} split={split} legacy={legacy} ns={ns} exact");}
                     continue;
                 }
                 let (_,base)=run(true,split);
