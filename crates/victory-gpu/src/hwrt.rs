@@ -991,6 +991,9 @@ void copy_vb(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 
 
 const SANITIZE_HOMOGENEOUS_HLSL: &str = r#"
+#ifndef SANITIZE_VECTOR_LOADS
+#define SANITIZE_VECTOR_LOADS 1
+#endif
 #define RS "RootConstants(num32BitConstants=32, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Params : register(b0) { uint4 words[8]; };
 ByteAddressBuffer g_src : register(t0);
@@ -1032,14 +1035,25 @@ void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         if (b.x == 0) {
             uint step = b.y == 1 ? 4 : 2;
             uint at = a.x + t * 3 * step;
+#if SANITIZE_VECTOR_LOADS
+            // Admission proves the entire three-index range and alignment.
+            if (b.y == 1) p = g_src.Load3(at);
+            else p = uint3(index_at(at, b.y), index_at(at + step, b.y), index_at(at + 2 * step, b.y));
+#else
             p = uint3(index_at(at, b.y), index_at(at + step, b.y), index_at(at + 2 * step, b.y));
+#endif
             if (p.x >= a.w || p.y >= a.w || p.z >= a.w) {
                 p = uint3(0, 0, 0);
                 g_counts.InterlockedAdd(0, 1, was);
             }
         } else {
             uint at = a.x + t * a.w;
+#if SANITIZE_VECTOR_LOADS
+            if (b.y >= 3) p = g_src.Load3(at);
+            else p = uint3(g_src.Load2(at), 0u);
+#else
             p = uint3(g_src.Load(at), g_src.Load(at + 4), b.y >= 3 ? g_src.Load(at + 8) : 0u);
+#endif
             uint3 m = p & 0x7FFFFFFFu;
             if (m.x > 0x7F800000u) cls = 1;
             else if (m.y > 0x7F800000u || m.z > 0x7F800000u) cls = 2;
@@ -11333,6 +11347,9 @@ mod tests {
         let host = crate::host::host().expect("native D3D12 device");
         let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
         let u16_pso = sanitize_u16_pipeline(&host.device, &hroot).expect("u16 specialization");
+        let scalar_source = format!("#define SANITIZE_VECTOR_LOADS 0\n{SANITIZE_HOMOGENEOUS_HLSL}");
+        let scalar_code = crate::host::compile(&scalar_source, s!("sanitize_homogeneous"), s!("cs_5_1")).unwrap();
+        let scalar_pso = root_pipeline(&host.device, &scalar_code, &hroot).unwrap();
         let frequency = host.test_timestamp_frequency();
         assert!(frequency > 0);
         let mut stamps = None;
@@ -11428,11 +11445,12 @@ mod tests {
                 for repeat in 0..repeats {
                 let packed = match arm {
                     1 => admit_sanitize_graph_reference(&tasks),
-                    2 => admit_sanitize_graph(&tasks),
+                    2 | 5 | 6 => admit_sanitize_graph(&tasks),
                     _ => None,
                 };
                 if let Some((params, x, y)) = &packed {
-                    let pso = if arm == 2 { select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params) } else { &homogeneous };
+                    let pso = if arm == 2 { select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params) }
+                        else if arm == 6 { &scalar_pso } else { &homogeneous };
                     record_sanitize_homogeneous(&l, &hroot, pso, src_va, dst_va, counts_va, params, *x, *y);
                 } else if arm == 2 || arm == 3 {
                     record_sanitize_direct_batch(&l, &base_root, &clamp, &copy, src_va, dst_va, counts_va, &tasks);
@@ -11511,6 +11529,18 @@ mod tests {
                         let gpu_ns = times.map(|t| t.1);
                         let record_ns = times.map(|t| t.2);
                         println!("SANITIZE_U16_SPECIALIZED tasks={n} case={case} specialized={specialized} aa={control} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                    }
+                }
+                // Compare exact production generic shader against its scalar-load
+                // reference, including unchanged u16 fallback and A/A controls.
+                for block in 0..24 {
+                    for control in [true, false] {
+                        let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                        let times = order.map(|arm| run(if control || arm == 0 { 6 } else { 5 }, 32));
+                        let ns = times.map(|t| t.0);
+                        let gpu_ns = times.map(|t| t.1);
+                        let record_ns = times.map(|t| t.2);
+                        println!("SANITIZE_VECTOR_LOADS tasks={n} case={case} aa={control} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
                     }
                 }
                 // Independent paired blocks with 32 real dispatch recordings

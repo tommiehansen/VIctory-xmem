@@ -95,7 +95,8 @@ jobs:
               blocks = (csv_shapes.get(name) or native_shapes[name])[1]
               samples = csv_shapes[name][2] if name in csv_shapes else 2
               for shape, rows in sorted(cases.items()):
-                  if set(rows) != set(range(blocks)) or any(len(a) != samples or len(b) != samples for a,b in rows.values()):
+                  expected_blocks = (24 if shape == "n=256 full_build=true ns" else 8) if name == "REFIT_LAYOUT_BENCH" else blocks
+                  if set(rows) != set(range(expected_blocks)) or any(len(a) != samples or len(b) != samples for a,b in rows.values()):
                       print("INCOMPLETE", name, shape)
                       failed += 1
                       continue
@@ -106,7 +107,7 @@ jobs:
                   delta = median([(median(b) / median(a) - 1) * 100 for a,b in rows.values()])
                   control = "aa=true" in shape or shape == "aa"
                   result = "CONTROL" if control else ("FAIL" if delta > 0 else "PASS")
-                  print(f"TIMING {result} {name} {shape}: {delta:+.6f}% ({blocks} paired blocks)")
+                  print(f"TIMING {result} {name} {shape}: {delta:+.6f}% ({expected_blocks} paired blocks)")
                   if not control and delta > 0:
                       failed += 1
           print("HWRT timing qualification failures:", failed)
