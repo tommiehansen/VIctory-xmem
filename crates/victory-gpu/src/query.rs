@@ -350,16 +350,17 @@ pub(crate) mod fused {
     /// The intermediate callback records only the ordinary pass boundary.
     pub(crate) unsafe fn record_pair(device:&ID3D12Device,producer:&HostList,consumer:&HostList,
         plan:Option<Plan>,count:u32,consumer_certificate:Certificate,
-        mut producer_draw:impl FnMut(u32),between:impl FnOnce(),mut consumer_draw:impl FnMut(u32))
+        mut producer_draw:impl FnMut(u32),between:impl FnOnce()->Certificate,mut consumer_draw:impl FnMut(u32))
         ->Option<Resolved> {
-        let recording=plan.filter(|p|p.count==count).and_then(|p|Recording::new(device,p));
+        let recording=plan.filter(|p|p.count==count && p.certificate==consumer_certificate)
+            .and_then(|p|Recording::new(device,p));
         let resolved=match recording {
             Some(r)=>Some(unsafe {r.produce(producer,&mut producer_draw)}),
             None=>{for i in 0..count {producer_draw(i);}None}
         };
-        between();
+        let observed=between();
         match &resolved {
-            Some(r)=>unsafe {r.consume(consumer,consumer_certificate,&mut consumer_draw)},
+            Some(r)=>unsafe {r.consume(consumer,observed,&mut consumer_draw)},
             None=>{for i in 0..count {consumer_draw(i);}}
         }
         resolved
@@ -401,4 +402,62 @@ pub(crate) mod fused {
         pub(crate) fn result(&self)->&ID3D12Resource {&self.result}
         pub(crate) fn groups(&self)->u32 {self.plan.queries}
     }
+    #[cfg(test)]
+    #[test]
+    fn dr39_retired_admission_exact_and_timing() {
+        let cert=Certificate {generation:1,conservative:true,side_effect_free:true};
+        let stale=Certificate {generation:2,..cert};
+        assert!(RetiredGroups::new(0,8,&[]).is_none());
+        assert!(RetiredGroups::new(257,8,&[]).is_none());
+        assert!(RetiredGroups::new(65,0,&[]).is_none());
+        assert!(RetiredGroups::new(65,9,&[]).is_none());
+        assert!(RetiredGroups::new(65,8,&[0;8]).is_none());
+        let visible=RetiredGroups::new(65,8,&[1;9]).unwrap();
+        assert!(Plan::admit(true,cert,cert,65,8,512,&visible).is_none());
+        let tail=RetiredGroups::new(65,8,&[1,1,1,1,1,1,1,1,0]).unwrap();
+        assert_eq!((tail.hidden,tail.queries),(1,1));
+        assert!(Plan::admit(true,cert,cert,65,8,128,&tail).is_none());
+        let all=RetiredGroups::new(65,8,&[0;9]).unwrap();
+        assert!(Plan::admit(false,cert,cert,65,8,512,&all).is_none());
+        assert!(Plan::admit(true,cert,stale,65,8,512,&all).is_none());
+        assert!(Plan::admit(true,cert,cert,64,8,512,&all).is_none());
+        let p=Plan::admit(true,cert,cert,65,8,512,&all).unwrap();
+        assert_eq!(p.queries,9);
+        let edge=RetiredGroups::new(256,1,&[0;256]).unwrap();
+        let p=Plan::admit(true,cert,cert,256,1,512,&edge).unwrap();
+        assert!((0..256).all(|i|p.selected(i)));
+        // Isolate recurring admission: summary constructed once at retirement,
+        // compared with constructing the exact same summary for each call.
+        for (count,width) in [(65u32,8u32),(256,8),(256,1)] {
+            let values:Vec<u64>=(0..count.div_ceil(width)).map(|i|u64::from(i%2)).collect();
+            let retired=RetiredGroups::new(count,width,&values).unwrap();
+            let measure=|cached:bool| {
+                let t=std::time::Instant::now();
+                let mut sum=0u64;
+                for _ in 0..8192 {
+                    let result=if cached {
+                        Plan::admit(true,cert,cert,count,width,512,std::hint::black_box(&retired))
+                    } else {
+                        let rebuilt=RetiredGroups::new(count,width,std::hint::black_box(&values)).unwrap();
+                        Plan::admit(true,cert,cert,count,width,512,&rebuilt)
+                    };
+                    sum+=std::hint::black_box(result).map_or(0,|p|u64::from(p.queries));
+                }
+                (t.elapsed().as_nanos(),sum)
+            };
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (a,b)=if pair%2==0 {(measure(false),measure(true))}
+                    else {let b=measure(true);(measure(false),b)};
+                assert_eq!(a.1,b.1);
+                deltas.push((b.0 as f64/a.0 as f64-1.0)*100.0);
+                println!("DR39_ADMISSION_PAIR count={count} width={width} pair={pair} scan_ns={} cached_ns={} checksum={}",a.0,b.0,a.1);
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR39_ADMISSION_GATE count={count} width={width} pct={median:+.6} exact");
+            assert!(median<=0.0);
+        }
+    }
+
 }

@@ -2759,6 +2759,7 @@ mod tests {
                     bind(&consumer,rtv);
                     consumer.list.BeginQuery(&stats,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);
                 }
+                consumer_cert
             };
             let consume=|index|unsafe {
                 consumer.list.RSSetScissorRects(&[scissor(index)]);
@@ -2901,6 +2902,7 @@ mod tests {
                 println!("DR39_RETIRED_SUMMARY count={count} prev={prev} ns={}",retire_start.elapsed().as_nanos());
                 let stale=record(true,count,instances,hidden,pattern,&prior,&retired,same,true);
                 assert_eq!(stale.3,u64::from(count)*u64::from(instances)*3);
+                assert_eq!(stale.4,0);
                 let mut total_delta=Vec::new();
                 let mut gpu_delta=Vec::new();
                 let mut aa_delta=Vec::new();
