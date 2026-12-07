@@ -1182,6 +1182,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    // Immutable actual host description, not the title view format.
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    samples: u32,
     /// The subresources lists' copies and resolves write on the host:
     /// uploads from title memory leave them as they are.
     pub(crate) gpu_written: crate::texture::GpuWritten,
@@ -3045,6 +3048,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            format:desc.Format,
+            samples:desc.SampleDesc.Count,
             gpu_written: crate::texture::GpuWritten::of(&desc),
             piece,
             leaving_alone: Default::default(),
@@ -3115,13 +3120,30 @@ pub(crate) fn host_resource<'a>(
 /// The same borrowed resource and use stamp as host_resource, but no
 /// temporary owner pair needs to be cloned just to form a DSV.
 #[cfg(windows)]
-pub(crate) fn depth_binding<'a>(this:This)->Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+pub(crate) fn depth_binding<'a>(this:This)->Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,u32)> {
     if this.is_null() {return None;}
     hosted_for(this,true,None,|(host,_)| {
-        // Same contract as host_resource: the caller uses the live
-        // title resource's copy at once, with its use stamped under lock.
-        unsafe {&*std::ptr::from_ref(&host.texture)}
+        // Same immediate-use lifetime contract as host_resource.
+        // Shape and pointer come from the same locked host generation.
+        (unsafe {&*std::ptr::from_ref(&host.texture)},host.format,host.samples)
     })
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn dr46_depth_legal_state_exact_binding_shape() {
+    for format in [55u32,40,45] {
+        for flags in [2u32,6] {
+            let resource=dr24_test_depth(format,flags);
+            let (texture,format,samples)=depth_binding(resource).unwrap();
+            let actual=unsafe {texture.GetDesc()};
+            assert_eq!(format,actual.Format);
+            assert_eq!(samples,actual.SampleDesc.Count);
+            assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
+        }
+    }
+    println!("DR56_BINDING_SHAPE six actual host descriptions exact");
 }
 
 /// Whether `this` is a valid title resource created by this runtime.

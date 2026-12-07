@@ -1450,21 +1450,26 @@ impl State {
             let legacy=DR42_PSO_LEGACY.get();
             #[cfg(not(test))]
             let legacy=false;
-            let texture=if legacy {crate::resource::host_resource(record.resource)}
-                else {crate::resource::depth_binding(record.resource)}?;
+            let (texture,shape)=if legacy {
+                (crate::resource::host_resource(record.resource)?,None)
+            } else {
+                let (texture,format,samples)=crate::resource::depth_binding(record.resource)?;
+                (texture,Some((format,samples)))
+            };
+            let desc=record.depth_desc();
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(texture, desc.as_ref(),shape.map(|s|s.0));
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record))
+            Some((texture, record, desc,shape))
         });
         let now = (
             keys,
             dsv.as_ref()
-                .map(|(texture, record)| (texture.as_raw() as usize, record.key())),
+                .map(|(texture, record,_,_)| (texture.as_raw() as usize, record.key())),
         );
         if self.host_targets.as_ref() == Some(&now) {
             return;
@@ -1472,8 +1477,12 @@ impl State {
         // Tests can construct a native pipeline directly through the device entry point.
         if crate::device::native_graphics_on() || cfg!(test) {
             let mut samples = None;
-            let mut format = |texture: Option<&ID3D12Resource>, view: Option<DXGI_FORMAT>| {
+            let mut format = |texture: Option<&ID3D12Resource>, view: Option<DXGI_FORMAT>,shape:Option<(DXGI_FORMAT,u32)>| {
                 let view = view.filter(|f| f.0 != 0);
+                if let Some((format,count))=shape {
+                    samples.get_or_insert(count);
+                    return view.unwrap_or(format);
+                }
                 if let Some(texture) = texture
                     && (view.is_none() || samples.is_none())
                 {
@@ -1487,9 +1496,11 @@ impl State {
             self.native_targets.targets.clear();
             self.native_targets
                 .targets
-                .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format))));
-            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v)| {
-                format(Some(r), v.depth_desc().map(|d| d.Format))
+                .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format),None)));
+            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v,desc,shape)| {
+                let view=if shape.is_some(){desc.as_ref().map(|d|d.Format)}
+                    else {v.depth_desc().map(|d|d.Format)};
+                format(Some(r),view,*shape)
             });
             self.native_targets.samples = samples.unwrap_or(1);
         }
@@ -1498,7 +1509,10 @@ impl State {
             .iter()
             .map(|(texture, desc)| host.rtv(*texture, desc.as_ref()))
             .collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let dsv = dsv.map(|(texture, record,desc,shape)| {
+            let desc=if shape.is_some(){desc}else{record.depth_desc()};
+            host.dsv(texture,desc.as_ref())
+        });
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -6126,7 +6140,7 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
 /// the write state.
 /// shortcut: whole textures have one state, so a view that writes one of
 /// two planes counts as writing.
-fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
+fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,format:Option<DXGI_FORMAT>) -> u32 {
     // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
     const ONE_PLANE: [i32; 2] = [55, 40];
     let Some(desc) = desc else {
@@ -6134,7 +6148,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     };
     let format = if desc.Format.0 == 0 {
         // SAFETY: a live texture; a view without a format has its own.
-        unsafe { texture.GetDesc() }.Format.0
+        format.unwrap_or_else(||unsafe {texture.GetDesc()}.Format).0
     } else {
         desc.Format.0
     };

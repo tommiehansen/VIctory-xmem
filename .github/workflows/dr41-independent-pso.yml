@@ -1,7 +1,7 @@
 name: DR L PSO direct twin entry
 on:
   push:
-    branches: ['btd/dr55-pso-legal-mask-20261207']
+    branches: ['btd/dr56-pso-binding-metadata-20261207']
 jobs:
   host:
     runs-on: windows-latest
