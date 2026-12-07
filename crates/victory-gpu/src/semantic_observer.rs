@@ -992,6 +992,16 @@ fn read_exact(at:usize, bytes:&mut[u8])->bool {
 #[cfg(not(windows))]
 fn read_exact(_:usize,_:&mut[u8])->bool { false }
 
+// Test the real registry mutation boundary while a producer holds the lock.
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) fn test_graphics_written_held(at:usize,len:usize,hold:impl FnOnce()){
+    let span=Span::new(at,len).expect("exact test span");
+    with_registry(|r|{
+        hold();
+        assert!(r.graphics.announced(span,read_exact));
+    });
+}
+
 #[cfg(all(windows,test,feature="diagnostics"))]
 pub(crate) fn test_reserve_graphics(at:usize,len:usize)->Option<crate::host::send::DeferredEventCopy>{
     let span=Span::new(at,len)?;

@@ -235,7 +235,21 @@ fn dr15_graphics_replica_warp_exact() {
         events::replica_clean_cut(&replica.proof)));
     assert!(host.card_before().is_none(),"clean submission must not upload");
     title[1024..4096].fill(0x79);
-    events::graphics_written(base+1024,3072,0);
+    // Pause a real announcement inside the registry lock, before its
+    // revision/bytes are changed. Even this unpublished mutation must
+    // invalidate the previously drained cut, not wait or read stale data.
+    let entered=std::sync::Barrier::new(2);
+    let resume=std::sync::Barrier::new(2);
+    std::thread::scope(|scope|{
+        scope.spawn(||events::test_graphics_written_held(base+1024,3072,||{
+            entered.wait();
+            resume.wait();
+        }));
+        entered.wait();
+        let rejected=!events::replica_clean_cut(&replica.proof);
+        resume.wait();
+        assert!(rejected,"unpublished in-progress producer must invalidate clean cut");
+    });
     let early_boundary=events::submission_boundary();
     assert!(!events::replica_clean_cut(&replica.proof));
     let mut early_expected=title.clone();early_expected[2048..3072].copy_from_slice(&gpu_seed);
@@ -334,7 +348,7 @@ fn dr15_graphics_replica_warp_exact() {
     assert!(!events::check_graphics(span));
     assert!(!events::graphics_current(&replica.proof));
     assert!(!events::replica_clean_cut(&replica.proof));
-    println!("DR15_CLEAN_CUT_EXACT drained=1 pending_rejected=1 historical_rejected=1 poisoned_rejected=1");
+    println!("DR15_CLEAN_CUT_EXACT drained=1 in_progress_rejected=1 pending_rejected=1 historical_rejected=1 poisoned_rejected=1");
     println!("DR15_GRAPHICS_REPLICA_WARP_EXACT bytes={N} gpu_owned=1024 clean_uploads=0");
 }
 
