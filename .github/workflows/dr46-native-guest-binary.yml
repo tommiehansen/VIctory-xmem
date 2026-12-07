@@ -1,7 +1,7 @@
-name: DR XLVIII native query per-submission snapshots and frozen #779 integration
+name: DR L reusable native query owner and fallback publication
 on:
   push:
-    branches: ['btd/dr48-native-query-779-integration-20261207']
+    branches: ['btd/dr50-native-query-reusable-owner-20261207']
 jobs:
   host:
     runs-on: windows-latest

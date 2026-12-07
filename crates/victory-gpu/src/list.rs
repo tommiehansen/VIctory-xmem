@@ -123,6 +123,8 @@ struct List {
     #[cfg(windows)]
     borrow_recording: bool,
     #[cfg(windows)]
+    replay: Option<std::sync::Arc<Replay>>,
+    #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
@@ -180,8 +182,23 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
 #[cfg(windows)]
-pub(crate) struct Detached {
-    host: crate::host::HostList,
+pub(crate) enum Detached {
+    Owned {
+        host: crate::host::HostList,
+        _uploads: Vec<Upload>,
+        _state: crate::draw::State,
+    },
+    Shared {
+        owner: std::sync::Arc<Replay>,
+        part: usize,
+    },
+}
+
+// A closed native recording owns every part and the descriptor/upload
+// storage used by all of them. The front and each flight retain this owner.
+#[cfg(windows)]
+pub(crate) struct Replay {
+    parts: Vec<Part>,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
 }
@@ -189,14 +206,17 @@ pub(crate) struct Detached {
 #[cfg(windows)]
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
-        &self.host
+        match self {
+            Self::Owned {host,..} => host,
+            Self::Shared {owner,part} => &owner.parts[*part].host,
+        }
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the lag its host list is reset
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        if let Self::Owned {_state,..}=self { _state.tables_done(); }
     }
 }
 
@@ -279,13 +299,10 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     for (
         i,
-        Detached {
-            host,
-            _uploads,
-            _state,
-        },
+        detached,
     ) in lists.into_iter().enumerate()
     {
+        let Detached::Owned {host,_uploads,_state}=detached else {continue;};
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
@@ -399,7 +416,36 @@ pub(crate) fn cut_list(this: This) -> bool {
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
+    if let Some(replay)=&list.replay {
+        return replay.parts.len()>1 || !replay.parts[0].waits.is_empty();
+    }
     !list.earlier.is_empty() || !list.gate.is_empty()
+}
+
+#[cfg(windows)]
+fn reusable(list:&mut List)->Option<std::sync::Arc<Replay>> {
+    if let Some(replay)=&list.replay {return Some(replay.clone());}
+    if !crate::query::guest::enabled() {return None;}
+    let host=list.host.as_ref()?;
+    if !host.has_native_query() && !list.earlier.iter().any(|p|p.host.has_native_query()) {
+        return None;
+    }
+    // One-shot callbacks and pooled texture readbacks require their own
+    // replay protocol; never give those recordings a shared body yet.
+    if !host.replay_safe() || list.earlier.iter().any(|p|!p.host.replay_safe()) {
+        return None;
+    }
+    let host=detach_host(list)?;
+    let mut parts=std::mem::take(&mut list.earlier);
+    parts.push(Part {waits:std::mem::take(&mut list.gate),host});
+    for part in &parts {part.host.mark_reusable();}
+    let replay=std::sync::Arc::new(Replay {
+        parts,
+        _uploads:std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e|e.into_inner())),
+        _state:std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner())),
+    });
+    list.replay=Some(replay.clone());
+    Some(replay)
 }
 
 /// What a queue is given for submitted lists that were cut at their waits:
@@ -443,35 +489,23 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = detach_host(list) else {
-            continue;
+        let pieces:Vec<(Vec<ValueWait>,Detached)>=if let Some(owner)=reusable(list) {
+            owner.parts.iter().enumerate().map(|(part,p)|(
+                p.waits.clone(),Detached::Shared {owner:owner.clone(),part}
+            )).collect()
+        } else {
+            let Some(host)=detach_host(list) else {continue;};
+            let earlier=std::mem::take(&mut list.earlier);
+            let gate=std::mem::take(&mut list.gate);
+            let uploads=std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e|e.into_inner()));
+            let state=std::mem::take(&mut *list.state.lock().unwrap_or_else(|e|e.into_inner()));
+            let mut pieces:Vec<_>=earlier.into_iter().map(|p|(
+                p.waits,Detached::Owned {host:p.host,_uploads:Vec::new(),_state:Default::default()}
+            )).collect();
+            pieces.push((gate,Detached::Owned {host,_uploads:uploads,_state:state}));
+            pieces
         };
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        let single=pieces.len()==1 && pieces[0].0.is_empty();
         let mut last = None;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
@@ -509,7 +543,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
+        let detached = unsafe {
+            if let Some(owner)=reusable(&mut *list) {
+                debug_assert!(owner.parts.len()==1 && owner.parts[0].waits.is_empty());
+                Detached::Shared {owner,part:0}
+            } else {
             let Some(host) = detach_host(&mut *list) else {
                 continue;
             };
@@ -517,17 +555,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+            Detached::Owned {host,_uploads:uploads,_state:state}
+            }
         };
         order.push(taken.len());
-        taken.push((
-            this,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        taken.push((this,detached));
     }
     (taken.into_iter().map(|(_, d)| d).collect(), order)
 }
@@ -655,6 +687,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         borrow_recording: false,
         #[cfg(windows)]
+        replay: None,
+        #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -724,6 +758,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.replay=None;
         list.earlier.clear();
         list.gate.clear();
         if list.borrow_recording && list.host.is_none() {

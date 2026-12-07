@@ -1554,12 +1554,14 @@ mod tests {
         let readback=host.read_back_buffer(16384).unwrap();
         let viewport=D3D12_VIEWPORT {Width:64.0,Height:64.0,MaxDepth:1.0,..Default::default()};
         let rect=windows::Win32::Foundation::RECT {left:0,top:0,right:64,bottom:64};
-        let record=|guest:This,clear:f32,query:bool,draw:bool| {
+        let record=|guest:This,clear:Option<f32>,query:bool,draw:bool| {
             slot::<extern "system" fn(This,This)>(guest,0xc8)(guest,pipeline);
             slot::<extern "system" fn(This,u32)>(guest,0xa0)(guest,4);
             slot::<extern "system" fn(This,u32,*const D3D12_VIEWPORT)>(guest,0xa8)(guest,1,&viewport);
             slot::<extern "system" fn(This,u32,*const windows::Win32::Foundation::RECT)>(guest,0xb0)(guest,1,&rect);
-            slot::<extern "system" fn(This,u64,u32,f32,u8,u32,*const ())>(guest,0x198)(guest,dsv,1,clear,0,0,null.cast());
+            if let Some(clear)=clear {
+                slot::<extern "system" fn(This,u64,u32,f32,u8,u32,*const ())>(guest,0x198)(guest,dsv,1,clear,0,0,null.cast());
+            }
             slot::<extern "system" fn(This,u64,*const [f32;4],u32,*const ())>(guest,0x1a0)(guest,rtv,&[0.0;4],0,null.cast());
             slot::<extern "system" fn(This,u32,*const u64,i32,*const u64)>(guest,0x190)(guest,1,&rtv,0,&dsv);
             if query {slot::<extern "system" fn(This,This,u32,u32)>(guest,0xe0)(guest,heap,1,0);}
@@ -1572,7 +1574,7 @@ mod tests {
         for (clear,expected) in [(1.0,1u64),(0.0,0u64),(0.5,0u64)] {
             unsafe {data.write_bytes(0xa5,32);}
             let (guest,allocator)=crate::list::dr46_thin_guest_list();
-            record(guest,clear,true,true);
+            record(guest,Some(clear),true,true);
             assert_eq!(slot::<extern "system" fn(This)->i32>(guest,0x48)(guest),0);
             let translated=crate::list::thin::submitted(&[guest]);
             translated[0].wait();
@@ -1584,7 +1586,7 @@ mod tests {
             assert_eq!(release(guest),0);assert_eq!(release(allocator),0);
             let consume=|draw:bool| {
                 let guest=crate::list::dr46_direct_guest_list();
-                record(guest,clear,false,draw);
+                record(guest,Some(clear),false,draw);
                 let list=crate::list::host_list(guest).unwrap();
                 let color_host=crate::resource::host_copy(color).unwrap();
                 crate::list::ensure_state(list,color,0x800);
@@ -1610,6 +1612,29 @@ mod tests {
             assert!(baseline.iter().all(|v|*v==if expected!=0 {u32::MAX}else{0}));
             assert_eq!(baseline,consume(visible!=0));
             println!("DR47_GUEST_FULL_DRAW clear={clear} visible={visible} exact pixels");
+        }
+        if enabled {
+            // One closed guest body, with depth changed by another list.
+            // Each ExecuteCommandLists must measure again, not replay a
+            // stale CPU value or an empty detached host recording.
+            let (guest,allocator)=crate::list::dr46_thin_guest_list();
+            record(guest,None,true,true);
+            assert_eq!(slot::<extern "system" fn(This)->i32>(guest,0x48)(guest),0);
+            for (clear,expected) in [(0.0,0u64),(1.0,1),(0.5,0),(1.0,1)] {
+                let clear_list=crate::list::dr46_direct_guest_list();
+                record(clear_list,Some(clear),false,false);
+                let body=crate::list::host_list(clear_list).unwrap();
+                body.close();
+                host.execute(&[body]);
+                assert_eq!(release(clear_list),0);
+                unsafe {data.write_bytes(0xa5,32);}
+                crate::queue::dr50_submit_wait(guest);
+                assert_eq!(unsafe {data.cast::<u64>().read_unaligned()},expected);
+                assert!(unsafe {std::slice::from_raw_parts(data.add(8),24)}.iter().all(|b|*b==0xa5));
+                println!("DR50_GUEST_REPLAY clear={clear} result={expected} exact");
+            }
+            assert_eq!(release(guest),0);
+            assert_eq!(release(allocator),0);
         }
         for o in [depth,color,heap,result,pipeline] {assert_eq!(release(o),0);}
     }

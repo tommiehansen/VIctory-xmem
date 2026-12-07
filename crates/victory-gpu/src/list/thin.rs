@@ -294,6 +294,8 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // Flights retain the replay owner independently of this front.
+            unsafe { (*(inner.back as *mut List)).replay=None; }
             held(&BACKS).push(inner.back);
         }
     }

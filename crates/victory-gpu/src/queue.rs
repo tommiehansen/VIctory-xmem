@@ -722,6 +722,21 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
 static FUNCTIONS: Table<36> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 
+#[cfg(all(test,windows))]
+pub(crate) fn dr50_submit_wait(list:This) {
+    let null=std::ptr::null();
+    let mut q=null;
+    assert_eq!(create(null,&QueueDesc {kind:0,priority:0,flags:0,nodes:0},&QUEUE_IIDS[0],&mut q),S_OK);
+    let mut fence=null;
+    assert_eq!(crate::fence::create(null,0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+    slot::<extern "system" fn(This,u32,*const This)>(q,0x50)(q,1,&list);
+    assert_eq!(slot::<extern "system" fn(This,This,u64)->HRESULT>(q,signal_slot(q))(q,fence,1),S_OK);
+    before_sync();
+    crate::host::settle_for_fence();
+    assert_eq!(crate::fence::completed(fence),1);
+    for o in [q,fence] {assert_eq!(slot::<extern "system" fn(This)->u32>(o,0x10)(o),0);}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

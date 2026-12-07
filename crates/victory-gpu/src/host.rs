@@ -1286,6 +1286,8 @@ pub(crate) struct HostList {
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     guest_queries: Mutex<Option<Box<crate::query::guest::State>>>,
+    // 0: ordinary recording; 1: reusable, unsent; n+1: last flight n.
+    replay_sequence: std::sync::atomic::AtomicU64,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3326,6 +3328,11 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    // Never join two executions of the same reusable D3D12 body.
+    if next.iter().any(|n|n.replay_sequence.load(Ordering::Acquire)!=0
+        && ahead.iter().any(|a|std::ptr::eq(*a,*n))) {
+        return false;
+    }
     let mut written: Vec<(usize, usize)> = Vec::new();
     for list in &ahead {
         let deferred = list.deferred();
@@ -4056,6 +4063,7 @@ impl Host {
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 guest_queries: Mutex::default(),
+                replay_sequence: Default::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -4595,6 +4603,13 @@ impl Host {
         // waits for them first, one sent ahead only if preparing it reads
         // what they write.
         stage.next("submit: waiting for flights it reads from");
+        let replay_pending=||runs.iter().any(|l|l.replay_sequence.load(Ordering::Acquire)
+            .saturating_sub(1)>FINISHED.load(Ordering::Acquire));
+        if late && replay_pending() {
+            // Existing ordered retirement includes CPU publication. No
+            // allocator, descriptor or readback may be reused earlier.
+            relay_wait(WHY_SYNC, |_| !replay_pending());
+        }
         if !late {
             self.settle(WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
@@ -4646,6 +4661,11 @@ impl Host {
         }
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        for l in runs {
+            if l.replay_sequence.load(Ordering::Relaxed)!=0 {
+                l.replay_sequence.store(this_submission+1,Ordering::Release);
+            }
+        }
         let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         ahead.part(split::RECORDS);
@@ -4695,7 +4715,7 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
-        let query_enabled = crate::query::guest::enabled();
+        let query_enabled = crate::query::guest::enabled() && runs.iter().any(|l|l.has_native_query());
         let mut native_queries = Vec::new();
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
@@ -4951,17 +4971,22 @@ impl Host {
             let completed = unsafe { self.fence.GetCompletedValue() };
             completed != u64::MAX && completed >= *submitted
         } else { false };
-        for (i,list) in runs.iter().enumerate() {
-            // Read backs first: a value written at the bottom of the pipe
-            // may be what tells the title that they are there.
-            read_backs(list);
-            let snapshot = native_queries.get(i).and_then(Option::as_ref);
-            if let Some(snapshot) = snapshot { snapshot.land(query_completed); }
-            for &(at, what, bytes) in &list.deferred().writes {
-                let what = if query_enabled {
-                    crate::query::guest::Submission::rebind(what,snapshot)
-                } else { what };
-                what.write(at as *mut u8, bytes);
+        if query_enabled {
+            for (list,snapshot) in runs.iter().zip(&native_queries) {
+                read_backs(list);
+                if let Some(snapshot)=snapshot {snapshot.land(query_completed);}
+                for &(at,what,bytes) in &list.deferred().writes {
+                    crate::query::guest::Submission::rebind(what,snapshot.as_ref()).write(at as *mut u8,bytes);
+                }
+            }
+        } else {
+            // Keep frozen #779's original publication loop, with no
+            // per-word native check or snapshot indexing on fallback.
+            for list in runs {
+                read_backs(list);
+                for &(at,what,bytes) in &list.deferred().writes {
+                    what.write(at as *mut u8,bytes);
+                }
             }
         }
         self.log_messages();
@@ -5281,6 +5306,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.replay_sequence.store(0,Ordering::Relaxed);
         self.arena_uses.store(false, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -6182,6 +6208,21 @@ impl HostList {
         let mut deferred=self.deferred();
         deferred.writes.extend((0..count).map(|i|(dst as usize+i as usize*8,
             crate::queue::Written::NativeBinary(first+u64::from(i)),8)));
+    }
+
+    pub(crate) fn has_native_query(&self)->bool {
+        self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).is_some()
+    }
+
+    pub(crate) fn replay_safe(&self)->bool {
+        let d=self.deferred();
+        !self.arena_uses.load(Ordering::Acquire) && d.texture_backs.is_empty()
+            && d.after_gpu.is_empty()
+            && !d.copies.iter().any(|s|matches!(s,Step::Run(_)|Step::Host(..)))
+    }
+
+    pub(crate) fn mark_reusable(&self) {
+        self.replay_sequence.store(1,Ordering::Release);
     }
 
     pub(crate) fn guest_query_mark(&self,id:u64,count:u32,index:u32,begin:bool) {
