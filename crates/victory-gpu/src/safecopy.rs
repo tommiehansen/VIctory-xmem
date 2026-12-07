@@ -435,23 +435,30 @@ pub(crate) unsafe fn copy_event(dst:*mut u8,src:*const u8,len:usize)->bool {
 pub(crate) static FUSED_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>>{
-    if dst.len()!=prior.len() || dst.is_empty() || dst.len()%4096!=0 ||
-        src.checked_add(dst.len()).is_none() || !std::is_x86_feature_detected!("avx2") || !on(){
-        return None;
-    }
+    if dst.len()!=prior.len(){return None;}
+    // SAFETY: dst is a disjoint, writable slice of exactly prior.len().
+    unsafe{compare_event_raw(dst.as_mut_ptr(),src,prior)}
+}
+
+/// Full capture into possibly uninitialized storage.
+/// SAFETY: dst must be writable and exclusively owned for prior.len()
+/// bytes, disjoint from prior and source. Only Some initializes all bytes.
+pub(crate) unsafe fn compare_event_raw(dst:*mut u8,src:usize,prior:&[u8])->Option<Vec<u16>>{
+    let len=prior.len();
+    if len==0 || len%4096!=0 || src.checked_add(len).is_none() ||
+        !std::is_x86_feature_detected!("avx2") || !on(){return None;}
     let mut masks=Vec::new();
-    masks.try_reserve_exact(dst.len().div_ceil(64<<10)).ok()?;
-    for at in (0..dst.len()).step_by(64<<10){
-        let pages=(dst.len()-at).min(64<<10)/4096;
-        // SAFETY: dst/prior are disjoint owned slices, exact source
-        // loads use the event fault handler, and AVX2 was checked.
-        let mask=unsafe{victory_event_compare(dst.as_mut_ptr().add(at),
+    masks.try_reserve_exact(len.div_ceil(64<<10)).ok()?;
+    for at in (0..len).step_by(64<<10){
+        let pages=(len-at).min(64<<10)/4096;
+        // SAFETY: checked exact bounds, AVX2 and event fault handler.
+        let mask=unsafe{victory_event_compare(dst.add(at),
             (src+at) as *const u8,prior.as_ptr().add(at),pages)};
         if mask>>63!=0{return None;}
         masks.push(mask as u16);
     }
     #[cfg(test)]
-    FUSED_EVENT_BYTES.fetch_add(dst.len() as u64,Ordering::Relaxed);
+    FUSED_EVENT_BYTES.fetch_add(len as u64,Ordering::Relaxed);
     Some(masks)
 }
 
@@ -972,10 +979,18 @@ mod tests {
         }
         for at in [0,32,4095,4096,16*4096,19*4096-1]{old[at]=0x92;}
         assert_eq!(out,old);
+        let mut fresh=Vec::<u8>::with_capacity(src.1);
+        assert_eq!(unsafe{compare_event_raw(fresh.as_mut_ptr(),src.0 as usize,&old)},Some(vec![0,0]));
+        // SAFETY: successful full capture initialized the exact prefix.
+        unsafe{fresh.set_len(src.1);}
+        assert_eq!(fresh,old);
         let mut protection=0;
         unsafe{
             assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
             assert!(compare_event(&mut out,src.0 as usize,&old).is_none());
+            fresh.clear();
+            assert!(compare_event_raw(fresh.as_mut_ptr(),src.0 as usize,&old).is_none());
+            assert!(fresh.is_empty());
             assert!(compare_event_sparse(&mut sparse,src.0 as usize,&old).is_none());
             assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
         }
