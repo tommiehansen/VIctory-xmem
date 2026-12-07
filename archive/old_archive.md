@@ -43,3 +43,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT unified committed allocation pre-qualification](2026-12-07/HWRT-ISSUE-658-81f0d248.md) — exact blob `81f0d248655f800229b6a049ebb1114e95a40f06`.
 
 - [DR XXXVII Dev checkpoint 84b46248](2026-12-07/DR-XXXVII-DEV-CHECKPOINT-84b46248.md) — byte-identical prior active checkpoint, all timing negatives and exact source/CI pins.
+
+- [HWRT Ready and small decoder checkpoint](2026-12-07/HWRT-ISSUE-658-6be73de1.md) — exact blob `6be73de1a0c70553f1b27ee79c0319cbbdc6feb7`.
