@@ -148,6 +148,21 @@ fn skip_zero_admitted(supported: bool, below_pressure: bool, width: u64, len: us
     supported && below_pressure && width >= BLOCK && width == len as u64
 }
 
+// The original small committed allocation needs no zeroing capability
+// dispatch, explicit range construction or cursor work.
+#[inline]
+fn dedicated_small(device:&ID3D12Device,bytes:&[u8],width:u64)->windows::core::Result<MeshletUpload> {
+    let buffer=create_cpu_buffer(device,D3D12_HEAP_TYPE_UPLOAD,width,D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let gpu_va=unsafe {
+        let mut ptr=std::ptr::null_mut();
+        buffer.Map(0,None,Some(&mut ptr))?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
+        buffer.Unmap(0,None);
+        buffer.GetGPUVirtualAddress()
+    };
+    Ok(MeshletUpload {buffer:Some(buffer),gpu_va,block:None})
+}
+
 fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads, below_pressure: bool) -> windows::core::Result<MeshletUpload> {
     let buffer = if skip_zero_admitted(uploads.skip_zero, below_pressure, width, bytes.len()) {
         // Every visible byte is initialized before publication; padded uploads retain zeroing.
@@ -199,7 +214,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
     // A cold cache keeps the first small upload dedicated. Concurrent
     // misses may each use that path; charge and lifetime remain exact.
     if !small_started {
-        return dedicated(device, bytes, width, uploads, false);
+        return dedicated_small(device, bytes, width);
     }
     let mut current = uploads.current.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
@@ -216,7 +231,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
         }
         Err(_) => {
             drop(current);
-            dedicated(device, bytes, width, uploads, false)
+            dedicated_small(device, bytes, width)
         }
     }
 }
