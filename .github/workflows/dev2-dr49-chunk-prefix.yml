@@ -1,7 +1,7 @@
-name: Dev2 DR49 adaptive chunk prefix qualification
+name: Dev2 DR50 prefix and borrowed dispatch signature qualification
 on:
   push:
-    branches: ['dev2/dr49-clamp-adaptive-prefix-20261207']
+    branches: ['dev2/dr50-clamp-prefix-leases-20261207']
   workflow_dispatch:
 permissions:
   contents: read

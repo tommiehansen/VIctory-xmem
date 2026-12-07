@@ -265,7 +265,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         uint biggest = 0;
 #if CHUNK_PREFIX
         [branch] if (parallel_prefix) {
-            for (uint j = 0u; j < chunks; ++j) {
+            total = chunk_total[0];
+            biggest = chunk_biggest[0];
+            for (uint j = 1u; j < chunks; ++j) {
                 chunk_before[j] = total;
                 total = min(BUDGET + 1u, total + chunk_total[j]);
                 biggest = max(biggest, chunk_biggest[j]);
@@ -390,7 +392,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
 #else
 #if CHUNK_PREFIX
     uint prefix = fits[gi];
-    [branch] if (parallel_prefix) prefix = min(BUDGET + 1u, chunk_before[gi / 8u] + prefix);
+    [branch] if (parallel_prefix && gi >= 8u) prefix = min(BUDGET + 1u, chunk_before[gi / 8u] + prefix);
     if (cost > 0 && prefix > BUDGET - group_start) {
 #else
     if (cost > 0 && fits[gi] > BUDGET - group_start) {

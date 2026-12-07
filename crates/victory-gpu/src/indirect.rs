@@ -832,7 +832,7 @@ pub(crate) fn open_batch(
     let budget = list.budget()?;
     let (upload, offset, at) = list.scratch_at(batch::TABLE)?;
     let jobs = unsafe { upload.GetGPUVirtualAddress() } + offset;
-    let signature = crate::draw::host_signature(2, 12);
+    let signature = crate::draw::host_signature_borrowed(2, 12);
     #[cfg(test)]
     let signature=signature.filter(|_|DR42_FIXED_CLAMP.get().is_none());
     // Historical exact activation fixture only. Production keeps the
@@ -889,7 +889,7 @@ pub(crate) fn open_batch(
         budget,
         sources,
         jobs,
-        signature.as_ref().map(|s| (s, &upload, offset)),
+        signature.as_ref().map(|s| (s.as_ref(), &upload, offset)),
     );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.

@@ -6171,7 +6171,7 @@ fn common_host_signature_slot(kind:u32,stride:u32)->Option<&'static std::sync::O
 
 // Common rootless signatures are process-owned; borrowing avoids one COM
 // AddRef/Release per execution. Uncommon signatures retain the original API.
-fn host_signature_borrowed(kind:u32,stride:u32)->Option<std::borrow::Cow<'static,ID3D12CommandSignature>>{
+pub(crate) fn host_signature_borrowed(kind:u32,stride:u32)->Option<std::borrow::Cow<'static,ID3D12CommandSignature>>{
     if let Some(slot)=common_host_signature_slot(kind,stride){
         if slot.get().is_none(){drop(host_signature(kind,stride)?);}
         return slot.get().map(std::borrow::Cow::Borrowed);
