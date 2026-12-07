@@ -2,7 +2,7 @@ name: HWRT qualified components integration audit
 on:
   push:
     branches:
-      - hwrt/stack-qualified-components-audit
+      - hwrt/stack-final-cache-admission-audit
 jobs:
   integration:
     runs-on: windows-latest
