@@ -3394,7 +3394,7 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn quad_coverage(&mut self) -> Result<(), Why> {
+    fn quad_coverage(&mut self) -> Result<V, Why> {
         // First independently qualify shaders already carrying the linked
         // position. No guessed signature row, UAV side effects, or forced
         // early depth writes in this form.
@@ -3423,9 +3423,9 @@ impl<'a> Lower<'a> {
         let bit = self.s.m.bin(c, Bin::LShr, mask, lane);
         let bit = self.s.m.bin(c, Bin::And, bit, one);
         let zero = self.s.m.i32(0);
-        let kill = self.s.m.cmp(c, pred::EQ, bit, zero);
-        self.s.op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
-        Ok(())
+        // Keep the new kill out of the shader body. Derivatives and
+        // existing guest EXEC changes must not see an artificial early kill.
+        Ok(self.s.m.cmp(c, pred::EQ, bit, zero))
     }
 
     fn run(mut self, counted: bool, exits: bool) -> Result<Lowered, Stop> {
@@ -3496,9 +3496,11 @@ impl<'a> Lower<'a> {
 
         self.cur = self.s.entry;
         self.inputs()?;
-        if self.s.pixel && QUAD_COVERAGE_FORM.get() {
-            self.quad_coverage().map_err(|w| unsupported(0,w))?;
-        }
+        let coverage_kill = if self.s.pixel && QUAD_COVERAGE_FORM.get() {
+            Some(self.quad_coverage().map_err(|w| unsupported(0,w))?)
+        } else {
+            None
+        };
         if self.loop_probe {
             self.loop_probe_count(super::loop_probe::STARTED);
         }
@@ -3566,9 +3568,14 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
-            self.exit(b)?;
+            self.exit(b, coverage_kill)?;
         }
         self.fill_phis()?;
+        // Guest wave participation may differ with raster coverage. Do not
+        // admit those programs until their actual coverage contract is proven.
+        if coverage_kill.is_some() && self.s.flags & flags::WAVE_OPS != 0 {
+            return Err(unsupported(0, "quad coverage with wave operations").into());
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -18770,7 +18777,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn exit(&mut self, b: usize) -> Result<(), Stop> {
+    fn exit(&mut self, b: usize, coverage_kill: Option<V>) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
             .last()
@@ -18917,6 +18924,9 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
+        if matches!(&term, Term::Ret) && let Some(kill) = coverage_kill {
+            self.s.op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+        }
         self.s.m.terminate(self.cur, term);
         Ok(())
     }
