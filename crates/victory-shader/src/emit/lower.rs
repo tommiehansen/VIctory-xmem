@@ -30,6 +30,11 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_SAD_ABS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -15725,10 +15730,22 @@ impl<'a> Lower<'a> {
                         y = self.s.m.bin(c, Bin::LShr, y, sh);
                         y = self.s.m.bin(c, Bin::And, y, mask);
                     }
-                    let above = self.s.m.cmp(c, pred::IUGT, x, y);
-                    let hi = self.s.m.select(c, above, x, y);
-                    let lo = self.s.m.select(c, above, y, x);
-                    let mut diff = self.s.m.bin(c, Bin::Sub, hi, lo);
+                    let fast = true;
+                    #[cfg(all(test, windows))]
+                    let fast = TEST_SAD_ABS.get();
+                    let mut diff = if fast && width < 32 {
+                        // Byte/halfword deltas cannot overflow signed i32.
+                        // Canonical abs(sub) permits native SAD pattern selection.
+                        let delta = self.s.m.bin(c, Bin::Sub, x, y);
+                        let neg = self.s.m.bin(c, Bin::Sub, zero, delta);
+                        let negative = self.s.m.cmp(c, pred::SLT, delta, zero);
+                        self.s.m.select(c, negative, neg, delta)
+                    } else {
+                        let above = self.s.m.cmp(c, pred::IUGT, x, y);
+                        let hi = self.s.m.select(c, above, x, y);
+                        let lo = self.s.m.select(c, above, y, x);
+                        self.s.m.bin(c, Bin::Sub, hi, lo)
+                    };
                     if name == "v_msad_u8" {
                         let masked = self.s.m.cmp(c, pred::NE, y, zero);
                         diff = self.s.m.select(c, masked, diff, zero);
