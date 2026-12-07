@@ -10508,18 +10508,20 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // A wide scalar load is a batch of independent immutable rows.
-        // Prepare the full byte-domain address set before issuing any loads;
-        // expose the interior contiguous pair before the outer rows.
+        // Compute independent row deltas from one canonical origin.
+        // The 28-bit mask preserves wrapping 32-bit byte addresses.
         if let Some(residue) = row_residue.filter(|_| constant.is_none()) {
             let nrows = (residue + 4 * (count - 1)) / 16 + 1;
             if nrows >= 4 {
+                let four = self.s.m.i32(4);
+                let origin = self.s.m.bin(c, Bin::LShr, addr, four);
+                let row_mask = self.s.m.i32(0x0fff_ffff);
                 let mut addresses = Vec::with_capacity(nrows as usize);
-                for row in 0..nrows {
-                    let k = if row == 0 { 0 } else { (16 * row - residue).div_ceil(4) };
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    let four = self.s.m.i32(4);
-                    addresses.push(self.s.m.bin(c, Bin::LShr, a, four));
+                addresses.push(origin);
+                for row in 1..nrows {
+                    let delta = self.s.m.i32(row);
+                    let index = self.s.m.bin(c, Bin::Add, origin, delta);
+                    addresses.push(self.s.m.bin(c, Bin::And, index, row_mask));
                 }
                 let mut batch = vec![None; nrows as usize];
                 for row in (1..nrows - 1).chain([0, nrows - 1]) {
