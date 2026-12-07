@@ -2189,10 +2189,19 @@ float main(uint sample_id : SV_SampleIndex) : SV_Target {
         let dsv=host.dsv(&depth,None);
         crate::pipeline::dr19_with_test_graphics(write,g,|pipeline| {
             for depth_pass in [true,false] {
-                for bits in 0u32..16 {
-                    let mask=u64::from(bits)*0x0001_0001_0001_0001;
+                for case in 0u32..17 {
+                    // A nonuniform mask with stencil/early side effects is
+                    // outside exact coverage-shader admission. The old
+                    // original PSO must remain bit-exact for this case.
+                    let refused=case==16;
+                    let bits=if refused {15} else {case};
+                    let mask=if refused {0x0008_0004_0002_0001}
+                        else {u64::from(bits)*0x0001_0001_0001_0001};
                     let p=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
-                    assert!(p.stages[1].translated().host.user_data.is_empty(),"uniform path must retain original shader");
+                    if refused {
+                        assert!(std::ptr::eq(p,crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap()));
+                    }
+                    assert!(p.stages[1].translated().host.user_data.is_empty(),"uniform or original fallback must retain shader");
                     let list=host.new_list().unwrap();
                     unsafe {
                         std::ptr::write_bytes(data.cast::<u32>(),0,4);
@@ -2247,7 +2256,11 @@ float main(uint sample_id : SV_SampleIndex) : SV_Target {
                         }
                         readback.Unmap(0,None);
                     }
-                    println!("DR19_MASK_STENCIL_EARLY_UAV_EXACT bits={bits:#x} depth_pass={depth_pass}");
+                    if refused {
+                        println!("DR20_MASK_STENCIL_NONUNIFORM_LEGACY_EXACT depth_pass={depth_pass}");
+                    } else {
+                        println!("DR19_MASK_STENCIL_EARLY_UAV_EXACT bits={bits:#x} depth_pass={depth_pass}");
+                    }
                 }
             }
         });
