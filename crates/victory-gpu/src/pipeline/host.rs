@@ -2627,7 +2627,7 @@ mod tests {
 
     #[test]
     fn dr39_fused_pair_runtime() {
-        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair,record_pair_stenciled,dr52_take_stencil_writes};
+        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair,record_pair_inline_stenciled,dr52_take_stencil_writes};
         let host = host().expect("WARP host");
         let device = &host.device;
         let frequency = host.dr35_timestamp_frequency();
@@ -2723,6 +2723,10 @@ mod tests {
         let record = |enabled: bool, count: u32, instances: u32, hidden: u32, pattern: u32,
                       prior: &[u64], retired:&RetiredGroups, same_state: bool, stale_consumer: bool| {
             let start = std::time::Instant::now();
+            // The producer and consumer already execute in a single ordered
+            // queue call with no intervening wait. The candidate records
+            // that same work in one body, with complete consumer rebinding.
+            let consumer=if enabled {&producer}else{&consumer};
             let width=8u32;
             let cert=Certificate {generation:1,conservative:true,side_effect_free:true};
             let previous=Certificate {generation:if same_state {1}else{2},..cert};
@@ -2754,7 +2758,7 @@ mod tests {
             };
             let between=||{
                 unsafe {producer.list.EndQuery(&timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);}
-                producer.close();
+                if !enabled {producer.close();}
                 unsafe {
                     consumer.list.ClearRenderTargetView(rtv,&[0.0;4],None);
                     bind(&consumer,rtv);
@@ -2769,8 +2773,8 @@ mod tests {
             };
             assert_eq!(dr52_take_stencil_writes(),0);
             let resolved=unsafe {
-                if enabled {record_pair_stenciled(device,&producer,&consumer,plan,count,consumer_cert,reference,produce,between,consume)}
-                else {record_pair(device,&producer,&consumer,plan,count,consumer_cert,produce,between,consume)}
+                if enabled {record_pair_inline_stenciled(device,&producer,plan,count,consumer_cert,reference,produce,between,consume)}
+                else {record_pair(device,&producer,consumer,plan,count,consumer_cert,produce,between,consume)}
             };
             let stencil_writes=dr52_take_stencil_writes();
             let expected=if enabled {2*(1+(1..count).filter(|&i|reference(i)!=reference(i-1)).count() as u32)}else{0};
@@ -2837,8 +2841,9 @@ mod tests {
             // The recording owner dies before submission; recorded lists
             // retain all native resources until retirement.
             drop(resolved);
-            // Both lists submitted together, no CPU readback or wait between producer and consumer.
-            host.execute(&[&producer, &consumer]);
+            // Identical queue ordering, no intervening CPU wait.
+            if enabled {host.execute(&[&producer]);}
+            else {host.execute(&[&producer,consumer]);}
             let elapsed = start.elapsed().as_nanos();
             let mut ptr = std::ptr::null_mut();
             let (query_ns, draw_ns, vertices);
@@ -2885,7 +2890,7 @@ mod tests {
             assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
             // Only recycle after retirement, and verify a new epoch on replay.
             producer.reset();
-            consumer.reset();
+            if !enabled {consumer.reset();}
             assert_ne!(producer.epoch(), epoch);
             (elapsed, query_ns, draw_ns, vertices, queries,observed)
         };

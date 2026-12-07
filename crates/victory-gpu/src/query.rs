@@ -428,6 +428,21 @@ pub(crate) mod fused {
             |i| {b.apply(consumer,reference(i));consumer_draw(i);})}
     }
 
+    /// Same-list producer and consumer, for a certified boundary that
+    /// does not require an intervening submission, wait or allocator reset.
+    /// Eliminate the separate host command-list boundary, not a draw or
+    /// producer output. The callback records all ordinary consumer state.
+    /// # Safety
+    /// The record_pair_stenciled contract applies; the boundary must not
+    /// close/reset the list or change the proven ordering of either pass.
+    pub(crate) unsafe fn record_pair_inline_stenciled(device:&ID3D12Device,list:&HostList,
+        plan:Option<Plan>,count:u32,certificate:Certificate,reference:impl Fn(u32)->u32,
+        producer_draw:impl FnMut(u32),between:impl FnOnce()->Certificate,
+        consumer_draw:impl FnMut(u32))->Option<Resolved> {
+        unsafe {record_pair_stenciled(device,list,list,plan,count,certificate,reference,
+            producer_draw,between,consumer_draw)}
+    }
+
     #[cfg(test)]
     #[test]
     fn dr52_stencil_run_exact() {
