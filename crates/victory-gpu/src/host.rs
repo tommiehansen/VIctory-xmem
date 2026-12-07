@@ -2400,6 +2400,9 @@ enum Step {
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
+    /// Checked raw title copy. Addresses are validated again for every
+    /// occurrence. Unlike opaque callbacks this carries no hidden state.
+    CheckedCopy(usize, usize, usize),
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
     Host(Box<dyn Fn() + Send>, (usize, usize)),
@@ -3107,7 +3110,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 }
-                Step::Run(_) => return Some(WHY_RUN),
+                Step::Run(_) | Step::CheckedCopy(..) => return Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
                     place::Waits::No => {}
                     place::Waits::ForReaders => placed = true,
@@ -3327,7 +3330,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         l.deferred()
             .copies
             .iter()
-            .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
+            .any(|s| matches!(s, Step::Copy(..) | Step::Run(_) | Step::CheckedCopy(..)))
     }) {
         return false;
     }
@@ -6710,6 +6713,16 @@ impl HostList {
         self.changed_something();
     }
 
+    // Preserve the original opaque-copy ordering, while making repeated
+    // execution explicit and avoiding a boxed closure per copy.
+    pub(crate) fn defer_checked_copy(&self,dst:usize,src:usize,len:usize) {
+        let mut deferred=self.deferred();
+        deferred.copies.push(Step::CheckedCopy(dst,src,len));
+        deferred.title_written();
+        drop(deferred);
+        self.changed_something();
+    }
+
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred()
@@ -6874,6 +6887,29 @@ impl HostList {
                         refreshed += *len as u64;
                     }
                     batch.add(shadow, *address, *len);
+                    continue;
+                }
+                &Step::CheckedCopy(dst,src,len) => {
+                    batch.fill();
+                    #[cfg(feature="diagnostics")]
+                    let started=crate::clock::Instant::now();
+                    if !batch.due.is_empty() {batch.refresh_textures();}
+                    batch.title_written();
+                    crate::port_journal::prep_wrote();
+                    let _step=crate::timeline::span("a step of ours");
+                    if src.checked_add(len).is_some() && dst.checked_add(len).is_some()
+                        && crate::texture::committed(src as *const u8,len)
+                        && crate::texture::committed(dst as *const u8,len)
+                    {
+                        // Same checked title-memory copy as the original callback.
+                        unsafe {std::ptr::copy(src as *const u8,dst as *mut u8,len);}
+                    }
+                    crate::watch::ask_once_end();
+                    #[cfg(feature="diagnostics")]
+                    {
+                        add(C::Runs,1);
+                        add(C::RunUs,started.elapsed().as_micros() as u64);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
