@@ -253,7 +253,7 @@ int main(int argc,char** argv){
 		// cold population cost, including ownership transfer and descriptor update; no free prime
 		total.clear(); gpu.clear();
 		for(int j=0;j<24;++j){
-			auto cold=[&](){ f.evict(); auto start=Clock::now(); Times b=f.run(2,count,period,0,6,&p[1]); require(!f.last_hit && f.adopt(count,period),"cold adoption"); b.total=us(start,Clock::now()); return b; };
+			auto cold=[&](){ auto start=Clock::now(); f.evict(); Times b=f.run(2,count,period,0,6,&p[1]); require(!f.last_hit && f.adopt(count,period),"cold adoption"); b.total=us(start,Clock::now()); return b; };
 			auto original=[&](){ auto start=Clock::now(); Times a=f.run(2,count,period,0,0,&p[0]); a.total=us(start,Clock::now()); return a; };
 			Times a{},b{}; if((j+block)%2){ b=cold(); a=original(); }else{ a=original(); b=cold(); }
 			total.push_back((b.total/a.total-1)*100); gpu.push_back(b.gpu-a.gpu);
@@ -261,7 +261,7 @@ int main(int argc,char** argv){
 		}
 		t=median(total); g=median(gpu); population_gate &= t<=0 && g<=0; ++populations;
 		std::printf("DR32_POP_EXACT block=%d count=%u period=%u total_pct=%.6f gpu_delta_us=%.3f strict_gate=%s\n",block,count,period,t,g,t<=0&&g<=0?"PASS":"FAIL");
-		checks+=uint64_t(count+guard*2)*110; ++cases;
+		checks+=uint64_t(count+guard*2)*108; ++cases;
 	}
 	uint32_t cold_cases=0;
 	for(uint32_t count:{63u,1023u,1024u,4097u,16384u,16385u,262143u}) for(uint32_t period:{3u,64u,65u,257u,4096u}){
