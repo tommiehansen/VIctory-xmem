@@ -6758,7 +6758,7 @@ fn dev2_minimum_lease_bind_paired() {
     assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
         &crate::object::IUNKNOWN,&mut heap),crate::object::S_OK);
     let make=|candidate:bool,offset:u32| {
-        let address=if candidate {format!("({offset}u | ((slot >> 18) & 8192u))")}else{
+        let address=if candidate {format!("({offset}u | (slot & 0x80000000u))")}else{
             format!("({offset}+8<=length?{offset}:0xfffffff0)")
         };
         let index=if candidate {"(slot & 0x7fffffffu)"}else{"slot"};
