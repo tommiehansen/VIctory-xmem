@@ -57,6 +57,7 @@ pub(super) trait Work: Send {
     /// What has to be met before it goes.
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
+    fn has_ask(&self) -> bool { self.ask().is_some() }
     fn met(ask: &Self::Ask) -> bool;
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
@@ -236,9 +237,12 @@ impl<W: Work> Lane<W> {
         } else {
             now();
         }
+        // An outstanding ticket already guarantees another look. The worker
+        // tests asked == served under this same lock before sleeping.
+        let wake = state.asked == state.served;
         state.asked += 1;
         drop(state);
-        self.work.notify_one();
+        if wake { self.work.notify_one(); }
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
@@ -414,7 +418,7 @@ impl<W: Work> Lane<W> {
         let mut units = 0;
         // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
-        if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+        if entry.what.has_ask() && !entry.what.folded() && entry.what.raises() {
             // A wait that goes: what its queue has behind it was written
             // before it was met, which is now at the latest.
             let later = W::mark_later();
@@ -467,7 +471,7 @@ impl<W: Work> Lane<W> {
                 what,
                 mark: theirs,
             } = next;
-            let waits = what.ask().is_some() && what.raises();
+            let waits = what.has_ask() && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
@@ -566,6 +570,10 @@ impl Work for Job {
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
+    }
+
+    fn has_ask(&self) -> bool {
+        matches!(self, Job::Wait(..) | Job::Value(..) | Job::Lists(..))
     }
 
     fn folded(&self) -> bool {

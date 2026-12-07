@@ -38,14 +38,14 @@ def measure(arm):
         print(result.stdout, flush=True)
         result.check_returncode()
     values = {}
-    for kind, ns in re.findall(r"DR23_FENCE_TIMING (immediate|blocked|relay) (\d+)", result.stdout):
+    for kind, ns in re.findall(r"DR23_FENCE_TIMING (immediate|blocked|relay|signal_only|met_wait_only) (\d+)", result.stdout):
         values.setdefault(kind, []).append(int(ns))
-    assert set(values) == {"immediate", "blocked", "relay"} and all(len(v) == 4 for v in values.values()), result.stdout
+    assert set(values) == {"immediate", "blocked", "relay", "signal_only", "met_wait_only"} and all(len(v) == 4 for v in values.values()), result.stdout
     return {k: statistics.median(v) for k, v in values.items()}
 
 measure("baseline")
 measure("candidate")
-deltas = {k: [] for k in ("immediate", "blocked", "relay")}
+deltas = {k: [] for k in ("immediate", "blocked", "relay", "signal_only", "met_wait_only")}
 for pair in range(16):
     arms = ["baseline", "candidate"] if pair % 2 == 0 else ["candidate", "baseline"]
     results = {arm: measure(arm) for arm in arms}

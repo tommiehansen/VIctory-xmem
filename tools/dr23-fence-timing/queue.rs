@@ -19,7 +19,7 @@ mod dr23_fence_timing {
         let target=create();
         let release=|object:This|slot::<extern "system" fn(This)->u32>(object,0x10)(object);
         let mut value=0;
-        for kind in ["immediate","blocked"] {
+        for kind in ["immediate","blocked","signal_only","met_wait_only"] {
             for round in 0..5 {
                 drain();
                 let began=Instant::now();
@@ -35,9 +35,13 @@ mod dr23_fence_timing {
                         drain();
                     } else {
                         for _ in 0..64 {
-                            value+=1;
-                            signal(queue,target,value);
-                            wait(queue,target,value);
+                            if kind!="met_wait_only" {
+                                value+=1;
+                                signal(queue,target,value);
+                            }
+                            if kind!="signal_only" {
+                                wait(queue,target,value);
+                            }
                         }
                         drain();
                     }

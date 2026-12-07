@@ -3378,13 +3378,15 @@ fn late_signal_impl<F>(
     if line.line.is_empty() && !line.settling {
         return Err(fence);
     }
+    // The relay can sleep on its condvar only while the line is empty.
+    // A pending flight wakes on its GPU fence, not on another signal.
+    let wake_relay = line.line.is_empty();
+    let wake_helper = line.poke;
     line.line.push(Late::Signal(own(fence), value));
     LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
     drop(line);
-    // A signal alone (behind a settle under way) has no flight to wake
-    // the helper thread for it.
-    LINE_MOVED.notify_one();
-    RELAY_MOVED.notify_one();
+    if wake_helper { LINE_MOVED.notify_one(); }
+    if wake_relay { RELAY_MOVED.notify_one(); }
     Ok(())
 }
 
