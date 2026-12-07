@@ -4165,11 +4165,19 @@ fn tap_take(
 /// knows as `made`: that one updatable on the host, with the same flags
 /// (but compaction) and layout. One built again compact since
 /// ([`HwRtManager::demote`]) is not.
-fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
-    made.base_flags & FLAG_ALLOW_UPDATE != 0
-        && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
+// The production caller obtains refit_flags from blas_base_flags(flags, true).
+// Equality with those flags also proves that the source allows updates.
+#[inline]
+fn refits_updatable(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
+    debug_assert_ne!(refit_flags & FLAG_ALLOW_UPDATE, 0);
+    (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
         && made.layout.as_slice().len() == geometries.len()
         && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_key(geometry))
+}
+
+#[cfg(test)]
+fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
+    refit_flags & FLAG_ALLOW_UPDATE != 0 && refits_updatable(made, refit_flags, geometries)
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -7137,7 +7145,7 @@ impl HwRtManager {
                     });
                     let source = e.filter(|_| refit_on).and_then(|e| {
                         let made = e.made.as_ref()?;
-                        refits(made, refit_flags, &req.geometries).then(|| {
+                        refits_updatable(made, refit_flags, &req.geometries).then(|| {
                             // In-place updates already retain the source's layout.
                             // Only a new destination needs its own copy.
                             let copy = (req.dest_va != req.source_va).then(|| made.clone());
@@ -11344,6 +11352,20 @@ mod tests {
     /// One planned in place while the swap happened finds another structure
     /// there and is not a refit of the old one either.
     #[test]
+    fn production_update_flags_imply_source_updatable() {
+        for base_flags in 0..256 {
+            let made=TapMade::for_build(base_flags,&[]);
+            for flags in 0..256 {
+                let refit_flags=blas_base_flags(flags,true);
+                assert_ne!(refit_flags & FLAG_ALLOW_UPDATE,0);
+                let old=base_flags & FLAG_ALLOW_UPDATE != 0
+                    && (refit_flags & !FLAG_ALLOW_COMPACT)==(base_flags & !FLAG_ALLOW_COMPACT);
+                assert_eq!(old,refits_updatable(&made,refit_flags,&[]));
+            }
+        }
+    }
+
+    #[test]
     fn compact_title_key_matches_legacy_and_paired() {
         use std::{hint::black_box,time::Instant};
         assert!(std::mem::size_of::<TitleKey>() < std::mem::size_of::<OwnedGeometry>());
@@ -11379,17 +11401,18 @@ mod tests {
                     other[i]=if title_geometry(&input[i])==OwnedGeometry::Null {base.clone()} else {OwnedGeometry::Null};
                 }
                 if scenario=="length" {other.pop();}
-                let flags=if scenario=="flags" {0} else {FLAG_ALLOW_UPDATE};
-                let old=LegacyMade {base_flags:FLAG_ALLOW_UPDATE,layout:input.iter().map(title_geometry).collect()};
-                let new=TapMade::for_build(FLAG_ALLOW_UPDATE,&input);
-                assert_eq!(legacy_refits(&old,flags,&other),refits(&new,flags,&other));
+                let flags=blas_base_flags(FLAG_ALLOW_UPDATE,true);
+                let base_flags=if scenario=="flags" {blas_base_flags(0,false)} else {flags};
+                let old=LegacyMade {base_flags,layout:input.iter().map(title_geometry).collect()};
+                let new=TapMade::for_build(base_flags,&input);
+                assert_eq!(legacy_refits(&old,flags,&other),refits_updatable(&new,flags,&other));
                 for block in 0..16 {
                     for compact in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
                         let start=Instant::now();
                         for _ in 0..16384 {
                             let g=black_box(&other);
                             let flags=black_box(flags);
-                            if compact {black_box(refits(black_box(&new),flags,g));}
+                            if compact {black_box(refits_updatable(black_box(&new),flags,g));}
                             else {black_box(legacy_refits(black_box(&old),flags,g));}
                         }
                         println!("compact_title_match,{scenario}-{n},{block},{compact},{}",start.elapsed().as_nanos());
