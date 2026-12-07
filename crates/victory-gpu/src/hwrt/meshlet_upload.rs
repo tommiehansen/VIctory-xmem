@@ -1,10 +1,12 @@
-//! Immutable meshlet uploads share 64 KiB blocks. Slots are never recycled
+//! Immutable meshlet uploads share bounded small and medium blocks. Slots are never recycled
 //! within a live block: recorded lists and retained inputs may keep the
 //! buffer independently of the cache. Dropping the last block owner uses
 //! the original retirement path; no GPU address can alias a newer slot.
 use super::*;
 
 const BLOCK: u64 = 64 << 10;
+const MEDIUM_BLOCK: u64 = 512 << 10;
+const MEDIUM_MAX: u64 = 128 << 10;
 static MADE: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +91,8 @@ impl Drop for Writer {
 pub(super) struct MeshletUploads {
     current: Mutex<Option<Writer>>,
     seen_small: std::sync::atomic::AtomicBool,
+    medium: Mutex<Option<Writer>>,
+    seen_medium: std::sync::atomic::AtomicBool,
 }
 
 // Each upload owns exactly one resource lifetime token. Packed slots
@@ -149,7 +153,10 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
 
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
     let width = (bytes.len() as u64).max(256).next_multiple_of(256);
-    if width >= BLOCK { return dedicated(device, bytes, width); }
+    if width >= BLOCK {
+        if width > MEDIUM_MAX { return dedicated(device, bytes, width); }
+        return upload_medium(device, bytes, width, uploads);
+    }
     // The first small allocation stays on the dedicated path, without
     // acquiring the shared cursor lock. The bit only chooses admission;
     // no resource contents or lifetime are published through it.
@@ -169,6 +176,33 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &MeshletUploa
             let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
             *current = Some(writer);
             Ok(MeshletUpload::packed(block,gpu_va))
+        }
+        Err(_) => {
+            drop(current);
+            dedicated(device, bytes, width)
+        }
+    }
+}
+
+// a separate cursor prevents small slots from fragmenting medium blocks.
+// one additional partial medium block (512 KiB) may be cursor-owned.
+#[cold]
+#[inline(never)]
+fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &MeshletUploads) -> windows::core::Result<MeshletUpload> {
+    if !uploads.seen_medium.load(Ordering::Relaxed)
+        && !uploads.seen_medium.swap(true, Ordering::Relaxed) {
+        return dedicated(device, bytes, width);
+    }
+    let mut current = uploads.medium.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((block, gpu_va)) = current.as_mut().and_then(|w| w.append(bytes, width)) {
+        return Ok(MeshletUpload::packed(block, gpu_va));
+    }
+    *current = None;
+    match Writer::new(device, MEDIUM_BLOCK) {
+        Ok(mut writer) => {
+            let (block, gpu_va) = writer.append(bytes, width).expect("fresh medium block fits");
+            *current = Some(writer);
+            Ok(MeshletUpload::packed(block, gpu_va))
         }
         Err(_) => {
             drop(current);
@@ -253,6 +287,11 @@ mod tests {
         let uploads = MeshletUploads::default();
         let large = upload(&h.device, &vec![0u8; BLOCK as usize], &uploads).unwrap();
         assert!(large.block.is_none());
+        let medium_a = upload(&h.device, &vec![1u8; BLOCK as usize], &uploads).unwrap();
+        let medium_b = upload(&h.device, &vec![2u8; BLOCK as usize], &uploads).unwrap();
+        assert!(Arc::ptr_eq(medium_a.block.as_ref().unwrap(), medium_b.block.as_ref().unwrap()));
+        assert_eq!(medium_a.cache_charge().1, MEDIUM_BLOCK);
+        assert_eq!(medium_b.gpu_va()-medium_a.gpu_va(), BLOCK);
         let first = upload(&h.device, &[1; 768], &uploads).unwrap();
         assert!(first.block.is_none());
         assert!(first.buffer.is_some());
