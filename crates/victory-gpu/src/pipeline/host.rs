@@ -1726,6 +1726,39 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!((base,candidate),(expected_base,expected_candidate));
                 println!("DR24_TWIN_COPIES format={format} flags={flags} twin={twin_expected} split={split} baseline={base} candidate={candidate} exact");
                 let measure=|legacy| (0..8).map(|_|run(legacy,split,"ordinary").0).sum::<u128>();
+                // Independent baseline/baseline controls are reported, never
+                // subtracted from the original strict candidate gate.
+                if (format==40 && flags==0 && split) || (format==40 && !twin_expected && !split) {
+                    for block in 0..4 {
+                        let mut aa=Vec::new();
+                        for pair in 0..8 {
+                            let a=measure(true);
+                            let b=measure(true);
+                            aa.push((b as f64/a as f64-1.0)*100.0);
+                            println!("DR26_TWIN_AA format={format} flags={flags} twin={twin_expected} split={split} block={block} pair={pair} a_ns={a} b_ns={b}");
+                        }
+                        aa.sort_by(f64::total_cmp);
+                        println!("DR26_TWIN_AA_GATE block={block} pct={:+.6}",(aa[3]+aa[4])/2.0);
+                    }
+                    // Measure only actual target preparation in a separate
+                    // run, outside the complete-path gates. Still submit.
+                    for legacy in [true,false] {
+                        crate::draw::DR24_TWIN_LEGACY.set(legacy);
+                        let mut elapsed=0u128;
+                        for _ in 0..64 {
+                            let list=host.new_list().unwrap();
+                            let mut state=crate::draw::State::default();
+                            state.set_targets(&list,&[],handle);
+                            let began=std::time::Instant::now();
+                            state.settle_draw_targets(&list);
+                            elapsed+=began.elapsed().as_nanos();
+                            list.close();
+                            host.execute(&[&list]);
+                        }
+                        println!("DR26_TWIN_SETTLE format={format} flags={flags} twin={twin_expected} legacy={legacy} total_ns={elapsed}");
+                    }
+                    initialize();
+                }
                 let mut deltas=Vec::new();
                 for pair in 0..16 {
                     let (b,c)=if pair%2==0 {(measure(true),measure(false))}

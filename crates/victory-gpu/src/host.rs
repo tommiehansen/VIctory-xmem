@@ -5410,7 +5410,6 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
@@ -5418,6 +5417,34 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
+        self.twin_use_pair(&depth, &twin, colour, write);
+        true
+    }
+
+    /// The DSV has one depth backing and its optional twin. Resolve once,
+    /// retain that exact pair, and reuse the copy for its state transition.
+    pub(crate) fn bind_depth_target(&self, resource: crate::object::This, wanted: u32, write: bool) {
+        let Some((depth, twin)) = crate::resource::depth_pair(resource) else { return; };
+        if let Some(twin) = &twin {
+            self.twin_use_pair(&depth, twin, false, write);
+        }
+        let wanted = legal_for(depth.flags(), wanted);
+        // SAFETY: move_copy stores the exact Arc in the list's states.
+        let texture = unsafe { &*std::ptr::from_ref(&depth.texture) };
+        if let Some(before) = self.move_copy(depth, wanted) {
+            unsafe { self.list.ResourceBarrier(&[transition(texture,
+                D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(wanted as i32))]); }
+        }
+    }
+
+    fn twin_use_pair(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        colour: bool,
+        write: bool,
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
@@ -5478,7 +5505,6 @@ impl HostList {
         if colour && let Some(plane) = &twin.plane {
             self.settle(plane, UNORDERED_ACCESS);
         }
-        true
     }
 
     /// The depth planes used before their pass since the last call.

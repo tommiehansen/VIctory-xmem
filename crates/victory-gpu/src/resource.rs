@@ -1635,6 +1635,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     hosted_for(this, make, None)
 }
 
+// A depth target and its twin must come from the same publication.
+#[cfg(windows)]
+pub(crate) fn depth_pair(this: This) -> Option<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> {
+    if this.is_null() { return None; }
+    hosted(this, true)
+}
+
 #[cfg(windows)]
 fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
