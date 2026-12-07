@@ -5035,6 +5035,73 @@ mod tests {
         println!("DR15_MIXED_NATIVE_LEGACY_EXACT frames=4 bytes=8192");
     }
 
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="requires WARP and an isolated process"]
+    fn dr15_scoped_piece_map_warp_exact(){
+        use crate::semantic_observer as events;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        events::hooked();
+        assert!(unsafe{events::open_pieces(1<<36,1)});
+        let mut system=vec![0x31u8;4096];
+        let address=unsafe{events::test_allocate_piece(1,&system)}.unwrap();
+        let null=std::ptr::null();
+        let mut object=null;
+        assert_eq!(create_at_address(null,address,&buffer(4096),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut object),S_OK);
+        let writer=host.new_list().unwrap();
+        let view=events::declare_piece_writer(&writer,address+256,512).unwrap();
+        let (upload,into)=host.upload_buffer(512).unwrap();
+        unsafe{into.write_bytes(0xb7,512);}
+        writer.keep(&upload);
+        unsafe{writer.list.CopyBufferRegion(view.binding.buffer(),view.offset,&upload,0,512);}
+        let mut mapped=std::ptr::null_mut();
+        let read=[0usize,4096];
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
+        assert!(mapped.is_null(),"unsubmitted writer cannot expose stale CPU bytes");
+        writer.close();host.execute(&[&writer]);
+        assert_eq!(map(object,1,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
+        let invalid=[0usize,4097];
+        assert_eq!(map(object,0,invalid.as_ptr().cast(),&mut mapped),E_INVALIDARG);
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(mapped,system.as_mut_ptr());
+        let mut expected=vec![0x31u8;4096];
+        expected[256..768].fill(0xb7);
+        assert_eq!(system,expected);
+        let empty=[0usize,0];
+        let mut nested=std::ptr::null_mut();
+        unsafe{mapped.add(128).write_bytes(0x67,64);}
+        assert_eq!(map(object,0,empty.as_ptr().cast(),&mut nested),S_OK);
+        assert_eq!(nested,mapped);
+        assert_eq!(&system[128..192],&[0x67;64]);
+        let first=[128usize,192];
+        unmap(object,0,first.as_ptr().cast());
+        expected[128..192].fill(0x67);
+        unsafe{mapped.add(640).write_bytes(0x92,64);}
+        let second=[640usize,704];
+        unmap(object,0,second.as_ptr().cast());
+        expected[640..704].fill(0x92);
+        let current=events::piece_view(address,4096).unwrap();
+        assert!(current.binding.same_placement(&view.binding));
+        let back=host.read_back_buffer(4096).unwrap();
+        let list=host.new_list().unwrap();
+        current.binding.retain(&list);list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+        list.close();host.execute(&[&list]);
+        unsafe{
+            let mut p=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut p)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4096),expected.as_slice());
+            back.Unmap(0,None);
+        }
+        let prior=current.version;
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        unmap(object,0,empty.as_ptr().cast());
+        assert_eq!(events::piece_view(address,4096).unwrap().version,prior);
+        assert_eq!(resource_release(object),0);
+        println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "requires WARP"]
