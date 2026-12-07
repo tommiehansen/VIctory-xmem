@@ -1926,6 +1926,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 }
                 let ordinary = crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
                 let selected = crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
+                for p in [ordinary,selected] {
+                    assert_eq!(p.has_light_probe,p.stages.iter().any(|s|s.shader.probe.is_some()));
+                }
                 assert_eq!(std::ptr::eq(ordinary,selected),bits==15);
                 assert_eq!(selected.stages[1].translated().host.user_data.iter().any(|u|
                     u.root==victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK)),bits!=15);
