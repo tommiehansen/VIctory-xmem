@@ -1013,7 +1013,15 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 52] = [
+pub(super) const fn native_table(newer:bool)->[*const ();160] {
+    let mut f=table(newer);
+    f[28]=guest_begin as *const ();
+    f[29]=guest_end as *const ();
+    f[30]=guest_resolve as *const ();
+    f
+}
+
+const MINE: [(usize, *const ()); 50] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1030,9 +1038,7 @@ const MINE: [(usize, *const ()); 52] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
-    (28, guest_begin as *const ()),
-    (29, guest_end as *const ()),
-    (30, guest_resolve as *const ()),
+    (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
     (36, graphics_table as *const ()),
@@ -1076,7 +1082,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
@@ -1090,6 +1096,24 @@ mod tests {
                 "slot {slot} is written down and not there"
             );
         }
+    }
+
+    #[test]
+    fn dr47_guest_binary_legacy_table_exact() {
+        for newer in [false,true] {
+            let legacy=table(newer);
+            let native=native_table(newer);
+            for slot in 0..160 {
+                if !matches!(slot,28|29|30) {assert_eq!(legacy[slot],native[slot]);}
+            }
+            assert_eq!(legacy[28],super::super::query_mark as *const ());
+            assert_eq!(legacy[29],super::super::query_mark as *const ());
+            assert_eq!(legacy[30],resolve_queries as *const ());
+            assert_eq!(native[28],guest_begin as *const ());
+            assert_eq!(native[29],guest_end as *const ());
+            assert_eq!(native[30],guest_resolve as *const ());
+        }
+        println!("DR47_LEGACY_TABLE exact original query dispatch");
     }
 
     /// Arguments come out of a stream as they went in.
