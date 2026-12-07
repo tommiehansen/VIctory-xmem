@@ -973,6 +973,43 @@ fn record_alias_batch(list:&crate::host::HostList,barriers:&[Barrier]) {
     });
 }
 
+// A bounded UAV-only batch needs neither transition nor alias decoding.
+#[cfg(windows)]
+#[inline(never)]
+fn record_uav_batch(list: &crate::host::HostList, barriers: &[Barrier]) {
+    debug_assert!(barriers.len() <= 32);
+    let mut translated = [std::mem::MaybeUninit::<Barrier>::uninit(); 33];
+    let mut owners = BarrierOwners::default();
+    let mut len = 0;
+    let mut buffer_fallback = false;
+    for b in barriers {
+        let first = if b.first.is_null() {
+            b.first
+        } else if let Some((raw, owner)) = owners.resolve(b.first, true) {
+            if let Some(owner) = owner { owners.push(owner); }
+            raw
+        } else {
+            if !buffer_fallback && crate::resource::buffer_bytes(b.first).is_some() {
+                buffer_fallback = true;
+            }
+            continue;
+        };
+        translated[len].write(Barrier { first, ..*b });
+        len += 1;
+    }
+    owners.finish(list);
+    if buffer_fallback {
+        translated[len].write(UAV_BARRIER);
+        len += 1;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+    }
+    // SAFETY: exactly len contiguous entries were initialized.
+    record_host_barriers(list, unsafe {
+        std::slice::from_raw_parts(translated.as_ptr().cast::<Barrier>(), len)
+    });
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1005,6 +1042,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             && barriers.iter().all(|b|b.kind==1)
         {
             record_alias_batch(list,barriers);
+        } else if !legacy && barriers.len() <= 32 && barriers[0].kind == 2
+            && barriers.iter().all(|b| b.kind == 2)
+        {
+            record_uav_batch(list, barriers);
         } else {
             record_translated_barriers(list,barriers,legacy);
         }
@@ -2926,6 +2967,40 @@ mod dr20_barrier_lifetime {
         drop(recordings);
         assert!(weak.iter().all(|w|w.upgrade().is_none()));
         println!("DR54_ALIAS_BATCH_BOUNDS exact");
+    }
+
+    #[test]
+    fn dr59_uav_batch_bounds_and_lifetime() {
+        let host = crate::host::host().expect("WARP host");
+        let target = crate::resource::dr20_test_uav_texture();
+        let copy = crate::resource::host_copy(target).unwrap();
+        let weak = std::sync::Arc::downgrade(&copy);
+        let mut recordings = Vec::new();
+        for count in [1, 32, 33] {
+            let mut list = boxed(0, std::ptr::null(), false);
+            let this: This = std::ptr::from_mut(&mut *list).cast();
+            let barriers: Vec<_> = (0..count).map(|i| {
+                if i % 2 == 0 { Barrier { kind: 2, flags: 0, first: target, second: 0, last: 0 } }
+                else { UAV_BARRIER }
+            }).collect();
+            assert_eq!(barrier(this, count as u32, barriers.as_ptr()), 0);
+            close(this);
+            recordings.push(list);
+        }
+        drop(copy);
+        assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(target, 0x10)(target), 0);
+        let unrelated = host.new_list().unwrap();
+        unrelated.close();
+        for _ in 0..132 { host.execute(&[&unrelated]); }
+        assert!(weak.upgrade().is_some());
+        for list in &mut recordings {
+            let this: This = std::ptr::from_mut(&mut **list).cast();
+            host.execute(&[host_list(this).unwrap()]);
+        }
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        drop(recordings);
+        assert!(weak.upgrade().is_none());
+        println!("DR59_UAV_BATCH_BOUNDS exact");
     }
 
     #[test]
