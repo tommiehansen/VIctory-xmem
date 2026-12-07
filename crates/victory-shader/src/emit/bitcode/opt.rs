@@ -2236,6 +2236,48 @@ mod tests {
     }
 
     #[test]
+    fn marked_gather_dimensions_reuse_is_local_and_exact() {
+        for (marked, enabled, different_mip, different_handle, write, cross_block, same) in [
+            (true, true, false, false, false, false, true),
+            (false, true, false, false, false, false, false),
+            (true, false, false, false, false, false, false),
+            (true, true, true, false, false, false, false),
+            (true, true, false, true, false, false, false),
+            (true, true, false, false, true, false, false),
+            (true, true, false, false, false, true, false),
+        ] {
+            let Kit { mut m, b, writes, .. } = kit();
+            let i32t = m.int(32);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let dims = m.function("dx.op.getDimensions", ty, Some(Attr::ReadOnly), false);
+            let (op, handle, mip) = (m.i32(72), m.i32(1), m.i32(2));
+            let other = m.i32(3);
+            let first = m.call(b, dims, vec![op, handle, mip]);
+            if marked {
+                m.mark_gather_dimensions(first);
+            }
+            if write {
+                m.call(b, writes, vec![first, mip]);
+            }
+            let end = if cross_block {
+                let end = m.new_block();
+                m.terminate(b, Term::Br(end));
+                end
+            } else { b };
+            let second = m.call(end, dims, vec![op,
+                if different_handle { other } else { handle },
+                if different_mip { other } else { mip }]);
+            if marked {
+                m.mark_gather_dimensions(second);
+            }
+            m.call(end, writes, vec![first, second]);
+            m.terminate(end, Term::Ret);
+            m.optimise(REUSE | LOADS | if enabled { GATHER_DIMS } else { 0 });
+            assert_eq!(stores(&m, end).last().unwrap(), &vec![first, if same { first } else { second }]);
+        }
+    }
+
+    #[test]
     fn a_read_marked_pure_is_reused_past_a_store_on_a_branch() {
         // The page directory's entry (`lower.rs` `memory`): the note of a
         // page without a copy is a store on a branch between one lookup and
