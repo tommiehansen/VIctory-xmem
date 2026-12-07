@@ -4278,7 +4278,15 @@ impl Host {
                             if completed<prior {lane.queue.Wait(&self.fence,prior)?;}
                             lane.queue.ExecuteCommandLists(&[Some(sync.1.cast()?)]);
                             lane.queue.Signal(&lane.fence,required)?;
-                            self.queue.Wait(&lane.fence,required)?;
+                            // larp-amd behind_copies (GPL-3.0-or-later):
+                            // the consumer needs an edge only if the copy
+                            // has not already completed. Preserve the fence
+                            // lifetime and reject a removed device.
+                            let copy_completed=lane.fence.GetCompletedValue();
+                            if copy_completed==u64::MAX{fail(format_args!("device removed after semantic copy"));}
+                            if copy_completed<required {
+                                self.queue.Wait(&lane.fence,required)?;
+                            }
                             Ok(())
                         })()};
                         if let Err(e)=sent{fail(format_args!("semantic copy queue submission failed: {e}"));}

@@ -913,6 +913,8 @@ pub fn freed(at: usize, len: usize) {
 // The graphics detours use the same registry. Diagnostic installation is
 // independent of enabling a replica; no legacy synchronization is bypassed.
 static GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows,feature="diagnostics"))]
+static GRAPHICS_AUDIT_ACTIVE:AtomicBool=AtomicBool::new(false);
 #[cfg(windows)]
 static GRAPHICS_PRODUCTION:AtomicBool=AtomicBool::new(false);
 
@@ -921,7 +923,11 @@ pub fn graphics_requested() -> bool {
         && std::env::var("VICTORY_SEMANTIC_MEMORY_DIAGNOSTICS").as_deref()==Ok("1")
 }
 pub fn graphics_hooked() {
-    if graphics_requested() {with_registry(|r|r.graphics.enable_audit());}
+    if graphics_requested() {
+        with_registry(|r|r.graphics.enable_audit());
+        #[cfg(all(windows,feature="diagnostics"))]
+        GRAPHICS_AUDIT_ACTIVE.store(true,Ordering::Release);
+    }
     GRAPHICS_ACTIVE.store(true,Ordering::Release);
 }
 pub fn graphics_on() -> bool { GRAPHICS_ACTIVE.load(Ordering::Acquire) }
@@ -975,8 +981,15 @@ pub(crate) fn with_submission_boundary<T>(boundary:Boundary,f:impl FnOnce()->T)-
 }
 #[cfg(all(windows,feature="diagnostics"))]
 pub(crate) fn audit_submission_boundary() {
-    if !graphics_on() {return;}
-    if let Some(b)=SUBMISSION_BOUNDARY.with(Cell::get) {with_registry(|r|r.graphics.note_boundary(b));}
+    if !GRAPHICS_AUDIT_ACTIVE.load(Ordering::Acquire) {return;}
+    if let Some(b)=SUBMISSION_BOUNDARY.with(Cell::get) {
+        // Only audit counters change; no capture, revision, or ownership
+        // changes here. Do not invalidate the already drained cut or
+        // republish the registry's unchanged epochs.
+        let mut r=REGISTRY.get().expect("activated audit registry")
+            .lock().unwrap_or_else(|e|e.into_inner());
+        r.graphics.note_boundary(b);
+    }
 }
 
 #[cfg(windows)]
@@ -1128,7 +1141,7 @@ pub(crate) fn check_graphics(span:Span) -> bool {
 
 #[cfg(all(windows,feature="diagnostics"))]
 pub(crate) fn graphics_audit_read(at:usize,len:usize) {
-    if !graphics_on() {return;}
+    if !GRAPHICS_AUDIT_ACTIVE.load(Ordering::Acquire) {return;}
     if let Some(span)=Span::new(at,len) {with_registry(|r|r.graphics.audit_read(span,read_exact));}
 }
 
