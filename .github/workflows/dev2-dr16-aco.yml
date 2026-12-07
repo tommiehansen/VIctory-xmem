@@ -97,7 +97,7 @@ jobs:
           p = Path("tools/dr16-aco-inputs.py")
           s = p.read_text()
           a, b = s.index("pins = {"), s.index("\nclass ArtifactRedirect")
-          s = s[:a] + 'pins = {"allocation": (47726936501, "dc5049bd15953b3d6667f65bcc1e33177b015d1d", "mesh-allocation-dxil", 7)}\n' + s[b:]
+          s = s[:a] + 'pins = {"allocation": (47727366646, "1e63bf77555f45224c3b36bf593081a570dc9e18", "mesh-allocation-dxil", 7)}\n' + s[b:]
           p.write_text(s)
           p = Path("tools/dr16-aco.sh")
           s = p.read_text()
