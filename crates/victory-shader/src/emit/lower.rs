@@ -44,6 +44,8 @@ fn stays_on_guest_page(bits: u32, residue: u32, offset: i32) -> bool {
 
 thread_local! {
     static NATIVE_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static NATIVE_MINIMUM: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 pub(super) fn with_native_fixed<T>(f: impl FnOnce() -> T) -> T {
@@ -12231,6 +12233,46 @@ impl<'a> Lower<'a> {
         Some((root.slot, word))
     }
 
+    // A null SRV is equivalent only if every use of its descriptor needs
+    // the same whole wide read. Initially require one consumer and one
+    // descriptor producer at this table location.
+    fn native_fixed_minimum(&self, load: Site) -> Option<u32> {
+        #[cfg(test)]
+        if !NATIVE_MINIMUM.get() { return None; }
+        if self.x.native.stage != HwStage::Cs { return None; }
+        let (slot, word) = self.native_fixed_descriptor(load)?;
+        let a = self.scalar.get(&load)?;
+        let root = self.x.native.layout.get(a.param)?;
+        let used = self.x.native.used.iter().find(|u| u.root == RootType::Table
+            && u.user_data == root.user_data && u.table_offset_dwords == word)?;
+        if used.kind != ResourceType::Srv || used.stride != 1 { return None; }
+        if self.scalar.iter().any(|(&other, addr)| other != load
+            && self.x.native.layout.get(addr.param).is_some_and(|r|
+                r.root == RootType::Table && r.slot == slot)
+            && (addr.dynamic.is_some() || addr.dynamic2.is_some() || addr.offset / 4 == word))
+        { return None; }
+        let mut consumers = self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, .. } if *l == load)));
+        let d = consumers.next()?;
+        if consumers.next().is_some() || d.role != Role::Resource
+            || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
+        { return None; }
+        let inst = &self.x.p.blocks[d.site.0].insts[d.site.1];
+        let bytes = match inst.name() {
+            "buffer_load_dwordx2" => 8,
+            "buffer_load_dwordx3" => 12,
+            "buffer_load_dwordx4" => 16,
+            _ => return None,
+        };
+        let Fields::Buffer { idxen: false, offen: false, format: None,
+            lds: false, tfe: false, offset,
+            soffset: Operand::Const(128) | Operand::Scalar { code: NULL, .. }, ..
+        } = &inst.fields else { return None; };
+        let end = u32::from(*offset).checked_add(bytes)?;
+        super::native_minimum_kind(end)?;
+        Some(end)
+    }
+
     // First texture family: a fixed eight-dword SRV, read only by image
     // loads, with no numerical descriptor uses or waterfall selection.
     fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
@@ -12283,7 +12325,9 @@ impl<'a> Lower<'a> {
                 {
                     let key = (self.cur, *load, *first, sampler, props);
                     if let Some(&h) = self.handles.get(&key) { return Ok(h); }
-                    let index = self.host_word(RootType::Other(super::USER_NATIVE_RAW_SRV), slot, word);
+                    let kind = self.native_fixed_minimum(*load).and_then(super::native_minimum_kind)
+                        .unwrap_or(super::USER_NATIVE_RAW_SRV);
+                    let index = self.host_word(RootType::Other(kind), slot, word);
                     let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
                     self.handles.insert(key, h);
                     return Ok(h);
@@ -18426,7 +18470,15 @@ impl<'a> Lower<'a> {
                         && matches!(src, Source::Loaded { load, first: 0 }
                             if self.native_fixed_descriptor(*load).is_some())
                     {
-                        self.native_wide_at(h, off, 4 * count)
+                        let Source::Loaded { load, .. } = src else { unreachable!() };
+                        if let Some(end) = self.native_fixed_minimum(*load) {
+                            if self.s.m.int_value(off).and_then(|v| u32::try_from(v).ok())
+                                .and_then(|at| at.checked_add(4 * count)) != Some(end)
+                            { return Err("native minimum access changed"); }
+                            off
+                        } else {
+                            self.native_wide_at(h, off, 4 * count)
+                        }
                     } else { self.at(h, off, 4 * count) };
                     self.s.op(
                         c,
