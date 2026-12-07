@@ -792,7 +792,7 @@ impl Graphics {
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
         // Only a fully materialized, dense, single-run capture is shared.
         // Sparse deltas retain their compact staged/CPU payload path.
-        let share=!sparse && runs.len()==1 && total>=bytes.len()/2
+        let share=ticket.last.is_some() && !sparse && runs.len()==1 && total>=bytes.len()/2
             && bytes.capacity()<=DEDUP_MAX;
         let retained=if share{bytes.capacity()}else{total};
         if self.pending_bytes.checked_add(retained).is_none_or(|v|v>MAX_PENDING) ||
@@ -1264,6 +1264,9 @@ mod tests {
         let span=s(100,n);
         let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
         let proof=g.begin(span,false,false,|_,b|{b.fill(0);true}).unwrap();
+        g.take(&proof).unwrap();
+        let warm=g.dedup_ticket(span).unwrap().capture(|_,b|{b.fill(3);true}).unwrap();
+        assert!(g.publish_dedup(warm));
         g.take(&proof).unwrap();
         let mut live=vec![7u8;n];
         // An oversized recycled scratch buffer is charged in full.
