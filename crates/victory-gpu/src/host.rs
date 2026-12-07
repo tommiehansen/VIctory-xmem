@@ -4867,12 +4867,14 @@ impl Host {
         // per copy, the span of its refreshed ranges. An exclusively native
         // semantic consumer with no legacy CPU preparation needs neither a
         // global write-watch asking nor an empty refresh-front pass.
+        let mut recorded_semantic=false;
         let skip_empty_prep={
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
             let mut native=false;
             let mut legacy=false;
             for list in runs {
                 let d=list.deferred();
+                recorded_semantic |= d.semantic_uses;
                 native |= d.semantic_uses || d.piece_leases.is_some() || d.piece_directory_reader.is_some();
                 legacy |= !d.copies.is_empty() || !d.placed_views.is_empty()
                     || !d.placed_view_copies.is_empty();
@@ -4987,7 +4989,11 @@ impl Host {
         // Only a consumer of the semantic resource advances its original
         // title boundary. In particular, unrelated synchronous host work
         // must not drain later events ahead of a queued title submission.
-        let semantic=semantic_feed::admitted() && runs.iter().any(|list|list.deferred().semantic_uses);
+        // A closed recording's positive semantic marker is sticky until
+        // reset. Reuse it for the native-only path; unmarked or deferred
+        // paths still check after preparation, which may discover a view.
+        let semantic=semantic_feed::admitted() && ((skip_empty_prep && recorded_semantic)
+            || runs.iter().any(|list|list.deferred().semantic_uses));
         // A single native-only body with no part boundary can consume its
         // copy prelude in the same queue call; no extra fence or list lifetime.
         let allow_inline = skip_empty_prep && lists.len()==1 && parts.is_empty();
