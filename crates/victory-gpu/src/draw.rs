@@ -6649,7 +6649,7 @@ fn builder_burst(nanos: u64) {
 #[cfg(test)]
 #[test]
 fn dr19_checkerboard_production_table_selection() {
-    use crate::ambient::{DEPTH, LIGHT, LIGHT_CB, Role, Views};
+    use crate::ambient::{DEPTH, LIGHT, LIGHT_CB, Role};
     use victory_shader::emit::HostShader;
     use victory_shader::HwStage;
     let host = crate::host::host().expect("WARP host");
@@ -6698,8 +6698,8 @@ fn dr19_checkerboard_production_table_selection() {
     let mut state = State::default();
     state.set_table(true,1,image_base);
     state.set_table(true,0,depth_base);
-    let (of,image) = state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).expect("checkerboard UAV");
-    let (seen,z) = state.checkerboard_view(&t,ResourceType::Srv,DEPTH).expect("checkerboard depth");
+    let (_,image) = state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).expect("checkerboard UAV");
+    let (_,z) = state.checkerboard_view(&t,ResourceType::Srv,DEPTH).expect("checkerboard depth");
     assert_eq!(image.ptr,canon.host.gpu_handle(target_slot).ptr);
     assert_eq!(z.ptr,canon.host.gpu_handle(depth_slot).ptr);
     assert_eq!(state.table_view(&t,ResourceType::Uav,LIGHT).unwrap().1.ptr,
@@ -6732,8 +6732,15 @@ fn dr19_checkerboard_production_table_selection() {
             },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
     }
     let readback=readback.unwrap();
-    let list=host.new_list().unwrap();
+    let p=crate::pipeline::dr19_test_ambient_pipeline(
+        make(vec![used(ResourceType::Uav,LIGHT),used(ResourceType::Uav,LIGHT_CB),used(ResourceType::Srv,DEPTH)]),
+        "CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped");
+    assert_eq!(p.stages[0].shader.ambient,Some(Role::ResolveCheckerboard));
     let images=[live(old),live(target)];
+    for rt in [false,true] {
+    crate::pipeline::DR19_TEST_BUILDER_RUNS.set(Some(rt));
+    assert_eq!(crate::ambient::on(),!rt,"RT enabled without band must preserve title light");
+    let list=host.new_list().unwrap();
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(canon.host.heap.clone())]);
         for (i,(r,slot)) in images.iter().zip([old_slot,target_slot]).enumerate() {
@@ -6746,9 +6753,16 @@ fn dr19_checkerboard_production_table_selection() {
         list.list.ResourceBarrier(&[crate::host::transition(live(depth),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
     }
-    assert!(crate::ambient::after(&list,Role::ResolveCheckerboard,&Views{
-        image,depth:z,size:[of.Width as u32,of.Height],slices:1,depth_size:[seen.Width as u32,seen.Height]
-    }));
+    unsafe {
+        list.list.SetComputeRootSignature(&p.root);
+        list.list.SetPipelineState(&p.pso);
+        list.list.Dispatch(1,1,1);
+    }
+    state.host_pipeline=p.pso.as_raw() as usize;
+    state.host_roots[1]=p.root.as_raw() as usize;
+    state.after_dispatch(&list,&p);
+    assert_eq!(state.host_pipeline==0,!rt);
+    assert_eq!(state.host_roots[1]==0,!rt);
     unsafe {
         for (i,r) in images.iter().enumerate() {
             list.list.ResourceBarrier(&[crate::host::transition(r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -6780,7 +6794,14 @@ fn dr19_checkerboard_production_table_selection() {
         data
     };
     assert_eq!(results[0],[0xdead0000;16]);
-    assert!(results[1].iter().all(|&x|x!=0xdead0001));
+    if rt {
+        assert_eq!(results[1],[0xdead0001;16]);
+    } else {
+        assert!(results[1].iter().all(|&x|x!=0xdead0001));
+    }
+    println!("DR19_CHECKERBOARD_DISPATCH_EXACT rt={rt}");
+    }
+    crate::pipeline::DR19_TEST_BUILDER_RUNS.set(None);
     // Missing slot, wrong kind, wrong format must never redirect to LIGHT.
     crate::descriptor::create_srv(null,target,std::ptr::null(),target_at);
     assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
