@@ -1930,6 +1930,130 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         });
     }
 
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_msaa() {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let ps=compile(&dxc,dir.path(),
+            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }","ps_6_6");
+        let stage=|stage, hw_stage, dxil| Arc::new(Shader {
+            stage,hash:format!("dr19-msaa-{stage}"),material_fields:None,
+            container:format!("dr19-msaa-{stage}").into_bytes(),ambient:None,probe:None,bake:false,
+            translated:std::sync::OnceLock::from(Some(Translated {
+                host:victory_shader::emit::HostShader {
+                    stage:hw_stage,dxil,user_data:Vec::new(),samplers:Vec::new(),
+                    static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                    root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false,
+            })),
+        });
+        let shaders=[stage("vertex",victory_shader::HwStage::Vs,vs),
+            stage("pixel",victory_shader::HwStage::Ps,ps)];
+        let mut g=GraphicsState::default();
+        g.depth.DepthEnable=false.into();
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        g.rasterizer.MultisampleEnable=true.into();
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R32_FLOAT;
+        g.samples=DXGI_SAMPLE_DESC{Count:4,Quality:0};
+        g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        // Test the combination of title static and dynamic coverage masks.
+        g.sample_mask=0xd;
+        let static_mask=g.sample_mask;
+        let p=HostPipeline::new(&shaders,Some(&g)).expect("actual 4x MSAA PSO");
+        let make_texture=|samples,flags,state| {
+            let mut r:Option<ID3D12Resource>=None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                    D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                        MipLevels:1,Format:DXGI_FORMAT_R32_FLOAT,SampleDesc:samples,Flags:flags,
+                        ..Default::default()
+                    },state,None,&mut r).unwrap();
+            }
+            r.unwrap()
+        };
+        let color=make_texture(g.samples,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let one=DXGI_SAMPLE_DESC{Count:1,Quality:0};
+        let resolved=make_texture(one,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let mut readback:Option<ID3D12Resource>=None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+                    MipLevels:1,SampleDesc:one,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let readback=readback.unwrap();
+        crate::pipeline::dr19_with_test_graphics(p,g,|pipeline| {
+            for bits in (0u32..16).chain([15,5,0,15]) {
+                let mask=u64::from(bits)*0x0001_0001_0001_0001;
+                let rtv=host.rtv(Some(&color),None);
+                crate::list::dr19_record_mask_probe(pipeline,mask,|list,state| {
+                    let vp=D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0};
+                    let rect=windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4};
+                    state.set_topology(list,4);
+                    state.set_viewports(list,&[vp]);
+                    state.set_scissors(list,&[rect]);
+                    unsafe {
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                    }
+                },|list| {
+                    unsafe {
+                        let moved=crate::host::transition;
+                        list.list.ResourceBarrier(&[moved(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                        list.list.ResolveSubresource(&resolved,0,&color,0,DXGI_FORMAT_R32_FLOAT);
+                        list.list.ResourceBarrier(&[
+                            moved(&color,D3D12_RESOURCE_STATE_RESOLVE_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET),
+                            moved(&resolved,D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        ]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),
+                            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R32_FLOAT,
+                                    Width:4,Height:4,Depth:1,RowPitch:256}
+                            }}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&resolved),
+                            Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        list.list.ResourceBarrier(&[moved(&resolved,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
+                    }
+                    list.close();
+                    host.execute(&[list]);
+                });
+                let expected=(bits&static_mask) as f32/4.0;
+                let mut ptr=std::ptr::null_mut();
+                let actual:[u32;16]=unsafe {
+                    device.GetDeviceRemovedReason().unwrap();
+                    readback.Map(0,None,Some(&mut ptr)).unwrap();
+                    let pixels=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                    readback.Unmap(0,None);
+                    pixels
+                };
+                assert_eq!(actual,[expected.to_bits();16],"MSAA coverage bits={bits:#x}");
+                let ordinary=crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
+                let selected=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
+                assert_eq!(std::ptr::eq(ordinary,selected),bits&static_mask==static_mask);
+                let full=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
+                assert!(std::ptr::eq(ordinary,full));
+                println!("DR19_MASK_MSAA_EXACT bits={bits:#x} effective={:#x}",bits&static_mask);
+            }
+        });
+    }
+
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
