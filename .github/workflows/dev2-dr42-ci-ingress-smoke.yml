@@ -1,0 +1,14 @@
+name: Dev2 DR42 CI ingress smoke
+on:
+  push:
+    branches: ['dev2/dr42-ci-ingress-smoke-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ingress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm runner starts
+        run: echo DR42_CI_INGRESS_PASS
