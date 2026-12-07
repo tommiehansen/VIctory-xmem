@@ -2142,6 +2142,7 @@ mod tests {
                 if !enabled{g.last_sent.back_mut().unwrap().watch_cut=None;}
                 g.take(&proof).unwrap();
                 let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+                let before_asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
                 for frame in 0..24usize{
                     let value=(0x60+frame) as u8;
                     match scenario{
@@ -2166,10 +2167,18 @@ mod tests {
                     prior.copy_from_slice(live);
                 }
                 let compared=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before;
-                if !enabled{assert_eq!(compared,(24*N) as u64);}
-                else if scenario=="clean"{assert_eq!(compared,0);}
-                else if scenario=="sparse"{assert!(compared<(24*N/16) as u64);}
-                println!("DR15_WATCH_TIMING scenario={scenario} block={block} enabled={} frames=16 capture_ns={} compared={compared} exact=1",u8::from(enabled),timings[block]);
+                let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-before_asks;
+                if !enabled{
+                    assert_eq!(compared,(24*N) as u64);assert_eq!(asks,0);
+                }else if scenario=="clean"{
+                    assert_eq!(compared,0);assert_eq!(asks,24);
+                }else if scenario=="sparse"{
+                    assert!(compared<(24*N/16) as u64);assert_eq!(asks,24);
+                }else{
+                    assert_eq!(compared,(24*N) as u64);
+                    assert_eq!(asks,1,"only the first warm dense event may query the kernel");
+                }
+                println!("DR15_WATCH_TIMING scenario={scenario} block={block} enabled={} frames=16 capture_ns={} compared={compared} asks={asks} exact=1",u8::from(enabled),timings[block]);
                 drop(g);
                 assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
             }
