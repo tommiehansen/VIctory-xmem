@@ -3180,6 +3180,23 @@ fn parts_in_one_call() -> bool {
     })
 }
 
+// Joined title submissions can contain zero translated host lists (see
+// queue/behind.rs). Retain every real cut; never insert a GPU barrier or
+// coalesce two nonempty submissions merely to remove an empty one.
+fn skip_empty_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(||crate::switch::on("VICTORY_SKIP_EMPTY_PARTS"))
+}
+
+#[inline]
+fn each_submit_part(len:usize,cuts:&[usize],skip_empty:bool,mut send:impl FnMut(std::ops::Range<usize>)) {
+    let mut from=0;
+    for to in cuts.iter().copied().chain([len]) {
+        if !skip_empty || from!=to {send(from..to);}
+        from=to;
+    }
+}
+
 /// Since the last frame-rate line, of submissions sent ahead: calls to the
 /// queue; places where a joined part begins inside a submission; of those,
 /// the ones sent in the same call as the part before them, behind a barrier
@@ -3244,6 +3261,109 @@ mod part_call_tests {
         // As the calls would have been: the same lists, in the same order.
         let calls: Vec<String> = out.into_iter().filter(|l| !l.starts_with('b')).collect();
         assert_eq!(calls, lists);
+    }
+
+    #[test]
+    fn dr47_empty_parts_exact() {
+        let mut cases=0usize;
+        for len in 1..=6usize{
+            for mut mask in 0..3usize.pow((len+1) as u32){
+                let mut cuts=Vec::new();
+                for i in 0..=len{
+                    for _ in 0..mask%3{cuts.push(i);}
+                    mask/=3;
+                }
+                let mut original=Vec::new();let mut candidate=Vec::new();
+                super::each_submit_part(len,&cuts,false,|r|original.push(r));
+                super::each_submit_part(len,&cuts,true,|r|candidate.push(r));
+                assert_eq!(candidate,original.iter().filter(|r|!r.is_empty()).cloned().collect::<Vec<_>>());
+                assert_eq!(candidate.into_iter().flatten().collect::<Vec<_>>(),(0..len).collect::<Vec<_>>());
+                cases+=1;
+            }
+        }
+        println!("DR47_EMPTY_PART_PLAN_EXACT cases={cases}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "real split queue calls, exact ordering and fence timing"]
+    fn dr47_empty_parts_warp() {
+        use super::*;
+        use windows::core::Interface;
+        let host=host().expect("renderer host");
+        const BYTES:usize=4096;
+        let buffers:Vec<_>=(0..4).map(|_|host.shared_buffer(BYTES as u64).unwrap()).collect();
+        let (stamp_back,stamp_ptr)=host.shared_buffer(16).unwrap();
+        let frequency=unsafe{host.queue.GetTimestampFrequency().unwrap()} as f64;
+        let stamps:ID3D12QueryHeap=unsafe{
+            let mut out=None;
+            host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0},&mut out).unwrap();
+            out.unwrap()
+        };
+        let parts:Vec<_>=(0..3).map(|_|host.new_list().unwrap()).collect();
+        for (i,p) in parts.iter().enumerate(){
+            unsafe{
+                if i==0{p.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);}
+                p.list.CopyBufferRegion(&buffers[i+1].0,0,&buffers[i].0,0,BYTES as u64);
+                if i==2{
+                    p.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                    p.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
+                }
+            }
+            p.close();
+        }
+        let lists:Vec<Option<ID3D12CommandList>>=parts.iter().map(|p|p.list.cast().ok()).collect();
+        assert!(lists.iter().all(Option::is_some));
+        let mut exact=0usize;
+        for (shape,cuts) in [&[1usize,2][..],&[0,1,2][..],&[1,1,2,2][..],&[0,0,1,1,2,3,3][..]].into_iter().enumerate(){
+            let run=|candidate:bool,seed:u8|{
+                let pattern:Vec<u8>=(0..BYTES).map(|i|(i as u8).wrapping_mul(7)^seed).collect();
+                unsafe{
+                    std::ptr::copy_nonoverlapping(pattern.as_ptr(),buffers[0].1,BYTES);
+                    for (_,at) in &buffers[1..]{std::ptr::write_bytes(*at,0,BYTES);}
+                }
+                let mut submitted=host.submitted.lock().unwrap_or_else(|e|e.into_inner());
+                let started=std::time::Instant::now();
+                let calls=unsafe{host.send_split_parts(&lists,cuts,candidate)};
+                let caller=started.elapsed().as_secs_f64()*1e6;
+                assert_eq!(calls,if candidate{3}else{cuts.len()+1});
+                *submitted+=1;
+                let fence=*submitted;
+                unsafe{
+                    host.queue.Signal(&host.fence,fence).unwrap();
+                    host.fence.SetEventOnCompletion(fence,host.event).unwrap();
+                    WaitForSingleObject(host.event,INFINITE);
+                    assert!(host.fence.GetCompletedValue()>=fence);
+                }
+                let total=started.elapsed().as_secs_f64()*1e6;
+                let ts=|i:usize|unsafe{stamp_ptr.cast::<u64>().add(i).read_volatile()};
+                let gpu=(ts(1)-ts(0)) as f64*1e6/frequency;
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                for (_,at) in &buffers[1..]{
+                    assert_eq!(unsafe{std::slice::from_raw_parts(*at,BYTES)},pattern.as_slice());
+                }
+                (caller,gpu,total)
+            };
+            for seed in 0..3{run(false,seed);run(true,seed);}
+            for block in 0..3{
+                let mut a=Vec::new();let mut b=Vec::new();
+                for pair in 0..64{
+                    let seed=(block*64+pair) as u8;
+                    let (x,y)=if pair%2==0{(run(false,seed),run(true,seed))}else{let y=run(true,seed);(run(false,seed),y)};
+                    a.push(x);b.push(y);exact+=2*3*BYTES;
+                }
+                let metric=|v:&[(f64,f64,f64)],index:usize,p99:bool|{
+                    let mut values:Vec<_>=v.iter().map(|t|[t.0,t.1,t.2][index]).collect();
+                    values.sort_by(f64::total_cmp);
+                    if p99{values[63]}else{(values[31]+values[32])*0.5}
+                };
+                let delta=|index,p99|metric(&b,index,p99)-metric(&a,index,p99);
+                let (caller,tail,gpu,total)=(delta(0,false),delta(0,true),delta(1,false),delta(2,false));
+                println!("DR47_EMPTY_PART_GATE shape={shape} block={block} calls={}->3 caller_us={caller:.6} p99_us={tail:.6} gpu_us={gpu:.6} total_us={total:.6} strict={}",cuts.len()+1,if [caller,tail,gpu,total].iter().all(|&d|d<=0.0){"PASS"}else{"FAIL"});
+            }
+        }
+        parts.iter().for_each(|p|p.reset());
+        println!("DR47_EMPTY_PART_WARP_EXACT bytes={exact}");
     }
 
     /// On the host device: three parts in one call, each copying what the
@@ -4528,6 +4648,18 @@ impl Host {
         Ok(with_barriers(lists, at, || barriers.next()))
     }
 
+    // Same physical queue and fence scope; keep each nonempty call's
+    // implicit ordering and state decay. Only zero-list calls can disappear.
+    unsafe fn send_split_parts(&self, lists:&[Option<ID3D12CommandList>],cuts:&[usize],skip_empty:bool) -> usize {
+        let mut calls=0;
+        each_submit_part(lists.len(),cuts,skip_empty,|range|{
+            PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+            unsafe{self.queue.ExecuteCommandLists(&lists[range]);}
+            calls+=1;
+        });
+        calls
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent, and what is
     /// to be done once they have run comes back with the submission lock
@@ -4757,12 +4889,8 @@ impl Host {
                         self.queue.ExecuteCommandLists(one);
                     }
                     Err(lists) => {
-                        let mut from = 0;
-                        for to in cuts.into_iter().chain([lists.len()]) {
-                            PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
-                            self.queue.ExecuteCommandLists(&lists[from..to]);
-                            from = to;
-                        }
+                        let skip=!cuts.is_empty() && skip_empty_parts();
+                        self.send_split_parts(lists,&cuts,skip);
                     }
                 }
                 self.queue.Signal(&self.fence, *submitted)

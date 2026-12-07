@@ -1,0 +1,42 @@
+name: Dev2 DR47 empty split submit elimination
+on:
+  push:
+    branches: ['dev2/dr47-empty-part-submit-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib part_call_tests -- --nocapture --test-threads=1 | tee parts.log
+          grep 'DR47_EMPTY_PART_PLAN_EXACT cases=3276' parts.log
+          cargo test --locked -p victory-gpu --release --lib dr47_empty_parts_warp -- --ignored --nocapture --test-threads=1 | tee empty.log
+          grep 'DR47_EMPTY_PART_WARP_EXACT bytes=18874368' empty.log
+          test "$(grep -c 'DR47_EMPTY_PART_GATE ' empty.log)" -eq 12
+          cargo check --locked -p victory-gpu --features diagnostics
+          test "$(grep -c 'DR47_EMPTY_PART_GATE .*strict=PASS' empty.log)" -eq 12
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr47-empty
+          path: |
+            parts.log
+            empty.log
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          cargo check --locked -p victory-gpu --target x86_64-pc-windows-gnu
+          cargo check --locked -p victory-gpu --target x86_64-pc-windows-gnu --features diagnostics
