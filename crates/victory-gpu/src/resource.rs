@@ -1644,6 +1644,8 @@ pub(crate) fn depth_pair(this: This) -> Option<(std::sync::Arc<HostTexture>, Opt
 
 #[cfg(windows)]
 fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>) -> Option<Made> {
+    #[cfg(test)]
+    crate::host::dr31_trace(|t|t.publications+=1);
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
