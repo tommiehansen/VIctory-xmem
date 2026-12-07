@@ -6640,22 +6640,25 @@ fn dr14_lazy_table_snapshot_real_recording() {
     let table = heap.start;
     assert!(table.checked_sub(space).is_none_or(|at| at+32768>0xE000_0000),
         "fixture must exercise copied table route");
-    let handle = heap.handle(0).unwrap();
-    // Real title view record; an unbound null resource is legal.
-    crate::descriptor::create_srv(std::ptr::null(),std::ptr::null(),std::ptr::null(),handle);
+    let buffer = crate::resource::test_buffer(65536);
+    assert!(!buffer.is_null());
+    let desc = [42,1,5768,0,0,0,16,0,0,0];
+    for slot in [0,1023] {
+        crate::descriptor::create_srv(std::ptr::null(),buffer,&desc,heap.handle(slot).unwrap());
+    }
     let bytes = 1024*32;
     let mut arena = vec![0u64; bytes*260/8];
     let ptr = arena.as_mut_ptr() as usize;
     assert!(ptr as u64 >= space);
-    let group = |kind| TablePlan {
-        groups: vec![TableGroup {
-            slot:0,has_cbv:false,max_dword:1023*8,entries:Vec::new(),
-            indexed:Vec::new(),by_descriptor:Vec::new(),
-            uavs:if kind==ResourceType::Uav {vec![0]} else {vec![]},
-        }],
-    };
-    let plan=group(ResourceType::Srv);
-    let write_plan=group(ResourceType::Uav);
+    let entries = [0,1023*8].map(|offset| UsedResource {
+        kind:ResourceType::Srv,root:RootType::Table,table_offset_dwords:offset,
+        lower_bound:0,stride:8,dwords:8,user_data:0,slot:0,
+    });
+    let plan=TablePlan::new(&entries,&[]);
+    let mut write_plan=TablePlan::new(&entries,&[]);
+    // Nonadmission control for copied groups with potential writes; keep
+    // real read-only views so the fixture never binds an incompatible UAV.
+    write_plan.groups[0].uavs.push(0);
     let run=|candidate:bool,case:&str| {
         TEST_TABLE_EAGER.set(!candidate);
         TEST_TABLE_ASIDE.with(|s|*s.borrow_mut()=Some((ptr,arena.len()*8,0,0)));
@@ -6678,6 +6681,7 @@ fn dr14_lazy_table_snapshot_real_recording() {
             black_box(got);
         }
         let ns=began.elapsed().as_nanos();
+        assert!(state.counts[1]>0,"production resource preparation did not activate");
         let (_,_,used,copies)=TEST_TABLE_ASIDE.with(|s|s.borrow_mut().take().unwrap());
         assert_eq!(used,copies*bytes);
         let expected=if !candidate {256} else { match case { "warm"=>1,"mixed"=>16,_=>256 } };
