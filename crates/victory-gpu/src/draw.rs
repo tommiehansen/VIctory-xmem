@@ -1860,6 +1860,10 @@ impl State {
     }
 
     fn draw_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        if let Some(mask) = self.sample_mask {
+            return crate::pipeline::host_pipeline_for_draw_mask(
+                self.pipeline as This, &self.native_targets, mask);
+        }
         crate::pipeline::host_pipeline_for_draw(self.pipeline as This, &self.native_targets)
     }
 
