@@ -6719,6 +6719,34 @@ fn dr18_sampler_table_paired() {
             assert_eq!(DR18_SAMPLER_HOISTED.get(), !baseline && expected);
         }
     }
+    // Independently exercise nonzero singleton and overlapping-heap fallback.
+    let nonzero = TablePlan::new(&[UsedResource {
+        kind: ResourceType::Sampler, root: RootType::Table, table_offset_dwords: 4,
+        lower_bound: 1, stride: 0, dwords: 4, user_data: 0, slot: 0,
+    }], &[]);
+    for (mode,resource,plan,slots) in [("nonzero",other,&nonzero,&[1u32][..]),
+        ("overlap",overlap,&plan,&[0u32,2,3][..])] {
+        state.set_heaps(&[resource,sampler]);
+        state.compute=vec![Root::Table(start)];
+        let measure=|state:&mut State,baseline:bool| {
+            DR18_SAMPLER_BASELINE.set(baseline);
+            DR18_SAMPLER_HOISTED.set(false);
+            let began=Instant::now();
+            for _ in 0..4096 {
+                assert!(black_box(state.record_tables(black_box(&list),canon,black_box(plan),true)).is_empty());
+            }
+            let ns=began.elapsed().as_nanos();
+            assert!(!DR18_SAMPLER_HOISTED.get(),"{mode}");
+            for &slot in slots { check(slot); }
+            ns
+        };
+        let _=(measure(&mut state,true),measure(&mut state,false));
+        for pair in 0..16 {
+            let (b,c)=if pair%2==0{(measure(&mut state,true),measure(&mut state,false))}
+                else{let c=measure(&mut state,false);(measure(&mut state,true),c)};
+            println!("PR_SAMPLER_FALLBACK mode={mode} pair={pair} baseline_ns={b} candidate_ns={c}");
+        }
+    }
     state.set_heaps(&[other,sampler]);
     state.compute = vec![Root::Table(start)];
     for n in [1u32,4,16,32] {
