@@ -122,7 +122,7 @@ static DIRTY_CARDED: DirtyQueue<Shadow> = DirtyQueue::new();
 /// This is only an admission policy: the dirty mutex and upload path are
 /// shared, and every marked copy must be consumed by either path.
 struct DirtyQueue<T> {
-    pending: Mutex<Vec<std::sync::Weak<T>>>,
+    pending: Mutex<Vec<(u64, std::sync::Weak<T>)>>,
     dense: std::sync::atomic::AtomicBool,
     registered: std::sync::atomic::AtomicUsize,
 }
@@ -143,7 +143,7 @@ impl<T> DirtyQueue<T> {
     /// The caller holds the per-copy dirty lock. A publisher that observes
     /// dense=true has already set touched before the drain changes mode,
     /// so the ensuing full scan must see it under that same dirty lock.
-    fn publish(&self, touched: &std::sync::atomic::AtomicBool, owner: &std::sync::Weak<T>) {
+    fn publish(&self, touched: &std::sync::atomic::AtomicBool, owner: &std::sync::Weak<T>, order: impl FnOnce() -> u64) {
         // The dirty lock serializes publishers and drain_dirty. Repeated
         // writes to this generation need no locked atomic exchange.
         if touched.load(Ordering::Relaxed) {
@@ -158,7 +158,8 @@ impl<T> DirtyQueue<T> {
         if self.dense.load(Ordering::SeqCst) {
             return;
         }
-        pending.push(owner.clone());
+        // Registry order is immutable before the copy becomes visible.
+        pending.push((order(), owner.clone()));
         if pending.len() >= self.limit() {
             self.dense.store(true, Ordering::SeqCst);
             pending.clear();
@@ -168,7 +169,7 @@ impl<T> DirtyQueue<T> {
     /// Reset to sparse BEFORE scanning: writes racing the scan must be
     /// published for the next epoch if their copy has already been visited.
     /// No registry/dirty lock is acquired while holding pending's lock.
-    fn begin_drain(&self) -> Option<Vec<std::sync::Weak<T>>> {
+    fn begin_drain(&self) -> Option<Vec<(u64, std::sync::Weak<T>)>> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if self.dense.swap(false, Ordering::SeqCst) {
             pending.clear();
@@ -176,6 +177,11 @@ impl<T> DirtyQueue<T> {
         } else {
             Some(std::mem::take(&mut *pending))
         }
+    }
+
+    fn order_pending(pending: &mut Vec<(u64, std::sync::Weak<T>)>) {
+        pending.sort_unstable_by_key(|(order, weak)| (*order, weak.as_ptr() as usize));
+        pending.dedup_by(|a, b| a.1.ptr_eq(&b.1));
     }
 
     /// Repeated dense epochs need no per-copy queue insertion. Writes
@@ -247,9 +253,22 @@ pub(crate) fn card_stats() -> [u64; 4] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    for shadow in carded_copies() {
-        out[2] += 1;
-        out[3] += shadow.len;
+    if event_dirty_on() {
+        // Count and prune in one pass, without allocating a snapshot of all
+        // live copies merely to report their count and bytes.
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.retain(|weak| {
+            let Some(shadow) = weak.upgrade() else { return false; };
+            out[2] += 1;
+            out[3] += shadow.len;
+            true
+        });
+        DIRTY_CARDED.registered.store(carded.len(), Ordering::Relaxed);
+    } else {
+        for shadow in carded_copies() {
+            out[2] += 1;
+            out[3] += shadow.len;
+        }
     }
     out
 }
@@ -287,9 +306,10 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             // entry; deduplicate identities before taking their ranges.
             #[cfg(feature = "diagnostics")]
             let visited = pending.len();
-            pending.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
-            pending.dedup_by(|a,b| a.ptr_eq(b));
-            for weak in pending {
+            // Drain in registry order, as the full scan does. This also
+            // deduplicates stale entries without a second output sort.
+            DirtyQueue::order_pending(&mut pending);
+            for (_, weak) in pending {
                 let Some(shadow) = weak.upgrade() else { continue };
                 let Some(card) = &shadow.card else { continue };
                 let ranges = drain_dirty(&card.touched, &card.dirty);
@@ -297,9 +317,6 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
                     out.push((shadow, ranges));
                 }
             }
-            out.sort_unstable_by_key(|(shadow, _)| {
-                shadow.card.as_ref().unwrap().registry_order.load(Ordering::Relaxed)
-            });
             #[cfg(feature = "diagnostics")]
             if let Some(started) = census {
                 event_dirty_census_record(true,visited,out.len(),DIRTY_CARDED.registered.load(Ordering::Relaxed),started);
@@ -376,7 +393,14 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     if event_dirty_on() {
-        carded.retain(|weak| weak.strong_count() != 0);
+        let mut copies = Vec::new();
+        carded.retain(|weak| {
+            let Some(shadow) = weak.upgrade() else { return false; };
+            copies.push(shadow);
+            true
+        });
+        DIRTY_CARDED.registered.store(carded.len(), Ordering::Relaxed);
+        return copies;
     }
     carded.iter().filter_map(std::sync::Weak::upgrade).collect()
 }
@@ -1604,7 +1628,7 @@ impl Shadow {
         }
         // (Under the lock: what takes the list sees it or finds it set.)
         if event_dirty_on() && let Some(owner) = card.owner.get() {
-            DIRTY_CARDED.publish(&card.touched, owner);
+            DIRTY_CARDED.publish(&card.touched, owner, || card.registry_order.load(Ordering::Relaxed));
         } else {
             card.touched.store(true, Ordering::Release);
         }
@@ -2380,26 +2404,81 @@ mod adaptive_upload_tests {
         let q = DirtyQueue::<AtomicBool>::new();
         q.registered.store(64, Ordering::Relaxed);
         let copies: Vec<_> = (0..64).map(|_| Arc::new(AtomicBool::new(false))).collect();
-        for c in &copies[..8] {
-            q.publish(c, &Arc::downgrade(c));
+        for (i,c) in copies[..8].iter().enumerate() {
+            q.publish(c, &Arc::downgrade(c), || i as u64);
         }
         assert!(q.begin_drain().is_none());
         // A write after scan start, to an already visited copy, must be
         // queued for next time, even while the old dense scan is running.
         copies[0].store(false, Ordering::SeqCst);
-        q.publish(&copies[0], &Arc::downgrade(&copies[0]));
+        q.publish(&copies[0], &Arc::downgrade(&copies[0]), || 0);
         for c in &copies[1..8] { c.store(false, Ordering::SeqCst); }
         q.after_scan(1,64);
         let queued = q.begin_drain().unwrap();
         assert_eq!(queued.len(),1);
-        assert!(Arc::ptr_eq(&queued[0].upgrade().unwrap(),&copies[0]));
+        assert!(Arc::ptr_eq(&queued[0].1.upgrade().unwrap(),&copies[0]));
         assert!(copies[0].swap(false, Ordering::SeqCst));
         q.after_scan(64,64);
-        q.publish(&copies[1], &Arc::downgrade(&copies[1]));
+        q.publish(&copies[1], &Arc::downgrade(&copies[1]), || 1);
         assert!(q.begin_drain().is_none());
         assert!(copies[1].swap(false,Ordering::SeqCst));
         q.after_scan(1,64);
         assert!(q.begin_drain().unwrap().is_empty());
+    }
+
+    #[test]
+    fn adaptive_pending_order_deduplicates_stale_generation() {
+        let q = DirtyQueue::<AtomicBool>::new();
+        q.registered.store(64, Ordering::Relaxed);
+        let copies: Vec<_> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        for i in [3usize, 0, 2, 1] {
+            q.publish(&copies[i], &Arc::downgrade(&copies[i]), || i as u64);
+        }
+        // A stale notification and a new generation name the same owner.
+        copies[2].store(false, Ordering::SeqCst);
+        q.publish(&copies[2], &Arc::downgrade(&copies[2]), || 2);
+        let mut pending = q.begin_drain().unwrap();
+        assert_eq!(pending.len(), 5);
+        DirtyQueue::order_pending(&mut pending);
+        assert_eq!(pending.len(), 4);
+        for (i,(order,weak)) in pending.into_iter().enumerate() {
+            assert_eq!(order, i as u64);
+            assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), &copies[i]));
+            assert!(copies[i].swap(false, Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    #[ignore = "production carded statistics with real D3D12 buffers"]
+    fn pr_event_card_stats_paired() {
+        use std::{hint::black_box,time::Instant};
+        let _host = host().expect("D3D12 device");
+        TEST_EVENT_MODE.with(|m| m.set(Some(true)));
+        let initial = card_stats();
+        for n in [64usize,256,1024] {
+            let copies: Vec<_> = (0..n).map(|i| two_sided((0x2000000000usize + i*65536) as u64,256,false).expect("two sided copy")).collect();
+            let expected = [initial[2] + n as u64, initial[3] + (n*256) as u64];
+            let run = |event: bool| {
+                TEST_EVENT_MODE.with(|m| m.set(Some(event)));
+                let started = Instant::now();
+                for _ in 0..64 {
+                    let stats = black_box(card_stats());
+                    assert_eq!([stats[2],stats[3]], expected);
+                }
+                started.elapsed().as_nanos()
+            };
+            run(false); run(true);
+            for pair in 0..16 {
+                let (b,c) = if pair%2==0 { (run(false),run(true)) }
+                    else {let c=run(true); (run(false),c)};
+                println!("PR_EVENT_CARD_STATS n={n} pair={pair} baseline_ns={b} candidate_ns={c}");
+            }
+            TEST_EVENT_MODE.with(|m| m.set(Some(true)));
+            drop(copies);
+            let final_stats = card_stats();
+            assert_eq!([final_stats[2],final_stats[3]],[initial[2],initial[3]]);
+        }
+        TEST_EVENT_MODE.with(|m| m.set(None));
     }
 
     #[test]
