@@ -1554,6 +1554,7 @@ struct Pooled {
     list: ID3D12GraphicsCommandList,
     fence: u64,
     sent: u64,
+    closed_cut: bool,
 }
 
 static PRELUDE_POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
@@ -1570,6 +1571,7 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
             .map(|at| pool.remove(at))
     };
     if let Some(mut pooled) = taken {
+        pooled.closed_cut = false;
         if !allocator_refresh(&mut pooled.allocator, &ALLOCATOR_TRIMS[1])
             && let Err(e) = unsafe { pooled.allocator.0.Reset() }
         {
@@ -1587,8 +1589,21 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
         list,
         fence: 0,
         sent: 0,
+        closed_cut: false,
     })
 }
+
+// A closed cut contains only the global dependency barrier. Replay it only
+// after its previous flight retired; never reset its live allocator.
+fn take_closed_cut(host: &Host) -> Option<Pooled> {
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let at = pool.iter().rposition(|p| p.closed_cut && p.fence <= completed)?;
+    Some(pool.remove(at))
+}
+
+#[cfg(test)]
+static DR46_CUT_REUSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
     if sent.is_empty() {
@@ -3180,6 +3195,11 @@ fn parts_in_one_call() -> bool {
     })
 }
 
+fn cbv_same_flight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CBV_SAME_FLIGHT") && crate::waits::precise())
+}
+
 /// Since the last frame-rate line, of submissions sent ahead: calls to the
 /// queue; places where a joined part begins inside a submission; of those,
 /// the ones sent in the same call as the part before them, behind a barrier
@@ -3246,6 +3266,107 @@ mod part_call_tests {
         assert_eq!(calls, lists);
     }
 
+    #[test]
+    #[ignore = "actual same-flight caller, GPU and fence-owned replay"]
+    fn dr46_same_flight_exact() {
+        use super::*;
+        let host = host().expect("renderer host");
+        assert!(crate::waits::precise(), "enhanced barriers required");
+        let frequency = unsafe { host.queue.GetTimestampFrequency().unwrap() } as f64;
+        let mut exact = 0usize;
+        for count in [1usize,2,4,8] {
+            const BYTES: usize = 4096;
+            let buffers: Vec<_> = (0..=count).map(|_|host.shared_buffer(BYTES as u64).unwrap()).collect();
+            let (stamp_back,stamp_ptr) = host.shared_buffer(16).unwrap();
+            let stamps: ID3D12QueryHeap = unsafe {
+                let mut out = None;
+                host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+                }, &mut out).unwrap();
+                out.unwrap()
+            };
+            let parts: Vec<_> = (0..count).map(|_|host.new_list().unwrap()).collect();
+            for (i,p) in parts.iter().enumerate() {
+                unsafe {
+                    if i==0 { p.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0); }
+                    p.list.CopyBufferRegion(&buffers[i+1].0,0,&buffers[i].0,0,BYTES as u64);
+                    if i+1==count {
+                        p.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                        p.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
+                    }
+                }
+                p.close();
+            }
+            let cuts: Vec<_> = (1..count).collect();
+            let run = |candidate:bool, seed:u8| {
+                let pattern: Vec<u8> = (0..BYTES).map(|i|(i as u8).wrapping_mul(7)^seed).collect();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pattern.as_ptr(),buffers[0].1,BYTES);
+                    for (_,at) in &buffers[1..] {std::ptr::write_bytes(*at,0,BYTES);}
+                }
+                let mut submitted=host.submitted.lock().unwrap_or_else(|e|e.into_inner());
+                let lists: Vec<Option<ID3D12CommandList>>=parts.iter().map(|p|p.list.cast().ok()).collect();
+                assert!(lists.iter().all(Option::is_some));
+                let inside=barriers_at(lists.len(),&cuts);
+                let mut pooled=Vec::new();
+                let started=std::time::Instant::now();
+                let lists=if candidate && !inside.is_empty(){
+                    let made=host.parts_in_one(lists,&inside,&mut pooled,true);
+                    assert!(made.is_ok(),"candidate must actually coalesce");
+                    assert_eq!(pooled.len(),inside.len());
+                    made
+                }else{Err(lists)};
+                let before=std::time::Instant::now();
+                let calls=unsafe{host.send_part_lists(&lists,&cuts,inside.len())};
+                let caller=before.elapsed().as_secs_f64()*1e6;
+                assert_eq!(calls,if candidate{1}else{count});
+                *submitted+=1;
+                let fence=*submitted;
+                unsafe{
+                    host.queue.Signal(&host.fence,fence).unwrap();
+                    preludes_sent(pooled,fence,host.fence.GetCompletedValue());
+                    host.fence.SetEventOnCompletion(fence,host.event).unwrap();
+                    WaitForSingleObject(host.event,INFINITE);
+                    assert!(host.fence.GetCompletedValue()>=fence);
+                }
+                let total=started.elapsed().as_secs_f64()*1e6;
+                let ts=|i:usize|unsafe{stamp_ptr.cast::<u64>().add(i).read_volatile()};
+                let gpu=(ts(1)-ts(0)) as f64*1e6/frequency;
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                for (_,at) in &buffers[1..]{
+                    assert_eq!(unsafe{std::slice::from_raw_parts(*at,BYTES)},pattern.as_slice());
+                }
+                (caller,gpu,total)
+            };
+            for seed in 0..3{run(false,seed);run(true,seed);}
+            if count>1{
+                let before=DR46_CUT_REUSE.load(Ordering::Relaxed);
+                run(true,19);
+                assert_eq!(DR46_CUT_REUSE.load(Ordering::Relaxed)-before,(count-1) as u64);
+            }
+            for block in 0..3 {
+                let mut a=Vec::new();let mut b=Vec::new();
+                for pair in 0..64{
+                    let seed=(block*64+pair) as u8;
+                    let (x,y)=if pair%2==0{(run(false,seed),run(true,seed))}else{
+                        let y=run(true,seed);(run(false,seed),y)
+                    };
+                    a.push(x);b.push(y);exact+=2*count*BYTES;
+                }
+                let metric=|v:&[(f64,f64,f64)], index:usize,p99:bool|{
+                    let mut values:Vec<_>=v.iter().map(|t|[t.0,t.1,t.2][index]).collect();
+                    values.sort_by(f64::total_cmp);
+                    if p99{values[63]}else{(values[31]+values[32])*0.5}
+                };
+                let delta=|index,p99|metric(&b,index,p99)-metric(&a,index,p99);
+                let (caller,tail,gpu,total)=(delta(0,false),delta(0,true),delta(1,false),delta(2,false));
+                println!("DR46_FLIGHT_GATE count={count} block={block} caller_us={caller:.6} p99_us={tail:.6} gpu_us={gpu:.6} total_us={total:.6} strict={}",if [caller,tail,gpu,total].iter().all(|&d|d<=0.0){"PASS"}else{"FAIL"});
+            }
+            parts.iter().for_each(|p|p.reset());
+        }
+        println!("DR46_FLIGHT_EXACT bytes={exact} reused={}",DR46_CUT_REUSE.load(Ordering::Relaxed));
+    }
+
     /// On the host device: three parts in one call, each copying what the
     /// one before it wrote, with the barrier lists of `Host::parts_in_one`
     /// between them; what comes out at the end is what went in.
@@ -3287,7 +3408,7 @@ mod part_call_tests {
             parts.iter().map(|p| p.list.cast().ok()).collect();
         let mut pooled = Vec::new();
         let at = super::barriers_at(lists.len(), &[1, 2]);
-        let Ok(one) = host.parts_in_one(lists, &at, &mut pooled) else {
+        let Ok(one) = host.parts_in_one(lists, &at, &mut pooled, false) else {
             panic!("no barrier lists were made");
         };
         assert_eq!((one.len(), pooled.len()), (5, 2));
@@ -4493,10 +4614,20 @@ impl Host {
         lists: Vec<Option<ID3D12CommandList>>,
         at: &[usize],
         pooled: &mut Vec<Pooled>,
+        reuse_cuts: bool,
     ) -> Result<Vec<Option<ID3D12CommandList>>, Vec<Option<ID3D12CommandList>>> {
         let mut barriers = Vec::with_capacity(at.len());
         for _ in at {
-            let Some(taken) = take_prelude(self) else {
+            if reuse_cuts && let Some(taken) = take_closed_cut(self) {
+                let list = taken.list.cast::<ID3D12CommandList>().ok();
+                pooled.push(taken);
+                let Some(list) = list else { return Err(lists); };
+                #[cfg(test)]
+                DR46_CUT_REUSE.fetch_add(1, Ordering::Relaxed);
+                barriers.push(list);
+                continue;
+            }
+            let Some(mut taken) = take_prelude(self) else {
                 return Err(lists);
             };
             // SAFETY: a pooled list the card is done with, its allocator reset.
@@ -4507,6 +4638,7 @@ impl Host {
                 })
             };
             let list = taken.list.cast::<ID3D12CommandList>().ok();
+            taken.closed_cut = reuse_cuts && recorded.is_ok() && list.is_some();
             pooled.push(taken);
             match (recorded, list) {
                 (Ok(()), Some(list)) => barriers.push(list),
@@ -4526,6 +4658,29 @@ impl Host {
         }
         let mut barriers = barriers.into_iter();
         Ok(with_barriers(lists, at, || barriers.next()))
+    }
+
+    // Same queue and cut boundaries as submit; caller holds submission lock.
+    unsafe fn send_part_lists(&self, lists: &Result<Vec<Option<ID3D12CommandList>>, Vec<Option<ID3D12CommandList>>>, cuts: &[usize], inside: usize) -> usize {
+        match lists {
+            Ok(one) => {
+                PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                PART_CALLS[CALLS_BEHIND].fetch_add(inside as u64, Ordering::Relaxed);
+                unsafe { self.queue.ExecuteCommandLists(one); }
+                1
+            }
+            Err(lists) => {
+                let mut from = 0;
+                let mut calls = 0;
+                for to in cuts.iter().copied().chain([lists.len()]) {
+                    PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                    unsafe { self.queue.ExecuteCommandLists(&lists[from..to]); }
+                    from = to;
+                    calls += 1;
+                }
+                calls
+            }
+        }
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -4742,29 +4897,16 @@ impl Host {
                 .collect();
             let inside = barriers_at(lists.len(), &cuts);
             PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
-            let lists = if !inside.is_empty() && parts_in_one_call() {
-                self.parts_in_one(lists, &inside, &mut pooled)
+            let reuse_cuts = !inside.is_empty() && cbv_same_flight();
+            let lists = if !inside.is_empty() && (reuse_cuts || parts_in_one_call()) {
+                self.parts_in_one(lists, &inside, &mut pooled, reuse_cuts)
             } else {
                 Err(lists)
             };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
-                match &lists {
-                    Ok(one) => {
-                        PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
-                        PART_CALLS[CALLS_BEHIND].fetch_add(inside.len() as u64, Ordering::Relaxed);
-                        self.queue.ExecuteCommandLists(one);
-                    }
-                    Err(lists) => {
-                        let mut from = 0;
-                        for to in cuts.into_iter().chain([lists.len()]) {
-                            PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
-                            self.queue.ExecuteCommandLists(&lists[from..to]);
-                            from = to;
-                        }
-                    }
-                }
+                self.send_part_lists(&lists, &cuts, inside.len());
                 self.queue.Signal(&self.fence, *submitted)
             };
             #[cfg(feature = "diagnostics")]

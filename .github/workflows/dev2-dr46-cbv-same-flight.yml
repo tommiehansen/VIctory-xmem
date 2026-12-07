@@ -1,0 +1,39 @@
+name: Dev2 DR46 actual same-flight coalescing
+on:
+  push:
+    branches: ['dev2/dr46-cbv-same-flight-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib part_call_tests -- --nocapture --test-threads=1
+          cargo test --locked -p victory-gpu --release --lib dr46_same_flight_exact -- --ignored --nocapture --test-threads=1 | tee flight.log
+          grep 'DR46_FLIGHT_EXACT bytes=23592960' flight.log
+          test "$(grep -c 'DR46_FLIGHT_GATE ' flight.log)" -eq 12
+          cargo check --locked -p victory-gpu --features diagnostics
+          test "$(grep -c 'DR46_FLIGHT_GATE .*strict=PASS' flight.log)" -eq 12
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr46-flight
+          path: flight.log
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          cargo check --locked -p victory-gpu --target x86_64-pc-windows-gnu
+          cargo check --locked -p victory-gpu --target x86_64-pc-windows-gnu --features diagnostics
