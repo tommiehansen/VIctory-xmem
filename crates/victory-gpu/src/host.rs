@@ -4392,7 +4392,10 @@ impl Host {
                 landed,
                 ..
             } = &mut *line;
-            join_ranges(written, sent.texture_back_ranges.iter().copied());
+            // No new ranges: the pending set is already normalized.
+            if !sent.texture_back_ranges.is_empty() {
+                join_ranges(written, sent.texture_back_ranges.iter().copied());
+            }
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -4794,9 +4797,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
-            preludes_sent(pooled, *submitted, unsafe {
-                self.fence.GetCompletedValue()
-            });
+            // No pool entry uses a completion snapshot if nothing was
+            // sent from the prelude pool.
+            if !pooled.is_empty() {
+                preludes_sent(pooled, *submitted, unsafe {
+                    self.fence.GetCompletedValue()
+                });
+            }
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!(
