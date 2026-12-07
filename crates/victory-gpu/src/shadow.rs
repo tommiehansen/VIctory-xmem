@@ -1047,6 +1047,16 @@ impl Shadow {
     }
 
     /// The bytes of the host buffer.
+    // Validate the entire guest range and its placed host extent together.
+    pub(crate) fn native_buffer_offset(&self,address:u64,len:u64,uav:bool)->Option<u64>{
+        let placed=self.place.as_ref()?;
+        let guest=address.checked_sub(self.start)?;
+        if len==0 || guest.checked_add(len)?>self.len {return None;}
+        let offset=guest.checked_add(placed.1)?;
+        if offset.checked_add(len)?>self.native_buffer_width(uav)? {return None;}
+        Some(offset)
+    }
+
     pub(crate) fn native_buffer_width(&self, uav:bool) -> Option<u64> {
         use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         let (width, writable)=(*self.native_buffer.get_or_init(|| {

@@ -1,4 +1,4 @@
-name: PR DR40 copy guest activation
+name: PR DR51 copy guest qualification
 on:
   push:
     branches: ['pr/dr50-copy-immutable-desc-20261207']

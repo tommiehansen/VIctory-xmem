@@ -243,14 +243,13 @@ impl HostList {
         if dst < src_end && src < dst_end { return false; }
         if !crate::um::placeable(dst, len) || !crate::um::placeable(src, len) { return false; }
         let Some((to, from)) = crate::shadow::peek_placed_copy_pair(dst, src, len) else { return false; };
-        if from.source() == to.source() || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
-            || from.left(src) < len || to.left(dst) < len { return false; }
+        // Both shadows are placed; source() is the same COM identity
+        // checked here. Reject aliasing before resolving either extent.
+        if from.buffer.as_raw()==to.buffer.as_raw() {return false;}
+        let (Some(from_at),Some(to_at))=(from.native_buffer_offset(src,len,false),
+            to.native_buffer_offset(dst,len,false)) else {return false;};
+        if (from_at | to_at | len)&3!=0 {return false;}
         let Some(host) = host() else { return false; };
-        let (from_at, to_at) = (from.offset(src), to.offset(dst));
-        if (from_at | to_at | len)&3!=0 || from.buffer.as_raw()==to.buffer.as_raw()
-            || !from.native_buffer_width(false).is_some_and(|width|from_at.checked_add(len).is_some_and(|end|end<=width))
-            || !to.native_buffer_width(false).is_some_and(|width|to_at.checked_add(len).is_some_and(|end|end<=width))
-        {return false;}
         // All refusals occur before recording or binder maintenance.
         before();
         // Refresh retains the actual placed owners through retirement.
