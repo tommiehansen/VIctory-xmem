@@ -5328,6 +5328,12 @@ impl HostList {
         wanted: u32,
     ) -> Option<u32> {
         let wanted = legal_for(copy.flags(), wanted);
+        self.move_copy_legal(copy,wanted)
+    }
+
+    // Already legalized against this exact host owner's immutable flags.
+    #[inline]
+    fn move_copy_legal(&self,copy:std::sync::Arc<crate::resource::HostTexture>,wanted:u32)->Option<u32> {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -5417,7 +5423,8 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
-        self.twin_use_owned(&depth,&twin,colour,write)
+        if colour {self.twin_use_owned::<true>(&depth,&twin,write)}
+        else {self.twin_use_owned::<false>(&depth,&twin,write)}
     }
 
     /// Settle the PSO-selected depth texture using a single owner snapshot.
@@ -5425,21 +5432,21 @@ impl HostList {
     pub(crate) fn settle_pso_depth(&self,resource:crate::object::This,wanted:u32,write:bool) {
         let Some((depth,twin))=crate::resource::depth_owners(resource) else {return;};
         if let Some(twin)=twin {
-            self.twin_use_owned(&depth,&twin,false,write);
+            self.twin_use_owned::<false>(&depth,&twin,write);
         }
-        let flags=depth.flags();
-        // Same retention as transition(): move_copy takes the Arc and the
-        // list's states retain it through the barrier and submission.
+        // Legalize once; depth settlement cannot request RTV/UAV bits.
+        let wanted=legal_depth_for(depth.flags(),wanted);
+        // Same list-owned Arc retention as transition().
         let texture:&'static ID3D12Resource=unsafe {&*std::ptr::from_ref(&depth.texture)};
-        if let Some(before)=self.move_copy(depth,wanted) {
-            let wanted=legal_for(flags,wanted);
+        if let Some(before)=self.move_copy_legal(depth,wanted) {
             let barrier=transition(texture,D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATES(wanted as i32));
             unsafe {self.list.barriers(&[barrier]);}
         }
     }
 
-    fn twin_use_owned(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
-        twin:&std::sync::Arc<crate::resource::Twin>,colour:bool,write:bool)->bool {
+    fn twin_use_owned<const COLOUR:bool>(&self,depth:&std::sync::Arc<crate::resource::HostTexture>,
+        twin:&std::sync::Arc<crate::resource::Twin>,write:bool)->bool {
+        let colour=COLOUR;
         const UNORDERED_ACCESS:u32=0x8;
         let side=usize::from(colour);
         let mut twins=self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -9531,6 +9538,24 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .iter()
         .filter(|&&(flag, deny, _)| (flags & flag != 0) == deny)
         .fold(state, |s, &(_, _, bits)| s & !bits)
+}
+
+// Only depth-read/write and shader-resource states are eligible.
+#[inline]
+fn legal_depth_for(flags:u32,wanted:u32)->u32 {
+    if wanted & !0xf0 !=0 {return legal_for(flags,wanted);}
+    let depth=if flags&2!=0 {0x30}else{0};
+    let read=if flags&8==0 {0xc0}else{0};
+    wanted & (depth|read)
+}
+
+#[cfg(test)]
+#[test]
+fn dr46_depth_legal_state_exact() {
+    for flags in 0..256 {
+        for wanted in 0..512 {assert_eq!(legal_depth_for(flags,wanted),legal_for(flags,wanted));}
+    }
+    println!("DR46_DEPTH_LEGAL 131072 exact");
 }
 
 /// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice
