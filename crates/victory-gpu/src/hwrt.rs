@@ -1081,6 +1081,7 @@ impl SanitizeTask {
     fn groups(self) -> u32 { self.count.div_ceil(64) }
 }
 
+#[cfg(test)]
 fn pack_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 56], u32)> {
     if tasks.is_empty() || tasks.len() > 7 { return None; }
     let mut params = [0; 56];
@@ -1144,6 +1145,7 @@ fn sanitize_destinations_overlap(a_base: u64, a: SanitizeTask, b_base: u64, b: S
         && b_start < a_start + u128::from(a.count) * 12
 }
 
+#[cfg(test)]
 fn pack_homogeneous_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
     pack_sanitize_graph(tasks)?;
     let first = *tasks.first()?;
@@ -11284,14 +11286,14 @@ mod tests {
             }
             let compact = pack_homogeneous_graph(&tasks);
             let admitted = admit_sanitize_graph(&tasks);
+            assert_eq!(admitted, admit_sanitize_graph_reference(&tasks));
             assert_eq!(admitted.is_some(), match case {
                 1 | 2 | 9 | 10 | 11 => n >= 5,
                 8 => n == 5,
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
-            let run = |arm: u32| {
-                let graph = arm != 0;
+            let run = |arm: u32, repeats: u32| {
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
                 let l = list4(&list).unwrap();
@@ -11304,7 +11306,13 @@ mod tests {
                 }
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
-                if graph && let Some((params, x, y)) = &admitted {
+                for repeat in 0..repeats {
+                let packed = match arm {
+                    1 => admit_sanitize_graph_reference(&tasks),
+                    2 => admit_sanitize_graph(&tasks),
+                    _ => None,
+                };
+                if let Some((params, x, y)) = &packed {
                     let pso = if arm == 2 { select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params) } else { &homogeneous };
                     record_sanitize_homogeneous(&l, &hroot, pso, src_va, dst_va, counts_va, params, *x, *y);
                 } else {
@@ -11323,6 +11331,12 @@ mod tests {
                         }
                     }
                 }
+                // The repeated oracle writes the same destination and counters.
+                // Preserve UAV ordering between observations in one list.
+                if repeat + 1 < repeats {
+                    unsafe { l.ResourceBarrier(&[uav_barrier()]); }
+                }
+                }
                 let record_ns = record_start.elapsed().as_nanos();
                 unsafe {
                     l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -11336,7 +11350,7 @@ mod tests {
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(host.log_messages(), None);
                 assert_eq!(unsafe { std::slice::from_raw_parts(rb_ptr, bytes as usize) }, expected.as_slice());
-                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts.map(|n| n * repeats));
                 let mut ptr = std::ptr::null_mut();
                 let gpu_ns = unsafe {
                     time_rb.Map(0, None, Some(&mut ptr)).unwrap();
@@ -11349,10 +11363,10 @@ mod tests {
                 list.reset();
                 (ns, gpu_ns, record_ns)
             };
-            run(0); run(2);
+            run(0, 1); run(2, 1);
             for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let times = order.map(|arm| run(arm * 2));
+                let times = order.map(|arm| run(arm * 2, 1));
                 let ns = times.map(|t| t.0);
                 let gpu_ns = times.map(|t| t.1);
                 let record_ns = times.map(|t| t.2);
@@ -11364,15 +11378,27 @@ mod tests {
                 assert!(std::ptr::eq(select_sanitize_homogeneous(&homogeneous, None, params), &homogeneous));
                 assert!(std::ptr::eq(select_sanitize_homogeneous(&homogeneous, Some(&u16_pso), params),
                     if specialized { &u16_pso } else { &homogeneous }));
-                run(1); run(2);
+                run(1, 1); run(2, 1);
                 for block in 0..24 {
                     for control in [true, false] {
                         let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                        let times = order.map(|arm| run(if control { 1 } else { arm + 1 }));
+                        let times = order.map(|arm| run(if control { 1 } else { arm + 1 }, 1));
                         let ns = times.map(|t| t.0);
                         let gpu_ns = times.map(|t| t.1);
                         let record_ns = times.map(|t| t.2);
                         println!("SANITIZE_U16_SPECIALIZED tasks={n} case={case} specialized={specialized} aa={control} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                    }
+                }
+                // Independent paired blocks with 32 real dispatch recordings
+                // amortize clock quantization without changing the single-run oracle.
+                for block in 0..24 {
+                    for control in [true, false] {
+                        let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                        let times = order.map(|arm| run(if control { 1 } else { arm + 1 }, 32));
+                        let ns = times.map(|t| t.0);
+                        let gpu_ns = times.map(|t| t.1);
+                        let record_ns = times.map(|t| t.2);
+                        println!("SANITIZE_RECORD_BATCH tasks={n} case={case} specialized={specialized} aa={control} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact repeats=32");
                     }
                 }
             }
