@@ -545,7 +545,7 @@ const NATIVE_MINIMUM_BASE: u32 = 0x20_0000;
 pub const NATIVE_MINIMUM_OOB: u32 = 1 << 31;
 /// All admitted fixed offsets are below this bit. A flagged view is
 /// shorter than its minimum end (at most 4108 bytes).
-pub const NATIVE_MINIMUM_SENTINEL_BIT: u32 = 1 << 13;
+pub const NATIVE_MINIMUM_SENTINEL_BIT: u32 = NATIVE_MINIMUM_OOB;
 
 pub fn native_minimum_index(index: u32, len: u32, end: u32) -> Option<u32> {
     if index & NATIVE_MINIMUM_OOB != 0 { return None; }
@@ -4048,7 +4048,7 @@ fn native_minimum_sentinel_stays_beyond_flagged_extent() {
             for len in [0,end-1,end,end+4,u32::MAX] {
                 for index in [0,1,17,0x7fff_ffff] {
                     let packed=native_minimum_index(index,len,end).unwrap();
-                    let at=off|((packed>>18)&NATIVE_MINIMUM_SENTINEL_BIT);
+                    let at=off|(packed&NATIVE_MINIMUM_SENTINEL_BIT);
                     assert_eq!(packed & !NATIVE_MINIMUM_OOB,index);
                     if len<end {
                         assert!(at>=len && at.checked_add(width).is_some());
