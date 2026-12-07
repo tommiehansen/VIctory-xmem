@@ -15,6 +15,7 @@ pub static SPAN:AtomicUsize=AtomicUsize::new(0);
 pub static READBACK:AtomicUsize=AtomicUsize::new(0);
 pub static ITEM_COPY:AtomicUsize=AtomicUsize::new(0);
 pub static ITEM_FREE:AtomicUsize=AtomicUsize::new(0);
+static WATER:[AtomicUsize;5]=[const{AtomicUsize::new(0)};5];
 
 /// The renderer must provide native card-written readback allocation and
 /// copy/free integration before the unified pager hooks are installed.
@@ -82,11 +83,18 @@ fn native_handlers()->table::Handlers{
             handler(pieces::vertex_copy_filled_1 as *const () as usize,&pieces::FILLS[1]),
             handler(pieces::vertex_copy_filled_2 as *const () as usize,&pieces::FILLS[2]),
         ],
+        water:[
+            handler(water_view as *const () as usize,&WATER[0]),
+            handler(water_setup as *const () as usize,&WATER[1]),
+            handler(water_target as *const () as usize,&WATER[2]),
+            handler(water_item as *const () as usize,&WATER[3]),
+            handler(water_query as *const () as usize,&WATER[4]),
+        ],
         lifecycle:victory_loader::semantic_events::Replacements{create:pieces::create,lock:pieces::lock},
     }
 }
 
-/// One pre-title activation path for all 55 sites. The launcher must use
+/// One pre-title activation path for all 60 sites. The launcher must use
 /// this instead of either separate root-size or heap/lifecycle install.
 /// Not selected by the launcher until full production qualification passes.
 ///
@@ -118,7 +126,7 @@ pub unsafe fn install_native(hash:&str,base:usize,size:usize)->Result<(),victory
 }
 
 /// Start destination tracking before title execution, not after first read.
-/// The caller has committed the complete 55-site transaction and shared handlers.
+/// The caller has committed the complete 60-site transaction and shared handlers.
 pub unsafe fn activate_storage_tracking(){crate::stream_dest::track();}
 
 // Use the prereserved window size when the title already selected one.
@@ -348,5 +356,115 @@ mod tests{
         assert_eq!(arena_size(65536,0x10000,0),Some(65536));
         assert_eq!(arena_size(0,0,0),None);
         assert_eq!(arena_size(65537,0,0),None);
+    }
+}
+
+
+// GPL-3.0-or-later: pinned LARP copyback.rs water/region ABI.
+// Keep the original creation/clear paths for mixed legacy targets. Only
+// fill missing CPU mappings, with exact layout admission in the renderer.
+unsafe fn water_get<T:Copy>(at:usize)->T{unsafe{(at as *const T).read_unaligned()}}
+unsafe fn water_put<T>(at:usize,value:T){unsafe{(at as *mut T).write_unaligned(value)}}
+
+unsafe fn water_buffer(texture:usize)->Option<usize>{
+    if texture==0{return None;}
+    victory_gpu::semantic_copyback::direct_texture_buffer(unsafe{water_get(texture+0x20)})
+}
+
+extern "system" fn water_view(view:usize,rtgt:usize,arg:usize)->u64{
+    unsafe{
+        let original:extern "system" fn(usize,usize,usize)->u64=std::mem::transmute(WATER[0].load(Ordering::Acquire));
+        let result=original(view,rtgt,arg);
+        if view==0 || rtgt==0 || result==u64::MAX || water_get::<usize>(view)!=rtgt
+            || water_get::<usize>(view+8)!=0 || (water_get::<u8>(rtgt+0x12)>>1)&0xf!=0{return result;}
+        if let Some(address)=water_buffer(water_get(rtgt+8)){
+            water_put(view+8,address);
+            return address as u64;
+        }
+        result
+    }
+}
+
+extern "system" fn water_target(object:usize,format:u64,width:u64,height:u64,cpu:u64)->u64{
+    unsafe{
+        let original:extern "system" fn(usize,u64,u64,u64,u64)->u64=std::mem::transmute(WATER[2].load(Ordering::Acquire));
+        let result=original(object,format,width,height,cpu);
+        if object!=0 && water_get::<usize>(object+0x10)==0{
+            let rtgt=water_get::<usize>(object);
+            if rtgt!=0{
+                if let Some(address)=water_buffer(water_get(rtgt+8)){water_put(object+0x10,address);}
+            }
+        }
+        result
+    }
+}
+
+extern "system" fn water_item(item:usize,layout:usize)->u64{
+    unsafe{
+        let original:extern "system" fn(usize,usize)->u64=std::mem::transmute(WATER[3].load(Ordering::Acquire));
+        let result=original(item,layout);
+        if item!=0{let _=water_buffer(water_get(item+0x288));}
+        result
+    }
+}
+
+extern "system" fn water_query(memory:usize,resource:usize)->u64{
+    if let Some(address)=victory_gpu::semantic_copyback::direct_texture_buffer(resource){return address as u64;}
+    let original:extern "system" fn(usize,usize)->u64=unsafe{std::mem::transmute(WATER[4].load(Ordering::Acquire))};
+    original(memory,resource)
+}
+
+// Resolve every missing view before changing any query fields. If the
+// native layout cannot be proved, preserve the complete original path.
+extern "system" fn water_setup(query:usize,slots:usize,a:f32,b:f32,c:f32)->u64{
+    unsafe{
+        let original:extern "system" fn(usize,usize,f32,f32,f32)->u64=std::mem::transmute(WATER[1].load(Ordering::Acquire));
+        if query==0 || slots==0{return original(query,slots,a,b,c);}
+        let mut views=[(0usize,0u64);6];
+        let mut direct=false;
+        for k in 0..3{
+            if water_get::<u32>(slots+8+16*k)==0{return original(query,slots,a,b,c);}
+            for (j,slot) in [0x50usize,0x68].into_iter().enumerate(){
+                let view=water_get::<usize>(slots+slot+8*k);
+                if view==0{return original(query,slots,a,b,c);}
+                let rtgt=water_get::<usize>(view+0x10);
+                if rtgt==0{return original(query,slots,a,b,c);}
+                let texture=water_get::<usize>(rtgt+8);
+                if texture==0{return original(query,slots,a,b,c);}
+                let address=water_get::<usize>(view+0x18);
+                let address=if address!=0{address}else{
+                    let Some(address)=water_buffer(texture) else{return original(query,slots,a,b,c);};
+                    direct=true;
+                    address
+                };
+                let dimensions=u64::from(water_get::<u16>(texture+0x3A))<<32
+                    |u64::from(water_get::<u16>(texture+0x38));
+                views[2*k+j]=(address,dimensions);
+            }
+        }
+        if !direct{return original(query,slots,a,b,c);}
+        let base=CONFIG.get().expect("pager configured").base;
+        let call=|rva:usize|{let f:extern "system" fn()->u64=std::mem::transmute(base+rva);f()};
+        call(0xB_4760);
+        let first=water_get::<u64>(base+0x7ED_03D0)!=0;
+        call(0xB_46E0);
+        let both=first && water_get::<u64>(base+0x7EC_8950)!=0;
+        call(0xB_4670);
+        water_put(query+0xC,3u32);
+        if !both || water_get::<u64>(base+0x7ED_0410)==0{return 0;}
+        let layout=water_get::<u64>(base+0x7EC_8940);
+        for k in 0..3{
+            for (j,offset) in [0x18usize,0x78].into_iter().enumerate(){
+                let at=query+32*k+offset;
+                let (address,dimensions)=views[2*k+j];
+                water_put(at,address);
+                water_put(at+8,dimensions);
+                water_put(at+16,layout);
+            }
+        }
+        water_put(query+4,a);water_put(query+8,b);water_put(query,c);
+        water_put(query+0xD0,base+0x7EC_8678);
+        water_put(query+0xD8,water_get::<f32>(base+0xA91_D740));
+        1
     }
 }

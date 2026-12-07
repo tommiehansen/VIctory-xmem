@@ -244,7 +244,14 @@ pub const PIECES: Pieces = Pieces {
 };
 
 /// Every function site of the group, named (the patches are [`LOADS`]).
-pub fn sites() -> [(&'static str, &'static Site); 16] {
+// Pinned LARP 52b27468 water/region readback function boundaries.
+pub const WATER_VIEW:Site=Site{at:0x1FE_2E30,len:7,hash:"b5f350944d522a7931d90ccf29586793029e98b63a69dbac975909953924a23d",rip_relative:&[]};
+pub const WATER_SETUP:Site=Site{at:0x4F4_1850,len:8,hash:"76d1e71ce9e45dedfb57764dcc4c5b9456790bbe482252c548f46052dfdee99a",rip_relative:&[]};
+pub const WATER_TARGET:Site=Site{at:0x291_3410,len:6,hash:"4fce39fc613bb9398a0ea8a646e1189f0e86ef578b3745fd216f42910f842820",rip_relative:&[]};
+pub const WATER_ITEM:Site=Site{at:0x292_60E0,len:7,hash:"f48b142acdb1234e1c550077a016e853968d4467db77e305b1d67f9d336d5ef3",rip_relative:&[]};
+pub const WATER_QUERY:Site=Site{at:0x149_1356,len:5,hash:"096075eae656f84df1c2839480fd348a08d7e761aec8036eb0d99c5381a4b243",rip_relative:&[]};
+
+pub fn sites() -> [(&'static str, &'static Site); 20] {
     [
         ("xmem_pager_init", &PAGER_INIT),
         ("xmem_pager_alloc_resource_map", &ALLOC_MAP),
@@ -262,6 +269,10 @@ pub fn sites() -> [(&'static str, &'static Site); 16] {
         ("gbuf_vertex_copy_fill_q", &FILLS[0]),
         ("gbuf_vertex_copy_fill_from_editor_q", &FILLS[1]),
         ("gbuf_vertex_copy_fill_b_q", &FILLS[2]),
+        ("tex_rtgt_cpu_view_init_q",&WATER_VIEW),
+        ("tex_water_query_cpu_views_setup_q",&WATER_SETUP),
+        ("tex_water_uav_target_create_cpu_view_q",&WATER_TARGET),
+        ("tex_water_query_item_create",&WATER_ITEM),
     ]
 }
 
@@ -269,7 +280,7 @@ pub fn sites() -> [(&'static str, &'static Site); 16] {
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Owner { Lifecycle, Root, Pager }
 
-/// The 16 function hooks have exactly one owner; 13 additional rewrites
+/// The 20 function hooks have exactly one owner; 13 additional rewrites
 /// belong to Pager. The shared lifecycle/root handlers need explicit
 /// integration, not a second detour of their entrypoints.
 pub fn owner(site:&Site)->Owner {
@@ -299,24 +310,27 @@ pub struct Handlers {
     pub bvh_geometry:Handler,
     pub uav_alias:Handler,
     pub fills:[Handler;3],
+    pub water:[Handler;5],
     pub lifecycle:crate::semantic_events::Replacements,
 }
 
 #[cfg(windows)]
 impl Handlers {
-    fn plan(&self)->[(&'static Site,&Handler);14] {
+    fn plan(&self)->[(&'static Site,&Handler);18] {
         [(&PAGER_INIT,&self.pager_init),(&ALLOC_MAP,&self.alloc_map),
             (&FREE_MAP,&self.free_map),(&SPAN_ENCODE,&self.span_encode),
             (&READBACK_DEST,&self.readback_dest),
             (&ITEM_COPY,&self.item_copy),(&ITEM_FREE,&self.item_free),
             (&GRAPHICS_ROOT_VIEW,&self.graphics_root),(&COMPUTE_ROOT_VIEW,&self.compute_root),
             (&BVH_GEOMETRY,&self.bvh_geometry),(&UAV_ALIAS,&self.uav_alias),
-            (&FILLS[0],&self.fills[0]),(&FILLS[1],&self.fills[1]),(&FILLS[2],&self.fills[2])]
+            (&FILLS[0],&self.fills[0]),(&FILLS[1],&self.fills[1]),(&FILLS[2],&self.fills[2]),
+            (&WATER_VIEW,&self.water[0]),(&WATER_SETUP,&self.water[1]),
+            (&WATER_TARGET,&self.water[2]),(&WATER_ITEM,&self.water[3])]
     }
 }
 
 /// Install the complete reference group together with the existing
-/// lifecycle and HeapFeed owners (55 unique sites). The caller must choose this instead
+/// lifecycle and HeapFeed owners (60 unique sites). The caller must choose this instead
 /// of separate lifecycle/root installation, before any title thread runs.
 /// # Safety
 /// All replacements implement the pinned ABI; no partially wired Pieces
@@ -338,16 +352,21 @@ pub unsafe fn install(hash:&str,base:usize,size:usize,handlers:Handlers,
         }
         unsafe{detour::displaced(base,size,site)?;}
     }
+    let query=&handlers.water[4];
+    if query.address==0 || query.original.load(std::sync::atomic::Ordering::Acquire)!=0
+        || extra.iter().any(|(_,h)|std::ptr::eq(h.original,query.original)){return Err(Error::AlreadyAttempted);}
+    if unsafe{detour::call_target(base,size,&WATER_QUERY)?}!=base+0x4FD_2940{return Err(Error::Differs);}
     for site in crate::semantic_events::sites(){unsafe{detour::displaced(base,size,site)?;}}
     for patch in &LOADS{unsafe{patch.original(base,size)?;}}
     unsafe{crate::heap_events::preflight(base,size)?;}
     crate::semantic_events::claim_install()?;
     crate::heap_events::claim_install()?;
-    let mut transaction=detour::Transaction::new(55);
+    let mut transaction=detour::Transaction::new(60);
     unsafe{crate::semantic_events::place_in(base,size,&mut transaction)?;}
     for (site,h) in extra{
         unsafe{transaction.place(base,size,site,h.address,h.original)?;}
     }
+    unsafe{transaction.call(base,size,&WATER_QUERY,query.address,query.original)?;}
     for patch in &LOADS{unsafe{transaction.patch(base,size,patch)?;}}
     unsafe{crate::heap_events::place_in(base,size,&mut transaction)?;}
     crate::semantic_events::publish_pager(sinks,handlers.lifecycle);
@@ -362,12 +381,13 @@ mod tests {
     fn overlap(a:usize,n:usize,b:usize,m:usize)->bool {a<b+m && b<a+n}
 
     #[test]
-    fn all_55_sites_including_cache_leaf_and_readback_are_disjoint(){
+    fn all_60_sites_including_cache_leaf_and_readback_are_disjoint(){
         let mut ranges:Vec<_>=crate::semantic_events::sites().iter().map(|s|(s.at,s.len)).collect();
         ranges.extend(sites().iter().filter(|(_,s)|owner(s)!=Owner::Lifecycle).map(|(_,s)|(s.at,s.len)));
         ranges.extend(LOADS.iter().map(|p|(p.at,p.len)));
         ranges.extend(crate::heap_events::ranges());
-        assert_eq!(ranges.len(),55);
+        ranges.push((WATER_QUERY.at,WATER_QUERY.len));
+        assert_eq!(ranges.len(),60);
         ranges.sort_unstable();
         for pair in ranges.windows(2){assert!(pair[0].0+pair[0].1<=pair[1].0,"overlap: {pair:?}");}
     }
@@ -383,7 +403,7 @@ mod tests {
     #[test]
     fn reference_sites_have_one_owner_and_disjoint_rewrites() {
         let functions=sites();
-        assert_eq!(functions.len()+LOADS.len(),29);
+        assert_eq!(functions.len()+LOADS.len(),33);
         assert_eq!(functions.iter().filter(|(_,s)|owner(s)==Owner::Lifecycle).count(),2);
         assert_eq!(functions.iter().filter(|(_,s)|owner(s)==Owner::Root).count(),2);
         for (i,(name,site)) in functions.iter().enumerate() {

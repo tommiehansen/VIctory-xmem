@@ -131,6 +131,23 @@ pub unsafe fn displaced(base: usize, size: usize, site: &Site) -> Result<Vec<u8>
     Ok(there.to_vec())
 }
 
+/// Validate a direct CALL without relocating it as a function prologue.
+pub unsafe fn call_target(base:usize,size:usize,site:&Site)->Result<usize,Error>{
+    let bytes=unsafe{displaced(base,size,site)?};
+    if bytes.len()!=5 || bytes[0]!=0xe8 || !site.rip_relative.is_empty(){return Err(Error::Differs);}
+    let next=base+site.at+5;
+    let offset=i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+    let target=next.checked_add_signed(offset as isize).ok_or(Error::Outside)?;
+    if target<base || target>=base+size{return Err(Error::Outside);}
+    Ok(target)
+}
+
+pub fn call_entry(target:usize,relay:usize)->Result<Vec<u8>,Error>{
+    let mut entry=entry_code(target,5,relay)?;
+    entry[0]=0xe8;
+    Ok(entry)
+}
+
 /// The code of one slot at `relay`, for the function at `target` whose first
 /// bytes are `displaced`: the relay to `handler`, the displaced bytes copied
 /// to `relay + JUMP_LEN` with each RIP-relative displacement (at the offsets
@@ -385,6 +402,37 @@ impl Transaction {
         let entry=leaf_entry(leaf.len,handler)?;
         unsafe{detour_leaf(base,size,leaf,handler,original)?;}
         self.placed.push((base+leaf.at,bytes,entry,Some(original)));
+        Ok(())
+    }
+
+    /// Retarget a pinned direct call; its original return address and ABI
+    /// remain unchanged. The relay is retained for process lifetime.
+    #[cfg(windows)]
+    pub(crate) unsafe fn call(&mut self,base:usize,size:usize,site:&Site,
+        handler:usize,original:&'static AtomicUsize)->Result<(),Error>{
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ,PAGE_EXECUTE_READWRITE,VirtualProtect};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        self.placed.try_reserve(1).map_err(|_|Error::NoRoom)?;
+        let _one=crate::console_insn::PATCHING.lock().unwrap_or_else(|e|e.into_inner());
+        let target=unsafe{call_target(base,size,site)?};
+        let bytes=unsafe{displaced(base,size,site)?};
+        let at=base+site.at;
+        let relay=crate::tls::near(at,0).map_err(|_|Error::NoRoom)? as usize;
+        let entry=call_entry(at,relay)?;
+        let mut code=JUMP.to_vec();
+        code.extend_from_slice(&(handler as u64).to_le_bytes());
+        unsafe{
+            let mut old=0;
+            if VirtualProtect(relay as *const _,PAGE,PAGE_EXECUTE_READWRITE,&mut old)==0{return Err(Error::Protect);}
+            std::ptr::copy_nonoverlapping(code.as_ptr(),relay as *mut u8,code.len());
+            if VirtualProtect(relay as *const _,PAGE,PAGE_EXECUTE_READ,&mut old)==0
+                || FlushInstructionCache(GetCurrentProcess(),relay as *const _,code.len())==0{return Err(Error::Protect);}
+            publish_entry(at,&bytes,&entry)?;
+        }
+        original.store(target,Ordering::Release);
+        self.placed.push((at,bytes,entry,Some(original)));
         Ok(())
     }
 
