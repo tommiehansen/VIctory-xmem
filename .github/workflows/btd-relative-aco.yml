@@ -27,11 +27,11 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, time, urllib.request
-          url='https://api.github.com/repos/tommiehansen/VIctory-xmem/actions/runs/47737404051'
+          url='https://api.github.com/repos/tommiehansen/VIctory-xmem/actions/runs/47743385502'
           for i in range(60):
               req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
               with urllib.request.urlopen(req,timeout=30) as f: r=json.load(f)
-              assert r['head_sha']=='e56348cb916fc3e0a244cd0a95332d0134f0b6c7'
+              assert r['head_sha']=='2217a69b78c793d54b28e1760dde3e056137fb19'
               if r['status']=='completed':
                   assert r['conclusion']=='success',r['conclusion']
                   break
@@ -42,7 +42,7 @@ jobs:
         with:
           name: static-fp16-validation
           repository: tommiehansen/VIctory-xmem
-          run-id: 47737404051
+          run-id: 47743385502
           github-token: ${{ github.token }}
           path: compute-input/fp16
       - name: Verify pinned FP16 exports
@@ -50,19 +50,18 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p offline-export
-          for literal in 240 241 244 245 246 247; do
-            for arm in 0 1; do
-              cp "$(find compute-input/fp16 -name static-scale-$literal-$arm.dxil -print -quit)" "offline-export/fp16-$literal-$arm.dxil"
-            done
+          for arm in 0 1; do
+            cp "$(find compute-input/fp16 -name range-scale-chain-$arm.dxil -print -quit)" "offline-export/fp16-range-$arm.dxil"
           done
-          log_non="$(find compute-input/fp16 -name fp16-noncancelling.log -print -quit)"
-          test "$(grep -c 'STATIC_FP16_NONCANCELLING literal=' "$log_non")" -eq 12
-          cp "$log_non" offline-export/fp16-noncancelling.txt
+          log_var="$(find compute-input/fp16 -name fp16-variable.log -print -quit)"
+          test "$(grep -c 'STATIC_FP16_VARIABLE arm=.* cases=64' "$log_var")" -eq 2
+          test "$(grep -c 'STATIC_FP16_VARIABLE_FALLBACK exact=3' "$log_var")" -eq 1
+          cp "$log_var" offline-export/fp16-variable.txt
           log="$(find compute-input/fp16 -name fp16.log -print -quit)"
           test "$(grep -c 'STATIC_FP16_EXACT arm=' "$log")" -eq 2
           test "$(grep -c 'STATIC_FP16_FALLBACK name=' "$log")" -eq 6
           cp "$log" offline-export/fp16-exact.txt
-          printf '%s\n' '586 e56348cb916fc3e0a244cd0a95332d0134f0b6c7 47737404051' > offline-export/production-revision.txt
+          printf '%s\n' '586 2217a69b78c793d54b28e1760dde3e056137fb19 47743385502' > offline-export/production-revision.txt
       - name: Preflight compiler harness and cache compression
         shell: bash
         run: |
