@@ -6473,8 +6473,45 @@ impl HostList {
         self.prepare_native_raw(&prepared)
     }
 
-    pub(crate) fn retain_mixed_native_lease(&self,lease:crate::records::NativeRawLease) {
-        self.deferred().native_raw.push(lease);
+    // Mixed uses the existing recording-local exact-entry registry, never
+    // a separate resource cache. No new entry is committed until the final
+    // identity proof and residual snapshot reservation both succeed.
+    pub(crate) fn prepare_mixed_raw<T>(&self,keys:&[crate::records::NativeRawKey],
+        prepared:&[crate::records::NativeRawPrepared],finish:impl FnOnce()->Option<T>)->Option<(Vec<u32>,T)>{
+        if keys.len()!=prepared.len() || keys.is_empty() || keys.len()>8{return None;}
+        let cache=Self::native_raw_cache_enabled();
+        let mut deferred=self.deferred();
+        let mut indices=[0u32;8];
+        let mut missing=[0usize;8];
+        let mut selected=[prepared.first()?;8];
+        let mut count=0usize;
+        for (i,key) in keys.iter().enumerate(){
+            if cache && let Some(&index)=deferred.native_raw_entries.get(key){
+                indices[i]=index;
+            }else{
+                missing[count]=i;
+                selected[count]=&prepared[i];
+                count+=1;
+            }
+        }
+        let lease=if count==0{None}else{
+            let lease=crate::records::native_raw_publish_mixed_selected(&selected[..count])?;
+            for (n,&i) in missing[..count].iter().enumerate(){
+                indices[i]=lease.index().checked_add(n as u32)?;
+            }
+            Some(lease)
+        };
+        // Any failure here drops only the uncommitted new lease.
+        let result=finish()?;
+        if let Some(lease)=lease{deferred.native_raw.push(lease);}
+        if cache{
+            for (key,&index) in keys.iter().zip(&indices[..keys.len()]){
+                if deferred.native_raw_entries.len()<8192{
+                    deferred.native_raw_entries.entry(key.clone()).or_insert(index);
+                }
+            }
+        }
+        Some((indices[..keys.len()].to_vec(),result))
     }
 
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<Vec<u32>> {
