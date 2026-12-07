@@ -465,12 +465,14 @@ fn pieces(
     dst: *mut u8,
     len: usize,
 ) -> Result<(), bool> {
-    let mut at = 0;
-    while at < len {
-        let ((mirror, offset), n) = next_copy(len - at, reader.capacity, |n| {
-            crate::um::mirror_at((src + at) as u64, n as u64)
-        })
-        .ok_or(false)?;
+    pieces_resolved(reader,queue,src,dst,len,|address,n|crate::um::mirror_at(address as u64,n as u64))
+}
+
+fn pieces_resolved(reader:&Reader,queue:&Queue,src:usize,dst:*mut u8,len:usize,
+    mut resolve:impl FnMut(usize,usize)->Option<(ID3D12Resource,u64)>)->Result<(),bool>{
+    let mut at=0;
+    while at<len {
+        let ((mirror,offset),n)=next_copy(len-at,reader.capacity,|n|resolve(src+at,n)).ok_or(false)?;
         if let Err(late) = reader.copy(queue, &mirror, offset, n) {
             if late {
                 // The queue may still read this resource. The reader and
@@ -635,4 +637,40 @@ mod tests {
         }
         assert!(!read(at, std::ptr::null_mut(), LEAST - 1));
     }
+}
+
+#[cfg(test)]
+pub(crate) struct PrResolvedReader {
+    reader:Reader,
+    queue:&'static Queue,
+    mirror:ID3D12Resource,
+    start:usize,
+    len:usize,
+}
+#[cfg(test)]
+impl PrResolvedReader {
+    pub(crate) fn new(start:usize,pattern:&[u8])->Self {
+        let host=crate::host::host().expect("D3D12 host");
+        let len=pattern.len();
+        let (upload,ptr)=host.upload_buffer(len as u64).unwrap();
+        unsafe{std::ptr::copy_nonoverlapping(pattern.as_ptr(),ptr,len);}
+        let mirror=host.uav_buffer(len as u64).unwrap();
+        let seed=host.new_list().unwrap();
+        unsafe {
+            seed.list.ResourceBarrier(&[crate::host::transition(&mirror,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
+            seed.list.CopyBufferRegion(&mirror,0,&upload,0,len as u64);
+            seed.list.ResourceBarrier(&[crate::host::transition(&mirror,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        seed.close();
+        host.execute(&[&seed]);
+        Self{reader:Reader::new(host).unwrap(),queue:queue(&host.device).unwrap(),mirror,start,len}
+    }
+    pub(crate) fn read(&self,dst:*mut u8,src:usize,len:usize)->bool {
+        pieces_resolved(&self.reader,self.queue,src,dst,len,|address,n|{
+            let offset=address.checked_sub(self.start)?;
+            (offset.checked_add(n)?<=self.len).then(||(self.mirror.clone(),offset as u64))
+        }).expect("actual copy and fence");
+        true
+    }
+    pub(crate) fn submitted(&self)->u64{*self.queue.sent.lock().unwrap()}
 }
