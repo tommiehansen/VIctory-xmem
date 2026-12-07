@@ -291,8 +291,12 @@ impl HostList {
         // registered the destination write but did not retain the root views.
         // Acquire the ordinary list-owned leases only after all refusal checks.
         if src_id.is_none(){
-            from.refresh(self,src,src_len);
-            to.refresh(self,dst,dst_len);
+            // The exact extents were checked above. Keep the same two
+            // refresh keys, residency requests and Arc leases, but hold
+            // the list's deferred guard once for the ordered pair.
+            let mut deferred=self.deferred();
+            deferred.refresh(&from,src as usize,src_len as usize);
+            deferred.refresh(&to,dst as usize,dst_len as usize);
         }
         // Keep both waits and every admission/lease check. The opt-in
         // enhanced route changes only recording after complete admission.

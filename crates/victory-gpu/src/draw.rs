@@ -2012,6 +2012,40 @@ impl State {
         self.bind_with_replication::<false>(list,p,compute,None,false)
     }
 
+    // Bind only when a command actually uses the guest descriptor heaps.
+    // Keep host_heaps and both root caches describing recorded GPU state.
+    #[inline]
+    fn bind_guest_heaps(&mut self, list:&HostList, canon:&crate::records::Canon) {
+        // Heaps first: a root signature with directly indexed heaps must be set
+        // after them, with both a view heap and a sampler heap bound.
+        if self.host_heaps != self.heaps {
+            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+            for &h in &self.heaps {
+                if h == 0 {
+                    continue;
+                }
+                let title_heap = crate::descriptor::heap(h as This);
+                if title_heap.samplers()
+                    && let Some(host_heap) = title_heap.host()
+                {
+                    sampler_heap = Some(host_heap.heap.clone());
+                }
+            }
+            let view_heap = canon.host.heap.clone();
+            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            list.keep(&view_heap);
+            heaps.push(Some(view_heap));
+            if let Some(h) = sampler_heap {
+                list.keep(&h);
+                heaps.push(Some(h));
+            }
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+    }
+
     // Compile the ordinary bind without any capture branches. Only the
     // narrowly admitted canonical replication dispatch instantiates true.
     fn bind_with_replication<const CAPTURE:bool>(&mut self,list:&HostList,p:&HostPipeline,compute:bool,
@@ -2039,33 +2073,11 @@ impl State {
                 self.heap_textures(list, canon.heap(), canon.host);
             }
         }
-        // Heaps first: a root signature with directly indexed heaps must be set
-        // after them, with both a view heap and a sampler heap bound.
-        if self.host_heaps != self.heaps {
-            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
-            for &h in &self.heaps {
-                if h == 0 {
-                    continue;
-                }
-                let title_heap = crate::descriptor::heap(h as This);
-                if title_heap.samplers()
-                    && let Some(host_heap) = title_heap.host()
-                {
-                    sampler_heap = Some(host_heap.heap.clone());
-                }
-            }
-            let view_heap = canon.host.heap.clone();
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            list.keep(&view_heap);
-            heaps.push(Some(view_heap));
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+        // The independent vector root signature contains only root
+        // descriptors and constants. It cannot consume the guest heaps.
+        // On refusal bind the heaps before restoring the saved guest root.
+        if !defer_guest {
+            self.bind_guest_heaps(list, canon);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -4586,6 +4598,7 @@ impl State {
             if let Some((param,dwords,values))=binding.deferred.as_ref(){
                 // The ordinary bind already performed every CPU-side action.
                 // Restore only the guest commands that were never emitted.
+                self.bind_guest_heaps(list, crate::records::canon());
                 let root=p.root.as_raw() as usize;
                 let pipeline=p.pso.as_raw() as usize;
                 unsafe{
@@ -6886,6 +6899,7 @@ fn dr39_replication_state_exact() {
         vector_hits+=actual_vector;
         if actual_vector!=0{
             assert_eq!(rep::STATE_TEST_DEFERRED.get(),1,"guest root commands must be deferred");
+            assert_eq!(state.host_heaps,[0;2],"vector must not bind unused guest heaps");
             assert_eq!(state.host_pipeline,0);
             assert_eq!(state.host_roots[1],0);
         }
@@ -6969,6 +6983,7 @@ fn dr39_replication_state_exact() {
             assert_eq!(rep::STATE_TEST_HITS.get(),1);
             assert_eq!(rep::STATE_TEST_VECTOR_HITS.get(),1);
             assert_ne!(state.host_pipeline,0);assert_ne!(state.host_roots[1],0);
+            assert_eq!(state.host_heaps,state.heaps,"ordinary rebind restores guest heaps");
             unsafe{
                 list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
@@ -7009,6 +7024,7 @@ fn dr39_replication_state_exact() {
             assert_eq!(rep::STATE_TEST_HITS.get(),1);
             assert_eq!(rep::STATE_TEST_DEFERRED.get(),2);
             assert_eq!(rep::STATE_TEST_DEFERRED_FALLBACK.get(),1);
+            assert_eq!(state.host_heaps,state.heaps,"refused replacement restores guest heaps");
             unsafe{
                 list.list.ResourceBarrier(&[crate::host::transition(&destination,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.list.CopyBufferRegion(&back,0,&destination,0,DST_BYTES);
