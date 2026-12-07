@@ -1586,15 +1586,21 @@ mod tests {
                 let other=crate::resource::host_copy(pair[1]).unwrap();
                 assert!(!Arc::ptr_eq(&depth,&other));
                 assert!(!Arc::ptr_eq(twin.as_ref().unwrap(),&crate::resource::twin(pair[1]).unwrap()));
-                let switch=host.new_list().unwrap();
                 let alias_barrier=|before:Option<&ID3D12Resource>,after:&ID3D12Resource|D3D12_RESOURCE_BARRIER{
                     Type:D3D12_RESOURCE_BARRIER_TYPE_ALIASING,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous:D3D12_RESOURCE_BARRIER_0{Aliasing:std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER{
-                        pResourceBefore:unsafe{std::mem::transmute_copy(&before)},
+                        pResourceBefore:before.map_or_else(||std::mem::ManuallyDrop::new(None),
+                            |r|unsafe{std::mem::transmute_copy(r)}),
                         pResourceAfter:unsafe{std::mem::transmute_copy(after)}
                     })}
                 };
+                // Alias activation must precede the next list's state
+                // prelude, not occur after its implicit state transitions.
+                let switch=host.new_list().unwrap();
                 unsafe{switch.list.ResourceBarrier(&[alias_barrier(None,&other.texture)]);}
+                switch.close();
+                host.execute(&[&switch]);
+                let switch=host.new_list().unwrap();
                 switch.twin_use(pair[1],false,true);
                 crate::list::ensure_state(&switch,pair[1],0x10);
                 let other_dsv=host.dsv(&other.texture,Some(&D3D12_DEPTH_STENCIL_VIEW_DESC{
