@@ -1,0 +1,59 @@
+name: HWRT single PSO index vector qualification
+on:
+  push:
+    branches:
+      - hwrt/634-single-pso-index-vector-20261207
+jobs:
+  qualify:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_GRAPH_BLOCKS: "8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --test-threads=1
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture 2>&1 | tee u32-graph.log
+          python - <<'PY'
+          import re
+          from collections import defaultdict
+          from statistics import median
+          data = defaultdict(dict)
+          for line in open("u32-graph.log", encoding="utf-8", errors="replace"):
+              m = re.search(r"SANITIZE_(U32_GRAPH|GRAPH_ADAPTIVE) tasks=(\d+) case=(\d+) (?:aa=(true|false) )?block=(\d+) order=\[([^\]]+)\] ns=\[([^\]]+)\] gpu_ns=\[([^\]]+)\] record_ns=\[([^\]]+)\] oracle=exact", line)
+              if not m:
+                  continue
+              kind, n, case, aa, block, order, *metrics = m.groups()
+              order = list(map(int, order.split(",")))
+              assert sorted(order) == [0, 0, 1, 1]
+              key = (kind, int(n), int(case), aa or "false")
+              assert int(block) not in data[key]
+              pairs = []
+              for raw in metrics:
+                  values = list(map(int, raw.split(",")))
+                  assert len(values) == 4 and min(values) > 0
+                  a = median([v for i,v in zip(order,values) if i == 0])
+                  b = median([v for i,v in zip(order,values) if i == 1])
+                  pairs.append((b/a-1)*100)
+              data[key][int(block)] = pairs
+          shapes = {(n,c) for n in range(2,8) for c in range(16)}
+          admitted = {(n,c) for n in (5,6,7) for c in (1,2,9,10,11,12,13,14)} | {(5,8),(5,15)}
+          expected = {("U32_GRAPH",n,c,aa) for n,c in admitted for aa in ("true","false")}
+          expected |= {("GRAPH_ADAPTIVE",n,c,"false") for n,c in shapes}
+          assert set(data) == expected
+          failed = 0
+          for key, rows in sorted(data.items()):
+              kind,n,c,aa = key
+              blocks = 24 if kind == "U32_GRAPH" else 8
+              assert set(rows) == set(range(blocks))
+              deltas = [median([v[i] for v in rows.values()]) for i in range(3)]
+              print("U32 QUAL", key, "wall/gpu/record", deltas)
+              if aa == "false" and (n,c) in admitted:
+                  failed += sum(d > 0 for d in deltas)
+          print("U32 qualification failures:", failed)
+          assert failed == 0
+          PY
