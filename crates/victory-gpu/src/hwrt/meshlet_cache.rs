@@ -31,9 +31,21 @@ struct Groups {
 impl Groups {
     fn new()->Self { Self {last_id:0,last_charge:0,last_count:0,rest:HashMap::with_hasher(DirectHashBuilder::seeded())} }
 
+    // Under pressure, try adding a reference to an already charged block.
+    // A miss must leave accounting completely untouched.
     #[inline]
-    fn contains(&self,id:u64)->bool {
-        self.last_id==id||self.rest.contains_key(&id)
+    fn add_existing(&mut self,id:u64,charge:u64)->bool {
+        if self.last_id==id {
+            debug_assert_eq!(self.last_charge,charge);
+            self.last_count+=1;
+            return true;
+        }
+        if let Some((old,count))=self.rest.get_mut(&id) {
+            debug_assert_eq!(*old,charge);
+            *count+=1;
+            return true;
+        }
+        false
     }
 
     #[inline(always)]
@@ -378,8 +390,8 @@ impl<T> MeshletCache<T> {
         // the block is shared and admits it; no duplicate hash lookup.
         let added = if self.bytes <= self.budget - charge {
             self.add_charge(group, charge)
-        } else if let Some(g) = group.filter(|g| self.groups.contains(g.get())) {
-            self.add_charge(Some(g), charge)
+        } else if group.is_some_and(|g| self.groups.add_existing(g.get(),charge)) {
+            0
         } else {
             // One-pass misses must not repeatedly displace useful cached
             // data. At full capacity admit new keys only after a second
@@ -520,6 +532,11 @@ mod tests {
         let mut g=Groups::new();
         assert_eq!(g.add(1,64),64);
         assert_eq!(g.add(2,128),128);
+        assert!(!g.add_existing(3,256));
+        assert!(g.add_existing(1,64));
+        assert!(g.add_existing(2,128));
+        assert_eq!(g.release(1),0);
+        assert_eq!(g.release(2),0);
         for _ in 0..256 {
             assert_eq!(g.add(1,64),0);
             assert_eq!(g.add(2,128),0);
