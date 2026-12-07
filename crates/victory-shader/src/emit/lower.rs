@@ -10508,35 +10508,51 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // A wide scalar load is a batch of independent immutable rows.
-        // Compute independent row deltas from one canonical origin.
-        // The 28-bit mask preserves wrapping 32-bit byte addresses.
+        // On the non-wrapping path, expose contiguous row offsets to the
+        // host compiler. Only the exceptional wrapping path needs masks.
         if let Some(residue) = row_residue.filter(|_| constant.is_none()) {
             let nrows = (residue + 4 * (count - 1)) / 16 + 1;
             if nrows >= 4 {
                 let four = self.s.m.i32(4);
                 let origin = self.s.m.bin(c, Bin::LShr, addr, four);
-                let row_mask = self.s.m.i32(0x0fff_ffff);
-                let mut addresses = Vec::with_capacity(nrows as usize);
-                addresses.push(origin);
-                for row in 1..nrows {
-                    let delta = self.s.m.i32(row);
-                    let index = self.s.m.bin(c, Bin::Add, origin, delta);
-                    addresses.push(self.s.m.bin(c, Bin::And, index, row_mask));
+                let max_origin = self.s.m.i32(0x0fff_ffff - (nrows - 1));
+                let nowrap = self.s.m.cmp(c, pred::IULE, origin, max_origin);
+                let (linear, wrapping, join) = (
+                    self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block()
+                );
+                self.s.m.terminate(c, Term::CondBr(nowrap, linear, wrapping));
+                let mut arms = Vec::with_capacity(2);
+                for (block, wrap) in [(linear, false), (wrapping, true)] {
+                    let mut batch = Vec::with_capacity(nrows as usize);
+                    let row_mask = self.s.m.i32(0x0fff_ffff);
+                    for row in 0..nrows {
+                        let delta = self.s.m.i32(row);
+                        let index = self.s.m.bin(block, Bin::Add, origin, delta);
+                        let index = if wrap && row != 0 {
+                            self.s.m.bin(block, Bin::And, index, row_mask)
+                        } else { index };
+                        let value = self.s.op(block, "cbufferLoadLegacy.i32",
+                            Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, index]);
+                        batch.push(value);
+                    }
+                    let mut values = Vec::with_capacity(count as usize);
+                    for k in 0..count {
+                        let byte = residue + 4 * k;
+                        values.push(self.s.m.extract(block, batch[(byte >> 4) as usize], (byte >> 2) & 3));
+                    }
+                    self.s.m.terminate(block, Term::Br(join));
+                    arms.push(values);
                 }
-                let mut batch = vec![None; nrows as usize];
-                for row in (1..nrows - 1).chain([0, nrows - 1]) {
-                    batch[row as usize] = Some(self.s.op(c, "cbufferLoadLegacy.i32",
-                        Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, addresses[row as usize]]));
-                }
+                self.cur = join;
                 #[cfg(all(test, windows))]
                 {
                     TEST_CBV_ROW_BATCH_HITS.set(TEST_CBV_ROW_BATCH_HITS.get() + nrows);
                     TEST_CBV_ROW_HITS.set(TEST_CBV_ROW_HITS.get() + count - nrows);
                 }
                 for k in 0..count {
-                    let byte = residue + 4 * k;
-                    let x = self.s.m.extract(c, batch[(byte >> 4) as usize].unwrap(), (byte >> 2) & 3);
-                    self.write(inst, Reg::S(code + k as u8), x, None);
+                    let phi = self.s.m.phi(join, self.s.t.i32);
+                    self.s.m.set_phi(phi, vec![(arms[0][k as usize], linear), (arms[1][k as usize], wrapping)]);
+                    self.write(inst, Reg::S(code + k as u8), phi, None);
                 }
                 return Ok(());
             }
