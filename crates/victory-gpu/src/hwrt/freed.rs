@@ -462,14 +462,23 @@ impl<K: AddressKey, V> Partitions<K, V> {
         }
         let mut keys = Vec::new();
         let spans = Spans::One((lo, hi));
-        for slot in shards_in(direct_mask(self.base, &spans)) {
-            let first = self.base.saturating_add((slot as u64) << BLOCK_SHIFT);
-            let last = first | ((1 << BLOCK_SHIFT) - 1);
-            // a complete direct shard needs no per-key range checks
-            if lo <= first && last < hi {
-                keys.extend(self.direct[slot].keys().copied());
-            } else {
+        let mask = direct_mask(self.base, &spans);
+        let full_lo = lo.checked_next_multiple_of(1u64 << BLOCK_SHIFT);
+        let full_hi = hi & !((1u64 << BLOCK_SHIFT) - 1);
+        let full = full_lo.filter(|&first| first < full_hi)
+            .map_or(0, |first| direct_mask(self.base, &Spans::One((first, full_hi))));
+        if full == 0 {
+            // retain the original filtered path when no shard is completely covered
+            for slot in shards_in(mask) {
                 keys.extend(self.direct[slot].keys().copied().filter(inside));
+            }
+        } else {
+            for slot in shards_in(mask) {
+                if full & (1u64 << slot) != 0 {
+                    keys.extend(self.direct[slot].keys().copied());
+                } else {
+                    keys.extend(self.direct[slot].keys().copied().filter(inside));
+                }
             }
         }
         let first = lo >> BAND_SHIFT;
