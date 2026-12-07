@@ -8,3 +8,5 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [Earlier PR description archive](pr-descriptions-20261206.md) (unchanged).
 
 - [DR XXI prior checkpoint](2026-12-07/PR-COMPLETION-DR21-947b9d65.md) — blob `947b9d65522d7b3d326f1ffaf73184b29c9d2646`.
+
+- [DR XXI A5 handoff and prior checkpoint](2026-12-07/PR-COMPLETION-DR21-960463a0.md) — blob `4c7c52cdcab9760022cf552498b4badde71bf80a`.
