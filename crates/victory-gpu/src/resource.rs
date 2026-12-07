@@ -5159,6 +5159,38 @@ mod tests {
         let second=[640usize,704];
         unmap(object,0,second.as_ptr().cast());
         expected[640..704].fill(0x92);
+        // Two CPU scopes can refer to the same native placement. A
+        // disjoint exact Unmap advances the shared CPU generation, not
+        // the GPU writer stamp or either pointer's lifetime.
+        let mut alias=null;
+        assert_eq!(create_at_address(null,address+1024,&buffer(256),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut alias),S_OK);
+        let mut alias_data=std::ptr::null_mut();
+        let alias_read=[0usize,256];
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(map(alias,0,alias_read.as_ptr().cast(),&mut alias_data),S_OK);
+        assert_eq!(alias_data,unsafe{mapped.add(1024)});
+        unsafe{
+            mapped.add(192).write_bytes(0x5d,32);
+            alias_data.add(16).write_bytes(0x6e,32);
+        }
+        let alias_prior=events::piece_view(address+1024,256).unwrap();
+        let alias_stamp=alias_prior.binding.read_stamp().unwrap();
+        let full_write=[192usize,224];
+        unmap(object,0,full_write.as_ptr().cast());
+        let next=events::piece_view(address+1024,256).unwrap();
+        assert_ne!(next.version.generation,alias_prior.version.generation);
+        assert!(next.same_view(&alias_prior));
+        assert_eq!(next.binding.read_stamp(),Some(alias_stamp));
+        let mut again=std::ptr::null_mut();
+        assert_eq!(map(alias,0,empty.as_ptr().cast(),&mut again),S_OK);
+        assert_eq!(again,alias_data);
+        assert_eq!(unsafe{std::slice::from_raw_parts(again.add(16),32)},&[0x6e;32]);
+        unmap(alias,0,empty.as_ptr().cast());
+        let alias_write=[16usize,48];
+        unmap(alias,0,alias_write.as_ptr().cast());
+        expected[192..224].fill(0x5d);
+        expected[1040..1072].fill(0x6e);
+        assert_eq!(resource_release(alias),0);
         let current=events::piece_view(address,4096).unwrap();
         assert!(current.binding.same_placement(&view.binding));
         let back=host.read_back_buffer(4096).unwrap();
@@ -5245,6 +5277,7 @@ mod tests {
         assert_eq!(resource_release(object),0);
         println!("DR15_NATIVE_DEFERRED_VALUE_EXACT bytes=8 overlap=4 boundary=1 native_wait=1");
         println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
+        println!("DR15_SCOPED_ALIAS_MAP_EXACT bytes=64 generation_advance=1 nested=1");
     }
 
     #[cfg(all(windows,feature="diagnostics"))]
