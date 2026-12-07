@@ -19,19 +19,12 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 ## DR — Kyty handoff acknowledged
 [Native GPU work elimination](DR-KYTY-NATIVE-GPU-HANDOFF.md): P0 accepted/queued, Dev critical native occlusion implementation and CI qualification; Dev2 compatible multi-draw census after active gates, implementation only when draw.rs ownership clear. PR exact provenance/license in Why. P1 deferred; preserve current allocations and exclusive stacks. See ACTIVE-CHECKPOINT for routing.
 
-## Dev — DR XLVIII (50% Occlusion / 25% Depth / 20% PSO / 5% #709)
-[Checkpoint XLVIII](DR-XLVIII-DEV-CHECKPOINT.md); [prior evidence XLVII](DR-XLVII-DEV-CHECKPOINT.md).
-- Occlusion: fused f23ca053 15/21, peak -95.615297%, six fallback FAIL. CI47888716475/47889087938/47889463892 SUCCESS. Snapshot 434da2e9 CI47893693824 SUCCESS 6/6 on/off +ABI, exact geometry/pixels. PR review acknowledged; #779 combined 615d9cf3 CI47895310150 running. Full guest replay after detach and strict fallback timing unresolved. Dev ownership.
-- Depth 405b8057 CI47888550849 full11/16 independent12/16 FAIL exact. Bound DSV owner ed2d7533 CI47894703876 full FAIL ownership assertion; independent running.
-- PSO df6fc52d CI47888598675 13/14 FAIL depth_write split +0.058719%. Bound owner 3b95d822 CI47894492684 FAIL 12/14 depth_write +0.789105%/+0.014194%; 131072 exact. [PR coordination](DR-XLIII-PSO-COORDINATION.md).
-- #779 7928a992 CI47885620020 8/8 PASS record -62.386548%, total -38.338776%; #774 frozen. #709 no actionable evidence.
-- PR-owned Sample Mask cd4475d5 CI47824593690 SUCCESS; preserve coverage/fallback, no #709/#747 visual closure.
-- PR-owned Barrier Lifetime `7523e86a` CI47822047411 four exact, global -0.714761%, UAV -1.361752%, alias -0.718230%. Handoff archived; integrate #755/Sync Fence.
-- PR-owned Sync Fence Retirement 5a67f690 CI47820916103 SUCCESS 3 exact, empty -0.036504%, clear -4.636794% (16 pairs). Exact completion before retirement; MAX excluded. integrate #755. No title crash causality.
-- PR-owned Queued Fence 158314f6 CI47826032000 SUCCESS 6 exact, five timing gates passed; coordinate #755/Lane.
-- PR-owned Lane Direct Head 5a1ee110 CI47823562336 SUCCESS; coordinate Queued Fence.
-- PR-owned #751 CI47809801379, #754 CI47811977559, #755 CI47815673084, #743/#744/#747; details archived. Coordinate host.rs overlap and actual owned-fence fixtures. No FPS inference.
-- Parked: Segmented Cache 674f5c17 CI47813535698, Sharded Interning CI47809710638/47811439846, Borrowed PSO CI47809205446 (regressions archived). #586 Draft/off needs representative corpus. Reopen only materially different mechanism.
+## Dev — DR L
+- [Permanent checkpoint](DR-L-DEV-CHECKPOINT.md): Occlusion 55%, Depth 20%, PSO 20%, #709 5%.
+- Native replay shared ownership b17c304c, compact publication 4646226e; qualification head 85bd1f52 on btd/dr50-native-query-reusable-owner-20261207. Actual varying-result repeat and early-release duplicate tests added. [PR coordination](DR-L-REPLAY-PR-COORDINATION.md), ACK pending. Replay exclusions explicit; singleton +2.368598% and six historical fused gates not yet closed.
+- Depth 795e175f, head 1415b34f: noncached DSV ownership and direct twin entry, exact lifecycle checks; five timing failures remain unverified.
+- PSO 5897ee3e, head 048942d5: independent direct twin entry, 131072 exact legal-state cases retained; two timing gates remain unverified.
+- All source/workflow pushes confirmed, CI IDs not yet visible. No Ready/production handoff. #774/#779 frozen. #709 no new actionable evidence. Prior [XLVIII](DR-XLVIII-DEV-CHECKPOINT.md) and [XLVII](DR-XLVII-DEV-CHECKPOINT.md) preserve previous obligations and PR-owned pins.
 
 ## DR external routing
 - Dev P0 #271 [BO histories](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452755858) freed 16/32KiB 2.777/3.758s before SQC fault, no live mapping; [HWRT-off faults](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452658730). #281 [7900XTX](https://github.com/lobomfz/VIctory-xmem/issues/281#issuecomment-7471961622) SQC permission fault, no coredump. Investigate allocator/list reset, submission retirement, fences, retained GPU VA/upload lifetime; no assumption same cause. 8s list parking did not prevent fault.
