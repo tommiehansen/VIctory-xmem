@@ -163,7 +163,7 @@ impl std::ops::Deref for CaptureBytes {
 #[derive(Clone,Copy)]
 struct SnapshotLine([u8;64]);
 
-#[derive(Clone,Default)]
+#[derive(Clone,Debug,Default)]
 struct SnapshotBytes {
     lines:Vec<std::mem::MaybeUninit<SnapshotLine>>,
     len:usize,
@@ -1701,7 +1701,7 @@ mod tests {
         assert_eq!(std::mem::align_of::<SnapshotLine>(),64);
         let mut bytes=SnapshotBytes::new();
         let mut expected=Vec::new();
-        for n in [0,1,63,64,65,127,128,129,4095,4096,4097,65536,17,0,8193]{
+        for n in [0usize,1,63,64,65,127,128,129,4095,4096,4097,65536,17,0,8193]{
             bytes.try_reserve_exact(n.saturating_sub(bytes.len())).unwrap();
             bytes.resize(n,0x93);
             expected.resize(n,0x93);
