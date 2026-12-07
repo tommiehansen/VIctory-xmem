@@ -27,3 +27,5 @@ Pre-cleanup commit [f7b10424](https://github.com/tommiehansen/VIctory-xmem/commi
 - [PR register before lifetime integration](2026-12-07/PR-COMPLETION-c546fc7d.md) — blob `c546fc7d82e6c4a4e260027905862048be0d4892`.
 
 - [PR register before DR27 diagnostic checkpoint](2026-12-07/PR-COMPLETION-b8329684.md) — blob `b8329684897f2feac10b6b4a163fd1774f99dcdf`.
+
+- [PR register before DR28 regression implementation](2026-12-07/PR-COMPLETION-d6ba8f72.md) — blob `d6ba8f72494137b744bea21dd0bc045ac68a605a`.
