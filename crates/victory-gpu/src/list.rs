@@ -423,18 +423,27 @@ pub(crate) fn cut_list(this: This) -> bool {
 }
 
 #[cfg(windows)]
-fn reusable(list:&mut List)->Option<std::sync::Arc<Replay>> {
-    if let Some(replay)=&list.replay {return Some(replay.clone());}
-    if !crate::query::guest::enabled() {return None;}
-    let host=list.host.as_ref()?;
+fn can_replay(list:&List)->bool {
+    if list.replay.is_some() {return true;}
+    if !crate::query::guest::enabled() {return false;}
+    let Some(host)=list.host.as_ref() else {return false;};
     if !host.has_native_query() && !list.earlier.iter().any(|p|p.host.has_native_query()) {
-        return None;
+        return false;
     }
     // One-shot callbacks and pooled texture readbacks require their own
     // replay protocol; never give those recordings a shared body yet.
-    if !host.replay_safe() || list.earlier.iter().any(|p|!p.host.replay_safe()) {
-        return None;
-    }
+    host.replay_safe() && list.earlier.iter().all(|p|p.host.replay_safe())
+}
+
+#[cfg(windows)]
+pub(crate) fn replay_candidate(this:This)->bool {
+    !this.is_null() && can_replay(unsafe {&*this.cast::<List>()})
+}
+
+#[cfg(windows)]
+fn reusable(list:&mut List)->Option<std::sync::Arc<Replay>> {
+    if let Some(replay)=&list.replay {return Some(replay.clone());}
+    if !can_replay(list) {return None;}
     let host=detach_host(list)?;
     let mut parts=std::mem::take(&mut list.earlier);
     parts.push(Part {waits:std::mem::take(&mut list.gate),host});

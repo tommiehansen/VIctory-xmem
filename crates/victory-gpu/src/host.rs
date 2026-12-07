@@ -1286,6 +1286,7 @@ pub(crate) struct HostList {
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     guest_queries: Mutex<Option<Box<crate::query::guest::State>>>,
+    guest_query_present: std::sync::atomic::AtomicBool,
     // 0: ordinary recording; 1: reusable, unsent; n+1: last flight n.
     replay_sequence: std::sync::atomic::AtomicU64,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4063,6 +4064,7 @@ impl Host {
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 guest_queries: Mutex::default(),
+                guest_query_present: Default::default(),
                 replay_sequence: Default::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -4515,6 +4517,7 @@ impl Host {
     fn native_query_snapshot(&self, body:&HostList,
         lists:&mut Vec<Option<ID3D12CommandList>>,pooled:&mut Vec<Pooled>)
         ->Option<crate::query::guest::Submission> {
+        if !body.has_native_query() {return None;}
         let snapshot = body.guest_queries.lock().unwrap_or_else(|e|e.into_inner())
             .as_ref()?.submission(self)?;
         let taken = take_prelude(self)?;
@@ -4603,9 +4606,10 @@ impl Host {
         // waits for them first, one sent ahead only if preparing it reads
         // what they write.
         stage.next("submit: waiting for flights it reads from");
+        let native_enabled=crate::query::guest::enabled();
         let replay_pending=||runs.iter().any(|l|l.replay_sequence.load(Ordering::Acquire)
             .saturating_sub(1)>FINISHED.load(Ordering::Acquire));
-        if late && replay_pending() {
+        if native_enabled && late && replay_pending() {
             // Existing ordered retirement includes CPU publication. No
             // allocator, descriptor or readback may be reused earlier.
             relay_wait(WHY_SYNC, |_| !replay_pending());
@@ -4661,9 +4665,11 @@ impl Host {
         }
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        for l in runs {
-            if l.replay_sequence.load(Ordering::Relaxed)!=0 {
-                l.replay_sequence.store(this_submission+1,Ordering::Release);
+        if native_enabled {
+            for l in runs {
+                if l.replay_sequence.load(Ordering::Relaxed)!=0 {
+                    l.replay_sequence.store(this_submission+1,Ordering::Release);
+                }
             }
         }
         let started = crate::clock::Instant::now();
@@ -4715,7 +4721,7 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
-        let query_enabled = crate::query::guest::enabled() && runs.iter().any(|l|l.has_native_query());
+        let query_enabled = native_enabled && runs.iter().any(|l|l.has_native_query());
         let mut native_queries = Vec::new();
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
@@ -4976,7 +4982,7 @@ impl Host {
                 read_backs(list);
                 if let Some(snapshot)=snapshot {snapshot.land(query_completed);}
                 for &(at,what,bytes) in &list.deferred().writes {
-                    crate::query::guest::Submission::rebind(what,snapshot.as_ref()).write(at as *mut u8,bytes);
+                    crate::query::guest::Submission::resolve_written(what,snapshot.as_ref()).write(at as *mut u8,bytes);
                 }
             }
         } else {
@@ -5320,6 +5326,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         if crate::query::guest::enabled() {
+            self.guest_query_present.store(false,Ordering::Relaxed);
             *self.guest_queries.lock().unwrap_or_else(|e|e.into_inner())=None;
         }
         self.states
@@ -6211,7 +6218,7 @@ impl HostList {
     }
 
     pub(crate) fn has_native_query(&self)->bool {
-        self.guest_queries.lock().unwrap_or_else(|e|e.into_inner()).is_some()
+        self.guest_query_present.load(Ordering::Acquire)
     }
 
     pub(crate) fn replay_safe(&self)->bool {
@@ -6227,6 +6234,7 @@ impl HostList {
 
     pub(crate) fn guest_query_mark(&self,id:u64,count:u32,index:u32,begin:bool) {
         let mut state=self.guest_queries.lock().unwrap_or_else(|e|e.into_inner());
+        if state.is_none() {self.guest_query_present.store(true,Ordering::Release);}
         state.get_or_insert_with(Default::default).mark(self,id,count,index,begin);
     }
 

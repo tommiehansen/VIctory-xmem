@@ -943,7 +943,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
         let mut start=0;
         let mut jobs=Vec::new();
         for end in 0..lists.len() {
-            if !lists[end].is_null() && lists[start..end].contains(&lists[end]) {
+            if lists[start..end].contains(&lists[end]) && crate::list::replay_candidate(lists[end]) {
                 jobs.extend(jobs_of_chunk(this,&lists[start..end]));
                 start=end;
             }

@@ -42,16 +42,20 @@ fn words()->&'static Mutex<Words> {
 }
 struct Batch {
     id:u64,
-    values:[AtomicU64;CAPACITY as usize],
+    visible:[AtomicU64;4],
 }
 impl Batch {
     fn new()->Option<Arc<Self>> {
         static NEXT:AtomicU64=AtomicU64::new(1);
         let id=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
             |n|(n<u64::MAX/256).then_some(n+1)).ok()?;
-        let batch=Arc::new(Self {id,values:std::array::from_fn(|_|AtomicU64::new(1))});
+        let batch=Arc::new(Self {id,visible:std::array::from_fn(|_|AtomicU64::new(u64::MAX))});
         words().lock().unwrap_or_else(|e|e.into_inner()).insert(id,Arc::downgrade(&batch));
         Some(batch)
+    }
+
+    fn value(&self,index:usize)->u64 {
+        (self.visible[index/64].load(Ordering::Acquire)>>(index%64))&1
     }
 }
 impl Drop for Batch {
@@ -61,7 +65,7 @@ impl Drop for Batch {
 }
 pub(crate) fn value(token:u64)->u64 {
     let entry=words().lock().unwrap_or_else(|e|e.into_inner()).get(&(token>>8)).cloned();
-    entry.and_then(|b|b.upgrade().map(|b|b.values[(token&255) as usize].load(Ordering::Acquire))).unwrap_or(1)
+    entry.and_then(|b|b.upgrade().map(|b|b.value((token&255) as usize))).unwrap_or(1)
 }
 
 // The body resolves into device-local storage. An ordered epilogue copies
@@ -119,12 +123,32 @@ impl Submission {
         let mut data=std::ptr::null_mut();
         let mapped=unsafe {self.resource.Map(0,None,Some(&mut data))}.is_ok();
         if mapped && !data.is_null() {
-            for (i,v) in self.batch.values[..self.count as usize].iter().enumerate() {
-                let value=u64::from(unsafe {data.cast::<u64>().add(i).read_unaligned()}!=0);
-                v.store(value,Ordering::Release);
+            // Publish one compact word per 64 binary query results.
+            // Unused bits retain the conservative visible fallback.
+            for word in 0..self.count.div_ceil(64) as usize {
+                let first=word*64;
+                let end=(first+64).min(self.count as usize);
+                let mut visible=u64::MAX;
+                for i in first..end {
+                    if unsafe {data.cast::<u64>().add(i).read_unaligned()}==0 {
+                        visible &= !(1u64<<(i-first));
+                    }
+                }
+                self.batch.visible[word].store(visible,Ordering::Release);
             }
         }
         if mapped {unsafe {self.resource.Unmap(0,None);}}
+    }
+
+    // The synchronous path already holds the exact submission owner.
+    // Avoid registry lookup/Weak upgrade for every published query word.
+    pub(crate) fn resolve_written(written:Written,snapshot:Option<&Self>)->Written {
+        match written {
+            Written::NativeBinary(offset)=>Written::Value(snapshot
+                .filter(|s|offset<u64::from(s.count))
+                .map_or(1,|s|s.batch.value(offset as usize))),
+            other=>other,
+        }
     }
 
     pub(crate) fn rebind(written:Written,snapshot:Option<&Self>)->Written {
@@ -218,9 +242,12 @@ fn dr48_guest_binary_submission_tokens_exact() {
     let ta=(a.id<<8)|17;
     let tb=(b.id<<8)|17;
     assert_ne!(ta,tb);
-    a.values[17].store(0,Ordering::Release);
+    a.visible[0].store(u64::MAX & !(1<<17),Ordering::Release);
     assert_eq!((value(ta),value(tb),value(0)),(0,1,1));
-    b.values[17].store(0,Ordering::Release);
+    for i in [0,63,64,127,128,191,192,255] {assert_eq!(a.value(i),1);}
+    for word in 0..4 {a.visible[word].store(1,Ordering::Release);}
+    for i in 0..256 {assert_eq!(a.value(i),u64::from(i%64==0));}
+    b.visible[0].store(u64::MAX & !(1<<17),Ordering::Release);
     drop(a);
     assert_eq!((value(ta),value(tb)),(1,0));
     drop(b);

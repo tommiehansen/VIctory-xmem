@@ -859,6 +859,43 @@ mod tests {
         println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence retirement exact");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dr50_guest_binary_duplicate_submit_release() {
+        if !crate::query::guest::enabled() {return;}
+        let null=std::ptr::null();
+        let heap=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(32);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let (list,allocator)=crate::list::dr46_thin_guest_list();
+        let mut q=null;
+        assert_eq!(create(null,&QueueDesc {kind:0,priority:0,flags:0,nodes:0},&QUEUE_IIDS[0],&mut q),S_OK);
+        let mut fence=null;
+        assert_eq!(crate::fence::create(null,0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+        unsafe {data.write_bytes(0xa5,32);}
+        slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0)(list,heap,1,0);
+        slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8)(list,heap,1,0);
+        slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0)(list,heap,1,0,1,buffer,8);
+        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+        before_sync();
+        crate::host::settle_for_fence();
+        let before=crate::host::submissions().0;
+        slot::<extern "system" fn(This,u32,*const This)>(q,0x50)(q,2,[list,list].as_ptr());
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        assert_eq!(release(list),0);
+        assert_eq!(release(heap),0);
+        assert_eq!(slot::<extern "system" fn(This,This,u64)->HRESULT>(q,signal_slot(q))(q,fence,1),S_OK);
+        before_sync();
+        crate::host::settle_for_fence();
+        assert_eq!(crate::fence::completed(fence),1);
+        assert_eq!(crate::host::submissions().0-before,2);
+        assert_eq!(unsafe {data.add(8).cast::<u64>().read_unaligned()},0);
+        assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|b|*b==0xa5));
+        assert!(unsafe {std::slice::from_raw_parts(data.add(16),16)}.iter().all(|b|*b==0xa5));
+        for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
+        println!("DR50_GUEST_DUPLICATE two retired submissions, early release exact");
+    }
+
     #[test]
     fn timestamps_and_values_are_written() {
         let mut at = [0u64; 2];
