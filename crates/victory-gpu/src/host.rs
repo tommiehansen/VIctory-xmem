@@ -5483,6 +5483,10 @@ impl HostList {
     }
 
     /// The depth planes used before their pass since the last call.
+    pub(crate) fn has_plane_late(&self)->bool {
+        !self.plane_late.lock().unwrap_or_else(|e|e.into_inner()).is_empty()
+    }
+
     pub(crate) fn take_plane_late(&self) -> Vec<LatePlane> {
         std::mem::take(&mut *self.plane_late.lock().unwrap_or_else(|e| e.into_inner()))
     }
