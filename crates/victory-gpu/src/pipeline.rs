@@ -223,6 +223,12 @@ fn native_copy_program(programs: &[victory_shader::NativeProgram]) -> bool {
 
 #[cfg(all(test,windows))]
 pub(crate) fn dr36_native_copy_guest_pipeline()->This {
+    // The title initializes this before constructing a pending pipeline.
+    // Without DIR, prepared::pipeline refuses with Error::empty (HRESULT 0).
+    let cache=std::env::temp_dir().join(format!("victory-dr40-copy-{}",std::process::id()));
+    std::fs::create_dir_all(&cache).expect("fixture pipeline cache");
+    library::use_pipeline_cache(cache);
+    assert!(library::folder().is_some());
     let words=[0x8F05_8804u32,0x3404_0082,0x4A04_0405,0xDC30_8000,0x0100_0002,0xBF8C_0070,0xDC70_8000,0x0002_0102,0xBF81_0000];
     let code=words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
     let mut packet=[0u8;28];
