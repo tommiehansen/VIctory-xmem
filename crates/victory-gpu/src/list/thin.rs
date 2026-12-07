@@ -896,15 +896,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if cache_sync && op == Plain::SYNC as u64 && w.len() == 4 {
+        // Leave nonadmitted packets on the original dispatch path. Only
+        // a complete adjacent pair reaches the specialized sync path.
+        if cache_sync && op == Plain::SYNC as u64 && w.len() == 4
+            && let Some(next) = stream.get(i..i + 5)
+            && next[0] == ((4u64 << 16) | Plain::SYNC as u64)
+            && full_partial_flush(w)
+            && cache_sync_after_wait(&next[1..])
+        {
             let issued = super::sync_recorded(list, w[0] as u32, w[1] as u32, w[2], w[3], false);
-            // Look ahead only after an issued full wait, not on every replay packet.
-            // Consume exactly the adjacent cache sync; preserve the call budget.
-            if issued && full_partial_flush(w)
-                && let Some(next) = stream.get(i..i + 5)
-                && next[0] == ((4u64 << 16) | Plain::SYNC as u64)
-                && cache_sync_after_wait(&next[1..])
-            {
+            if issued {
                 i += 5;
                 calls += 1;
                 if calls % 64 == 0 { skip = left(); }
@@ -1253,7 +1254,6 @@ mod tests {
     }
 
 
-    #[cfg(feature = "diagnostics")]
     #[test]
     #[ignore = "requires WARP"]
     fn pr_cache_sync_mixed_elapsed() {
@@ -1283,13 +1283,13 @@ mod tests {
         let (buffer, ptr) = host.shared_buffer(2048).expect("shared UAV");
         let mut round=0;
         for mode in [2,3,4] {
-            for pair in 0..17 {
+            for pair in 0..25 {
                 let mut elapsed=[0u128;2];
                 for arm in [pair%2,1-pair%2] {
                     let enabled=arm==1;
                     PR_CACHE_SYNC_OVERRIDE.store(if enabled {2}else{1},std::sync::atomic::Ordering::SeqCst);
                     let started=std::time::Instant::now();
-                    for _ in 0..8 {
+                    for _ in 0..16 {
             if round != 0 {
                 assert_eq!(list_reset(list, allocator, null), S_OK);
             }
@@ -1363,7 +1363,6 @@ mod tests {
     }
 
 
-    #[cfg(feature="diagnostics")]
     #[test]
     #[ignore="actual raster producer, compute consumers, thin replay"]
     fn pr_cache_sync_graphics_elapsed(){
@@ -1422,7 +1421,7 @@ void main(float4 p:SV_Position) {
             let mut measure=|candidate:bool|{
                 PR_CACHE_SYNC_OVERRIDE.store(if candidate{2}else{1},std::sync::atomic::Ordering::SeqCst);
                 let started=std::time::Instant::now();
-                for _ in 0..8{
+                for _ in 0..16{
                     if round!=0{assert_eq!(list_reset(list,allocator,null),S_OK);}
                     round+=1;
                     let back=for_external(list).expect("translated list");
@@ -1471,7 +1470,7 @@ void main(float4 p:SV_Position) {
                 started.elapsed().as_nanos()
             };
             let _=(measure(false),measure(true));
-            for pair in 0..16{
+            for pair in 0..24{
                 let (b,c)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
                 println!("PR_A1_GRAPHICS mode={mode} pair={pair} baseline_ns={b} candidate_ns={c}");
             }
