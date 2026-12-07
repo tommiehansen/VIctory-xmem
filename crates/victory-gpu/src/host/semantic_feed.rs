@@ -704,6 +704,12 @@ fn dr15_submission_replay_exact() {
             "native-only submission must not execute empty CPU deferred preparation");
         assert_eq!(super::DR15_SHARED_CLOCK.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only synchronous consumers must reuse their real completion fence for the clock");
+        if semantic {
+            let clock=host.card_clock().expect("consumer clock");
+            let state=clock.state.lock().unwrap_or_else(|e|e.into_inner());
+            assert!(state.2.is_some() && state.1.is_some(),
+                "synchronous consumer must publish completed idle observation without watcher");
+        }
         let prep_us=super::SUBMISSION_US[0].swap(0,Ordering::Relaxed);
         let gpu_interval_us=super::SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));

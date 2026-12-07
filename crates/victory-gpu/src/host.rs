@@ -678,7 +678,9 @@ struct CardClock {
     state: Mutex<(
         u64,
         Option<(crate::clock::Instant, u64)>,
-        Option<(ID3D12Fence, u64)>,
+        // A synchronous native consumer's completion is observed by the
+        // submitting thread, not by a second fence waiter.
+        Option<u64>,
     )>,
     sent: std::sync::Condvar,
 }
@@ -697,19 +699,16 @@ fn card_clock_watch(clock: &'static CardClock) {
     };
     let mut seen = 0;
     loop {
-        let (target, fence, value) = {
+        let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.0 == seen {
+            while state.0 == seen || state.2.is_some() {
                 state = clock.sent.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            let (fence, value) = state
-                .2
-                .as_ref()
-                .map_or((&clock.fence, state.0), |(fence, value)| (fence, *value));
-            (state.0, fence.clone(), value)
+            state.0
         };
         unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok()
+            if clock.fence.GetCompletedValue() < target
+                && clock.fence.SetEventOnCompletion(target, event).is_ok()
             {
                 WaitForSingleObject(event, INFINITE);
             }
@@ -4204,9 +4203,8 @@ impl Host {
         state.0 += 1;
         if let Some(value)=consumer_fence {
             // The synchronous consumer already signalled this fence after
-            // all body/prelude work. The existing clock watcher accepts
-            // an external fence; do not emit a second GPU queue packet.
-            state.2=Some((self.fence.clone(),value));
+            // all body/prelude work and will wait for it itself.
+            state.2=Some(value);
             #[cfg(test)]
             DR15_SHARED_CLOCK.fetch_add(1,Ordering::Relaxed);
         }else{
@@ -4218,7 +4216,18 @@ impl Host {
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         drop(state);
-        clock.sent.notify_one();
+        if consumer_fence.is_none(){clock.sent.notify_one();}
+    }
+
+    /// The synchronous caller observed the actual consumer fence. The
+    /// watcher does not also register an event for this submission.
+    /// The submission lock serializes clock publication with later sends.
+    fn card_clock_landed(&self, value:u64) {
+        let Some(clock)=self.card_clock() else{return;};
+        let mut state=clock.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.2==Some(value) && state.1.is_none(){
+            state.1=Some((crate::clock::Instant::now(),worked()));
+        }
     }
 
     /// Before a submission's lists run, for copies in the card's memory
@@ -5165,6 +5174,7 @@ impl Host {
         *submitted += 1;
         let sent_at = crate::clock::Instant::now();
         if semantic {semantic_feed::validate_consumer();}
+        let shared_clock=skip_empty_prep && (semantic || piece_uses);
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
@@ -5173,7 +5183,6 @@ impl Host {
             self.queue.ExecuteCommandLists(&lists);
             #[cfg(all(test,feature="diagnostics"))]
             if let Some(start)=queue_start {stamps::replay_queue(start.elapsed().as_nanos() as u64,false);}
-            let shared_clock=skip_empty_prep && (semantic || piece_uses);
             if !shared_clock {self.card_sent(None);}
             #[cfg(all(test,feature="diagnostics"))]
             let signal_start=stamps::replay_on().then(std::time::Instant::now);
@@ -5206,6 +5215,9 @@ impl Host {
         if (semantic || piece_uses || card.as_ref().is_some_and(|p|p.events.is_some() || !p.piece_uploads.is_empty()))
             && !crate::semantic_heap::fence_complete(*submitted,completed) {
             fail(format_args!("semantic synchronous submission fence did not complete"));
+        }
+        if shared_clock && crate::semantic_heap::fence_complete(*submitted,completed){
+            self.card_clock_landed(*submitted);
         }
         preludes_sent(pooled,*submitted,completed);
         if !native_no_placed {
