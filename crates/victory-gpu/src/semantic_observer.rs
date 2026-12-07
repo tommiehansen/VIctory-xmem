@@ -884,9 +884,42 @@ pub(crate) fn begin_piece_storage(at:usize,len:usize)->Result<Option<PieceStorag
     let span=Span::new(at,len).ok_or(())?;
     if !read_registry(|r|r.storage_overlaps_piece(span)).unwrap_or(false){return Ok(None);}
     let exclusive=NATIVE_STORAGE.lock().unwrap_or_else(|e|e.into_inner());
-    let mut targets=None;
-    with_registry(|r|targets=r.begin_piece_storage(span));
-    let targets=targets.ok_or(())?;
+    // A short/failed read may modify only part of its declared range.
+    // Seed GPU-owned intersections before exposing the CPU destination;
+    // otherwise the final whole-range capture would upload stale bytes.
+    // Immutable targets need no GPU readback.
+    let (targets,views)=read_registry(|r|{
+        let targets=r.native_cpu_copy_targets(span)?;
+        let mut views=Vec::new();
+        for &(version,range) in &targets{
+            if version.owner!=crate::semantic_memory::Ownership::GpuMutable{continue;}
+            let (gpu,lifetime)=r.native_value_address(range).ok()??;
+            let view=r.piece_view(gpu,range.len())?;
+            if lifetime!=version.lifetime || view.version!=version || view.system!=range.start(){return None;}
+            views.push(view);
+        }
+        Some((targets,views))
+    }).flatten().ok_or(())?;
+    let mut snapshots=Vec::with_capacity(views.len());
+    for view in &views{
+        let snapshot=unsafe{readback_piece_inner(view.gpu,view.len,None,Some(view))}.ok_or(())?;
+        snapshots.push(snapshot);
+    }
+    let mut admitted=None;
+    crate::watch::stable_mapping(||{
+        if targets.iter().any(|(_,range)|!private_piece_system(range.start(),range.len()) ||
+            !crate::texture::committed(range.start() as *const u8,range.len())){return;}
+        with_registry(|r|{
+            // A new writer, remap or changed lifetime after readback
+            // must reject admission before the kernel can write.
+            if r.native_cpu_copy_targets(span).as_deref()!=Some(targets.as_slice()) ||
+                snapshots.iter().any(|(view,stamp)|!r.piece_view(view.gpu,view.len)
+                    .is_some_and(|current|current.same_view(view) && current.version==view.version &&
+                        current.binding.read_stamp()==Some(*stamp))){return;}
+            admitted=r.begin_piece_storage(span);
+        });
+    }).ok_or(())?;
+    let targets=admitted.ok_or(())?;
     Ok(Some(PieceStorage{_exclusive:exclusive,targets,done:false}))
 }
 
@@ -1654,6 +1687,7 @@ fn dr15_gpu_written_piece_warp_exact(){
     assert!(piece_readable(address,1).is_none());
     assert!(declare_piece_writer(&writer,address+4090,7).is_none());
     assert!(unsafe{readback_piece(address,4096)}.is_none(),"unsubmitted writer must not land old bytes");
+    assert!(begin_piece_storage(base+256,128).is_err(),"storage must not seed from an unsubmitted writer");
     assert!(piece_view(address,4096).unwrap().same_view(&original));
     // Exercise the real shared creation wrapper for a native alias.
     let mut alias=[0u8;0x40];
@@ -1677,6 +1711,14 @@ fn dr15_gpu_written_piece_warp_exact(){
     owned.binding.retain(&writer);writer.keep(&upload);
     unsafe{writer.list.CopyBufferRegion(owned.binding.buffer(),owned.offset,&upload,0,512);}
     writer.close();host.execute(&[&writer]);
+    assert_eq!(&system[256..384],&[0x11;128]);
+    // A short/failed storage read can leave an arbitrary suffix untouched.
+    // The seed must be the current GPU contents, not the old system copy.
+    let short=crate::begin_native_stream_write(base+256,128).unwrap().expect("GPU-owned storage seed");
+    assert_eq!(&system[256..384],&[0x9a;128]);
+    system[256..272].fill(0xc4);
+    assert!(short.finish());
+    assert!(piece_view(address,4096).unwrap().same_view(&original));
     // The title's exact announced fill affects a disjoint range, not
     // the GPU-owned bytes and not ownership of the remaining CPU copy.
     system[1024..1280].fill(0x63);
@@ -1708,6 +1750,7 @@ fn dr15_gpu_written_piece_warp_exact(){
     reader.close();host.execute(&[&reader]);
     let mut expected=vec![0x11u8;4096];
     expected[256..1024].fill(0x9a);expected[1024..1280].fill(0x63);
+    expected[256..272].fill(0xc4);expected[512..528].fill(0xc4);
     expected[1536..1792].fill(0x74);
     expected[2048..2064].fill(0xaa);expected[2080..2096].fill(0xaa);
     unsafe{
