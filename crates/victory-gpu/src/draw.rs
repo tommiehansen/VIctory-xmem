@@ -5702,7 +5702,7 @@ impl State {
             }
         }
         if let Some(p) = p
-            && p.stages.iter().any(|s| s.shader.probe.is_some())
+            && if legacy { p.stages.iter().any(|s| s.shader.probe.is_some()) } else { p.has_light_probe }
         {
             self.light_probe(list, p, false);
         }
