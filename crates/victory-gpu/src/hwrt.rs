@@ -497,10 +497,10 @@ fn decode_title_meshlet_ib(
     if icount / 3 <= 16 {
         return decode_title_meshlet_ib_small(ib_va,icount,flip_winding,stage);
     }
-    decode_title_meshlet_ib_impl::<true>(ib_va, icount, flip_winding, stage)
+    decode_title_meshlet_ib_impl::<true,true>(ib_va, icount, flip_winding, stage)
 }
 
-fn decode_title_meshlet_ib_impl<const FAST: bool>(
+fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
     ib_va: u64,
     icount: u32,
     flip_winding: bool,
@@ -610,8 +610,10 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
             // SAFETY: all added bytes were initialized, no fallible reads remain.
             unsafe { stage.set_len(start + offs.len()*6); }
             out.max_index = u32::from(max_index);
-            SANITY[6].fetch_add(0, Ordering::Relaxed);
-            SANITY[8].fetch_add(0, Ordering::Relaxed);
+            if !SKIP_ZERO {
+                SANITY[6].fetch_add(0, Ordering::Relaxed);
+                SANITY[8].fetch_add(0, Ordering::Relaxed);
+            }
             return Ok(out);
         }
     }
@@ -628,8 +630,8 @@ fn decode_title_meshlet_ib_impl<const FAST: bool>(
         stage.extend_from_slice(&v1.to_le_bytes());
         stage.extend_from_slice(&v2.to_le_bytes());
     }
-    SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed);
-    SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed);
+    if !SKIP_ZERO || out.past_count != 0 { SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed); }
+    if !SKIP_ZERO || out.past_meshlets != 0 { SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed); }
     if out.past_count > 0 || out.past_meshlets > 0 {
         if MESHLET_PAST.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::warn!(
@@ -740,8 +742,8 @@ fn decode_title_meshlet_ib_small(
         stage.extend_from_slice(&v1.to_le_bytes());
         stage.extend_from_slice(&v2.to_le_bytes());
     }
-    SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed);
-    SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed);
+    if out.past_count != 0 { SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed); }
+    if out.past_meshlets != 0 { SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed); }
     if out.past_count > 0 || out.past_meshlets > 0 {
         if MESHLET_PAST.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::warn!(
@@ -10384,7 +10386,7 @@ mod tests {
         let mut stage = vec![0xEEu8; 3];
         let d = decode_title_meshlet_ib(ib.as_ptr() as u64, icount, flip, &mut stage).expect("decoded");
         let mut reference=vec![0xEEu8;3];
-        let old=decode_title_meshlet_ib_impl::<false>(ib.as_ptr() as u64,icount,flip,&mut reference).expect("reference decoded");
+        let old=decode_title_meshlet_ib_impl::<false,false>(ib.as_ptr() as u64,icount,flip,&mut reference).expect("reference decoded");
         assert_eq!(d,old);
         assert_eq!(stage,reference);
         assert_eq!(d.at, 16, "aligned in the stage, after what was there");
@@ -10502,8 +10504,8 @@ mod tests {
                         let mut b=a.clone();
                         let mut c=a.clone();
                         let addr=ib.as_ptr() as u64;
-                        let old=decode_title_meshlet_ib_impl::<false>(addr,tris*3,flip,&mut a);
-                        let prior=decode_title_meshlet_ib_impl::<true>(addr,tris*3,flip,&mut c);
+                        let old=decode_title_meshlet_ib_impl::<false,false>(addr,tris*3,flip,&mut a);
+                        let prior=decode_title_meshlet_ib_impl::<true,false>(addr,tris*3,flip,&mut c);
                         let new=decode_title_meshlet_ib(addr,tris*3,flip,&mut b);
                         assert_eq!(old,new);
                         assert_eq!(old,prior);
@@ -10530,7 +10532,7 @@ mod tests {
                     for i in 0..reps {
                         stage.clear();
                         let d=if fast { decode_title_meshlet_ib(black_box(addr),tris*3,i&1!=0,&mut stage) }
-                            else { decode_title_meshlet_ib_impl::<false>(black_box(addr),tris*3,i&1!=0,&mut stage) };
+                            else { decode_title_meshlet_ib_impl::<false,false>(black_box(addr),tris*3,i&1!=0,&mut stage) };
                         black_box(d.unwrap());
                         black_box(&stage);
                     }
@@ -10561,7 +10563,7 @@ mod tests {
                     for i in 0..reps {
                         stage.clear();
                         let d=if new {decode_title_meshlet_ib(black_box(addr),tris*3,i&1!=0,&mut stage)}
-                            else {decode_title_meshlet_ib_impl::<true>(black_box(addr),tris*3,i&1!=0,&mut stage)};
+                            else {decode_title_meshlet_ib_impl::<true,false>(black_box(addr),tris*3,i&1!=0,&mut stage)};
                         black_box(d.unwrap());
                         black_box(&stage);
                     }
