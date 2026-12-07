@@ -495,6 +495,8 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    // Immutable guest creation flags of the currently bound depth target.
+    depth_twin_eligible: bool,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1445,11 +1447,13 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_twin_eligible = false;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            if crate::resource::depth_and_unordered(record.resource) {
+            self.depth_twin_eligible=crate::resource::depth_and_unordered(record.resource);
+            if self.depth_twin_eligible {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
@@ -2013,7 +2017,7 @@ impl State {
             if legacy {
                 list.twin_use(resource,false,true);
                 crate::list::ensure_state(list,resource,state);
-            } else if crate::resource::depth_and_unordered(resource) {
+            } else if self.depth_twin_eligible {
                 list.settle_depth_draw(resource,state,self.depth_state!=DEPTH_READ);
             } else {
                 crate::list::ensure_state(list,resource,state);
