@@ -2239,92 +2239,105 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                // (A root signature holds 64 dwords.)
-                let mut room = [0u32; 64];
-                let mut more = Vec::new();
-                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
-                    Some(values) => values,
-                    None => {
-                        more.resize(dwords as usize, 0);
-                        &mut more
+                let fixed = if compute && stage.shader.material_fields.is_none() {
+                    native_fixed_root_values(native, &t.host.user_data, dwords)
+                } else { None };
+                if let Some(values) = fixed {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        self.user.clear();
+                        self.user.extend_from_slice(&values[..dwords as usize]);
                     }
-                };
-                for u in &t.host.user_data {
-                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
-                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV)) {
-                        let Some(&(_, _, index, _)) = native.iter().find(|&&(slot, word, _, _)| slot == u.slot && word == u.dword) else {
-                            return false;
-                        };
-                        values[u.index as usize] = index;
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        if victory_shader::emit::native_range_bounds(kind).is_some() {
-                            let Some(&(_, _, _, len)) = native.iter().find(|&&(slot, word, _, _)| slot == u.slot && word == u.dword) else {
+                    // SAFETY: the helper proves the exact root layout and count.
+                    unsafe { l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0) };
+                } else {
+                    // (A root signature holds 64 dwords.)
+                    let mut room = [0u32; 64];
+                    let mut more = Vec::new();
+                    let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                        Some(values) => values,
+                        None => {
+                            more.resize(dwords as usize, 0);
+                            &mut more
+                        }
+                    };
+                    for u in &t.host.user_data {
+                        if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
+                            | victory_shader::emit::USER_NATIVE_TEXTURE_SRV)) {
+                            let Some(&(_, _, index, _)) = native.iter().find(|&&(slot, word, _, _)| slot == u.slot && word == u.dword) else {
                                 return false;
                             };
-                            let Some(offset) = victory_shader::emit::native_range_offset(kind, len) else {
-                                return false;
-                            };
-                            values[u.index as usize] = offset;
+                            values[u.index as usize] = index;
                             continue;
                         }
-                        use victory_shader::emit::USER_ROOT_ADDRESS;
-                        values[u.index as usize] =
-                            if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
-                                self.root_word(
-                                    list,
-                                    compute,
-                                    kind == USER_ROOT_ADDRESS,
-                                    u.slot,
-                                    t.used.iter().any(|v| {
-                                        v.slot == u.slot
-                                            && v.root == RootType::Descriptor
-                                            && v.kind == ResourceType::Uav
-                                    }),
-                                )
-                            } else {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                            };
-                        continue;
+                        if let RootType::Other(kind) = u.root {
+                            if let Some(bounds) = victory_shader::emit::native_range_bounds(kind) {
+                                let Some(&(_, _, _, len)) = native.iter().find(|&&(slot, word, _, _)| slot == u.slot && word == u.dword) else {
+                                    return false;
+                                };
+                                let Some(offset) = victory_shader::emit::native_range_offset_from_bounds(bounds, len) else {
+                                    return false;
+                                };
+                                values[u.index as usize] = offset;
+                                continue;
+                            }
+                            use victory_shader::emit::USER_ROOT_ADDRESS;
+                            values[u.index as usize] =
+                                if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                                    self.root_word(
+                                        list,
+                                        compute,
+                                        kind == USER_ROOT_ADDRESS,
+                                        u.slot,
+                                        t.used.iter().any(|v| {
+                                            v.slot == u.slot
+                                                && v.root == RootType::Descriptor
+                                                && v.kind == ResourceType::Uav
+                                        }),
+                                    )
+                                } else {
+                                    self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                                };
+                            continue;
+                        }
+                        let fresh = made
+                            .iter()
+                            .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                        values[u.index as usize] = match fresh {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        };
                     }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match fresh {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
-                }
-                if let Some(fields) = stage.shader.material_fields
-                    && t.host
-                        .user_data
-                        .iter()
-                        .any(|u| u.index == 8 && u.root == RootType::Table && u.slot == 0)
-                    && t.host
-                        .user_data
-                        .iter()
-                        .any(|u| u.index == 14 && u.root == RootType::Constants)
-                    && let Some(&Root::Table(table)) = self.roots_ref(false).first()
-                    && let Some(heap) = self.heap_of(table).filter(|h| !h.samplers())
-                    && let (Some(&bound), Some(&record)) = (values.get(8), values.get(14))
-                {
-                    canon
-                        .host
-                        .materials
-                        .record(list, heap, canon.host, table, bound, record, fields);
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    self.user.clear();
-                    self.user.extend_from_slice(values);
-                }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    if let Some(fields) = stage.shader.material_fields
+                        && t.host
+                            .user_data
+                            .iter()
+                            .any(|u| u.index == 8 && u.root == RootType::Table && u.slot == 0)
+                        && t.host
+                            .user_data
+                            .iter()
+                            .any(|u| u.index == 14 && u.root == RootType::Constants)
+                        && let Some(&Root::Table(table)) = self.roots_ref(false).first()
+                        && let Some(heap) = self.heap_of(table).filter(|h| !h.samplers())
+                        && let (Some(&bound), Some(&record)) = (values.get(8), values.get(14))
+                    {
+                        canon
+                            .host
+                            .materials
+                            .record(list, heap, canon.host, table, bound, record, fields);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        self.user.clear();
+                        self.user.extend_from_slice(values);
+                    }
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -6731,6 +6744,61 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+// Exactly one native raw descriptor and one fixed range in a small root
+// payload. The general binder handles every other layout and all material
+// metadata. Preserve the zero-filled unused words.
+#[inline]
+fn native_fixed_root_values(
+    native: &[(u8, u32, u32, u32)],
+    words: &[victory_shader::emit::UserData],
+    dwords: u32,
+) -> Option<[u32; 4]> {
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, native_range_bounds, native_range_offset_from_bounds};
+    if !(2..=4).contains(&dwords) { return None; }
+    let &[(slot, word, index, len)] = native else { return None; };
+    let [a, b] = words else { return None; };
+    let (raw, range) = if a.root == RootType::Other(USER_NATIVE_RAW_SRV) { (a, b) } else { (b, a) };
+    if raw.root != RootType::Other(USER_NATIVE_RAW_SRV)
+        || raw.slot != slot || range.slot != slot || raw.dword != word || range.dword != word
+        || raw.index >= dwords || range.index >= dwords || raw.index == range.index
+    { return None; }
+    let RootType::Other(kind) = range.root else { return None; };
+    let at = native_range_offset_from_bounds(native_range_bounds(kind)?, len)?;
+    let mut values = [0; 4];
+    values[raw.index as usize] = index;
+    values[range.index as usize] = at;
+    Some(values)
+}
+
+#[cfg(test)]
+#[test]
+fn native_fixed_small_root_exact() {
+    use victory_shader::emit::{UserData, USER_NATIVE_RAW_SRV, native_range_word, native_range_offset};
+    for dwords in 2..=4 {
+        for a in 0..dwords {
+            for b in 0..dwords {
+                if a == b { continue; }
+                for offset in [0, 12, 16, 4092] {
+                    for bytes in [8, 12, 16] {
+                        let kind = native_range_word(offset, bytes).unwrap();
+                        let raw = UserData { index: a, slot: 2, root: RootType::Other(USER_NATIVE_RAW_SRV), dword: 0 };
+                        let range = UserData { index: b, slot: 2, root: RootType::Other(kind), dword: 0 };
+                        for len in [0, 16, 32, offset + bytes - 1, offset + bytes, u32::MAX] {
+                            let mut expected = [0; 4];
+                            expected[a as usize] = 123;
+                            expected[b as usize] = native_range_offset(kind, len).unwrap();
+                            assert_eq!(native_fixed_root_values(&[(2,0,123,len)], &[raw,range], dwords), Some(expected));
+                            assert_eq!(native_fixed_root_values(&[(2,0,123,len)], &[range,raw], dwords), Some(expected));
+                            assert_eq!(native_fixed_root_values(&[(3,0,123,len)], &[raw,range], dwords), None);
+                            assert_eq!(native_fixed_root_values(&[(2,0,123,len)], &[raw], dwords), None);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
