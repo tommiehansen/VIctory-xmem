@@ -1,0 +1,21 @@
+name: PR BC7 packed full decode
+on:
+  push:
+    branches: ['prc/bc7-packed-refs-full-decode-20261207']
+permissions:
+  contents: read
+jobs:
+  exact:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-formats packed_bc7 -- --nocapture
+          cargo test --locked --release -p victory-formats pr_bc7_packed_full_decode_paired -- --ignored --nocapture --test-threads=1 | tee full.log
+          test "$(grep -c 'PR_BC7_FULL count=' full.log)" = 48
