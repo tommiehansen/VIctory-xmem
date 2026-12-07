@@ -1,7 +1,7 @@
-name: DR XXXIX one-shot bound depth owner transfer
+name: DR XL twin-only bound owner transfer
 on:
   push:
-    branches: ['btd/dr39-depth-bind-owner-transfer-20261207']
+    branches: ['btd/dr40-depth-twin-only-owner-20261207']
 jobs:
   full:
     runs-on: windows-latest
