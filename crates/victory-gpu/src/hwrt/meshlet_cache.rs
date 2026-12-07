@@ -53,9 +53,7 @@ impl<T> MeshletCache<T> {
     pub(super) fn get(&self, key: &Key, now: u64) -> Option<&T> {
         match self.map.get(key) {
             Some(entry) => {
-                if now > entry.used.load(Ordering::Relaxed) {
-                    entry.used.fetch_max(now, Ordering::Relaxed);
-                }
+                entry.used.fetch_max(now, Ordering::Relaxed);
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(&entry.value)
             }
