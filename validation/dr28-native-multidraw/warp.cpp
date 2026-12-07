@@ -1,4 +1,5 @@
 // isolated WARP experiment; independent Kyty-inspired work, no production changes
+#define NOMINMAX
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -29,11 +30,12 @@ static ComPtr<ID3DBlob> compile(const char* src,const char* entry,const char* ta
 static constexpr UINT width=64,height=64,n=130,cap=64;
 static const char* shader=R"(
 struct Out { float4 pos:SV_Position; nointerpolation uint4 color:COLOR; };
-Out vs(uint v:SV_VertexID,uint i:SV_InstanceID){
+Out vs(uint vertex_data:DATA0,uint instance_data:DATA1,uint v:SV_VertexID,uint local_instance:SV_InstanceID){
+	uint i=instance_data;
 	float2 corners[6]={float2(0,0),float2(1,0),float2(0,1),float2(0,1),float2(1,0),float2(1,1)};
-	float2 p=float2(i%8,(i/8)%8)+corners[v%6];
+	float2 p=float2(i%8,(i/8)%8)+corners[vertex_data%6];
 	Out o; o.pos=float4(p.x/4-1,1-p.y/4,0,1);
-	o.color=uint4(i+1,v/6+1,165,255); return o;
+	o.color=uint4(i+1,vertex_data/6+1,165+v/6,255-local_instance); return o;
 }
 uint4 ps(Out i):SV_Target { return i.color; }
 )";
@@ -46,7 +48,7 @@ struct Fixture{
 	ComPtr<ID3D12RootSignature> root;
 	ComPtr<ID3D12PipelineState> pso;
 	ComPtr<ID3D12DescriptorHeap> rtv;
-	ComPtr<ID3D12Resource> target,readback,args[2],indices,predicate;
+	ComPtr<ID3D12Resource> target,readback,args[2],indices,predicate,vertices,instances;
 	ComPtr<ID3D12CommandSignature> sig[2];
 	HANDLE event=nullptr;
 	UINT64 serial=0;
@@ -88,7 +90,8 @@ struct Fixture{
 		p.SampleMask=UINT_MAX; p.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID; p.RasterizerState.CullMode=D3D12_CULL_MODE_NONE; p.RasterizerState.DepthClipEnable=TRUE;
 		p.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO; p.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_ALWAYS;
 		p.DepthStencilState.FrontFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS}; p.DepthStencilState.BackFace=p.DepthStencilState.FrontFace;
-		p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; p.NumRenderTargets=1; p.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UINT; p.SampleDesc.Count=1;
+		D3D12_INPUT_ELEMENT_DESC layout[]={{"DATA",0,DXGI_FORMAT_R32_UINT,0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},{"DATA",1,DXGI_FORMAT_R32_UINT,1,0,D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,1}};
+		p.InputLayout={layout,2}; p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; p.NumRenderTargets=1; p.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UINT; p.SampleDesc.Count=1;
 		check(dev->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&pso)));
 		D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors=1; check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&rtv)));
 		D3D12_HEAP_PROPERTIES heap{}; heap.Type=D3D12_HEAP_TYPE_DEFAULT; heap.CreationNodeMask=heap.VisibleNodeMask=1;
@@ -101,6 +104,9 @@ struct Fixture{
 		std::array<D3D12_DRAW_INDEXED_ARGUMENTS,n> indexed{};
 		for(UINT i=0;i<n;++i){ draws[i]={6,1,6*(i%4),i}; indexed[i]={6,1,6*(i%2),INT(6*(i%4)),i}; }
 		args[0]=upload(draws.data(),sizeof(draws)); args[1]=upload(indexed.data(),sizeof(indexed));
+		std::array<uint32_t,30> vertex_data{}; for(UINT i=0;i<vertex_data.size();++i) vertex_data[i]=i;
+		std::array<uint32_t,n> instance_data{}; for(UINT i=0;i<n;++i) instance_data[i]=i;
+		vertices=upload(vertex_data.data(),sizeof(vertex_data)); instances=upload(instance_data.data(),sizeof(instance_data));
 		uint16_t ix[12]={0,1,2,3,4,5,6,7,8,9,10,11}; indices=upload(ix,sizeof(ix));
 		UINT64 zero=0; auto init=upload(&zero,sizeof(zero)); predicate=buffer(sizeof(zero),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
 		list->CopyBufferRegion(predicate.Get(),0,init.Get(),0,sizeof(zero)); transition(predicate.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PREDICATION); submit();
@@ -119,6 +125,7 @@ struct Fixture{
 		list->RSSetViewports(1,&vp); list->RSSetScissorRects(1,&rect);
 		auto handle=rtv->GetCPUDescriptorHandleForHeapStart(); list->OMSetRenderTargets(1,&handle,FALSE,nullptr);
 		float black[4]={0,0,0,0}; list->ClearRenderTargetView(handle,black,0,nullptr);
+		D3D12_VERTEX_BUFFER_VIEW views[]={{vertices->GetGPUVirtualAddress(),120,4},{instances->GetGPUVirtualAddress(),n*4,4}}; list->IASetVertexBuffers(0,2,views);
 		if(indexed){ D3D12_INDEX_BUFFER_VIEW view{indices->GetGPUVirtualAddress(),24,DXGI_FORMAT_R16_UINT}; list->IASetIndexBuffer(&view); }
 		UINT stride=indexed?sizeof(D3D12_DRAW_INDEXED_ARGUMENTS):sizeof(D3D12_DRAW_ARGUMENTS),calls=0;
 		auto emit=[&](UINT first,UINT end){
@@ -146,7 +153,7 @@ struct Fixture{
 		for(UINT y=0;y<height;++y) for(UINT x=0;x<width;++x){
 			UINT i=(y/8)*8+x/8; while(i+64<visible)i+=64;
 			UINT group=i%4+(indexed?i%2:0);
-			const uint8_t expected[4]={uint8_t(i+1),uint8_t(group+1),165,255};
+			const uint8_t expected[4]={uint8_t(i+1),uint8_t(group+1),uint8_t(165+(indexed?i%2:0)),255};
 			if(memcmp(pixels.data()+(y*width+x)*4,expected,4)!=0){
 				std::fprintf(stderr,"pixel mismatch indexed=%d predicated=%d batched=%d x=%u y=%u instance=%u got=%u,%u,%u,%u\n",indexed,predicated,batched,x,y,i,pixels[(y*width+x)*4],pixels[(y*width+x)*4+1],pixels[(y*width+x)*4+2],pixels[(y*width+x)*4+3]); std::exit(3);
 			}
