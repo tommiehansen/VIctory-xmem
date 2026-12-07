@@ -500,6 +500,7 @@ struct Job {
     staging: u64,
     /// Keeps queued destination pages marked until `execute()` completes.
     queued: Option<victory_gpu::Queued>,
+    destination_hold: crate::stream_dest::Hold,
 }
 
 // SAFETY: as for `Lane`.
@@ -888,7 +889,7 @@ impl Lanes {
             self.refused += 1;
             return None;
         }
-        let (seq, Read { request, note, queued }) = lane.reads.pop_front()?;
+        let (seq, Read { request, note, queued, destination_hold }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -903,10 +904,12 @@ impl Lanes {
             note,
             staging,
             queued,
+            destination_hold,
         })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        job.destination_hold.finish();
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -1141,6 +1144,7 @@ struct Read {
     request: Request,
     note: Note,
     queued: Option<victory_gpu::Queued>,
+    destination_hold: crate::stream_dest::Hold,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1385,7 +1389,10 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note, queued: None }));
+    let destination_hold=if request.options & PAGE_DESTINATION==0 {
+        crate::stream_dest::Hold::new(request.destination as usize,request.destination_size as usize)
+    }else{crate::stream_dest::Hold::default()};
+    queue(this, Command::Read(Read { request, note, queued: None, destination_hold }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1758,7 +1765,19 @@ fn into_destination(
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         if victory_gpu::um::lazy::bound(request.destination as usize, len) {
+            if victory_gpu::semantic_observer::native_piece_system_overlap(request.destination as usize,len){return Err(E_INVALIDARG);}
             return into_bound(request.destination as usize, len, queued, fill);
+        }
+        // Keep the published native address and queue the exact producer
+        // bytes before the request's completion can become visible.
+        if let Some(native)=victory_gpu::begin_native_stream_write(request.destination as usize,len)
+            .map_err(|()|E_INVALIDARG)?{
+            // SAFETY: the queued destination hold owns the declared range.
+            let out=unsafe{std::slice::from_raw_parts_mut(request.destination.cast::<u8>(),len)};
+            let filled=fill(out);
+            let _ = queued.take();
+            if !native.finish(){return Err(E_INVALIDARG);}
+            return match filled{Ok(n) if n<=len=>Ok(()),Ok(_)=>Err(E_INVALIDARG),Err(e)=>Err(e)};
         }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -1865,6 +1884,7 @@ fn into_pages(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let shown = super::xmem::shown_at(pages, offset, len);
+    if shown.iter().any(|&(at,bytes)| victory_gpu::semantic_observer::native_piece_system_overlap(at,bytes)){return Err(E_INVALIDARG);}
     let coming = victory_gpu::title_memory_coming(&shown);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
@@ -2366,7 +2386,7 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted
-            .push(Command::Read(Read { request: r, note, queued: None }));
+            .push(Command::Read(Read { request: r, note, queued: None, destination_hold:Default::default() }));
     }
 
     #[test]
