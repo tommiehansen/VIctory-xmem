@@ -780,7 +780,8 @@ fn dr15_heap_dedup_warp_exact(){
         assert_eq!(staged,uploaded,"dense snapshot arena activation");
         let inplace=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-inplace_before;
         if std::is_x86_feature_detected!("avx2"){
-            assert_eq!(inplace,(16*N) as u64,"recurring dense events must use exclusive snapshots");
+            let compared=if watched{uploaded}else{(16*N) as u64};
+            assert_eq!(inplace,compared,"recurring dense events must compare exactly the selected exclusive pages");
         }
         let parallel=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-parallel_before;
         let serial=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-serial_before;
