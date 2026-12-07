@@ -1,7 +1,7 @@
 name: PR A1 producer consumer elapsed
 on:
   push:
-    branches: ['prc/dr16-a1-cache-sync-mixed-20261207']
+    branches: ['dev2/audit-a1-elide-repeated-state-20261207']
 permissions:
   contents: read
 jobs:
@@ -18,5 +18,9 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
+          for enabled in 0 1; do
+            VICTORY_ADJACENT_CACHE_SYNC="$enabled" cargo test --locked --release -p victory-gpu --features diagnostics --lib thin_adjacent_cache_sync_exact -- --ignored --nocapture --test-threads=1 | tee "exact-$enabled.log"
+            test "$(grep -c DR16_CACHE_SYNC_EXACT "exact-$enabled.log")" = 2
+          done
           cargo test --locked --release -p victory-gpu --features diagnostics --lib pr_cache_sync_mixed_elapsed -- --ignored --nocapture --test-threads=1 | tee sync.log
           test "$(grep -c 'PR_CACHE_SYNC_MIXED mode=' sync.log)" = 48
