@@ -2,7 +2,7 @@
 Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 20% delivery / 40% integration / 30% regression / 10% transfer. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
 Lead acknowledged: #760–768 published; all mergeable on current upstream base. Integrate #755, transfer diagnostics only.
-- #762 Lane Direct Head Ready/mergeable 960b3559, pin 5a1ee110 CI47823562336, 8 exact, five gates -2.563..-47.9232%. Full pins archived.
+- #762 Lane Direct Head 960b3559, pin 5a1ee110 CI47823562336, 8 exact, five gates -2.563..-47.9232%. Ready upstream; **priority regression/merge hold**: [Delacor physical results and user-directed PR handoff](PR762-REGRESSION-HANDOFF.md). Fix 1% lows/CPU, qualify title and lifetime stack; update PR/reply. Full pins archived.
 - #767 Queued Fence Ready 3d0007a80bf0f721d24cb3d8c9f38b2ca2b87e6d, exact six blobs pin 158314f6d714bf236754f72ec238a7e78018756c CI47826032000 both jobs SUCCESS, six exact, five gates -48.8436/-16.7354/-4.4629/-47.3371/-23.9187%. Coordinate #755/#760/#762. Real owned fences in fixtures.
 - #761 Barrier Lifetime Ready/mergeable c557250f, pin 7523e86a CI47822047411, 4 exact, global/UAV/alias -0.7148/-1.3618/-0.7182%. Full pins archived.
 - #760 Sync Fence Ready/mergeable 3ab6c32e, pin 5a67f690 CI47820916103, 3 exact, empty/clear -0.0365/-4.6368%, baseline premature retirement CI47811284298. Full pins archived.
