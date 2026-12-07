@@ -1,10 +1,12 @@
-name: HWRT individual current-main reconciliation
+name: HWRT rewritten-upstream reconciliation
 on:
   push:
     branches:
-      - hwrt/reconcile-audit-b76b876d
+      - hwrt/reconcile-audit-a174cc14
+permissions:
+  contents: write
 jobs:
-  qualify:
+  reconcile:
     name: HWRT PR ${{ matrix.pr }}
     runs-on: windows-latest
     strategy:
@@ -12,144 +14,99 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - pr: "691"
-            ref: 5f3cc3fc07c323d6da09b72cce02f98a3709e799
           - pr: "429"
-            ref: 99b5117d248f91f90ff60ec25e9e783fd54f7271
+            ref: 8afe8afa07f1965c52bfe3fef7e5b9a91442a120
           - pr: "452"
-            ref: cfff205c3dfe698858239c83365dafda366a36bb
-          - pr: "602"
-            ref: 2f85f819b133f5cb1e7c1e5384abe1a822d57611
+            ref: 515fc8c26faaa0eadf1eae44315d0cb92000bf9f
           - pr: "595"
-            ref: 10e2234c66d4cb11be396583fc49032fc491e0af
+            ref: 7c0d123490ea53a0d79f5c96563165bc79f09b37
+          - pr: "602"
+            ref: 76bdb8db49ceedbf94498aabf4c3572dac92f752
           - pr: "633"
-            ref: 54fbf33360cb8c848df43dde8710a7827293ab77
+            ref: 3420c344bb918a9fcd0411b4e1e047f5d10d1cac
           - pr: "634"
-            ref: 4e37320d42c9a25d73fd6e68633ad3988e738a92
+            ref: 6f66a7fcae4bd74585477a00cc7ab700a90e6971
+          - pr: "691"
+            ref: cc2c7fd3a65d69f25dbfef71908c493e299fcd16
           - pr: "713"
-            ref: 8fb91b12d72941ed1f48ab5f4dbf178f14411a72
+            ref: 5df6b4afa7390a3387a633bf236d9036b884c5e7
           - pr: "714"
-            ref: 8afb14f01c276f71c70bcd058cc9a0299e6a3077
+            ref: 75104b9d601963c3576554dc4291ec433b9439f3
           - pr: "756"
-            ref: a0f8f57d70da40e33c38eedfef07440a69fc804f
+            ref: 9edf6b104b5a13386aa91f3123bf7e25d6cc5644
     env:
-      VICTORY_D3D12_WARP: "1"
-      VICTORY_GRAPH_BLOCKS: "24"
+      OLD_BASE: 8c4e6633098326b94873f86140974306824b0cce
+      NEW_BASE: a174cc1428e91980f7753230343dc8c157fcdc44
+      OLD_HEAD: ${{ matrix.ref }}
       PR_NUMBER: ${{ matrix.pr }}
+      VICTORY_D3D12_WARP: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: bash
+          fetch-depth: 0
+      - name: Reconcile exact old feature delta onto new main
+        shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ matrix.ref }}"
+          mkdir -p "$RUNNER_TEMP/hwrt-audit"
+          audit="$RUNNER_TEMP/hwrt-audit"
+          git config user.name "HWRT reconciliation"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          test "$(git rev-parse HEAD)" = "$OLD_HEAD"
+          git merge-base --is-ancestor "$OLD_BASE" "$OLD_HEAD"
+          git fetch --no-tags https://github.com/lobomfz/VIctory-xmem.git refs/heads/main
+          test "$(git rev-parse FETCH_HEAD)" = "$NEW_BASE"
+          git diff --binary --full-index "$OLD_BASE" "$OLD_HEAD" > "$audit/feature.patch"
+          git diff --name-only "$OLD_BASE" "$OLD_HEAD" | sort > "$audit/allowed.txt"
+          git checkout --detach "$NEW_BASE"
+          if ! git apply --3way --index "$audit/feature.patch" > "$audit/apply.log" 2>&1; then
+            cat "$audit/apply.log"
+            git status --short | tee "$audit/status.txt"
+            git ls-files -u | tee "$audit/unmerged.txt"
+            git diff --cc > "$audit/conflicts.patch"
+            exit 1
+          fi
+          git diff --cached --check
+          git diff --cached --name-only | sort > "$audit/changed.txt"
+          comm -13 "$audit/allowed.txt" "$audit/changed.txt" > "$audit/unexpected.txt"
+          test ! -s "$audit/unexpected.txt"
+          git diff --cached --binary > "$audit/reconciled.patch"
+          tree=$(git write-tree)
+          candidate=$(printf 'Reconcile HWRT PR #%s against exact upstream %s\n' "$PR_NUMBER" "$NEW_BASE" | git commit-tree "$tree" -p "$OLD_HEAD" -p "$NEW_BASE")
+          git checkout --detach "$candidate"
+          git merge-base --is-ancestor "$OLD_HEAD" HEAD
+          git merge-base --is-ancestor "$NEW_BASE" HEAD
+          test -z "$(git status --porcelain)"
+          echo "CANDIDATE $candidate" | tee "$audit/candidate.txt"
+          git push origin "$candidate:refs/heads/hwrt/reconcile-$PR_NUMBER-a174cc14"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact production correctness
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo check --locked --release --workspace --all-targets
-          : > hwrt-timing.log
           tests() {
-            local crate="$1"; shift
             local log
             log=$(mktemp)
-            cargo test --locked --release -p "$crate" "$@" 2>&1 | tee "$log"
+            cargo test --locked --release "$@" 2>&1 | tee "$log"
             grep -E 'test result: ok\. [1-9][0-9]* passed' "$log" >/dev/null
-            cat "$log" >> hwrt-timing.log
             rm "$log"
           }
-          gpu() { tests victory-gpu --features diagnostics --lib "$@"; }
-          bench() { gpu "$1" -- --ignored --test-threads=1 --nocapture; }
-          if [[ "$PR_NUMBER" == 691 || "$PR_NUMBER" == 429 ]]; then
-            tests victory-shader --lib -- --test-threads=1
-          fi
+          tests -p victory-shader --lib -- --test-threads=1
           if [[ "$PR_NUMBER" != 691 ]]; then
-            gpu hwrt -- --test-threads=1
-            tests victory-hle --lib xboxbvh -- --test-threads=1
+            tests -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1
+            tests -p victory-hle --lib xboxbvh -- --test-threads=1
           fi
-          case "$PR_NUMBER" in
-            429) gpu freed -- --test-threads=1 ;;
-            452) bench stable_slots_rebuild_bench ;;
-            602) bench compact_title_layout_paired_bench; bench refit_layout_benchmark; bench refit_layout_mixed_benchmark ;;
-            595) gpu builder_lean -- --test-threads=1; bench lean_diagnostic_counts_paired_bench ;;
-            633) bench wave_postbuild_singleton_native_paired; bench wave_unique_fast_path_bench; bench wave_monotonic_plan_bench ;;
-            634) bench sanitize_graph_native_exact_paired; bench sanitize_outer_storage_bench; bench sanitize_append_bench ;;
-            713) bench hwrt_meshlet_; bench meshlet_block_retirement_transfer_exact ;;
-            714) gpu builder_lean -- --test-threads=1; bench lean_plan_accounting_bench ;;
-            756) bench meshlet_dense_decode_paired_bench; bench meshlet_small_stack_paired_bench ;;
-          esac
-          python - <<'PY'
-          from collections import defaultdict
-          from statistics import median
-          import os, re, sys
-          
-          pr = os.environ["PR_NUMBER"]
-          csv_specs = {
-              "452": {"remap_stable_slots": (3,8,2)},
-              "602": {"compact_title_layout": (32,24,2)},
-              "633": {"wave_unique": (4,8,2), "wave_monotonic": (16,16,2)},
-              "634": {"sanitize_outer": (12,16,2), "sanitize_append": (3,8,2)},
-              "713": {"actual_meshlet_cache": (3,8,1), "cold_cache": (5,16,2), "raw_blocked": (2,24,2), "packed_revisit": (3,16,2), "cold_blocked": (2,24,2), "meshlet_upload": (4,8,1), "block_retire": (2,24,2)},
-              "714": {"lean_plan_counts": (4,8,2)},
-              "756": {"meshlet_dense": (10,16,2), "meshlet_small": (16,16,2)},
-          }.get(pr, {})
-          native_specs = {
-              "602": {"REFIT_LAYOUT_BENCH": (8,8,1), "REFIT_LAYOUT_MIXED": (12,8,1)},
-              "633": {"WAVE_POSTBUILD_NATIVE": (2,32,1)},
-              "634": {"SANITIZE_GRAPH_ADAPTIVE": (72,24,3)},
-          }.get(pr, {})
-          data = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [[], []])))
-          summary = {}
-          csv_re = re.compile(r"\b(" + "|".join(csv_specs) + r"),([^,]+),(\d+),(false|true|original|packed),(\d+)") if csv_specs else None
-          native_re = re.compile(r"\b(" + "|".join(native_specs) + r") (.*?) block=(\d+) order=\[([^\]]+)\] (.*)") if native_specs else None
-          for line in open("hwrt-timing.log", encoding="utf-8", errors="replace"):
-              m = csv_re.search(line) if csv_re else None
-              if m:
-                  name, shape, block, variant, ns = m.groups()
-                  data[name][shape][int(block)][int(variant in ("true", "packed"))].append(int(ns))
-                  continue
-              m = native_re.search(line) if native_re else None
-              if m:
-                  name, shape, block, order, rest = m.groups()
-                  order = list(map(int,order.split(",")))
-                  for metric, raw in re.findall(r"(?:^| )(ns|gpu_ns|record_ns)=\[([^\]]+)\]",rest):
-                      values = list(map(int,raw.split(",")))
-                      assert len(values)==len(order)==4 and sorted(order)==[0,0,1,1]
-                      arms = data[name][shape+" "+metric][int(block)]
-                      for variant, ns in zip(order,values):
-                          arms[variant].append(ns)
-                  continue
-              m = re.search(r"lean_counts n=(\d+) shape=(\S+) old=[\d.]+ns new=[\d.]+ns paired=([+-]?[\d.]+)% wins=(\d+)/32",line)
-              if m and pr=="595":
-                  n,shape,delta,wins=m.groups()
-                  assert (n,shape) not in summary
-                  summary[n,shape]=float(delta)
-          failed = 0
-          for name,(shapes,blocks,samples) in csv_specs.items():
-              if len(data[name])!=shapes:
-                  print("MISSING",name,len(data[name]),"expected",shapes);failed+=1
-          for name,(shapes,blocks,metrics) in native_specs.items():
-              if len(data[name])!=shapes*metrics:
-                  print("MISSING",name,len(data[name]),"expected",shapes*metrics);failed+=1
-          for name,cases in sorted(data.items()):
-              blocks=(csv_specs.get(name) or native_specs[name])[1]
-              samples=csv_specs[name][2] if name in csv_specs else 2
-              for shape,rows in sorted(cases.items()):
-                  if set(rows)!=set(range(blocks)) or any(len(a)!=samples or len(b)!=samples for a,b in rows.values()):
-                      print("INCOMPLETE",name,shape);failed+=1;continue
-                  if any(median(a)<=0 for a,b in rows.values()):
-                      print("INVALID BASELINE",name,shape);failed+=1;continue
-                  delta=median([(median(b)/median(a)-1)*100 for a,b in rows.values()])
-                  control=shape=="aa"
-                  result="CONTROL" if control else ("FAIL" if delta>0 else "PASS")
-                  print(f"TIMING {result} {name} {shape}: {delta:+.6f}%")
-                  if not control and delta>0: failed+=1
-          if pr=="595":
-              if len(summary)!=23:
-                  print("MISSING lean_counts",len(summary),"expected 23");failed+=1
-              for (n,shape),delta in sorted(summary.items()):
-                  print("TIMING", "FAIL" if delta>0 else "PASS","lean_counts",n,shape,delta)
-                  if delta>0: failed+=1
-          if not csv_specs and not native_specs and pr!="595":
-              print("Source reconciliation correctness only; existing independent timing evidence remains scoped to original source.")
-          print("Timing qualification failures:",failed)
-          sys.exit(int(failed!=0))
-          PY
+          if [[ "$PR_NUMBER" == 595 || "$PR_NUMBER" == 714 ]]; then
+            tests -p victory-gpu --features diagnostics --lib builder_lean -- --test-threads=1
+          fi
+          if [[ "$PR_NUMBER" == 429 ]]; then
+            tests -p victory-gpu --features diagnostics --lib freed -- --test-threads=1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hwrt-reconcile-${{ matrix.pr }}
+          path: ${{ runner.temp }}/hwrt-audit/
+          if-no-files-found: warn
