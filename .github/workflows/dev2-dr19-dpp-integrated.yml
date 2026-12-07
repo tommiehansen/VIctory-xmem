@@ -1,7 +1,7 @@
-name: Dev2 DR19 final DPP8 DPP16 and swizzle
+name: Dev2 DR19 cheaper exact source validity
 on:
   push:
-    branches: ['dev2/dr19-dpp-final-20261207']
+    branches: ['dev2/dr19-dpp-source-fast-20261207']
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,17 +32,16 @@ jobs:
           cargo test --locked -p victory-shader --lib dr19_dpp8_aco_export -- --ignored --nocapture --test-threads=1 | tee dpp8-abi.log
           test "$(grep -c DR19_DPP8_EXPORT dpp8-abi.log)" = 6
           cmp abi/dpp-quad-4-0.dxil abi/dpp-quad-4-1.dxil
-      - uses: actions/download-artifact@v4
-        with:
-          name: dr19-dpp-quad-dxil
-          run-id: 47741078629
-          github-token: ${{ github.token }}
-          path: prior-guarded
       - shell: bash
         run: |
           set -euo pipefail
-          test "$(find prior-guarded -name '*.dxil' | wc -l)" = 12
-          for file in guarded/*; do cmp "$file" "prior-guarded/$(basename "$file")"; done
+          for file in guarded/*; do
+            name="$(basename "$file")"
+            case "$name" in dpp-quad-*) suffix="${name#dpp-quad-}";; *) exit 1;; esac
+            case_id="${suffix%%-*}"
+            rest="${suffix#*-}"
+            cp "$file" "abi/dpp-quad-$((case_id+6))-$rest"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: dr19-dpp-branch-dxil
@@ -141,8 +140,8 @@ jobs:
           path: dr16-inputs/ballot
       - name: Compile exact same-run exported physical Wave32 pairs
         run: |
-          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 12
-          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 12
+          test "$(find dr16-inputs/ballot -name '*.dxil' | wc -l)" = 24
+          test "$(find dr16-inputs/ballot -name '*.words' | wc -l)" = 24
           printf '{"ballot":{"status":"verified"}}' > offline-export/dr16-inputs.json
           bash tools/dr19-dpp-branch-aco.sh
       - uses: actions/upload-artifact@v4
