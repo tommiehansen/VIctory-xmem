@@ -1,0 +1,16 @@
+name: Dev2 DR19 DPP quad baseline
+on:
+  push:
+    branches: ['dev2/dr19-dpp-quad-baseline-20261207']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-shader --lib dr19_dpp_quad_exec_baseline -- --ignored --nocapture --test-threads=1
