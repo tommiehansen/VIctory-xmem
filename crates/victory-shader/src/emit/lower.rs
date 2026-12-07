@@ -19776,7 +19776,7 @@ mod tests {
             lower_bound:0,stride:1,dwords:4,user_data:4,slot:1,
         };
         let result=lower_group_with_lds(&words,vec![constants,root(RootType::Table,4,1)],
-            vec![output],wave64,[if wave64 {64}else{32},1,1],0);
+            vec![output],wave64,[if wave64 {64}else{32},1,1],if case==1 {512}else{0});
         super::set_thread_max_wave(None);
         super::TEST_WAVE32_BALLOT.set(old);
         result.unwrap()
