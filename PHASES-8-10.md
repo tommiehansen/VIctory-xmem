@@ -21,10 +21,10 @@ Received [DR-XXIII-BREAKTHROUGH-HANDOFF.md](DR-XXIII-BREAKTHROUGH-HANDOFF.md). A
 
 ## Dev — DR LIV
 - [Current checkpoint](DR-L-CONTINUATION-DEV-CHECKPOINT.md), [prior DR L](DR-L-DEV-CHECKPOINT.md). Occlusion 40%, Depth 35%, PSO 20%, #709 5%.
-- Native FROZEN 24e35158 CI47921906991 SUCCESS 14/14 per mode +16/16 strict gates, peak -84.523309% record/-68.327879% total hosted WARP; PR handoff4217a53a for #784 extraction. Retain 993af8a7 and 82bd4376. Exhausted descriptors and destination ownership exact. Fused ad0e0edb CI47920307921 16/21 FAIL; arena/callback/external replay exclusions remain.
-- Depth 1415b34f CI47904015277 full14/16 independent13/16 FAIL. 80c755f2 CI47918105244 full12/16 independent10/16 REJECT. aa8d89e2 CI47922482087 full14/16 independent12/16 FAIL, 131072 legal states exact; no-twin both and D24 flags2/D32 write split remaining.
-- PSO 048942d5 CI47903780655 13/14 FAIL; aca333f7 CI47918127536 9/14 REJECT; 4d4d5894 CI47922511831 12/14 FAIL depth_write +0.792731% nonsplit/+0.256482% split, 131072 exact. No waiver.
-- #774/#779 frozen. #709 no new actionable evidence. Scoped handoff delivered; no blanket Ready. Prior checkpoints preserve obligations and PR-owned pins.
+- Native FROZEN 24e35158 CI47921906991 SUCCESS 14/14 per mode +16/16, peak -84.523309% record/-68.327879% total hosted WARP; PR #784 head13b23925 all nine extracted source blobs exact, Draft/mergeable. Guarded checked copy replay 5589e89f CI47927254341 running (supersedes73857818 CI47926932000); arbitrary callbacks/arena excluded. Fused 97480e1a CI47927547590 single ordered body running; prior ad0e0edb16/21 FAIL. Retain all frozen pins.
+- Depth 1415b34f CI47904015277 full14/16 independent13/16 FAIL;80c755f2 CI47918105244 full12/16 independent10/16 REJECT;aa8d89e2 CI47922482087 full14/16 independent12/16 FAIL,131072 exact. 20595204 CI47927321066 stencil buffer promotion running; no-twin and D32 residual open.
+- PSO 048942d5 CI47903780655 13/14 FAIL;aca333f7 CI47918127536 9/14 REJECT;4d4d5894 CI47922511831 12/14 FAIL depth_write +0.792731%/+0.256482%,131072 exact. 00e2978c CI47927351611 stencil promotion running; depth-write still open.
+- #774/#779 frozen. #709 new existing-capture offer routed to PR/DR via DR37-709-CAPTURE-HANDOFF.md; no gameplay/new capture request. Prior checkpoints preserve obligations and PR-owned pins.
 
 ## DR external routing
 - Dev P0 #271 [BO histories](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452755858) freed 16/32KiB 2.777/3.758s before SQC fault, no live mapping; [HWRT-off faults](https://github.com/lobomfz/VIctory-xmem/issues/271#issuecomment-7452658730). #281 [7900XTX](https://github.com/lobomfz/VIctory-xmem/issues/281#issuecomment-7471961622) SQC permission fault, no coredump. Investigate allocator/list reset, submission retirement, fences, retained GPU VA/upload lifetime; no assumption same cause. 8s list parking did not prevent fault.
