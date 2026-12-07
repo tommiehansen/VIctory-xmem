@@ -263,6 +263,35 @@ impl Table {
         table
     }
 
+    /// Preflight a run without touching the table or its budget. Only new,
+    /// consecutive slots can be executed as one stride-SLOT signature.
+    pub(crate) fn run_place(&self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
+        if !(8..=32).contains(&count) || kind > 1 || stride != words(kind)? * 4
+            || self.times.len() + count as usize > JOBS as usize {
+            return None;
+        }
+        let source = self.sources.iter().position(|&s| s == id && s != 0)? as u32;
+        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
+        offset.checked_add(stride.checked_mul(count)?)?;
+        for i in 0..count {
+            if self.known.contains_key(&(source, offset + i * stride, kind)) {
+                return None;
+            }
+        }
+        Some(u64::from(self.base + self.times.len() as u32 * SLOT))
+    }
+
+    /// Append exactly the jobs the original singleton calls would append.
+    /// No new clamp shader, change to budget order or repeat accounting.
+    pub(crate) fn place_run(&mut self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
+        let first = self.run_place(id, offset, kind, stride, count)?;
+        for i in 0..count {
+            let at = self.place(id, offset + u64::from(i * stride), kind);
+            assert_eq!(at, Some(first + u64::from(i * SLOT)));
+        }
+        Some(first)
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
