@@ -83,6 +83,7 @@ mod port_journal;
 #[cfg(windows)]
 #[cfg(windows)]
 mod primitive;
+pub(crate) mod certified_draw;
 pub(crate) mod query;
 pub(crate) mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
