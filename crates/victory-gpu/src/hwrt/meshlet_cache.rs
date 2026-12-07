@@ -53,7 +53,9 @@ impl<T> MeshletCache<T> {
     pub(super) fn get(&self, key: &Key, now: u64) -> Option<&T> {
         match self.map.get(key) {
             Some(entry) => {
-                entry.used.fetch_max(now, Ordering::Relaxed);
+                if now > entry.used.load(Ordering::Relaxed) {
+                    entry.used.fetch_max(now, Ordering::Relaxed);
+                }
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(&entry.value)
             }
@@ -75,6 +77,18 @@ impl<T> MeshletCache<T> {
     // on every miss once the budget fills. Never invalidate a list's lease.
     pub(super) fn insert(&mut self, key: Key, value: T, charge: u64, now: u64) -> Vec<T> {
         let mut dropped = Vec::new();
+        // If the entire new charge fits, replacement cannot require
+        // eviction. Use the existing insertion probe to recover any old
+        // value instead of searching the address map twice.
+        if charge != 0 && charge <= self.budget && self.bytes <= self.budget - charge {
+            if let Some(old) = self.map.insert(key, Entry { value, charge, used: AtomicU64::new(now) }) {
+                self.bytes -= old.charge;
+                dropped.push(old.value);
+            }
+            self.bytes += charge;
+            self.peak = self.peak.max(self.bytes);
+            return dropped;
+        }
         self.remove(&key, &mut dropped);
         if charge == 0 || charge > self.budget {
             self.oversized += 1;
@@ -133,6 +147,27 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn bounded_policy_fastpath_replacement_exact() {
+        for indexed in [false,true] {
+            let mut c=MeshletCache::new(indexed,512);
+            let a=(256,3,false);
+            assert!(c.insert(a,1,128,100).is_empty());
+            assert_eq!(c.get(&a,100),Some(&1));
+            assert_eq!(c.get(&a,99),Some(&1));
+            assert_eq!(c.get(&a,200),Some(&1));
+            assert_eq!(c.map.get(&a).unwrap().used.load(Ordering::Relaxed),200);
+            assert_eq!(c.insert(a,2,192,201),vec![1]);
+            assert_eq!(c.stats().bytes,192);
+            assert_eq!(c.stats().peak,192);
+            assert_eq!(c.stats().hits,3);
+            assert_eq!(c.get(&a,201),Some(&2));
+            assert_eq!(c.insert(a,3,480,202),vec![2]);
+            assert_eq!(c.stats().bytes,480);
+            assert_eq!(c.stats().peak,480);
+        }
+    }
 
     #[test]
     fn hwrt_meshlet_cache_repeated_laps_remain_bounded() {
