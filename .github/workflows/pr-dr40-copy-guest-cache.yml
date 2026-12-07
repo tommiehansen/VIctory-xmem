@@ -1,7 +1,7 @@
 name: PR DR40 copy guest activation
 on:
   push:
-    branches: ['pr/dr40-copy-guest-cache-init-20261207']
+    branches: ['pr/dr42-copy-guest-um-20261207']
 permissions:
   contents: read
 jobs:
