@@ -569,7 +569,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             stores: baseline.stores, stores_by_address: baseline.stores_by_address,
         };
         let mut key = blake3::Hasher::new();
-        key.update(b"native-resource-v3");
+        key.update(b"native-resource-v4");
         key.update(&shader.container);
         let alternate = Arc::new(Shader {
             stage: shader.stage, hash: key.finalize().to_hex()[..16].to_owned(),
