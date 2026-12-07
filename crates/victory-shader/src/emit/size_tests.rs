@@ -655,3 +655,88 @@ fn the_size_of_the_second_of_two_descriptors_in_one_load() {
         }
     }
 }
+
+
+// Read an explicit texel before a scalar branch, then read the same
+// descriptor and coordinates after the join. Keep both values live.
+fn dr24_texture_dominance_shader(case: usize, enabled: bool) -> HostShader {
+    let second_x = if case == 1 { 0x7E00_0281 } else { 0x7E00_0280 };
+    let mut body = vec![
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xF000_0108, 0x0002_0200, // image_load v2, v[0:1], s[8:15]
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBE90_0380, // s_mov_b32 s16, 0
+        0xBF06_8104, // s_cmp_eq_u32 s4, 1 (texture width)
+        0xBF84_0001, // s_cbranch_scc0 +1
+        0xBE90_0381, // s_mov_b32 s16, 1
+        second_x,
+    ];
+    if case == 2 {
+        body.extend([0xE070_0000, 0x8005_0200]); // intervening UAV write
+    }
+    body.extend([
+        0xF000_0108, 0x0002_0300, // image_load v3, v[0:1], s[8:15]
+        0xBF8C_3F70,
+        0x7E08_0210, // v_mov_b32 v4, s16
+        0xE070_0000, 0x8005_0200, // store v2 at byte 0
+        0xE070_0004, 0x8005_0300, // store v3 at byte 4
+        0xE070_0008, 0x8005_0400, // store v4 at byte 8
+        0xBF81_0000,
+    ]);
+    let words = [
+        TABLE,
+        &[0xF40C_0201, 0xFA00_0000, 0xBF8C_C07F], // texture descriptor from table
+        SIZES,
+        &body,
+    ].concat();
+    let passes = super::bitcode::opt::DEFAULT | if enabled { super::bitcode::opt::DOM_TEXTURE } else { 0 };
+    super::TEST_SHADER_OPT.set(Some(passes));
+    let shader = build(&words, (8, 0));
+    super::TEST_SHADER_OPT.set(None);
+    shader.expect("translated explicit texture dominance fixture")
+}
+
+#[test]
+#[ignore = "actual WARP explicit texture-load differential"]
+fn dr24_texture_dominance_exact() {
+    let mut checked = 0;
+    for case in 0..3 {
+        let baseline = dr24_texture_dominance_shader(case, false);
+        let candidate = dr24_texture_dominance_shader(case, true);
+        if case == 0 {
+            assert_ne!(baseline.dxil, candidate.dxil, "real translation must activate");
+        } else {
+            assert_eq!(baseline.dxil, candidate.dxil, "control must stay byte identical");
+        }
+        for width in [1u32, 2, 5, 9] {
+            let texels: Vec<[f32;4]> = (0..width*3).map(|i| [(i+1) as f32 * 0.25, 0.5, 0.75, 1.0]).collect();
+            let dummy = [[0.0;4];1];
+            let views = [View::Texture(width, 3, &texels), View::Texture(1, 1, &dummy), View::RawUav(3)];
+            let want = [0.25f32.to_bits(), if case == 1 { if width == 1 { 0 } else { 0.5f32.to_bits() } } else { 0.25f32.to_bits() }, u32::from(width == 1)];
+            for shader in [&baseline, &candidate] {
+                let got = run(shader, &views).into_iter().find(|(label, _)| *label == "warp").expect("WARP required").1;
+                assert_eq!(got[..3], want, "case={case} width={width}");
+                checked += 3;
+            }
+        }
+    }
+    assert_eq!(checked, 72);
+    println!("DR24_TEXTURE_EXACT count={checked}");
+}
+
+#[test]
+#[ignore = "paired explicit texture compiler exports"]
+fn dr24_texture_dominance_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for case in 0..3 {
+        for mode in [0,1] {
+            let shader = dr24_texture_dominance_shader(case, mode == 1);
+            let stem = dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"), &shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"), shader.user_data_dwords().to_string()).unwrap();
+            println!("DR24_TEXTURE_EXPORT case={case} mode={mode}");
+        }
+    }
+}
