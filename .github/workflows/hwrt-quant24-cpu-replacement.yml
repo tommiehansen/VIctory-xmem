@@ -2,7 +2,7 @@ name: HWRT Quant24 pure CPU replacement
 on:
   push:
     branches:
-      - hwrt/quant24-vector-output
+      - hwrt/quant24-all-vector-classes
 jobs:
   native:
     runs-on: ubuntu-latest
