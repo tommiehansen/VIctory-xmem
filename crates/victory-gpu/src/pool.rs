@@ -335,6 +335,8 @@ struct Block<B> {
     out: u64,
     leaving: u64,
     draining: bool,
+    /// Bytes moved out since this structure block was marked draining.
+    moved: u64,
     /// When it was found empty (ms; 0: it holds pieces, or was not looked
     /// at since its last one came back).
     empty_since: u64,
@@ -366,6 +368,8 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Draining blocks reused for want of space elsewhere.
+    refilled: u64,
     /// Prefer fullest matching-size-class non-empty block first so sparse
     /// blocks naturally drain and return to the driver.
     fullest: bool,
@@ -410,6 +414,7 @@ impl<B: Clone> Pool<B> {
             piece_most: block,
             rest,
             retry_growth_at: 0,
+            refilled: 0,
             fullest: false,
         }
     }
@@ -486,6 +491,7 @@ impl<B: Clone> Pool<B> {
         block.used_to = block.used_to.max(start + len);
         block.out += len;
         block.empty_since = 0;
+        let memory = block.memory.clone();
         if std::mem::take(&mut block.draining) {
             self.refilled += 1;
         }
@@ -607,6 +613,86 @@ impl<B: Clone> Pool<B> {
         Some(res)
     }
 
+    /// A piece of `len` bytes for what is moved out of a block being
+    /// emptied ([`Pool::mark_draining`]): in the fullest block not being
+    /// emptied that has a range for it. Never a new block, and never a
+    /// block being emptied: `None` when the others have no range for it.
+    fn take_packed(&mut self, len: u64, align: u64) -> Option<(Piece, B)> {
+        if len == 0 || len > self.piece_most {
+            return None;
+        }
+        let mut fullest: Vec<(std::cmp::Reverse<u64>, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| Some((std::cmp::Reverse(b.as_ref().filter(|b| !b.draining)?.out), i)))
+            .collect();
+        fullest.sort_unstable();
+        let (i, start) = fullest
+            .into_iter()
+            .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)))?;
+        let block = self.blocks[i].as_mut()?;
+        if block.out == 0 {
+            block.small = Some(len <= SMALL);
+        }
+        block.used_to = block.used_to.max(start + len);
+        block.out += len;
+        block.empty_since = 0;
+        Some((
+            Piece {
+                block: i,
+                start,
+                len,
+            },
+            block.memory.clone(),
+        ))
+    }
+
+    /// Marks the emptiest blocks to be emptied ([`drain_pick`], with
+    /// `reserve` bytes left free in the others): no piece is cut from them
+    /// while another block has room ([`Pool::take_piece`]), and what they
+    /// hold may be moved out ([`Pool::take_packed`]). A block stays marked
+    /// until it is empty or a piece is cut from it for want of room. How
+    /// many were marked now.
+    fn mark_draining(&mut self, reserve: u64) -> usize {
+        let blocks: Vec<(usize, u64, bool)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().map(|b| (i, b.out, b.draining)))
+            .collect();
+        let picked = drain_pick(&blocks, reserve);
+        for &i in &picked {
+            if let Some(b) = self.blocks[i].as_mut() {
+                b.draining = true;
+                b.moved = 0;
+            }
+        }
+        picked.len()
+    }
+
+    /// The blocks being emptied: their place and the bytes pieces hold in
+    /// each.
+    fn draining(&self) -> Vec<(usize, u64)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| Some((i, b.as_ref().filter(|b| b.draining)?.out)))
+            .collect()
+    }
+
+    /// [`Pool::give_now`], and whether `piece` was the last of a block being
+    /// emptied: `Some(moved)` then, `moved` if any of its content was moved
+    /// out since it was marked ([`Block::moved`]) rather than all of it let
+    /// go by its owners.
+    fn give_marked(&mut self, piece: Piece, now: u64) -> (Vec<B>, Option<bool>) {
+        let marked = self.blocks[piece.block]
+            .as_ref()
+            .filter(|b| b.draining && b.out == piece.len)
+            .map(|b| b.moved > 0);
+        (self.give_now(piece, now), marked)
+    }
+
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
@@ -638,6 +724,7 @@ impl<B: Clone> Pool<B> {
             out: 0,
             leaving: 0,
             draining: false,
+            moved: 0,
             empty_since: 0,
             small: None,
         });
@@ -662,7 +749,7 @@ impl<B: Clone> Pool<B> {
         };
         block.out = block.out.saturating_sub(piece.len);
         block.free.give(piece.start, piece.len);
-        if block.free.whole(BLOCK) {
+        if block.free.whole(self.block) {
             self.reclaim(now, SPARES.load(Ordering::Relaxed), true)
         } else {
             Vec::new()
