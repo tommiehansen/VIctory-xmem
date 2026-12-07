@@ -147,6 +147,59 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn inline_owner_retires_only_cache_reference() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Owner {
+            resource: Arc<u64>,
+            retired: Arc<AtomicUsize>,
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.retired.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for indexed in [false,true] {
+            let retired = Arc::new(AtomicUsize::new(0));
+            let resource = Arc::new(42u64);
+            let owner = || Owner { resource: resource.clone(), retired: retired.clone() };
+            let mut cache = MeshletCache::new(indexed, 128);
+            let a = (256,3,false);
+            let b = (512,3,false);
+            let c = (768,3,false);
+            cache.insert(a,owner(),64,1);
+            let list = cache.get(&a,2).unwrap().resource.clone();
+            assert_eq!(retired.load(Ordering::Relaxed),0);
+            let old = cache.insert(a,owner(),64,3);
+            assert_eq!(old.len(),1);
+            assert_eq!(retired.load(Ordering::Relaxed),0);
+            drop(old);
+            assert_eq!(retired.load(Ordering::Relaxed),1);
+            cache.insert(b,owner(),64,4);
+            let evicted = cache.insert(c,owner(),64,5);
+            assert_eq!(evicted.len(),1);
+            assert_eq!(retired.load(Ordering::Relaxed),1);
+            drop(evicted);
+            assert_eq!(retired.load(Ordering::Relaxed),2);
+            assert!(cache.get(&a,6).is_none());
+            cache.invalidate(&Spans::One((512,768)));
+            assert_eq!(retired.load(Ordering::Relaxed),3);
+            let expired = cache.trim_idle(100_000);
+            assert_eq!(expired.len(),1);
+            assert_eq!(retired.load(Ordering::Relaxed),3);
+            drop(expired);
+            assert_eq!(retired.load(Ordering::Relaxed),4);
+            let rejected = cache.insert(a,owner(),256,100_001);
+            assert_eq!(rejected.len(),1);
+            drop(rejected);
+            assert_eq!(retired.load(Ordering::Relaxed),5);
+            assert_eq!(cache.stats().bytes,0);
+            drop(cache);
+            assert_eq!(*list,42);
+            assert_eq!(Arc::strong_count(&resource),2);
+        }
+    }
+
+    #[test]
     fn bounded_policy_fastpath_replacement_exact() {
         for indexed in [false,true] {
             let mut c=MeshletCache::new(indexed,512);
