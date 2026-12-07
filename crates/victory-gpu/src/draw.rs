@@ -69,6 +69,15 @@ fn capture_mixed_snapshot(table:u64,bytes:usize,storage:&mut [std::mem::MaybeUni
     crate::host::read_into(table as *const u8,snapshot).then_some(&*snapshot)
 }
 
+// Read only from the immutable, initialized capture. No guest-memory
+// syscall or unchecked address dereference is needed for these bytes.
+fn mixed_captured_words(snapshot:&[u8],at:u64)->Option<[u32;8]>{
+    let offset=usize::try_from(at.checked_sub(snapshot.as_ptr() as u64)?).ok()?;
+    if offset%32!=0{return None;}
+    let record=snapshot.get(offset..offset.checked_add(32)?)?;
+    Some(std::array::from_fn(|i|u32::from_le_bytes(record[4*i..4*i+4].try_into().unwrap())))
+}
+
 fn mixed_snapshot_record(snapshot:&[u8],word:u32)->Option<u64>{
     if word%8!=0{return None;}
     let offset=(word as usize).checked_mul(4)?;
@@ -100,6 +109,10 @@ fn dr30_mixed_snapshot_exact(){
     assert!(mixed_snapshot_record(&snapshot,1).is_none());
     assert!(mixed_snapshot_record(&snapshot,24).is_none());
     assert!(mixed_snapshot_record(&snapshot,u32::MAX).is_none());
+    let at=mixed_snapshot_record(&snapshot,16).unwrap();
+    assert_eq!(mixed_captured_words(&snapshot,at).unwrap()[0],73);
+    assert!(mixed_captured_words(&snapshot,at+1).is_none());
+    assert!(mixed_captured_words(&snapshot,snapshot.as_ptr() as u64+96).is_none());
 }
 
 #[test]
@@ -186,17 +199,17 @@ fn dr34_mixed_runtime_admission_exact() {
         (table as *mut u32).add(17).write(0x731a4d25);
         data.cast::<u32>().write(0x72100001);
     }
-    let resolve=|at,kind|crate::records::native_raw_snapshot_with(at,kind,|a,n|
+    let resolve=|at,kind,words|crate::records::native_raw_snapshot_captured_with(at,kind,words,|a,n|
         (a==start&&n==128).then(||(buffer.clone(),0)));
-    let proof=|at,kind|crate::records::native_raw_proof_with(at,kind,|a,n|
+    let proof=|at,kind,words|crate::records::native_raw_proof_captured_with(at,kind,words,|a,n|
         (a==start&&n==128).then(||(buffer.as_raw() as usize,0)));
     let reserve=|n| {
         assert_eq!(n,96);
         Some((copy as u64,0x1000))
     };
     let list=host.new_list().unwrap();
-    assert!(state.native_mixed_plans(&list,&original,false,&variant,|_,_|None,proof,reserve).is_none());
-    assert!(state.native_mixed_plans(&list,&original,false,&variant,resolve,|_,_|None,reserve).is_none());
+    assert!(state.native_mixed_plans(&list,&original,false,&variant,|_,_,_|None,proof,reserve).is_none());
+    assert!(state.native_mixed_plans(&list,&original,false,&variant,resolve,|_,_,_|None,reserve).is_none());
     assert!(state.native_mixed_plans(&list,&original,false,&variant,resolve,proof,|_|None).is_none());
     state.set_table(true,2,table+32);
     assert!(state.native_mixed_plans(&list,&original,false,&variant,resolve,proof,reserve).is_none());
@@ -297,9 +310,9 @@ fn dr36_mixed_full_bind() {
         (table as *mut u32).add(17).write(0x731a4d25);
         data.cast::<u32>().write(0x72100001);
     }
-    let resolve=|at,kind|crate::records::native_raw_snapshot_with(at,kind,|a,n|
+    let resolve=|at,kind,words|crate::records::native_raw_snapshot_captured_with(at,kind,words,|a,n|
         (a==start&&n==128).then(||(buffer.clone(),0)));
-    let proof=|at,kind|crate::records::native_raw_proof_with(at,kind,|a,n|
+    let proof=|at,kind,words|crate::records::native_raw_proof_captured_with(at,kind,words,|a,n|
         (a==start&&n==128).then(||(buffer.as_raw() as usize,0)));
     let reserve=|n| {
         assert_eq!(n,96);
@@ -354,8 +367,8 @@ void main() {{output.Store(0,{}.Load(0));output.Store(4,residual.Load(offset-409
         let admitted=if matches!(arm,0|4){None}else{
             state.native_mixed_plans(&list,&baseline.stages[0].translated().tables,false,
                 &native.stages[0].translated().tables,
-                |a,k|if arm==2{None}else{resolve(a,k)},
-                |a,k|if arm==5{None}else{proof(a,k)},
+                |a,k,w|if arm==2{None}else{resolve(a,k,w)},
+                |a,k,w|if arm==5{None}else{proof(a,k,w)},
                 |n|if arm==6{None}else{reserve(n)})
         };
         assert_eq!(admitted.is_some(),arm==1);
@@ -2650,7 +2663,7 @@ impl State {
         let [stage]=variant.stages.as_slice() else{return None;};
         let original=base.translated();
         self.native_mixed_plans(list,&original.tables,original.stores,&stage.translated().tables,
-            crate::records::native_raw_snapshot,crate::records::native_raw_proof,
+            crate::records::native_raw_snapshot_captured,crate::records::native_raw_proof_captured,
             |bytes| {
                 let source=crate::records::aside(bytes)? as u64;
                 let offset=u32::try_from(source.checked_sub(u64::from(victory_shader::emit::RECORDS_SPACE))?).ok()?;
@@ -2662,8 +2675,8 @@ impl State {
     // and mirror boundaries supplied by the caller.
     fn native_mixed_plans<'a>(&self,list:&HostList,original:&'a TablePlan,stores:bool,
         translated:&TablePlan,
-        resolve:impl Fn(u64,ResourceType)->Option<crate::records::NativeRawPrepared>,
-        proof:impl Fn(u64,ResourceType)->Option<crate::records::NativeRawKey>,
+        resolve:impl Fn(u64,ResourceType,[u32;8])->Option<crate::records::NativeRawPrepared>,
+        proof:impl Fn(u64,ResourceType,[u32;8])->Option<crate::records::NativeRawKey>,
         reserve:impl FnOnce(usize)->Option<(u64,u32)>)
         ->Option<(Vec<u32>,MixedNativeSnapshot<'a>)>
     {
@@ -2694,10 +2707,10 @@ impl State {
             *request=(mixed_snapshot_record(snapshot,binding.word)?,binding.kind?);
         }
         let requests=&requests[..count];
-        let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind)).collect::<Option<Vec<_>>>()?;
-        let keys=crate::records::native_raw_key(&prepared)?;
+        let prepared=requests.iter().map(|&(at,kind)|resolve(at,kind,mixed_captured_words(snapshot,at)?)).collect::<Option<Vec<_>>>()?;
+        let keys=crate::records::native_raw_key_read(&prepared,|at|mixed_captured_words(snapshot,at))?;
         let lease=crate::records::native_raw_publish(&prepared)?;
-        if !requests.iter().zip(&keys).all(|(&(at,kind),key)|proof(at,kind).as_ref()==Some(key)){return None;}
+        if !requests.iter().zip(&keys).all(|(&(at,kind),key)|mixed_captured_words(snapshot,at).and_then(|words|proof(at,kind,words)).as_ref()==Some(key)){return None;}
         let indices=(0..requests.len()).map(|i|lease.index().checked_add(i as u32)).collect::<Option<Vec<_>>>()?;
         // Reserve the legacy GPU-visible snapshot only after the entire raw
         // lease is proven. All earlier failures drop the uncommitted lease.
