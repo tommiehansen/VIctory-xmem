@@ -5162,10 +5162,10 @@ mod tests {
             assert!(twin_resource(depth).is_some());
             resources.push(depth);
         }
-        for (count,mode) in [(0usize,0),(1,0),(32,0),(1,1),(32,1),(32,2)] {
+        for (count,mode) in [(0usize,0),(1,0),(32,0),(1,1),(32,1),(32,2),(1,2)] {
             let measure=|candidate:bool| {
                 let list=host.new_list().expect("recording");
-                for &depth in &resources[..count] {assert!(list.twin_use(depth,true,false));}
+                for &depth in &resources[..count] {assert!(if candidate {list.twin_use(depth,true,false)}else{list.pr_baseline_twin_use(depth,true,false)});}
                 let mut elapsed=0u128;
                 let mut writers=0;
                 for i in 0..2048 {
@@ -5211,10 +5211,11 @@ mod tests {
             resources.push(depth);
         }
         let list=host.new_list().expect("recording");
-        for &depth in &resources { assert!(list.twin_use(depth,true,false)); }
-        for &depth in &[resources[0],resources[1],resources[0]] {
-            assert!(list.twin_use(depth,true,true));
-        }
+        // Grow from a pending inline writer to a multiwriter map before publishing.
+        assert!(list.twin_use(resources[0],true,true));
+        assert!(list.twin_use(resources[1],true,true));
+        assert!(list.twin_use(resources[2],true,false));
+        assert!(list.twin_use(resources[0],true,true));
         list.twins_written();
         let (pending,scans,states)=list.test_twin_publications();
         assert!(!pending);
