@@ -21,8 +21,19 @@ jobs:
           cargo test --locked -p victory-shader --lib lanes_with_identical_fixed_table_phi_sample_exactly -- --nocapture --test-threads=1 | tee phi.log
           grep -q 'DR16_FIXED_PHI_EXACT lanes=32 nonuniform=0' phi.log
           cargo test --locked -p victory-shader --lib lanes_sample_the_texture_their_if_else_arm_chose -- --nocapture --test-threads=1
+      - name: Same input paired descriptor phi
+        shell: bash
+        env:
+          VICTORY_PHI_EXPORT: phi
+        run: |
+          set -o pipefail
+          cargo test --locked -p victory-shader --lib computed_fixed_table_phi_paired_exact -- --nocapture --test-threads=1 | tee paired.log
+          grep -q 'DR16_COMPUTED_PHI_EXACT lanes=32 handles=1->0' paired.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: fixed-phi-oracle
-          path: phi.log
+          path: |
+            phi.log
+            paired.log
+            phi

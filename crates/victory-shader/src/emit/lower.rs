@@ -394,6 +394,38 @@ fn lower_mode(
 // reach no lane that accesses this descriptor. Every remaining edge must
 // have the same complete, dispatch-uniform table key. A cycle cannot be
 // represented by Source; the depth cap also bounds compile-time work.
+#[cfg(test)]
+thread_local! {
+    static FIXED_PHI: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn fixed_phi_enabled() -> bool {
+    #[cfg(test)]
+    { return FIXED_PHI.get(); }
+    #[cfg(not(test))]
+    { true }
+}
+
+#[cfg(test)]
+pub(super) fn with_fixed_phi<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore { fn drop(&mut self) { FIXED_PHI.set(self.0); } }
+    let _restore = Restore(FIXED_PHI.replace(enabled));
+    f()
+}
+
+#[cfg(test)]
+pub(super) fn computed_fixed_phi_fixture() -> Vec<u32> {
+    let mut words = crate::resource::tests::WATERFALL_JOINED_WAVE32.to_vec();
+    let other = words.iter().position(|&w| w == 0xFA00_0020).unwrap();
+    words[other] = 0xFA00_0000;
+    // Both texture loads use a computed root table base +32 bytes. Neither
+    // load's base is a pure entry copy, so the existing lane_copies shortcut
+    // cannot select it; the original lane-phi lowering must remain available.
+    words.insert(4, 0x8004_A004); // s_add_u32 s4, s4, 32
+    words
+}
+
 fn common_lane_phi_key(
     src: &Source,
     depth: u32,
@@ -12279,7 +12311,7 @@ impl<'a> Lower<'a> {
                 // Different EXEC paths can still select the exact same fixed
                 // table entry. In that case the index is uniform even across
                 // a larger physical wave, without broadcasting any lane.
-                if let Some(index) = self.common_fixed_lane_index(src, sampler) {
+                if fixed_phi_enabled() && let Some(index) = self.common_fixed_lane_index(src, sampler) {
                     return self.view_handle(src, index, sampler, false, props);
                 }
                 let index = self.lane_heap_index(src, sampler)?;
@@ -21278,6 +21310,21 @@ mod tests {
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
         }
+    }
+
+    #[test]
+    fn computed_fixed_table_lane_phi_eliminates_nonuniform_handle() {
+        let words = super::computed_fixed_phi_fixture();
+        let lower = |enabled| {
+            let (layout, used) = texture_and_uav_tables();
+            super::with_fixed_phi(enabled, || lower_group(&words, layout, used, false, [32,1,1]).unwrap())
+        };
+        let baseline = lower(false);
+        let candidate = lower(true);
+        assert_eq!(baseline.nonuniform_handles, 1);
+        assert_eq!(candidate.nonuniform_handles, 0);
+        assert!(!candidate.wave_ops);
+        println!("DR16_COMPUTED_PHI handles=1->0 bytes={}->{}", baseline.dxil.len(), candidate.dxil.len());
     }
 
     #[test]

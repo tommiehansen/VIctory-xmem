@@ -182,6 +182,30 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
 }
 
 #[test]
+fn computed_fixed_table_phi_paired_exact() {
+    let words = lower::computed_fixed_phi_fixture();
+    let mut exact = Vec::new();
+    for enabled in [false, true] {
+        let shader = lower::with_fixed_phi(enabled, || build_expected(&words, false, u32::from(!enabled)));
+        if let Some(dir) = std::env::var_os("VICTORY_PHI_EXPORT") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mode = u32::from(enabled);
+            std::fs::write(dir.join(format!("phi-{mode}.dxil")), &shader.dxil).unwrap();
+            std::fs::write(dir.join(format!("phi-{mode}.words")), shader.user_data_dwords().to_string()).unwrap();
+        }
+        let results = sampled(&shader);
+        assert!(results.iter().any(|(label, _)| *label == "warp"), "WARP required");
+        for (label, red) in results {
+            assert_eq!(red, vec![2.0; 32], "{label}");
+            if label == "warp" { exact.push(red); }
+        }
+    }
+    assert_eq!(exact[0], exact[1]);
+    println!("DR16_COMPUTED_PHI_EXACT lanes=32 handles=1->0");
+}
+
+#[test]
 fn lanes_with_identical_fixed_table_phi_sample_exactly() {
     use crate::resource::tests::WATERFALL_JOINED_WAVE32;
     let mut words = WATERFALL_JOINED_WAVE32.to_vec();
