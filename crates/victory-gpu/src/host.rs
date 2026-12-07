@@ -4222,8 +4222,14 @@ impl Host {
         // The copy lane has its own allocator pool and GPU-GPU fence edges.
         #[cfg(test)]
         let prior=prior.filter(|_|DR15_COPY_QUEUE.get());
+        // A separate COPY queue adds an execute, signal and GPU wait for
+        // even one 64-byte update. Use the existing direct inline prelude
+        // for bounded small heap-only uploads when the consumer permits
+        // it. Larger transfers and Pieces retain the reference COPY lane.
+        let small_inline=allow_inline && dirty.is_empty() && piece_uploads.is_empty()
+            && events.as_ref().is_some_and(|u|u.copy_only() && small_event_inline(u.counts().0));
         let mut extra_copy=None;
-        if (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
+        if !small_inline && (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
             if let Some(prior)=prior {
                 if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
                     let upload=events.as_ref();
@@ -7035,6 +7041,19 @@ impl HostList {
         }
         uploads
     }
+}
+
+fn small_event_inline(bytes:u64)->bool{bytes!=0 && bytes<=16<<10}
+
+#[cfg(test)]
+#[test]
+fn dr15_small_event_queue_cutoff(){
+    assert!(!small_event_inline(0));
+    assert!(small_event_inline(64));
+    assert!(small_event_inline(1024));
+    assert!(small_event_inline(16<<10));
+    assert!(!small_event_inline((16<<10)+1));
+    assert!(!small_event_inline(128<<10));
 }
 
 #[cfg(test)]
