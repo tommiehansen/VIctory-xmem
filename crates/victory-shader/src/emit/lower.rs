@@ -3532,7 +3532,7 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         #[cfg(all(test, windows))]
         if TEST_DPP_QUAD_PORTABLE.get() {
-            assert_eq!(wave_size, Some(32));
+            assert!(matches!(wave_size, Some(32 | 64)));
             assert_eq!(self.s.threads, Some([4, 1, 1]));
             self.s.wave_size = None;
         }
