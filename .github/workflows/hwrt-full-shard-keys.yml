@@ -1,0 +1,24 @@
+name: HWRT full shard key qualification
+on:
+  push:
+    branches:
+      - hwrt/freed-full-shard-keys
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/victory-gpu/src/hwrt
+          printf '%s\n' '#[path="freed.rs"] mod freed;' > freed_test.rs
+          rustc --edition=2024 --test -O freed_test.rs -o /tmp/freed-test
+          /tmp/freed-test --nocapture
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib hwrt -- --nocapture
