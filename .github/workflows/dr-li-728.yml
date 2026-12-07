@@ -1,0 +1,21 @@
+name: PR card shadow span resolved copy queue
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-728-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_card_span_resolved_copy_queue_paired -- --ignored --nocapture --test-threads=1 | tee card.log
+          test "$(grep -c 'PR_CARD_SPAN_RESOLVED pages=' card.log)" = 48
