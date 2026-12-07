@@ -244,6 +244,36 @@ pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>
     Some(masks)
 }
 
+/// Capture each source page exactly once. Only changed pages leave the
+/// reusable L1 scratch page; unchanged bytes in dst are intentionally stale.
+/// The caller may use the immutable prior snapshot to reconstruct gaps.
+pub(crate) fn compare_event_sparse(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>>{
+    if dst.len()!=prior.len() || dst.is_empty() || dst.len()%4096!=0 ||
+        src.checked_add(dst.len()).is_none() || !std::is_x86_feature_detected!("avx2") || !on(){
+        return None;
+    }
+    let mut masks=Vec::new();
+    let blocks=dst.len().div_ceil(64<<10);
+    masks.try_reserve_exact(blocks).ok()?;
+    masks.resize(blocks,0u16);
+    let mut page=[0u8;4096];
+    for at in (0..dst.len()).step_by(4096){
+        // The same fault-safe leaf reads the source once; a failed page
+        // invalidates the entire capture, including previous changed pages.
+        let mask=unsafe{victory_event_compare(page.as_mut_ptr(),
+            (src+at) as *const u8,prior.as_ptr().add(at),1)};
+        if mask>>63!=0{return None;}
+        if mask!=0{
+            dst[at..at+4096].copy_from_slice(&page);
+            let index=at/4096;
+            masks[index/16]|=1u16<<(index%16);
+        }
+    }
+    #[cfg(test)]
+    FUSED_EVENT_BYTES.fetch_add(dst.len() as u64,Ordering::Relaxed);
+    Some(masks)
+}
+
 pub(crate) fn event_failure(at:usize)->Option<usize> {
     if (victory_event_compare_at as *const () as usize..victory_event_compare_after as *const () as usize).contains(&at){
         return Some(victory_event_compare_failed as *const () as usize);
@@ -665,12 +695,23 @@ mod tests {
             unsafe{src.0.add(at).write(0x92);}
         }
         assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![3,5]));
+        let mut sparse=vec![0xAAu8;src.1];
+        assert_eq!(compare_event_sparse(&mut sparse,src.0 as usize,&old),Some(vec![3,5]));
+        for page in 0..19{
+            let range=page*4096..(page+1)*4096;
+            if [0,1,16,18].contains(&page){
+                assert_eq!(sparse[range.clone()],out[range]);
+            }else{
+                assert!(sparse[range].iter().all(|&b|b==0xAA));
+            }
+        }
         for at in [0,32,4095,4096,16*4096,19*4096-1]{old[at]=0x92;}
         assert_eq!(out,old);
         let mut protection=0;
         unsafe{
             assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
             assert!(compare_event(&mut out,src.0 as usize,&old).is_none());
+            assert!(compare_event_sparse(&mut sparse,src.0 as usize,&old).is_none());
             assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
         }
         assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
