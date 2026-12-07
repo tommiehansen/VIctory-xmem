@@ -769,22 +769,24 @@ impl HostPipeline {
                 },
             )
         };
-        let borrow_name = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated())
-                .map_or(&[][..], |t| t.host.dxil.as_slice())
+        // Name the exact bytes already placed in the host descriptor.
+        // SAFETY: every descriptor below was made from a live immutable
+        // translated shader; its owner stays in stages/bound throughout.
+        let name_bytes = |d: &D3D12_SHADER_BYTECODE| {
+            if d.BytecodeLength == 0 { &[][..] } else {
+                unsafe { std::slice::from_raw_parts(d.pShaderBytecode.cast::<u8>(),d.BytecodeLength) }
+            }
         };
         #[cfg(not(test))]
-        let name_code = borrow_name;
+        let name_code = |_: usize, d: &D3D12_SHADER_BYTECODE| name_bytes(d);
         #[cfg(test)]
-        let name_code = |i: usize| -> std::borrow::Cow<'_, [u8]> {
-            // Const specialization isolates the original baseline without
-            // an extra per-stage runtime branch in either arm.
+        let name_code = |i: usize, d: &D3D12_SHADER_BYTECODE| -> std::borrow::Cow<'_, [u8]> {
             if COPY_CODE {
                 let bytes = code_bytes(&code(i));
                 TEST_PSO_CODE_BYTES.set(TEST_PSO_CODE_BYTES.get() + bytes.len());
                 std::borrow::Cow::Owned(bytes)
             } else {
-                std::borrow::Cow::Borrowed(borrow_name(i))
+                std::borrow::Cow::Borrowed(name_bytes(d))
             }
         };
         if compute.is_some() {
@@ -794,7 +796,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&name_code(0)], "");
+            let name = super::library::name("compute", &root_blob, &[&name_code(0,&desc.CS)], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -857,17 +859,19 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
+            let ms_code = code(0);
+            let ps_code = code(1);
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&name_code(0), &name_code(1)],
+                &[&name_code(0,&ms_code), &name_code(1,&ps_code)],
                 &state,
             );
             let pso = match mesh_pipeline(
                 &host.device,
                 &root,
-                code(0),
-                code(1),
+                ms_code,
+                ps_code,
                 g,
                 depth_bounds,
                 &name,
@@ -946,17 +950,21 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
+        // Snapshot descriptors, not their payloads. GS fallback may mutate
+        // desc.GS but the vertex/pixel descriptors stay identical.
+        let vs_code = desc.VS;
+        let ps_code = desc.PS;
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&name_code(0), &name_code(1), &gs[..]],
+                &[&name_code(0,&vs_code), &name_code(1,&ps_code), &gs[..]],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&name_code(0), &name_code(1)],
+                &[&name_code(0,&vs_code), &name_code(1,&ps_code)],
                 &state,
             ),
         };
