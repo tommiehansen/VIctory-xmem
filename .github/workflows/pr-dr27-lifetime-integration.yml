@@ -1,0 +1,39 @@
+name: PR DR27 combined lifetime qualification
+on:
+  push:
+    branches: ['pr/dr27-lifetime-integration-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_exact_and_elapsed -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib flights_land_in_the_order_they_were_sent
+      - run: cargo test --locked -p victory-gpu --release --lib parts_in_one_call_run_in_order_on_the_card
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_fence_oracle -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_barrier_lifetime -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib queue::behind::tests -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr23_lane_direct_head -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_queued_fence_lifetime -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib dr20_relay_fence_lifetime -- --nocapture --test-threads=1
+  paired-timing:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/dr23-fence-timing/compare.py
