@@ -1788,7 +1788,11 @@ void main() {
 }
 "#,"cs_6_6");
         let mut sampler = StaticSampler::from_words([0,0,0,0]);
-        sampler.filter = 0x54;
+        // WARP reports OPTIONS19=true but its v1.1 serializer rejects 0x54.
+        // The separate sampler compatibility fix is PR-owned. The original
+        // per-pipeline capability query also runs for this supported filter;
+        // compare complete builds without changing either filter mapping.
+        sampler.filter = 0x55;
         sampler.address = [3;3];
         sampler.max_anisotropy = 4;
         sampler.comparison = 8;
