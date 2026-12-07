@@ -1044,7 +1044,7 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                 // The snapshot is ordinary owned memory, not a mapped
                 // upload resource. Reuse the fault-safe direct copy with
                 // the same exact kernel fallback as ordinary staging.
-                if let Some(capture)=ticket.and_then(|ticket|ticket.capture(|at,bytes|{
+                if let Some(capture)=ticket.and_then(|ticket|ticket.capture_native(|at,bytes|{
                     (crate::safecopy::on() && unsafe{
                         crate::safecopy::copy_event(bytes.as_mut_ptr(),at as *const u8,bytes.len())
                     }) || read_exact(at,bytes)

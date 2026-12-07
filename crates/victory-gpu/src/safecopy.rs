@@ -67,6 +67,52 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    // Fused immutable event snapshot and exact changed-page detection.
+    // rcx dst, rdx src, r8 prior, r9 pages (1..=16). Bit 63 means
+    // the source faulted; the caller discards the whole partial capture.
+    // Only Windows x64 volatile integer/vector registers are touched.
+    ".globl victory_event_compare",
+    ".globl victory_event_compare_at",
+    ".globl victory_event_compare_after",
+    ".globl victory_event_compare_failed",
+    "victory_event_compare:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "5:",
+    "vpxor ymm2, ymm2, ymm2",
+    "vpxor ymm3, ymm3, ymm3",
+    "mov eax, 64",
+    "6:",
+    "victory_event_compare_at:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "victory_event_compare_after:",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vpxor ymm0, ymm0, ymmword ptr [r8]",
+    "vpxor ymm1, ymm1, ymmword ptr [r8 + 32]",
+    "vpor ymm2, ymm2, ymm0",
+    "vpor ymm3, ymm3, ymm1",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r8, 64",
+    "dec eax",
+    "jnz 6b",
+    "vpor ymm2, ymm2, ymm3",
+    "vptest ymm2, ymm2",
+    "jz 7f",
+    "bts r10, r11",
+    "7:",
+    "inc r11",
+    "cmp r11, r9",
+    "jb 5b",
+    "mov rax, r10",
+    "vzeroupper",
+    "ret",
+    "victory_event_compare_failed:",
+    "mov rax, 0x8000000000000000",
+    "vzeroupper",
+    "ret",
     ".globl victory_wc_lines",
     ".globl victory_wc_at",
     ".globl victory_wc_after",
@@ -138,6 +184,10 @@ unsafe extern "system" {
     fn victory_event_copy_at();
     fn victory_event_copy_after();
     fn victory_event_copy_failed();
+    fn victory_event_compare(dst:*mut u8,src:*const u8,prior:*const u8,pages:usize)->u64;
+    fn victory_event_compare_at();
+    fn victory_event_compare_after();
+    fn victory_event_compare_failed();
     fn victory_wc_lines(dst: *mut u8, src: *const u8, lines: usize) -> u32;
     fn victory_wc_at();
     fn victory_wc_after();
@@ -167,7 +217,32 @@ pub(crate) unsafe fn copy_event(dst:*mut u8,src:*const u8,len:usize)->bool {
     unsafe {victory_event_copy(dst,src,len)!=0}
 }
 
+/// Capture and compare ordinary owned CPU memory in one traversal.
+/// None means the source faulted or this CPU/length is unsupported.
+/// The caller must discard partial bytes or overwrite the entire snapshot.
+pub(crate) fn compare_event(dst:&mut[u8],src:usize,prior:&[u8])->Option<Vec<u16>>{
+    if dst.len()!=prior.len() || dst.is_empty() || dst.len()%4096!=0 ||
+        src.checked_add(dst.len()).is_none() || !std::is_x86_feature_detected!("avx2") || !on(){
+        return None;
+    }
+    let mut masks=Vec::new();
+    masks.try_reserve_exact(dst.len().div_ceil(64<<10)).ok()?;
+    for at in (0..dst.len()).step_by(64<<10){
+        let pages=(dst.len()-at).min(64<<10)/4096;
+        // SAFETY: dst/prior are disjoint owned slices, exact source
+        // loads use the event fault handler, and AVX2 was checked.
+        let mask=unsafe{victory_event_compare(dst.as_mut_ptr().add(at),
+            (src+at) as *const u8,prior.as_ptr().add(at),pages)};
+        if mask>>63!=0{return None;}
+        masks.push(mask as u16);
+    }
+    Some(masks)
+}
+
 pub(crate) fn event_failure(at:usize)->Option<usize> {
+    if (victory_event_compare_at as *const () as usize..victory_event_compare_after as *const () as usize).contains(&at){
+        return Some(victory_event_compare_failed as *const () as usize);
+    }
     (victory_event_copy_at as *const () as usize..victory_event_copy_after as *const () as usize)
         .contains(&at).then_some(victory_event_copy_failed as *const () as usize)
 }
@@ -568,6 +643,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dr15_fused_event_compare_exact_and_fault_safe(){
+        if !std::is_x86_feature_detected!("avx2") {return;}
+        assert!(on());
+        let src=Pages::new(19*4096);
+        let mut old=vec![0x31u8;src.1];
+        let mut out=vec![0u8;src.1];
+        unsafe{src.0.write_bytes(0x31,src.1);}
+        assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
+        assert_eq!(out,old);
+        // Exercise both halves of a vector pair, page and block boundaries.
+        for at in [0,32,4095,4096,16*4096,19*4096-1]{
+            unsafe{src.0.add(at).write(0x92);}
+        }
+        assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![3,5]));
+        for at in [0,32,4095,4096,16*4096,19*4096-1]{old[at]=0x92;}
+        assert_eq!(out,old);
+        let mut protection=0;
+        unsafe{
+            assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+            assert!(compare_event(&mut out,src.0 as usize,&old).is_none());
+            assert_ne!(VirtualProtect(src.0.add(4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
+        }
+        assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
+        assert_eq!(out,old);
     }
 
     /// Missing, forbidden and read-only pages: the copy fails, at any byte,

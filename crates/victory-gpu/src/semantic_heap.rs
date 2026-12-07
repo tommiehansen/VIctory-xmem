@@ -253,16 +253,53 @@ pub(crate) struct DedupCapture {
 impl DedupTicket {
     // Read exactly once outside the registry lock; never re-read a live
     // gap while constructing changed runs or later preparing a submission.
-    pub(crate) fn capture(mut self,mut read:impl FnMut(usize,&mut[u8])->bool)->Option<DedupCapture>{
+    pub(crate) fn capture(self,read:impl FnMut(usize,&mut[u8])->bool)->Option<DedupCapture>{
+        self.capture_impl(read,false)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn capture_native(self,read:impl FnMut(usize,&mut[u8])->bool)->Option<DedupCapture>{
+        self.capture_impl(read,true)
+    }
+
+    fn capture_impl(mut self,mut read:impl FnMut(usize,&mut[u8])->bool,_native:bool)->Option<DedupCapture>{
         let mut bytes=std::mem::take(&mut self.scratch);
         bytes.try_reserve_exact(self.span.len().saturating_sub(bytes.len())).ok()?;
         bytes.resize(self.span.len(),0);
+        #[cfg(windows)]
+        if _native && let Some(last)=&self.last{
+            if let Some(masks)=crate::safecopy::compare_event(&mut bytes,self.span.start(),last){
+                let runs=dedup_mask_runs(&masks,bytes.len());
+                return Some(DedupCapture{ticket:self,bytes,runs});
+            }
+        }
         if !read(self.span.start(),&mut bytes){return None;}
         let runs=if let Some(last)=&self.last {
             dedup_changed_runs(last,&bytes)
         }else{vec![(0,bytes.len())]};
         Some(DedupCapture{ticket:self,bytes,runs})
     }
+}
+
+#[cfg(windows)]
+fn dedup_mask_runs(masks:&[u16],len:usize)->Vec<(usize,usize)>{
+    debug_assert_eq!(masks.len(),len.div_ceil(64<<10));
+    let mut runs:Vec<(usize,usize)>=Vec::new();
+    for (block,&mask) in masks.iter().enumerate(){
+        let mut bits=mask;
+        while bits!=0{
+            let page=bits.trailing_zeros() as usize;
+            bits&=bits-1;
+            let at=(block*16+page)*4096;
+            let end=(at+4096).min(len);
+            debug_assert!(at<end);
+            match runs.last_mut(){
+                Some(run) if at-run.1<=64<<10=>run.1=end,
+                _=>runs.push((at,end)),
+            }
+        }
+    }
+    runs
 }
 
 // Compare larger contiguous blocks first. On the common mostly
