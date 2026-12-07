@@ -2627,7 +2627,7 @@ mod tests {
 
     #[test]
     fn dr39_fused_pair_runtime() {
-        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair};
+        use crate::query::fused::{Certificate,Plan,RetiredGroups,record_pair,record_pair_stenciled,dr52_take_stencil_writes};
         let host = host().expect("WARP host");
         let device = &host.device;
         let frequency = host.dr35_timestamp_frequency();
@@ -2746,9 +2746,10 @@ mod tests {
                 bind(&producer,producer_rtv);
                 producer.list.EndQuery(&timestamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
             }
+            let reference=|index|if hidden_at(index) {38}else{37};
             let produce=|index|unsafe {
                 producer.list.RSSetScissorRects(&[scissor(index)]);
-                producer.list.OMSetStencilRef(if hidden_at(index) {38}else{37});
+                if !enabled {producer.list.OMSetStencilRef(reference(index));}
                 producer.list.DrawInstanced(3,1,0,0);
             };
             let between=||{
@@ -2763,10 +2764,17 @@ mod tests {
             };
             let consume=|index|unsafe {
                 consumer.list.RSSetScissorRects(&[scissor(index)]);
-                consumer.list.OMSetStencilRef(if hidden_at(index) {38}else{37});
+                if !enabled {consumer.list.OMSetStencilRef(reference(index));}
                 consumer.list.DrawInstanced(3,instances,0,0);
             };
-            let resolved=unsafe {record_pair(device,&producer,&consumer,plan,count,consumer_cert,produce,between,consume)};
+            assert_eq!(dr52_take_stencil_writes(),0);
+            let resolved=unsafe {
+                if enabled {record_pair_stenciled(device,&producer,&consumer,plan,count,consumer_cert,reference,produce,between,consume)}
+                else {record_pair(device,&producer,&consumer,plan,count,consumer_cert,produce,between,consume)}
+            };
+            let stencil_writes=dr52_take_stencil_writes();
+            let expected=if enabled {2*(1+(1..count).filter(|&i|reference(i)!=reference(i-1)).count() as u32)}else{0};
+            assert_eq!(stencil_writes,expected);
             let native=resolved.is_some();
             let queries=resolved.as_ref().map_or(0,|r|r.groups());
             unsafe {

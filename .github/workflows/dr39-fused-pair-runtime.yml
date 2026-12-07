@@ -1,7 +1,7 @@
-name: DR XLI direct occlusion fallback
+name: DR LII fused stencil state elimination
 on:
   push:
-    branches: ['btd/dr41-direct-occlusion-fallback-20261207']
+    branches: ['btd/dr52-fused-stencil-runs-20261207']
 jobs:
   host:
     runs-on: windows-latest
@@ -11,6 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib dr52_stencil_run_exact -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr40_selected_ranges_exact -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr39_retired_admission_exact_and_timing -- --nocapture --test-threads=1
       - run: cargo test --locked -p victory-gpu --release --lib dr39_fused_pair_runtime -- --nocapture --test-threads=1

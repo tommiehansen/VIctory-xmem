@@ -380,6 +380,71 @@ pub(crate) mod fused {
         Some(resolved)
     }
 
+    #[derive(Default)]
+    struct StencilRun(Option<u32>);
+
+    impl StencilRun {
+        #[inline]
+        fn update(&mut self,reference:u32)->bool {
+            if self.0==Some(reference) {return false;}
+            self.0=Some(reference);
+            true
+        }
+
+        #[inline]
+        unsafe fn apply(&mut self,list:&HostList,reference:u32) {
+            if self.update(reference) {
+                unsafe {list.list.OMSetStencilRef(reference);}
+                #[cfg(test)]
+                DR52_STENCIL_WRITES.with(|n|n.set(n.get()+1));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static DR52_STENCIL_WRITES:std::cell::Cell<u32>=const {std::cell::Cell::new(0)};
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dr52_take_stencil_writes()->u32 {
+        DR52_STENCIL_WRITES.with(|n|n.replace(0))
+    }
+
+    /// The caller supplies the complete stencil-reference stream. The
+    /// producer and consumer each start with an unknown reference; never
+    /// carry a cached state through a pass boundary.
+    /// # Safety
+    /// The record_pair contract applies. The draw callbacks must not set
+    /// stencil reference themselves or invoke work that mutates it.
+    pub(crate) unsafe fn record_pair_stenciled(device:&ID3D12Device,producer:&HostList,consumer:&HostList,
+        plan:Option<Plan>,count:u32,certificate:Certificate,reference:impl Fn(u32)->u32,
+        mut producer_draw:impl FnMut(u32),between:impl FnOnce()->Certificate,
+        mut consumer_draw:impl FnMut(u32))->Option<Resolved> {
+        let mut a=StencilRun::default();
+        let mut b=StencilRun::default();
+        unsafe {record_pair(device,producer,consumer,plan,count,certificate,
+            |i| {a.apply(producer,reference(i));producer_draw(i);},between,
+            |i| {b.apply(consumer,reference(i));consumer_draw(i);})}
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn dr52_stencil_run_exact() {
+        for mask in 0u32..=65535 {
+            let refs=(0..16).map(|i|if mask&(1<<i)==0 {37}else{38}).collect::<Vec<_>>();
+            let mut run=StencilRun::default();
+            let mut seen=None;
+            let mut emitted=0;
+            for &r in &refs {
+                if run.update(r) {seen=Some(r);emitted+=1;}
+                assert_eq!(seen,Some(r));
+            }
+            assert_eq!(emitted,1+refs.windows(2).filter(|w|w[0]!=w[1]).count());
+        }
+        println!("DR52_STENCIL_RUN 1048576 exact states");
+    }
+
     impl Resolved {
         /// Must be recorded after the producer in the same ordered GPU
         /// submission. A changed certificate takes the original draw path.
