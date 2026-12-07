@@ -102,6 +102,8 @@ mod dr19_dpp_quad_tests;
 #[cfg(all(test, windows))]
 mod dr19_dpp_guarded_tests;
 #[cfg(all(test, windows))]
+mod dr19_dpp8_tests;
+#[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
