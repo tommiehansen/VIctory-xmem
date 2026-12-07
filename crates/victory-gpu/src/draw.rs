@@ -4562,6 +4562,8 @@ impl State {
     }
 
     fn try_native_copy(&self, list: &HostList, groups: u32) -> bool {
+        #[cfg(test)]
+        if DR43_FORCE_TRANSFER_FALLBACK.get(){return false;}
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_COPY").is_some_and(|v| v == "1")) {
             return false;
@@ -6630,6 +6632,68 @@ fn builder_burst(nanos: u64) {
 #[cfg(test)]
 thread_local! {
     static DR36_NATIVE_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR43_FORCE_TRANSFER_FALLBACK:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+#[test]
+fn dr43_native_copy_guest_paired(){
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_copy_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let mut failures=Vec::new();
+    for groups in [1u32,256,1024,32768]{
+        let n=groups as usize*64;
+        let words=n+64;
+        let dst=crate::shadow::dr36_placed_fixture((words*4) as u64);
+        let src=crate::shadow::dr36_placed_fixture((words*4) as u64);
+        unsafe{for (i,v) in std::slice::from_raw_parts_mut(src.data.cast::<u32>(),words).iter_mut().enumerate(){*v=(i as u32).wrapping_mul(2654435761);}}
+        let run=|native:bool|{
+            DR43_FORCE_TRANSFER_FALLBACK.set(!native);
+            unsafe{std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),words).fill(0x5a5a5a5a);}
+            let list=host.new_list().unwrap();
+            let mut state=State::default();
+            state.set_pipeline(p);
+            state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+            state.set_view(true,0,src.address+64);
+            state.set_view(true,1,dst.address+128);
+            let before=DR36_NATIVE_ACTIVATIONS.get();
+            let began=std::time::Instant::now();
+            state.dispatch_now(&list,groups,1,1,0);
+            let dispatch=began.elapsed().as_nanos();
+            assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(native&&groups>=256));
+            list.close();
+            let record=began.elapsed().as_nanos();
+            host.execute(&[&list]);
+            let total=began.elapsed().as_nanos();
+            unsafe{
+                let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),words);
+                assert_eq!(&out[32..32+n],&std::slice::from_raw_parts(src.data.cast::<u32>(),words)[16..16+n]);
+                assert!(out[..32].iter().chain(&out[32+n..]).all(|&x|x==0x5a5a5a5a));
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+            }
+            list.reset();
+            DR43_FORCE_TRANSFER_FALLBACK.set(false);
+            (dispatch,record,total)
+        };
+        for native in [false,true]{let _=run(native);}
+        let mut record=Vec::new();
+        let mut total=Vec::new();
+        for pair in 0..16{
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("DR43_TRANSFER_GUEST mode=copy groups={groups} pair={pair} dispatch_ns={}/{} record_ns={}/{} total_ns={}/{}",b.0,c.0,b.1,c.1,b.2,c.2);
+            record.push((c.1 as f64/b.1 as f64-1.0)*100.0);
+            total.push((c.2 as f64/b.2 as f64-1.0)*100.0);
+        }
+        record.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
+        let r=(record[7]+record[8])/2.0;
+        let t=(total[7]+total[8])/2.0;
+        println!("DR43_TRANSFER_GUEST_GATE mode=copy groups={groups} record_pct={r:+.6} total_pct={t:+.6}");
+        if r>0.0||t>0.0{failures.push((groups,r,t));}
+    }
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+    assert!(failures.is_empty(),"positive medians: {failures:?}");
 }
 
 #[test]
