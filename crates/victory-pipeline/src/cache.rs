@@ -101,12 +101,23 @@ impl Cache {
         self.read_or_convert_key(converter,key,||converter.convert_parts(input))
     }
 
+    // Same exact hashed path, without allocating a temporary hex String
+    // and two successive joined PathBuf values.
+    fn read_path_for(&self,key:&CacheKey)->PathBuf {
+        let hex=key.0.to_hex();
+        let mut path=PathBuf::with_capacity(self.root.as_os_str().len()+66);
+        path.push(&self.root);
+        path.push(&hex[..2]);
+        path.push(&hex[2..]);
+        path
+    }
+
     fn read_or_convert_key(
         &self, converter:&dyn Converter,key:CacheKey,
         convert:impl FnOnce()->Result<Vec<u8>>,
     )->Result<(PathBuf,Option<Vec<u8>>)> {
         use std::io::Read;
-        let path=self.path_for(&key);
+        let path=self.read_path_for(&key);
         let hit=File::open(&path).and_then(|mut file| {
             let metadata=file.metadata()?;
             if !metadata.is_file() {
@@ -220,7 +231,9 @@ mod tests {
             let bytes: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
             let parts = [prefix.as_slice(), bytes.as_slice()];
             let joined = parts.concat();
-            assert_eq!(CacheKey::new(&conv,&joined), CacheKey::new_parts(&conv,&parts));
+            let key=CacheKey::new(&conv,&joined);
+            assert_eq!(key, CacheKey::new_parts(&conv,&parts));
+            assert_eq!(cache.path_for(&key),cache.read_path_for(&key));
             let runs = conv.runs.load(Ordering::Relaxed);
             let first = cache.get_or_convert_parts(&conv,&parts).unwrap();
             let second = cache.get_or_convert(&conv,&joined).unwrap();
