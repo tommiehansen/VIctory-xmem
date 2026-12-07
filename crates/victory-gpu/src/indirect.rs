@@ -3414,17 +3414,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     #[test]
     #[ignore = "real native draw execution, clamp and timing on WARP"]
     fn dr33_multidraw_warp() {
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_UINT};
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         const HLSL: &str = r#"
 #define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
 struct V { float4 pos : SV_Position; nointerpolation uint id : TEXCOORD0; };
 [RootSignature(RS)]
-V vs(uint v : SV_VertexID) {
-    uint i=v/3; v=v%3;
-    float2 tile = float2(i%8, i/8)*8;
-    float2 p = tile + (v==0 ? float2(0,0) : v==1 ? float2(8,0) : float2(0,8));
+V vs(float2 p : POSITION, uint i : TEXCOORD0) {
     V o; o.pos=float4(p.x/32-1,1-p.y/32,0,1); o.id=i; return o;
 }
 [RootSignature(RS)]
@@ -3437,9 +3434,11 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let mut blend=D3D12_BLEND_DESC::default();blend.RenderTarget[0].RenderTargetWriteMask=0xf;
         let mut formats=[DXGI_FORMAT(0);8];formats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
         let code=|b:&[u8]|D3D12_SHADER_BYTECODE{pShaderBytecode:b.as_ptr().cast(),BytecodeLength:b.len()};
+        let input=[D3D12_INPUT_ELEMENT_DESC{SemanticName:s!("POSITION"),Format:DXGI_FORMAT_R32G32_FLOAT,AlignedByteOffset:0,..Default::default()},D3D12_INPUT_ELEMENT_DESC{SemanticName:s!("TEXCOORD"),Format:DXGI_FORMAT_R32_UINT,AlignedByteOffset:8,..Default::default()}];
         let pso:ID3D12PipelineState=unsafe{
             warp.device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC{
                 pRootSignature:std::mem::transmute_copy(&root),VS:code(&vs),PS:code(&ps),
+                InputLayout:D3D12_INPUT_LAYOUT_DESC{pInputElementDescs:input.as_ptr(),NumElements:2},
                 BlendState:blend,SampleMask:u32::MAX,RasterizerState:D3D12_RASTERIZER_DESC{
                     FillMode:D3D12_FILL_MODE_SOLID,CullMode:D3D12_CULL_MODE_NONE,DepthClipEnable:true.into(),..Default::default()
                 },DepthStencilState:D3D12_DEPTH_STENCIL_DESC{
@@ -3467,6 +3466,8 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
         let (_jobs,jobs_ptr,jobs_gpu)=warp.shared_buffer(batch::TABLE);
         let scratch=warp.default_uav(64<<10);
         let (back,back_ptr,_)=warp.shared_buffer(64*64*4);
+        let (_vertices,vertex_ptr,vertex_gpu)=warp.shared_buffer(96*12);
+        unsafe{for i in 0..32u32 { for (v,(dx,dy)) in [(0f32,0f32),(8.,0.),(0.,8.)].into_iter().enumerate(){ let p=vertex_ptr.add((i as usize*3+v)*12).cast::<u32>(); p.write(((i%8*8) as f32+dx).to_bits());p.add(1).write(((i/8*8) as f32+dy).to_bits());p.add(2).write(i); } }}
         let (indices,indices_ptr,indices_gpu)=warp.shared_buffer(32*3*2);
         unsafe{for i in 0..96u16{indices_ptr.cast::<u16>().add(i as usize).write(i);}}
         let pass=make_from(&warp.device,batch::SOURCE).expect("existing clamp");
@@ -3511,6 +3512,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                         warp.list.SetGraphicsRootSignature(&root);
                         warp.list.SetPipelineState(&pso);
                         warp.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        warp.list.IASetVertexBuffers(0,Some(&[D3D12_VERTEX_BUFFER_VIEW{BufferLocation:vertex_gpu,SizeInBytes:96*12,StrideInBytes:12}]));
                         if kind==1{warp.list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW{BufferLocation:indices_gpu,SizeInBytes:192,Format:DXGI_FORMAT_R16_UINT}));}
                         warp.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
                         if candidate{batch::execute_run(&warp.list,&multi,&scratch,at,count);}else{
@@ -3537,7 +3539,7 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
                     assert_eq!(spent,count*3);
                     for i in 0..count as usize{
                         let at=((i/8*8+1)*64+i%8*8+1)*4;
-                        assert_eq!(&image[at..at+4],&[(i+1) as u8,0,0,255],"actual draw {i}");
+                        assert_eq!(&image[at..at+4],&[(i+1) as u8,0,0,255],"actual draw {i} kind={kind} candidate={candidate} count={count}");
                     }
                     pixels+=4096;
                     (image,total,gpu,record)
