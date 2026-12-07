@@ -1669,6 +1669,7 @@ impl TwinUses {
         self.many.entry(key).or_insert_with(make)
     }
     fn clear(&mut self) { self.one=None; self.many.clear(); }
+    fn is_empty(&self)->bool { self.one.is_none() && self.many.is_empty() }
     #[inline]
     fn get_mut(&mut self,key:&usize)->Option<&mut TwinUse> {
         if let Some((old,value))=&mut self.one {
