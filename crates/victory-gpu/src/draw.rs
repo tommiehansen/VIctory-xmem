@@ -1967,6 +1967,26 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.index_set = direct.is_some().then_some(self.index_stamp);
         }
+        self.settle_draw_targets_for_pipeline(list,p);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn settle_draw_targets(&mut self,list:&HostList) {
+        self.settle_depth_impl::<false>(list);
+    }
+
+    #[inline]
+    pub(crate) fn settle_draw_targets_for_pipeline(&mut self,list:&HostList,p:&HostPipeline) {
+        if p.depth_readonly && self.depth!=0 {
+            self.settle_depth_impl::<true>(list);
+        } else {
+            self.settle_draw_targets(list);
+        }
+    }
+
+    #[inline]
+    fn settle_depth_impl<const PSO_READONLY:bool>(&mut self,list:&HostList) {
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
         // the depth read state, together with the shader read states
@@ -1985,20 +2005,19 @@ impl State {
         } else {
             DEPTH_WRITE
         };
-        let settled_state = state | 0;
+        let settled_state = state | if PSO_READONLY {1<<31} else {0};
         if self.settled == (list.epoch(), self.depth, settled_state) {
-            return true;
+            return;
         }
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            list.twin_use(self.depth as This, false, !PSO_READONLY);
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
-        true
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
