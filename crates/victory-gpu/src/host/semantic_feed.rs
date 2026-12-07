@@ -657,9 +657,9 @@ fn dr15_submission_replay_exact() {
         let gpu_interval_us=super::SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
-        // This replay executes synchronously. All inline-safe native heap
-        // updates use the real direct prelude. The async replay below
-        // independently requires the large-update COPY lane per flight.
+        // This replay executes synchronously. The production policy uses
+        // the direct queue's implicit decay boundary for native heap updates.
+        // Async replay independently requires the large-update COPY lane.
         let separate_event=super::event_separate(true,bytes,runs);
         let inline=semantic && bytes>0 && !separate_event && (!copy_queue || super::event_inline(true,bytes));
         let lane=semantic && bytes>0 && copy_queue && !separate_event && !super::event_inline(true,bytes);
@@ -717,8 +717,8 @@ fn dr15_submission_replay_exact() {
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10]);
     }
     if semantic && forced_separate.is_none() && !timing_control{
-        assert_eq!(policy_counts,[(frames/2) as u64,0,(frames/4) as u64],
-            "strict replay must execute the production single-copy policy");
+        assert_eq!(policy_counts,[0,0,(frames*3/4) as u64],
+            "strict replay must execute the synchronous direct decay policy");
     }
     println!("DR15_REPLAY_POLICY mode={mode} inline={} copy_lane={} separate={}",policy_counts[0],policy_counts[1],policy_counts[2]);
     println!("DR15_REPLAY_EXACT mode={mode} frames={frames} warmup={WARM} bytes={n}");

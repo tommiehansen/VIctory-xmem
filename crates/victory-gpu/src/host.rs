@@ -4248,10 +4248,9 @@ impl Host {
         #[cfg(test)]
         let prior=prior.filter(|_|DR15_COPY_QUEUE.get());
         // Synchronous submissions have already settled preceding flights.
-        // A separate COPY queue cannot overlap their producer with a
-        // preceding consumer, so avoid its extra execute/signal/wait even
-        // for dense writes. Asynchronous large updates retain the COPY
-        // lane; small inline-safe events avoid its fixed overhead.
+        // Use the direct queue's implicit buffer decay boundary: no extra
+        // COPY queue fence edges or explicit inline transition. Asynchronous
+        // large updates retain the COPY lane; small updates stay inline.
         let direct=if allow_inline && dirty.is_empty() && piece_uploads.is_empty(){
             events.as_ref().filter(|u|u.copy_only()).map(send::EventUpload::counts)
         }else{None};
@@ -7136,14 +7135,14 @@ impl HostList {
 
 fn event_inline(synchronous:bool,bytes:u64)->bool{bytes!=0 && (synchronous || bytes<=16<<10)}
 
-// A synchronous single cache-line update needs neither a COPY queue
-// fence edge nor an explicit inline COPY_DEST -> COMMON barrier.
-// Keep the original implicit buffer decay boundary. Larger/batched
-// and asynchronous uploads retain the existing scheduling policy.
+// Synchronous exact copy-only uploads use the original implicit buffer
+// decay boundary. Matched queue controls favor this ordering in total
+// elapsed time as well as post-preparation completion intervals.
+// Asynchronous uploads retain the original inline/COPY lane policy.
 fn event_separate(synchronous:bool,bytes:u64,runs:u64)->bool{
     #[cfg(test)]
     if let Some(separate)=DR15_SEPARATE_UPLOAD.get(){return separate;}
-    synchronous && (1..=64).contains(&bytes) && runs==1
+    synchronous && bytes!=0 && runs!=0
 }
 
 #[cfg(test)]
@@ -7160,9 +7159,13 @@ fn dr15_small_event_queue_cutoff(){
     assert!(event_inline(true,64<<20));
     assert!(event_separate(true,64,1));
     assert!(!event_separate(false,64,1));
-    assert!(!event_separate(true,65,1));
-    assert!(!event_separate(true,64,2));
+    assert!(event_separate(true,65,1));
+    assert!(event_separate(true,64,2));
+    assert!(event_separate(true,128<<10,1));
+    assert!(event_separate(true,64<<20,16));
     assert!(!event_separate(true,0,1));
+    assert!(!event_separate(true,64,0));
+    assert!(!event_separate(false,128<<10,1));
 }
 
 #[cfg(test)]
