@@ -77,11 +77,15 @@ uint4 load_record(uint source, uint at, uint words) {
 #endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
+#if SKIP_EMPTY_GROUPS
+    , uint3 group : SV_GroupID
+#endif
+) {
     uint count = jobs.Load(0);
 #if SKIP_EMPTY_GROUPS
     // Uniform across the group; no lane reaches a barrier in an empty group.
-    if (id.x - gi >= count) return;
+    if (group.x * 64u >= count) return;
 #endif
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
