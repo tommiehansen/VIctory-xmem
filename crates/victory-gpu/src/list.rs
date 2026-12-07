@@ -2378,6 +2378,13 @@ impl ValueWait {
     #[cfg(windows)]
     pub(crate) fn is_native(&self)->bool{self.native_lifetime!=0}
 
+    #[cfg(all(windows,test,feature="diagnostics"))]
+    pub(crate) fn test_native(address:u64,reference:u64)->Self{
+        let (address,native_lifetime)=crate::semantic_observer::native_value_address(address,8)
+            .expect("exact native wait address").expect("native placement");
+        Self{address,reference,comparison:3,wide:true,native_lifetime}
+    }
+
     // Only the queue worker's readiness check may settle a GPU-owned
     // native value. Never do so while recording or joining lists.
     #[cfg(windows)]
