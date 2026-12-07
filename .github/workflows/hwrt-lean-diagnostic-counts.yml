@@ -1,0 +1,17 @@
+name: HWRT lean diagnostic counts
+on:
+  push:
+    branches:
+      - hwrt/lean-linear-diagnostic-counts
+jobs:
+  qualification:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib builder_lean -- --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-gpu --lib lean_diagnostic_counts_paired_bench -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --nocapture
