@@ -1,0 +1,13 @@
+name: DR XX pipeline book digest reuse
+on:
+  push:
+    branches: ['pr/dr60-book-digest-upstream-integration-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib pipeline::known::tests -- --nocapture --test-threads=1
