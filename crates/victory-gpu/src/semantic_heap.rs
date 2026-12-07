@@ -625,9 +625,10 @@ impl DedupTicket {
         }else{None};
         #[cfg(windows)]
         {
-            // Repeated fully dense events take the original full compare.
-            // Alternating or partially dense events still benefit from exact
-            // dirty-page selection. An older cut only over-reports dirtiness.
+            // Sustained high-density events take the original full compare.
+            // A sparse event resets the streak so low-density and mixed
+            // updates retain exact dirty-page selection. An older cut only
+            // over-reports dirtiness.
             // A failed attempted query never leaves an armed proof.
             if ask_watch{self.watch_cut=watched.as_ref().map(|(cut,_)|*cut);}
             else if !_native{self.watch_cut=None;}
@@ -1314,7 +1315,7 @@ impl Graphics {
         let base=proof.span.start();
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
         #[cfg(windows)]
-        let watch_dense_streak=if ticket.watch_cut.is_some() && ticket.last.is_some() && total==ticket.span.len(){
+        let watch_dense_streak=if ticket.watch_cut.is_some() && ticket.last.is_some() && total>=ticket.span.len().div_ceil(2){
             ticket.watch_dense_streak.saturating_add(1).min(2)
         }else{0};
         debug_assert!(!compact || (sparse && total==bytes.len()));

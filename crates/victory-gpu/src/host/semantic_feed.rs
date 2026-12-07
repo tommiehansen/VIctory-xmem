@@ -751,6 +751,7 @@ fn dr15_heap_dedup_warp_exact(){
     let _=events::dedup_profile::take();
     let staged_before=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let inplace_before=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let dense_asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let parallel_before=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let serial_before=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let cached_before=send::CACHED_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -782,8 +783,15 @@ fn dr15_heap_dedup_warp_exact(){
         assert_eq!(staged,uploaded,"dense snapshot arena activation");
         let inplace=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-inplace_before;
         if std::is_x86_feature_detected!("avx2"){
-            let compared=if watched{uploaded}else{(16*N) as u64};
+            // Two warm high-density queries per chunk, then exact full
+            // compare for the alternating 100%/50% producer. Only the
+            // second warm update can omit half of each chunk.
+            let compared=if watched{(16*N-N/2) as u64}else{(16*N) as u64};
             assert_eq!(inplace,compared,"recurring dense events must compare exactly the selected exclusive pages");
+            if watched{
+                let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-dense_asks_before;
+                assert_eq!(asks,6,"sustained 50%-100% updates must stop repeated kernel queries");
+            }
         }
         let parallel=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-parallel_before;
         let serial=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-serial_before;
