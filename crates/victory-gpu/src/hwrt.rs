@@ -775,6 +775,16 @@ uint index_at(uint i) {
     return (at & 2u) != 0 ? (w >> 16) : (w & 0xFFFFu);
 }
 
+
+// Two aligned words cover all three 16-bit indices, regardless of halfword parity.
+uint3 triangle16(uint at) {
+    uint aligned = at & ~3u;
+    uint lo = g_src.Load(aligned);
+    uint hi = g_src.Load(aligned + 4u);
+    return (at & 2u) == 0 ? uint3(lo & 0xFFFFu, lo >> 16, hi & 0xFFFFu)
+                          : uint3(lo >> 16, hi & 0xFFFFu, hi >> 16);
+}
+
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void clamp_ib(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -782,7 +792,12 @@ void clamp_ib(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     if (t >= count) {
         return;
     }
+#ifdef SANITIZE_SCALAR_REFERENCE
     uint3 tri = uint3(index_at(t * 3), index_at(t * 3 + 1), index_at(t * 3 + 2));
+#else
+    uint3 tri = mode == 1 ? uint3(index_at(t * 3), index_at(t * 3 + 1), index_at(t * 3 + 2))
+                          : triangle16(src_bias + t * 6u);
+#endif
     if (tri.x >= limit || tri.y >= limit || tri.z >= limit) {
         tri = uint3(0, 0, 0);
         uint was;
@@ -836,6 +851,16 @@ uint index_at(uint at, uint mode) {
     return (at & 2u) != 0 ? (w >> 16) : (w & 0xFFFFu);
 }
 
+
+// Two aligned words cover all three 16-bit indices, regardless of halfword parity.
+uint3 triangle16(uint at) {
+    uint aligned = at & ~3u;
+    uint lo = g_src.Load(aligned);
+    uint hi = g_src.Load(aligned + 4u);
+    return (at & 2u) == 0 ? uint3(lo & 0xFFFFu, lo >> 16, hi & 0xFFFFu)
+                          : uint3(lo >> 16, hi & 0xFFFFu, hi >> 16);
+}
+
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -849,7 +874,12 @@ void sanitize_homogeneous(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         if (b.x == 0) {
             uint step = b.y == 1 ? 4 : 2;
             uint at = a.x + t * 3 * step;
+#ifdef SANITIZE_SCALAR_REFERENCE
             p = uint3(index_at(at, b.y), index_at(at + step, b.y), index_at(at + 2 * step, b.y));
+#else
+            p = b.y == 1 ? uint3(index_at(at, b.y), index_at(at + step, b.y), index_at(at + 2 * step, b.y))
+                         : triangle16(at);
+#endif
             if (p.x >= a.w || p.y >= a.w || p.z >= a.w) {
                 p = uint3(0, 0, 0);
                 g_counts.InterlockedAdd(0, 1, was);
@@ -10590,6 +10620,18 @@ mod tests {
     #[test]
     #[ignore = "native D3D12 execution of production sanitization shader"]
     fn sanitize_graph_native_exact_paired() {
+        sanitize_graph_compare(false);
+    }
+
+    #[cfg(feature="diagnostics")]
+    #[test]
+    #[ignore="paired exact GPU index-read benchmark"]
+    fn sanitize_index_words_native_exact_paired() {
+        sanitize_graph_compare(true);
+    }
+
+    #[cfg(feature="diagnostics")]
+    fn sanitize_graph_compare(incremental:bool) {
         let host = crate::host::host().expect("native D3D12 device");
         let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
         let frequency = host.test_timestamp_frequency();
@@ -10600,11 +10642,18 @@ mod tests {
         let time_rb = host.read_back_buffer(16).unwrap();
         let blocks = std::env::var("VICTORY_GRAPH_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap();
         assert!(blocks == 4 || blocks == 8);
+        let blocks=if incremental {16} else {blocks};
         let code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1")).unwrap();
         let base_root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code).unwrap() };
         let clamp = root_pipeline(&host.device, &code, &base_root).unwrap();
         let code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1")).unwrap();
         let copy = root_pipeline(&host.device, &code, &base_root).unwrap();
+        let old_source=format!("#define SANITIZE_SCALAR_REFERENCE 1\n{SANITIZE_HLSL}");
+        let old_homogeneous_source=format!("#define SANITIZE_SCALAR_REFERENCE 1\n{SANITIZE_HOMOGENEOUS_HLSL}");
+        let old_clamp_code=crate::host::compile(&old_source,s!("clamp_ib"),s!("cs_5_1")).unwrap();
+        let old_clamp=root_pipeline(&host.device,&old_clamp_code,&base_root).unwrap();
+        let old_homogeneous_code=crate::host::compile(&old_homogeneous_source,s!("sanitize_homogeneous"),s!("cs_5_1")).unwrap();
+        let old_homogeneous=root_pipeline(&host.device,&old_homogeneous_code,&hroot).unwrap();
 
         for n in 2..=7u32 {
         for case in 0..12u32 {
@@ -10670,7 +10719,7 @@ mod tests {
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
-            let run = |graph: bool| {
+            let run = |graph: bool, new: bool| {
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
                 let l = list4(&list).unwrap();
@@ -10684,7 +10733,7 @@ mod tests {
                 unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                 let record_start = std::time::Instant::now();
                 if graph && let Some((params, x, y)) = &admitted {
-                    record_sanitize_homogeneous(&l, &hroot, &homogeneous, src_va, dst_va, counts_va, params, *x, *y);
+                    record_sanitize_homogeneous(&l, &hroot, if new {&homogeneous} else {&old_homogeneous}, src_va, dst_va, counts_va, params, *x, *y);
                 } else {
                     for t in &tasks {
                         let va = src_va + u64::from(t.src);
@@ -10692,7 +10741,7 @@ mod tests {
                         let p = [t.count, t.limit, (va & 15) as u32, t.mode, x];
                         unsafe {
                             l.SetComputeRootSignature(&base_root);
-                            l.SetPipelineState(if t.kind == 0 { &clamp } else { &copy });
+                            l.SetPipelineState(if t.kind == 0 { if new {&clamp} else {&old_clamp} } else { &copy });
                             l.SetComputeRoot32BitConstants(0, 5, p.as_ptr().cast(), 0);
                             l.SetComputeRootShaderResourceView(1, va & !15);
                             l.SetComputeRootUnorderedAccessView(2, dst_va + u64::from(t.dst));
@@ -10727,10 +10776,25 @@ mod tests {
                 list.reset();
                 (ns, gpu_ns, record_ns)
             };
-            run(false); run(true);
+            if incremental {
+                for graph in [false,true] {
+                    if graph && admitted.is_none() {continue;}
+                    run(graph,false);run(graph,true);
+                    for block in 0..blocks {
+                        let order=if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
+                        let times=order.map(|arm|run(graph,arm==1));
+                        let ns=times.map(|t|t.0);
+                        let gpu_ns=times.map(|t|t.1);
+                        let record_ns=times.map(|t|t.2);
+                        println!("SANITIZE_INDEX_WORDS tasks={n} case={case} graph={graph} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact");
+                    }
+                }
+                continue;
+            }
+            run(false,true); run(true,true);
             for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let times = order.map(|arm| run(arm == 1));
+                let times = order.map(|arm| run(arm == 1,true));
                 let ns = times.map(|t| t.0);
                 let gpu_ns = times.map(|t| t.1);
                 let record_ns = times.map(|t| t.2);
