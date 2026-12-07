@@ -1973,6 +1973,16 @@ impl State {
 
     #[inline]
     pub(crate) fn settle_draw_targets(&mut self, list: &HostList) {
+        self.settle_draw_targets_impl::<false>(list);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dr36_settle_pso_readonly(&mut self, list: &HostList) {
+        self.settle_draw_targets_impl::<true>(list);
+    }
+
+    #[inline]
+    fn settle_draw_targets_impl<const PSO_READONLY: bool>(&mut self, list: &HostList) {
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
         // the depth read state, together with the shader read states
@@ -1991,7 +2001,7 @@ impl State {
         } else {
             DEPTH_WRITE
         };
-        let settled_state = state | 0;
+        let settled_state = state | if PSO_READONLY { 1 << 31 } else { 0 };
         if self.settled == (list.epoch(), self.depth, settled_state) {
             return;
         }
@@ -2007,10 +2017,9 @@ impl State {
             // Only a DSV with every existing plane explicitly read-only
             // proves that this draw cannot invalidate the colour twin.
             // Still synchronize prior UAV writes and retain the same owner.
-            let write = legacy || self.depth_state != DEPTH_READ;
-            #[cfg(test)]
-            let write = write && !DR35_PSO_READONLY.get();
-            list.twin_use(self.depth as This, false, write);
+            // The original path is compiled without a PSO selector.
+            // Only the separately selected, immutable no-write proof uses false.
+            list.twin_use(self.depth as This, false, !PSO_READONLY && (legacy || self.depth_state != DEPTH_READ));
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
@@ -6622,8 +6631,3 @@ thread_local! {
     pub(crate) static DR24_TWIN_LEGACY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
 
-#[cfg(test)]
-thread_local! {
-    // Oracle-only capability; production integration awaits Depth Twin qualification.
-    pub(crate) static DR35_PSO_READONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}

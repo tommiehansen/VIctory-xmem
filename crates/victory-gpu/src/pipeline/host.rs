@@ -2112,7 +2112,6 @@ void main(uint3 id : SV_DispatchThreadID) {
             let run=|legacy:bool,split:bool| {
                 initialize();
                 crate::draw::DR24_TWIN_LEGACY.set(false);
-                crate::draw::DR35_PSO_READONLY.set(!legacy && !writes_depth && !writes_stencil);
                 let before=count_copies();
                 let began=std::time::Instant::now();
                 let list=host.new_list().unwrap();
@@ -2121,9 +2120,13 @@ void main(uint3 id : SV_DispatchThreadID) {
                 if let Some(t)=stamp { times[0]=t.duration_since(began).as_nanos(); }
                 let mut state=crate::draw::State::default();
                 state.set_targets(&list,&[],handle);
-                // Both arms use the original target settlement, owner and transition path.
-                // Only a proven no-write PSO changes the test-only write flag.
-                state.settle_draw_targets(&list);
+                // The two writable arms enter precisely the same original
+                // monomorphization; no TLS check or speculative capability.
+                if readonly && !legacy {
+                    state.dr36_settle_pso_readonly(&list);
+                } else {
+                    state.settle_draw_targets(&list);
+                }
                 if let Some(t)=stamp {
                     let now=std::time::Instant::now();
                     times[1]=now.duration_since(t).as_nanos();
@@ -2201,7 +2204,6 @@ void main(uint3 id : SV_DispatchThreadID) {
                         read.Unmap(0,None);
                     }
                 }
-                crate::draw::DR35_PSO_READONLY.set(false);
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {
