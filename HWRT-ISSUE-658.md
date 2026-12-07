@@ -29,4 +29,4 @@ Public 76bdb8db49ceedbf94498aabf4c3572dac92f752, Ready, exact hwrt.rs blob 3c7ad
 
 External retest: all ten PRs and #658 reviewed. Physical reports khift363 RX7900XTX, DrArroway RX6900XT. [Short shared retest request](https://github.com/lobomfz/VIctory-xmem/issues/658#issuecomment-7489730028) tagged both, #713 35df57d4; no duplicate requests. Check new reports before contacting users.
 
-P0: all ten conflicts. Exact-delta matrix CI47938893928, workflow 93925831, main a174cc14; prior b76b876d diverged 546/572. Inspect conflicts; qualify before public fast-forward. No public refs moved.
+P0: [Current cutover reconciliation](HWRT-RECONCILE-B5EE9DFE.md), main b5ee9dfe, CI47941384202/47942102488. No public refs moved; qualify then fast-forward or replace.
