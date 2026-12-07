@@ -4523,7 +4523,15 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        unsafe { list.list.Dispatch(x, y, z) };
+        let native_copy = !cfg!(feature = "diagnostics") && flags == 0 && y == 1 && z == 1
+            && p.stages.len() == 1 && p.stages[0].translated().native_copy
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && self.try_native_copy(list, x);
+        if native_copy {
+            self.copied();
+        } else {
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4545,6 +4553,17 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    fn try_native_copy(&self, list: &HostList, groups: u32) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_COPY").is_some_and(|v| v == "1")) {
+            return false;
+        }
+        let roots = self.roots_ref(true);
+        let (Some(Root::View(src)), Some(Root::View(dst))) = (roots.first(), roots.get(1)) else { return false; };
+        let len = u64::from(groups) * 64 * 4;
+        list.native_copy_in_place(*dst, *src, len)
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
