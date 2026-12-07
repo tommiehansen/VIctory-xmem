@@ -2059,6 +2059,167 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         crate::object::slot::<extern "system" fn(crate::object::This)->u32>(target,0x10)(target);
     }
 
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_stencil_early_side_effects() {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let writer=compile(&dxc,dir.path(),r#"
+RWByteAddressBuffer counts : register(u0, space1);
+[earlydepthstencil]
+float main(uint sample_id : SV_SampleIndex) : SV_Target {
+    uint old;
+    counts.InterlockedAdd(sample_id*4,1,old);
+    return 0.0;
+}
+"#,"ps_6_6");
+        let reader=compile(&dxc,dir.path(),
+            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }","ps_6_6");
+        let stage=|stage,hw_stage,dxil,write:bool| Arc::new(Shader {
+            stage,hash:format!("dr19-stencil-{stage}-{write}"),material_fields:None,
+            container:format!("dr19-stencil-{stage}-{write}").into_bytes(),ambient:None,probe:None,bake:false,
+            translated:std::sync::OnceLock::from(Some(Translated {
+                host:victory_shader::emit::HostShader {
+                    stage:hw_stage,dxil,user_data:Vec::new(),samplers:Vec::new(),static_samplers:Vec::new(),
+                    root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:if write {vec![0]} else {Vec::new()},
+                    root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:write,stores_by_address:false,
+            })),
+        });
+        let vs=stage("vertex",victory_shader::HwStage::Vs,vs,false);
+        let write_stages=[vs.clone(),stage("pixel",victory_shader::HwStage::Ps,writer,true)];
+        let read_stages=[vs,stage("pixel",victory_shader::HwStage::Ps,reader,false)];
+        let graphics=|write:bool| {
+            let mut g=GraphicsState::default();
+            g.depth.DepthEnable=write.into();
+            g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+            g.depth.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+            g.depth.StencilEnable=true.into();
+            g.depth.FrontFace=D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp:D3D12_STENCIL_OP_KEEP,StencilDepthFailOp:D3D12_STENCIL_OP_KEEP,
+                StencilPassOp:if write {D3D12_STENCIL_OP_REPLACE} else {D3D12_STENCIL_OP_KEEP},
+                StencilFunc:if write {D3D12_COMPARISON_FUNC_ALWAYS} else {D3D12_COMPARISON_FUNC_EQUAL},
+            };
+            g.depth.BackFace=g.depth.FrontFace;
+            g.depth_format=DXGI_FORMAT_D24_UNORM_S8_UINT;
+            g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+            g.rasterizer.MultisampleEnable=true.into();
+            g.targets.NumRenderTargets=1;
+            g.targets.RTFormats[0]=DXGI_FORMAT_R32_FLOAT;
+            g.samples=DXGI_SAMPLE_DESC{Count:4,Quality:0};
+            g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g
+        };
+        let g=graphics(true);
+        let write=HostPipeline::new(&write_stages,Some(&g)).expect("early depth stencil writer");
+        let read=HostPipeline::new(&read_stages,Some(&graphics(false))).expect("stencil reader");
+        let make=|desc:&D3D12_RESOURCE_DESC,heap,state| {
+            let mut out:Option<ID3D12Resource>=None;
+            unsafe {device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:heap,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,desc,state,None,&mut out).unwrap();}
+            out.unwrap()
+        };
+        let tex=|format,samples,flags| D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+            MipLevels:1,Format:format,SampleDesc:DXGI_SAMPLE_DESC{Count:samples,Quality:0},Flags:flags,
+            ..Default::default()
+        };
+        let color=make(&tex(DXGI_FORMAT_R32_FLOAT,4,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let depth=make(&tex(DXGI_FORMAT_D24_UNORM_S8_UINT,4,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+            D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let resolved=make(&tex(DXGI_FORMAT_R32_FLOAT,1,D3D12_RESOURCE_FLAG_NONE),
+            D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let readback=make(&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+            MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+        },D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        let (output,data)=host.shared_buffer(65536).expect("UAV counters");
+        let heap:ID3D12DescriptorHeap=unsafe {device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:1,
+            Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,..Default::default()
+        }).unwrap()};
+        let gpu=unsafe{heap.GetGPUDescriptorHandleForHeapStart()};
+        unsafe {
+            device.CreateUnorderedAccessView(&output,None::<&ID3D12Resource>,Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer:D3D12_BUFFER_UAV{FirstElement:0,NumElements:16384,Flags:D3D12_BUFFER_UAV_FLAG_RAW,..Default::default()}
+                },
+            }),heap.GetCPUDescriptorHandleForHeapStart());
+        }
+        let rtv=host.rtv(Some(&color),None);
+        let dsv=host.dsv(&depth,None);
+        crate::pipeline::dr19_with_test_graphics(write,g,|pipeline| {
+            for depth_pass in [true,false] {
+                for bits in 0u32..16 {
+                    let mask=u64::from(bits)*0x0001_0001_0001_0001;
+                    let p=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
+                    assert!(p.stages[1].translated().host.user_data.is_empty(),"uniform path must retain original shader");
+                    let list=host.new_list().unwrap();
+                    unsafe {
+                        std::ptr::write_bytes(data.cast::<u32>(),0,4);
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,
+                            if depth_pass {1.0} else {0.0},0,None);
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,Some(&dsv));
+                        list.list.OMSetStencilRef(7);
+                        list.list.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                        list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                        list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                        list.list.SetGraphicsRootSignature(&p.root);
+                        list.list.SetPipelineState(&p.pso);
+                        list.list.SetGraphicsRootDescriptorTable(p.stages[1].root_uavs[0].1,gpu);
+                        list.list.DrawInstanced(3,1,0,0);
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.SetGraphicsRootSignature(&read.root);
+                        list.list.SetPipelineState(&read.pso);
+                        list.list.DrawInstanced(3,1,0,0);
+                        list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                        list.list.ResolveSubresource(&resolved,0,&color,0,DXGI_FORMAT_R32_FLOAT);
+                        list.list.ResourceBarrier(&[crate::host::transition(&resolved,D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R32_FLOAT,Width:4,Height:4,Depth:1,RowPitch:256}}}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&resolved),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,&src,None);
+                        list.list.ResourceBarrier(&[
+                            crate::host::transition(&resolved,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RESOLVE_DEST),
+                            crate::host::transition(&color,D3D12_RESOURCE_STATE_RESOLVE_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)
+                        ]);
+                    }
+                    list.close();
+                    host.execute(&[&list]);
+                    let effective=if depth_pass {bits} else {0};
+                    unsafe {
+                        device.GetDeviceRemovedReason().unwrap();
+                        let counts=std::slice::from_raw_parts(data.cast::<u32>(),4);
+                        let expected_counts:[u32;4]=std::array::from_fn(|i|if effective&(1<<i)!=0 {16}else{0});
+                        assert_eq!(counts,&expected_counts,"early depth/UAV bits={bits:#x} pass={depth_pass}");
+                        let mut ptr=std::ptr::null_mut();
+                        readback.Map(0,None,Some(&mut ptr)).unwrap();
+                        for i in 0..16 {
+                            let actual=ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile();
+                            assert_eq!(actual,(effective as f32/4.0).to_bits(),"stencil bits={bits:#x} pass={depth_pass}");
+                        }
+                        readback.Unmap(0,None);
+                    }
+                    println!("DR19_MASK_STENCIL_EARLY_UAV_EXACT bits={bits:#x} depth_pass={depth_pass}");
+                }
+            }
+        });
+    }
+
     fn dr19_mask_msaa_fixture(static_mask:u32,nonuniform:bool,vary_inactive:bool) {
         let host=host().expect("WARP host");
         let device=&host.device;
