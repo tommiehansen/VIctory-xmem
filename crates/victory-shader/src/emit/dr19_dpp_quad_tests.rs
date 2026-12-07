@@ -188,3 +188,28 @@ fn dr19_dpp_quad_exec_baseline() {
         println!("DR19_DPP_UNCHANGED fi={fi} bc={bc} guarded={guarded}");
     }
 }
+
+
+#[test]
+#[ignore = "export exact physical Wave32 baseline/candidate for pinned ACO"]
+fn dr19_dpp_quad_aco_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").expect("export path"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Two affected cases followed by four unaffected control variants.
+    for (case,(fi,bc,guarded)) in [(false,false,true),(false,true,true),
+        (false,false,false),(false,true,false),(true,false,true),(true,true,true)].into_iter().enumerate()
+    {
+        let mut n=native(fi,bc,false,guarded);
+        let StageIo::Cs(cs)=&mut n.io else { unreachable!() };
+        cs.threads=[32,1,1];
+        for mode in [0,1] {
+            lower::TEST_DPP_EXEC_FIX.set(mode==1);
+            let shader=lowered(&n,32).unwrap();
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR19_DPP_ACO_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_DPP_EXEC_FIX.set(true);
+}
