@@ -59,9 +59,13 @@ struct NativeTableSource {
 const MIXED_SNAPSHOT_MAX:usize=32*32;
 
 // Use caller-owned bounded storage; never retain its address in a lease.
-fn capture_mixed_snapshot(table:u64,bytes:usize,storage:&mut [u8;MIXED_SNAPSHOT_MAX])->Option<&[u8]> {
+fn capture_mixed_snapshot(table:u64,bytes:usize,storage:&mut [std::mem::MaybeUninit<u8>;MIXED_SNAPSHOT_MAX])->Option<&[u8]> {
     if bytes==0 || bytes%32!=0 {return None;}
-    let snapshot=storage.get_mut(..bytes)?;
+    let prefix=storage.get_mut(..bytes)?;
+    // Initialize only the requested prefix (Delacor f75fc19e).
+    for byte in prefix.iter_mut(){byte.write(0);}
+    // SAFETY: every byte in the prefix is initialized; the tail stays inaccessible.
+    let snapshot=unsafe{std::slice::from_raw_parts_mut(prefix.as_mut_ptr().cast::<u8>(),bytes)};
     crate::host::read_into(table as *const u8,snapshot).then_some(&*snapshot)
 }
 
@@ -103,7 +107,7 @@ fn dr32_mixed_snapshot_capture_timing() {
     for count in [2usize,3,4,8,16,24,31,32] {
         let bytes=count*32;
         let original=(0..bytes).map(|i|(i.wrapping_mul(37)) as u8).collect::<Vec<_>>();
-        let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+        let mut storage=[std::mem::MaybeUninit::uninit();MIXED_SNAPSHOT_MAX];
         assert!(capture_mixed_snapshot(original.as_ptr() as u64,0,&mut storage).is_none());
         assert!(capture_mixed_snapshot(original.as_ptr() as u64,MIXED_SNAPSHOT_MAX+32,&mut storage).is_none());
         assert_eq!(capture_mixed_snapshot(original.as_ptr() as u64,bytes,&mut storage).unwrap(),original.as_slice());
@@ -120,7 +124,7 @@ fn dr32_mixed_snapshot_capture_timing() {
                     std::hint::black_box(snapshot);
                 };
                 if stack {
-                    let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+                    let mut storage=[std::mem::MaybeUninit::uninit();MIXED_SNAPSHOT_MAX];
                     check(capture_mixed_snapshot(std::hint::black_box(original.as_ptr() as u64),bytes,&mut storage).unwrap());
                 }else{
                     let mut heap=vec![0u8;bytes];
@@ -2679,7 +2683,7 @@ impl State {
         if table%32!=0||heap.samplers()||u64::from(heap.index(table)?)+u64::from(records)>u64::from(heap.count()){return None;}
         if !crate::um::cpu_ask(table,bytes as u64,"record table") &&
             table.checked_sub(u64::from(RECORDS_SPACE)).and_then(|at|at.checked_add(bytes as u64)).is_some_and(|end|end<=REACH){return None;}
-        let mut storage=[0u8;MIXED_SNAPSHOT_MAX];
+        let mut storage=[std::mem::MaybeUninit::uninit();MIXED_SNAPSHOT_MAX];
         let snapshot=capture_mixed_snapshot(table,bytes,&mut storage)?;
         let count=translated.native_bindings.len();
         if count==0||count>8{return None;}
