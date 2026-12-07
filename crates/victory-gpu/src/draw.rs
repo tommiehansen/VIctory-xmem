@@ -4523,7 +4523,20 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        unsafe { list.list.Dispatch(x, y, z) };
+        let native_fill = !cfg!(feature = "diagnostics") && flags == 0 && y == 1 && z == 1
+            && p.stages.len() == 1 && p.stages[0].translated().native_fill
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && self.try_native_fill(list, x);
+        if native_fill {
+            self.copied();
+            // The clear bound its own shader-visible heap. Rebind the
+            // original heaps and both root signatures before the next work.
+            self.host_heaps = [usize::MAX; 2];
+            self.host_roots = [0; 2];
+            self.host_pipeline = 0;
+        } else {
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4545,6 +4558,17 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    fn try_native_fill(&self, list: &HostList, groups: u32) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEMANTIC_FILL").is_some_and(|v| v == "1")) {
+            return false;
+        }
+        let roots=self.roots_ref(true);
+        let (Some(Root::View(dst)),Some(Root::Constants(values)))=(roots.first(),roots.get(1)) else { return false; };
+        let Some(&value)=values.first() else { return false; };
+        list.native_fill_in_place(*dst,u64::from(groups)*64*4,value)
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
