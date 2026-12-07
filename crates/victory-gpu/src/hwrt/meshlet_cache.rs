@@ -252,7 +252,10 @@ impl<T> MeshletCache<T> {
     // never a reservation; actual block charge is checked on admission.
     #[inline(always)]
     pub(super) fn upload_admission(&self) -> (bool, bool) {
-        (self.small_started, self.tracking)
+        // Packing can start before recency accounting becomes necessary.
+        // On the production 512 MiB cache, preserve dedicated cold uploads
+        // through 64 MiB, then amortize medium committed allocations.
+        (self.small_started, self.bytes >= self.track_at/4)
     }
 
     #[inline(always)]
@@ -527,6 +530,21 @@ mod tests {
         assert_eq!(Arc::strong_count(&a),1);
         assert_eq!(Arc::strong_count(&b),1);
         assert_eq!(Arc::strong_count(&c),1);
+    }
+
+    #[test]
+    fn hwrt_meshlet_cache_medium_packing_threshold_is_independent_of_tracking() {
+        let mut c=MeshletCache::new_packed(true,512<<20);
+        for i in 0..1024u64 {
+            assert_eq!(c.upload_admission(),(false,false));
+            c.insert_packed((i*256,3,false),i,None,64<<10);
+        }
+        assert_eq!(c.stats().bytes,64<<20);
+        assert_eq!(c.upload_admission(),(false,true));
+        assert!(!c.tracking);
+        c.invalidate(&Spans::One((0,1024*256)));
+        assert_eq!(c.stats().bytes,0);
+        assert_eq!(c.upload_admission(),(false,false));
     }
 
     #[test]
