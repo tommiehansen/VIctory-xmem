@@ -214,7 +214,7 @@ jobs:
             if (@(Select-String -Path $log -Pattern 'DR15_REPLAY mode=.* exact=1').Count -ne 4) { exit 1 }
           }
       - name: Exact sparse dense and concurrent HeapFeed dedup ABBA and BAAB
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $blocks = @('0','1','1','0','1','0','0','1')
@@ -227,7 +227,7 @@ jobs:
           }
           Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
       - name: Assess paired HeapFeed dedup regression evidence
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           python validation/dr15-replay-assess.py --dedup --require-no-regression --output dr15-dedup-assessment.md
@@ -235,7 +235,7 @@ jobs:
           if (Test-Path dr15-dedup-assessment.md) { Get-Content dr15-dedup-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           exit $status
       - name: Assess paired replay regression evidence
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           python validation/dr15-replay-assess.py --self-test
@@ -245,7 +245,7 @@ jobs:
           if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           exit $status
       - name: Isolate HeapFeed callback phase costs (diagnostic only)
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           DR15_DEDUP_PROFILE: '1'
@@ -260,7 +260,7 @@ jobs:
           }
           Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
       - name: Same native route, blocking versus explicit fence wait ABBA and BAAB
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $env:DR15_REPLAY_MODE = 'semantic'
@@ -275,7 +275,7 @@ jobs:
           }
           Remove-Item Env:DR15_REPLAY_BLOCKING -ErrorAction SilentlyContinue
       - name: Separate queue timestamps and CPU fence wait (diagnostic ABBA)
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $env:DR15_REPLAY_TIMESTAMPS = '1'
@@ -288,7 +288,7 @@ jobs:
             if (@(Select-String -Path $log -Pattern 'DR15_GPU_SAMPLE mode=').Count -ne 256) { exit 1 }
           }
       - name: Same-runner semantic queue A/B and baseline A/A
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
@@ -306,7 +306,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Queue timestamps and CPU phase comparison (same-call and separate-call)
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $env:DR15_REPLAY_TIMESTAMPS = '1'
@@ -319,7 +319,7 @@ jobs:
             if (@(Select-String -Path "dr15-queue-timing-$i.log" -Pattern 'DR15_GPU_SAMPLE mode=').Count -ne 256) { exit 1 }
           }
       - name: Large exact replay at 64 and 256 MiB
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
@@ -337,7 +337,7 @@ jobs:
             }
           }
       - name: Two and four sent-ahead consumers with exact version readbacks
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
@@ -351,7 +351,7 @@ jobs:
             if (@(Select-String -Path $log -Pattern 'DR15_ASYNC_EXACT mode=').Count -ne 2) { exit 1 }
           }
       - name: Report tails, sensitivity, A/A and matched queue diagnostics
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           python validation/dr15-replay-diagnostics.py
@@ -404,7 +404,7 @@ jobs:
             if (-not (Select-String -Path $log -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
           }
       - name: Preserve strict independent decision and report A/A
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           python validation/dr15-replay-assess.py --aa-control --output dr15-aa-control.md
