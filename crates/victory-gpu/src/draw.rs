@@ -5674,10 +5674,18 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            match &mut self.batch {
-                Some(batch) => batch.wrote |= crate::waits::DRAWS,
-                batch => *batch = None,
+        #[cfg(test)]
+        let legacy = DR19_LEGACY_DRAW.get();
+        #[cfg(not(test))]
+        let legacy = false;
+        // A draw's buffer writes can only change a live argument batch
+        // whose DRAWS bit was not set. Ordinary direct draws need no
+        // translated shader scan to reach the same state.
+        if (legacy || self.batch.as_ref().is_some_and(|b| b.wrote & crate::waits::DRAWS == 0))
+            && p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
+        {
+            if let Some(batch) = &mut self.batch {
+                batch.wrote |= crate::waits::DRAWS;
             }
         }
         if let Some(p) = p

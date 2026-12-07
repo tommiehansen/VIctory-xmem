@@ -1930,6 +1930,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     // Same actual title regular-list recording, WARP execution
                     // and readback. No mask-dependent shader in either arm.
                     use std::time::Instant;
+                    let mut failures = Vec::new();
                     for (kind,mask) in [("unmasked",u64::MAX),("effective_all",0x0001_0001_0001_0001)] {
                         let measure=|legacy| {
                             let began=Instant::now();
@@ -1953,8 +1954,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         deltas.sort_by(f64::total_cmp);
                         let median=(deltas[7]+deltas[8])/2.0;
                         println!("DR20_MASK_UNAFFECTED_GATE kind={kind} paired_pct={median:+.6}");
-                        assert!(median<=0.0,"positive unaffected-path median {median}");
+                        if median > 0.0 { failures.push((kind, median)); }
                     }
+                    assert!(failures.is_empty(), "positive unaffected-path medians {failures:?}");
                 }
             }
         });
