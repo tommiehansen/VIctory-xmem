@@ -3009,3 +3009,15 @@ Production aef8b3d36344196a7dd350bdf3b0f278dacbd8da, validated test head ae1164f
 ### DR XIX latest execution results
 - Checkerboard CI47738425431 SUCCESS job146363802274: all four actual ambient dispatches exact (normal/caustics slot176, CB/CB-caustics slot184); every unrelated sentinel preserved, all 16 target texels equal to normal output; descriptor contract test PASS. Normal/diagnostics PASS. Synthetic contract only, actual title metadata and full table selection remain unverified; no #709 closure.
 - Sample-mask component CI47738907929 SUCCESS job146365305649: actual regular list slot and State::bind with explicit pretranslated HLSL mask form, all 16 mask patterns/256 total pixel checks exact (including zero/full/complementary), normal/diagnostics PASS. Full translated form/thin/replay extension CI47739380893 pending; real title pipeline variant selection, linkage, depth/MSAA and async readiness not qualified. Borrowed PSO code CI47739107436 running. No additional handoff beyond Pipeline Device Facts.
+
+
+### Dev — DR XIX resumed CI verification (2026-12-07)
+- Borrowed PSO Bytecode d140b2e0 [CI47739107436](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47739107436), job146365949290 SUCCESS: normal/diagnostics checks, actual WARP compute sampling exact in both arms. 32 timed samples, 16 complete pipeline constructions/sample, 16 adjacent paired AB/BA comparisons, 12/16 wins.
+| Metric | Baseline | Candidate | Absolute delta | Relative |
+|---|---:|---:|---:|---:|
+| Pooled full build median µs / 16 | 1815.50 | 1794.10 | -21.40 | -1.18% |
+| Paired full build median delta µs | — | — | -13.25 | -0.74% |
+| Copied bytecode bytes / 16 | 57344 | 0 | -57344 | -100% |
+Compute only; mesh, graphics, absent-stage/empty-code behavior, name identity, fallback and larger shaders not yet qualified. No handoff yet. No FPS inference.
+- Sample Mask 949d76da [CI47739380893](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47739380893), job146366820151 SUCCESS: normal/diagnostics, actual list/State::bind oracle (16 masks, 256 pixels), thin playback/replay/reset and actual translated pixel shader/mesh draw (16 patterns x 256 pixels, all exact). Explicit masked translation remains a component, not automatic production PSO selection; preserve existing limitations and exact MSAA/depth/helper semantics. No #709 closure or handoff.
+- Resumed Dev role, latest owner delta takes precedence over stale active priority summary. P1 placed mixed +0.48% still unqualified, FP16 representative admission and #586 material causality unproven, checkerboard title metadata/full table contract unproven. No production edits or upstream changes in this checkpoint.
