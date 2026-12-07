@@ -43,6 +43,12 @@ impl Bucket {
                 (usize::from(removed),removed)
             }
             Self::Many(v) => {
+                // a full page contains every stored offset
+                if lo == 0 && u64::from(hi) == PAGE {
+                    let n = v.len();
+                    v.clear();
+                    return (n, true);
+                }
                 let first = v.partition_point(|x| *x < lo);
                 let last = v.partition_point(|x| *x < hi);
                 let n = last - first;
@@ -194,6 +200,57 @@ impl LeanReal {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn full_page_forget_exact_and_paired() {
+        use std::{hint::black_box,time::Instant};
+        let original = |bucket: &mut Bucket, lo:u16, hi:u16| -> (usize,bool) {
+            match bucket {
+                Bucket::One(v) => {
+                    let removed = lo <= *v && *v < hi;
+                    (usize::from(removed),removed)
+                }
+                Bucket::Many(v) => {
+                    let first = v.partition_point(|x| *x < lo);
+                    let last = v.partition_point(|x| *x < hi);
+                    let n = last - first;
+                    v.drain(first..last);
+                    let empty = v.is_empty();
+                    if v.len() == 1 { *bucket = Bucket::One(v[0]); }
+                    (n,empty)
+                }
+            }
+        };
+        for size in [2,16,128,1024] {
+            for (scenario,lo,hi) in [("full",0,4096),("partial",1,16),("miss",4094,4096)] {
+                let input:Vec<u16>=(1..=size).map(|i|i as u16*3).collect();
+                let mut a=Bucket::Many(input.clone());
+                let mut b=Bucket::Many(input.clone());
+                assert_eq!(a.forget(lo,hi),original(&mut b,lo,hi));
+                let (mut va,mut vb)=(Vec::new(),Vec::new());
+                a.visit(|x|va.push(x));b.visit(|x|vb.push(x));assert_eq!(va,vb);
+                for block in 0..8 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let mut buckets:Vec<_>=(0..2048).map(|_|Bucket::Many(input.clone())).collect();
+                        let start=Instant::now();
+                        let mut count=0;
+                        for b in &mut buckets {
+                            let (lo,hi)=black_box((lo,hi));
+                            let result=if new {b.forget(lo,hi)} else {original(b,lo,hi)};
+                            count+=result.0;
+                        }
+                        println!("full_page_forget,{scenario}-{size},{block},{new},{}",start.elapsed().as_nanos());
+                        black_box((count,buckets));
+                    }
+                }
+            }
+        }
+        let mut r=LeanReal::default();
+        for page in 0..32 { for off in [1,3,7,9] {r.insert(page*PAGE+off);} }
+        assert_eq!(r.forget(4*PAGE,20*PAGE),64);
+        assert_eq!(r.len(),64);
+        assert!(r.snapshot().iter().all(|&x|x<4*PAGE||x>=20*PAGE));
+    }
 
     #[test]
     fn lean_real_exact_mixed_alignment_and_upper_boundary() {
