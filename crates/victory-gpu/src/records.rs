@@ -608,6 +608,25 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
     Some(lease)
 }
 
+// Transfer the snapshot's existing strong reference on singleton misses.
+// The lease layout, cache representation and retirement path stay unchanged.
+pub(crate) fn native_raw_publish_one(prepared: NativeRawPrepared) -> Option<NativeRawLease> {
+    let heap = canon().host;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    let slot = heap.dynamic(1);
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"slot_allocation",1,slot.is_some());
+    let slot = slot?;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    heap.raw_at(slot, &prepared.buffer, prepared.offset, u64::from(prepared.len));
+    let lease = NativeRawLease { heap, slot, count: 1, _buffers: vec![prepared.buffer] };
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"descriptor_publication",1,true);
+    Some(lease)
+}
+
 /// Validate the complete carried record, not just its tag or slot hint.
 /// Only exact read-only placed buffer views are admitted initially.
 fn native_record_range(words: [u32; 8], start: u64, len: u64) -> Option<(u64, u32)> {
@@ -670,23 +689,24 @@ mod native_record_tests {
         let list = host.new_list().unwrap();
         let real_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
         assert_eq!(native_raw_key_one(&p).as_ref(), real_key.first());
-        let real = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
-        assert_eq!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap(), real);
+        let real = list.prepare_native_raw_minimum_owned(p.clone()).unwrap();
+        assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), real);
+        assert_eq!(list.prepare_native_raw_minimum_owned(p.clone()).unwrap(), real);
         use victory_shader::emit::{native_minimum_index,NATIVE_MINIMUM_OOB};
         assert_eq!(native_minimum_index(real,p.len(),16),Some(real));
         assert_eq!(native_minimum_index(real,p.len(),20),Some(real|NATIVE_MINIMUM_OOB));
         assert_eq!(native_raw_key(std::slice::from_ref(&p)).unwrap(),real_key);
-        assert_eq!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap(),real);
+        assert_eq!(list.prepare_native_raw_minimum_owned(p.clone()).unwrap(),real);
         let mut other_slot=[0u64;4];
         let other=dev2_minimum_prepared(&buffer,&mut other_slot,32);
         let pair=[p.clone(),other];
-        let first=list.prepare_native_raw_minimum(&pair).unwrap();
+        let first=list.prepare_native_raw(&pair).unwrap();
         assert_eq!(list.prepare_native_raw(&pair).unwrap(),first);
         unsafe {(p.handle as *mut u32).write(p.words[0]^1);}
-        assert!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).is_none());
-        assert!(list.prepare_native_raw_minimum(&pair).is_none());
+        assert!(list.prepare_native_raw_minimum_owned(p.clone()).is_none());
+        assert!(list.prepare_native_raw(&pair).is_none());
         unsafe {(p.handle as *mut u32).write(p.words[0]);}
-        assert_eq!(list.prepare_native_raw_minimum(&pair).unwrap(),first);
+        assert_eq!(list.prepare_native_raw(&pair).unwrap(),first);
         println!("DEV2_A5_NULL_LEASE_EXACT packed=true");
     }
 
