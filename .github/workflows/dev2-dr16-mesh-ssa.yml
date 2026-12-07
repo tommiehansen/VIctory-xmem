@@ -1,7 +1,7 @@
 name: DR XVI mesh allocation SSA
 on:
   push:
-    branches: ['dev2/dr16-mesh-allocation-ssa-20261207']
+    branches: ['dev2/audit-a2-no-extra-guards-20261207']
 jobs:
   shader:
     runs-on: ubuntu-latest
@@ -23,8 +23,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p victory-shader --lib dr16_mesh_allocation_paired_exact -- --nocapture --test-threads=1 | tee allocation.log
-          test "$(grep -c DR16_MESH_SSA_EXACT allocation.log)" = 2
-          test "$(find allocation -name '*.dxil' | wc -l)" = 5
+          test "$(grep -c DR16_MESH_SSA_EXACT allocation.log)" = 3
+          test "$(find allocation -name '*.dxil' | wc -l)" = 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
