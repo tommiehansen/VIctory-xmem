@@ -1,7 +1,7 @@
 # PR — DR XXI current delivery and qualification (2026-12-07)
 Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md). Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, active registers <=8 KiB. 25% delivery / 35% regression / 40% integration and maintenance. CI: https://github.com/tommiehansen/VIctory-xmem/actions/runs/<run_id>. No waivers or hardware-only blockers.
 
-Lead acknowledged: #760–765 published, #760–764 mergeable. Sample Mask handoff pending. Integrate #755, transfer diagnostics only.
+Lead acknowledged: #760–765 published, #760–764 mergeable. Sample Mask published. Integrate #755, transfer diagnostics only.
 - #762 Lane Direct Head Ready/mergeable 960b3559, pin 5a1ee110 CI47823562336, 8 exact, five gates -2.563..-47.9232%. Full pins archived.
 - #767 Queued Fence Ready 3d0007a80bf0f721d24cb3d8c9f38b2ca2b87e6d, exact six blobs pin 158314f6d714bf236754f72ec238a7e78018756c CI47826032000 both jobs SUCCESS, six exact, five gates -48.8436/-16.7354/-4.4629/-47.3371/-23.9187%. Coordinate #755/#760/#762. Real owned fences in fixtures.
 - #761 Barrier Lifetime Ready/mergeable c557250f, pin 7523e86a CI47822047411, 4 exact, global/UAV/alias -0.7148/-1.3618/-0.7182%. Full pins archived.
@@ -10,6 +10,7 @@ Lead acknowledged: #760–765 published, #760–764 mergeable. Sample Mask hando
 Kyty P0 queued: [source/qualification handoff](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-KYTY-NATIVE-GPU-HANDOFF.md). Credit exact reference commits/authors in Why; verify license, distinguish inspiration/reuse, no imported FPS.
 
 ## Immediate delivery
+- #768 Sample Mask Ready 5500afb2696a4eea6ed443c17551728f28d04f69, 12 exact production blobs pin cd4475d57acc193bcceba479be2b7a1c7b8388b5 CI47824593690 SUCCESS 13 exact, unmasked/effective-all -1.161911/-0.708693%, 16 pairs each. Preserve fallback and coverage budget; draw/shader dependency reconciliation pending.
 - #753 Ready/mergeable 77c1ceb4, CI47812868111, #693 dependency, all 34 host/fallback gates and 54 ACO pairs improved, exact WARP; prior archive for full evidence.
 - #754 Ready/mergeable eb6975f1 CI47811977559, 80 pairs, five gates -14.31..-99.53%; exact disk bytes, +32B/Shader; recorder only.
 - #747 Ready/mergeable d0f809eb CI47820134511, seven gates pass (classifier -94.19..-98.43%, ordinary recording -0.251%), exact readback. delacor earlier port RX7800XT exact 16 targets/16 sentinels, 4 rejects, #750 driver fix, reply7482169674. #709 causality unproven.
