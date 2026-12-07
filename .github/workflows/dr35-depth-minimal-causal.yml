@@ -1,0 +1,13 @@
+name: DR XXXV actual barriers on minimal depth candidate
+on:
+  push:
+    branches: ['btd/dr35-depth-minimal-causal-20261207']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --release --lib dr35_depth_minimal_actual_batches -- --nocapture --test-threads=1

@@ -76,6 +76,8 @@ impl Rec {
             self.flush();
         }
         // SAFETY: the caller's.
+        #[cfg(test)]
+        super::dr34_barrier_batch(&self.list, barriers, line!());
         unsafe { self.list.ResourceBarrier(barriers) };
         // A resource whose state changes again: what is held goes first, so
         // that no call holds two changes of one resource.
@@ -92,6 +94,8 @@ impl Rec {
         }
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
+        #[cfg(test)]
+        super::dr34_barrier_batch(&self.list, &held.0, line!());
         unsafe { self.list.ResourceBarrier(&held.0) };
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
