@@ -7589,7 +7589,7 @@ fn copy_card_fills(fills: &[(usize,usize,usize)]) {
 
 // Only consecutive fills in an existing batch can share a pull. Do not
 // reorder, span a writer, or alter the fallback for any individual fill.
-fn copy_fill_runs(fills: &[(usize, usize, usize)],
+pub(crate) fn copy_fill_runs(fills: &[(usize, usize, usize)],
     mut eligible: impl FnMut(usize, usize) -> bool,
     mut bulk: impl FnMut(&[(usize, usize, usize)]) -> bool,
     mut single: impl FnMut(usize,usize,usize)) {
