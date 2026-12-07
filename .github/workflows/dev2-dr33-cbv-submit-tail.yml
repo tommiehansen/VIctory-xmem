@@ -16,7 +16,7 @@ jobs:
         run: |
           set -euo pipefail
           # Unchanged earlier backlog/persistent tests are pinned in DR40 evidence.
-          cargo test --locked -p victory-shader --release --lib dr38_cbv_closed_replay -- --ignored --nocapture --test-threads=1 | tee replay.log
+          cargo test --locked -p victory-shader --release --lib dr44_cbv_reverse_ab -- --ignored --nocapture --test-threads=1 | tee replay.log
           grep 'DR38_CBV_REPLAY_EXACT' replay.log
           test "$(grep -c 'DR38_CBV_REPLAY_PAIR ' replay.log)" -eq 128
           test "$(grep -c 'DR38_CBV_REPLAY_GATE ' replay.log)" -eq 12
@@ -25,8 +25,12 @@ jobs:
           test "$(grep -c 'DR41_CBV_ISOLATED_PAIR ' replay.log)" -eq 128
           test "$(grep -c 'DR41_CBV_ISOLATED_GATE ' replay.log)" -eq 20
           grep 'DR41_CBV_ISOLATED_EXACT additional_words=32768' replay.log
-          cargo test --locked -p victory-shader --release --lib dr43_cbv_closed_replay_aa -- --ignored --nocapture --test-threads=1 | tee aa.log
+          cargo test --locked -p victory-shader --release --lib dr44_cbv_reverse_aa -- --ignored --nocapture --test-threads=1 | tee aa.log
           grep 'DR43_CBV_AA_EXACT words=69632' aa.log
+          grep 'DR44_CBV_ORDER_EXACT aa=false reverse=true words=69632' replay.log
+          grep 'DR44_CBV_ORDER_EXACT aa=true reverse=true words=69632' aa.log
+          test "$(grep -c 'DR44_CBV_PSO_ORDER .*aa=false reverse=true distinct=true' replay.log)" -eq 2
+          test "$(grep -c 'DR44_CBV_PSO_ORDER .*aa=true reverse=true distinct=true' aa.log)" -eq 2
           test "$(grep -c 'DR38_CBV_REPLAY_GATE ' aa.log)" -eq 12
           test "$(grep -c 'DR39_CBV_CYCLE_GATE ' aa.log)" -eq 4
           test "$(grep -c 'DR41_CBV_ISOLATED_GATE ' aa.log)" -eq 20
