@@ -1241,3 +1241,25 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn dev2_minimum_fixture_shader(candidate:bool,offset:u32)->Arc<Shader> {
+    use victory_shader::{RootType,emit::{HostShader,UserData,USER_NATIVE_RAW_SRV,native_minimum_kind}};
+    let kind=if candidate {native_minimum_kind(offset+8).unwrap()}else{USER_NATIVE_RAW_SRV};
+    let user_data=vec![UserData{index:0,slot:2,root:RootType::Other(kind),dword:0}];
+    Arc::new(Shader {
+        stage:"compute",hash:"dev2-native-minimum".into(),container:Vec::new(),
+        material_fields:None,ambient:None,probe:None,bake:false,
+        translated:OnceLock::from(Some(Translated{
+            host:HostShader {
+                stage:victory_shader::native::HwStage::Cs,dxil:Vec::new(),
+                user_data,samplers:Vec::new(),static_samplers:Vec::new(),
+                root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                root_indexed_views:Vec::new(),half_views:Vec::new(),
+            },
+            threads:Some([1,1,1]),used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+            stores:false,stores_by_address:false,
+        })),
+        native_raw:OnceLock::new(),
+    })
+}
