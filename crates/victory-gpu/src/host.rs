@@ -2425,7 +2425,9 @@ struct Deferred {
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: Vec<crate::records::NativeTextureLease>,
-    native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
+    native_raw_cache: hashbrown::HashMap<Vec<crate::records::NativeRawKey>, u32, std::hash::RandomState>,
+    #[cfg(test)]
+    dev2_legacy_native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6477,6 +6479,25 @@ impl HostList {
         // A separate control retains the native shader and all admission,
         // validation, allocation and retirement work, but bypasses reuse.
         let cache = Self::native_raw_cache_enabled();
+        // Borrow the exact key for a single lookup; allocate only on a miss.
+        if cache && deferred.native_raw_cache.len() < 1024 {
+            match deferred.native_raw_cache.entry_ref(key) {
+                hashbrown::hash_map::EntryRef::Occupied(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",prepared.len(),true);
+                    return Some(*entry.get());
+                }
+                hashbrown::hash_map::EntryRef::Vacant(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",prepared.len(),false);
+                    let lease = crate::records::native_raw_publish(prepared)?;
+                    let index = lease.index();
+                    entry.insert(index);
+                    deferred.native_raw.push(lease);
+                    return Some(index);
+                }
+            }
+        }
         let hit = if cache { deferred.native_raw_cache.get(key).copied() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
@@ -6485,10 +6506,6 @@ impl HostList {
         let lease = crate::records::native_raw_publish(prepared)?;
         let index = lease.index();
         deferred.native_raw.push(lease);
-        // Keep the cache bounded even for long recordings with unique tables.
-        if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(key.to_vec(), index);
-        }
         Some(index)
     }
 
@@ -6507,7 +6524,7 @@ impl HostList {
         // validation, allocation and retirement work, but bypasses reuse.
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cache = *CACHE.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_CACHE").as_deref() != Ok("0"));
-        let hit = if cache { deferred.native_raw_cache.get(&key).copied() } else { None };
+        let hit = if cache { deferred.dev2_legacy_native_raw_cache.get(&key).copied() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
@@ -6516,8 +6533,8 @@ impl HostList {
         let index = lease.index();
         deferred.native_raw.push(lease);
         // Keep the cache bounded even for long recordings with unique tables.
-        if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(key, index);
+        if cache && deferred.dev2_legacy_native_raw_cache.len() < 1024 {
+            deferred.dev2_legacy_native_raw_cache.insert(key, index);
         }
         Some(index)
     }
@@ -6539,7 +6556,26 @@ impl HostList {
         let started = crate::records::native_profile_start();
         let mut deferred = self.deferred();
         let cache = Self::native_raw_cache_enabled();
-        let hit = if cache { deferred.native_raw_cache.get(std::slice::from_ref(&key)).copied() } else { None };
+        let key = std::slice::from_ref(&key);
+        if cache && deferred.native_raw_cache.len() < 1024 {
+            match deferred.native_raw_cache.entry_ref(key) {
+                hashbrown::hash_map::EntryRef::Occupied(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",1,true);
+                    return Some(*entry.get());
+                }
+                hashbrown::hash_map::EntryRef::Vacant(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",1,false);
+                    let lease = publish()?;
+                    let index = lease.index();
+                    entry.insert(index);
+                    deferred.native_raw.push(lease);
+                    return Some(index);
+                }
+            }
+        }
+        let hit = if cache { deferred.native_raw_cache.get(key).copied() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },1,hit.is_some());
@@ -6547,9 +6583,6 @@ impl HostList {
         let lease = publish()?;
         let index = lease.index();
         deferred.native_raw.push(lease);
-        if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(vec![key], index);
-        }
         Some(index)
     }
 
