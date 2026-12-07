@@ -220,6 +220,7 @@ fn native_triangle_selects_its_target_variant_on_each_draw() {
 fn dr60_guest_depth_scissors_actual_state() {
     use victory_shader::native::{header, primitive_header as prim};
     use crate::certified_draw::Rect;
+    victory_core::logging::init("warn");
     let cache = tempfile::tempdir().unwrap();
     crate::pipeline::use_pipeline_cache(cache.path().into());
     let host = crate::host::host().expect("a D3D12 device");
@@ -274,6 +275,7 @@ fn dr60_guest_depth_scissors_actual_state() {
     let rects:Vec<_>=(0..16).map(|i|Rect{left:i%4,top:i/4,right:i%4+1,bottom:i/4+1}).collect();
     let win=|r:Rect|RECT{left:r.left,top:r.top,right:r.right,bottom:r.bottom};
     for merged in [false,true] {
+        let read=host.read_back_buffer(1024).expect("initial aligned D32 readback");
         let list=host.new_list().unwrap();
         let mut state=crate::draw::State::default();
         state.set_heaps(&[heap]);state.set_pipeline(pipeline);state.set_topology(&list,4);
@@ -282,11 +284,14 @@ fn dr60_guest_depth_scissors_actual_state() {
         let mut resource=null;
         assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x10,null.cast(),&RESOURCE_IIDS[0],&mut resource),S_OK);
         let mut slot_words=[0u64;16];let handle=slot_words.as_mut_ptr() as u64;
-        crate::descriptor::create_dsv(null,resource,null.cast(),handle);
+        crate::descriptor::create_dsv(null,resource,&[40,3,0,0,0,0],handle);
         state.set_targets(&list,&[],handle);
         let target=host_resource(resource).unwrap();
-        let dsv=host.dsv(target,None);
+        let dsv_desc=D3D12_DEPTH_STENCIL_VIEW_DESC{Format:DXGI_FORMAT(40),ViewDimension:D3D12_DSV_DIMENSION_TEXTURE2D,Flags:D3D12_DSV_FLAG_NONE,..Default::default()};
+        let dsv=host.dsv(target,Some(&dsv_desc));
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok(),"typed DSV bind");
         unsafe{list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAG_DEPTH,1.0,0,None);}
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok(),"typed DSV clear");
         state.set_scissors(&list,&[win(rects[0])]);state.draw(&list,3,1,0,0);
         if merged {
             let n=state.certified_depth_scissors(&list,&rects[1..]).expect("guest certified state activation");
@@ -301,7 +306,7 @@ fn dr60_guest_depth_scissors_actual_state() {
         assert!(matches!(format.0,39|40|41),"D32 family: {format:?}");
         let fp=D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:0,
             Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT(39),Width:4,Height:4,Depth:1,RowPitch:256}};
-        let read=host.read_back_buffer(1024).expect("4x4 aligned depth readback");
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok(),"guest depth draws recorded");
         let dst=D3D12_TEXTURE_COPY_LOCATION{pResource:unsafe{std::mem::transmute_copy(&read)},
             Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:fp}};
@@ -313,6 +318,7 @@ fn dr60_guest_depth_scissors_actual_state() {
             list.list.CopyTextureRegion(&dst,0,0,0,&from,None);
         }
         list.close();host.execute(&[&list]);
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok(),"guest depth draws executed");
         let mut ptr=std::ptr::null_mut();
         unsafe{
             read.Map(0,None,Some(&mut ptr)).unwrap();
