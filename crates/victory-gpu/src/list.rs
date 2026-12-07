@@ -611,14 +611,26 @@ fn new_list(
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
+    #[cfg(windows)]
+    let native=crate::query::guest::enabled();
+    #[cfg(not(windows))]
+    let native=false;
     let list = Box::new(List {
-        object: match (crate::device::newer(), thin) {
-            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
-            (false, false) => Object::new(&LIST_FUNCTIONS),
+        object: match (crate::device::newer(), thin, native) {
             #[cfg(windows)]
-            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (true,false,true)=>Object::new(&NEWER_NATIVE_LIST_FUNCTIONS),
             #[cfg(windows)]
-            (false, true) => Object::new(&THIN_FUNCTIONS),
+            (false,false,true)=>Object::new(&NATIVE_LIST_FUNCTIONS),
+            #[cfg(windows)]
+            (true,true,true)=>Object::new(&NEWER_NATIVE_THIN_FUNCTIONS),
+            #[cfg(windows)]
+            (false,true,true)=>Object::new(&NATIVE_THIN_FUNCTIONS),
+            (true, false, _) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false, _) => Object::new(&LIST_FUNCTIONS),
+            #[cfg(windows)]
+            (true, true, _) => Object::new(&NEWER_THIN_FUNCTIONS),
+            #[cfg(windows)]
+            (false, true, _) => Object::new(&THIN_FUNCTIONS),
             #[cfg(not(windows))]
             _ => Object::new(&LIST_FUNCTIONS),
         },
@@ -1662,6 +1674,8 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
+extern "system" fn query_mark(_:This,_heap:This,_kind:u32,_index:u32) {}
+
 extern "system" fn query_begin(this:This,heap:This,kind:u32,index:u32) {
     #[cfg(windows)]
     if crate::query::guest::enabled() && kind==1 {
@@ -1718,7 +1732,7 @@ extern "system" fn resolve_queries(
     resolve_queries_legacy(this,_heap,kind,_first,count,buffer,offset);
 }
 
-fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u32,count:u32,buffer:This,offset:u64) {
+extern "system" fn resolve_queries_legacy(this:This,_heap:This,kind:u32,_first:u32,count:u32,buffer:This,offset:u64) {
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2570,9 +2584,9 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_begin as *const ()),             // 0xe0 BeginQuery
-    (29, query_end as *const ()),             // 0xe8 EndQuery
-    (30, resolve_queries as *const ()),        // 0xf0
+    (28, query_mark as *const ()),             // 0xe0 BeginQuery
+    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (30, resolve_queries_legacy as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
@@ -2634,6 +2648,23 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+#[cfg(windows)]
+const fn native_list_table(newer:bool)->[*const ();160] {
+    let mut f=list_table(newer);
+    f[28]=query_begin as *const ();
+    f[29]=query_end as *const ();
+    f[30]=resolve_queries as *const ();
+    f
+}
+#[cfg(windows)]
+static NATIVE_LIST_FUNCTIONS:Table<160>=Table(native_list_table(false));
+#[cfg(windows)]
+static NEWER_NATIVE_LIST_FUNCTIONS:Table<160>=Table(native_list_table(true));
+#[cfg(windows)]
+static NATIVE_THIN_FUNCTIONS:Table<160>=Table(thin::native_table(false));
+#[cfg(windows)]
+static NEWER_NATIVE_THIN_FUNCTIONS:Table<160>=Table(thin::native_table(true));
 
 #[cfg(all(test,windows))]
 pub(crate) fn dr46_thin_guest_list()->(This,This) {
