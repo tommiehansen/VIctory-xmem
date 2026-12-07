@@ -408,14 +408,22 @@ fn small_record_source(records: u32) -> String {
 #[cfg(test)]
 static SMALL_RECORD_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+static PR_SMALL_RECORD_OVERRIDE:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+
 fn small_record_clamp(records: u32) -> Option<&'static Clamp> {
     if records != 2 {
         return None;
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("VICTORY_INDIRECT_SMALL_RECORDS").as_deref() == Ok("1")) {
-        return None;
-    }
+    let enabled=|| *ENABLED.get_or_init(|| std::env::var("VICTORY_INDIRECT_SMALL_RECORDS").as_deref() == Ok("1"));
+    #[cfg(test)]
+    let on=match PR_SMALL_RECORD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1=>false,2=>true,_=>enabled()
+    };
+    #[cfg(not(test))]
+    let on=enabled();
+    if !on {return None;}
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP.get_or_init(|| {
         let device = &host()?.device;
@@ -3319,6 +3327,92 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let applied = super::SMALL_RECORD_APPLIED.load(order) - before;
         assert_eq!(applied, if enabled { 2 } else { 0 });
         println!("DR16_TWO_RECORD_ACTIVATION enabled={enabled} hits={total} applied={applied}");
+    }
+
+    #[test]
+    #[ignore = "actual paired WARP production clamp"]
+    fn pr_two_record_production_paired() {
+        let _turn = warp_turn();
+        let host = super::host().expect("WARP host");
+        let list = host.new_list().expect("host list");
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader");
+        const KIND_DISPATCH: u32 = 2;
+        const STRIDE: u32 = 12;
+        let signature = {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(KIND_DISPATCH as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: STRIDE,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a valid single-argument command signature description.
+            unsafe {
+                host.device
+                    .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                    .unwrap();
+            }
+            sig.unwrap()
+        };
+
+        let (src, src_ptr) = host.shared_buffer(96).expect("argument buffer");
+        let (hits_buf, hits_ptr) = host.shared_buffer(256).expect("hits buffer");
+        unsafe {
+            for i in 0..8 {
+                std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), src_ptr.add(i * 12), 12);
+            }
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+        }
+
+        let order=std::sync::atomic::Ordering::Relaxed;
+        super::PR_SMALL_RECORD_OVERRIDE.store(2,order);
+        let cold=std::time::Instant::now();
+        assert!(super::small_record_clamp(2).is_some());
+        println!("PR_SMALL_RECORD_COLD ns={}",cold.elapsed().as_nanos());
+        for (mode,workload) in [(0,&[2,2,2,2,2][..]),(1,&[2,3,4,8,2][..]),(2,&[3,4,8,4,3][..])] {
+            let measure=|candidate:bool| {
+                super::PR_SMALL_RECORD_OVERRIDE.store(if candidate {2}else{1},order);
+                unsafe{std::ptr::write_bytes(hits_ptr,0,256);}
+                let before=super::SMALL_RECORD_APPLIED.load(order);
+                let mut total=0;
+                let mut record=0u128;
+                let mut submit=0u128;
+                for _ in 0..8 {
+                    for &records in workload {
+                        let start=std::time::Instant::now();
+                        let scratch=bound(&list,(&src,0),None,(KIND_DISPATCH,STRIDE,records)).unwrap();
+                        unsafe {
+                            list.list.SetComputeRootSignature(&worker.root);
+                            list.list.SetPipelineState(&worker.pso);
+                            list.list.SetComputeRootUnorderedAccessView(0,hits_buf.GetGPUVirtualAddress());
+                            list.list.ExecuteIndirect(&signature,records,&scratch,0,None,0);
+                        }
+                        list.close();
+                        record+=start.elapsed().as_nanos();
+                        let start=std::time::Instant::now();
+                        host.execute(&[&list]);
+                        submit+=start.elapsed().as_nanos();
+                        list.reset();
+                        total+=records;
+                        assert_eq!(unsafe{(hits_ptr as *const u32).read_volatile()},total);
+                    }
+                }
+                let applied=super::SMALL_RECORD_APPLIED.load(order)-before;
+                assert_eq!(applied as usize,if candidate {8*workload.iter().filter(|&&w|w==2).count()}else{0});
+                (record,submit)
+            };
+            let _=(measure(false),measure(true));
+            for pair in 0..16 {
+                let (b,c)=if pair%2==0 {(measure(false),measure(true))}
+                    else {let c=measure(true);(measure(false),c)};
+                println!("PR_SMALL_RECORD mode={mode} pair={pair} record_base_ns={} record_candidate_ns={} submit_base_ns={} submit_candidate_ns={}",b.0,c.0,b.1,c.1);
+            }
+        }
+        super::PR_SMALL_RECORD_OVERRIDE.store(0,order);
     }
 
     /// Records the dispatch records `groups` (three words each, `step`

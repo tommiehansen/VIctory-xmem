@@ -1,0 +1,21 @@
+name: PR A4 width2 actual mixed qualification
+on:
+  push:
+    branches: ['prc/dr16-a4-two-record-qualified-20261207']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_two_record_production_paired -- --ignored --nocapture --test-threads=1 | tee clamp.log
+          test "$(grep -c 'PR_SMALL_RECORD mode=' clamp.log)" = 48
