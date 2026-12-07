@@ -34,8 +34,8 @@ pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
-    /// Offset of the title span in the host buffer (zero for ordinary copies).
-    bias: u64,
+    /// Add to a title address (wrapping) to obtain the offset in the host buffer.
+    offset_base: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -986,7 +986,7 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.bias
+        address.wrapping_add(self.offset_base)
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -1004,7 +1004,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.bias = placed.bias;
+        shadow.offset_base = placed.bias.wrapping_sub(start);
         shadow.place = Some(placed.heap);
         shadow
     }
@@ -1062,7 +1062,7 @@ impl Shadow {
             buffer,
             data,
             gpu,
-            bias: 0,
+            offset_base: 0u64.wrapping_sub(start),
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
@@ -1915,7 +1915,7 @@ pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<A
     use windows::core::Interface;
     const STEP: u64 = 64 << 10;
     let heap = parent.place.as_ref()?;
-    let bias = parent.bias;
+    let bias = parent.offset(parent.start);
     if element == 0 {
         return None;
     }
