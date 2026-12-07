@@ -31,6 +31,23 @@ struct Heap {
     desc: Desc,
 }
 
+// Translation workers reuse back lists. Correlate audit events by
+// recording generation rather than by a reusable native-list pointer.
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static AUDIT_RECORDING: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn with_audit_recording<T>(id:u64,work:impl FnOnce()->T)->T {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {AUDIT_RECORDING.set(self.0);}
+    }
+    let _restore=Restore(AUDIT_RECORDING.replace(id));
+    work()
+}
+
 // Bounded, opt-in capture of query activation and potential consumers.
 #[cfg(feature = "diagnostics")]
 static AUDIT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -47,7 +64,8 @@ pub(crate) fn audit(activation: bool, consumer: bool, event: impl FnOnce() -> St
     if consumer && !AUDIT_ACTIVE.load(Relaxed) { return; }
     let seq = SEQ.fetch_add(1, Relaxed);
     if seq < 65536 {
-        tracing::info!(seq, event = %event(), "QUERY_AUDIT");
+        let recording=AUDIT_RECORDING.get();
+        tracing::info!(seq, recording, event = %event(), "QUERY_AUDIT");
     } else if seq == 65536 {
         tracing::warn!("QUERY_AUDIT truncated at 65536 events");
     }
