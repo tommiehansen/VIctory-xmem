@@ -216,20 +216,20 @@ impl Shader {
 type CoverageCell = Arc<OnceLock<Option<Arc<Shader>>>>;
 
 #[cfg(windows)]
-static COVERAGE_SHADERS: Mutex<Option<HashMap<[u8;32],CoverageCell>>> = Mutex::new(None);
+static COVERAGE_SHADERS: Mutex<Option<HashMap<([u8;32],bool),CoverageCell>>> = Mutex::new(None);
 
 #[cfg(windows)]
-fn coverage_cell(shader: &Shader) -> CoverageCell {
+fn coverage_cell(shader: &Shader,multisample:bool) -> CoverageCell {
     let full = *blake3::hash(&shader.container).as_bytes();
     COVERAGE_SHADERS.lock().unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .entry(full).or_insert_with(|| Arc::new(OnceLock::new())).clone()
+        .entry((full,multisample)).or_insert_with(|| Arc::new(OnceLock::new())).clone()
 }
 
 #[cfg(windows)]
-fn coverage_shader(shader: &Arc<Shader>) -> Option<Arc<Shader>> {
+fn coverage_shader(shader: &Arc<Shader>,multisample:bool) -> Option<Arc<Shader>> {
     if shader.stage != "pixel" { return None; }
-    let cell=coverage_cell(shader);
+    let cell=coverage_cell(shader,multisample);
     if let Some(done)=cell.get() { return done.clone(); }
     // Never hold the new variant's OnceLock in initialization across
     // translator/driver work: the crash guard can abandon that worker.
@@ -240,10 +240,11 @@ fn coverage_shader(shader: &Arc<Shader>) -> Option<Arc<Shader>> {
         if original.stores || original.stores_by_address || !original.host.root_uavs.is_empty() {
             return None;
         }
-        let translated = match translate_mode(&shader.container,true) {
+        let kind=if multisample {victory_shader::emit::USER_PIXEL_SAMPLES} else {victory_shader::emit::USER_PIXEL_MASK};
+        let translated = match translate_mode(&shader.container,Some(multisample)) {
             Ok(t) if !t.stores && !t.stores_by_address && t.host.root_uavs.is_empty()
                 && t.host.user_data.iter().any(|u| u.root ==
-                    victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK)) => t,
+                    victory_shader::RootType::Other(kind)) => t,
             Ok(_) => return None,
             Err(error) => {
                 tracing::warn!(hash=%shader.hash,%error,"masked pixel translation refused");
@@ -270,11 +271,11 @@ fn coverage_shader(shader: &Arc<Shader>) -> Option<Arc<Shader>> {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    translate_mode(container,false)
+    translate_mode(container,None)
 }
 
 #[cfg(windows)]
-fn translate_mode(container: &[u8], coverage: bool) -> Result<Translated, String> {
+fn translate_mode(container: &[u8], coverage: Option<bool>) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -283,8 +284,8 @@ fn translate_mode(container: &[u8], coverage: bool) -> Result<Translated, String
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if coverage {
-        crate::shader_cache::host_shader_quad_coverage(container)?
+    let host = if let Some(multisample)=coverage {
+        crate::shader_cache::host_shader_quad_coverage(container,multisample)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
@@ -1271,7 +1272,7 @@ mod tests {
 
 #[cfg(all(test,windows))]
 pub(crate) fn dr19_register_test_coverage(plain: &Arc<Shader>, masked: Arc<Shader>) {
-    assert!(coverage_cell(plain).set(Some(masked)).is_ok());
+    assert!(coverage_cell(plain,false).set(Some(masked)).is_ok());
 }
 
 #[cfg(all(test,windows))]
