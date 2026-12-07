@@ -935,6 +935,22 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`, by the names of their recordings
 /// ([`crate::list::thin`]: with a host every list of the title's is one): its
 /// parts are known when they are translated ([`Job::Lists`]).
+// Exercise the real lane readiness and consumer boundary without a
+// title Present or the process-global queue's background worker.
+#[cfg(all(test,feature="diagnostics"))]
+pub(super) fn test_native_wait_probe(wait:crate::list::ValueWait)->bool{
+    use std::sync::{Arc,atomic::AtomicBool};
+    let lane=Lane::<Job>::new();
+    let passed=Arc::new(AtomicBool::new(false));
+    let observed=passed.clone();
+    lane.push(1,[Job::Value(wait),Job::Map(Box::new(move||observed.store(true,Relaxed)))]);
+    let limit=lane.lock().next;
+    let was=OURS.replace(true);
+    lane.look(limit);
+    OURS.set(was);
+    passed.load(Relaxed)
+}
+
 #[cfg(all(test,feature="diagnostics"))]
 pub(super) fn test_submit_translated(this:This,lists:&[This]){
     let jobs=jobs_of(this,lists,crate::semantic_observer::submission_boundary());
