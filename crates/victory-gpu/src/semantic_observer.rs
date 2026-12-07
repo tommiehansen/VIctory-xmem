@@ -504,6 +504,42 @@ pub(crate) fn native_wait_value(address:u64,len:usize,lifetime:u64,synchronous:b
     }).flatten()
 }
 
+// Queue readiness observes the already submitted GPU contents, not a
+// future writer merely recorded on another list. Unlike Map, this
+// readback never updates the system snapshot or grants CPU ownership.
+// The synchronous host submission orders the probe after prior work;
+// the exact placement and generation must still be live on return.
+#[cfg(windows)]
+pub(crate) fn native_queue_wait_value(address:u64,len:usize,lifetime:u64)->Option<u64>{
+    if !matches!(len,4|8) || lifetime==0{return None;}
+    if let Some(value)=native_wait_value(address,len,lifetime,false){return Some(value);}
+    let view=read_registry(|r|{
+        let v=r.piece_view(address,len)?;
+        (v.version.lifetime==lifetime && v.gpu_owned && !v.read_only &&
+            r.piece_readback_allowed(v.version)).then_some(v)
+    }).flatten()?;
+    let host=crate::host::host()?;
+    let back=host.read_back_buffer(len as u64)?;
+    let list=host.new_list().ok()?;
+    view.binding.retain(&list);list.keep(&back);
+    unsafe{list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset,len as u64);}
+    list.close();host.execute(&[&list]);
+    if unsafe{host.device.GetDeviceRemovedReason()}.is_err(){return None;}
+    let mut mapped=std::ptr::null_mut();
+    unsafe{back.Map(0,None,Some(&mut mapped)).ok()?;}
+    if mapped.is_null(){return None;}
+    let mut raw=[0u8;8];
+    unsafe{
+        std::ptr::copy_nonoverlapping(mapped.cast::<u8>(),raw.as_mut_ptr(),len);
+        back.Unmap(0,None);
+    }
+    read_registry(|r|{
+        let current=r.piece_view(address,len)?;
+        (current.same_view(&view) && current.version==view.version &&
+            r.piece_readback_allowed(current.version)).then(||u64::from_le_bytes(raw))
+    }).flatten()
+}
+
 // A scoped D3D12 Map is not the title's exclusive lock. Retain the exact
 // placement and GPU-writer stamp until an explicit Unmap announces bytes.
 // The caller must order CPU access against GPU work, as with D3D12 Map.
