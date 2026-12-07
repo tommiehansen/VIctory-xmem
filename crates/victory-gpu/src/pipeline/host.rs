@@ -1498,6 +1498,8 @@ mod tests {
         let (root,_)=root_signature(device,&[],&[],false).unwrap();
         let count_copies=||crate::resource::TWINS[3].load(Ordering::Relaxed);
         let mut failures=Vec::new();
+        let isolated=std::env::var("VICTORY_DR37_DEPTH_CASE").ok();
+        let causal=std::env::var_os("VICTORY_DR37_DEPTH_PROFILE").is_some();
         // One fresh process per arm; do not time the other arm in this process.
         let independent = match std::env::var("VICTORY_DR34_DEPTH_ARM").ok().as_deref() {
             Some("baseline") => Some(true),
@@ -1513,6 +1515,8 @@ mod tests {
             (45,1,true,false,false),(45,2,true,false,false),(40,0,true,false,false),
             (40,1,false,true,false),(40,1,true,true,true),
         ] {
+            let case=format!("{format}/{flags}/{twin_expected}/{placed}");
+            if isolated.as_ref().is_some_and(|s| !s.starts_with(&format!("{case}/"))) {continue;}
             let placement=placed.then(crate::resource::dr26_test_placed_depth_pair);
             let resource=placement.as_ref().map(|(pair,_)|pair[0])
                 .unwrap_or_else(||crate::resource::dr24_test_depth(format,if twin_expected {6}else{2}));
@@ -1777,6 +1781,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             };
             let profile=std::cell::Cell::new(false);
             let phases=std::cell::Cell::new([0u128;4]);
+            let prepare=std::cell::Cell::new([0u128;2]);
             let run=|legacy:bool,split:bool,mode:&str| {
                 if mode=="uav" {
                     let (root,pso,heap)=uav.as_ref().unwrap();
@@ -1800,6 +1805,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 let mut times=[0u128;4];
                 if let Some(t)=stamp { times[0]=t.duration_since(began).as_nanos(); }
                 let mut state=crate::draw::State::default();
+                let binding=profile.get().then(std::time::Instant::now);
                 if mode=="replay" {
                     let first=host.new_list().unwrap();
                     state.set_targets(&first,&[],handle);
@@ -1808,7 +1814,12 @@ void main(uint3 id : SV_DispatchThreadID) {
                 } else {
                     state.set_targets(&list,&[],handle);
                 }
+                let settle=profile.get().then(std::time::Instant::now);
+                if let (Some(b),Some(s))=(binding,settle) {
+                    let mut v=prepare.get();v[0]+=s.duration_since(b).as_nanos();prepare.set(v);
+                }
                 state.settle_draw_targets(&list);
+                if let Some(s)=settle {let mut v=prepare.get();v[1]+=s.elapsed().as_nanos();prepare.set(v);}
                 if let Some(t)=stamp {
                     let now=std::time::Instant::now();
                     times[1]=now.duration_since(t).as_nanos();
@@ -1896,6 +1907,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 (elapsed,count_copies()-before)
             };
             for split in [false,true] {
+                if isolated.as_ref().is_some_and(|s| s != &format!("{case}/{split}")) {continue;}
                 if let Some(legacy) = independent {
                     let expected = u64::from(twin_expected && (legacy || !readonly));
                     let (_, copies) = run(legacy, split, "ordinary");
@@ -1910,6 +1922,14 @@ void main(uint3 id : SV_DispatchThreadID) {
                         elapsed += ns;
                     }
                     println!("DR34_PROCESS format={format} flags={flags} twin={twin_expected} placed={placed} split={split} legacy={legacy} ns={elapsed} copies={expected}");
+                    if causal {
+                        profile.set(true);
+                        phases.set([0;4]);
+                        prepare.set([0;2]);
+                        for _ in 0..8 {assert_eq!(run(legacy,split,"ordinary").1,expected);}
+                        profile.set(false);
+                        println!("DR37_DEPTH_PROFILE case={case}/{split} legacy={legacy} bind_settle={:?} phases={:?}",prepare.get(),phases.get());
+                    }
                     continue;
                 }
                 let (_,base)=run(true,split,"ordinary");
