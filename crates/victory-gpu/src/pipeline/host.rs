@@ -560,10 +560,6 @@ impl HostPipeline {
         if TEST_COPY_PSO_CODE.get() {
             return Self::new_inner::<false, true>(shaders, g);
         }
-        // Keep the published rectangle construction/retry path intact.
-        if g.is_some_and(|g| g.topology.0 == RECTANGLES) {
-            return Self::new_inner::<false, true>(shaders, g);
-        }
         Self::new_inner::<false, false>(shaders, g)
     }
 
@@ -966,12 +962,15 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC| match gs {
-            Some(gs) => super::library::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
+            Some(gs) => if COPY_CODE {
+                super::library::name("graphics rectangles", &root_blob,
+                    &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]], &state)
+            } else {
+                // Both translated stages and generated GS bytes are alive
+                // until name hashing and the driver call have finished.
+                super::library::name("graphics rectangles", &root_blob,
+                    &[unsafe { code_slice(&d.VS) }, unsafe { code_slice(&d.PS) }, &gs[..]], &state)
+            },
             None => if COPY_CODE {
                 super::library::name("graphics", &root_blob,
                     &[&code_bytes(&code(0)), &code_bytes(&code(1))], &state)
@@ -982,6 +981,10 @@ impl HostPipeline {
             },
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+            #[cfg(test)]
+            if TEST_REFUSE_RECT_GS.get() && desc.GS.BytecodeLength != 0 {
+                return Err(windows::core::Error::empty());
+            }
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
@@ -2250,7 +2253,7 @@ void main() {
             ("large_graphics",vec![vs.clone(),large_ps],&g,true),
             ("mesh",vec![ms,ps.clone()],&g,true),
             ("absent_ps",vec![vs.clone()],&depth,false),
-            ("rectangles",vec![vs,ps],&rects,false),
+            ("rectangles",vec![vs,ps],&rects,true),
         ] {
             let make=|baseline:bool| {
                 TEST_COPY_PSO_CODE.set(baseline);
@@ -2269,7 +2272,18 @@ void main() {
                 assert_eq!(draw(&new),expected);
             }
             println!("DR19_PSO_GRAPHICS_EXACT kind={kind} execute={execute} rects={}",new.rects);
-            if kind=="rectangles" {println!("DR19_PSO_RECTANGLE_LEGACY exact");}
+            if kind=="rectangles" {
+                assert!(old.rects && new.rects,"actual generated rectangle GS");
+                TEST_REFUSE_RECT_GS.set(true);
+                let fallback_old=make(true);
+                let fallback_new=make(false);
+                TEST_REFUSE_RECT_GS.set(false);
+                assert!(!fallback_old.rects && !fallback_new.rects);
+                let expected=draw(&fallback_old);
+                assert!(expected.iter().any(|&v|v!=0));
+                assert_eq!(draw(&fallback_new),expected);
+                println!("DR19_PSO_RECTANGLE_RETRY exact");
+            }
             for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
             for block in 0..8 {
                 for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
@@ -2278,7 +2292,7 @@ void main() {
                     for _ in 0..16 {black_box(make(baseline));}
                     let ns=start.elapsed().as_nanos();
                     let copied=TEST_PSO_CODE_BYTES.get();
-                    if baseline || kind=="rectangles" { assert!(copied>0); }
+                    if baseline { assert!(copied>0); }
                     else { assert_eq!(copied,0); }
                     println!("DR19_PSO_GRAPHICS kind={kind} block={block} baseline={baseline} ns={ns} copied_bytes={copied}");
                 }
@@ -2475,6 +2489,7 @@ void main() {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_REFUSE_RECT_GS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_COPY_PSO_CODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_PSO_CODE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_QUERY_OPTIONS19: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
