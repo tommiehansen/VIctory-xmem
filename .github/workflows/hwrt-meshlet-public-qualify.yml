@@ -2,7 +2,7 @@ name: HWRT meshlet public-parent isolated qualification
 on:
   push:
     branches:
-      - hwrt/issue-658-full-width-cold-init
+      - hwrt/issue-658-unified-cold-allocation
 jobs:
   integration:
     runs-on: windows-latest
