@@ -1,0 +1,41 @@
+name: PR sampler fallback regression gate
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-732-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib dr18_sampler_table_paired -- --ignored --nocapture --test-threads=1 | tee sampler.log
+          test "$(grep -c 'DR18_SAMPLER_PAIRED n=' sampler.log)" = 128
+          test "$(grep -c 'PR_SAMPLER_FALLBACK mode=' sampler.log)" = 32
+          python - <<'PY'
+          import re, statistics
+          log=open('sampler.log').read()
+          rows=re.findall(r'DR18_SAMPLER_PAIRED n=(\d+) changing=(true|false) pair=(\d+) base_ns=(\d+) candidate_ns=(\d+)',log)
+          for n in (1,4,16,32):
+              for change in ('true','false'):
+                  p=[(int(b),int(c)) for count,ch,_,b,c in rows if int(count)==n and ch==change]
+                  assert len(p)==16
+                  pct=statistics.median(100*(c-b)/b for b,c in p)
+                  print(f'PR_SAMPLER_GATE n={n} changing={change} pct={pct:.4f}')
+                  assert pct <= 0,(n,change,pct)
+          rows=re.findall(r'PR_SAMPLER_FALLBACK mode=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',log)
+          for mode in ('nonzero','overlap'):
+              p=[(int(b),int(c)) for m,_,b,c in rows if m==mode]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_SAMPLER_FALLBACK_GATE mode={mode} pct={pct:.4f}')
+              assert pct <= 0,(mode,pct)
+          PY

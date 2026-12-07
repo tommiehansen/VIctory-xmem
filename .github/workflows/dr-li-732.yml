@@ -1,0 +1,19 @@
+name: PR actual sampler texture output
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-732-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_sampler_sampled_output -- --ignored --nocapture --test-threads=1 | tee sampled.log
+          test "$(grep -c 'PR_SAMPLER_SAMPLE mode=' sampled.log)" = 16
