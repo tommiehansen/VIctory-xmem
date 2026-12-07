@@ -794,6 +794,56 @@ mod tests {
         assert_eq!(new[35], execute_x as *const ()); // 0x118
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dr46_guest_binary_queue_retirement() {
+        let null=std::ptr::null();
+        let hidden=u64::from(!crate::query::guest::enabled());
+        let heap=crate::query::guest::test_heap(4);
+        let buffer=crate::resource::test_buffer(128);
+        let (data,_)=crate::resource::buffer_bytes(buffer).unwrap();
+        let (list,allocator)=crate::list::dr46_thin_guest_list();
+        let mut q=null;
+        assert_eq!(create(null,&QueueDesc{kind:0,priority:0,flags:0,nodes:0},&QUEUE_IIDS[0],&mut q),S_OK);
+        let mut fence=null;
+        assert_eq!(crate::fence::create(null,0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+        let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+        let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
+        let submit=slot::<extern "system" fn(This,u32,*const This)>(q,0x50);
+        let signal=slot::<extern "system" fn(This,This,u64)->HRESULT>(q,signal_slot(q));
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        unsafe {data.write_bytes(0xa5,128);}
+        begin(list,heap,1,0);end(list,heap,1,0);
+        resolve(list,heap,1,0,1,buffer,8);
+        resolve(list,heap,1,1,1,buffer,16);
+        assert_eq!(close(list),S_OK);
+        submit(q,1,&list);
+        assert_eq!(signal(q,fence,1),S_OK);
+        // Reset the guest front immediately. The detached recording must
+        // retain its own query heap, readback and ordered result tokens.
+        assert_eq!(reset(list,allocator,null),S_OK);
+        begin(list,heap,1,2);end(list,heap,1,2);
+        resolve(list,heap,1,2,1,buffer,24);
+        resolve(list,heap,1,0,1,buffer,32); // no producer in this recording
+        assert_eq!(close(list),S_OK);
+        submit(q,1,&list);
+        assert_eq!(signal(q,fence,2),S_OK);
+        assert_eq!(release(list),0);
+        assert_eq!(release(heap),0);
+        before_sync();
+        crate::host::settle_for_fence();
+        assert_eq!(crate::fence::completed(fence),2);
+        for (i,v) in [hidden,1,hidden,1].into_iter().enumerate() {
+            assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},v);
+        }
+        assert!(unsafe {std::slice::from_raw_parts(data.add(40),88)}.iter().all(|v|*v==0xa5));
+        for o in [buffer,allocator,q,fence] {assert_eq!(release(o),0);}
+        println!("DR46_GUEST_BINARY actual queue submit/reset/release/fence retirement exact");
+    }
+
     #[test]
     fn timestamps_and_values_are_written() {
         let mut at = [0u64; 2];
