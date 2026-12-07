@@ -30,6 +30,10 @@ jobs:
             ref: e7d0603f574ddfe0bcdef65b4d63813d3b1d1dda
             count: 14
             exact: DR23_CANONICAL_CBV_EXACT count=1440
+          - test: dr21_cbv_rows
+            ref: 8682332d08bc7c2b3030a9f726585e74a88fd715
+            count: 16
+            exact: DR21_CBV_ROWS_EXACT count=2160
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +56,10 @@ jobs:
               export VICTORY_DPP_EXPORT="$(pwd -W)/abi"
               cargo test --locked -p victory-shader --lib "${CASE}_exact" -- --ignored --nocapture --test-threads=1 | tee exact.log
               grep -F "$EXACT" exact.log
+              if [ "$CASE" = dr21_cbv_rows ]; then
+                cargo test --locked -p victory-shader --lib dr26_scalar_cbv_wrap_exact -- --ignored --nocapture --test-threads=1 | tee wrap.log
+                grep -F "DR26_CBV_WRAP_EXACT valid=102 paired=96" wrap.log
+              fi
               cargo test --locked -p victory-shader --lib "${CASE}_export" -- --ignored --nocapture --test-threads=1
               test "$(find abi -name '*.dxil' | wc -l)" = "$COUNT"
               test "$(find abi -name '*.words' | wc -l)" = "$COUNT"
