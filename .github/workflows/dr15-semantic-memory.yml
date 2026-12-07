@@ -221,6 +221,7 @@ jobs:
           cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_watched_dedup_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-watched-exact.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-watched-exact.log -Pattern 'DR15_WATCHED_DEDUP_EXACT bytes=1048576 compared=12288 uploaded=8192 clean_compared=0 journal_reset=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-watched-exact.log -Pattern 'DR15_WATCH_BACKING_EXACT remap=1 kernel=1 protected=1 decommitted=1' -Quiet)) { exit 1 }
       - name: Watched snapshot strict capture timing ABBA and BAAB
         shell: pwsh
         run: |
@@ -380,6 +381,7 @@ jobs:
             dr15-replay-*.log
             dr15-dedup-*.log
             dr15-dedup-assessment.md
+            dr15-watched-*.log
             dr15-fence-*.log
             dr15-timing-*.log
             dr15-replay-assessment.md
