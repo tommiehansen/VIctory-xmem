@@ -1,0 +1,21 @@
+name: PR twin publication elapsed
+on:
+  push:
+    branches: ['pr/dr-li-reconcile-729-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib exact_twin_write_publication -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib pr_twin_multiple_pending_exact -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib pr_twin_publication_paired -- --ignored --nocapture --test-threads=1 | tee twin.log
+          test "$(grep -c 'PR_TWIN count=' twin.log)" = 112
