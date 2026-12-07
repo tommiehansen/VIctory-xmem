@@ -245,6 +245,10 @@ pub(crate) struct VectorKernel{
     pso:ID3D12PipelineState,
 }
 
+// SAFETY: immutable D3D12 device children are free-threaded.
+unsafe impl Send for VectorKernel{}
+unsafe impl Sync for VectorKernel{}
+
 // The host device is process-owned. The immutable PSO and root signature
 // live for every recorded/submitted list; no per-dispatch COM clone.
 pub(crate) fn vector_kernel(device:&ID3D12Device)->Option<&'static VectorKernel>{
