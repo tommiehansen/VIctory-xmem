@@ -1489,3 +1489,40 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod dr20_queued_fence_lifetime {
+    use super::*;
+    use crate::object::{S_OK,slot};
+
+    #[test]
+    fn queued_wait_and_signal_retain_their_fences() {
+        let mut queue=std::ptr::null();
+        assert_eq!(super::super::create(std::ptr::null(),&super::super::QueueDesc {
+            kind:0,priority:0,flags:0,nodes:0,
+        },&super::super::QUEUE_IIDS[0],&mut queue),S_OK);
+        let create=|| {
+            let mut fence=std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+            fence
+        };
+        let gate=create();
+        let target=create();
+        // An actual blocked title queue retains its wait and subsequent
+        // signal across asynchronous preparation. Keep the title owners
+        // until the jobs drain; never intentionally dereference freed memory.
+        wait(queue,gate,1);
+        signal(queue,target,7);
+        let wait_owners=unsafe{&*gate}.owners();
+        let signal_owners=unsafe{&*target}.owners();
+        assert_eq!(crate::fence::completed(target),0);
+        println!("DR20_QUEUED_FENCE_OWNERS wait={wait_owners} signal={signal_owners}");
+        crate::fence::signal(gate,1);
+        drain();
+        assert_eq!(crate::fence::completed(target),7);
+        for object in [gate,target,queue] {
+            assert_eq!(slot::<extern "system" fn(This)->u32>(object,0x10)(object),0);
+        }
+        assert!(wait_owners>=2 && signal_owners>=2,"asynchronous queued work owns no fence reference");
+    }
+}
