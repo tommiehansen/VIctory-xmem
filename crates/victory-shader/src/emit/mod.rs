@@ -3011,6 +3011,52 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(windows)]
+    fn dr16_mesh_allocation_paired_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP required");
+        let ps = constant_color();
+        let out = std::env::var_os("VICTORY_MESH_SSA_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("allocation-pixel.dxil"), &ps).unwrap();
+        }
+        let cases: [(&str, &[u32], (u16, u16)); 2] = [
+            ("conditional", &[0xBE80_0380, 0xBF06_8000, 0xBF84_0003, 0xBEFC_03FF, 0x1003,
+                0xBF82_0002, 0xBEFC_03FF, 0x1003, 0xBF90_0009], (3, 1)),
+            ("dynamic", &[0x8700_8700, 0x887C_FF00, 0x1008, 0xBF90_0009], (15, 32)),
+        ];
+        for (name, prefix, expected) in cases {
+            let mut results = Vec::new();
+            for enable in [false, true] {
+                let ms = super::lower::with_mesh_optimizations(enable, false, || {
+                    triangle_mesh_with_prefix(TRIANGLE, 4.0, prefix).unwrap()
+                });
+                let c = Container::parse(&ms.dxil).unwrap();
+                let psv = c.part(FourCC::PSV0).unwrap().data;
+                let read = |offset| u16::from_le_bytes([psv[offset], psv[offset + 1]]);
+                assert_eq!((read(16), read(18)), if enable { expected } else { (32, 32) });
+                if let Some(dir) = &out {
+                    std::fs::write(dir.join(format!("allocation-{name}-{}.dxil", u32::from(enable))), &ms.dxil).unwrap();
+                }
+                let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps).unwrap();
+                let texels = host.draw(&root, &pso, &Draw {
+                    roots: vec![(0, Root::Constants(vec![0]))],
+                    textures: &[], samplers: &[], vertices: &[], stride: 0,
+                    size: (16, 16), mesh_groups: 1,
+                }).unwrap();
+                assert!(texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]));
+                results.push(texels);
+            }
+            assert_eq!(results[0], results[1]);
+            println!("DR16_MESH_SSA_EXACT {name} counts=32,32->{},{} pixels=256", expected.0, expected.1);
+        }
+    }
+
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
     /// barycentrics, `SPI_PS_INPUT_ADDR` bit 0) runs at sample frequency:
     /// DXC's PSV0 says so in PSInfo.SampleFrequency (runtime info byte 1)
