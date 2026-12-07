@@ -3322,9 +3322,10 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
+    // The ahead iterator already borrows the retained command lists.
+    // Read each in order without collecting a second host-list vector.
     let mut written: Vec<(usize, usize)> = Vec::new();
-    for list in &ahead {
+    for list in ahead {
         let deferred = list.deferred();
         written.extend(
             deferred
@@ -3338,9 +3339,16 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
             }),
         );
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    // The temporary write ranges are owned here: merge in place instead
+    // of allocating a second interval vector. Match join_ranges exactly.
+    written.retain(|r| r.0 < r.1);
+    written.sort_unstable();
+    written.dedup_by(|next, last| {
+        if next.0 > last.1 { return false; }
+        last.1 = last.1.max(next.1);
+        true
+    });
+    blocked_by(&written, next, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -4351,7 +4359,21 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        let sent = {
+        let sent = if let [only] = order.as_slice() {
+            self.submit(&[lists[*only].host()], parts, true)
+        } else if order.len() <= 8 {
+            // Borrow from the unchanged owners, in the same submission
+            // order. Larger joined submissions retain the original path.
+            let mut runs = [std::mem::MaybeUninit::<&HostList>::uninit(); 8];
+            for (slot, &i) in runs.iter_mut().zip(&order) {
+                slot.write(lists[i].host());
+            }
+            // SAFETY: exactly order.len() contiguous entries were initialized.
+            let runs = unsafe {
+                std::slice::from_raw_parts(runs.as_ptr().cast::<&HostList>(), order.len())
+            };
+            self.submit(runs, parts, true)
+        } else {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
         };
