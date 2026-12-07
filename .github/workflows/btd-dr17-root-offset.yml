@@ -10,6 +10,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-gpu --all-targets
       - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
-      - run: cargo test --locked -p victory-gpu --release --lib dr17_root_offset_actual_binding -- --nocapture --test-threads=1
+      - name: Actual binding and strict paired time gate
+        shell: bash
         env:
           VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr17_root_offset_actual_binding -- --nocapture --test-threads=1 2>&1 | tee root-offset.log
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          groups=defaultdict(list)
+          for line in open("root-offset.log",encoding="utf-8"):
+              m=re.search(r'DR17_ROOT placed=(\S+) case=(\S+) block=\d+ candidate=(true|false) ns=(\d+)',line)
+              if m: groups[(m[1],m[2])].append((m[3]=="true",int(m[4])))
+          assert len(groups)==6
+          failures=[]
+          for kind, samples in groups.items():
+              assert len(samples)==32
+              deltas=[]
+              for i in range(0,32,2):
+                  a,b=samples[i:i+2]
+                  assert a[0]!=b[0]
+                  base,candidate=(b[1],a[1]) if a[0] else (a[1],b[1])
+                  deltas.append(100*(candidate-base)/base)
+              med=statistics.median(deltas)
+              print(f"DR17_ROOT_GATE {kind} paired_median_pct={med:+.4f}")
+              if med>0: failures.append(kind)
+          assert not failures,failures
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: root-offset
+          path: root-offset.log
