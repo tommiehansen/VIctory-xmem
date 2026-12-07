@@ -6763,7 +6763,7 @@ void main() { dst.Store(dst_bias, src.Load(src_bias) ^ 0x12345678); }
                 // WARP rejects unbiassed sub-16-byte SRVs at creation, not
                 // merely at dispatch. The test-only COM boundary oracle checks
                 // the exact descriptor fields and substitutes a valid placeholder.
-                device.GetDeviceRemovedReason().expect("WARP device alive after binding");
+                unsafe { device.GetDeviceRemovedReason().expect("WARP device alive after binding"); }
                 let warp_unaligned=!biased && offset%16!=0;
                 if null_srv || missing_dst || warp_unaligned {
                     unsafe { list.list.Close().unwrap(); }
