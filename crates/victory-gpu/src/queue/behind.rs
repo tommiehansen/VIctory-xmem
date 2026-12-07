@@ -712,14 +712,19 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> =
-                    order.iter().map(|&i| more[i].host()).collect();
-                if count >= most
-                    || lists.1.len() + runs.len() > most_lists
-                    || !crate::host::joinable(hosts(), &runs)
-                {
+                // Refuse the same limits before allocating the host slice.
+                if count>=most || lists.1.len()+order.len()>most_lists {
                     return Err(next);
                 }
+                let compatible=if let [only]=order.as_slice() {
+                    // A singleton recording has exactly one borrowed
+                    // host list; retain the identical joinability check.
+                    crate::host::joinable(hosts(),&[more[*only].host()])
+                } else {
+                    let runs:Vec<_>=order.iter().map(|&i|more[i].host()).collect();
+                    crate::host::joinable(hosts(),&runs)
+                };
+                if !compatible {return Err(next);}
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
         }
