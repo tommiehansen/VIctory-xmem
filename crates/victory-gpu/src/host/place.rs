@@ -447,6 +447,40 @@ fn dr32_native_fill_recording_exact() {
 
 #[cfg(test)]
 #[test]
+fn dr33_native_fill_lease_exact() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let len=65536u64;
+    let (dst,b)=host.shared_buffer(2*len+256).unwrap();
+    let words=(len/4) as usize;
+    unsafe {std::slice::from_raw_parts_mut(b.cast::<u32>(),2*words+64).fill(0x5a5a5a5a);}
+    let list=host.new_list().unwrap();
+    let first=native_fill_descriptors(host,&dst,64,len).unwrap();
+    let slot_a=first.slot.index;
+    record_native_fill(host,&list,&dst,first,0x11223344);
+    let second=native_fill_descriptors(host,&dst,len+128,len).unwrap();
+    let slot_b=second.slot.index;
+    assert_ne!(slot_a,slot_b);
+    record_native_fill(host,&list,&dst,second,0x7fc00001);
+    assert_eq!(list.deferred().native_fill_slots.len(),2);
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        let out=std::slice::from_raw_parts(b.cast::<u32>(),2*words+64);
+        assert!(out[..16].iter().all(|&v|v==0x5a5a5a5a));
+        assert!(out[16..16+words].iter().all(|&v|v==0x11223344));
+        assert!(out[16+words..32+words].iter().all(|&v|v==0x5a5a5a5a));
+        assert!(out[32+words..32+2*words].iter().all(|&v|v==0x7fc00001));
+        assert!(out[32+2*words..].iter().all(|&v|v==0x5a5a5a5a));
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    list.reset();
+    assert!(list.deferred().native_fill_slots.is_empty());
+    println!("DR33_FILL_LEASE_EXACT two_slots distinct staging reuse retirement");
+}
+
+#[cfg(test)]
+#[test]
 fn dr32_native_fill_recording_timing() {
     use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
     use windows::core::s;
