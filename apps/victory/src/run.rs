@@ -438,6 +438,56 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
+    // The full transaction owns all root/lifecycle/graphics/Pager sites.
+    // Keep the existing default path until exact production qualification.
+    #[cfg(windows)]
+    let semantic_native=execute && std::env::var("VICTORY_SEMANTIC_NATIVE").as_deref()==Ok("1");
+    #[cfg(windows)]
+    if semantic_native {
+        // SAFETY: mapped image is validated and no title thread has run.
+        if let Err(why)=unsafe{
+            victory_hle::pager_front::install_native(hash.as_str(),image.base(),image.info().size_of_image as usize)
+        }{
+            // The prepare cells are one-shot. Do not retry a partial native
+            // activation or mix independent installers in the same process.
+            anyhow::bail!("semantic memory: full native activation refused ({why})");
+        }
+        tracing::info!("semantic memory: explicit full native hook transaction installed");
+    }
+    #[cfg(windows)]
+    if execute && !semantic_native && victory_loader::root_sizes::wanted() {
+        // SAFETY: the mapped title has not executed yet.
+        let result = unsafe {
+            victory_loader::root_sizes::install(
+                hash.as_str(), image.base(), image.info().size_of_image as usize,
+                victory_hle::rootsize::learned,
+            )
+        };
+        if result.is_ok() {
+            victory_hle::rootsize::hooked();
+        } else if let Err(why) = result {
+            tracing::warn!(%why, "semantic memory: root-size hooks inactive");
+        }
+    }
+    #[cfg(windows)]
+    if execute && !semantic_native && victory_loader::root_sizes::wanted() {
+        use victory_hle::semantic_observer as events;
+        let lifecycle=victory_loader::semantic_events::Sinks {
+            create:events::create,locked:events::locked,unlocking:events::unlocking,
+            parts_released:events::parts_released,buffer_releasing:events::buffer_releasing,
+            ring_filling:events::ring,taken_rings_making:events::ring,object_rings_making:events::ring,
+        };
+        let sinks=victory_loader::heap_events::Sinks {
+            on:events::graphics_on,written:events::graphics_written,cards_own:events::graphics_cards_own,
+            regions:events::graphics_regions,transient_pool:events::graphics_transient_pool,flipped:events::graphics_flipped,
+        };
+        // Full event chain in one rollback transaction. No Pieces/Pager
+        // synthetic-address rewrites until all their consumers are wired.
+        match unsafe{victory_loader::heap_events::install_with_lifecycle(hash.as_str(),image.base(),image.info().size_of_image as usize,lifecycle,sinks)}{
+            Ok(())=>{events::hooked();events::graphics_production_hooked();}
+            Err(why)=>tracing::warn!(%why,"semantic memory: heap/lifecycle group inactive"),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

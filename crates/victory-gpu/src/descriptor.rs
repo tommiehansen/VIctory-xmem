@@ -380,6 +380,17 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
         .then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// Every already-created view heap, including the canonical one. This
+/// does not make a heap or keep a raw pointer after the registration lock.
+#[cfg(windows)]
+pub(crate) fn live_host_view_heaps(mut each:impl FnMut(&host::HostHeap)){
+    let heaps=SHADER_HEAPS.read().unwrap_or_else(|e|e.into_inner());
+    for &(_,_,at) in heaps.iter(){
+        let heap=unsafe{&*(at as *const Heap)};
+        if heap.desc.kind==VIEWS_KIND && let Some(Some(host))=heap.host.get(){each(host);}
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
@@ -563,11 +574,11 @@ impl View {
     /// of resources or of memory) or memory the title placed a texture in:
     /// such views get host slots only for draws.
     #[cfg(windows)]
-    fn is_buffer(&self) -> bool {
+    pub(crate) fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
-                crate::resource::buffer_bytes(*r as This).is_some()
+                crate::resource::is_buffer_resource(*r as This)
             }
             View::Sampler(_) | View::ConsoleSampler(_) => false,
         }
