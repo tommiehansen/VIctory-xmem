@@ -368,40 +368,51 @@ impl HostList {
     }
 }
 
-fn native_fill_descriptors(host: &Host, dst: &ID3D12Resource, at: u64, len: u64)
-    -> Option<(ID3D12DescriptorHeap,ID3D12DescriptorHeap)> {
+pub(super) struct FillSlot {
+    heap: &'static crate::descriptor::host::HostHeap,
+    index: u32,
+}
+impl Drop for FillSlot {
+    fn drop(&mut self) {
+        self.heap.make_null(self.index);
+        self.heap.release(self.index,1);
+    }
+}
+
+struct FillPrepared {
+    slot: FillSlot,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    at: u64,
+    len: u64,
+}
+
+fn native_fill_descriptors(_host: &Host, dst: &ID3D12Resource, at: u64, len: u64)
+    -> Option<FillPrepared> {
     let desc=unsafe{dst.GetDesc()};
     if len==0 || (at|len)&3!=0 || desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER
         || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         || at.checked_add(len)? > desc.Width { return None; }
-    let elements=u32::try_from(len/4).ok()?;
-    let make=|flags| unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: flags, NodeMask: 0,
-    }).ok() };
-    let cpu=make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
-    let gpu=make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
-    let view=D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
-        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Buffer: D3D12_BUFFER_UAV { FirstElement: at/4, NumElements: elements, ..Default::default() },
-        },
-    };
-    unsafe {
-        host.device.CreateUnorderedAccessView(dst,None::<&ID3D12Resource>,Some(&view),cpu.GetCPUDescriptorHandleForHeapStart());
-        host.device.CreateUnorderedAccessView(dst,None::<&ID3D12Resource>,Some(&view),gpu.GetCPUDescriptorHandleForHeapStart());
-    }
-    Some((cpu,gpu))
+    u32::try_from(len/4).ok()?;
+    let heap=crate::records::canon().host;
+    let cpu=heap.fill_staging()?;
+    let index=heap.dynamic(1)?;
+    Some(FillPrepared {slot:FillSlot {heap,index},cpu,at,len})
 }
 
 fn record_native_fill(host: &Host, list: &HostList, dst: &ID3D12Resource,
-    (cpu,gpu): (ID3D12DescriptorHeap,ID3D12DescriptorHeap), value: u32) {
-    list.keep(dst);list.keep(&cpu);list.keep(&gpu);
+    prepared: FillPrepared, value: u32) {
+    let FillPrepared {slot,cpu,at,len}=prepared;
+    let heap=slot.heap;
+    let index=slot.index;
+    list.keep(dst);
+    // Retain the slot before recording. CPU staging is written immediately
+    // before Clear, so intervening refreshes cannot alter the descriptor.
+    list.deferred().native_fill_slots.push(slot);
     unsafe {
         wait_for_all(host,&list.list);
-        list.list.SetDescriptorHeaps(&[Some(gpu.clone())]);
-        list.list.ClearUnorderedAccessViewUint(gpu.GetGPUDescriptorHandleForHeapStart(),
-            cpu.GetCPUDescriptorHandleForHeapStart(),dst,&[value;4],&[]);
+        list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+        heap.fill_slot(index,dst,at,len,cpu);
+        list.list.ClearUnorderedAccessViewUint(heap.gpu_handle(index),cpu,dst,&[value;4],&[]);
         wait_for_all(host,&list.list);
     }
 }
