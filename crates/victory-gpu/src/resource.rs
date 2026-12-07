@@ -1212,7 +1212,9 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 #[cfg(windows)]
-type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+pub(crate) type DepthOwners = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+#[cfg(windows)]
+type Made = DepthOwners;
 
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
@@ -3115,12 +3117,19 @@ pub(crate) fn host_resource<'a>(
 /// The same borrowed resource and use stamp as host_resource, but no
 /// temporary owner pair needs to be cloned just to form a DSV.
 #[cfg(windows)]
-pub(crate) fn depth_binding<'a>(this:This)->Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+pub(crate) fn depth_binding<'a>(this:This)->Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource,Option<DepthOwners>)> {
     if this.is_null() {return None;}
-    hosted_for(this,true,None,|(host,_)| {
-        // Same contract as host_resource: the caller uses the live
-        // title resource's copy at once, with its use stamped under lock.
-        unsafe {&*std::ptr::from_ref(&host.texture)}
+    let r=resource(this);
+    // Only committed, non-evictable depth copies can be retained as
+    // the binding owner. Placed/partial/pooled resources keep relookup.
+    let stable=matches!(&r.backing,Backing::Committed(_)) && r.desc.flags&2!=0
+        && !r.host.placed.load(std::sync::atomic::Ordering::Relaxed);
+    hosted_for(this,true,None,|made| {
+        let host=&made.0;
+        let owners=(stable && !host.filled && host.base==0 && host.piece.is_none())
+            .then(||made.clone());
+        // Same immediate borrowed DSV contract for non-admitted resources.
+        (unsafe {&*std::ptr::from_ref(&host.texture)},owners)
     })
 }
 
@@ -6300,4 +6309,21 @@ pub(crate) fn dr26_test_placed_depth_pair()->([This;2],windows::Win32::Graphics:
     });
     crate::object::slot::<extern "system" fn(This)->u32>(title_heap,0x10)(title_heap);
     (pair,heap)
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn dr46_depth_legal_state_exact_bound_owner() {
+    use windows::core::Interface;
+    for flags in [2,6] {
+        let resource=dr24_test_depth(40,flags);
+        let (texture,owners)=depth_binding(resource).expect("committed DSV");
+        let (depth,twin)=owners.expect("stable depth owner");
+        assert_eq!(texture.as_raw(),depth.texture.as_raw());
+        assert_eq!(twin.is_some(),flags==6);
+        assert!(std::sync::Arc::ptr_eq(&depth,&host_copy(resource).unwrap()));
+        let release=crate::object::slot::<extern "system" fn(This)->u32>(resource,0x10);
+        assert_eq!(release(resource),0);
+        assert_eq!(texture.as_raw(),depth.texture.as_raw());
+    }
 }

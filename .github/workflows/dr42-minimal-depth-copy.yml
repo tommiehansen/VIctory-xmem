@@ -1,7 +1,7 @@
-name: DR XLVII depth borrowed binding
+name: DR XLVIII depth bound owner
 on:
   push:
-    branches: ['btd/dr47-depth-borrowed-binding-20261207']
+    branches: ['btd/dr48-depth-bound-owner-20261207']
 jobs:
   full:
     runs-on: windows-latest
