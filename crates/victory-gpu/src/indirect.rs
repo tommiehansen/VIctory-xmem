@@ -685,6 +685,7 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
     true
 }
 
+#[cfg(test)]
 fn batch_deferred_prefix_source() -> String {
     format!("#define DEFER_PREFIX 1\n{}", batch::SOURCE)
 }
@@ -707,9 +708,7 @@ fn batch_clamp() -> Option<&'static Clamp> {
     CLAMP
         .get_or_init(|| {
             let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| {
-                let source = if std::env::var_os("VICTORY_CLAMP_DEFER_PREFIX").is_some_and(|v| v=="1") {
-                    batch_deferred_prefix_source()
-                } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="long") {
+                let source = if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="long") {
                     batch_vector_long_source()
                 } else if std::env::var_os("VICTORY_CLAMP_VECTOR_ARGS").is_some_and(|v| v=="1") {
                     batch_vector_source()
@@ -729,6 +728,15 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+fn batch_fixed_skip_empty_source()->String{
+    format!("#define SKIP_EMPTY_GROUPS 1\n{}",batch::SOURCE)
+}
+
+fn batch_fixed_skip_empty()->Option<&'static Clamp>{
+    static FIXED:std::sync::OnceLock<Option<Clamp>>=std::sync::OnceLock::new();
+    FIXED.get_or_init(||host().and_then(|h|make_from(&h.device,&batch_fixed_skip_empty_source()).ok())).as_ref()
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
 /// buffer) and of the `recent` ones after it. The table to add them to,
@@ -745,6 +753,11 @@ pub(crate) fn open_batch(
     let (upload, offset, at) = list.scratch_at(batch::TABLE)?;
     let jobs = unsafe { upload.GetGPUVirtualAddress() } + offset;
     let signature = crate::draw::host_signature(2, 12);
+    // Only the fixed dispatch variant has provably empty trailing groups.
+    // Keep the sized shader unchanged and retain the original fixed fallback.
+    let c=if signature.is_none() && std::env::var_os("VICTORY_CLAMP_SKIP_EMPTY").is_some_and(|v|v=="1"){
+        batch_fixed_skip_empty().unwrap_or(c)
+    }else{c};
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
@@ -3953,6 +3966,12 @@ float4 ps(V v) : SV_Target { return float4((v.id+1)/255.0,0,0,1); }
             }
         }
         println!("DR40_PREFIX_BUDGET_EXACT words={exact}");
+    }
+
+    #[test]
+    #[ignore = "fixed dispatch: eliminate all empty trailing groups before barriers"]
+    fn dr41_fixed_skip_empty_clamp(){
+        dr39_clamp_pair(&batch_fixed_skip_empty_source(),false);
     }
 
     fn dr39_clamp_pair(candidate: &str,sized:bool) {
