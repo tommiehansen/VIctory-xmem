@@ -399,6 +399,24 @@ fn view_runs(v: &Views, start: usize, end: usize) -> impl Iterator<Item = (usize
     )
 }
 
+// A narrowly proven pair of ranges in a single tracked physical section.
+ // Unknown, split, or overlapping physical mappings never admit replication.
+pub(crate) fn replication_disjoint(src: u64, src_len: u64, dst: u64, dst_len: u64) -> bool {
+    let (Ok(src), Ok(dst), Ok(src_len), Ok(dst_len)) = (usize::try_from(src), usize::try_from(dst),
+        usize::try_from(src_len), usize::try_from(dst_len)) else { return false; };
+    let (Some(src_end), Some(dst_end)) = (src.checked_add(src_len), dst.checked_add(dst_len)) else { return false; };
+    if src_len == 0 || dst_len == 0 || (src < dst_end && dst < src_end) { return false; }
+    let v = views();
+    let mut a = view_runs(&v, src, src_end);
+    let mut b = view_runs(&v, dst, dst_end);
+    let (Some((sa,lo_a,hi_a)),Some((sb,lo_b,hi_b))) = (a.next(),b.next()) else { return false; };
+    a.next().is_none() && b.next().is_none() && sa == sb
+        && v.generation.contains_key(&sa)
+        && hi_a.checked_sub(lo_a) == Some(src_len as u64)
+        && hi_b.checked_sub(lo_b) == Some(dst_len as u64)
+        && (hi_a <= lo_b || hi_b <= lo_a)
+}
+
 pub(crate) struct WriteMapping(Vec<(usize, usize, usize, u64, u64)>);
 
 impl WriteMapping {
