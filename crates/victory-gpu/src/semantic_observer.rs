@@ -809,6 +809,13 @@ pub(crate) fn test_reserve_graphics(at:usize,len:usize)->Option<crate::host::sen
     owed
 }
 
+// Original lock-held capture for same-revision contention A/B only.
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) fn test_graphics_written_serial(at:usize,len:usize){
+    let span=Span::new(at,len).expect("exact test span");
+    with_registry(|r|{assert!(r.graphics.announced(span,read_exact));});
+}
+
 pub fn graphics_written(at:usize,len:usize,_event:u8) {
     if !graphics_on() { return; }
     if let Some(span)=Span::new(at,len) {
