@@ -24,6 +24,9 @@ jobs:
           glslangValidator -V kernel.comp -o kernel.spv
           spirv-val kernel.spv
           spirv-dis kernel.spv > kernel.spvasm
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror fanout_plan_test.cpp -o fanout_plan_test
+          ./fanout_plan_test | tee fanout.log
+          grep '^DR43_FANOUT_PLAN_EXACT cases=262143 old_regions=25450025 new_regions=19425468' fanout.log
           g++ -std=c++17 -O2 oracle.cpp -lvulkan -o oracle
       - name: Actual software Vulkan execution (not physical AMD)
         shell: bash
@@ -46,5 +49,6 @@ jobs:
         with:
           name: dr32-semantic-ownership-${{ matrix.block }}
           path: |
+            validation/dr29-native-semantic/fanout.log
             validation/dr29-native-semantic/oracle.log
             validation/dr29-native-semantic/kernel.spvasm
