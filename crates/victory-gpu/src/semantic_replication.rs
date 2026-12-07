@@ -175,7 +175,15 @@ thread_local! {
     pub(crate) static STATE_TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_PLACED: std::cell::Cell<Option<(u64,u64,u64)>> = const { std::cell::Cell::new(None) };
     pub(crate) static STATE_TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static STATE_TEST_REFUSAL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("not attempted") };
     pub(crate) static STATE_TEST_CANON: std::cell::Cell<Option<[(u64,u64,u64);2]>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(crate) fn refuse(_reason:&'static str)->bool {
+    #[cfg(test)]
+    STATE_TEST_REFUSAL.set(_reason);
+    false
 }
 
 pub(crate) fn enabled() -> bool {
@@ -239,9 +247,8 @@ pub(crate) fn root_covered(address:u64)->bool {
     crate::um::covers(address,4)
 }
 
-pub(crate) fn canonical_view(address:u64,len:u64,written:bool,shadow:&crate::shadow::Shadow)->bool {
+pub(crate) fn canonical_view(address:u64,len:u64,shadow:&crate::shadow::Shadow)->bool {
     use victory_shader::emit::{records,RECORDS_SPACE,RECORDS_CHUNKS};
-    use windows::core::Interface;
     let first=records();
     if first==0 || len==0 || !shadow.in_place() || shadow.offset_in(address).is_none(){return false;}
     let Some(delta)=address.checked_sub(u64::from(RECORDS_SPACE)) else{return false;};
@@ -254,9 +261,9 @@ pub(crate) fn canonical_view(address:u64,len:u64,written:bool,shadow:&crate::sha
     #[cfg(not(test))]
     let gpu=crate::um::gpu_at(address,len);
     if gpu!=Some(shadow.gpu(address)){return false;}
-    let slot=first+chunk as u32+if written{RECORDS_CHUNKS}else{0};
-    crate::records::canon().host.kept_in(slot).is_some_and(|resource|
-        resource.as_raw()==shadow.buffer.as_raw())
+    // Canon::show publishes both reserved SRV/UAV views for the same
+    // immutable UM mirror. These slots have no HostHeap::kept entry.
+    crate::records::canon().matches_mirror(chunk as usize,&shadow.buffer,offset+len)
 }
 
 const WORDS: [u32; 14] = [
