@@ -13,3 +13,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [DR XXIII before Barrier Lifetime delivery](2026-12-07/PHASES-8-10-fed9e436.md) — byte-identical blob `fed9e436d9fb5da627dc4dffed826c4edd7a8c25`, pin `1e097516ffbfdc23807b7679618bd78589c17c98`; prior handoffs and exact negative timing evidence.
 
 - [DR XXIV before Lane Direct Head delivery](2026-12-07/PHASES-8-10-cecbee83.md) — byte-identical blob `cecbee83ffbeb8f6a52e98ffbf33e71c6cabd4ad`, pin `ceddfede633e9ffdb1c5452c882dd4d86154e587`; full prior handoffs and exact negative timing evidence.
+
+- [DR XXV prior register](2026-12-07/PHASES-8-10-94847f91.md) — byte-identical blob `94847f91b1ee1e11e2f698d43d3f65100ec5813b`, pin `4faf7d35a33bc7005df642c1040b417cdc0e909e`; full prior handoffs and exact negative timing evidence.
