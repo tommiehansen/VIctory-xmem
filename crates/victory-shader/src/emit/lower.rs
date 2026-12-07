@@ -19755,6 +19755,86 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
+
+    fn dr19_ballot_fixture(case: u32, enabled: bool, wave64: bool) -> Lowered {
+        let old=super::TEST_WAVE32_BALLOT.replace(enabled);
+        super::set_thread_max_wave(Some(64));
+        let mut words=vec![0xBE850380,0xF4080202,0xFA000000,0xBF8CC07F,
+            0x7E020280]; // initialize v1 for permlane's inactive-source fallback
+        if case==0 {
+            // v_permlanex16_b32 v1,v0,s0,s1 (FI=0).
+            words.extend([0xD7780001,0x00040100]);
+        } else {
+            // Restrict EXEC to v0 < s0, read the first enabled lane, restore.
+            words.extend([0x7D880000,0xBE943C6A,0x7E180500,
+                0xBEFE0314,0x7E02020C]);
+        }
+        words.extend([0x34060082,0xE0701000,0x80020103,S_ENDPGM]);
+        let constants=RootParam{sgprs:4,..root(RootType::Constants,0,0)};
+        let output=UsedResource {
+            kind:ResourceType::Uav,root:RootType::Table,table_offset_dwords:0,
+            lower_bound:0,stride:1,dwords:4,user_data:4,slot:1,
+        };
+        let result=lower_group_with_lds(&words,vec![constants,root(RootType::Table,4,1)],
+            vec![output],wave64,[if wave64 {64}else{32},1,1],0);
+        super::set_thread_max_wave(None);
+        super::TEST_WAVE32_BALLOT.set(old);
+        result.unwrap()
+    }
+
+    #[test]
+    fn dr19_wave32_ballot_reference() {
+        let mut x=0x9e3779b9u32;
+        let mut masks=vec![0,u32::MAX,0x55555555,0xaaaaaaaa];
+        for lane in 0..32 {masks.push(1u32<<lane);}
+        for _ in 0..4096 {x^=x<<13;x^=x>>17;x^=x<<5;masks.push(x);}
+        for lo in masks {
+            let full=u64::from(lo);
+            assert_eq!(full!=0,lo!=0);
+            let first=if full==0 {31}else{full.trailing_zeros()};
+            let low_first=if lo==0 {31}else{lo.trailing_zeros()};
+            assert_eq!(first,low_first);
+            for src in 0..32 {
+                assert_eq!((full>>src)&1,u64::from((lo>>(src&31))&1));
+            }
+        }
+        for case in 0..2 {
+            let b=dr19_ballot_fixture(case,false,false);
+            let c=dr19_ballot_fixture(case,true,false);
+            assert_eq!(b.wave_size,Some(32));
+            assert_eq!(c.wave_size,Some(32));
+            assert_ne!(b.dxil,c.dxil,"must exercise ballot elimination case {case}");
+            if case==0 {
+                let b=dr19_ballot_fixture(case,false,true);
+                let c=dr19_ballot_fixture(case,true,true);
+                assert_eq!(b.wave_size,Some(64));
+                assert_eq!(b.dxil,c.dxil,"wave64 fallback must be unchanged");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "compile-only fixed physical WaveSize32; requires AMD hardware for exact dispatch"]
+    fn dr19_wave32_ballot_export() {
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        for case in 0..2 {
+            for mode in 0..2 {
+                let mut lowered=dr19_ballot_fixture(case,mode==1,false);
+                assert_eq!(lowered.wave_size,Some(32));
+                validator.validate(&mut lowered.dxil).unwrap();
+                let words=lowered.user_data.iter().map(|u|u.index+1).max().unwrap_or(0);
+                let stem=format!("wave32-ballot-{case}-{mode}");
+                std::fs::write(dir.join(format!("{stem}.dxil")),lowered.dxil).unwrap();
+                std::fs::write(dir.join(format!("{stem}.words")),words.to_string()).unwrap();
+                println!("DR19_WAVE32_EXPORT case={case} mode={mode}");
+            }
+        }
+    }
+
     fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
@@ -19780,6 +19860,13 @@ mod tests {
         wave64: bool,
         threads: [u32; 3],
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_group_with_lds(words, layout, used, wave64, threads, 512)
+    }
+
+    fn lower_group_with_lds(
+        words: &[u32], layout: Vec<RootParam>, used: Vec<UsedResource>,
+        wave64: bool, threads: [u32;3], lds_bytes: u32,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19790,7 +19877,7 @@ mod tests {
             used,
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
-                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                rsrc2: ((lds_bytes / 512) << 15) | sgprs.max(2) << 1,
                 threads,
             }),
             code,
