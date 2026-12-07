@@ -2259,11 +2259,11 @@ impl State {
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
-                        if victory_shader::emit::native_range_bounds(kind).is_some() {
+                        if let Some(bounds) = victory_shader::emit::native_range_bounds(kind) {
                             let Some(&(_, _, _, len)) = native.iter().find(|&&(slot, word, _, _)| slot == u.slot && word == u.dword) else {
                                 return false;
                             };
-                            let Some(offset) = victory_shader::emit::native_range_offset(kind, len) else {
+                            let Some(offset) = victory_shader::emit::native_range_offset_from_bounds(bounds, len) else {
                                 return false;
                             };
                             values[u.index as usize] = offset;
