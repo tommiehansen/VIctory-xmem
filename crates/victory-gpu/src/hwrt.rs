@@ -8507,11 +8507,11 @@ impl HwRtManager {
             };
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
-        Self::record_wave_postbuild_sizes::<true>(&l, &mut sized, batch_sizes);
+        Self::record_wave_postbuild_sizes::<true, true>(&l, &mut sized, batch_sizes);
     }
 
     #[inline]
-    fn record_wave_postbuild_sizes<const FAST_SINGLE: bool>(
+    fn record_wave_postbuild_sizes<const FAST_SINGLE: bool, const FAST_RUN: bool>(
         l: &ID3D12GraphicsCommandList4,
         sized: &mut [(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
         batch_sizes: bool,
@@ -8541,6 +8541,12 @@ impl HwRtManager {
                     buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
             }
+            return;
+        }
+        // The common short contiguous wave needs neither sorting nor a
+        // heap-backed run, source, page or barrier vector. A failed proof
+        // retains the exact original ordering and fallback.
+        if FAST_RUN && batch_sizes && Self::record_contiguous_wave_sizes(l, sized) {
             return;
         }
         let (can_batch,already_sorted)=if batch_sizes {
@@ -8620,6 +8626,50 @@ impl HwRtManager {
             }
             l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
+    }
+
+    #[inline]
+    fn record_contiguous_wave_sizes(
+        l: &ID3D12GraphicsCommandList4,
+        sized: &[(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
+    ) -> bool {
+        const MAX: usize = 16;
+        if !(2..=MAX).contains(&sized.len()) { return false; }
+        let (buffer, readback, off, at, source) = &sized[0];
+        if off % 8 != 0 || at % 8 != 0 { return false; }
+        let mut sources = [0u64; MAX];
+        sources[0] = *source;
+        for (i, (next_buffer, next_readback, next_off, next_at, next_source)) in sized.iter().enumerate().skip(1) {
+            let delta = i as u64 * 8;
+            if next_buffer.as_raw() != buffer.as_raw()
+                || next_readback.as_raw() != readback.as_raw()
+                || off.checked_add(delta) != Some(*next_off)
+                || at.checked_add(delta) != Some(*next_at) {
+                return false;
+            }
+            sources[i] = *next_source;
+        }
+        // SAFETY: identical resource identities, strictly contiguous
+        // aligned addresses and no intervening build or copy. All resources
+        // are retained by the list exactly as on the original path.
+        unsafe {
+            l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: *at,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                },
+                &sources[..sized.len()],
+            );
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            l.CopyBufferRegion(readback, *off, buffer, *off, sized.len() as u64 * 8);
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        WAVE_SIZE_SAVED.fetch_add((sized.len() - 1) as u64, Ordering::Relaxed);
+        true
     }
 
     fn flush_blas_batch(
@@ -10434,46 +10484,61 @@ mod tests {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
         let (readback, rb) = h.shared_buffer(256).unwrap();
         let at = unsafe { page.GetGPUVirtualAddress() };
-        for n in [1u64, 5] {
-            let run = |fast: bool| {
+        for (n, gap) in [(1u64, false), (2, false), (5, false), (8, false), (16, false), (17, false), (5, true)] {
+            let run = |arm: u32| {
                 unsafe { std::ptr::write_bytes(rb, 0xA5, 256); }
                 let list = h.new_list().unwrap();
                 for b in [&blas, &page, &readback] { list.keep(b); }
                 let l = list4(&list).unwrap();
                 let mut slots: Vec<_> = (0..n).map(|i| {
-                    let off = 16 + i * 8;
+                    let off = 16 + i * if gap { 16 } else { 8 };
                     (page.clone(), readback.clone(), off, at + off, source)
                 }).collect();
                 let start = std::time::Instant::now();
                 for _ in 0..64 {
-                    if fast {
-                        HwRtManager::record_wave_postbuild_sizes::<true>(&l, &mut slots, true);
-                    } else {
-                        HwRtManager::record_wave_postbuild_sizes::<false>(&l, &mut slots, true);
+                    match arm {
+                        0 => HwRtManager::record_wave_postbuild_sizes::<false, false>(&l, &mut slots, true),
+                        1 => HwRtManager::record_wave_postbuild_sizes::<true, false>(&l, &mut slots, true),
+                        _ => HwRtManager::record_wave_postbuild_sizes::<true, true>(&l, &mut slots, true),
                     }
                 }
                 let ns = start.elapsed().as_nanos();
                 list.close(); h.execute(&[&list]); list.reset();
                 assert_eq!(h.log_messages(), None);
                 let bytes = unsafe { std::slice::from_raw_parts(rb, 256) };
-                assert!(bytes[..16].iter().chain(&bytes[16 + n as usize * 8..]).all(|&b| b == 0xA5));
                 let value = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
                 assert!(value > 0 && value <= as_bytes(sizes.ResultDataMaxSizeInBytes));
-                for i in 0..n as usize {
-                    assert_eq!(u64::from_le_bytes(bytes[16+i*8..24+i*8].try_into().unwrap()), value);
+                for (i, chunk) in bytes.chunks_exact(8).enumerate() {
+                    let written = (0..n as usize).any(|j| i == 2 + j * if gap { 2 } else { 1 });
+                    if written {
+                        assert_eq!(u64::from_le_bytes(chunk.try_into().unwrap()), value);
+                    } else {
+                        assert!(chunk.iter().all(|&b| b == 0xA5));
+                    }
                 }
                 (ns, bytes.to_vec())
             };
-            let (_, expected) = run(false);
-            assert_eq!(run(true).1, expected);
+            let (_, expected) = run(0);
+            assert_eq!(run(1).1, expected);
+            assert_eq!(run(2).1, expected);
             for block in 0..32 {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let ns = order.map(|arm| {
-                    let (ns, bytes) = run(arm == 1);
-                    assert_eq!(bytes, expected);
-                    ns
-                });
-                println!("WAVE_POSTBUILD_NATIVE n={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                if !gap && (n == 1 || n == 5) {
+                    let ns = order.map(|arm| {
+                        let (ns, bytes) = run(if arm == 0 { 0 } else { 2 });
+                        assert_eq!(bytes, expected);
+                        ns
+                    });
+                    println!("WAVE_POSTBUILD_NATIVE n={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                }
+                for aa in [true, false] {
+                    let ns = order.map(|arm| {
+                        let (ns, bytes) = run(if aa || arm == 0 { 1 } else { 2 });
+                        assert_eq!(bytes, expected);
+                        ns
+                    });
+                    println!("WAVE_CONTIGUOUS_NATIVE n={n} gap={gap} aa={aa} block={block} order={order:?} ns={ns:?} oracle=exact");
+                }
             }
         }
     }
