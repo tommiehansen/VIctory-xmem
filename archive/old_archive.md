@@ -73,3 +73,5 @@ Archived 2026-12-07 from immutable pre-cleanup commit [659a8d6d](https://github.
 - [HWRT combined qualification and independent singleton results](2026-12-07/HWRT-ISSUE-658-23794cb7.md) — byte-identical blob `23794cb712f4acfb7d5d030dfd07b80ccfad57ed`.
 
 - [HWRT regression closure and paired-block analysis](2026-12-07/HWRT-ISSUE-658-c2da2ff2.md) — byte-identical blob `c2da2ff274e3715f6b55ea29da1072e85743ab0a`.
+
+- [HWRT checkpoint before compact layout delivery](2026-12-07/HWRT-ISSUE-658-b9fbcbcd.md) — original blob `b9fbcbcd6ae50ff7609b2ffe14f2f7f8935a0310`; previous integrated CI and negative evidence retained.
