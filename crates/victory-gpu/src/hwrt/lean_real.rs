@@ -43,12 +43,6 @@ impl Bucket {
                 (usize::from(removed),removed)
             }
             Self::Many(v) => {
-                // a full page contains every stored offset
-                if lo == 0 && u64::from(hi) == PAGE {
-                    let n = v.len();
-                    v.clear();
-                    return (n, true);
-                }
                 let first = v.partition_point(|x| *x < lo);
                 let last = v.partition_point(|x| *x < hi);
                 let n = last - first;
@@ -108,6 +102,65 @@ impl Exceptional {
     }
 
     fn forget(&mut self, lo: u64, hi: u64) -> usize {
+        if self.len == 0 { return 0; }
+        if (lo | hi) & (PAGE - 1) == 0 {
+            return self.forget_full_pages(lo >> PAGE_SHIFT, (hi - 1) >> PAGE_SHIFT);
+        }
+        let first = lo >> PAGE_SHIFT;
+        let last = (hi - 1) >> PAGE_SHIFT;
+        let bounds = |page: u64| {
+            let base = page << PAGE_SHIFT;
+            (lo.saturating_sub(base).min(PAGE) as u16, hi.saturating_sub(base).min(PAGE) as u16)
+        };
+        let mut removed=0;
+        if last-first+1 <= (self.pages.len() as u64/2).max(16) {
+            for page in first..=last {
+                if let Entry::Occupied(mut e) = self.pages.entry(page) {
+                    let (lo,hi)=bounds(page);
+                    let (n,empty)=e.get_mut().forget(lo,hi);
+                    removed+=n;
+                    if empty {e.remove();}
+                }
+            }
+        } else {
+            self.pages.retain(|&page,b| {
+                if page<first || page>last {return true;}
+                let (lo,hi)=bounds(page);
+                let (n,empty)=b.forget(lo,hi);
+                removed+=n;
+                !empty
+            });
+        }
+        self.len-=removed;
+        removed
+    }
+
+    // complete pages contain only removed offsets; count and drop each bucket
+    fn forget_full_pages(&mut self, first: u64, last: u64) -> usize {
+        let count = |b: &Bucket| match b {
+            Bucket::One(_) => 1,
+            Bucket::Many(v) => v.len(),
+        };
+        let mut removed = 0;
+        if last - first + 1 <= (self.pages.len() as u64 / 2).max(16) {
+            for page in first..=last {
+                if let Some(b) = self.pages.remove(&page) {
+                    removed += count(&b);
+                }
+            }
+        } else {
+            self.pages.retain(|&page,b| {
+                if page < first || page > last { return true; }
+                removed += count(b);
+                false
+            });
+        }
+        self.len -= removed;
+        removed
+    }
+
+    #[cfg(test)]
+    fn forget_original(&mut self, lo: u64, hi: u64) -> usize {
         if self.len == 0 { return 0; }
         let first = lo >> PAGE_SHIFT;
         let last = (hi - 1) >> PAGE_SHIFT;
@@ -202,54 +255,50 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn full_page_forget_exact_and_paired() {
+    fn full_page_forget_production_exact_and_paired() {
         use std::{hint::black_box,time::Instant};
-        let original = |bucket: &mut Bucket, lo:u16, hi:u16| -> (usize,bool) {
-            match bucket {
-                Bucket::One(v) => {
-                    let removed = lo <= *v && *v < hi;
-                    (usize::from(removed),removed)
-                }
-                Bucket::Many(v) => {
-                    let first = v.partition_point(|x| *x < lo);
-                    let last = v.partition_point(|x| *x < hi);
-                    let n = last - first;
-                    v.drain(first..last);
-                    let empty = v.is_empty();
-                    if v.len() == 1 { *bucket = Bucket::One(v[0]); }
-                    (n,empty)
+        fn populated(size: u16) -> Exceptional {
+            let mut r=Exceptional::default();
+            for page in 0..64u64 {
+                for i in 1..=size {
+                    let off=u64::from(i)*3;
+                    if off & (STRIDE-1)!=0 { r.insert(page*PAGE+off); }
                 }
             }
+            r
+        }
+        let snapshot=|r:&Exceptional| {
+            let mut keys=Vec::new();
+            for (&page,b) in &r.pages {b.visit(|off|keys.push(page*PAGE+u64::from(off)));}
+            keys.sort_unstable();
+            keys
         };
         for size in [2,16,128,1024] {
-            for (scenario,lo,hi) in [("full",0,4096),("partial",1,16),("miss",4094,4096)] {
-                let input:Vec<u16>=(1..=size).map(|i|i as u16*3).collect();
-                let mut a=Bucket::Many(input.clone());
-                let mut b=Bucket::Many(input.clone());
-                assert_eq!(a.forget(lo,hi),original(&mut b,lo,hi));
-                let (mut va,mut vb)=(Vec::new(),Vec::new());
-                a.visit(|x|va.push(x));b.visit(|x|vb.push(x));assert_eq!(va,vb);
+            for (scenario,lo,hi) in [
+                ("full_small",4*PAGE,5*PAGE),
+                ("full_wide",4*PAGE,60*PAGE),
+                ("partial",4*PAGE+1,4*PAGE+16),
+                ("miss",4*PAGE+4094,5*PAGE),
+                ("mixed",4*PAGE+1,60*PAGE+1),
+            ] {
+                let mut a=populated(size);let mut b=populated(size);
+                assert_eq!(a.forget(lo,hi),b.forget_original(lo,hi));
+                assert_eq!(a.len,b.len);assert_eq!(snapshot(&a),snapshot(&b));
                 for block in 0..8 {
                     for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
-                        let mut buckets:Vec<_>=(0..2048).map(|_|Bucket::Many(input.clone())).collect();
+                        let mut stores:Vec<_>=(0..16).map(|_|populated(size)).collect();
                         let start=Instant::now();
-                        let mut count=0;
-                        for b in &mut buckets {
+                        let mut n=0;
+                        for r in &mut stores {
                             let (lo,hi)=black_box((lo,hi));
-                            let result=if new {b.forget(lo,hi)} else {original(b,lo,hi)};
-                            count+=result.0;
+                            n+=if new {r.forget(lo,hi)} else {r.forget_original(lo,hi)};
                         }
-                        println!("full_page_forget,{scenario}-{size},{block},{new},{}",start.elapsed().as_nanos());
-                        black_box((count,buckets));
+                        println!("full_page_production,{scenario}-{size},{block},{new},{}",start.elapsed().as_nanos());
+                        black_box((n,stores));
                     }
                 }
             }
         }
-        let mut r=LeanReal::default();
-        for page in 0..32 { for off in [1,3,7,9] {r.insert(page*PAGE+off);} }
-        assert_eq!(r.forget(4*PAGE,20*PAGE),64);
-        assert_eq!(r.len(),64);
-        assert!(r.snapshot().iter().all(|&x|x<4*PAGE||x>=20*PAGE));
     }
 
     #[test]
