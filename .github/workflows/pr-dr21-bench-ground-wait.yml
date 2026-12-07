@@ -10,11 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p victory-core --lib bench::
+      - run: 'cargo test --locked -p victory-core --lib bench::'
   loader:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked -p victory-loader --all-targets
-      - run: cargo test --locked -p victory-loader --lib bench_route:: -- --test-threads=1
+      - run: 'cargo test --locked -p victory-loader --lib bench_route:: -- --test-threads=1'
