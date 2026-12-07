@@ -34,7 +34,6 @@ type Shard = Mutex<HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::
 pub(crate) struct Canon {
     heap: &'static Heap,
     pub(crate) host: &'static HostHeap,
-    raw_null: Option<u32>,
     start: u64,
     keys: Box<[AtomicU64]>,
     refs: Box<[AtomicU32]>,
@@ -529,14 +528,7 @@ pub(crate) struct NativeRawPrepared {
 }
 
 impl NativeRawPrepared {
-    // The original record and resource identity are retained in the key.
-    // Zero length is otherwise rejected by the snapshot, so it uniquely
-    // names a null raw descriptor rather than the original view.
-    pub(crate) fn require_minimum(&mut self, minimum: u32) -> bool {
-        if self.len >= minimum { return false; }
-        self.len = 0;
-        true
-    }
+    pub(crate) fn len(&self) -> u32 { self.len }
 }
 
 #[cfg(test)]
@@ -581,14 +573,6 @@ fn native_raw_valid(p: &NativeRawPrepared) -> bool {
         && crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() == Some(&p.view)
 }
 
-/// Same final snapshot check as publication. No lease is needed when the
-/// complete shader access is known to return zero and the slot is permanent.
-pub(crate) fn native_raw_null_index(p: &NativeRawPrepared) -> Option<u32> {
-    if p.len != 0 { return None; }
-    let index = canon().raw_null?;
-    native_raw_valid(p).then_some(index)
-}
-
 #[inline]
 pub(crate) fn native_raw_key_one(p: &NativeRawPrepared) -> Option<NativeRawKey> {
     if !native_raw_valid(p) { return None; }
@@ -615,11 +599,7 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
     #[cfg(feature = "diagnostics")]
     let started = native_profile_start();
     for (i,p) in prepared.iter().enumerate() {
-        if p.len == 0 {
-            heap.null_raw_at(slot+i as u32);
-        } else {
-            heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
-        }
+        heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
     }
     let lease = NativeRawLease { heap, slot, count,
         _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() };
@@ -686,59 +666,28 @@ mod native_record_tests {
         let host = crate::host::host().expect("WARP required");
         let (buffer, _) = host.upload_buffer(32).unwrap();
         let mut slot = [0u64; 4];
-        let handle = slot.as_mut_ptr() as u64;
-        let resource: [u32; 14] = std::array::from_fn(|k| match k {
-            0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
-        });
-        let start = 0x32_2100_0000u64;
-        let mut desc = [0u32; 16];
-        (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, 4, 1);
-        (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
-        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
-        let words = read_native_record(handle).unwrap();
-        let view = crate::descriptor::view_of(words[1], words[2]).unwrap();
-        assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 16)));
-        let mut p = NativeRawPrepared {handle, words, view, buffer, offset: 0, len: 16};
+        let p = dev2_minimum_prepared(&buffer, &mut slot, 16);
         let list = host.new_list().unwrap();
-        assert_eq!(native_raw_null_index(&p), None);
         let real_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
         assert_eq!(native_raw_key_one(&p).as_ref(), real_key.first());
         let real = list.prepare_native_raw(std::slice::from_ref(&p)).unwrap();
         assert_eq!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap(), real);
-        p.require_minimum(16);
-        assert_eq!(native_raw_key(std::slice::from_ref(&p)).unwrap(), real_key);
-        assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), real);
-        p.require_minimum(20);
-        let null_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
-        assert_eq!(native_raw_key_one(&p).as_ref(), null_key.first());
-        assert_ne!(null_key, real_key);
-        let null = list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap();
-        assert_ne!(null, real);
-        assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), null);
-        let permanent = native_raw_null_index(&p);
-        assert_eq!(permanent, canon().raw_null);
-        if let Some(permanent) = permanent {
-            assert_ne!(permanent, real);
-            assert_ne!(permanent, null);
-            // Invalidate only the record, not the original snapshot.
-            unsafe { (handle as *mut u32).write(words[0] ^ 1); }
-            assert_eq!(native_raw_null_index(&p), None);
-            unsafe { (handle as *mut u32).write(words[0]); }
-            assert_eq!(native_raw_null_index(&p), Some(permanent));
-        }
-        // Multiple keys must use the existing complete-table path, and an
-        // invalid record must not hit even when its old key is cached.
-        let mut other_slot = [0u64; 4];
-        let other = dev2_minimum_prepared(&p.buffer, &mut other_slot, 32);
-        let pair = [p.clone(), other];
-        let first = list.prepare_native_raw_minimum(&pair).unwrap();
-        assert_eq!(list.prepare_native_raw(&pair).unwrap(), first);
-        unsafe { (handle as *mut u32).write(words[0] ^ 1); }
+        use victory_shader::emit::{native_minimum_index,NATIVE_MINIMUM_OOB};
+        assert_eq!(native_minimum_index(real,p.len(),16),Some(real));
+        assert_eq!(native_minimum_index(real,p.len(),20),Some(real|NATIVE_MINIMUM_OOB));
+        assert_eq!(native_raw_key(std::slice::from_ref(&p)).unwrap(),real_key);
+        assert_eq!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).unwrap(),real);
+        let mut other_slot=[0u64;4];
+        let other=dev2_minimum_prepared(&buffer,&mut other_slot,32);
+        let pair=[p.clone(),other];
+        let first=list.prepare_native_raw_minimum(&pair).unwrap();
+        assert_eq!(list.prepare_native_raw(&pair).unwrap(),first);
+        unsafe {(p.handle as *mut u32).write(p.words[0]^1);}
         assert!(list.prepare_native_raw_minimum(std::slice::from_ref(&p)).is_none());
         assert!(list.prepare_native_raw_minimum(&pair).is_none());
-        unsafe { (handle as *mut u32).write(words[0]); }
-        assert_eq!(list.prepare_native_raw_minimum(&pair).unwrap(), first);
-        println!("DEV2_A5_NULL_LEASE_EXACT permanent={permanent:?}");
+        unsafe {(p.handle as *mut u32).write(p.words[0]);}
+        assert_eq!(list.prepare_native_raw_minimum(&pair).unwrap(),first);
+        println!("DEV2_A5_NULL_LEASE_EXACT packed=true");
     }
 
     #[test]
@@ -894,7 +843,6 @@ impl Canon {
         Canon {
             heap,
             host,
-            raw_null: host.init_native_raw_null(),
             start: heap.start,
             keys: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             refs: cells(SLOTS),
