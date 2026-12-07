@@ -1747,10 +1747,17 @@ pub(super) static SYNC_ISSUED: std::sync::atomic::AtomicU64 =
 
 // The thin translator can prove that the preceding full host barrier
 // already covers this cache operation. Preserve guest batch invalidation.
-fn sync_recorded(this: This, flags: u32, control: u32, address: u64, size: u64, covered: bool) {
+fn sync_recorded(this: This, flags: u32, control: u32, address: u64, size: u64, covered: bool) -> bool {
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+        // Only thin replay may supply this proof: the same serialized
+        // backing list just completed the full sync, with no intervening
+        // operation. State::synced is idempotent on an unchanged batch.
+        if !covered {
+            with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if covered { return false; }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
@@ -1774,7 +1781,7 @@ fn sync_recorded(this: This, flags: u32, control: u32, address: u64, size: u64, 
                 }
             }
             if covered {
-                return;
+                return false;
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
@@ -1785,9 +1792,11 @@ fn sync_recorded(this: This, flags: u32, control: u32, address: u64, size: u64, 
                 unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.barriers(&[barrier]) };
+            return true;
         }
     }
     let _ = (this, flags, control, address, size, covered);
+    false
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
