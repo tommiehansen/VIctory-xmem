@@ -246,8 +246,12 @@ impl HostList {
         let dst_len = u64::from(count)*4;
         if !rep::placement_available(src,src_len,dst,dst_len){return rep::refuse("placement");}
         if !crate::inplace::replication_disjoint(src,src_len,dst,dst_len){return rep::refuse("physical overlap or unknown mapping");}
-        let Some(from) = crate::shadow::peek(src,src_len).filter(|s| s.in_place()) else { return rep::refuse("source shadow"); };
-        let Some(to) = crate::shadow::peek(dst,dst_len).filter(|s| s.in_place()) else { return rep::refuse("destination shadow"); };
+        let existing=|address,len|{
+            if src_id.is_none(){crate::shadow::peek_replication(address,len)}
+            else{crate::shadow::peek(address,len).filter(|s|s.in_place())}
+        };
+        let Some(from)=existing(src,src_len) else{return rep::refuse("source shadow");};
+        let Some(to)=existing(dst,dst_len) else{return rep::refuse("destination shadow");};
         if src_id.is_some_and(|id|from.id()!=id) || to.id() != dst_id || from.offset_in(src).is_none() || to.offset_in(dst).is_none()
             || from.left(src)<src_len || to.left(dst)<dst_len { return rep::refuse("shadow identity or extent"); }
         // Canonical records bind the UM mirror itself, not a root table.
