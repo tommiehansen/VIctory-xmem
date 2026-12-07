@@ -89,6 +89,7 @@ use crate::object::This;
 
 mod freed;
 mod remap;
+mod quant24_cpu;
 mod meshlet_cache;
 mod meshlet_upload;
 use meshlet_cache::MeshletCache;
@@ -640,31 +641,9 @@ fn decode_title_quant24_vb(
 
     let stage_off = align_stage(stage);
     stage.reserve((vcount as usize) * 12);
-    let mut first_pos = [0.0f32; 3];
-    let mut classes = [0u64; 5];
-    for i in 0..vcount as usize {
-        let at = i * actual_stride as usize;
-        let (w0, w1) = (word_at(&vb, at), word_at(&vb, at + 4));
-        let q0 = w0 >> 8;
-        let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
-        let q2 = w1 >> 16;
-        let a = scale[0].mul_add(q0 as f32, bias[0]);
-        let b = scale[1].mul_add(q1 as f32, bias[1]);
-        let c = scale[2].mul_add(q2 as f32, bias[2]);
-        let title_pos = match swizzle {
-            0 => [c, b, a],
-            1 => [b, c, a],
-            _ => [a, b, c],
-        };
-        classes[position_class(title_pos) as usize] += 1;
-        let pos = given_position(title_pos);
-        if i == 0 {
-            first_pos = pos;
-        }
-        stage.extend_from_slice(&pos[0].to_le_bytes());
-        stage.extend_from_slice(&pos[1].to_le_bytes());
-        stage.extend_from_slice(&pos[2].to_le_bytes());
-    }
+    let (first_pos,classes)=quant24_cpu::auto(
+        &vb,vcount as usize,actual_stride as usize,bias,scale,swizzle,stage
+    );
     for class in [PositionClass::XNan, PositionClass::YzNan, PositionClass::Infinite, PositionClass::Far] {
         SANITY[9 + class as usize].fetch_add(classes[class as usize], Ordering::Relaxed);
     }
@@ -3724,6 +3703,31 @@ fn wave_size_runs<T>(
 // A duplicated output slot must keep its original write order. Never sort
 // such a set, even if a future allocator or aliased view produces it.
 fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
+    // The usual wave is already a contiguous run in a single page.
+    // Strictly increasing offsets and GPU addresses prove all three
+    // uniqueness conditions without allocating any hash table.
+    if let Some(first) = slots.first() {
+        let (page, rb, mut off, mut at) = key(first);
+        if off % 8 != 0 || at % 8 != 0 { return false; }
+        let mut monotonic = true;
+        for slot in &slots[1..] {
+            let (next_page, next_rb, next_off, next_at) = key(slot);
+            if page != next_page || rb != next_rb || next_off % 8 != 0 || next_at % 8 != 0
+                || next_off <= off || next_at <= at {
+                monotonic = false;
+                break;
+            }
+            off = next_off;
+            at = next_at;
+        }
+        if monotonic { return true; }
+    } else { return true; }
+    wave_sizes_unique_scattered(slots, key)
+}
+
+#[cold]
+#[inline(never)]
+fn wave_sizes_unique_scattered<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
     let mut gpu = std::collections::HashSet::with_capacity(slots.len());
     let mut pages = std::collections::HashSet::with_capacity(slots.len());
     let mut readback = std::collections::HashSet::with_capacity(slots.len());
@@ -7134,7 +7138,7 @@ impl HwRtManager {
             if src_base < dst_base.checked_add(*dst_size)? && *dst_base < src_base.checked_add(src_size)? { return None; }
             let task = SanitizeTask::checked(src.checked_sub(src_base)?, dst.checked_sub(*dst_base)?,
                 src_size, *dst_size, count, limit, mode, kind)?;
-            Some((shadow.buffer.clone(), buffer.clone(), src_base, *dst_base, task))
+            Some((shadow.buffer.as_raw(), buffer.as_raw(), src_base, *dst_base, task))
         })();
         let Some((source, dest, src_base, dst_base, task)) = candidate else {
             self.flush_sanitize_graph(list, work);
@@ -7152,24 +7156,25 @@ impl HwRtManager {
             self.flush_sanitize_graph(list, work);
         }
         if let Some(i) = work.sanitize_graphs.iter().position(|g|
-            g.src.as_raw() == source.as_raw() && g.dst.as_raw() == dest.as_raw()
+            g.src.as_raw() == source && g.dst.as_raw() == dest
                 && g.src_base == src_base && g.dst_base == dst_base
                 && g.tasks.first().is_some_and(|t| (t.kind, t.mode) == (task.kind, task.mode)))
         {
             let graph = &mut work.sanitize_graphs[i];
             if graph.tasks.len() < 7 {
+                // Each checked task has at most two groups and the
+                // global overlap check above excludes every prior write.
+                // Seven tasks cannot exceed the dispatch limit.
                 graph.tasks.push(task);
-                // Partial groups may grow into an admissible group; final
-                // minimum count and padding are checked only at recording.
-                if pack_sanitize_graph(&graph.tasks).is_some() { return; }
-                graph.tasks.pop();
+                return;
             }
             self.record_graph(list, work.sanitize_graphs.swap_remove(i));
         }
         if work.sanitize_graphs.len() == 8 {
             self.flush_sanitize_graph(list, work);
         }
-        work.sanitize_graphs.push(SanitizeGraph { src: source, dst: dest, src_base, dst_base, tasks: vec![task] });
+        work.sanitize_graphs.push(SanitizeGraph { src: shadow.expect("validated shadow").buffer.clone(),
+            dst: work.piece.as_ref().expect("validated scratch").0.clone(), src_base, dst_base, tasks: vec![task] });
     }
 
     /// An empty geometry in the place of one of the title's (NaN vertices or
@@ -10560,6 +10565,45 @@ mod tests {
     use victory_shader::emit::RayQueries;
 
     #[test]
+    fn wave_unique_fast_path_matches_hash_oracle() {
+        let mut seed=17u64;
+        for len in 0..96 {
+            for mode in 0..5 {
+                let slots:Vec<_>=(0..len).map(|i|{
+                    seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    match mode {
+                        0=>(1,2,i*8,0x10000+i*8),
+                        1=>(1,2,i*16,0x10000+i*16),
+                        2=>(1,2,(seed%32)*8,0x10000+i*8),
+                        3=>((seed%4) as usize,(seed%8) as usize,i*8,0x10000+(seed%64)*8),
+                        _=>(1,2,i*8,0x10000+i*8+u64::from(i==3)),
+                    }
+                }).collect();
+                assert_eq!(wave_sizes_unique(&slots,|v|*v),wave_sizes_unique_scattered(&slots,|v|*v));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired wave uniqueness benchmark"]
+    fn wave_unique_fast_path_bench() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario,n) in [("single",1),("contiguous8",8),("contiguous64",64),("scattered64",64)] {
+            let slots:Vec<_>=(0..n).map(|i| (if scenario=="scattered64" {i as usize%2} else {1},2,i*8,0x10000+i*8)).collect();
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let start=Instant::now();
+                    for _ in 0..4096 {
+                        let slots=black_box(&slots);
+                        assert!(if new {wave_sizes_unique(slots,|v|*v)} else {wave_sizes_unique_scattered(slots,|v|*v)});
+                    }
+                    println!("wave_unique,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave_size_runs_do_not_overwrite_gaps_or_cross_pages() {
         let slots = [
             (1, 2, 0, 0x1000),
@@ -10745,6 +10789,46 @@ mod tests {
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
         }
+        }
+    }
+
+    #[test]
+    fn checked_nonoverlapping_appends_always_pack() {
+        for len in 1..=7 {
+            let tasks:Vec<_>=(0..len).map(|i| SanitizeTask::checked(
+                i*2048,i*2048,65536,65536,if i%2==0 {65}else{64},20,0,0).unwrap()).collect();
+            for n in 1..=len as usize {
+                assert!(pack_sanitize_graph(&tasks[..n]).is_some());
+                for i in 0..n {
+                    for j in 0..i {
+                        assert!(!sanitize_destinations_overlap(0,tasks[i],0,tasks[j]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired sanitation append benchmark"]
+    fn sanitize_append_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [2,5,7] {
+            let tasks:Vec<_>=(0..n).map(|i|SanitizeTask::checked(i*2048,i*2048,65536,65536,65,20,0,0).unwrap()).collect();
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let mut group=Vec::with_capacity(n as usize);
+                    let start=Instant::now();
+                    for _ in 0..65536 {
+                        group.clear();
+                        for task in black_box(&tasks) {
+                            group.push(*task);
+                            if !new {assert!(black_box(pack_sanitize_graph(black_box(&group))).is_some());}
+                        }
+                        black_box(&group);
+                    }
+                    println!("sanitize_append,{n},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
         }
     }
 
