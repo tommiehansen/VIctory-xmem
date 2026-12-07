@@ -4,6 +4,8 @@ Read [global compact context policy](https://github.com/tommiehansen/VIctory-xme
 
 Lead handoff: read DR XXIII architecture section in global checkpoint; after active gates, select one bounded guarded shader specialization or exact kernel fusion. Keep immutable guard/key, variant cap, fallback/version and exact semantics; no duplicate CBV/SRV work or inferred FPS.
 
+Kyty P0 queued: [multi-draw](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-KYTY-NATIVE-GPU-HANDOFF.md); census after active gates, coordinate draw.rs ownership before implementation.
+
 ## Active architecture
 - Scalar CBV: prior rejected f01327ff CI47817819692, 26c08d08 CI47819583735, bff3fc31 CI47822288397, 63bf4ed3 CI47824686422; masked rows a59ac064 CI47830520862 2160 WARP exact, 12 latency fails (Navi31 W32 cases4/7 773→1006/777→1218, SMEM5→6/4→7). Exact evidence [DR XXIV archive](archive/2026-12-07/DEV2-CHECKPOINT-DR24-a95a78ac.md). New a14bf1e4ea3fac21b4a21a24b3623e2f7b2603c1 on dev2/dr23-cbv-row-batch-20261207: one range guard origin<=0x0fff_ffff-(nrows-1), contiguous unmasked row offsets in linear arm, masked offsets in wrapping arm, join exact per-dword PHIs. 4800 arithmetic checks (1240 wrapping-arm results), preserve 2160 WARP, activation and 48 strict AMD gates. CI47832040511 queued.
 - Cross-row raw CBV direct delta 0d6b8a6e4de599ccf8f6163dbebd5a8c631b0f3f CI47824472542 all SUCCESS, 1386 WARP exact incl OOB, 14/60 ISA improved, 46 equal, throughput unchanged; seven DXIL controls unchanged, no regressions. PR-owned since handoff 0176dc8f; parent 5a598b6b remains untouched.
