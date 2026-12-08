@@ -4,8 +4,8 @@ $env:CARGO_INCREMENTAL = '0'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
-    @{ name='baseline'; source='d1416efbb16102d1ad25e2d7a2b38ae10648a642'; path='crates/victory-gpu/src/host.rs'; blob='4a296f9dd95059fbdef7b064e95eb8aedc67c6c3'; fn='dr15_independent_upstream_exact'; end='let host=host()'; test='host::dr15_independent_upstream_exact' },
-    @{ name='semantic'; source='444b3853b0f63c7867cb42f876cb3466eeb1e4b7'; path='crates/victory-gpu/src/host/semantic_feed.rs'; blob='e7872a760868dc42b4e620a09c87c1d699228748'; fn='dr15_submission_replay_exact'; end='let host=super::host()'; test='host::semantic_feed::dr15_submission_replay_exact' }
+    @{ name='baseline'; source='99b6d0b83fbf9be5a29b0f8a893633fbeed133a9'; path='crates/victory-gpu/src/host.rs'; blob='c9cb41fe95a221b984557be160a987746992407f'; fn='dr15_independent_upstream_exact'; end='let host=host()'; test='host::dr15_independent_upstream_exact' },
+    @{ name='semantic'; source='cff629c394fb151ca5b1a271a659ae77323bcaa9'; path='crates/victory-gpu/src/host/send/native_event.rs'; blob='e850fb42010e4e9de6064c9046e17502e66b3539'; fn='dr15_native_cardplan_replay_exact'; end='let host = host()'; test='host::send::native_event::dr15_native_cardplan_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"
@@ -25,12 +25,19 @@ foreach ($spec in $specs) {
     $old = 'assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));'
     $new = 'assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("0")); assert_eq!(std::env::var("VICTORY_D3D12_ADAPTER").as_deref(),Ok("RX 9060 XT"));'
     $section = $src.Substring($start,$end-$start)
-    if ([regex]::Matches($section,[regex]::Escape($old)).Count -ne 1) { throw 'adapter assertion mismatch' }
-    $src = $src.Substring(0,$start)+$section.Replace($old,$new)+$src.Substring($end)
-    [IO.File]::WriteAllText($full,$src,[Text.UTF8Encoding]::new($false))
-    $changed = @(git -C $root diff --name-only)
-    if ($changed.Count -ne 1 -or $changed[0] -ne $spec.path) { throw 'unexpected source change' }
-    git -C $root diff -- $spec.path | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-adapter-only.patch")
+    if ($spec.name -eq 'baseline') {
+        if ([regex]::Matches($section,[regex]::Escape($old)).Count -ne 1) { throw 'adapter assertion mismatch' }
+        $src = $src.Substring(0,$start)+$section.Replace($old,$new)+$src.Substring($end)
+        [IO.File]::WriteAllText($full,$src,[Text.UTF8Encoding]::new($false))
+        $changed = @(git -C $root diff --name-only)
+        if ($changed.Count -ne 1 -or $changed[0] -ne $spec.path) { throw 'unexpected source change' }
+        git -C $root diff -- $spec.path | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-adapter-only.patch")
+    } else {
+        # The candidate already selects the adapter through the host environment.
+        if (@(git -C $root diff --name-only).Count -ne 0) { throw 'candidate must remain pristine' }
+        'No source changes; explicit adapter selection at runtime.' | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-adapter-only.patch")
+        if ((git -C $root hash-object crates/victory-gpu/src/host.rs).Trim() -ne 'db385f599380ab79aff6e92209b8914b3ccaee13') { throw 'host integration mismatch' }
+    }
     Push-Location $root
     try {
         $PSNativeCommandUseErrorActionPreference = $false
