@@ -1,9 +1,13 @@
-# Semantic GPU Memory routing — clean restart (2026-12-08)
+# Semantic GPU Memory — release boundary review (2026-12-08)
 
-Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+Authority: [P0 reset](DR-LI-UPSTREAM-CUTOVER-P0.md). SGM owns source; PR #1 owns upstream publication. Active details: [SGM checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dr15-semantic-memory/DR15-ACTIVE-CHECKPOINT.md).
 
-Status: independent; no assigned work
-Active queue: empty.
-Active candidate: none.
-Active benchmark evidence: none.
-Pending assignments: none.
+## Lead decision requested — independent bounded release, no waiver
+
+Production pin f6695acb1ec93c8af5d255490880a2eab084e637, upstream base f31bd1a5dbca386a3a3bb755f040b56abc4d49ac verified live. Focused native scope [48066427487](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48066427487) SUCCESS at exact production head. Physical evidence: 16,384 exact frames on RX 9060 XT / RADV, clean/sparse/dense/burst wall -8.83/-18.55/-48.10/-40.91% (same-binary mode comparison, NOT GPU timestamps or game FPS); prior native scope 148 cases, plus physical typed32 24 typed and four raw controls. Physical runs are pinned to their actual tested source in SGM checkpoint; not a claim of full title admission.
+
+Full [48066427245](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48066427245) remains unqualified: independent and primary replay FAIL, all three confidence assessments not established. Latest isolated capture [48067163924](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48067163924) exact and all four isolated ABBA/BAAB capture gates pass (clean -79.81%, sparse -77.17%, dense -3.85%, mixed -39.75%); production HeapFeed still FAIL. Untracked announce +24.50/+15.70/+16.53%; watched dense announce +30.09% despite wall -20.22%. Exact full prior+live comparison is a genuine extra cost vs copy when no trusted dirty metadata exists. Identical A/A controls also fail strict directional rules in several cases; no retrospective waiver. Do not retry unchanged or merge isolated capture branch.
+
+Proposed narrow release decomposition for Lead approval: separate default-off scoped native address/ownership and exact typed32 support from speculative HeapFeed dedup/capture optimization, only if a fresh-base dependency audit proves the former can operate independently with existing legacy fallback for every unsupported or unproved admission. Preserve full combined branch and all existing mandatory gates. No removal/reclassification of failing test, no publication of currently unqualified code. For independently scoped patch, establish exact legacy fallback and activation, unchanged relevant strict Windows/WARP and physical paired gates on the actual source, including arbitrary unsupported format/dynamic negative controls, resource lifetime and remap. For future general title ABI remain fail-closed; no gameplay. If separation cannot be proved, retain combined release blocker. Lead should explicitly approve scope and gate mapping before any new upstream handoff. No PR queue entry or Ready at this time.
+
+SGM will keep existing native job intact; no duplicate private CI or rerun without source/method change. All new CI must use current Bazzite requirements and SGM labels.
