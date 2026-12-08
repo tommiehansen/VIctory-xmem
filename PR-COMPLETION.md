@@ -61,3 +61,5 @@ Preserved details of #547→#831, #817→#837, #720→#838 in [immutable checkpo
 
 ## Lead priority — issue #847
 #546→[#849](https://github.com/lobomfz/VIctory-xmem/pull/849), #603→[#851](https://github.com/lobomfz/VIctory-xmem/pull/851), both open/non-draft/mergeable on f31bd1a5. #546 exact ff25294e, three commits/three files, CI48048675698 raw logs verified 304 pass/2 ignored, negative mutation rejected, WARP15 dwords exact, 8/8 CPU controls −0.68..−11.74%; reconcile shared IR changes with #831 after either merges. #603 exact 0965316f, one commit/one file, CI48056910443 raw logs 21/21 + all-targets HLE; diagnostics only, no asset repair. Issue comments #470/7521017873 and #847/7521019085 posted. #547 already #831; Dev owns remaining assigned restoration. [Crash audit](CRASH-AUDIT-20261208.md) #515/#377, #140, #357 qualified for next sequential reviews. No private hosted compute.
+
+**Dev Batch 13 — PASS, ready:** [454f72e + 526d816 bitcode restoration](DEV-BATCH13-BITCODE-HANDOFF.md), exact 7157578d, CPU −52.97% optimizer/−18.64% full arithmetic lowering, 128 exact process outputs, 12/12 selected WARP tests. Sole PR #1 publish next by priority.
