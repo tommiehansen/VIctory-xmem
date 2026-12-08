@@ -70,3 +70,6 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 **Dev Batch 13 — published #856:** [full evidence](DEV-BATCH13-BITCODE-HANDOFF.md), exact 7157578d; optimizer −52.97%, full arithmetic lowering −18.64%, 128 exact process outputs, 48/48 CPU paired wins, 12/12 selected WARP tests; open/non-draft/mergeable. Prior details preserved in Git history.
 
 **Dev2 #768 — published [#858](https://github.com/lobomfz/VIctory-xmem/pull/858):** [handoff](DEV2-768-CORRECTNESS-HANDOFF.md), exact f397f2cf on f31bd1a5, open/non-draft/mergeable, 844+240 exact rendering, 72/72 CPU paired wins −33.60..−55.59%. User authorizes PR #1 independent finalization/publication of qualified handoffs without redundant Lead confirmation. All scope, dependency and regression gates retained.
+
+
+**Dev #747 — correctness PASS, ready:** [checkerboard ambient UAV correction](DEV-BATCH12-747-HANDOFF.md), exact a3b1ae3d + test-only df89ec2e. WARP and physical RX 9060 XT 3/3 tests each, four actual dispatch variants, 64 target +64 sentinel texels exact per backend and four refusal cases. Pure correctness, non-RT ambient path; no FPS claim. User/Lead authorized immediate PR #1 handoff.
