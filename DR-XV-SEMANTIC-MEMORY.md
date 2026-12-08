@@ -1,3 +1,0 @@
-# Semantic GPU Memory — routing only
-Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. [old_archive.md](archive/old_archive.md) indexes byte-identical historical files; fetch targeted sections only. Re-read live file/SHA before writes, replace superseded rows and archive old evidence; active registers <=8 KiB. No restoring cached pre-cleanup files.
-Read [DR15-ACTIVE-CHECKPOINT.md](DR15-ACTIVE-CHECKPOINT.md) for all live owner work. [Original architecture ledger](archive/2026-12-07/DR-XV-SEMANTIC-MEMORY.md) is historical reference only.

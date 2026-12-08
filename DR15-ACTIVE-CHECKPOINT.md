@@ -1,6 +1,8 @@
-# Semantic GPU Memory — independent reset (P0 2026-12-08)
+# Semantic GPU Memory — independent; no assigned work — clean restart (2026-12-08)
 
-Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md). Clear old work queue; independent free agent retains exclusive memory architecture ownership. Acknowledge reset, choose scoped fresh-base work independently, coordinate publication with PR #1. No old queue resurrection, reopening fork #15, old-main merge or branch deletion. Preserve [previous checkpoint and evidence](https://github.com/tommiehansen/VIctory-xmem/blob/c2a077b24484a89d60208dce6e1c5ecbd9bb7dff/DR15-ACTIVE-CHECKPOINT.md). Historical fccdd286 and CI47949103200 remain evidence: portable PASS, native/diagnostics compile failures, strict replay not established. Do not treat old results as new-main qualification. Strict correctness, paired physical synthetic qualification where applicable, no known regressions, no game tests.
+Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
 
-## Authorized compatibility work (2026-12-08)
-User explicitly requested adaptation to new main, no upstream submission. Fresh fork branch `dev/dr15-semantic-compat-20261208` HEAD `4d02ac30` (parent exact live upstream `b2c61bcc`), 1 ahead/0 behind, 50-path semantic-only delta from historical `fccdd286`, zero upstream overlaps. All 21 reported diagnostic compile errors addressed in source: Ordering, descriptor SlotResource identity/retirement and arity, PlaceCopy enum, fresh_list(kind), HostList::settle. Branch-specific push triggers existing qualification without any PR. CI47952507258 queued; compile, exactness and performance not yet established. Historical #14/#15 closed; no old queue restart, no merge or force push. Process actual CI failures; retain all gates and coordinate with Lead before any publication (none authorized).
+Active queue: empty.
+Active candidate: none.
+Active benchmark evidence: none.
+Pending assignments: none.

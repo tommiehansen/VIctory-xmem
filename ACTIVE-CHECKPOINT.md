@@ -1,3 +1,8 @@
-# Global policy — routing only
-Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. [old_archive.md](archive/old_archive.md) indexes byte-identical historical files; fetch targeted sections only. Re-read live file/SHA before writes, replace superseded rows and archive old evidence; active registers <=8 KiB. No restoring cached pre-cleanup files.
-Current semantic owner status: [DR15-ACTIVE-CHECKPOINT.md](DR15-ACTIVE-CHECKPOINT.md). Do not duplicate Lead log.
+# Global policy mirror — clean restart (2026-12-08)
+
+Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+
+Active queue: empty.
+Active candidate: none.
+Active benchmark evidence: none.
+Pending assignments: none.
