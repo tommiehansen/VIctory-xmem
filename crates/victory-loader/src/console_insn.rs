@@ -445,6 +445,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: the title's code stays mapped and n bytes at rip are readable.
     let snapshot = unsafe { code_snapshot(rip, n) };
     let code = &snapshot[..n];
+    // Skip the decoder for bytes which cannot begin a console instruction
+    // or a published replacement. A plain UD2 never changes the context,
+    // logs a warning, or increments the emulation/diagnostics counters.
+    match code.first().copied() {
+        Some(0x0f) if code.get(1) == Some(&0x0b) => return 0,
+        Some(0x0f | 0x66 | 0xf2 | 0xf3 | 0x2e | 0x3e | 0x26 | 0x36
+            | 0x64 | 0x65 | 0x67 | 0x40..=0x4f | 0xe9 | 0xeb) => {}
+        _ => return 0,
+    }
     let Some((what, len)) = decode::decode(code) else {
         // Every published replacement decodes as a non-console instruction.
         // Consult the registry only for its possible opcode prefixes.
