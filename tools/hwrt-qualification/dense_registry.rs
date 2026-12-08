@@ -2,6 +2,8 @@
 #[path="../../crates/victory-gpu/src/hwrt/freed.rs"]
 mod freed;
 use freed::{AddressMap, Spans};
+#[path="freed_directory.rs"]
+mod candidate;
 use std::{collections::HashMap, hint::black_box, time::Instant};
 
 #[derive(Default)]
@@ -43,28 +45,30 @@ impl Dense {
         removed
     }
 }
-enum Registry { Original(AddressMap<u64,u64>), Dense(Dense) }
+enum Registry { Original(AddressMap<u64,u64>), Dense(Dense), Candidate(candidate::AddressMap<u64,u64>) }
 impl Registry {
     fn new(arm:u8)->Self {
-        if arm==2 { Self::Dense(Dense::default()) }
+        if arm==3 { Self::Candidate(candidate::AddressMap::new(true)) }
+        else if arm==2 { Self::Dense(Dense::default()) }
         else { Self::Original(AddressMap::new(arm==1)) }
     }
     fn insert(&mut self,k:u64,v:u64)->Option<u64> { match self {
-        Self::Original(m)=>m.insert(k,v), Self::Dense(m)=>m.insert(k,v)
+        Self::Original(m)=>m.insert(k,v), Self::Dense(m)=>m.insert(k,v), Self::Candidate(m)=>m.insert(k,v)
     }}
     fn get(&self,k:u64)->Option<u64> { match self {
-        Self::Original(m)=>m.get(&k).copied(), Self::Dense(m)=>m.get(k)
+        Self::Original(m)=>m.get(&k).copied(), Self::Dense(m)=>m.get(k), Self::Candidate(m)=>m.get(&k).copied()
     }}
     fn invalidate(&mut self,lo:u64,hi:u64)->usize { match self {
         Self::Original(m)=>m.invalidate(&Spans::One((lo,hi)),|_,_,_|{}),
-        Self::Dense(m)=>m.invalidate(lo,hi)
+        Self::Dense(m)=>m.invalidate(lo,hi), Self::Candidate(m)=>m.invalidate(&candidate::Spans::One((lo,hi)),|_,_,_|{})
     }}
     fn visit(&self,mut f:impl FnMut(u64,u64)) { match self {
         Self::Original(m)=>m.visit(|&k,&v| f(k,v)),
-        Self::Dense(m)=>for &(k,v) in &m.slots {f(k,v)}
+        Self::Dense(m)=>for &(k,v) in &m.slots {f(k,v)},
+        Self::Candidate(m)=>m.visit(|&k,&v| f(k,v))
     }}
     fn len(&self)->usize { match self {
-        Self::Original(m)=>m.len(), Self::Dense(m)=>m.slots.len()
+        Self::Original(m)=>m.len(), Self::Dense(m)=>m.slots.len(), Self::Candidate(m)=>m.len()
     }}
 }
 fn addr(i:u64,shape:u8)->u64 {
@@ -116,9 +120,9 @@ fn main(){
     for shape in 0..3 {
         for work in 0..5 {
             for n in [1024,12288] {
-                for arm in 0..3 {black_box(run(arm,shape,work,n));}
+                for arm in 0..4 {black_box(run(arm,shape,work,n));}
                 for block in 0..12 {
-                    let order=match block%3 {0=>[0,1,2,2,1,0],1=>[1,2,0,0,2,1],_=>[2,0,1,1,0,2]};
+                    let order=match block%4 {0=>[0,1,2,3,3,2,1,0],1=>[1,2,3,0,0,3,2,1],2=>[2,3,0,1,1,0,3,2],_=>[3,0,1,2,2,1,0,3]};
                     for arm in order {
                         let (ns,digest)=run(arm,shape,work,n);
                         println!("DENSE,{shape},{work},{n},{block},{arm},{ns},{digest}");
