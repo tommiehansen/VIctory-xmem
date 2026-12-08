@@ -791,3 +791,166 @@ mod tests {
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
     }
 }
+
+#[cfg(test)]
+#[path = "console_insn_pr805_baseline.rs"]
+mod pr805_baseline;
+
+#[cfg(test)]
+mod pr805_qualification {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::time::Instant;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    };
+
+    struct Page(usize);
+    impl Page {
+        fn new() -> Self {
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_ne!(at, 0);
+            unsafe { std::ptr::write_bytes(at as *mut u8, 0x90, 8192) };
+            Self(at)
+        }
+        fn write(&self, off: usize, code: &[u8]) {
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (self.0 + off) as *mut u8, code.len()) };
+        }
+        fn protect(&self) {
+            let mut old = 0;
+            assert_ne!(unsafe { VirtualProtect(self.0 as *const _, 8192, PAGE_EXECUTE_READ, &mut old) }, 0);
+        }
+        fn check_protection(&self) {
+            for at in [self.0, self.0+4096] {
+                let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                assert_ne!(unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) }, 0);
+                assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            }
+        }
+        fn bytes(&self, off: usize, n: usize) -> &[u8] {
+            unsafe { std::slice::from_raw_parts((self.0+off) as *const u8, n) }
+        }
+    }
+    impl Drop for Page {
+        fn drop(&mut self) {
+            PATCHING.lock().unwrap().retain(|(at,_)| *at < self.0 || *at >= self.0+8192);
+            CODE.with(|c| c.set([(0,0);8]));
+            assert_ne!(unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    fn fault(at: usize) -> (i32, u64) {
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = at as u64;
+        let result = unsafe { emulate(&mut context) };
+        (result, context.Rip)
+    }
+
+    #[test]
+    fn pr805_concurrent_wait_and_clwb_boundaries() {
+        assert!(std::is_x86_feature_detected!("cmpxchg16b"));
+        let page = Page::new();
+        let wait = [0x0f,0x01,0xfa];
+        let clwb = [0x66,0x0f,0xae,0x30];
+        for i in 0..64 {
+            page.write(i*32+4,&wait);
+            page.write(i*32+12,&clwb);
+        }
+        for off in [2062, 2079, 4095] { page.write(off,&clwb); }
+        page.protect();
+        // Eight handlers race on each fresh site, then all report delayed faults.
+        let barrier=Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier=Arc::clone(&barrier);
+                let at=page.0;
+                scope.spawn(move || {
+                    for i in 0..64 {
+                        for (off,len) in [(i*32+4,3),(i*32+12,4)] {
+                            let rip=at+off;
+                            barrier.wait();
+                            let (result,next)=fault(rip);
+                            assert_eq!(result, CONTINUE_EXECUTION);
+                            assert!(next==rip as u64 || next==(rip+len) as u64);
+                            barrier.wait();
+                            assert_eq!(fault(rip),(CONTINUE_EXECUTION,rip as u64));
+                        }
+                    }
+                });
+            }
+        });
+        for i in 0..64 {
+            assert_eq!(page.bytes(i*32+4,3),[0x0f,0x1f,0x00]);
+            assert_eq!(page.bytes(i*32+12,4),[0xeb,2,0xae,0x30]);
+        }
+        // Offset 14 is patchable by a two-byte store; offset 15 and the page
+        // boundary are not. Check exact bytes, repeated faults and protection.
+        for off in [2062,2079,4095] {
+            assert_eq!(fault(page.0+off),(CONTINUE_EXECUTION,(page.0+off+4) as u64));
+            if off==2062 {
+                assert_eq!(page.bytes(off,4),[0xeb,2,0xae,0x30]);
+                assert_eq!(fault(page.0+off),(CONTINUE_EXECUTION,(page.0+off) as u64));
+            } else {
+                assert_eq!(page.bytes(off,4),clwb);
+                for _ in 0..32 {
+                    assert_eq!(fault(page.0+off),(CONTINUE_EXECUTION,(page.0+off+4) as u64));
+                }
+            }
+            assert_eq!(page.bytes(off-1,1),[0x90]);
+            assert_eq!(page.bytes(off+4,1),[0x90]);
+        }
+        page.check_protection();
+        println!("PR805_CONCURRENT exact sites=128 handlers=8 delayed=1024 clwb_boundaries=3");
+    }
+
+    #[test]
+    fn pr805_ordinary_exception_pairs() {
+        let page=Page::new();
+        // Actual unpatched handler paths, never execute a guest instruction.
+        page.write(0,&[0x90]);
+        page.write(32,&[0x0f,0x0b]);
+        page.write(64,&[0x0f,0x01,0xfd]);
+        page.write(96,&[0x66,0x0f,0x01,0xfa]);
+        for i in 0..64 { page.write(256+i*16,&[0x0f,0x01,0xfa]); }
+        page.protect();
+        for i in 0..64 {
+            let at=page.0+256+i*16;
+            assert_eq!(fault(at),(CONTINUE_EXECUTION,(at+3) as u64));
+        }
+        let run=|candidate: bool, at:usize, len:u64, wanted:i32| {
+            let mut ctx:CONTEXT=unsafe{std::mem::zeroed()};
+            let handler:unsafe fn(&mut CONTEXT)->i32=if candidate {emulate} else {pr805_baseline::emulate};
+            let mut result=0i32;
+            let mut next=0u64;
+            let start=Instant::now();
+            for _ in 0..8192 {
+                ctx.Rip=at as u64;
+                ctx.Rcx=2;
+                let got=unsafe {handler(std::hint::black_box(&mut ctx))};
+                result|=got^wanted;
+                next|=ctx.Rip^(at as u64+len);
+            }
+            let elapsed=start.elapsed().as_nanos();
+            assert_eq!((result,next),(0,0));
+            elapsed
+        };
+        for (kind,off,len,wanted) in [("unknown",0,0,0),("ud2",32,0,0),("rdpru",64,3,CONTINUE_EXECUTION),("prefixed_wait",96,4,CONTINUE_EXECUTION)] {
+            let at=page.0+off;
+            for candidate in [false,true] {let _=run(candidate,at,len,wanted);}
+            for pair in 0..64 {
+                let order=if pair%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+                let mut ns=[0u128;4];let mut aa=[0u128;4];
+                if pair%2==0 {
+                    for (i,candidate) in order.into_iter().enumerate(){ns[i]=run(candidate,at,len,wanted);}
+                    for t in &mut aa {*t=run(false,at,len,wanted);}
+                } else {
+                    for t in &mut aa {*t=run(false,at,len,wanted);}
+                    for (i,candidate) in order.into_iter().enumerate(){ns[i]=run(candidate,at,len,wanted);}
+                }
+                println!("PR805_PAIR kind={kind} block={pair} order={order:?} ns={ns:?} aa={aa:?} exact");
+            }
+        }
+        page.check_protection();
+    }
+}
