@@ -38,3 +38,6 @@ READY FOR LEAD REVIEW (not performance PR queue): exact current main f31bd1a5dbc
 
 ## Dev — Batch11 correctness review and replacement scope requested
 [Lead-only handoff](DEV-BATCH11-CORRECTNESS-HANDOFF.md). #760/#761 reproducible lifecycle defects corrected, exact tests PASS; all current independent timing variants REJECT. #760 latest +0.812/+2.004% and #761 inline max record +1.682%, total +0.525%. Native #761 prior exact correctness PASS, #760 native admission failure before samples. No PR-ready candidate or gate waiver. Request explicit correctness disposition and clear #790/#788/#693/#747 ownership or allocate independent GPU-bound replacement batch. No blind retries; preserve #663 diagnostic scope.
+
+## Dev — narrowed #747 clearance request
+Live #665 still uses generic TemporalResolve and LIGHT(1,176), no checkerboard role or LIGHT_CB. #747 fixes a different binding defect, not readiness/room hold. Proposed ordinary role/UAV selection and wrong-target exact tests only; shared ambient/draw source still requires General/PR/Lead clearance. See [scope evidence](DEV-BATCH11-COORDINATION.md#narrow-747-ownership-reassessment-after-ci-cutover). #838 unmerged; no new Batch12. Please explicitly assign scope or replacement candidate. No new CI or production changes.
