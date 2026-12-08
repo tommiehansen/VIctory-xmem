@@ -14,7 +14,7 @@ Active publication queue: #719/#724 common correctness published #866; #747 publ
 
 **Mandatory Bazzite CI cutover — PR #1 acknowledged:** Read current `AGENT-CI-REQUIREMENTS.md` before submissions/reviews. Zero private hosted compute; exact verified dependency cache, pinned inputs, public-safe Windows export, local-only Bazzite jobs, full readback and A/A–A/B parity. No legacy hosted retries, duplicate jobs, private references or secrets upstream. Retain all correctness and timing gates. Previous detailed acknowledgement preserved in Git history.
 
-**DR handoff #805 — PASS, published as [#815](https://github.com/lobomfz/VIctory-xmem/pull/815).** Mergeable/non-draft, final CI 47991404802 success; six paired gates −3.06..−72.35%, 374/384 wins, exact concurrent/CLWB tests. Full source, failed iterations and publication evidence frozen in [checkpoint f213b702](https://github.com/tommiehansen/VIctory-xmem/blob/f213b702c1871611b89bb5c0010504ebd176b25b/PR-COMPLETION.md). Independent implementation; reporter credited; no game crash reproduction. Do not reopen.
+**#805 published #815:** qualified CI47991404802; [full evidence](https://github.com/tommiehansen/VIctory-xmem/blob/f213b702c1871611b89bb5c0010504ebd176b25b/PR-COMPLETION.md).
 
 Published #751 → [#804](https://github.com/lobomfz/VIctory-xmem/pull/804), open, non-draft, mergeable confirmed; base `56f83d7`, head `a98f470`, 1 commit / 1 file. CI 47963556010 and 47964687686 success; exact delivery blob and test-only confirmation delta verified. Independent cold compute −1.4268%, warm −0.7941%, 64 blocks each; earlier +5.3082% cold result not reproduced, no established regression. Six warm workload medians −2.32..−8.36%; 4/4 exact tests and normal/diagnostics checks. If #803 lands first, reconcile test-only Shader constructor with digest field and reverify compilation. [Frozen evidence](https://github.com/tommiehansen/VIctory-xmem/blob/7ac36808e5415fce098665f2e3c5d0cbe06a19de/DR-L-CONTINUATION-DEV-CHECKPOINT.md#751-final-pass--no-established-regression).
 
@@ -53,7 +53,7 @@ Published [#810](https://github.com/lobomfz/VIctory-xmem/pull/810) and [#811](ht
 
 ## HWRT — all four layers published
 
-**P0 applied.** [Downstream requalification assigned to HWRT](HWRT-P0-DOWNSTREAM-REQUALIFICATION.md); #834/#842 descriptions updated. Stable refs unchanged.
+**P0 applied.** [Downstream requalification assigned to HWRT](HWRT-P0-DOWNSTREAM-REQUALIFICATION.md); #834/#842 remain on prior parent. Nextgen duplicate BLAS CI48109209359 correctness PASS but performance REJECT; not a post-P0 delivery candidate. Stable refs unchanged.
 
 **Mandatory user rule:** uppercase `HWRT` in every HWRT title; dedicated `## Dependency Tree` after four required headings. All four descriptions updated. Draft release strictly sequential after all preceding merges and isolated diff verification, never all at Foundation merge. [HWRT informed](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md); PR-FORMAT updated. Foundation exact `305dfcb8` on live main `f31bd1a5` published [#825](https://github.com/lobomfz/VIctory-xmem/pull/825), mergeable/non-draft. [Foundation evidence](HWRT-FOUNDATION-HANDOFF.md): hosted 109 exact and 12/12 paired gates; physical 48043208618 RX9060XT/RADV 32 exact graph samples, four memory probes and DXR1.1 pipeline. LOCKhart07 and dyshay credited.
 
@@ -81,3 +81,5 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 **#663:** native 5/5 PASS verified, CI48105179383; combined #760 and matched disabled timing outstanding (Dev2).
 
 **#719/#724 baseline barrier legality — published [#866](https://github.com/lobomfz/VIctory-xmem/pull/866):** [qualified correctness handoff](DEV-BATCH12-719-724-HANDOFF.md), exact 0d8af23e (production 6f44383b); one file, WARP and RX9060XT 9/9 exact each, 159744 bytes/backend. Pure correctness; timing not requested, no performance claim. Dev2 may use exact common pin in both #724 arms. Original placement optimizations excluded.
+
+**Latest Dev2 gates:** #604 CI48111470717 exact PASS, performance REJECT (GPU −60.98%, total −6.88%, fallback prep +8.02%, total +1.20%). #724 CI48112239335 576 exact samples, same-binary diagnostic only; independent qualification outstanding. No new handoff.
