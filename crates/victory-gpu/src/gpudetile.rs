@@ -559,7 +559,8 @@ fn plan(layout: &Layout, tiled_len: usize, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRIN
 
 // Exclusive mapped upload allocation: stream whole aligned cache lines,
 // then publish only after the non-temporal stores have drained.
-fn copy_tiled_snapshot(dst:*mut u8, src:&[u8]) {
+// SAFETY: dst owns a writable, nonoverlapping region of src.len() bytes.
+unsafe fn copy_tiled_snapshot(dst:*mut u8, src:&[u8]) {
     #[cfg(target_arch="x86_64")]
     if src.len()>=2<<20 && (dst as usize)&63==0 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: admission proved src extent; the allocation owns dst and
@@ -588,6 +589,7 @@ unsafe fn copy_tiled_stream(dst:*mut u8, src:&[u8]) {
     unsafe {
         _mm_sfence();
         std::ptr::copy_nonoverlapping(src.as_ptr().add(whole),dst.add(whole),src.len()-whole);
+        _mm_sfence();
     }
 }
 
@@ -616,7 +618,7 @@ impl Prepared {
         let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
         let allocation=take_allocation(layout.size,bytes)?;
         // SAFETY: exclusively owned allocation, all previous GPU users retired.
-        copy_tiled_snapshot(allocation.mapped as *mut u8,&tiled[..layout.size as usize]);
+        unsafe {copy_tiled_snapshot(allocation.mapped as *mut u8,&tiled[..layout.size as usize]);}
         Some(Self { allocation:Some(allocation), constants, pipeline })
     }
 
@@ -1795,7 +1797,7 @@ fn gpu_detile_snapshot_stream_exact() {
         let aligned=(64-((dst.as_ptr() as usize)&63))&63;
         for off in [aligned+64,aligned+65] {
             dst.fill(0xA5);
-            copy_tiled_snapshot(unsafe{dst.as_mut_ptr().add(off)},&src[3..]);
+            unsafe {copy_tiled_snapshot(dst.as_mut_ptr().add(off),&src[3..]);}
             assert_eq!(&dst[off..off+len],&src[3..]);
             assert!(dst[..off].iter().all(|&b|b==0xA5));
             assert!(dst[off+len..].iter().all(|&b|b==0xA5));
