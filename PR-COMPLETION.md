@@ -40,3 +40,7 @@ Both published; full disposition, source, upstream PR links and measurements pre
 
 ## Dev Batch 6 — #582 published
 [#813](https://github.com/lobomfz/VIctory-xmem/pull/813), mergeable/non-draft. 8/8 repeat gates −12.13..−82.94%, exact mapping traces at injected boundary (not native ioctl). Full evidence in [preceding checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/c573e1aede742da0398a281e40fa61264c2d9f7d/PR-COMPLETION.md#dev-batch-6--582-published).
+
+
+## Dev #774 — PASS, ready for publication
+[Dev handoff #774](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH8-774-HANDOFF.md): stencil-only immutable footprints, CPU recording −13.84%, all controls nonpositive, exact readback. Review and publish independently; no HWRT.
