@@ -656,7 +656,8 @@ fn mapped_view_compatible(current:&crate::semantic_pieces::native::View,
     current.same_view(expected) && current.system==expected.system &&
         current.version.lifetime==expected.version.lifetime &&
         current.version.span==expected.version.span &&
-        current.version.owner==expected.version.owner &&
+        (current.version.owner==expected.version.owner || (!current.read_only && !expected.read_only &&
+            expected.version.owner==Ownership::Immutable && current.version.owner==Ownership::GpuMutable)) &&
         current.version.generation>=expected.version.generation &&
         current.binding.read_stamp()==Some(stamp)
 }
@@ -712,6 +713,87 @@ pub(crate) fn flush_persistent_maps(host:&crate::host::Host,wanted:Option<&std::
         });
         queued
     }).unwrap_or(false)
+}
+
+// Read back only live Map intervals of actual GPU writers. This command
+// is executed after the producer body in a separate queue call and before
+// its real fence; landing precedes title fence signals on both host routes.
+#[cfg(windows)]
+pub(crate) struct PersistentMapReadback{
+    view:crate::semantic_pieces::native::View,
+    gpu_stamp:u64,
+    stamp:u64,
+    spans:Vec<(Span,usize)>,
+    back:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+}
+
+#[cfg(windows)]
+impl PersistentMapReadback{
+    pub(crate) fn ranges(&self)->impl Iterator<Item=(usize,usize)>+'_{
+        self.spans.iter().map(|(span,_)|(span.start(),span.end()))
+    }
+
+    pub(crate) unsafe fn record(&self,list:&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList){
+        for (span,at) in &self.spans{
+            let offset=self.view.offset.checked_add((span.start()-self.view.system) as u64).expect("mapped readback offset");
+            unsafe{list.CopyBufferRegion(&self.back,*at as u64,self.view.binding.buffer(),offset,span.len() as u64);}
+        }
+    }
+
+    pub(crate) fn land(self)->bool{
+        let mut data=std::ptr::null_mut();
+        if unsafe{self.back.Map(0,None,Some(&mut data))}.is_err() || data.is_null(){return false;}
+        let address=self.view.binding.synthetic_address();
+        let ok=crate::watch::stable_mapping(||{
+            // A retired resource no longer grants any CPU pointer. Its
+            // retained readback may finish, but must never touch a reused
+            // title allocation.
+            let live=read_registry(|r|r.piece_view(address,self.view.len)).flatten();
+            let Some(live)=live else{return true;};
+            if !live.same_view(&self.view) || live.version.lifetime!=self.view.version.lifetime{return true;}
+            if !private_piece_system(live.system,live.len) ||
+                !crate::texture::committed(live.system as *const u8,live.len){return false;}
+            let _guard=crate::watch::piece_readback_writing(live.system,live.len);
+            let landed=read_registry(|r|{
+                let Some(current)=r.piece_view(address,self.view.len)else{return true;};
+                if !current.same_view(&self.view) || current.version.lifetime!=self.view.version.lifetime{return true;}
+                if !r.piece_readback_allowed(current.version){return false;}
+                unsafe{current.binding.land_mapped_readback(self.gpu_stamp,self.stamp,&self.spans,data.cast::<u8>())}
+            }).unwrap_or(false);
+            if landed{
+                for (span,_) in &self.spans{crate::watch::wrote(span.start(),span.len());}
+            }
+            landed
+        }).unwrap_or(false);
+        unsafe{self.back.Unmap(0,None);}
+        ok
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_persistent_map_readbacks(host:&crate::host::Host,
+    writers:&std::collections::BTreeSet<usize>)->Option<Vec<PersistentMapReadback>>{
+    if writers.is_empty() || !crate::semantic_pieces::native::maps_active(){return Some(Vec::new());}
+    let plans=read_registry(|r|{
+        let mut plans=Vec::new();
+        for view in r.mapped_piece_views(Some(writers)){
+            let (gpu_stamp,stamp,spans)=view.binding.mapped_readback_plan()?;
+            if !spans.is_empty(){plans.push((view,gpu_stamp,stamp,spans));}
+        }
+        Some(plans)
+    }).flatten()?;
+    let mut readbacks=Vec::new();
+    for (view,gpu_stamp,stamp,spans) in plans{
+        let mut total=0usize;
+        let mut ranges=Vec::new();
+        for span in spans{
+            ranges.push((span,total));
+            total=total.checked_add(span.len())?;
+        }
+        let back=host.read_back_buffer(total as u64)?;
+        readbacks.push(PersistentMapReadback{view,gpu_stamp,stamp,spans:ranges,back});
+    }
+    Some(readbacks)
 }
 
 // Exact explicit written range only. Allocation and staging retry happen
