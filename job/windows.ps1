@@ -6,8 +6,8 @@ mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "$RUNNER_TEMP")/mesh-disabled-target"
 for arm in baseline candidate; do
  case "$arm" in
- baseline) pin=92971702d2d23b37da35dc41d0440fe4f1ec083c;;
- candidate) pin=eec7ed66d15f4f2233a9f784143814fee888c896;;
+ baseline) pin=dd69fb6a187d39b09285b1cee4f9192ea75dabf8;;
+ candidate) pin=7eb708f2eb3c7651e630deaf219fdcb95a033cf3;;
  esac
  git init -q "$RUNNER_TEMP/mesh-disabled-$arm"
  cd "$RUNNER_TEMP/mesh-disabled-$arm"
@@ -16,7 +16,7 @@ for arm in baseline candidate; do
  test "$(git rev-parse HEAD)" = "$pin"
  git rev-parse HEAD > "$out/$arm.source.txt"
  sha256sum crates/victory-gpu/src/{host.rs,draw.rs,pipeline/host.rs} > "$out/$arm.source.sha256"
- cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/$arm.build.json"
+ cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json-render-diagnostics > "$out/$arm.build.json"
  exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_gpu"]; assert len(xs)==1,xs; print(xs[0])' "$out/$arm.build.json")"
  cp "$exe" "$out/$arm.exe"
  "$out/$arm.exe" --list | tr -d '\r' > "$out/$arm.test-list.txt"
