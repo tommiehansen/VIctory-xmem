@@ -2,7 +2,7 @@
   "repository": "tommiehansen/VIctory-xmem",
   "candidate": "f9b2bc09d10968748a844c3e713823d31bc75f97",
   "baseline": "cb83ae51501cbfcf463d194d273e008b69d8e186",
-  "test_family": "Identical precise full replay and large burst on explicitly selected WARP or RX 9060 XT; exact no-patch binaries",
+  "test_family": "Identical precise full replay and large burst on explicitly selected WARP or RX 9060 XT; exact no-patch binaries; one cached producer, original strict A/B+A/A gate",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "e10d2e5c252c3016e6d9aae810634751793c17e2",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
