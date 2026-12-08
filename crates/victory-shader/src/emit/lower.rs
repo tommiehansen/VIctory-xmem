@@ -28,6 +28,10 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+#[cfg(test)]
+#[path = "atomic_census.rs"]
+mod atomic_census;
+
 type Why = &'static str;
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -499,7 +503,11 @@ fn lower_mode(
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         match lower.run(counted, exits) {
-            Ok(l) => return Ok(l),
+            Ok(l) => {
+                #[cfg(test)]
+                atomic_census::note(parts, pages, ray_probe, fault_tag.is_some());
+                return Ok(l);
+            },
             Err(Stop::Retry(many)) => {
                 let mut progressed = false;
                 for (v, why) in many {
