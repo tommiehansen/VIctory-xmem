@@ -5904,7 +5904,7 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        self.twin_use_inner(resource, colour, write, None)
+        self.twin_use_inner::<false>(resource, colour, write, None)
     }
 
     /// The caller records a full clear immediately after this use. Only
@@ -5923,10 +5923,10 @@ impl HostList {
         } else {
             None
         };
-        self.twin_use_inner(resource, false, true, overwrite)
+        self.twin_use_inner::<true>(resource, false, true, overwrite)
     }
 
-    fn twin_use_inner(
+    fn twin_use_inner<const CLEAR: bool>(
         &self,
         resource: crate::object::This,
         colour: bool,
@@ -5953,10 +5953,19 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        // A clear of an already-current depth side needs neither admission
+        // nor another copy. Preserve earlier readers and pending writes.
+        if CLEAR && u.behind[0] == Some(false) {
+            if u.behind[1] != Some(true) {
+                u.behind[1] = Some(true);
+                self.changed_something();
+            }
+            return true;
+        }
         let was = (u.needs, u.behind, u.writing);
         // Preserve the already-current path without evaluating clear
         // admission. Only a stale or unknown side can avoid a copy.
-        let overwrites = || overwrite.is_some_and(|(texture, view)| {
+        let overwrites = || CLEAR && overwrite.is_some_and(|(texture, view)| {
             texture.as_raw() == depth.texture.as_raw() && twin.plane.is_none() && twin.through.is_none()
                 && full_depth_view(&unsafe { texture.GetDesc() }, view)
         });
