@@ -721,6 +721,11 @@ impl PlacedFootprint {
         Self { offset: 0, format: 28, width, height, depth: 1, row_pitch: width*4 }
     }
 
+    #[cfg(all(windows,test))]
+    pub(crate) fn direct_source_test_native(fp: &windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT) -> Self {
+        Self {offset:0,format:fp.Format.0 as u32,width:fp.Width,height:fp.Height,depth:fp.Depth,row_pitch:fp.RowPitch}
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
