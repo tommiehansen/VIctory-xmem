@@ -786,10 +786,23 @@ fn cost(request: &Request) -> u64 {
     read + u64::from(request.destination_size) * per_byte / 1000
 }
 
+#[cfg(test)]
+static PROFILE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static PROFILE_PICK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static PROFILE_REACQUIRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static PROFILE_EXEC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static PROFILE_QUEUE_NS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
+        #[cfg(test)]
+        let pick_started = PROFILE_ACTIVE.load(Ordering::Relaxed).then(std::time::Instant::now);
         let Some(mut job) = lanes.start() else {
             IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
             lanes = scheduler
@@ -799,8 +812,19 @@ fn work(scheduler: &'static Scheduler) {
             IDLE_WORKERS.fetch_sub(1, Ordering::Relaxed);
             continue;
         };
+        #[cfg(test)]
+        if let Some(t) = pick_started {
+            PROFILE_PICK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         drop(lanes);
         let started = std::time::Instant::now();
+        #[cfg(test)]
+        if pick_started.is_some() {
+            if let Some(t) = job.note.submitted {
+                PROFILE_QUEUE_NS.lock().unwrap_or_else(|e| e.into_inner())
+                    .push(started.duration_since(t).as_nanos() as u64);
+            }
+        }
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute_with_queued(&job.request, &mut job.queued);
@@ -811,7 +835,16 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        #[cfg(test)]
+        let reacquire = pick_started.map(|_| {
+            PROFILE_EXEC_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
         lanes = scheduler.lock();
+        #[cfg(test)]
+        if let Some(t) = reacquire {
+            PROFILE_REACQUIRE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
@@ -1179,6 +1212,10 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
+        #[cfg(test)]
+        if PROFILE_ACTIVE.load(Ordering::Relaxed) {
+            self.submitted = Some(std::time::Instant::now());
+        }
         if trace() > 0 || stream_log::on() {
             self.submitted = Some(std::time::Instant::now());
         }
@@ -2809,5 +2846,143 @@ mod tests {
         assert!(libdeflate_from(None));
         assert!(!libdeflate_from(Some("0")));
         assert!(libdeflate_from(Some("1")));
+    }
+
+    // Diagnostic only, including real file reads and inflation; no scheduler policy change.
+    #[test]
+    #[ignore = "explicit isolated DirectStorage scheduling profile"]
+    fn batch15_dstorage_mixed_file_burst_profile() {
+        const REQUESTS: usize = 12;
+        let sizes = [256usize, 4096, 32768, 131072];
+        let plain: Vec<_> = sizes.iter().map(|&n| pattern(n)).collect();
+        let packed: Vec<_> = plain.iter().map(|b| compress_zlib(b)).collect();
+        let mut contents = Vec::new();
+        let mut raw_offsets = Vec::new();
+        let mut zip_offsets = Vec::new();
+        for i in 0..sizes.len() {
+            raw_offsets.push(contents.len() as u64);
+            contents.extend_from_slice(&plain[i]);
+            zip_offsets.push(contents.len() as u64);
+            contents.extend_from_slice(&packed[i]);
+        }
+        let (_dir, file) = file_with(&contents);
+        for lane_count in [1usize, 4, 16, 32] {
+            for sample in 0..8 {
+                let lanes: Vec<_> = (0..lane_count).map(|_| (new_queue(0), status_array(1))).collect();
+                let mut out: Vec<Vec<u8>> = (0..lane_count * REQUESTS)
+                    .map(|i| vec![0xA5; sizes[i % sizes.len()]]).collect();
+                PROFILE_PICK_NS.store(0, Ordering::Relaxed);
+                PROFILE_REACQUIRE_NS.store(0, Ordering::Relaxed);
+                PROFILE_EXEC_NS.store(0, Ordering::Relaxed);
+                PROFILE_QUEUE_NS.lock().unwrap().clear();
+                PROFILE_ACTIVE.store(true, Ordering::Relaxed);
+                for (lane, &(queue, array)) in lanes.iter().enumerate() {
+                    for j in 0..REQUESTS {
+                        let i = lane * REQUESTS + j;
+                        let k = i % sizes.len();
+                        let zipped = (j / sizes.len() + lane) % 2 == 0;
+                        let (options, offset, n) = if zipped {
+                            (ZLIB, zip_offsets[k], packed[k].len())
+                        } else {
+                            (0, raw_offsets[k], sizes[k])
+                        };
+                        enqueue(queue, &request(options, out[i].as_mut_ptr().cast(), sizes[k], file, offset, n));
+                    }
+                    enqueue_status(queue, array, 0);
+                }
+                let started = Instant::now();
+                for &(queue, _) in &lanes {
+                    void(queue, 0x30);
+                }
+                let submit_ns = started.elapsed().as_nanos();
+                for &(_, array) in &lanes {
+                    assert_eq!(wait(array, 0), S_OK);
+                }
+                let wall_ns = started.elapsed().as_nanos();
+                PROFILE_ACTIVE.store(false, Ordering::Relaxed);
+                for (i, b) in out.iter().enumerate() {
+                    assert_eq!(b, &plain[i % sizes.len()], "request {i}");
+                }
+                let mut times = PROFILE_QUEUE_NS.lock().unwrap();
+                assert_eq!(times.len(), lane_count * REQUESTS);
+                times.sort_unstable();
+                let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+                let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+                println!("BATCH15_DSTORAGE_PROFILE workers={} lanes={lane_count} sample={sample} requests={} pick_ns={} reacquire_ns={} exec_ns={} queue_p95_ns={p95} queue_p99_ns={p99} submit_ns={submit_ns} wall_ns={wall_ns}",
+                    workers(), times.len(), PROFILE_PICK_NS.load(Ordering::Relaxed),
+                    PROFILE_REACQUIRE_NS.load(Ordering::Relaxed), PROFILE_EXEC_NS.load(Ordering::Relaxed));
+                drop(times);
+                for (queue, array) in lanes {
+                    void(queue, 0x40);
+                    let release: extern "system" fn(*mut c_void) -> u32 = call(queue, 0x10);
+                    release(queue);
+                    let release: extern "system" fn(*mut c_void) -> u32 = call(array, 0x10);
+                    release(array);
+                }
+            }
+        }
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        release(file);
+    }
+
+    #[test]
+    fn batch15_single_scan_matches_legacy_order() {
+        // Recreate the original two scans as an independent selection oracle.
+        fn legacy(l: &Lanes) -> Option<u64> {
+            let (_, class) = l.lanes.values().filter(|q| !q.reads.is_empty())
+                .map(|q| (l.clock[q.class], q.class)).min()?;
+            l.lanes.iter().filter(|(_, q)| q.class == class)
+                .filter_map(|(&id, q)| {
+                    let first=q.reads.front()?.0;
+                    Some(if l.oldest { (first, 0, id) } else { (q.clock, first, id) })
+                }).min().map(|(_,_,id)| id)
+        }
+        let mut decisions=0usize;
+        for oldest in [false,true] {
+            for n in [1u64,4,16,32,128] {
+                for seed in [17u64, 31337] {
+                    let mut l=lanes(100);
+                    l.oldest=oldest;
+                    for id in 0..n {
+                        l.lanes.insert(id,Lane::new((id%3) as i8-1,64));
+                        l.lanes.get_mut(&id).unwrap().clock=(id*seed)%97;
+                    }
+                    for batch in 0..3 {
+                        for i in 0..n {
+                            let id=(i+seed+batch)%n;
+                            for k in 0..5 {
+                                let size=1+((id*seed+batch*23+k*11)%129) as u32;
+                                read(&mut l,id,if k%2==0 { ZLIB } else { 0 },size);
+                            }
+                            l.submit(id,false);
+                        }
+                    }
+                    let mut active=VecDeque::new();
+                    loop {
+                        let expect=legacy(&l);
+                        let allowed=expect.is_some_and(|id| {
+                            let q=l.lanes.get(&id).unwrap();
+                            let bytes=staging_bytes(&q.reads.front().unwrap().1.request);
+                            l.staged==0 || l.staged+bytes<=l.staging
+                        });
+                        let actual=l.start();
+                        assert_eq!(actual.as_ref().map(|j|j.lane),expect.filter(|_|allowed));
+                        decisions+=1;
+                        if let Some(job)=actual { active.push_back(job); }
+                        if !allowed || active.len()>=3 {
+                            if let Some(job)=active.pop_front() {
+                                l.finish(&job,Ok(()));
+                            } else {
+                                assert!(expect.is_none());
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(l.staged,0);
+                    assert!(l.lanes.values().all(|q|q.reads.is_empty() && q.running.is_empty()));
+                }
+            }
+        }
+        println!("BATCH15_DSTORAGE_ORDER_EXACT decisions={decisions}");
     }
 }
