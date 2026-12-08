@@ -9,7 +9,7 @@ Batch 5 final: #779 PASS/published; #599/#732/#655/#659/#762 REJECT. [Frozen com
 | #217 | dev/batch6-217-radv-20261208 | [47986183925](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47986183925) | PASS — handed off |
 | #222 | dev/batch6-222-radv-20261208 | [47986191037](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47986191037) | REJECT final |
 | #582 | dev/batch6-582-remap-20261208 | [47985496697](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47985496697) | PASS — handed off |
-| #581 | dev/batch6-581-watch-20261208 | [47986314800](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47986314800) | CI running |
+| #581 | dev/batch6-581-watch-20261208 | [47987438445](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47987438445) | exact baseline CI running |
 | #717 | dev/batch6-717-buffer-20261208 | [47985629025](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47985629025) | REJECT final |
 | #767 | dev/batch6-767-fence-20261208 | [47986125193](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47986125193) | CI running |
 
@@ -24,3 +24,5 @@ Batch 5 final: #779 PASS/published; #599/#732/#655/#659/#762 REJECT. [Frozen com
 
 #717 final REJECT: hosted CI technical and exact buffer sentinel/cast-state correctness PASS, all 192 pairs. Paired preparation medians mode0 buffer SRV -76.810%, mode1 buffer UAV -55.551%, mixed -58.173%, null control +6.903%, ranged SRV -36.987%, ranged UAV stores -21.370%, texture SRV -0.803%, texture UAV +0.318%. 6/8 gates pass. No retry/handoff; no physical testing needed after rejection. Note test actual host execution with no shader output, not title game timing.
 #581 initial run 47985332761 completed success; actual native cross-reservation 3→2 kernel calls, pooled ~60.3→54.1µs per 32 calls; additional current-source invalidation and native control tests needed. Qualification head e29441aaa1963e8e5a37916cf13d9b66704877a3 adds actual single reservation/no-hint/remapped/free-reuse tests (96 intended timing pairs x128 native queries). Workflow also retains previous native boundary/planner cases. Inspect latest head run, all controls strict. No gate relaxation.
+
+#581 test audit: prior native/controls compared candidate's iterative planner with hints disabled; current upstream actually traverses recursively. Test-only head 7e113ab0836718bdd1fb2e57dbda66133649410e now compares the original recursive traversal (shared injected kernel query) vs actual hinted candidate in planner, native boundary and native controls. CI47987438445 started, no production or gate changes. Older 47986314800/47986773336 remain running; read exact evidence, treat corrected baseline as authoritative. #767 CI47986125193 still running; reviewed lazy wake condition against same mutex asked/served handshake and owner snapshots, no further changes. Main confirmed unchanged f31bd1a5. #217/#582 still READY in PR queue, no duplicate work.
