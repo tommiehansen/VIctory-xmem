@@ -179,7 +179,14 @@ impl PendingStream {
 
 /// A command's result, filled in when it is decoded.
 struct Slot {
-    result: Mutex<Option<ApuResult>>,
+    result: Mutex<SlotResult>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct SlotResult {
+    value: Option<ApuResult>,
+    waiters: usize,
 }
 
 struct State {
@@ -241,7 +248,8 @@ fn decode_queue() -> &'static mpsc::Sender<Job> {
     QUEUE.get_or_init(|| {
         let (send, receive) = mpsc::channel::<Job>();
         let receive = Arc::new(Mutex::new(receive));
-        for i in 0..decode_threads() {
+        let threads = decode_threads();
+        for i in 0..threads {
             let receive = receive.clone();
             std::thread::Builder::new()
                 .name(format!("victory audio decode {i}"))
@@ -252,8 +260,12 @@ fn decode_queue() -> &'static mpsc::Sender<Job> {
                             Ok(job) => job,
                             Err(_) => return,
                         };
-                        READY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        run_ready(job);
+                        if threads == 1 {
+                            run(job);
+                        } else {
+                            READY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            run_ready(job);
+                        }
                     }
                 })
                 .expect("audio decode thread");
@@ -366,7 +378,13 @@ fn run(job: Job) {
         },
     }
     drop(state);
-    *lock(&job.slot.result) = Some(result);
+    {
+        let mut slot = lock(&job.slot.result);
+        slot.value = Some(result);
+        if slot.waiters != 0 {
+            job.slot.ready.notify_all();
+        }
+    }
     {
         let mut in_flight = lock(&shared.in_flight);
         if job.id.options & SIGNAL != 0 && shared.event != 0 {
@@ -374,22 +392,24 @@ fn run(job: Job) {
             unsafe { SetEvent(shared.event as HANDLE) };
         }
         *in_flight -= 1;
-        shared.decoded.notify_all();
+        if *in_flight == 0 {
+            shared.decoded.notify_all();
+        }
     }
 }
 
 /// Waits until a slot's command is decoded and takes its result.
-fn wait(shared: &Shared, slot: &Slot) -> ApuResult {
-    let mut in_flight = lock(&shared.in_flight);
-    loop {
-        if let Some(result) = *lock(&slot.result) {
-            return result;
-        }
-        in_flight = shared
-            .decoded
-            .wait(in_flight)
-            .unwrap_or_else(|e| e.into_inner());
+fn wait(slot: &Slot) -> ApuResult {
+    let mut state = lock(&slot.result);
+    if let Some(result) = state.value {
+        return result;
     }
+    state.waiters += 1;
+    while state.value.is_none() {
+        state = slot.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.waiters -= 1;
+    state.value.unwrap()
 }
 
 pub(crate) extern "system" fn XApuConnect(
@@ -533,7 +553,8 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
     };
     let shared = &connection.shared;
     let slot = Arc::new(Slot {
-        result: Mutex::new(None),
+        result: Mutex::new(SlotResult::default()),
+        ready: Condvar::new(),
     });
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
@@ -542,9 +563,18 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    let synchronous = decode_threads() == 0;
-    let sync_slot = synchronous.then(|| slot.clone());
+    let threads = decode_threads();
     *lock(&shared.in_flight) += 1;
+    // One worker already guarantees FIFO. Submit while holding the producer lock.
+    if threads == 1 {
+        let job = Job { shared: shared.clone(), slot, id, work };
+        if let Err(mpsc::SendError(job)) = decode_queue().send(job) {
+            run(job);
+        }
+        return S_OK;
+    }
+    let synchronous = threads == 0;
+    let sync_slot = synchronous.then(|| slot.clone());
     let ready = lock(&shared.pending[stream]).push(Job {
         shared: shared.clone(),
         slot,
@@ -560,7 +590,7 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
         }
     }
     if let Some(slot) = sync_slot {
-        wait(shared, &slot);
+        wait(&slot);
     }
     S_OK
 }
@@ -648,7 +678,7 @@ pub(crate) extern "system" fn XApuDequeueResult(
     let Some(slot) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
-    let result = wait(&connection.shared, &slot);
+    let result = wait(&slot);
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
@@ -667,7 +697,7 @@ pub(crate) extern "system" fn XApuGetResultCount(handle: *mut Connection, total:
     // Every queued result counts as ready, as when commands were decoded as
     // they were queued: wait for the ones still decoding.
     for slot in &state.results {
-        wait(&connection.shared, slot);
+        wait(slot);
     }
     if !total.is_null() {
         // SAFETY: optional out parameter.
