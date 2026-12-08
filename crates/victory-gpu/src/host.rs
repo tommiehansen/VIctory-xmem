@@ -6355,9 +6355,9 @@ impl HostList {
     ) -> Option<u32> {
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if states.is_empty(){self.texture_state_recorded.store(true, Ordering::Release);}
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                self.texture_state_recorded.store(true, Ordering::Release);
                 v.insert((wanted,wanted,copy,crate::semantic_copyback::write_state(wanted)));
                 None
             }
@@ -6397,9 +6397,9 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if states.is_empty(){self.texture_state_recorded.store(true, Ordering::Release);}
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                self.texture_state_recorded.store(true, Ordering::Release);
                 v.insert((wanted,wanted,copy.clone(),crate::semantic_copyback::write_state(wanted)));
                 None
             }
@@ -6452,10 +6452,10 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if twins.is_empty(){self.texture_state_recorded.store(true, Ordering::Release);}
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| {
-                self.texture_state_recorded.store(true, Ordering::Release);
                 TwinUse {
                     depth: depth.clone(),
                     twin: twin.clone(),
