@@ -2,7 +2,7 @@ name: SGM - fresh native CardPlan qualification
 on:
   push:
     branches:
-      - 'dev/dr15-bounded-native-production-12b7860-20261208'
+      - 'dev/dr15-bounded-native-ordered-12b7860-20261208'
 concurrency:
   group: sgm-native-cardplan-replay-${{ github.ref }}
   cancel-in-progress: false
@@ -105,6 +105,7 @@ jobs:
           & "$out/1.exe" host::send::native_event::dr15_native_cardplan_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-cardplan-exact.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-cardplan-exact.log -Pattern 'DR15_NATIVE_CARDPLAN_EXACT historical=1 overlap=1 foreign_cut=1 future_cut=1 stale_cut=1 poison=1 clean=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-cardplan-exact.log -Pattern 'DR15_NATIVE_ORDERED_EXACT runs=32 bytes=2048 overlay=1' -Quiet)) { exit 1 }
       - name: True upstream versus semantic replay and matched upstream A/A
         shell: pwsh
         run: |
