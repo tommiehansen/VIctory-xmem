@@ -9275,6 +9275,9 @@ impl HwRtManager {
         let mut wave: Vec<ReadyBlas> = Vec::with_capacity(prepared.len());
         let mut wave_scratch = 0u64;
         let coalesce = coalesce_identical_blas_on();
+        // Prebuild sizing depends on CPU-visible layout and address nullness, not vertex data.
+        // Keep only the preceding supported shape, on this device and within this flush.
+        let mut last_prebuild: Option<((i32, u32, u64), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO)> = None;
 
         for pb in prepared.drain(..) {
             let mut host_geoms = pb.geoms;
@@ -9337,7 +9340,32 @@ impl HwRtManager {
                         true,
                     )
                 } else {
-                    let info = prebuild(pb.base_flags);
+                    let key = if coalesce && !pb.was_update_req
+                        && pb.base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) == 0
+                        && let [g] = host_geoms.as_slice()
+                        && g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+                        && g.Flags == D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                    {
+                        let t = unsafe { &g.Anonymous.Triangles };
+                        (t.Transform3x4 == 0 && t.IndexBuffer == 0 && t.IndexCount == 0
+                            && t.IndexFormat == DXGI_FORMAT_UNKNOWN
+                            && t.VertexFormat == DXGI_FORMAT_R32G32B32_FLOAT
+                            && t.VertexCount > 0 && t.VertexCount % 3 == 0
+                            && t.VertexBuffer.StartAddress != 0 && t.VertexBuffer.StrideInBytes >= 12)
+                            .then_some((pb.base_flags, t.VertexCount, t.VertexBuffer.StrideInBytes))
+                    } else { None };
+                    let info = if let Some(key) = key {
+                        if let Some((old, info)) = last_prebuild && old == key {
+                            info
+                        } else {
+                            let info = prebuild(pb.base_flags);
+                            last_prebuild = (info.ResultDataMaxSizeInBytes != 0 && info.ScratchDataSizeInBytes != 0).then_some((key, info));
+                            info
+                        }
+                    } else {
+                        last_prebuild = None;
+                        prebuild(pb.base_flags)
+                    };
                     (
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(pb.base_flags),
                         pb.base_flags,
