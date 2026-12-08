@@ -590,3 +590,7 @@ mod tests {
         assert_eq!(sizes(&kept.things), [64]);
     }
 }
+
+// Extracted staging contract; no runtime activation until ownership is qualified.
+#[cfg(test)]
+mod native_event;
