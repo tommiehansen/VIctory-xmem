@@ -7868,3 +7868,25 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+#[cfg(all(test,windows))]
+#[test]
+fn batch9_stride_rebind_retention_audit() {
+    let host=crate::host::host().expect("WARP host");
+    let list=host.new_list().expect("recording");
+    let heaps=[crate::descriptor::batch9_stride_heap(),crate::descriptor::batch9_stride_heap()];
+    let mut state=Box::<State>::default();
+    let buffers=heaps.each_ref().map(|heap|heap.host().unwrap().strides_buffer().unwrap());
+    let initial=buffers.map(crate::host::references);
+    for index in [0usize,1,0] {
+        state.set_heaps(&[std::ptr::from_ref(heaps[index].as_ref()).cast()]);
+        assert!(state.heap_buffers(&list).is_some());
+    }
+    let bound=buffers.map(crate::host::references);
+    println!("BATCH9_STRIDE_REBIND initial={initial:?} bound={bound:?}");
+    assert!(bound[0]>initial[0],"first table must be retained");
+    println!("BATCH9_STRIDE_VERDICT {}",if bound[1]>initial[1] {"RETAINED"} else {"MISSING_REBIND_RETENTION"});
+    list.close();
+    host.execute(&[&list]);
+    list.reset();
+}

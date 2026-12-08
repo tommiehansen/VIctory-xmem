@@ -1,0 +1,20 @@
+name: Dev batch9 read-only correctness reproduction
+on:
+  push:
+    branches: ['dev/batch9-correctness-audit-20261208']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib batch9_stride_rebind_retention_audit -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib batch9_failed_event_registration_audit -- --nocapture --test-threads=1

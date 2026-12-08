@@ -5119,7 +5119,13 @@ impl Host {
             let waited = self
                 .queue
                 .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                .and_then(|()| {
+                    #[cfg(test)]
+                    if batch9_fence_audit::inject() {
+                        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32)));
+                    }
+                    self.fence.SetEventOnCompletion(*submitted, self.event)
+                });
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -5138,6 +5144,8 @@ impl Host {
         preludes_sent(pooled, *submitted, unsafe {
             self.fence.GetCompletedValue()
         });
+        #[cfg(test)]
+        batch9_fence_audit::before_retirement(self, *submitted);
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -11053,5 +11061,41 @@ mod batch {
         assert!(!land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES - 1));
         assert!(land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES));
         assert!(land_should_drain(BURY_LAG as usize + 1, 10, 10));
+    }
+}
+
+#[cfg(test)]
+mod batch9_fence_audit {
+    use super::*;
+    use std::cell::{Cell,RefCell};
+    thread_local! {
+        static BLOCK: RefCell<Option<ID3D12Fence>> = const {RefCell::new(None)};
+        static PREMATURE: Cell<bool> = const {Cell::new(false)};
+    }
+    pub(super) fn inject()->bool {BLOCK.with(|b|b.borrow().is_some())}
+    pub(super) fn before_retirement(host:&Host,target:u64) {
+        let Some(gate)=BLOCK.with(|b|b.borrow_mut().take()) else {return;};
+        let completed=unsafe{host.fence.GetCompletedValue()};
+        PREMATURE.set(completed<target || completed==u64::MAX);
+        println!("BATCH9_FENCE_BEFORE_RETIRE completed={completed} target={target}");
+        unsafe {
+            gate.Signal(1).unwrap();
+            host.fence.SetEventOnCompletion(target,host.event).unwrap();
+            assert_eq!(WaitForSingleObject(host.event,INFINITE).0,0);
+        }
+    }
+    #[test]
+    fn batch9_failed_event_registration_audit() {
+        let host=host().expect("WARP host");
+        let list=host.new_list().expect("actual host list");
+        list.close();
+        let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        unsafe{host.queue.Wait(&gate,1).unwrap();}
+        BLOCK.with(|b|*b.borrow_mut()=Some(gate));
+        PREMATURE.set(false);
+        host.execute(&[&list]);
+        assert!(!inject(),"oracle reached retirement observation");
+        println!("BATCH9_FENCE_VERDICT {}",if PREMATURE.get() {"PREMATURE_RETIREMENT"} else {"COMPLETED"});
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
     }
 }
