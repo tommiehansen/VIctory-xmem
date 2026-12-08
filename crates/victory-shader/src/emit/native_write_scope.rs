@@ -49,6 +49,9 @@ fn row_at(s:&mut Shader,c:usize,scope:V,offset:V)->[V;4]{
     let align=s.m.i32(4);
     let result=s.op(c,"rawBufferLoad.f32",Attr::ReadOnly,s.t.res_ret,139,
         &[scope,offset,undef,mask,align]);
+    // The host retains this dispatch's immutable scratch allocation.
+    // Like the directory, these loads cannot alias a guest store.
+    s.m.mark_pure(result);
     std::array::from_fn(|i|{
         let f=s.m.extract(c,result,i as u32);
         s.m.cast(c,Cast::Bitcast,f,s.t.i32)
