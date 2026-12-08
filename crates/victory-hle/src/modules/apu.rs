@@ -244,15 +244,35 @@ thread_local! {
     static PCM: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+static PROFILE_YIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static PROFILE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static PROFILE_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Decodes one command, in its stream's order, and completes its slot.
 fn run(job: Job) {
     let shared = &job.shared;
     let stream = &shared.streams[job.id.stream as usize];
+    #[cfg(test)]
+    let wait_started = std::time::Instant::now();
+    #[cfg(test)]
+    let mut yields = 0u64;
     let mut state = lock(stream);
     while state.next != job.order {
         drop(state);
+        #[cfg(test)]
+        { yields += 1; }
         std::thread::yield_now();
         state = lock(stream);
+    }
+    #[cfg(test)]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        PROFILE_YIELDS.fetch_add(yields, Relaxed);
+        PROFILE_WAIT_NS.fetch_add(wait_started.elapsed().as_nanos() as u64, Relaxed);
+        PROFILE_JOBS.fetch_add(1, Relaxed);
     }
     let mut result = ApuResult {
         id: job.id,
@@ -879,6 +899,108 @@ mod tests {
                 "expected decoded tone (deinterleaved={deinterleaved}), energy={energy}"
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    // Diagnostic only: real HLE commands, exact independently decoded PCM and result order.
+    #[test]
+    #[ignore = "explicit isolated APU contention profile"]
+    fn batch15_apu_ordered_burst_profile() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Instant;
+        const PACKETS: usize = 12;
+        const FRAMES: usize = 960;
+        const BYTES: usize = FRAMES * 8;
+        let tone: Vec<f32> = (0..FRAMES * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, FRAMES, &mut packet).unwrap();
+        let mut reference = OpusDecoder::new(48_000, 2).unwrap();
+        let mut pcm = vec![0.0f32; MAX_FRAMES * 2];
+        let mut expected = Vec::new();
+        for _ in 0..PACKETS {
+            assert_eq!(reference.decode(&packet[..n], MAX_FRAMES, &mut pcm).unwrap(), FRAMES);
+            expected.push(pcm[..FRAMES * 2].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        }
+        for streams in [1usize, 4, 16] {
+            for grouped in [false, true] {
+                for sample in 0..8 {
+                    let input = ConnectInput {
+                        process: DECODE_OPUS,
+                        streams: streams as u32,
+                        commands_per_stream: 16,
+                        memory: (4096 + streams * PACKETS * BYTES) as u32,
+                        frames_per_output: 0,
+                        options: 0,
+                    };
+                    let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+                    let mut handle = std::ptr::null_mut();
+                    assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+                    let base = output.memory.cast::<u8>();
+                    unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+                    for stream in 0..streams {
+                        let activate = Activate {
+                            id: id(ACTIVATE, stream as u32), channels: 2,
+                            init_length: 0, init: std::ptr::null(), start_pitch: 1.0,
+                            processing_length: 0, processing: std::ptr::null_mut(),
+                        };
+                        assert_eq!(XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()), S_OK);
+                    }
+                    let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                    for stream in 0..streams {
+                        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+                        let row = unsafe { result.assume_init() };
+                        let (kind, actual_stream, error) = (row.id.kind, row.id.stream, row.error);
+                        assert_eq!((kind, actual_stream, error), (ACTIVATE, stream as u32, S_OK));
+                    }
+                    PROFILE_YIELDS.store(0, Relaxed);
+                    PROFILE_WAIT_NS.store(0, Relaxed);
+                    PROFILE_JOBS.store(0, Relaxed);
+                    let order: Vec<(usize, usize)> = (0..streams * PACKETS).map(|i| {
+                        if grouped { (i / PACKETS, i % PACKETS) } else { (i % streams, i / streams) }
+                    }).collect();
+                    let started = Instant::now();
+                    let mut enqueue_ns = Vec::new();
+                    for &(stream, p) in &order {
+                        let mut command_id = id(PROCESS, stream as u32);
+                        command_id.sequence = p as u32;
+                        let command = Process {
+                            id: command_id, pitch_ramp: 0.0, target_pitch: 1.0,
+                            first_frame: 0, frame_count: FRAMES as u32, input_length: n as u32,
+                            input: base, output_length: BYTES as u32,
+                            output: base.wrapping_add(4096 + (stream * PACKETS + p) * BYTES),
+                        };
+                        let t = Instant::now();
+                        assert_eq!(XApuEnqueueCommand(handle, (&raw const command).cast(), std::ptr::null_mut()), S_OK);
+                        enqueue_ns.push(t.elapsed().as_nanos());
+                    }
+                    let enqueue_total = started.elapsed().as_nanos();
+                    for &(stream, p) in &order {
+                        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+                        let row = unsafe { result.assume_init() };
+                        let actual = (row.id.kind, row.id.stream, row.id.sequence, row.error, row.frames, row.output_length);
+                        assert_eq!(actual, (PROCESS, stream as u32, p as u32, S_OK, FRAMES as u32, BYTES as u32));
+                    }
+                    let wall_ns = started.elapsed().as_nanos();
+                    assert_eq!(PROFILE_JOBS.load(Relaxed), (streams * PACKETS) as u64);
+                    for stream in 0..streams {
+                        for p in 0..PACKETS {
+                            let ptr = base.wrapping_add(4096 + (stream * PACKETS + p) * BYTES);
+                            let bytes = unsafe { std::slice::from_raw_parts(ptr, BYTES) };
+                            assert_eq!(bytes, expected[p].as_slice(), "stream={stream} packet={p}");
+                        }
+                    }
+                    assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), PENDING_RESULTS);
+                    assert_eq!(XApuDisconnect(handle), S_OK);
+                    enqueue_ns.sort_unstable();
+                    let p95 = enqueue_ns[(enqueue_ns.len() * 95).div_ceil(100) - 1];
+                    let p99 = enqueue_ns[(enqueue_ns.len() * 99).div_ceil(100) - 1];
+                    println!("BATCH15_APU_PROFILE workers={} streams={streams} grouped={grouped} sample={sample} jobs={} yields={} wait_ns={} enqueue_ns={enqueue_total} enqueue_p95_ns={p95} enqueue_p99_ns={p99} wall_ns={wall_ns}",
+                        decode_threads(), streams * PACKETS, PROFILE_YIELDS.load(Relaxed), PROFILE_WAIT_NS.load(Relaxed));
+                }
+            }
         }
     }
 }
