@@ -1545,6 +1545,126 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn b9_mesh_query_fixture() -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let host=host().expect("native host");
+        assert!(host.mesh_shaders(), "required mesh shader support");
+        let (ms,ps)=match (std::env::var_os("DEV2_MESH_MS_DXIL"),std::env::var_os("DEV2_MESH_PS_DXIL")) {
+            (Some(ms),Some(ps))=>(std::fs::read(ms).expect("precompiled mesh fixture"),std::fs::read(ps).expect("precompiled pixel fixture")),
+            (None,None)=>{
+                let dxc=dxc().expect("SDK dxc");
+                let dir=tempfile::tempdir().unwrap();
+                (compile(&dxc,dir.path(),r#"
+struct V { float4 p : SV_Position; };
+[outputtopology("triangle")] [numthreads(1,1,1)]
+void main(out vertices V v[3],out indices uint3 t[1]) {
+    SetMeshOutputCounts(3,1);
+    v[0].p=float4(-1,-1,0.5,1);
+    v[1].p=float4(-1,3,0.5,1);
+    v[2].p=float4(3,-1,0.5,1);
+    t[0]=uint3(0,1,2);
+}
+"#,"ms_6_5"),compile(&dxc,dir.path(),PS,"ps_6_5"))
+            }
+            _=>panic!("both precompiled fixture paths required"),
+        };
+        let (root,blob)=root_signature(&host.device,&[],&[],false).unwrap();
+        let mut g=GraphicsState::default();
+        g.depth.DepthEnable=false.into();
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        let name=super::super::library::name("b9 mesh query fixture",&blob,&[&ms,&ps],&g.describe());
+        let pso=mesh_pipeline(&host.device,&root,code(&ms),code(&ps),&g,g.sample_mask,false,&name).unwrap();
+        (root,pso)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "independent disabled mesh diagnostic performance"]
+    fn b9_mesh_disabled_independent() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_SAMPLE_DESC};
+        let host=crate::host::host().expect("native host");
+        let (root,pso)=crate::pipeline::host::b9_mesh_query_fixture();
+        assert_eq!(std::env::var("VICTORY_MESH_TIMESTAMPS").as_deref(),Ok("0"));
+        let arg=D3D12_INDIRECT_ARGUMENT_DESC {Type:D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,..Default::default()};
+        let mut sig:Option<ID3D12CommandSignature>=None;
+        unsafe {host.device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride:12,NumArgumentDescs:1,pArgumentDescs:&arg,NodeMask:0,
+        },None::<&ID3D12RootSignature>,&mut sig).unwrap();}
+        let sig=sig.unwrap();
+        let (args,ptr)=host.upload_buffer(24).unwrap();
+        let (count,count_ptr)=host.upload_buffer(4).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping([1u32,1,1,1,1,1].as_ptr(),ptr.cast::<u32>(),6);
+            count_ptr.cast::<u32>().write(1);
+        }
+        let mut tex:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES {
+            Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()
+        },D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,MipLevels:1,
+            Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+        },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut tex).unwrap();}
+        let tex=tex.unwrap();
+        let rb=host.read_back_buffer(1024).unwrap();
+        for indirect in [false,true] {
+        for count_dispatch in [16u32,128] {
+        for sample in 0..4 {
+            let list=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&tex),None);
+            let l6=list.list.cast::<ID3D12GraphicsCommandList6>().unwrap();
+            unsafe {
+                l6.ClearRenderTargetView(rtv,&[0.0;4],None);
+                l6.OMSetRenderTargets(1,Some(&rtv),false,None);
+                l6.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                l6.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                l6.SetGraphicsRootSignature(&root);
+                l6.SetPipelineState(&pso);
+            }
+            let start=std::time::Instant::now();
+            for _ in 0..count_dispatch {
+            
+            unsafe {
+                if indirect {l6.ExecuteIndirect(&sig,2,&args,0,Some(&count),0);}
+                else {l6.DispatchMesh(1,1,1);}
+            }
+            
+            }
+            let record=start.elapsed().as_nanos();
+            unsafe {
+                l6.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let src=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&tex),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                };
+                let dst=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&rb),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                        Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}
+                    }}
+                };
+                l6.CopyTextureRegion(&dst,0,0,0,&src,None);
+                l6.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                list.close();
+                host.execute(&[&list]);
+                let total=start.elapsed().as_nanos();
+                list.reset();
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr=std::ptr::null_mut();
+                rb.Map(0,None,Some(&mut ptr)).unwrap();
+                for y in 0..4 {
+                    assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>().add(y*256),16), &[255u8;16]);
+                }
+                rb.Unmap(0,None);
+                println!("B9_DISABLED_AB_EXACT indirect={} dispatches={} sample={} record_ns={} total_ns={}",u32::from(indirect),count_dispatch,sample,record,total);
+            }
+        }
+        }
+        }
+    }
+
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
         let mut t = D3D12_RT_FORMAT_ARRAY {
             NumRenderTargets: formats.len() as u32,
@@ -1937,3 +2057,6 @@ mod tests {
         let _ = offsets(&inputs);
     }
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) use tests::b9_mesh_query_fixture;
