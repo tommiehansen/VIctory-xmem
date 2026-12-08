@@ -11473,3 +11473,104 @@ fn dr18_empty_native_submission_inline_storage() {
     assert_eq!(heap.len(),65);
     assert!(heap.iter().all(Option::is_some));
 }
+
+#[cfg(test)]
+#[test]
+fn batch3_empty_single_confirm() {
+    use std::{hint::black_box,time::Instant};
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    for active in [true,false] {
+        let list=host.new_list().unwrap();
+        if active {unsafe{list.list.barriers(&[crate::indirect::uav_barrier()]);}}
+        list.close();
+        assert_eq!(list.list.closed_empty(),!active);
+        let run=|candidate:bool| {
+            DR18_OMIT_EMPTY.set(candidate);
+            let before=*host.submitted.lock().unwrap();
+            let start=Instant::now();
+            for _ in 0..16 {host.execute(black_box(&[&list]));}
+            let elapsed=start.elapsed().as_nanos();
+            assert_eq!(DR18_BODY_CENSUS.get(),(1,usize::from(!active),0));
+            assert_eq!(*host.submitted.lock().unwrap(),before+16);
+            assert!(unsafe{host.fence.GetCompletedValue()}>=before+16);
+            elapsed
+        };
+        run(false);run(true);
+        for block in 0..64 {
+            let order=if block%2==0 {[false,true,true,false]} else {[true,false,false,true]};
+            let (mut ns,mut aa)=([0u128;4],[0u128;4]);
+            if block%2==0 {
+                for (i,candidate) in order.into_iter().enumerate(){ns[i]=run(candidate);}
+                for t in &mut aa {*t=run(false);}
+            } else {
+                for t in &mut aa {*t=run(false);}
+                for (i,candidate) in order.into_iter().enumerate(){ns[i]=run(candidate);}
+            }
+            println!("BATCH3_EMPTY_SINGLE active={active} block={block} order={order:?} ns={ns:?} aa={aa:?} oracle=exact");
+        }
+    }
+    DR18_OMIT_EMPTY.set(true);
+}
+
+#[cfg(test)]
+#[test]
+fn batch3_empty_held_indirect() {
+    use windows::core::s;
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let source=r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer output_data : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { uint old; output_data.InterlockedAdd(0,1,old); }
+"#;
+    let mut blob:Option<ID3DBlob>=None;
+    unsafe {
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("worker"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut blob,None).unwrap();
+    }
+    let blob=blob.unwrap();
+    let bytes=unsafe{std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(),blob.GetBufferSize())};
+    let root:ID3D12RootSignature=unsafe{host.device.CreateRootSignature(0,bytes).unwrap()};
+    let pso=unsafe{host.device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature:std::mem::transmute_copy(&root),
+        CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+        ..Default::default()
+    }).unwrap()};
+    let arg=D3D12_INDIRECT_ARGUMENT_DESC {Type:D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,..Default::default()};
+    let mut signature:Option<ID3D12CommandSignature>=None;
+    unsafe {host.device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride:12,NumArgumentDescs:1,pArgumentDescs:&arg,NodeMask:0,
+    },None::<&ID3D12RootSignature>,&mut signature).unwrap();}
+    let signature=signature.unwrap();
+    let (args,ap)=host.shared_buffer(65536).unwrap();
+    let (out,op)=host.shared_buffer(65536).unwrap();
+    unsafe {
+        for (i,n) in [1u32,1,1,1,1,1].into_iter().enumerate(){ap.cast::<u32>().add(i).write(n);}
+    }
+    for candidate in [false,true] {
+        DR18_OMIT_EMPTY.set(candidate);
+        for joined in [false,true] {
+            unsafe{op.cast::<u32>().write(0);}
+            let empty=host.new_list().unwrap();empty.close();
+            let list=host.new_list().unwrap();
+            unsafe {
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(0,out.GetGPUVirtualAddress());
+            }
+            list.list.hold(crate::indirect::merge::Held{signature:signature.clone(),buffer:args.clone(),at:0,records:1});
+            if joined {assert!(list.list.join(signature.clone()));}
+            list.close();
+            assert!(!list.list.closed_empty());
+            host.execute(&[&empty,&list]);
+            assert_eq!(DR18_BODY_CENSUS.get(),(2,1,usize::from(candidate)));
+            assert_eq!(unsafe{op.cast::<u32>().read_volatile()},if joined{2}else{1});
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            println!("BATCH3_EMPTY_HELD candidate={candidate} joined={joined} oracle=exact");
+        }
+    }
+    DR18_OMIT_EMPTY.set(true);
+}

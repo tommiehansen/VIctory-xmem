@@ -1,0 +1,25 @@
+name: Batch 3 singleton submission and held indirect confirmation
+on:
+  push:
+    branches: ['dev/batch3-776-single-confirm-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib batch3_empty_ -- --nocapture --test-threads=1 2>&1 | tee confirm.log
+          test "$(grep -c 'BATCH3_EMPTY_SINGLE .*oracle=exact' confirm.log)" -eq 128
+          test "$(grep -c 'BATCH3_EMPTY_HELD .*oracle=exact' confirm.log)" -eq 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch3-776-single-confirm
+          path: confirm.log
