@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "af015d201ae789040e5b6da61d77b2514efdc71b",
+  "candidate": "013ce41be8682aa1cb7f439db110ae65d3d91a2e",
+  "inputs": {
+    "job/export.py": "941cd0858bfeb3238b9e8cd1600c7a0663395485",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch15-apu-ready-stream-paired-exact"
+}
