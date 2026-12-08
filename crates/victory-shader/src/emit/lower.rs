@@ -8274,8 +8274,9 @@ impl<'a> Lower<'a> {
     fn lds_xor_tile_eligible(&self) -> bool {
         if self.x.native.stage != HwStage::Cs
             || !matches!(&self.x.native.io, StageIo::Cs(cs) if cs.threads == [32, 1, 1])
-            || self.s.title_lds_dwords != 1024 || self.s.lds_dwords != 1024
-            || !lds_bounds_on() || self.s.lds_sink.is_some()
+            || self.s.title_lds_dwords != 1024
+            || !matches!((self.s.lds_dwords, self.s.lds_sink), (1024, None) | (1025, Some(1024)))
+            || !lds_bounds_on()
             || self.split_lds || self.exchange.is_some()
             || crate::spill::is_spilled(self.x.native)
             || self.ray_probe || self.loop_probe || self.write_pages || self.fault_tag.is_some()
@@ -8722,6 +8723,14 @@ impl<'a> Lower<'a> {
                         Some(g) => self.s.m.select(c, g, clamped, sink_v),
                         None => clamped,
                     };
+                    // remap the logical tile, but keep the private write sink fixed
+                    let idx = if xor_tile {
+                        let five = self.s.m.i32(5);
+                        let mask = self.s.m.i32(31);
+                        let row = self.s.m.bin(c, Bin::LShr, idx, five);
+                        let row = self.s.m.bin(c, Bin::And, row, mask);
+                        self.s.m.bin(c, Bin::Xor, idx, row)
+                    } else { idx };
                     let p = self.s.m.element(c, lds, idx);
                     self.s.m.store(c, p, x);
                 }
