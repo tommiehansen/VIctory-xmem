@@ -1,0 +1,34 @@
+name: DR15 isolated gather probe
+on:
+  push:
+    branches: ['dev/dr15-semantic-gather-20261208']
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_MODE: semantic
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native staging versus gather, matched arms
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dr15-gather-logs | Out-Null
+          $arms = @(0,1,1,0,1,0,0,1)
+          for ($i=0; $i -lt $arms.Length; $i++) {
+            $env:VICTORY_SEMANTIC_GATHER = "$($arms[$i])"
+            $log = "dr15-gather-logs/arm-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($arms[$i] -eq 1) {
+              if (-not (Select-String -Quiet -Path $log -Pattern 'DR15_GATHER_CONTROL.*exact=1')) { throw "missing gather correctness evidence" }
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr15-gather-raw
+          path: dr15-gather-logs

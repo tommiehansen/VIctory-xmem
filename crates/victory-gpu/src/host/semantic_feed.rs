@@ -873,6 +873,7 @@ fn dr15_submission_replay_exact() {
     let mode=std::env::var("DR15_REPLAY_MODE").expect("baseline or semantic");
     assert!(mode=="baseline" || mode=="semantic");
     let semantic=mode=="semantic";
+    let gather=std::env::var_os("VICTORY_SEMANTIC_GATHER").is_some_and(|v|v=="1");
     let blocking=match std::env::var("DR15_REPLAY_BLOCKING").as_deref(){
         Ok("0")|Err(_)=>false,
         Ok("1")=>true,
@@ -1002,6 +1003,8 @@ fn dr15_submission_replay_exact() {
             assert_eq!(clock_watch_after,1,"legacy path must retain its clock waiter");
         }
         let wall_ns=begin.elapsed().as_nanos() as u64;
+        let gathers=send::DR15_GATHER_DISPATCHES.swap(0,Ordering::Relaxed);
+        assert_eq!(gathers,u64::from(gather && semantic && kind==3),"actual burst gather activation, no clean/dense/sparse activation");
         assert_eq!(super::DR15_IDLE_EFFECTS_SKIPPED.replace(0),usize::from(semantic && idle_proof),
             "exact idle proof must activate only on native recordings without publication effects");
         if timed {
@@ -1095,6 +1098,38 @@ fn dr15_submission_replay_exact() {
             back.Unmap(0,None);
         }
         println!("DR15_STAGED_OVERLAY_EXACT captured=192 uploaded=128 regions=3");
+        if gather{
+            let _=crate::shadow::card_stats();
+            let before_direct=send::DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed);
+            let before_staged=send::STAGED_BYTES.load(Ordering::Relaxed);
+            // Eight independent overlaps; last writer wins and later live
+            // title writes must not be observed by the GPU gather.
+            for i in 0..8usize{
+                let at=4096*(i+1)+64;
+                for (offset,value) in [(0,0x55u8),(64,0xaau8)]{
+                    let from=at+offset;
+                    unsafe{std::ptr::write_bytes((base+from) as *mut u8,value,128);}
+                    expected[from..from+128].fill(value);
+                    events::graphics_written(base+from,128,0);
+                }
+                unsafe{std::ptr::write_bytes((base+at) as *mut u8,0xff,192);}
+            }
+            let overlap=host.new_list().expect("gather overlap");
+            overlap.mark_semantic_use();overlap.keep(&shadow.buffer);overlap.keep(&back);
+            unsafe{overlap.list.CopyBufferRegion(&back,0,&shadow.buffer,0,n as u64);}
+            overlap.close();host.execute(&[&overlap]);
+            let [uploaded,runs,_,_]=crate::shadow::card_stats();
+            assert_eq!((uploaded,runs),(1536,16));
+            assert_eq!(send::DR15_GATHER_DISPATCHES.swap(0,Ordering::Relaxed),1);
+            assert_eq!(send::DIRECT_CAPTURE_BYTES.load(Ordering::Relaxed)-before_direct,2048);
+            assert_eq!(send::STAGED_BYTES.load(Ordering::Relaxed)-before_staged,1536);
+            unsafe{
+                let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),n),expected.as_slice());
+                back.Unmap(0,None);
+            }
+            println!("DR15_GATHER_OVERLAY_EXACT captured=2048 uploaded=1536 regions=16 dispatches=1");
+        }
     }
     for (frame,kind,upload,consumer,gap,wait,[pre_queue,body_queue,signal]) in gpu_trace {
         println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait} pre_queue_cpu_ns={pre_queue} body_queue_cpu_ns={body_queue} signal_cpu_ns={signal} separate={}",u8::from(separate));
@@ -1118,6 +1153,7 @@ fn dr15_submission_replay_exact() {
     }
     println!("DR15_FENCE_CONTROL mode={mode} blocking={} frames={frames}",u8::from(blocking));
     println!("DR15_IDLE_PROOF_CONTROL mode={mode} enabled={} frames={frames} exact=1",u8::from(idle_proof));
+    println!("DR15_GATHER_CONTROL mode={mode} enabled={} frames={frames} burst_dispatches={} exact=1",u8::from(gather),if semantic && gather{frames/4}else{0});
     if semantic && forced_separate.is_none() && !timing_control{
         assert_eq!(policy_counts,[0,0,(frames*3/4) as u64],
             "strict replay must execute the synchronous direct decay policy");

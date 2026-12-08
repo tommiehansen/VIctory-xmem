@@ -78,6 +78,44 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
+// Opt-in candidate: one workgroup per disjoint final destination run.
+// Read immutable upload bytes on the GPU; CPU never reads WC staging.
+const EVENT_GATHER: &str = r#"
+#define RS "SRV(t0), SRV(t1), UAV(u0)"
+ByteAddressBuffer source : register(t0);
+ByteAddressBuffer plan : register(t1);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+    uint3 r = plan.Load3(group.x * 16u);
+    for (uint at = lane.x * 4u; at < r.z; at += 256u)
+        card.Store(r.y + at, source.Load(r.x + at));
+}
+"#;
+
+fn gather_enabled()->bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEMANTIC_GATHER").is_some_and(|v|v=="1"))
+}
+
+fn gather_pass(host:&Host)->Option<&'static Pass>{
+    static PASS:OnceLock<Option<Pass>>=OnceLock::new();
+    PASS.get_or_init(||{
+        let code=compile(EVENT_GATHER,windows::core::s!("main"),windows::core::s!("cs_5_1")).ok()?;
+        unsafe{
+            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,&code).ok()?;
+            let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.as_ptr().cast(),BytecodeLength:code.len()},
+                ..Default::default()
+            }).ok()?;
+            name(&pso,||"victory: semantic immutable event gather".into());
+            Some(Pass{root,pso})
+        }
+    }).as_ref()
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
     buffer: ID3D12Resource,
@@ -995,14 +1033,69 @@ fn ordered_copy_runs(writes:&[crate::semantic_heap::Capture])
     })
 }
 
+struct GatherUpload {
+    meta:Memory,
+    pass:&'static Pass,
+}
+
+impl GatherUpload {
+    fn new(host:&Host,dest:&ID3D12Resource,runs:&[MappedRun],bytes:u64)->Option<Self>{
+        if !gather_enabled() || !(8..=128).contains(&runs.len()) || bytes>16<<10{return None;}
+        let first=runs.first()?.source.as_ref()?;
+        let desc=unsafe{dest.GetDesc()};
+        if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0==0{return None;}
+        // Validate every bound before allocation or GPU publication. All
+        // source slices belong to the same retained arena, no CPU reread.
+        if !runs.iter().all(|r|{
+            r.source.as_ref().is_some_and(|s|std::sync::Arc::ptr_eq(&s.memory,&first.memory))
+            && r.len!=0 && r.len<=SHORT && r.at%4==0 && r.offset%4==0 && r.len%4==0
+            && r.at.checked_add(r.len).is_some_and(|end|end as u64<=desc.Width && end<=u32::MAX as usize)
+            && r.offset.checked_add(r.len as u64).is_some_and(|end|end<=first.memory.size && end<=u32::MAX as u64)
+        }){return None;}
+        let pass=gather_pass(host)?;
+        let meta=memory(host,(runs.len()*16) as u64)?;
+        for (i,r) in runs.iter().enumerate(){
+            let words=[r.offset as u32,r.at as u32,r.len as u32,0];
+            // Exclusive metadata reservation; all four dwords initialized.
+            unsafe{std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(),(meta.data+i*16) as *mut u8,16);}
+        }
+        #[cfg(target_arch="x86_64")]
+        unsafe{std::arch::x86_64::_mm_sfence();}
+        #[cfg(not(target_arch="x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Some(Self{meta,pass})
+    }
+
+    unsafe fn record(&self,list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource,runs:&[MappedRun]){
+        let source=&runs[0].source.as_ref().expect("gather arena").memory.buffer;
+        // Only a separate DIRECT prelude: COMMON buffer promotion and
+        // ExecuteCommandLists decay are identical to the existing scatter
+        // contract. Never record this on COPY or inline into the consumer.
+        unsafe{
+            list.SetComputeRootSignature(&self.pass.root);
+            list.SetPipelineState(&self.pass.pso);
+            list.SetComputeRootShaderResourceView(0,source.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(1,self.meta.buffer.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2,dest.GetGPUVirtualAddress());
+            list.Dispatch(runs.len() as u32,1,1);
+        }
+        #[cfg(test)]
+        DR15_GATHER_DISPATCHES.fetch_add(1,Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(super) static DR15_GATHER_DISPATCHES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
 struct MappedUpload {
     runs:Vec<MappedRun>,
+    gather:Option<GatherUpload>,
     fallback:Option<Memory>,
     bytes:u64,
 }
 
 impl MappedUpload {
-    fn new(host:&Host,writes:&[crate::semantic_heap::Capture],ranges:&[crate::semantic_ranges::CopyRange])->Option<Self> {
+    fn new(host:&Host,dest:&ID3D12Resource,writes:&[crate::semantic_heap::Capture],ranges:&[crate::semantic_ranges::CopyRange])->Option<Self> {
         let mut runs=Vec::with_capacity(ranges.len());
         let mut needed=0u64;
         let mut bytes=0u64;
@@ -1044,10 +1137,15 @@ impl MappedUpload {
                 prior.len+=next.len;true
             }else{false}
         });
-        Some(Self{runs,fallback,bytes})
+        let gather=GatherUpload::new(host,dest,&runs,bytes);
+        Some(Self{runs,gather,fallback,bytes})
     }
 
     unsafe fn record(&self,list:&ID3D12GraphicsCommandList,dest:&ID3D12Resource) {
+        if let Some(gather)=&self.gather{
+            unsafe{gather.record(list,dest,&self.runs);}
+            return;
+        }
         for r in &self.runs {
             let source=match &r.source {
                 Some(s)=>&s.memory.buffer,
@@ -1060,6 +1158,7 @@ impl MappedUpload {
     }
 
     unsafe fn finished(self) {
+        if let Some(gather)=self.gather {give_back(gather.meta);}
         if let Some(memory)=self.fallback {give_back(memory);}
         for r in self.runs {
             if let Some(s)=r.source {
@@ -1262,7 +1361,7 @@ impl EventUpload {
             logical+=staged.len as u64;
             true
         });
-        if ordered {
+        if ordered && !(gather_enabled() && (8..=128).contains(&runs) && logical<=16<<10) {
             STATS[0].fetch_add(logical,Ordering::Relaxed);
             STATS[1].fetch_add(runs,Ordering::Relaxed);
             STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
@@ -1293,7 +1392,7 @@ impl EventUpload {
             &multiple
         };
         if captured.writes.iter().any(|w|w.staged().is_some()) {
-            let mapped=MappedUpload::new(host,&captured.writes,final_ranges)?;
+            let mapped=MappedUpload::new(host,&dest,&captured.writes,final_ranges)?;
             STATS[0].fetch_add(mapped.bytes,Ordering::Relaxed);
             STATS[1].fetch_add(mapped.runs.len() as u64,Ordering::Relaxed);
             STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
@@ -1331,9 +1430,10 @@ impl EventUpload {
 
     pub(super) fn destination(&self) -> &ID3D12Resource { &self.dest }
 
-    // These plans end in COPY_DEST, with no compute scatter or UAV writes.
+    // Copy-only plans end in COPY_DEST. Gather requires its own direct call.
     pub(super) fn copy_only(&self) -> bool {
-        matches!(&self.data, EventData::Ordered(..) | EventData::Mapped(..))
+        matches!(&self.data, EventData::Ordered(..))
+            || matches!(&self.data,EventData::Mapped(mapped) if mapped.gather.is_none())
             || matches!(&self.data,EventData::Packed(_,copy,_) if copy.pairs.1==0)
     }
 
