@@ -87,6 +87,8 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
+pub(crate) mod lean_real;
+
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
 /// host DXR 1.1 structures too, and the translator lifts the console's
@@ -9682,8 +9684,10 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
-    let Some(mgr) = manager() else { return };
     let (lo, hi) = (at as u64, (at as u64).saturating_add(len as u64));
+    // lean-builder decisions happen before the HWRT tap
+    crate::builder_lean::title_memory_freed(lo, hi);
+    let Some(mgr) = manager() else { return };
     let inside = |va: u64| lo <= va && va < hi;
     // (Diagnostics: the TLAS addresses among those dropped.)
     let mut tlases = Vec::new();
