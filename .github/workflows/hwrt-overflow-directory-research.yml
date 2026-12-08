@@ -1,0 +1,71 @@
+name: HWRT overflow directory causal research
+on:
+  push:
+    branches:
+      - hwrt/research-overflow-directory-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 470ae58fba243ab9fa0b94b62a771c2f254afd91
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Isolate band-directory hash only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "470ae58fba243ab9fa0b94b62a771c2f254afd91"
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("crates/victory-gpu/src/hwrt/freed.rs")
+          src=p.read_text()
+          old="Bands(HashMap<u64, Shard<K, V>>)"
+          assert src.count(old)==1
+          src=src.replace(old,"Bands(DirectMap<u64, Shard<K, V>>)")
+          old="""*self = Self::Bands(HashMap::from([(
+                                  band,
+                                  std::mem::replace(shard, Shard::new()),
+                              )]));"""
+          # Preserve the exact old inner map, change only its directory.
+          import re
+          src,n=re.subn(r"\*self = Self::Bands\(HashMap::from\(\[\(\s*band,\s*std::mem::replace\(shard, Shard::new\(\)\),\s*\)\]\)\);","let mut bands = HashMap::with_hasher(DirectHashBuilder(RandomState::new().hash_one(band)));\n                    bands.insert(band, std::mem::replace(shard, Shard::new()));\n                    *self = Self::Bands(bands);",src)
+          assert n==1
+          Path("tools/hwrt-qualification/freed_directory.rs").write_text(src)
+          PY
+          rustc --edition=2024 -Awarnings -O tools/hwrt-qualification/dense_registry.rs -o dense.exe
+          ./dense.exe | tee dense.csv
+          python - <<'PY'
+          from collections import defaultdict
+          from statistics import median
+          data=defaultdict(lambda:defaultdict(lambda:[[],[],[],[]]))
+          digests=defaultdict(set)
+          for line in open("dense.csv"):
+              tag,shape,work,n,b,arm,ns,digest=line.strip().split(",")
+              assert tag=="DENSE" and int(ns)>0
+              key=tuple(map(int,(shape,work,n)))
+              data[key][int(b)][int(arm)].append(int(ns))
+              digests[key].add(digest)
+          assert set(data)=={(s,w,n) for s in range(3) for w in range(5) for n in (1024,12288)}
+          for key,rows in sorted(data.items()):
+              assert set(rows)==set(range(12)) and len(digests[key])==1
+              assert all(all(len(a)==2 for a in arms) for arms in rows.values())
+              vs_index=median([100*(median(arms[3])/median(arms[1])-1) for arms in rows.values()])
+              vs_flat=median([100*(median(arms[3])/median(arms[0])-1) for arms in rows.values()])
+              print("DIRECTORY_DIAGNOSTIC",key,"vs_index",vs_index,"vs_flat",vs_flat)
+          print("Diagnostic only; no production acceptance.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: directory-research-${{ matrix.os }}
+          path: dense.csv
+          if-no-files-found: warn
