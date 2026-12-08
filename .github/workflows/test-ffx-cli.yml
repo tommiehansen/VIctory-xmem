@@ -1,0 +1,49 @@
+name: Series S FidelityFX CLI preflight
+on:
+  push:
+    branches: ['ci/140-ffx-cli-20261208']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 27bb9ef53f5338c7595c49242b57276ac6db9055
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check CLI warning without loading a title
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | grep -Fx 27bb9ef53f5338c7595c49242b57276ac6db9055
+          git rev-parse HEAD^ | grep -Fx f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+          cargo build --locked --release -p victory --bin victory
+          export VICTORY_MENU_STATE="$(cygpath -w "$PWD/evidence/menu")"
+          export VICTORY_FSR=0 VICTORY_FSR_HOST=0 VICTORY_WARM=0
+          export VICTORY_FFX_SCALE=0.83
+          for console in series-s series-x; do
+            set +e
+            ./target/release/victory.exe run absent-test-image.exe --console "$console" >"evidence/$console.log" 2>&1
+            rc=$?
+            set -e
+            cat "evidence/$console.log"
+            test "$rc" != 0
+            grep -F 'reading absent-test-image.exe' "evidence/$console.log"
+            if [ "$console" = series-s ]; then
+              grep -F 'VICTORY_FFX_SCALE is off: custom FidelityFX render scale is not supported on Series S' "evidence/$console.log"
+              grep -Fx 'VICTORY_FFX_SCALE=custom FidelityFX render scale is not supported on Series S' evidence/menu/attention
+            else
+              if grep -F 'VICTORY_FFX_SCALE is off' "evidence/$console.log"; then exit 1; fi
+              test ! -f evidence/menu/attention
+            fi
+          done
+          echo FFX_CLI_GUARD_PASS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ffx-cli-guard
+          path: evidence/
