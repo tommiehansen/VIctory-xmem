@@ -3,11 +3,11 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-name=host::place::b10_direct_source_independent
+name=resource::tests::b10_guest_copy_fallback
 for arm in baseline candidate; do
-  if [[ "$arm" == baseline ]]; then pin=8d81d46bed17f1a4748da5e0d36ae0be825bb4fa; expected=0; else pin=569e4aa9a5f06738eca26acd116ba3cb8dd9d709; expected=2; fi
-  git init -q "$RUNNER_TEMP/direct-source-independent-$arm"
-  cd "$RUNNER_TEMP/direct-source-independent-$arm"
+  if [[ "$arm" == baseline ]]; then pin=c6d39312dfa7f1e89d3c5041fe66a5d437320658; else pin=c0668915e678399fbadd76e86c2543248e5f2352; fi
+  git init -q "$RUNNER_TEMP/guest-copy-fallback-$arm"
+  cd "$RUNNER_TEMP/guest-copy-fallback-$arm"
   git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$pin"
   git checkout --detach FETCH_HEAD
   test "$(git rev-parse HEAD)" = "$pin"
@@ -19,13 +19,10 @@ for arm in baseline candidate; do
   cp "$exe" "$out/$arm.exe"
   "$out/$arm.exe" --list | tr -d '\r' > "$out/$arm.test-list.txt"
   grep -Fx "$name: test" "$out/$arm.test-list.txt"
-  VICTORY_D3D12_WARP=1 "$out/$arm.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$arm.warp.log"
-  grep -F 'physical=false' "$out/$arm.warp.log"
-  test "$(grep -c 'B10_INDEPENDENT seed=' "$out/$arm.warp.log")" = 18
-  count="$(grep -c 'B10_INDEPENDENT seed=.*activated=true exact=1' "$out/$arm.warp.log" || true)"
-  test "$count" = "$expected"
+  VICTORY_D3D12_WARP=1 VICTORY_TEXTURE_DIRECT_SOURCE=1 "$out/$arm.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$arm.warp.log"
+  test "$(grep -c 'B10_GUEST_FALLBACK_EXACT seed=' "$out/$arm.warp.log")" = 48
   grep -F '1 passed; 0 failed' "$out/$arm.warp.log"
 done
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Windows independent direct-source preflight failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Windows guest copy fallback preflight failed: $LASTEXITCODE" }
