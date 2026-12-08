@@ -2851,7 +2851,7 @@ struct Deferred {
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
     /// Exact host texture owners named by non-transition resource barriers.
-    barrier_owners: ByCopy<std::sync::Arc<crate::resource::HostTexture>>,
+    barrier_owners: RetainedBarrierOwners,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -2923,6 +2923,31 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+}
+
+// The common single UAV or alias pair needs no heap allocation or hash lookup.
+#[derive(Default)]
+struct RetainedBarrierOwners {
+    first: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    second: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    overflow: Option<Box<ByCopy<std::sync::Arc<crate::resource::HostTexture>>>>,
+}
+
+impl RetainedBarrierOwners {
+    fn insert(&mut self, owner: std::sync::Arc<crate::resource::HostTexture>) {
+        for slot in [&mut self.first, &mut self.second] {
+            match slot {
+                Some(held) if std::sync::Arc::ptr_eq(held, &owner) => return,
+                None => {
+                    *slot = Some(owner);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let key = std::sync::Arc::as_ptr(&owner) as usize;
+        self.overflow.get_or_insert_with(Default::default).entry(key).or_insert(owner);
+    }
 }
 
 impl Deferred {
@@ -6953,8 +6978,7 @@ impl HostList {
     pub(crate) fn keep_barrier_owners(&self, owners: impl Iterator<Item = std::sync::Arc<crate::resource::HostTexture>>) {
         let mut deferred = self.deferred();
         for owner in owners {
-            let key = std::sync::Arc::as_ptr(&owner) as usize;
-            deferred.barrier_owners.entry(key).or_insert(owner);
+            deferred.barrier_owners.insert(owner);
         }
     }
 
