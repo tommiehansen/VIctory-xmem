@@ -243,9 +243,11 @@ fn placed_upload_only_exact() {
     for n in 0..len / 2 {
         unsafe { src.add(n).write((n.wrapping_mul(17) ^ (n >> 5)) as u8) };
     }
+    let dst = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+    assert!(!dst.is_null());
     let mut held = vec![0u8; len];
     let shadow = Shadow::unbacked(held.as_ptr() as u64, held.as_mut_ptr(), len as u64);
-    let placed = |bytes, card_only, from| Placed { dst: held.as_ptr() as usize, src: src as usize, len: bytes, shadow: shadow.clone(), from, card_only };
+    let placed = |bytes, card_only, from| Placed { dst: dst as usize, src: src as usize, len: bytes, shadow: shadow.clone(), from, card_only };
     for bytes in [len / 2, len] {
         let mut old = vec![0u8; bytes];
         copy_mapped(old.as_mut_ptr(), src, bytes, false);
@@ -261,7 +263,20 @@ fn placed_upload_only_exact() {
         assert_eq!(unsafe { std::slice::from_raw_parts(upload, bytes) }, old.as_slice());
         assert!(placed(bytes, true, None).prepare(true).is_none());
         assert!(placed(bytes, false, None).prepare(false).is_none());
-        assert_eq!(held, vec![0; len]);
+        assert!(unsafe { std::slice::from_raw_parts(dst, len) }.iter().all(|&b| b == 0));
+        for scratch in [None, Some(upload as usize)] {
+            let p = placed(bytes, false, scratch);
+            let baseline = p.baseline_prepare(true);
+            assert_eq!(baseline.as_deref(), Some(old.as_slice()));
+            assert_eq!(unsafe { std::slice::from_raw_parts(dst, bytes) }, old.as_slice());
+            unsafe { dst.write_bytes(0xa5, bytes) };
+            assert_eq!(p.prepare(true), baseline);
+            assert_eq!(unsafe { std::slice::from_raw_parts(dst, bytes) }, old.as_slice());
+            if scratch.is_some() {
+                assert_eq!(unsafe { std::slice::from_raw_parts(upload, bytes) }, old.as_slice());
+            }
+            unsafe { dst.write_bytes(0, len) };
+        }
         println!("DR14_PLACED_UPLOAD_EXACT bytes={bytes} removed_snapshot_bytes={bytes}");
     }
     // Paired preparation-only timings, with identical mapped destinations.
@@ -290,7 +305,34 @@ fn placed_upload_only_exact() {
             println!("PRC_PLACED_PREP bytes={bytes} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
         }
     }
+    // Unchanged title-copy path: actual baseline and candidate, same mapping.
+    for bytes in [len / 2, len] {
+        for scratch in [None, Some(upload as usize)] {
+            let p = placed(bytes, false, scratch);
+            let measure = |candidate: bool| {
+                let start = std::time::Instant::now();
+                for _ in 0..64 {
+                    let result = if candidate { p.prepare(true) } else { p.baseline_prepare(true) };
+                    assert!(result.is_some());
+                    std::hint::black_box(result);
+                }
+                start.elapsed().as_nanos() as f64 / 64.0
+            };
+            let _ = (measure(false), measure(true));
+            for pair in 0..16 {
+                let (baseline, candidate) = if pair % 2 == 0 {
+                    (measure(false), measure(true))
+                } else {
+                    let candidate = measure(true);
+                    (measure(false), candidate)
+                };
+                let (aa1, aa2) = (measure(false), measure(false));
+                println!("BATCH1_PLACED_FALLBACK bytes={bytes} scratch={} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2} aa1_ns={aa1:.2} aa2_ns={aa2:.2}", scratch.is_some());
+            }
+        }
+    }
     prepare_upload_only(usize::MAX, len, None);
+    assert_ne!(unsafe { VirtualFree(dst.cast(), 0, MEM_RELEASE) }, 0);
     std::mem::forget(held);
     assert_ne!(unsafe { VirtualFree(src.cast(), 0, MEM_RELEASE) }, 0);
 }
