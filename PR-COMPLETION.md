@@ -49,7 +49,7 @@ Published [#810](https://github.com/lobomfz/VIctory-xmem/pull/810) and [#811](ht
 
 ## HWRT — all four layers published
 
-**P0 Memory correction — implemented, qualification pending; do not publish yet:** [handoff and historical #713 user evidence](HWRT-P0-MEMORY-HANDOFF.md), exact `fde29e47f2fafc4df259609386eb4c94d55a3fb2`. Restores mandatory 512 MiB cache-owned budget and idle reclamation only. Preserve stable refs, await fresh tests and user approval before upstream updates.
+**P0 Memory correction — CPU PASS, WARP active, physical pending:** [handoff](HWRT-P0-MEMORY-HANDOFF.md), corrected production `9bd893a2461ce960b5546598b252a7546391ccba`; E0425 fixed, Bazzite 48100239703 4/4 exact (131072 inserts, 512 MiB cap), fixture `5e15fe5d`, public export 48100342806 active. User authorizes #833 fast-forward only after WARP/native lifetime PASS. Stable refs unchanged; preserve downstream draft/dependency gates.
 
 **Mandatory user rule:** uppercase `HWRT` in every HWRT title; dedicated `## Dependency Tree` after four required headings. All four descriptions updated. Draft release strictly sequential after all preceding merges and isolated diff verification, never all at Foundation merge. [HWRT informed](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/HWRT-ISSUE-658.md); PR-FORMAT updated. Foundation exact `305dfcb8` on live main `f31bd1a5` published [#825](https://github.com/lobomfz/VIctory-xmem/pull/825), mergeable/non-draft. [Foundation evidence](HWRT-FOUNDATION-HANDOFF.md): hosted 109 exact and 12/12 paired gates; physical 48043208618 RX9060XT/RADV 32 exact graph samples, four memory probes and DXR1.1 pipeline. LOCKhart07 and dyshay credited.
 
