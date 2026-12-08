@@ -854,7 +854,7 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: &View) -> Option<[u32; 2]> {
+fn inline_or_intern_words(view: &View) -> Option<[u32; 2]> {
     match view {
         View::Constant(address, size) => {
             #[cfg(windows)]
@@ -911,12 +911,12 @@ fn words_for(view: &View) -> Option<[u32; 2]> {
     views_read().entry_of(view)
 }
 
-fn owned_words_for(view: View) -> [u32; 2] {
-    words_for(&view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Owned(view)))
+fn words_for(view: View) -> [u32; 2] {
+    inline_or_intern_words(&view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Owned(view)))
 }
 
 fn borrowed_words_for(view: &View) -> [u32; 2] {
-    words_for(view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Borrowed(view)))
+    inline_or_intern_words(view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Borrowed(view)))
 }
 
 const SEEN: usize = 512;
@@ -1277,7 +1277,7 @@ fn record(handle: u64, view: View) {
         let [i, generation] = borrowed_words_for(&view);
         #[cfg(test)]
         let [i, generation] = if DR17_EAGER_VIEW.get() {
-            owned_words_for(view.clone())
+            batch7_original_words_for(view.clone())
         } else {
             borrowed_words_for(&view)
         };
@@ -1310,7 +1310,7 @@ fn record(handle: u64, view: View) {
         mirror(handle);
         return;
     }
-    let [i, generation] = owned_words_for(view);
+    let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     let words = [VIEW_TAG, i, generation];
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -2290,4 +2290,93 @@ fn dr17_borrow_view_lifecycle() {
     DR17_EAGER_VIEW.set(false);
     forget(owner);
     assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
+}
+
+#[cfg(all(test,windows))]
+impl Views {
+    fn batch7_original_entry(&mut self, view: View) -> [u32; 2] {
+        let i = match self.index.get(&view) {
+            Some(&i) => i,
+            None => {
+                let i = match self.free.pop() {
+                    Some(i) => {
+                        self.list[i as usize].0 = view.clone();
+                        i
+                    }
+                    None => {
+                        self.list.push((view.clone(), 1));
+                        self.list.len() as u32 - 1
+                    }
+                };
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    self.by_resource.entry(r).or_default().push(i);
+                }
+                #[cfg(windows)]
+                crate::records::entry_made(i, Some(&view));
+                self.index.insert(view, i);
+                i
+            }
+        };
+        [i, self.list[i as usize].1]
+    }
+}
+#[cfg(all(test,windows))]
+fn batch7_original_words_for(view: View) -> [u32; 2] {
+    match &view {
+        View::Constant(address, size) => {
+            #[cfg(windows)]
+            let size = &if *size >= 1 << 14 {
+                size.next_multiple_of(256).min(((1 << 14) - 1) << 8)
+            } else {
+                *size
+            };
+            #[cfg(windows)]
+            crate::um::cpu_pointer(*address, u64::from(*size), "inline constant descriptor");
+            if let Some(words) = constant_words(*address, *size) {
+                #[cfg(feature = "diagnostics")]
+                NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return words;
+            }
+        }
+        View::Placed(unordered, resource, desc) => {
+            let (shape, address) = shape_of(*unordered, resource, desc);
+            #[cfg(windows)]
+            if resource[0] == 1 {
+                if let Some((offset, len)) = crate::descriptor::host::buffer_range(&view) {
+                    crate::um::cpu_pointer(
+                        address.saturating_add(offset),
+                        len,
+                        "inline placed buffer descriptor",
+                    );
+                }
+            } else {
+                crate::um::cpu_ask(address, 1, "inline placed texture descriptor");
+            }
+            if address >> PLACED_ADDRESS_BITS == 0 {
+                // Nearly every placed view has a shape seen before.
+                let shape = match shape_seen(&shape) {
+                    Some(number) => Some(number),
+                    None => {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let number = known.or_else(|| views_write().shape(shape));
+                        if let Some(number) = number {
+                            shape_see(&shape, number);
+                        }
+                        number
+                    }
+                };
+                if let Some(shape) = shape {
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return placed_words(shape, address);
+                }
+            }
+        }
+        _ => {}
+    }
+    // A view written before keeps its entry and generation.
+    if let Some(words) = views_read().entry_of(&view) {
+        return words;
+    }
+    views_write().batch7_original_entry(view)
 }
