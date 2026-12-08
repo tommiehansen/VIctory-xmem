@@ -46,7 +46,8 @@ struct Registry {
     ownership_known: bool,
     events: [Span; MAX_NATIVE_RANGES],
     event_count: usize,
-    event_cut: Option<Boundary>,
+    // An ownership epoch change always clears this revision.
+    event_revision: u64,
     event_sealed: bool,
     event_overflow: bool,
     event_consumed: bool,
@@ -56,6 +57,7 @@ struct Registry {
     creating: BTreeSet<usize>,
     objects: BTreeSet<usize>,
     locks: BTreeSet<usize>,
+    audit: bool,
     writes: [u64; 9],
     bytes: u64,
     flips: u64,
@@ -70,11 +72,11 @@ impl Default for Registry {
             boundary: Boundary { revision: 1, epoch: 1 },
             reservations: BTreeMap::new(), gpu: Vec::new(), ownership_known: false,
             events: [Span { start: 0, end: 0 }; MAX_NATIVE_RANGES],
-            event_count: 0, event_cut: None, event_sealed: false,
+            event_count: 0, event_revision: 0, event_sealed: false,
             event_overflow: false, event_consumed: false, event_ordered: true,
             regions: Vec::new(),
             transient: None, creating: BTreeSet::new(), objects: BTreeSet::new(),
-            locks: BTreeSet::new(), writes: [0; 9], bytes: 0,
+            locks: BTreeSet::new(), audit: true, writes: [0; 9], bytes: 0,
             flips: 0, observed: 0, invalid_cuts: 0, poisoned: false,
         }
     }
@@ -93,14 +95,14 @@ impl Registry {
     }
     fn clear_events(&mut self) {
         self.event_count = 0;
-        self.event_cut = None;
+        self.event_revision = 0;
         self.event_sealed = false;
         self.event_overflow = false;
         self.event_consumed = false;
         self.event_ordered = true;
     }
     fn seal(&mut self) -> Boundary {
-        if self.event_cut == Some(self.boundary) { self.event_sealed = true; }
+        if self.event_revision == self.boundary.revision { self.event_sealed = true; }
         self.cut()
     }
     fn cut(&self) -> Boundary {
@@ -138,18 +140,27 @@ impl Registry {
             && self.regions.iter().any(|r| r.contains(span))
     }
     fn written(&mut self, span: Span, event: u8) {
-        let Some(count) = self.writes.get_mut(event as usize) else {
+        if event as usize >= self.writes.len() {
             self.poisoned = true; return;
-        };
-        *count = count.saturating_add(1);
-        self.bytes = self.bytes.saturating_add((span.end - span.start) as u64);
+        }
+        // Statistics are for observation mode only; native consumers still
+        // take exactly the same revision and event proof. Avoid touching
+        // diagnostic counters on the measured production callback.
+        if self.audit {
+            self.writes[event as usize] = self.writes[event as usize].saturating_add(1);
+            self.bytes = self.bytes.saturating_add((span.end - span.start) as u64);
+        }
         // A new announcement after the original queue boundary starts a
         // new group. An unrelated revision or ownership change invalidates
         // the old group; no historical dirty authority is reused.
-        if self.event_sealed || self.event_cut != Some(self.boundary) {
+        if self.event_sealed || self.event_revision != self.boundary.revision {
             self.clear_events();
         }
-        self.advance(false);
+        // Only the revision changes on a finalized write.
+        let Some(revision) = self.boundary.revision.checked_add(1) else {
+            self.poisoned = true; return;
+        };
+        self.boundary.revision = revision;
         if self.event_count == MAX_NATIVE_RANGES {
             self.event_overflow = true;
         } else {
@@ -159,7 +170,7 @@ impl Registry {
             self.events[self.event_count] = span;
             self.event_count += 1;
         }
-        self.event_cut = Some(self.boundary);
+        self.event_revision = revision;
     }
     // Prove the whole enclosing CPU-owned interval once, then every
     // authoritative dirty range. The ordered case is a linear merge;
@@ -167,7 +178,7 @@ impl Registry {
     // No coverage may be inferred across gaps or a GPU-owned byte.
     fn native_ranges(&self, cut: Boundary, base: usize, ranges: &[(usize,usize)]) -> bool {
         if !self.ownership_known || !self.valid(cut) || cut != self.boundary
-            || self.event_cut != Some(cut) || !self.event_sealed
+            || self.event_revision != cut.revision || !self.event_sealed
             || self.event_overflow || self.event_consumed
             || ranges.is_empty() || ranges.len() > MAX_NATIVE_RANGES {
             return false;
@@ -213,8 +224,10 @@ impl Registry {
 pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
 pub fn hooked_native() {
-    hooked();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(Registry::default()));
+    registry.lock().unwrap_or_else(|e| e.into_inner()).audit = false;
     NATIVE.store(true, Ordering::Release);
+    ACTIVE.store(true, Ordering::Release);
 }
 
 pub(crate) fn native_enabled() -> bool { NATIVE.load(Ordering::Acquire) }
@@ -325,6 +338,7 @@ pub fn ring(_: bool) {
 
 pub fn flipped() {
     mutate(|r| {
+        if !r.audit { return; }
         r.flips = r.flips.saturating_add(1);
         if r.flips.is_multiple_of(300) {
             tracing::info!(flips=r.flips, events=?r.writes, bytes=r.bytes,
@@ -354,11 +368,12 @@ pub(crate) fn with_boundary<T>(cut: Boundary, work: impl FnOnce() -> T) -> T {
 }
 
 pub(crate) fn observe_consumer() {
-    if !active() { return; }
+    if !active() || native_enabled() { return; }
     let cut = CURRENT.with(Cell::get);
     // Internal host submissions are not original title submissions.
     if cut.revision == 0 { return; }
     mutate(|r| {
+        if !r.audit { return; }
         r.observed = r.observed.saturating_add(1);
         if !r.valid(cut) { r.invalid_cuts = r.invalid_cuts.saturating_add(1); }
     });
@@ -450,6 +465,30 @@ mod tests {
         for &(a,b) in &ranges { r.written(Span::new(whole.start+a,b-a).unwrap(),0); }
         let mixed=r.seal();
         assert!(!r.native_ranges(mixed,whole.start,&ranges),"GPU gap conservatively falls back");
+    }
+    #[test]
+    fn production_revision_matches_audit_without_counter_writes() {
+        let mut audit = Registry::default();
+        let mut native = Registry::default();
+        native.audit = false;
+        let whole = Span::new(0x1000,0x4000).unwrap();
+        for r in [&mut audit,&mut native] {
+            r.reserve(whole,true);
+            r.regions.push(whole);
+            r.cards(&[]);
+            for i in 0..16 { r.written(Span::new(0x1100+i*128,64).unwrap(),0); }
+        }
+        let a = audit.seal();
+        let n = native.seal();
+        assert_eq!(a,n);
+        let ranges:Vec<_> = (0..16).map(|i|(256+i*128,320+i*128)).collect();
+        assert!(audit.native_ranges(a,whole.start,&ranges));
+        assert!(native.native_ranges(n,whole.start,&ranges));
+        assert_eq!(audit.writes[0],16);
+        assert_eq!(native.writes,[0;9]);
+        assert_eq!(native.bytes,0);
+        native.invalidate(Some(whole));
+        assert!(!native.native_ranges(n,whole.start,&ranges));
     }
     #[test]
     fn malformed_event_and_overflow_fail_closed() {
