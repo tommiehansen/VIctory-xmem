@@ -24,12 +24,12 @@ for i,mode in enumerate(m.ORDER):
             f=dict(re.findall(r'(\w+)=([\w.]+)',line))
             assert f['enabled']==str(enabled) and f['frames']=='16'
             kind=f['scenario'];assert kind in ('sparse','dense','recovery') and kind not in rows
-            row={k:int(f[k]) for k in ('announced','uploaded','announce_ns','wall_ns')}
-            assert row['announced']==16*N and 0<row['announce_ns']<=row['wall_ns']
+            row={k:int(f[k]) for k in ('announced','uploaded','announce_ns','wall_ns','producer_wall_ns')}
+            assert row['announced']==16*N and 0<row['announce_ns']<=row['wall_ns']<=row['producer_wall_ns']
             if not enabled or not args.watched:assert row['uploaded']==16*N
-            elif kind=='dense':assert row['uploaded']==150994944
+            elif kind=='dense':assert row['uploaded']==16*N
             elif kind=='sparse':assert row['uploaded']==147456
-            else:assert row['uploaded']==16*3*4096
+            else:assert row['uploaded']==4*N+12*3*4096
             rows[kind]=[row]
         if 'DR15_JOURNAL_GPU_EXACT enabled=' in line:
             assert marker is None
@@ -37,9 +37,9 @@ for i,mode in enumerate(m.ORDER):
     assert set(rows)=={'sparse','dense','recovery'} and marker is not None
     assert marker['enabled']==str(enabled) and marker['watched']==str(args.watched)
     if enabled and args.watched:
-        assert marker['dense_asks']=='48' and marker['recovered']=='16' and marker['sparse_bytes']=='147456'
+        assert marker['dense_asks']=='3' and marker['dense_declines']=='6' and marker['recovered']=='12' and marker['sparse_bytes']=='147456'
     else:
-        assert marker['dense_asks']=='0' and marker['recovered']=='0' and marker['sparse_bytes']=='0'
+        assert marker['dense_asks']=='0' and marker['dense_declines']=='0' and marker['recovered']=='0' and marker['sparse_bytes']=='0'
     assert f'DR15_JOURNAL_SUSTAINED_EXACT fallbacks={24 if args.watched else 33 if enabled else 0} rearmed=1' in text if enabled else 'DR15_JOURNAL_SUSTAINED_EXACT fallbacks=0 rearmed=1' in text
     assert 'test result: ok. 1 passed; 0 failed;' in text
     groups.append(rows)
@@ -47,7 +47,7 @@ lines=['## Journal-only conservative dirty-page capture','', '| Workload | Metri
 states=[]
 for kind in ('sparse','dense','recovery'):
     rows=[g[kind] for g in groups]
-    for metric in ('announce_ns','wall_ns','uploaded'):
+    for metric in ('announce_ns','wall_ns','producer_wall_ns','uploaded'):
         b,c,status=m.assess(rows,metric);states.append(status)
         change=(c/b-1)*100 if b else 0
         lines.append(f'| {kind} | {metric} | {b:.1f} | {c:.1f} | {change:+.2f}% | {status} |')

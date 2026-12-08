@@ -717,6 +717,32 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 #[cfg(test)]
 pub(crate) static SEMANTIC_EVENT_ASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) static SEMANTIC_EVENT_DENSE_DECLINES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) enum SemanticJournalCut{
+    Exact(u64,Vec<u16>),
+    DenseWithoutReset,
+}
+
+// Density is only an admission decision. No dirty bit is cleared here;
+// another consumer retains the original write-watch reset authority.
+fn kernel_dense_preview(first:usize,last:usize)->Option<bool>{
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    if crate::um::blind(first*PAGE,last*PAGE){return None;}
+    FOUND.with(|found|{
+        let mut found=found.borrow_mut();
+        let pages=(last-first)*PAGE/KERNEL_PAGE;
+        if found.len()<pages{found.resize(pages,0);}
+        let mut count=pages;
+        let mut granularity=0u32;
+        let status=unsafe{GetWriteWatch(0,(first*PAGE) as *const _,(last-first)*PAGE,
+            found.as_mut_ptr().cast(),&mut count,&mut granularity)};
+        if status!=0 || granularity as usize!=KERNEL_PAGE || count>pages{return None;}
+        Some(count>=pages.div_ceil(2))
+    })
+}
+
 /// Fresh exact 4 KiB dirty masks for an immutable event snapshot.
 /// Share the existing reset authority and page journal; another refresh
 /// may have reset the kernel's bits since the snapshot. Its journal
@@ -724,7 +750,17 @@ pub(crate) static SEMANTIC_EVENT_ASKS:std::sync::atomic::AtomicU64=std::sync::at
 /// asking supplies no proof, and the caller compares every byte.
 pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
     if start>=end || start%PAGE!=0 || end%PAGE!=0{return None;}
-    stable_mapping(||semantic_event_cut_inner(start,end,prior)).flatten()
+    match stable_mapping(||semantic_event_cut_inner(start,end,prior,false)).flatten()?{
+        SemanticJournalCut::Exact(cut,masks)=>Some((cut,masks)),
+        SemanticJournalCut::DenseWithoutReset=>None,
+    }
+}
+
+// The conservative journal-only candidate can abandon dense tracking
+// without re-protecting the producer's pages. Forced dedup is unchanged.
+pub(crate) fn semantic_journal_cut(start:usize,end:usize,prior:u64)->Option<SemanticJournalCut>{
+    if start>=end || start%PAGE!=0 || end%PAGE!=0{return None;}
+    stable_mapping(||semantic_event_cut_inner(start,end,prior,true)).flatten()
 }
 
 // GetWriteWatch alone proves a reservation has dirty bits, not that the
@@ -732,7 +768,7 @@ pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,V
 // aliased, lazy, protected and kernel-owned regions before using a cut.
 // The caller's immutable event contract and registry epoch still govern
 // publication after the mapping gate is released.
-fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
+fn semantic_event_cut_inner(start:usize,end:usize,prior:u64,avoid_dense_reset:bool)->Option<SemanticJournalCut>{
     use windows_sys::Win32::System::Memory::{
         VirtualQuery,MEMORY_BASIC_INFORMATION,MEM_COMMIT,MEM_PRIVATE,PAGE_READWRITE,
     };
@@ -764,6 +800,14 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u1
         let j=journal();
         if j.kept || j.ahead.ranges.iter().any(|&(a,b)|a<last && first<b){return None;}
     }
+    // A cold cut must establish a new exact reset boundary. On all
+    // later cuts, inspect density without resetting any page first.
+    // The full fallback does not publish an omission proof.
+    if avoid_dense_reset && prior!=0 && kernel_dense_preview(first,last)?{
+        #[cfg(test)]
+        SEMANTIC_EVENT_DENSE_DECLINES.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        return Some(SemanticJournalCut::DenseWithoutReset);
+    }
     #[cfg(test)]
     SEMANTIC_EVENT_ASKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let written=kernel_written(first,last)?;
@@ -771,7 +815,7 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u1
     let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);
     let cut=next_asking();
     let masks=held.semantic_note_cut(first,last,prior,cut,&written);
-    Some((cut,masks))
+    Some(SemanticJournalCut::Exact(cut,masks))
 }
 
 /// Ranges of one submission closer than this are asked about together:

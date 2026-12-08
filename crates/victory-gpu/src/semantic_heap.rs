@@ -582,8 +582,14 @@ impl JournalTicket {
             return JournalCapture{ticket:self,runs:None,cut:0,cooldown:old.cooldown-1,full_streak:0,unavailable:false};
         }
         let prior=previous.map_or(0,|e|e.cut);
-        let Some((cut,masks))=crate::watch::semantic_event_cut(self.span.start(),self.span.end(),prior)else{
-            return JournalCapture{ticket:self,runs:None,cut:0,cooldown:0,full_streak:0,unavailable:true};
+        let (cut,masks)=match crate::watch::semantic_journal_cut(self.span.start(),self.span.end(),prior){
+            Some(crate::watch::SemanticJournalCut::Exact(cut,masks))=>(cut,masks),
+            Some(crate::watch::SemanticJournalCut::DenseWithoutReset)=>{
+                return JournalCapture{ticket:self,runs:None,cut:0,cooldown:8,full_streak:0,unavailable:false};
+            }
+            None=>{
+                return JournalCapture{ticket:self,runs:None,cut:0,cooldown:0,full_streak:0,unavailable:true};
+            }
         };
         // A rearm is a full capture, not evidence of high density.
         if prior==0{
@@ -1946,24 +1952,18 @@ mod tests {
         assert!(g.publish_journal(cold,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
         g.take(&proof).unwrap();
         live.fill(0x66);
+        let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
+        let declines=crate::watch::SEMANTIC_EVENT_DENSE_DECLINES.load(std::sync::atomic::Ordering::Relaxed);
         let first_full=g.journal_ticket(span).unwrap().capture();
-        assert!(first_full.full());assert_eq!(first_full.cooldown,0);
+        assert!(first_full.full());assert_eq!(first_full.cooldown,8);assert_eq!(first_full.cut,0);
+        assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed),asks);
+        assert_eq!(crate::watch::SEMANTIC_EVENT_DENSE_DECLINES.load(std::sync::atomic::Ordering::Relaxed),declines+1);
+        // Full dirty bits must still exist after the non-reset preview.
+        let mut pages=vec![0usize;n/4096];let mut count=pages.len();let mut granularity=0u32;
+        assert_eq!(unsafe{windows_sys::Win32::System::Memory::GetWriteWatch(0,base as *const _,n,pages.as_mut_ptr().cast(),&mut count,&mut granularity)},0);
+        assert_eq!(count,n/4096);
         assert!(g.publish_journal(first_full,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
-        g.take(&proof).unwrap();
-        live[..n/2].fill(0x55);
-        let half=g.journal_ticket(span).unwrap().capture();
-        assert_eq!(half.runs.as_deref(),Some(&[(0,n/2)][..]));
-        assert_eq!(half.full_streak,0);
-        assert!(g.publish_journal(half,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
-        assert_eq!(g.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n/2);
-        for value in [0x44,0x33]{
-            live.fill(value);
-            let full=g.journal_ticket(span).unwrap().capture();
-            assert!(full.full());
-            assert_eq!(full.cooldown,if value==0x33{8}else{0});
-            assert!(g.publish_journal(full,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
-            g.take(&proof).unwrap();
-        }
+        assert_eq!(g.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n);
         for i in 0..8{
             live[17]=i;
             let fallback=g.journal_ticket(span).unwrap().capture();
@@ -1978,6 +1978,15 @@ mod tests {
         live[4096+19]=0x91;
         let sparse=g.journal_ticket(span).unwrap().capture();
         assert_eq!(sparse.runs.as_deref(),Some(&[(4096,8192)][..]));
+        assert!(g.publish_journal(sparse,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        g.take(&proof).unwrap();
+        live[..n/2].fill(0x55);
+        let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
+        let half=g.journal_ticket(span).unwrap().capture();
+        assert!(half.full());assert_eq!(half.cooldown,8);assert_eq!(half.cut,0);
+        assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed),asks);
+        assert!(g.publish_journal(half,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        assert_eq!(g.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n);
         drop(g);
         assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
         let untracked=unsafe{VirtualAlloc(std::ptr::null(),n,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)} as usize;
@@ -1993,7 +2002,7 @@ mod tests {
         assert_eq!(fallback.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n);
         drop(fallback);
         assert_ne!(unsafe{VirtualFree(untracked as *mut _,0,MEM_RELEASE)},0);
-        println!("DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1 alternating=1");
+        println!("DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1 dense_no_reset=1 half_no_reset=1");
     }
 
     #[test]
