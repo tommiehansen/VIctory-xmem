@@ -836,10 +836,49 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+/// Temporary exact owners: no Deferred lock for every repeated barrier.
+#[cfg(windows)]
+#[derive(Default)]
+struct BarrierOwners {
+    first: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    second: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    rest: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+#[cfg(windows)]
+impl BarrierOwners {
+    fn resolve(&mut self, resource: This, uav: bool) -> Option<This> {
+        use windows::core::Interface;
+        crate::resource::barrier_copy(resource, uav, |copy| {
+            let raw = copy.texture.as_raw().cast_const().cast();
+            // The first two owners cover ordinary UAV and alias pairs.
+            if self.first.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, copy))
+                || self.second.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, copy))
+            {
+                return raw;
+            }
+            if self.first.is_none() {
+                self.first = Some(copy.clone());
+            } else if self.second.is_none() {
+                self.second = Some(copy.clone());
+            } else {
+                self.rest.push(copy.clone());
+            }
+            raw
+        })
+    }
+
+    fn finish(self, list: &crate::host::HostList) {
+        if self.first.is_some() {
+            list.keep_barrier_owners(self.first.into_iter().chain(self.second).chain(self.rest));
+        }
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn host_barrier(list: &crate::host::HostList, b: &Barrier, owners: &mut BarrierOwners) -> Option<Barrier> {
     use windows::core::Interface;
     match b.kind {
         0 => {
@@ -861,18 +900,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             })
         }
         1 | 2 => {
-            let first = if b.first.is_null() { None } else {
-                Some(crate::resource::barrier_copy(b.first, b.kind == 2)?)
+            let first = if b.first.is_null() { b.first } else {
+                owners.resolve(b.first, b.kind == 2)?
             };
             let second = if b.kind == 1 && b.second != 0 {
-                Some(crate::resource::barrier_copy(b.second as This, false)?)
-            } else { None };
-            let first_raw = first.as_ref().map_or(b.first, |copy| copy.texture.as_raw().cast_const().cast());
-            let second_raw = second.as_ref().map_or(b.second, |copy| copy.texture.as_raw() as u64);
-            if first.is_some() || second.is_some() {
-                list.keep_barrier_owners(first.into_iter().chain(second));
-            }
-            Some(Barrier { first: first_raw, second: second_raw, ..*b })
+                owners.resolve(b.second as This, false)? as u64
+            } else { b.second };
+            Some(Barrier { first, second, ..*b })
         }
         _ => None,
     }
@@ -998,6 +1032,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let mut buf_uav = false;
         let mut buf_after_states = 0u64;
         let mut buf_needs_pfp = false;
+        let mut owners = BarrierOwners::default();
         let mut len = collapse_into(
             barriers.iter().filter_map(|b| {
                 if b.kind != 1
@@ -1017,11 +1052,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 } else if !had_non_buf_uav && b.kind == 2 {
                     had_non_buf_uav = true;
                 }
-                host_barrier(list, b)
+                host_barrier(list, b, &mut owners)
             }),
             &mut stack,
             &mut overflow,
         );
+        owners.finish(list);
         // Buffers have host copies, not resources the barrier can name:
         // emit a precise buffer-scoped barrier when Enhanced Barriers are
         // available (avoiding global `l2_wb_pending` and needless PFP sync),
@@ -3130,4 +3166,36 @@ mod batch11_barrier_lifetime {
         assert!(weak.iter().all(|w|w.upgrade().is_none()),"reset must release barrier owners");
         drop(recorded);
     }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn batch11_barrier_twin_retention_exact() {
+    let host=crate::host::host().expect("D3D12 host");
+    // Ordinary depth/UAV twin, not an RT resource.
+    let depth=crate::resource::dr20_test_barrier_texture(40,6);
+    let colour=crate::resource::twin(depth).expect("ordinary depth twin").colour.clone();
+    let weak=std::sync::Arc::downgrade(&colour);
+    let before=std::sync::Arc::strong_count(&colour);
+    let mut recorded=boxed(0,std::ptr::null(),false);
+    let this:This=std::ptr::from_mut(&mut *recorded).cast();
+    assert_eq!(barrier(this,1,&UAV_BARRIER),0);
+    assert_eq!(std::sync::Arc::strong_count(&colour),before,"global UAV must not retain any texture");
+    let b=Barrier{kind:2,flags:0,first:depth,second:0,last:0};
+    for _ in 0..64 {
+        assert_eq!(barrier(this,1,&b),0);
+    }
+    assert_eq!(std::sync::Arc::strong_count(&colour),before+1,"one exact twin owner per recording");
+    close(this);
+    drop(colour);
+    assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(depth,0x10)(depth),0);
+    let unrelated=host.new_list().unwrap();
+    unrelated.close();
+    for _ in 0..132 {host.execute(&[&unrelated]);}
+    assert!(weak.upgrade().is_some(),"twin backing must survive title release and retirement lag");
+    host.execute(&[host_list(this).unwrap()]);
+    assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+    host_list(this).unwrap().reset();
+    assert!(weak.upgrade().is_none(),"reset must release the exact retained twin owner");
+    println!("BATCH11_TWIN_OWNER exact repeated=64 retained=1 global=0 after_lag=true after_reset=false");
 }

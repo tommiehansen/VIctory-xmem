@@ -21,6 +21,7 @@ jobs:
           cargo check --locked -p victory-gpu --all-targets
           cargo check --locked -p victory-gpu --all-targets --features diagnostics
           cargo test --locked --release -p victory-gpu --lib batch11_barrier_owner_audit -- --nocapture --test-threads=1 2>&1 | tee barrier.log
+          cargo test --locked --release -p victory-gpu --lib batch11_barrier_twin_retention_exact -- --nocapture --test-threads=1
           python tools/batch11-barrier/compare.py 2>&1 | tee timing.log
       - uses: actions/upload-artifact@v4
         if: always()

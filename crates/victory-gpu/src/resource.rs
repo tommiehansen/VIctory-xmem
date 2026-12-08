@@ -4404,13 +4404,31 @@ pub(crate) fn is_resource(this: This) -> bool {
 
 /// Resolve the exact owner of an ordinary alias or UAV barrier in one lookup.
 #[cfg(windows)]
-pub(crate) fn barrier_copy(this: This, uav: bool) -> Option<std::sync::Arc<HostTexture>> {
+pub(crate) fn barrier_copy<T>(
+    this: This,
+    uav: bool,
+    select: impl FnOnce(&std::sync::Arc<HostTexture>) -> T,
+) -> Option<T> {
+    use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() { return None; }
-    let (copy, twin) = hosted(this, true)?;
-    if uav && let Some(twin) = twin {
-        return Some(twin.colour.clone());
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    // Read the published owner under the original lock and update its use age.
+    {
+        let made = crate::texture::action_memory::lock_timed(&r.host.made, 2);
+        if let Some((host, twin)) = made.as_ref() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            let copy = if uav { twin.as_ref().map_or(host, |t| &t.colour) } else { host };
+            return Some(select(copy));
+        }
     }
-    Some(copy)
+    // Cold publication remains on the original allocation path.
+    let (host, twin) = hosted(this, true)?;
+    let copy = if uav { twin.as_ref().map_or(&host, |t| &t.colour) } else { &host };
+    Some(select(copy))
 }
 
 /// A title texture's host copy, shared, for a list to hold.
