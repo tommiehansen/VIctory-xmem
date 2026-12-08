@@ -5376,7 +5376,7 @@ impl<'a> Lower<'a> {
                 && self.fault_tag.is_none() && !crate::spill::is_spilled(self.x.native)
                 && !self.idx.sections.contains_key(&b)
             {
-                let (bits, residue) = self.s.m.low_bits_of(base.0, 8);
+                let (bits, residue) = self.s.m.low_bits_of_page_key(base.0, 8);
                 same_guest_page_key(bits, residue, i32::from(*offset), u32::from(n))
                     .then_some(base)
             } else {

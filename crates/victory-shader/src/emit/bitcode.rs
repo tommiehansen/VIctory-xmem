@@ -513,6 +513,17 @@ impl Module {
     /// The count and residue of low bits fixed by this i32 expression.
     /// Unknown operations are left unconstrained.
     pub(crate) fn low_bits_of(&self, v: V, depth: u8) -> (u32, u32) {
+        self.low_bits_impl(v, depth, false)
+    }
+
+    /// The ordinary guest-load proof also accepts the exact literal shift
+    /// mask emitted by the VALU lowerer before constant folding. Keep the
+    /// existing cluster analysis and all its callers unchanged.
+    pub(crate) fn low_bits_of_page_key(&self, v: V, depth: u8) -> (u32, u32) {
+        self.low_bits_impl(v, depth, true)
+    }
+
+    fn low_bits_impl(&self, v: V, depth: u8, fold_shift_mask: bool) -> (u32, u32) {
         let integer = |v| match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(value) => Some(value as u32),
@@ -530,8 +541,15 @@ impl Module {
         let Op::Bin(op, a, b) = self.insts[i as usize].op else {
             return (0, 0);
         };
-        let Some(k) = integer(b) else { return (0, 0) };
-        let (bits, low) = self.low_bits_of(a, depth - 1);
+        let k = integer(b).or_else(|| {
+            if !fold_shift_mask || op != Bin::Shl { return None; }
+            let V::Inst(i) = b else { return None; };
+            let Op::Bin(Bin::And, x, mask) = self.insts[i as usize].op else { return None; };
+            let mask = integer(mask)?;
+            (mask == 31).then_some(integer(x)? & mask)
+        });
+        let Some(k) = k else { return (0, 0) };
+        let (bits, low) = self.low_bits_impl(a, depth - 1, fold_shift_mask);
         match op {
             Bin::And => (bits.max(k.trailing_zeros()), low & k),
             Bin::Or => (bits.max((!k).trailing_zeros()), low | k),
