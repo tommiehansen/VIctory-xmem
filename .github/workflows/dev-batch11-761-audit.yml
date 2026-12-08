@@ -1,4 +1,4 @@
-name: Dev batch11 ordinary barrier lifetime audit
+name: Dev batch11 barrier lifetime and independent timing
 on:
   push:
     branches: ['dev/batch11-761-lifetime-audit-20261208']
@@ -11,6 +11,8 @@ jobs:
       VICTORY_D3D12_WARP: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - shell: bash
@@ -19,9 +21,11 @@ jobs:
           cargo check --locked -p victory-gpu --all-targets
           cargo check --locked -p victory-gpu --all-targets --features diagnostics
           cargo test --locked --release -p victory-gpu --lib batch11_barrier_owner_audit -- --nocapture --test-threads=1 2>&1 | tee barrier.log
-          grep -q 'BATCH11_BARRIER_OWNER_AFTER_LAG' barrier.log
+          python tools/batch11-barrier/compare.py 2>&1 | tee timing.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: batch11-barrier-audit
-          path: barrier.log
+          name: batch11-barrier-qualification
+          path: |
+            barrier.log
+            timing.log
