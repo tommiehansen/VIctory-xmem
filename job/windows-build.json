@@ -1,0 +1,13 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "d38e4433fd9e126a8da74a99f5f5a6da706a7070",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "test_family": "SGM production physical synchronous and asynchronous replay, HeapFeed exactness and ownership",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host/semantic_feed.rs": "2ea8deb715894fe219f17fef9f5b547ecfe043f9",
+    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
+  },
+  "inputs": {
+    "job/windows.ps1": "3d0ec9f4b08a32a97126c458de722144baa28f88"
+  }
+}
