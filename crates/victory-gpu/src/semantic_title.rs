@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded title event and original submission-boundary bridge.
-//! Observation only: this module cannot authorize a native shadow or
-//! bypass any upstream refresh, descriptor, or GPU ownership operation.
+//! Structural event proof for bounded direct uploads into the existing
+//! shadow. The upstream dirty ranges and refreshed bytes remain authoritative.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_RANGES: usize = 16384;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,6 +42,8 @@ struct Registry {
     boundary: Boundary,
     reservations: BTreeMap<usize, Span>,
     gpu: Vec<Span>,
+    ownership_known: bool,
+    last_write: Option<(Span, Boundary)>,
     regions: Vec<Span>,
     transient: Option<Span>,
     creating: BTreeSet<usize>,
@@ -57,7 +61,8 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             boundary: Boundary { revision: 1, epoch: 1 },
-            reservations: BTreeMap::new(), gpu: Vec::new(), regions: Vec::new(),
+            reservations: BTreeMap::new(), gpu: Vec::new(), ownership_known: false,
+            last_write: None, regions: Vec::new(),
             transient: None, creating: BTreeSet::new(), objects: BTreeSet::new(),
             locks: BTreeSet::new(), writes: [0; 9], bytes: 0,
             flips: 0, observed: 0, invalid_cuts: 0, poisoned: false,
@@ -116,13 +121,23 @@ impl Registry {
         *count = count.saturating_add(1);
         self.bytes = self.bytes.saturating_add((span.end - span.start) as u64);
         self.advance(false);
+        self.last_write = Some((span, self.boundary));
+    }
+    // Require the original current producer cut and one exact finalized
+    // CPU-owned range. This never authorizes skipping legacy refresh;
+    // only the already refreshed dirty bytes may be sent directly.
+    fn native_range(&self, cut: Boundary, span: Span) -> bool {
+        self.ownership_known && self.valid(cut) && cut == self.boundary
+            && self.covered_cpu_range(span)
+            && self.last_write.is_some_and(|(written, at)| at == cut && written.contains(span))
     }
     fn cards(&mut self, ranges: &[(usize, usize)]) {
         if ranges.len() > MAX_RANGES { self.poisoned = true; return; }
         let Some(next) = ranges.iter().map(|&(a,b)| Span::bounds(a,b)).collect::<Option<Vec<_>>>() else {
             self.poisoned = true; return;
         };
-        if next != self.gpu {
+        if !self.ownership_known || next != self.gpu {
+            self.ownership_known = true;
             self.gpu = next;
             self.advance(true);
         }
@@ -133,6 +148,26 @@ impl Registry {
 }
 
 pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
+
+pub fn hooked_native() {
+    hooked();
+    NATIVE.store(true, Ordering::Release);
+}
+
+pub(crate) fn native_enabled() -> bool { NATIVE.load(Ordering::Acquire) }
+
+pub(crate) fn native_range(at: usize, len: usize) -> bool {
+    if !native_enabled() { return false; }
+    let Some(span) = Span::new(at, len) else { return false; };
+    let cut = CURRENT.with(Cell::get);
+    if cut.revision == 0 { return false; }
+    REGISTRY.get().is_some_and(|r| r.lock().unwrap_or_else(|e| e.into_inner()).native_range(cut, span))
+}
+
+pub(crate) fn native_sent() { NATIVE_SENDS.fetch_add(1, Ordering::Relaxed); }
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn native_sends() -> u64 { NATIVE_SENDS.load(Ordering::Relaxed) }
 
 pub fn hooked() {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()));
@@ -282,6 +317,33 @@ mod tests {
         assert!(!r.valid(cut) && r.reservations.is_empty());
         assert!(!r.valid(Boundary::default()));
         assert!(Span::new(usize::MAX,2).is_none());
+    }
+    #[test]
+    fn native_range_requires_exact_finalized_cpu_cut() {
+        let mut r = Registry::default();
+        let whole = Span::new(0x1000,0x4000).unwrap();
+        let dirty = Span::new(0x1200,64).unwrap();
+        r.reserve(whole,true);
+        r.regions.push(whole);
+        r.written(dirty,0);
+        assert!(!r.native_range(r.cut(),dirty),"unknown GPU ownership");
+        r.cards(&[]);
+        assert!(!r.native_range(r.cut(),dirty),"ownership change invalidates event");
+        r.written(dirty,0);
+        let old=r.cut();
+        assert!(r.native_range(old,dirty));
+        assert!(!r.native_range(old,whole),"unannounced bytes");
+        r.written(Span::new(0x1300,64).unwrap(),0);
+        assert!(!r.native_range(old,dirty),"stale submission boundary");
+        assert!(!r.native_range(r.cut(),dirty),"different latest event");
+        r.cards(&[(0x1200,0x1240)]);
+        r.written(dirty,0);
+        assert!(!r.native_range(r.cut(),dirty),"GPU-owned bytes");
+        r.cards(&[]);
+        r.written(dirty,0);
+        assert!(r.native_range(r.cut(),dirty));
+        r.invalidate(Some(whole));
+        assert!(!r.native_range(r.cut(),dirty),"remapped reservation");
     }
     #[test]
     fn malformed_event_and_overflow_fail_closed() {
