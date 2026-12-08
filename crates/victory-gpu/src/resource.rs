@@ -7329,14 +7329,14 @@ float4 lit() : SV_Target { return 1.0; }
                     assert!(capacity>=len+512);
                     let at=unsafe {data.add(512)};
                     assert!(!crate::um::placeable(at as u64,len),"ordinary source must refuse direct placement");
-                    let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if seed==0 {37}else{113})^(i>>6)^(i>>16)^(seed as usize*157)) as u8).collect();
-                    unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),at,pattern.len());}
                     let guest=PlacedFootprint{offset:512,format,width:fp.Width,height:fp.Height,depth:fp.Depth,row_pitch:fp.RowPitch};
                     assert_eq!(guest.bytes(),Some(len));
                     let from=Location{resource:source,kind:1,footprint:guest};
                     let to=Location{resource:target,kind:0,footprint:PlacedFootprint{offset:0,..guest}};
                     let rb=host.read_back_buffer(len).unwrap();
                     for sample in 0..4 {
+                        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if seed==0 {37}else{113})^(i>>6)^(i>>16)^(seed as usize*157)^(sample*43)) as u8).collect();
+                        unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),at,pattern.len());}
                         let(mut allocator,mut list)=(null,null);
                         assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
                         assert_eq!(crate::list::create_list(null,0,0,allocator,null,&list_iid,&mut list),S_OK);
