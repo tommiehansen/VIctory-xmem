@@ -188,6 +188,20 @@ impl std::fmt::Debug for SnapshotBytes{
     }
 }
 
+// The production policy is unchanged. The diagnostic arm isolates CPU
+// history from directly GPU-consumed WRITE_BACK snapshots. No new public
+// switch or adapter heuristic is admitted before physical A/B evidence.
+#[cfg(windows)]
+fn mapped_history_allowed()->bool{
+    #[cfg(all(test,feature="diagnostics"))]
+    {
+        static CPU_HISTORY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        !*CPU_HISTORY.get_or_init(||std::env::var("DR15_CPU_HISTORY").as_deref()==Ok("1"))
+    }
+    #[cfg(not(all(test,feature="diagnostics")))]
+    {true}
+}
+
 impl SnapshotBytes {
     fn new()->Self{Self::default()}
     fn len(&self)->usize{self.len}
@@ -1347,7 +1361,7 @@ impl Graphics {
         let epoch=proof.epoch;
         let scratch=self.take_dedup_scratch(span.len());
         Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false,
-            #[cfg(windows)] mapped_candidate:self.staging.is_some(),
+            #[cfg(windows)] mapped_candidate:self.staging.is_some() && mapped_history_allowed(),
             #[cfg(windows)] deferred:false,
             #[cfg(windows)] watch_cut,
             #[cfg(windows)] watch_dense_streak})
