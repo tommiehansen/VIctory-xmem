@@ -1,10 +1,10 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "caabbee474b9684aceb9cd190983e314eaa58356",
-  "candidate": "0fa0616f4b83686d8c2394a60658dc60cc19652c",
+  "baseline": "5c32461f9b3cbb8b6c9b2e09af7f3a4f81f33120",
+  "candidate": "e7540f9f390d3381344d782ec1f2ba34a9340552",
   "inputs": {
-    "job/export.py": "86545962d43fa1dab66bc64efdd0d94329a519a2",
+    "job/export.py": "a3f342d6249e12e0ddf1acfc13467cc4eaf44d8a",
     "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
   },
-  "test_family": "alg-d2-fixed-four-pilot-shared-diagnostic-binary"
+  "test_family": "apu-connection-selective-wake-pilot-shared-diagnostic-binary"
 }
