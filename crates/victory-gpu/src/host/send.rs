@@ -78,6 +78,54 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
+// One offset per 16 words, with a separate contiguous value stream.
+const RUN_SCATTER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint values_at; uint words; };
+ByteAddressBuffer payload : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    // Four consecutive words per lane. Each run has a 16-byte aligned base.
+    if (id.x >= (words >> 2)) return;
+    uint offset = payload.Load((id.x >> 2) * 4u);
+    uint4 value = payload.Load4(values_at + id.x * 16u);
+    card.Store4(offset + (id.x & 3u) * 16u, value);
+}
+"#;
+
+fn run_pass(host: &Host) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = compile(
+            RUN_SCATTER,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .ok()?;
+        // SAFETY: the code lives through the calls; the root signature is
+        // inside it.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            name(&pso, || "victory: compact dirty runs sent to the card".into());
+            Some(Pass { root, pso })
+        }
+    })
+    .as_ref()
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
     buffer: ID3D12Resource,
@@ -327,10 +375,119 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    // values offset, word count; only for one shadow and no legacy copies.
+    encoded: Option<(u32, u32)>,
 }
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+
+// Only an exact, ordered sequence of disjoint 64-byte runs is supported.
+// Large, mixed, unaligned, overlapping and multi-shadow plans stay legacy.
+fn encoded_layout(ranges: &[(usize, usize)]) -> Option<(u32, u32)> {
+    if !(16..=16384).contains(&ranges.len()) {
+        return None;
+    }
+    let mut end = 0;
+    for &(a, b) in ranges {
+        if a < end || a % 16 != 0 || b.checked_sub(a)? != 64 || b > u32::MAX as usize {
+            return None;
+        }
+        end = b;
+    }
+    Some(((ranges.len() as u32 * 4).next_multiple_of(16), ranges.len() as u32 * 16))
+}
+
+fn encoded_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_SGM_RUN_STAGING").as_deref() == Ok("1"))
+}
+
+fn take_encoded(
+    host: &Host,
+    shadow: &Shadow,
+    ranges: &[(usize, usize)],
+    (values_at, words): (u32, u32),
+    began: crate::clock::Instant,
+) -> Option<Own> {
+    let memory = memory(host, u64::from(values_at) + u64::from(words) * 4)?;
+    let source = shadow.card_data();
+    for (i, &(a, _)) in ranges.iter().enumerate() {
+        // The exact canonical shadow bytes are owned by this submission.
+        // Destinations are disjoint, aligned, and bounded by encoded_layout.
+        unsafe {
+            (memory.data as *mut u32).add(i).write(a as u32);
+            std::ptr::copy_nonoverlapping(
+                source.add(a),
+                (memory.data + values_at as usize + i * 64) as *mut u8,
+                64,
+            );
+        }
+    }
+    STATS[2].fetch_add(u64::from(words), Ordering::Relaxed);
+    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(Own { memory, copies: Vec::new(), encoded: Some((values_at, words)) })
+}
+
+#[cfg(test)]
+#[test]
+fn dr15_encoded_layout_exact() {
+    let ranges: Vec<_> = (0..4096).map(|i| (i*128,i*128+64)).collect();
+    assert_eq!(encoded_layout(&ranges[..16]), Some((64,256)));
+    assert_eq!(encoded_layout(&ranges), Some((16384,65536)));
+    assert!(encoded_layout(&ranges[..15]).is_none());
+    let mut invalid=ranges.clone();
+    invalid[1]=(32,96);
+    assert!(encoded_layout(&invalid).is_none());
+    invalid[1]=(129,193);
+    assert!(encoded_layout(&invalid).is_none());
+    invalid[1]=(132,196);
+    assert!(encoded_layout(&invalid).is_none());
+    invalid[1]=(128,160);
+    assert!(encoded_layout(&invalid).is_none());
+    assert!(encoded_layout(&[(0,64);16385]).is_none());
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="isolated real staging layout and fallback"]
+fn dr15_encoded_snapshot_exact() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    let host=host().expect("native device");
+    let n=1<<20usize;
+    let base=unsafe{VirtualAlloc(std::ptr::null(),n,MEM_COMMIT|MEM_RESERVE|0x20_0000,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    crate::watch::title_memory_allocated(base,n);
+    let shadow=crate::shadow::by_address(base as u64,n as u64).unwrap();
+    assert!(shadow.dr15_baseline_device_local());
+    let ranges:Vec<_>=(0..4096).map(|i|(i*128,i*128+64)).collect();
+    // Read the canonical CPU side through the same authoritative source as take.
+    let dirty=vec![(shadow.clone(),ranges.clone())];
+    let own=take(host,&dirty).expect("exact staging");
+    assert_eq!(own.encoded,Some((16384,65536)));
+    let (at,words)=own.encoded.unwrap();
+    unsafe {
+        let data=own.memory.data as *const u8;
+        for (i,&(a,b)) in ranges.iter().enumerate() {
+            assert_eq!(data.cast::<u32>().add(i).read(),a as u32);
+            assert_eq!(std::slice::from_raw_parts(data.add(at as usize+i*64),b-a),
+                std::slice::from_raw_parts(shadow.card_data().add(a),b-a));
+        }
+    }
+    let bytes=u64::from(at)+u64::from(words)*4;
+    assert_eq!(bytes,278528);
+    give_back(own.memory());
+    let unaligned: Vec<_> = (0..16).map(|i|(i*128+4,i*128+68)).collect();
+    let misaligned = vec![(shadow.clone(), unaligned)];
+    let own=take(host,&misaligned).expect("unaligned legacy staging");
+    assert!(own.encoded.is_none());
+    give_back(own.memory());
+    let mixed=vec![(shadow.clone(),vec![(0,64),(128,256)])];
+    let own=take(host,&mixed).expect("legacy staging");
+    assert!(own.encoded.is_none());
+    give_back(own.memory());
+    println!("DR15_ENCODED_LAYOUT_EXACT runs=4096 bytes=278528 legacy_bytes=524288 mixed_fallback=1");
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(
@@ -339,6 +496,16 @@ pub(super) fn take(
 ) -> Option<Own> {
     let began = crate::clock::Instant::now();
     pass(host)?;
+    if let [(shadow,ranges)] = dirty
+        && (16..=16384).contains(&ranges.len())
+        && encoded_enabled()
+        && let Some(layout) = encoded_layout(ranges)
+        && run_pass(host).is_some()
+    {
+        if let Some(own) = take_encoded(host,shadow,ranges,layout,began) {
+            return Some(own);
+        }
+    }
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -414,7 +581,7 @@ pub(super) fn take(
     );
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, encoded: None })
 }
 
 impl Own {
@@ -429,6 +596,21 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
     ) {
         let source = &self.memory.buffer;
+        if let Some((at,words)) = self.encoded {
+            let pass = run_pass(host).expect("encoded pipeline was proven before staging");
+            // SAFETY: exactly one live shadow, validated nonoverlapping ranges;
+            // original CardPlan owns source and destination until completion.
+            unsafe {
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pso);
+                list.SetComputeRootShaderResourceView(1,source.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2,dirty[0].0.buffer.GetGPUVirtualAddress());
+                let constants=[at,words];
+                list.SetComputeRoot32BitConstants(0,2,constants.as_ptr().cast(),0);
+                list.Dispatch((words / 4).div_ceil(64),1,1);
+            }
+            return;
+        }
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let mut first = Vec::new();
