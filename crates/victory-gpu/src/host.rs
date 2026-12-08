@@ -2901,7 +2901,9 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ID3D12Resource, usize, usize, [usize; 3])>,
+    // one bounded, recording-owned readback buffer; reset only after completion
+    readback_arena: Option<(ID3D12Resource, u64)>,
     after_gpu: Vec<Box<dyn Fn() + Send>>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
@@ -3642,7 +3644,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 .map(|&(at, _, bytes)| (at, at + bytes)),
         );
         written.extend(
-            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            deferred.backs.iter().map(|&(_, _, at, [row, rows, pitch])| {
                 (at, at + rows.saturating_sub(1) * pitch + row)
             }),
         );
@@ -4175,14 +4177,14 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
-    for (buffer, at, [row, rows, pitch]) in &deferred.backs {
+    for (buffer, offset, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
+                let from = data.cast::<u8>().cast_const().add(*offset);
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(
                         from.add(line * row.next_multiple_of(256)),
@@ -6589,6 +6591,27 @@ impl HostList {
         write_len as u64
     }
 
+    /// Reserves a disjoint 512-byte-aligned footprint in this recording.
+    /// Small readbacks share a bounded buffer; oversized/exhausted requests
+    /// retain the original independent allocation.
+    pub(crate) fn read_back_slice(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64)> {
+        const CAP: u64 = 64 * 1024;
+        if size > 0 && size <= 4096 {
+            let mut deferred = self.deferred();
+            if deferred.readback_arena.is_none() {
+                deferred.readback_arena = host.read_back_buffer(CAP).map(|buffer| (buffer, 0));
+            }
+            if let Some((buffer, used)) = &mut deferred.readback_arena {
+                let offset = used.next_multiple_of(512);
+                if let Some(end) = offset.checked_add(size).filter(|&end| end <= CAP) {
+                    *used = end;
+                    return Some((buffer.clone(), offset));
+                }
+            }
+        }
+        host.read_back_buffer(size).map(|buffer| (buffer, 0))
+    }
+
     /// A read back: once the list has run, `rows` rows of `row` bytes go
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
@@ -6599,9 +6622,17 @@ impl HostList {
         dst: *mut u8,
         [row, rows, pitch]: [usize; 3],
     ) {
-        self.deferred()
-            .backs
-            .push((buffer, dst as usize, [row, rows, pitch]));
+        self.defer_read_back_at(buffer, 0, dst, [row, rows, pitch]);
+    }
+
+    pub(crate) fn defer_read_back_at(
+        &self,
+        buffer: ID3D12Resource,
+        offset: usize,
+        dst: *mut u8,
+        [row, rows, pitch]: [usize; 3],
+    ) {
+        self.deferred().backs.push((buffer, offset, dst as usize, [row, rows, pitch]));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

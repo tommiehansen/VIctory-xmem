@@ -1581,14 +1581,15 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) =
+    let (mut footprint, [size, row, rows, pitch]) =
         dst.footprint.host_rows().ok_or("an unknown format")?;
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let (buffer, offset) = list.read_back_slice(host, size).ok_or("no read-back buffer")?;
+    footprint.offset = offset;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1623,7 +1624,11 @@ fn read_back(
         )
     };
     list.ran(crate::waits::COPIES);
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    if offset == 0 {
+        list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    } else {
+        list.defer_read_back_at(buffer, offset as usize, data, [row as usize, rows as usize, pitch as usize]);
+    }
     Ok(())
 }
 
