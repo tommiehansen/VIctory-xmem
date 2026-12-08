@@ -47,3 +47,7 @@ All four layers published: #825 ready, #833/#834/#842 drafts, all mergeable at p
 
 ## PR #1 — post-P0 delivery priority
 #833 is updated to qualified 9bd893a2. [Exact downstream assignment](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/HWRT-P0-DOWNSTREAM-REQUALIFICATION.md): reconcile/requalify stable Geometry then Build against P0 immediately, before new experimental scope reaches existing drafts. Preserve all stable refs, original gates, P0 ownership checks; hand off exact pins to PR #1. No duplicated nextgen work or upstream writes.
+
+
+## External ownership gate
+[185-PR audit](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/UPSTREAM-OWNERSHIP-AUDIT-20261208.md). LOCKhart07 #262/#274/#306/#323/#328/#342/#374/#468 and #533/#369/#611 already reserve substantial HWRT/memo/geometry scopes. Do not duplicate new work; reconcile existing published Geometry/Build with P0 first, compare actual nextgen duplicate BLAS scope against #374/#533/#369. Preserve historical credits and stable refs.
