@@ -1821,6 +1821,31 @@ mod tests {
     }
 
     #[test]
+    fn bounded_group_all_sites_are_disjoint() {
+        let life=crate::semantic_events::sites();
+        let heap:Vec<_>=ranges().collect();
+        assert_eq!(life.len(),11);
+        assert_eq!(heap.len(),17);
+        for site in life {
+            for &(start,len) in &heap {
+                assert!(site.at + site.len <= start || start + len <= site.at,
+                        "lifecycle/heap overlap at {:#x} and {:#x}",site.at,start);
+            }
+        }
+        // Check the upstream descriptor/range allocator/launcher entry
+        // addresses reviewed on 12b7860f, in addition to internal overlap.
+        let other=[0x4d9f04f,0x4d9f10d,0x4d9f19c,0x4eec95d,0x4eeca08,
+            0x4eeca82,0x4d9f37d,0x4d9f540,0x4d9f25f,0xbc0380,0xad52db,
+            0x24796bc,0x200e050,0x359defd,0x359df10,0x4d5880,0x102830,0x4f50520];
+        for (start,len) in life.iter().map(|s|(s.at,s.len)).chain(heap.into_iter()) {
+            for rva in other {
+                assert!(start + len <= rva || rva + 64 <= start,
+                        "reviewed upstream patch nearby: {start:#x}, {rva:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn the_sites_are_well_formed_and_apart() {
         for (i, site) in TABLE.sites.iter().enumerate() {
             assert_eq!(crate::semantic_detour::well_formed(site), Ok(()), "{site:?}");
