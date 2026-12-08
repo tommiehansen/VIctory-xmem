@@ -419,8 +419,13 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             let mut expr = ExprScratch::default();
+            let reuse = passes & (REUSE | LOADS | DOM_LOADS | FIXED) != 0;
             for _ in 0..4 {
-                let mut changed = self.merge(passes, &mut expr);
+                let mut changed = if reuse {
+                    self.merge::<true>(passes, &mut expr)
+                } else {
+                    self.merge::<false>(passes, &mut expr)
+                };
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -1700,14 +1705,14 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`DOM_LOADS`] and [`FIXED`]:
     /// one walk over the dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32, expr: &mut ExprScratch) -> bool {
+    fn merge<const EXPRESSIONS: bool>(&mut self, passes: u32, expr: &mut ExprScratch) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
+        let effects = if EXPRESSIONS { self.effects() } else { Vec::new() };
         let tree = self.dominator_tree();
-        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
-        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
+        let regions = (EXPRESSIONS && passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        let fixed = (EXPRESSIONS && passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1748,10 +1753,11 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        expr.known.reset_for_reuse();
-        // The reads of the block being walked since its last store.
-        expr.read.clear_fast();
-        expr.trail.clear();
+        if EXPRESSIONS {
+            expr.known.reset_for_reuse();
+            expr.read.clear_fast();
+            expr.trail.clear();
+        }
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1763,8 +1769,10 @@ impl Module {
             let b = match step {
                 Step::Enter(b) => b,
                 Step::Leave(mark, learned) => {
-                    for (hash, inst, raw, region) in expr.trail.drain(mark..).rev() {
-                        expr.known.remove(hash, inst, raw, region);
+                    if EXPRESSIONS {
+                        for (hash, inst, raw, region) in expr.trail.drain(mark..).rev() {
+                            expr.known.remove(hash, inst, raw, region);
+                        }
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -1785,7 +1793,7 @@ impl Module {
                     continue;
                 }
             };
-            let mark = expr.trail.len();
+            let mark = if EXPRESSIONS { expr.trail.len() } else { 0 };
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -1802,9 +1810,9 @@ impl Module {
                 None => v,
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
-            expr.read.clear_fast();
+            if EXPRESSIONS { expr.read.clear_fast(); }
             // Two joins of the same values from the same blocks are one.
-            if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
+            if EXPRESSIONS && passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
@@ -1857,41 +1865,43 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
-                let across = if passes & REUSE != 0 && class == Effect::Pure {
-                    self.key_hash(i, false, 0).map(|h| (h, false, 0))
-                } else if class == Effect::Reads
-                    && fixed.is_some_and(|every| self.fixed_read(i, every))
-                {
-                    self.key_hash(i, false, 0).map(|h| (h, false, 0))
-                } else if regions.is_some() && class == Effect::Reads
-                    && self.raw_srv_eligible(i).is_some()
-                {
-                    self.key_hash(i, true, region).map(|h| (h, true, region))
-                } else {
-                    None
-                };
-                if let Some((hash, raw, key_region)) = across {
-                    if let Some(first) = expr.known.lookup_or_insert(self, hash, i, raw, key_region) {
+                if EXPRESSIONS {
+                    let class = self.class(&effects, i);
+                    let across = if passes & REUSE != 0 && class == Effect::Pure {
+                        self.key_hash(i, false, 0).map(|h| (h, false, 0))
+                    } else if class == Effect::Reads
+                        && fixed.is_some_and(|every| self.fixed_read(i, every))
+                    {
+                        self.key_hash(i, false, 0).map(|h| (h, false, 0))
+                    } else if regions.is_some() && class == Effect::Reads
+                        && self.raw_srv_eligible(i).is_some()
+                    {
+                        self.key_hash(i, true, region).map(|h| (h, true, region))
+                    } else {
+                        None
+                    };
+                    if let Some((hash, raw, key_region)) = across {
+                        if let Some(first) = expr.known.lookup_or_insert(self, hash, i, raw, key_region) {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        expr.trail.push((hash, i, raw, key_region));
+                    }
+                    // Reads and wave operations remain block-local until a write.
+                    if passes & LOADS != 0
+                        && matches!(class, Effect::Reads | Effect::Lanes)
+                        && let Some(hash) = self.key_hash(i, false, 0)
+                        && let Some(first) = expr.read.lookup_or_insert(self, hash, i, false, 0)
+                    {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    expr.trail.push((hash, i, raw, key_region));
-                }
-                // Reads and wave operations remain block-local until a write.
-                if passes & LOADS != 0
-                    && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(hash) = self.key_hash(i, false, 0)
-                    && let Some(first) = expr.read.lookup_or_insert(self, hash, i, false, 0)
-                {
-                    repl[i as usize] = Some(first);
-                    changed = true;
-                    continue;
-                }
-                if class == Effect::Writes {
-                    region = self.blocks.len() + i as usize;
-                    expr.read.clear_fast();
+                    if class == Effect::Writes {
+                        region = self.blocks.len() + i as usize;
+                        expr.read.clear_fast();
+                    }
                 }
                 body[kept] = i;
                 kept += 1;
@@ -1907,8 +1917,10 @@ impl Module {
                 steps.push(Step::Enter(c));
             }
         }
-        debug_assert_eq!(expr.known.len, 0);
-        debug_assert!(expr.trail.is_empty());
+        if EXPRESSIONS {
+            debug_assert_eq!(expr.known.len, 0);
+            debug_assert!(expr.trail.is_empty());
+        }
         if !changed {
             return false;
         }
