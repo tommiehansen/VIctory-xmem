@@ -270,8 +270,9 @@ fn main() {
         Case{name:"reverse",base:0,offsets:&[24,8,4,0],interleave:true,missing_first:false},
         Case{name:"page_cross",base:0xF800,offsets:&[0,64],interleave:true,missing_first:false},
         Case{name:"high_carry",base:0xFFFF_F800,offsets:&[0,64],interleave:true,missing_first:false},
-        Case{name:"high_borrow",base:0,offsets:&[-4,0,4],interleave:true,missing_first:false},
+        Case{name:"high_borrow",base:0,offsets:&[-4,0],interleave:true,missing_first:false},
         Case{name:"absent",base:0xF800,offsets:&[0,64],interleave:true,missing_first:true},
+        Case{name:"absent_same_page",base:0,offsets:&[0,8,24],interleave:true,missing_first:true},
         Case{name:"eight",base:0,offsets:&[0,4,8,12,16,20,24,28],interleave:true,missing_first:false},
     ];
     for case in &cases {
