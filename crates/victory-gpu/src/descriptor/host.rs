@@ -8029,6 +8029,32 @@ mod tests {
         }
     }
 
+    // Report explicit activation; the existing probes otherwise pass on skip.
+    #[test]
+    #[ignore = "explicit native descriptor capability census"]
+    fn b10_current_tsharp_activation() {
+        let host = host().expect("native host");
+        let physical = std::env::var("DEV2_TSHARP_AMD").as_deref() == Ok("1");
+        if physical {
+            assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()), 0x1002);
+        }
+        probe_view_limit();
+        let vsharp = victory_shader::emit::records_vsharp();
+        let tsharp = victory_shader::emit::records_tsharp();
+        assert!(!tsharp || vsharp);
+        assert!(crate::records::copy_wanted());
+        assert!(victory_shader::emit::records_carry_ranges());
+        if vsharp {
+            records_vsharp_probe_and_self_binding();
+        }
+        if tsharp {
+            records_tsharp_probe_and_null_descriptor_safe();
+            assert!(probe_records_tsharp(host).is_some());
+        }
+        unsafe { host.device.GetDeviceRemovedReason().expect("native device"); }
+        println!("DEV2_CURRENT_TSHARP physical={physical} vsharp={vsharp} tsharp={tsharp} exact=1");
+    }
+
     /// Views that begin where no host view can: raw ones off dwords,
     /// structured ones off their elements (and off dwords, where they are
     /// made raw), typed ones off theirs.
