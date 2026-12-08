@@ -748,7 +748,7 @@ impl Work for Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals, boundary) = match self {
+        let (count, lists, signals, mut boundary) = match self {
             Job::Run(_, lists, order, boundary) => (1, (&*lists, &*order), &[][..], *boundary),
             Job::Joined(_, lists, order, _, signals, _, merged, boundary) => {
                 (1 + *merged, (&*lists, &*order), &signals[..], *boundary)
@@ -773,8 +773,7 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order, next_boundary) => {
-                if !crate::semantic_title::joinable(boundary, *next_boundary) { return Err(next); }
+            Job::Run(_, more, order, _) => {
                 let runs: Vec<&crate::host::HostList> =
                     order.iter().map(|&i| more[i].host()).collect();
                 if count >= most
@@ -809,7 +808,10 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(next_queue, more, then, _) => {
+            Job::Run(next_queue, more, then, next_boundary) => {
+                // Preserve upstream's join policy. A mixed producer cut
+                // authorizes no native transfer; use the original dirty send.
+                boundary = crate::semantic_title::merged_boundary(boundary, next_boundary);
                 // Consecutive `ExecuteCommandLists` on the same title queue
                 // with no folded Wait/Value in between have no implicit GPU
                 // barrier in D3D12 (and each `HostList` resets `ran`/`dirty`
@@ -829,7 +831,12 @@ impl Work for Job {
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
             Job::Signal(fence, value) => signals.push((fence, value)),
-            Job::Wait(..) | Job::Value(..) => sync_pending = true,
+            Job::Wait(..) | Job::Value(..) => {
+                sync_pending = true;
+                // A folded wait can make later producer data visible. The
+                // original title cut cannot certify the joined transport.
+                boundary = Default::default();
+            }
             _ => {}
         }
         *self = Job::Joined(
@@ -1164,7 +1171,8 @@ fn jobs_of(this: This, lists: &[This], boundary: crate::semantic_title::Boundary
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
             jobs.extend(waits.into_iter().map(Job::Value));
-            jobs.push(Job::Run(queue, taken, order, boundary));
+            // Parts behind memory waits retain all original refreshes.
+            jobs.push(Job::Run(queue, taken, order, Default::default()));
         }
     }
     jobs
