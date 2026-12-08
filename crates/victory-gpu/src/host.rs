@@ -2046,19 +2046,19 @@ struct TwinUses {
 }
 impl TwinUses {
     #[inline]
-    fn use_for<const INLINE:bool>(&mut self,key:usize,make:impl FnOnce()->TwinUse)->&mut TwinUse {
+    fn use_for<const INLINE:bool>(&mut self,key:usize,make:impl FnOnce()->TwinUse)->(&mut TwinUse,bool) {
         if INLINE {
             if let Some((old,_)) = &self.one {
                 if *old == key {
-                    return &mut self.one.as_mut().unwrap().1;
+                    return (&mut self.one.as_mut().unwrap().1,true);
                 }
                 let (old,value) = self.one.take().unwrap();
                 self.many.insert(old,value);
             } else if self.many.is_empty() {
-                return &mut self.one.insert((key,make())).1;
+                return (&mut self.one.insert((key,make())).1,true);
             }
         }
-        self.many.entry(key).or_insert_with(make)
+        (self.many.entry(key).or_insert_with(make),false)
     }
     fn clear(&mut self) { self.one=None; self.many.clear(); }
     fn is_empty(&self)->bool { self.one.is_none() && self.many.is_empty() }
@@ -5967,7 +5967,7 @@ impl HostList {
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let key=std::sync::Arc::as_ptr(&twin) as usize;
-        let u = twins.use_for::<TRACK>(key, || TwinUse {
+        let (u,inline) = twins.use_for::<TRACK>(key, || TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
                 needs: [false; 2],
@@ -5990,11 +5990,16 @@ impl HostList {
             // (`twins_written`).
             (true, true) => {
                 if TRACK && !u.writing {
-                    let pending=self.twins_pending.load(Ordering::Relaxed);
-                    if pending==0 {
+                    if inline {
+                        // An inline entry cannot have any other pending writer.
                         self.twins_pending.store(key,Ordering::Release);
-                    } else if pending!=key && pending!=usize::MAX {
-                        self.twins_pending.store(usize::MAX,Ordering::Release);
+                    } else {
+                        let pending=self.twins_pending.load(Ordering::Relaxed);
+                        if pending==0 {
+                            self.twins_pending.store(key,Ordering::Release);
+                        } else if pending!=key && pending!=usize::MAX {
+                            self.twins_pending.store(usize::MAX,Ordering::Release);
+                        }
                     }
                 }
                 u.writing = true;
