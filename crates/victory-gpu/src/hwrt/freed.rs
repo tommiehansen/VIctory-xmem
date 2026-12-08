@@ -723,6 +723,35 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         }
     }
 
+    // Ledger only needs to know whether a BLAS was removed.
+    // Hoist the range kind and bounds out of the flat table scan.
+    pub(super) fn invalidate_ledger(
+        &mut self,
+        spans: &Spans,
+        mut is_blas: impl FnMut(&V) -> bool,
+    ) -> bool {
+        let mut blas = false;
+        if let &Spans::One((lo, hi)) = spans {
+            if let Layout::Flat(map) | Layout::Learning(map) = &mut self.0 {
+                let width = hi.saturating_sub(lo);
+                if width == 0 || map.is_empty() {
+                    return false;
+                }
+                map.retain(|key, value| {
+                    if key.address().wrapping_sub(lo) < width {
+                        blas |= is_blas(value);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                return blas;
+            }
+        }
+        self.invalidate(spans, |_, value, _| blas |= is_blas(value));
+        blas
+    }
+
     pub(super) fn invalidate(
         &mut self,
         spans: &Spans,
