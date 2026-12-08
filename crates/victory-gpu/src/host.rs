@@ -2047,12 +2047,16 @@ struct TwinUses {
 impl TwinUses {
     #[inline]
     fn use_for<const INLINE:bool>(&mut self,key:usize,make:impl FnOnce()->TwinUse)->&mut TwinUse {
-        if INLINE && self.many.is_empty() {
-            if self.one.as_ref().is_none_or(|(k,_)| *k==key) {
-                return &mut self.one.get_or_insert_with(||(key,make())).1;
+        if INLINE {
+            if let Some((old,_)) = &self.one {
+                if *old == key {
+                    return &mut self.one.as_mut().unwrap().1;
+                }
+                let (old,value) = self.one.take().unwrap();
+                self.many.insert(old,value);
+            } else if self.many.is_empty() {
+                return &mut self.one.insert((key,make())).1;
             }
-            let (old,value)=self.one.take().expect("distinct retained twin");
-            self.many.insert(old,value);
         }
         self.many.entry(key).or_insert_with(make)
     }
@@ -6186,6 +6190,18 @@ impl HostList {
     pub(crate) fn twins_written(&self) {
         if self.twins_pending.load(Ordering::Acquire)==0 { return; }
         let mut twins=self.twins.lock().unwrap_or_else(|e|e.into_inner());
+        // The inline entry is authoritative under the lock. Avoid a second
+        // pending-key load and lookup for the common single-twin writer.
+        if let Some((_,u)) = twins.one.as_mut() {
+            if !u.writing { return; }
+            #[cfg(test)]
+            self.twin_publications.fetch_add(1,Ordering::Relaxed);
+            u.writing = false;
+            u.behind[0] = Some(true);
+            self.changed_something();
+            self.twins_pending.store(0,Ordering::Release);
+            return;
+        }
         let pending=self.twins_pending.load(Ordering::Relaxed);
         if pending==0 { return; }
         #[cfg(test)]
