@@ -1467,6 +1467,9 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    // Set on the first insertion and retained until recording reset.
+    // Closed buffer-only lists need not lock either texture state book.
+    texture_state_recorded: std::sync::atomic::AtomicBool,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -4507,6 +4510,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                texture_state_recorded: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 plane_late: Mutex::default(),
                 pipelines,
@@ -6107,6 +6111,7 @@ impl HostList {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.texture_state_recorded.store(false, Ordering::Release);
         self.plane_late
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6352,6 +6357,7 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
+                self.texture_state_recorded.store(true, Ordering::Release);
                 v.insert((wanted,wanted,copy,crate::semantic_copyback::write_state(wanted)));
                 None
             }
@@ -6393,6 +6399,7 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
+                self.texture_state_recorded.store(true, Ordering::Release);
                 v.insert((wanted,wanted,copy.clone(),crate::semantic_copyback::write_state(wanted)));
                 None
             }
@@ -6447,13 +6454,16 @@ impl HostList {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
-            .or_insert_with(|| TwinUse {
-                depth: depth.clone(),
-                twin: twin.clone(),
-                needs: [false; 2],
-                behind: [None; 2],
-                writing: false,
-                late: false,
+            .or_insert_with(|| {
+                self.texture_state_recorded.store(true, Ordering::Release);
+                TwinUse {
+                    depth: depth.clone(),
+                    twin: twin.clone(),
+                    needs: [false; 2],
+                    behind: [None; 2],
+                    writing: false,
+                    late: false,
+                }
             });
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
@@ -6670,8 +6680,16 @@ impl HostList {
     // Use the existing per-list state book at actual submission, not a
     // recording-time pointer snapshot. The postlude stays inside that
     // body's partition and restores its exact final resource states.
+    fn has_texture_state(&self)->bool {
+        let recorded=self.texture_state_recorded.load(Ordering::Acquire);
+        // Keep an independent invariant check in debug correctness runs.
+        debug_assert!(recorded || (self.states.lock().unwrap_or_else(|e|e.into_inner()).is_empty()
+            && self.twins.lock().unwrap_or_else(|e|e.into_inner()).is_empty()));
+        recorded
+    }
+
     fn direct_readback_after(&self,host:&Host,pooled:&mut Vec<Pooled>)->Option<ID3D12CommandList>{
-        if !crate::semantic_copyback::direct_active(){return None;}
+        if !crate::semantic_copyback::direct_active() || !self.has_texture_state(){return None;}
         let states=self.states.lock().unwrap_or_else(|e|e.into_inner());
         let mut work=states.values().filter_map(|(_,last,copy,wrote)|{
             if !*wrote{return None;}
@@ -6716,6 +6734,10 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        if native_only && joint_before.is_none() && uploads.is_empty()
+            && !self.arena_uses.load(Ordering::Acquire) && !self.has_texture_state() {
+            return None;
+        }
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
