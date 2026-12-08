@@ -1,0 +1,11 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "498d0b47212d3acc68545e4cf01eadf3b9c3dfbc",
+  "inputs": {
+    "job/windows.ps1": "7938e3caba61240c554b612ec481aab7e5771742",
+    "job/inject-wrapper.py": "191d2ef221bd3157c0c241519fa66ffbdcc055fd",
+    "job/inject-detile.py": "6af7017b47157a7000f09eb1b63b0a96f033ea35",
+    "job/wrapper.rs": "aa5dc5ddbdf803f5f8e436dca6c6834e525e29d0"
+  }
+}
