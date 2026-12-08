@@ -1,0 +1,84 @@
+name: HWRT compact refit layout fresh qualification
+on:
+  push:
+    branches:
+      - hwrt/reset-602-compact-layout-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f5368637e5d21d4fd9b5934ddd1608a5a801147e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "f5368637e5d21d4fd9b5934ddd1608a5a801147e"
+          test "$(git rev-parse HEAD^)" = b35855a434d5463f0cc194856e39b43f34f3f709
+          test "$(git hash-object crates/victory-gpu/src/hwrt.rs)" = 3c7ad1dd07d42f84d21bccc5cc3e7f8bce20d44d
+          git merge-base --is-ancestor f31bd1a5dbca386a3a3bb755f040b56abc4d49ac HEAD
+          git diff HEAD^ HEAD --check
+      - name: Production compilation
+        run: cargo check --locked --release -p victory-gpu -p victory-hle --all-targets
+      - name: Original runtime and differential oracles
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib hwrt -- --test-threads=1 --nocapture
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --nocapture
+      - name: Original paired gates PR 602
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib compact_title_layout_paired_bench -- --ignored --test-threads=1 --nocapture 2>&1 | tee timing.log
+          cargo test --locked --release -p victory-gpu --lib refit_layout_benchmark -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a timing.log
+          cargo test --locked --release -p victory-gpu --lib refit_layout_mixed_benchmark -- --ignored --test-threads=1 --nocapture 2>&1 | tee -a timing.log
+          python - 602 <<'PY'
+          import re,sys
+          from collections import defaultdict
+          from statistics import median
+          specs={"602":{"compact_title_layout":(32,24),"REFIT_LAYOUT_BENCH":(8,8),"REFIT_LAYOUT_MIXED":(12,8)},"714":{"lean_plan_counts":(4,8)},"756":{"meshlet_dense":(10,16),"meshlet_small":(16,16)}}[sys.argv[1]]
+          data=defaultdict(lambda:defaultdict(lambda:defaultdict(lambda:[[],[]])))
+          for line in open("timing.log",encoding="utf-8",errors="replace"):
+              m=re.search(r"\b(compact_title_layout|lean_plan_counts|meshlet_dense|meshlet_small),([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  name,shape,block,arm,ns=m.groups()
+                  data[name][shape][int(block)][int(arm=="true")].append(int(ns))
+                  continue
+              m=re.search(r"\b(REFIT_LAYOUT_BENCH|REFIT_LAYOUT_MIXED) n=(\d+) (?:full_build|refit_pct)=(\w+) block=(\d+) order=\[([^\]]+)\] ns=\[([^\]]+)\]",line)
+              if m:
+                  name,n,shape,block,order,ns=m.groups()
+                  raw=[x.strip() for x in order.split(",")]
+                  assert all(x in ("0","1","false","true") for x in raw)
+                  arms=[int(x in ("1","true")) for x in raw]
+                  values=list(map(int,ns.split(",")))
+                  assert sorted(arms)==[0,0,1,1] and len(values)==4
+                  for arm,value in zip(arms,values):
+                      data[name][n+"_"+shape][int(block)][arm].append(value)
+          assert set(data)==set(specs),list(data)
+          fails=0
+          for name,(shapes,blocks) in specs.items():
+              assert len(data[name])==shapes,(name,len(data[name]),shapes)
+              for shape,rows in sorted(data[name].items()):
+                  assert set(rows)==set(range(blocks)),(name,shape)
+                  assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values()),(name,shape)
+                  delta=median([100*(median(b)/median(a)-1) for a,b in rows.values()])
+                  print("CUTOVER_GATE",name,shape,delta)
+                  fails+=delta>0
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refit-layout-timing
+          path: timing.log
+          if-no-files-found: warn
