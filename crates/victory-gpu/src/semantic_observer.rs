@@ -369,10 +369,20 @@ pub(crate) fn piece_readable(address:u64,len:usize)->Option<u64>{
 
 #[cfg(windows)]
 pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
+    declare_piece_writer_inner(list,address,len,false)
+}
+
+#[cfg(windows)]
+pub(crate) fn declare_piece_directory_writer(list:&crate::host::HostList,address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
+    declare_piece_writer_inner(list,address,len,true)
+}
+
+#[cfg(windows)]
+fn declare_piece_writer_inner(list:&crate::host::HostList,address:u64,len:usize,directory:bool)->Option<crate::semantic_pieces::native::View>{
     if !pieces_open(){return None;}
     let mut result=None;
     // Register the pending GPU writer before releasing ownership authority.
-    with_registry(|r|result=r.declare_piece_writer(address,len).map(|view|{
+    with_registry(|r|result=(if directory{r.declare_piece_directory_writer(address,len)}else{r.declare_piece_writer(address,len)}).map(|view|{
         let writer=view.binding.writer(view.system,view.len);
         (view,writer)
     }));

@@ -16,6 +16,7 @@ pub(crate) const LARGE:u64=256<<20;
 const TAIL:u64=1<<20;
 const UNIT:u64=256;
 const PAD:u64=256;
+const DIRECTORY_PAGE:u64=65536;
 const UNITS:u32=((LARGE-TAIL)/UNIT) as u32;
 const MIN_SLOT:u64=16<<20;
 
@@ -79,6 +80,9 @@ pub(crate) struct Piece {
     last_fence:AtomicU64,
     write_stamp:AtomicU64,
     pending_writers:AtomicU64,
+    // Earliest page of a declared by-address writer. Claims survive the
+    // placement's retirement until all recorded readers and fences land.
+    directory_first:AtomicU64,
     // Recording a writer is not the same as submitting it. An already
     // exposed CPU scope may still publish writes before that submission.
     submitted_writers:AtomicU64,
@@ -184,6 +188,8 @@ pub(crate) struct Book {
     resting:Vec<(Arc<Piece>,u64)>,
     reader_epoch:u64,
     readers:BTreeMap<u64,Arc<DirectoryReader>>,
+    directory_claims:BTreeMap<u64,u32>,
+    directory_dirty:bool,
 }
 
 impl Book {
@@ -192,7 +198,7 @@ impl Book {
         // VIctory's shader directory has 21 bits of 64 KiB pages.
         // Its last entry is the permanent null entry.
         if base==0 || !base.is_multiple_of(65536) || slots==0 || end>(1u64<<37)-65536 {return None;}
-        Some(Self{base,slots,free:BTreeMap::new(),capacities:BTreeMap::new(),live:BTreeMap::new(),objects:BTreeMap::new(),resting:Vec::new(),reader_epoch:1,readers:BTreeMap::new()})
+        Some(Self{base,slots,free:BTreeMap::new(),capacities:BTreeMap::new(),live:BTreeMap::new(),objects:BTreeMap::new(),resting:Vec::new(),reader_epoch:1,readers:BTreeMap::new(),directory_claims:BTreeMap::new(),directory_dirty:false})
     }
 
     pub(crate) fn directory_reader(&mut self)->Arc<DirectoryReader>{
@@ -237,7 +243,7 @@ impl Book {
             Some((slot,take_units(free,units)?))
         })?;
         let address=self.base+u64::from(slot)*LARGE+u64::from(first)*UNIT+PAD;
-        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0),submitted_writers:AtomicU64::new(0),#[cfg(windows)] mapped:std::sync::Mutex::new(Vec::new())});
+        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0),directory_first:AtomicU64::new(u64::MAX),submitted_writers:AtomicU64::new(0),#[cfg(windows)] mapped:std::sync::Mutex::new(Vec::new())});
         // Track the exact reservation before publication so a foreign,
         // retired or already released lease can never alter this book.
         let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false,padding_initialized:false});
@@ -328,6 +334,29 @@ impl Book {
             runs.values().copied().max().map_or(0,|n|u64::from(n)*UNIT)))
     }
 
+    // A named directory writer always declares the tail of its placement.
+    // Count page claims independently of slot topology: a new immutable
+    // placement must not inherit a previously retired writer's permission.
+    fn mark_directory_writer(&mut self,address:u64,len:usize)->Option<()> {
+        let (_,entry)=self.live.range(..=address).next_back()?;
+        if !entry.published{return None;}
+        let piece=&entry.piece;
+        piece.offset(address,len)?;
+        let end=piece.address.checked_add(piece.version.span.len() as u64)?;
+        if address.checked_add(len as u64)?!=end{return None;}
+        let first=address/DIRECTORY_PAGE;
+        let last=end.div_ceil(DIRECTORY_PAGE);
+        let previous=piece.directory_first.load(Ordering::Relaxed).min(last);
+        if first>=previous{return Some(());}
+        for page in first..previous {
+            let count=self.directory_claims.entry(page).or_insert(0);
+            if *count==0{self.directory_dirty=true;}
+            *count=count.checked_add(1).expect("directory page claim count");
+        }
+        piece.directory_first.store(first,Ordering::Relaxed);
+        Some(())
+    }
+
     pub(crate) fn settle(&mut self,completed:u64)->usize {
         if completed==u64::MAX {return 0;}
         // A dropped recorded reader is not sufficient if its real fence
@@ -342,6 +371,18 @@ impl Book {
             // concurrent deferred-list reference, before reading its fence.
             let Some(piece)=Arc::get_mut(p) else{return true;};
             if piece.last_fence.load(Ordering::Acquire)>completed {return true;}
+            let first=*piece.directory_first.get_mut();
+            if first!=u64::MAX {
+                let last=(piece.address+piece.version.span.len() as u64).div_ceil(DIRECTORY_PAGE);
+                for page in first..last {
+                    let count=self.directory_claims.get_mut(&page).expect("live directory claim");
+                    *count-=1;
+                    if *count==0{
+                        self.directory_claims.remove(&page);
+                        self.directory_dirty=true;
+                    }
+                }
+            }
             give(self.free.get_mut(&piece.slot).expect("live native slot"),piece.first,piece.units);
             false
         });
@@ -744,6 +785,7 @@ pub(crate) mod native {
         // Clear its directory pages first; keep the descriptor unchanged
         // until all recorded readers of the old mapping retire.
         pub(crate) visible:bool,
+        pub(crate) writable_pages:Vec<u64>,
     }
 
     struct NativeSlot {
@@ -801,9 +843,18 @@ pub(crate) mod native {
         pub(crate) fn directory_slots(&self)->Vec<DirectorySlot>{
             // Shader memory views in VIctory are raw UAVs. GPU_UPLOAD
             // resources cannot legally be installed in this directory.
-            self.slots.iter().filter(|(_,slot)|slot.mapped.is_none()).map(|(&index,slot)|DirectorySlot{
-                index,start:self.book.base+u64::from(index)*LARGE,bytes:slot.bytes,buffer:slot.buffer.clone(),visible:slot.retiring.is_none()
+            self.slots.iter().filter(|(_,slot)|slot.mapped.is_none()).map(|(&index,slot)|{
+                let start=self.book.base+u64::from(index)*LARGE;
+                let writable_pages=self.book.directory_claims.range(start/DIRECTORY_PAGE..(start+slot.bytes)/DIRECTORY_PAGE)
+                    .map(|(&page,_)|page).collect();
+                DirectorySlot{index,start,bytes:slot.bytes,buffer:slot.buffer.clone(),visible:slot.retiring.is_none(),writable_pages}
             }).collect()
+        }
+
+        pub(crate) fn mark_directory_writer(&mut self,address:u64,len:usize)->Option<()> {
+            self.book.mark_directory_writer(address,len)?;
+            if std::mem::take(&mut self.book.directory_dirty){self.directory_changed();}
+            Some(())
         }
 
         pub(crate) fn reserve(&mut self,host:&Host,registry:&Registry,version:Version)->Option<Pending> {
@@ -1103,6 +1154,7 @@ pub(crate) mod native {
 
         pub(crate) fn settle(&mut self,host:&Host)->usize {
             let n=self.book.settle(host.completed_piece_fence());
+            if std::mem::take(&mut self.book.directory_dirty){self.directory_changed();}
             if n!=0 || self.slots.values().any(|s|s.retiring.is_some()) {self.trim_empty(!host.piece_budget_allows(0));}
             n
         }
@@ -1110,6 +1162,7 @@ pub(crate) mod native {
         // Called from maintenance even when there are no new placements.
         pub(crate) fn trim(&mut self,host:&Host)->u64 {
             self.book.settle(host.completed_piece_fence());
+            if std::mem::take(&mut self.book.directory_dirty){self.directory_changed();}
             self.trim_empty(true)
         }
     }
@@ -1378,4 +1431,50 @@ fn indirect_reader_epochs_protect_reuse_through_the_actual_fence(){
     assert!(book.release(next));assert_eq!(book.settle(9),0);
     drop(newer);assert_eq!(book.settle(9),1);
     assert!(Book::new(1<<37,1).is_none());
+}
+
+
+// Packed pieces can share a page. Claims are reference counted, and an
+// address cannot inherit write permissions after its final reader lands.
+#[cfg(test)]
+#[test]
+fn dr15_directory_claims_follow_retirement(){
+    use crate::semantic_memory::Span;
+    let mut registry=Registry::default();
+    let mut book=Book::new(1<<36,1).unwrap();
+    assert!(book.add_buffer(0));
+    let va=registry.allocate(1,Span::new(0x10000,4096).unwrap(),true,true).unwrap();
+    let vb=registry.allocate(2,Span::new(0x20000,4096).unwrap(),true,true).unwrap();
+    let a=book.reserve(&registry,va).unwrap();
+    let b=book.reserve(&registry,vb).unwrap();
+    assert!(book.publish(&registry,&a) && book.publish(&registry,&b));
+    let page=a.address/DIRECTORY_PAGE;
+    assert_eq!(b.address/DIRECTORY_PAGE,page);
+    assert!(book.mark_directory_writer(a.address,4095).is_none());
+    book.mark_directory_writer(a.address,4096).unwrap();
+    assert!(std::mem::take(&mut book.directory_dirty));
+    book.mark_directory_writer(a.address+128,4096-128).unwrap();
+    assert!(!book.directory_dirty);
+    assert_eq!(book.directory_claims.get(&page),Some(&1));
+    book.mark_directory_writer(b.address,4096).unwrap();
+    assert_eq!(book.directory_claims.get(&page),Some(&2));
+    assert!(!book.directory_dirty);
+    let reader=book.directory_reader();
+    assert!(reader.submitted(10));
+    let old=a.address;
+    assert!(book.release(a));
+    assert_eq!(book.settle(10),0);
+    drop(reader);
+    assert_eq!(book.settle(9),0);
+    assert_eq!(book.settle(10),1);
+    assert_eq!(book.directory_claims.get(&page),Some(&1));
+    assert!(!book.directory_dirty);
+    assert!(book.release(b));
+    assert_eq!(book.settle(10),1);
+    assert!(book.directory_claims.is_empty());
+    assert!(std::mem::take(&mut book.directory_dirty));
+    let replacement=book.reserve(&registry,va).unwrap();
+    assert_eq!(replacement.address,old);
+    assert!(book.publish(&registry,&replacement));
+    assert!(book.directory_claims.is_empty());
 }

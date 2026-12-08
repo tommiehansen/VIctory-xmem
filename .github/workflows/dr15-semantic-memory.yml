@@ -105,6 +105,15 @@ jobs:
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_piece_directory_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-directory.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-piece-directory.log -Pattern 'DR15_PIECE_DIRECTORY_WARP_EXACT bytes=4096' -Quiet)) { exit 1 }
+      - name: Native directory permission retirement and same-slot reuse
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --lib dr15_directory_claims_follow_retirement -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_directory_permission_retirement_warp_exact -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native scoped nested buffer Map/Unmap WARP
         shell: pwsh
         env:

@@ -620,6 +620,16 @@ impl Registry {
     }
 
     #[cfg(windows)]
+    pub(crate) fn declare_piece_directory_writer(&mut self,address:u64,len:usize)->Option<crate::semantic_pieces::native::View>{
+        // The native directory claim is only for the already validated
+        // exact tail of this current GPU producer.
+        if self.piece_tail(address)?.len!=len{return None;}
+        let view=self.declare_piece_writer(address,len)?;
+        self.pieces.as_mut()?.mark_directory_writer(address,len)?;
+        Some(view)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn piece_upload_needs_staging(&self,version:Version)->Option<bool>{
         if !self.current(version) || version.owner!=Ownership::Immutable{return None;}
         let book=self.pieces.as_ref()?;

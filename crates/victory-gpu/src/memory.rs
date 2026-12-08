@@ -760,6 +760,21 @@ impl Memory {
                 }
                 crate::watch::wrote(self.entry(first) as usize,count as usize*8);
             }
+            if new.visible {
+                let old_pages=old.filter(|s|s.visible && same_buffer(s,new)).map_or(&[][..],|s|s.writable_pages.as_slice());
+                for &page in old_pages{
+                    if new.writable_pages.binary_search(&page).is_err(){
+                        close(self.entry(page),n,page*PAGE-new.start);
+                        crate::watch::wrote(self.entry(page) as usize,8);
+                    }
+                }
+                for &page in &new.writable_pages{
+                    if old_pages.binary_search(&page).is_err(){
+                        fill(self.entry(page),n,page*PAGE-new.start);
+                        crate::watch::wrote(self.entry(page) as usize,8);
+                    }
+                }
+            }
             if old.is_none_or(|s|!same_buffer(s,new)){changes.push((index,Some(new)));}
         }
         // Retiring slots remain in the descriptor snapshot until the
@@ -780,6 +795,7 @@ impl Memory {
 
     // Open only the pages named by a declared native GPU writer. The
     // slot is retained by the list's directory epoch and placement lease.
+    #[cfg(test)]
     fn open_piece_pages(&mut self,at:u64,len:usize)->bool{
         let Some(end)=at.checked_add(len as u64)else{return false;};
         if len==0{return false;}
@@ -1937,9 +1953,14 @@ pub(crate) fn ready(
             if use_==(Use::Builds{back:true}){return None;}
             let view=crate::semantic_observer::piece_tail(at)?;
             if view.read_only || !m.map(at/PAGE){return None;}
-            let written=crate::semantic_observer::declare_piece_writer(list,at,view.len)?;
-            if !m.open_piece_pages(at,view.len){return None;}
+            let written=crate::semantic_observer::declare_piece_directory_writer(list,at,view.len)?;
             written.binding.retain(list);
+        }
+        // Publish changed write claims before recording the consumer.
+        // Old readers retain their claims until the actual fence retires.
+        if m.piece_revision!=crate::semantic_observer::piece_directory_revision(){
+            let (_,revision,slots)=crate::semantic_observer::piece_directory(false,m.piece_revision)?;
+            if let Some(slots)=slots{m.sync_piece_slots(revision,slots);}
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -2722,4 +2743,58 @@ fn dr15_piece_directory_warp_exact(){
     m.sync_piece_slots(book.directory_revision(),book.directory_slots());
     assert!(m.piece_slots.is_empty());assert_eq!(m.copy_of(page),None);
     println!("DR15_PIECE_DIRECTORY_WARP_EXACT bytes={N}");
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="requires WARP and an isolated process"]
+fn dr15_directory_permission_retirement_warp_exact(){
+    use crate::semantic_memory::{Registry,Span};
+    use crate::semantic_pieces::native::NativeBook;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=host().expect("WARP device");
+    let mut registry=Registry::default();
+    let mut book=NativeBook::new(1<<36,1).unwrap();
+    const N:usize=4096;
+    let mut reserve=|book:&mut NativeBook,object,base|{
+        let version=registry.allocate(object,Span::new(base,N).unwrap(),true,true).unwrap();
+        let pending=book.reserve(host,&registry,version).unwrap();
+        let (upload,data)=host.shared_buffer(N as u64).unwrap();
+        unsafe{std::ptr::write_bytes(data,object as u8,N);}
+        let producer=host.new_list().unwrap();
+        let (buffer,offset)=pending.destination(&producer);
+        producer.keep(&upload);
+        unsafe{producer.list.CopyBufferRegion(buffer,offset,&upload,0,N as u64);}
+        producer.close();host.execute(&[&producer]);drop(producer);
+        unsafe{book.publish(&registry,pending)}.ok().unwrap()
+    };
+    let a=reserve(&mut book,1,0x10000);
+    let b=reserve(&mut book,2,0x20000);
+    let page=a.address/PAGE;
+    assert_eq!(b.address/PAGE,page);
+    let mut m=Memory::new().expect("native directory");
+    m.sync_piece_slots(book.directory_revision(),book.directory_slots());
+    let index=m.copy_of(page).unwrap();
+    let flags=|m:&Memory|unsafe{m.entry(page).read()};
+    assert_eq!(flags(&m),(index as u32+1)|MEMORY_READ_ONLY);
+    book.mark_directory_writer(a.address,N).unwrap();
+    m.sync_piece_slots(book.directory_revision(),book.directory_slots());
+    assert_eq!(flags(&m),index as u32+1);
+    let reader=book.directory_reader();
+    let old=a.address;
+    assert!(book.release(a));
+    assert_eq!(book.settle(host),0);
+    m.sync_piece_slots(book.directory_revision(),book.directory_slots());
+    assert_eq!(flags(&m),index as u32+1);
+    drop(reader);
+    assert_eq!(book.settle(host),1);
+    m.sync_piece_slots(book.directory_revision(),book.directory_slots());
+    assert_eq!(flags(&m),(index as u32+1)|MEMORY_READ_ONLY);
+    let replacement=reserve(&mut book,3,0x30000);
+    assert_eq!(replacement.address,old);
+    m.sync_piece_slots(book.directory_revision(),book.directory_slots());
+    assert_eq!(flags(&m),(index as u32+1)|MEMORY_READ_ONLY);
+    assert!(book.release(b));
+    assert!(book.release(replacement));
+    println!("DR15_DIRECTORY_PERMISSION_RETIREMENT_EXACT shared=1 retained=1 reused_readonly=1");
 }
