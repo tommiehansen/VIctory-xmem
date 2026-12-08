@@ -58,3 +58,6 @@ Batch 8: 2 PASS/published, 1 ALREADY PRESENT, 1 BLOCKED (#784), #720 physical PA
 
 ## Batch 11 — latest disposition
 [Batch 11](DEV-BATCH11.md), [ownership/evidence](DEV-BATCH11-COORDINATION.md), [Lead-only correctness handoff](DEV-BATCH11-CORRECTNESS-HANDOFF.md). Exact upstream f31bd1a5. #760 independent CI48068524584 exact PASS, timing REJECT +0.812% empty/+2.004% clear; native attempt admission failed before samples, CI owner informed privately. #761 inline owners CI48068687051 exact PASS, timing REJECT max record +1.682%, total +0.525%. Prior fa3cb221 native correctness PASS, new CI adoption evidenced privately. No PR-ready candidate, no blind retries. #663 diagnostic boundary contract reviewed, Lead approval pending. #790/#788/#693 await Semantic clearance; #747 awaits General/PR clearance versus #665. #720 published #838 open mergeable. #723 depends on integration. Lead asked to resolve ownership or allocate independent GPU scope. No active Dev CI requests.
+
+## Dev Batch 12
+[Assignment](DEV-BATCH12.md). New stencil compute and conservative geometry scope, #747 narrow conditional clearance, #719/#724 shared baseline prerequisite coordination, #387 transfer-wait diagnosis, #723 conditional on #838. Continue Batch 11 holds/results; no duplicate work or rejected gate waiver.
