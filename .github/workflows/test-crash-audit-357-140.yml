@@ -1,0 +1,56 @@
+name: Crash audit descriptor fixture and Series S FidelityFX scale
+on:
+  push:
+    branches: ['ci/crash-audit-357-140-20261208']
+permissions:
+  contents: read
+jobs:
+  descriptor:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 233752e62226e5d4d6efa85378a9e60187a9c69e
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the exact descriptor crash fix
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | grep -Fx 233752e62226e5d4d6efa85378a9e60187a9c69e
+          git rev-parse HEAD^ | grep -Fx f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+          cargo test --locked --release -p victory-gpu --lib descriptor:: -- --test-threads=1 2>&1 | tee evidence/descriptor.log
+          grep -E 'views_die_with_their_resource .*ok' evidence/descriptor.log
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics 2>&1 | tee evidence/diagnostics.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: descriptor-fixture
+          path: evidence/
+  ffx:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 27bb9ef53f5338c7595c49242b57276ac6db9055
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Series S guard and loader checks
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | grep -Fx 27bb9ef53f5338c7595c49242b57276ac6db9055
+          git rev-parse HEAD^ | grep -Fx f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+          cargo test --locked --release -p victory --bin victory series_s_output_tests -- --nocapture 2>&1 | tee evidence/run.log
+          grep -E 'series_s_keeps_stock_ffx_scale .*ok' evidence/run.log
+          cargo test --locked --release -p victory-loader --lib resolution:: -- --test-threads=1 2>&1 | tee evidence/resolution.log
+          cargo check --locked -p victory --all-targets 2>&1 | tee evidence/check.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: series-s-ffx
+          path: evidence/
