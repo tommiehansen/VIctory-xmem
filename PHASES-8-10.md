@@ -28,3 +28,6 @@ Only previously unmerged upstream PRs are in this program. Historical merged PRs
 
 ## PR
 #703 and #715 handed off; PR final verification/publication pending. #795 rejected. No duplicate testing. PR #2 remains stopped. HWRT/semantic exclusive ownership unchanged; coordinate any later historical work in their scopes. Lead maintains dispositions and releases subsequent three-item batches per owner.
+
+## CI backpressure — 2026-12-08 02:19 CET
+Dev #2 physical #351 run 47958273642 occupies the sole Bazzite runner; three other runs queued. Windows export succeeded; local execute step in progress, live logs unavailable. Job declares 45 min image build and 60 min workload budget, rebuilds dxil-spirv from source. Do not infer hang or candidate rejection. Dev #2 must not enqueue more jobs until both current requests are resolved. All owners: split expensive toolchain setup from short qualification, reuse only verified pinned build/cache artifacts, target <=10 min per local workload, request Lead approval for >15 min; no weakening of correctness or performance gates. Preserve partial evidence; investigate before retrying a timed-out job. Running immutable jobs are not modified.
