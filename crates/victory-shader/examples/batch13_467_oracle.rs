@@ -179,9 +179,13 @@ struct Case {
 fn guest(c: &Case) -> Vec<u8> {
     let mut words = vec![
         0xBE84_0300, 0xBE85_0380, 0xF408_0202, 0xFA00_0000,
-        0x3404_0086, // v2 = lane * 64
-        0x7E06_0284, // v3 = 4
     ];
+    if c.name=="cluster-proven" {
+        words.extend([0x7E02_02FF,0xFFFF_FFC0,0x3604_0300]); // v2 = lane & aligned mask
+    } else {
+        words.push(0x3404_0086); // v2 = lane * 64
+    }
+    words.push(0x7E06_0284); // v3 = 4
     if c.base != 0 {
         words.extend([0x7E02_02FF,c.base,0x3804_0302]);
     }
@@ -205,7 +209,8 @@ fn dwords(words: &[u32]) -> Vec<u8> {
 }
 
 fn address(c:&Case,lane:usize,off:i32)->u64 {
-    (((4u64<<32)|u64::from(c.base|((lane as u32)*64))) as i64 + i64::from(off)) as u64
+    let low=if c.name=="cluster-proven" {(lane as u32)&0xFFFF_FFC0} else {(lane as u32)*64};
+    (((4u64<<32)|u64::from(c.base|low)) as i64 + i64::from(off)) as u64
 }
 
 fn oracle(c:&Case,dir:&std::path::Path) {
@@ -264,6 +269,7 @@ fn main() {
     fs::create_dir(&output).unwrap();
     let cases=[
         Case{name:"single",base:0,offsets:&[0],interleave:false,missing_first:false},
+        Case{name:"cluster-proven",base:0,offsets:&[0,4,8,12],interleave:false,missing_first:false},
         Case{name:"adjacent",base:0,offsets:&[0,4,8,12],interleave:false,missing_first:false},
         Case{name:"interleaved",base:0,offsets:&[0,8,24,8],interleave:true,missing_first:false},
         Case{name:"negative",base:32,offsets:&[-4,-8,0,4],interleave:true,missing_first:false},
