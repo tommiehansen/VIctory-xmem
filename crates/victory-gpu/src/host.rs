@@ -5295,8 +5295,6 @@ impl Host {
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
         let heaps_synced = match crate::port_journal::needed() {
-            0 if semantic_feed::admitted() || crate::semantic_observer::pieces_open() =>
-                crate::descriptor::begin_sync_heaps_native(),
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };

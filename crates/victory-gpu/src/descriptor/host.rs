@@ -1204,10 +1204,6 @@ static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static REUSED_HEADS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static REUSED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn reused_pending()->bool{
-    REUSED_PENDING.load(std::sync::atomic::Ordering::Acquire)
-}
-
 /// Since the start: made placed slots checked on VA head remap/stream that
 /// kept their tail (same texture), dead slots (`refs == 0`) unmade and removed
 /// from `Spans`/`TextureQueue`, and live slots (`refs > 0`) unmade and re-queued

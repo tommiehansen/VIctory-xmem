@@ -954,13 +954,6 @@ pub(crate) fn canon_ref_count(slot: u32) -> u32 {
         .map_or(0, |r| r.load(Acquire) & !BUSY)
 }
 
-// With the descriptor heap inventory and round-order locks held, a
-// ready canonical heap with no pending reused heads has no work when
-// there are no title view heaps. Never bypass initial canonical setup.
-pub(crate) fn empty_round_possible()->bool{
-    READY.load(Acquire)!=0 && !crate::descriptor::host::reused_pending()
-}
-
 pub(crate) fn round(required: bool) {
     let c = canon();
     c.host.invalidate_reused(crate::frame::current());

@@ -185,41 +185,10 @@ fn mirror(handle: u64) {
 #[cfg(windows)]
 const SYNC_EARLY: std::time::Duration = std::time::Duration::from_millis(4);
 
-/// The thread's work: rounds asked for, rounds done, worker active
-/// (including unsolicited early rounds).
+/// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
-static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64, bool)>, std::sync::Condvar) =
-    (std::sync::Mutex::new((0, 0, false)), std::sync::Condvar::new());
-
-#[cfg(windows)]
-fn complete_empty_heap_round(rounds: &mut (u64, u64, bool), empty: bool) -> bool {
-    if !empty || rounds.0 != rounds.1 || rounds.2 {return false;}
-    rounds.0 += 1;
-    rounds.1 = rounds.0;
-    true
-}
-
-#[cfg(all(windows,test))]
-pub(crate) static DR15_EMPTY_HEAP_ROUNDS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-#[cfg(all(windows,test))]
-thread_local! {
-    pub(crate) static DR15_ALLOW_EMPTY_HEAP_ROUND:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
-}
-
-#[cfg(all(windows,test))]
-#[test]
-fn dr15_empty_heap_round_preserves_order(){
-    let mut rounds=(7,7,false);
-    assert!(!complete_empty_heap_round(&mut rounds,false));
-    assert_eq!(rounds,(7,7,false));
-    assert!(complete_empty_heap_round(&mut rounds,true));
-    assert_eq!(rounds,(8,8,false));
-    for pending in [(9,8,false),(8,8,true),(9,8,true)] {
-        let mut state=pending;
-        assert!(!complete_empty_heap_round(&mut state,true));
-        assert_eq!(state,pending);
-    }
-}
+static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
 /// A round of the heaps' records ([`crate::records::round`]), asked for; done
 /// when it is dropped.
@@ -228,18 +197,6 @@ pub(crate) struct SyncedHeaps(u64);
 
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
-    begin_sync_heaps_impl(false)
-}
-
-#[cfg(windows)]
-pub(crate) fn begin_sync_heaps_native() -> SyncedHeaps {
-    #[cfg(test)]
-    if !DR15_ALLOW_EMPTY_HEAP_ROUND.get(){return begin_sync_heaps();}
-    begin_sync_heaps_impl(true)
-}
-
-#[cfg(windows)]
-fn begin_sync_heaps_impl(allow_empty:bool) -> SyncedHeaps {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let made = std::thread::Builder::new()
@@ -248,14 +205,11 @@ fn begin_sync_heaps_impl(allow_empty:bool) -> SyncedHeaps {
                 crate::cores::keep_on_fast_cores("victory-heap-sync");
                 let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
                 /// A round is over, however it ends.
-                struct Over(bool);
+                struct Over;
                 impl Drop for Over {
                     fn drop(&mut self) {
-                        let mut r=SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-                        r.2=false;
-                        if self.0{r.1+=1;}
-                        drop(r);
-                        if self.0{SYNC_ROUNDS.1.notify_all();}
+                        SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                        SYNC_ROUNDS.1.notify_all();
                     }
                 }
                 // Between the rounds asked for, while submissions come.
@@ -280,12 +234,11 @@ fn begin_sync_heaps_impl(allow_empty:bool) -> SyncedHeaps {
                             break;
                         }
                     }
-                    // Mark early as well as requested rounds before
-                    // releasing the order lock.
-                    r.2=true;
-                    let _over=Over(asked);
                     drop(r);
-                    if asked{last=crate::clock::Instant::now();}
+                    let _over = asked.then(|| {
+                        last = crate::clock::Instant::now();
+                        Over
+                    });
                     let _round = crate::timeline::span(if asked {
                         "the heaps' records, for a submission"
                     } else {
@@ -301,24 +254,6 @@ fn begin_sync_heaps_impl(allow_empty:bool) -> SyncedHeaps {
         }
     });
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    // Complete a genuinely empty round at its normal ordering point:
-    // initialized canonical heap, no title view heaps, no queued texture
-    // reuse, no earlier requested or early round in progress. Never wait
-    // for the heap lock here; contention takes the original worker route.
-    // The heap read lock prevents registration across this proof.
-    if allow_empty && rounds.0==rounds.1 && !rounds.2 {
-        if let Ok(heaps)=SHADER_HEAPS.try_read(){
-            let no_title_views=heaps.iter().all(|&(_,_,at)|{
-                let heap=unsafe{&*(at as *const Heap)};
-                heap.desc.kind!=VIEWS_KIND || heap.canon
-            });
-            if complete_empty_heap_round(&mut rounds,no_title_views && crate::records::empty_round_possible()){
-                #[cfg(test)]
-                DR15_EMPTY_HEAP_ROUNDS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                return SyncedHeaps(0);
-            }
-        }
-    }
     rounds.0 += 1;
     let mine = rounds.0;
     drop(rounds);
@@ -404,7 +339,6 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
         let mine = self.0;
-        if mine==0{return;}
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS
