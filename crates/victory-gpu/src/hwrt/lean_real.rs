@@ -141,27 +141,27 @@ impl Page {
     }
 }
 
-pub(crate) struct LeanReal {
+struct PageMap {
     pages: HashMap<u64, Page, DirectHashBuilder>,
     len: usize,
     seed: DirectHashBuilder,
 }
 
-impl Default for LeanReal {
+impl Default for PageMap {
     fn default() -> Self {
         let seed = DirectHashBuilder::seeded();
         Self { pages: HashMap::with_hasher(seed), len: 0, seed }
     }
 }
 
-impl LeanReal {
+impl PageMap {
     #[inline]
-    pub(crate) fn contains(&self, key: &u64) -> bool {
+    fn contains(&self, key: &u64) -> bool {
         self.pages.get(&(key >> PAGE_SHIFT)).is_some_and(|page| page.contains(*key as u16))
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, key: u64) -> bool {
+    fn insert(&mut self, key: u64) -> bool {
         let seed = self.seed;
         let added = self.pages.entry(key >> PAGE_SHIFT)
             .or_insert_with(|| Page::new(seed))
@@ -171,7 +171,7 @@ impl LeanReal {
     }
 
     #[inline]
-    pub(crate) fn remove(&mut self, key: &u64) -> bool {
+    fn remove(&mut self, key: &u64) -> bool {
         let Entry::Occupied(mut entry) = self.pages.entry(key >> PAGE_SHIFT) else {
             return false;
         };
@@ -183,11 +183,11 @@ impl LeanReal {
         removed
     }
 
-    pub(crate) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn forget(&mut self, lo: u64, hi: u64) -> usize {
+    fn forget(&mut self, lo: u64, hi: u64) -> usize {
         if lo >= hi || self.len == 0 {
             return 0;
         }
@@ -220,27 +220,161 @@ impl LeanReal {
         removed
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> std::collections::BTreeSet<u64> {
-        let mut result = std::collections::BTreeSet::new();
+    fn visit(&self, mut entry: impl FnMut(u64)) {
         for (&band, page) in &self.pages {
             let base = band << PAGE_SHIFT;
             for (word, &bits) in page.aligned.iter().enumerate() {
                 let mut bits = bits;
                 while bits != 0 {
                     let slot = word as u64 * 64 + u64::from(bits.trailing_zeros());
-                    result.insert(base + slot * STRIDE);
+                    entry(base + slot * STRIDE);
                     bits &= bits - 1;
                 }
             }
-            result.extend(page.exceptional.iter().map(|&off| base + u64::from(off)));
+            for &off in &page.exceptional { entry(base + u64::from(off)); }
         }
-        result
+    }
+
+    fn too_sparse(&self) -> bool {
+        self.len < 128 || self.pages.len() > self.len / 12
+    }
+
+}
+
+type Flat = HashSet<u64, DirectHashBuilder>;
+const LEARN: usize = 256;
+const MAX_SAMPLE_PAGES: usize = 16;
+
+enum Layout {
+    Learning(Flat),
+    Flat(Flat),
+    Pages(Box<PageMap>),
+}
+
+pub(crate) struct LeanReal {
+    layout: Layout,
+}
+
+impl Default for LeanReal {
+    fn default() -> Self {
+        Self { layout: Layout::Learning(HashSet::with_hasher(DirectHashBuilder::seeded())) }
+    }
+}
+
+impl LeanReal {
+    #[inline]
+    pub(crate) fn contains(&self, key: &u64) -> bool {
+        match &self.layout {
+            Layout::Learning(set) | Layout::Flat(set) => set.contains(key),
+            Layout::Pages(pages) => pages.contains(key),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: u64) -> bool {
+        match &mut self.layout {
+            Layout::Flat(set) => set.insert(key),
+            Layout::Learning(set) => {
+                let added = set.insert(key);
+                if added && set.len() == LEARN { self.choose_layout(); }
+                added
+            }
+            Layout::Pages(pages) => {
+                let added = pages.insert(key);
+                if added && pages.too_sparse() { self.flatten(); }
+                added
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn choose_layout(&mut self) {
+        let Layout::Learning(set) = &mut self.layout else { return };
+        let mut bands = [0u64; MAX_SAMPLE_PAGES];
+        let mut count = 0;
+        for &key in set.iter() {
+            let band = key >> PAGE_SHIFT;
+            if !bands[..count].contains(&band) {
+                if count == bands.len() {
+                    let empty = HashSet::with_hasher(*set.hasher());
+                    self.layout = Layout::Flat(std::mem::replace(set, empty));
+                    return;
+                }
+                bands[count] = band;
+                count += 1;
+            }
+        }
+        let mut pages = Box::new(PageMap::default());
+        for &key in set.iter() { pages.insert(key); }
+        self.layout = Layout::Pages(pages);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flatten(&mut self) {
+        let Layout::Pages(pages) = &self.layout else { return };
+        let mut set = HashSet::with_capacity_and_hasher(pages.len, DirectHashBuilder::seeded());
+        pages.visit(|key| { set.insert(key); });
+        self.layout = Layout::Flat(set);
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, key: &u64) -> bool {
+        match &mut self.layout {
+            Layout::Learning(set) | Layout::Flat(set) => set.remove(key),
+            Layout::Pages(pages) => {
+                let removed = pages.remove(key);
+                if removed && pages.too_sparse() { self.flatten(); }
+                removed
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match &self.layout {
+            Layout::Learning(set) | Layout::Flat(set) => set.len(),
+            Layout::Pages(pages) => pages.len(),
+        }
+    }
+
+    pub(crate) fn forget(&mut self, lo: u64, hi: u64) -> usize {
+        if lo >= hi { return 0; }
+        match &mut self.layout {
+            Layout::Learning(set) | Layout::Flat(set) => {
+                let before = set.len();
+                let width = hi - lo;
+                // Direct probes are exact even for exceptional byte offsets.
+                if width <= (before as u64 / 4).max(16) {
+                    for key in lo..hi { set.remove(&key); }
+                } else {
+                    set.retain(|v| v.wrapping_sub(lo) >= width);
+                }
+                before - set.len()
+            }
+            Layout::Pages(pages) => {
+                let removed = pages.forget(lo, hi);
+                if removed != 0 && pages.too_sparse() { self.flatten(); }
+                removed
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> std::collections::BTreeSet<u64> {
+        match &self.layout {
+            Layout::Learning(set) | Layout::Flat(set) => set.iter().copied().collect(),
+            Layout::Pages(pages) => {
+                let mut out = std::collections::BTreeSet::new();
+                pages.visit(|key| { out.insert(key); });
+                out
+            }
+        }
     }
 }
 
@@ -298,10 +432,10 @@ mod tests {
         assert_eq!(r.forget(256, 512), 1);
         assert_eq!(r.len(), 3);
         assert!(r.remove(&u64::MAX));
-        assert_eq!(r.pages.len(), 1);
+        assert_eq!(r.snapshot(), BTreeSet::from([0, 512]));
         assert_eq!(r.forget(0, 513), 2);
         assert!(r.is_empty());
-        assert!(r.pages.is_empty());
+        assert_eq!(r.len(), 0);
     }
 
     #[test]
@@ -332,6 +466,34 @@ mod tests {
             assert_eq!(r.snapshot(), expected);
             assert_eq!(r.len(), expected.len());
         }
+    }
+
+    #[test]
+    fn adaptive_layout_preserves_mixed_phase_transitions() {
+        let mut r = LeanReal::default();
+        let mut expected = BTreeSet::new();
+        for n in 0..1024u64 {
+            let key = n * STRIDE + u64::from(n % 7 == 0);
+            r.insert(key);
+            expected.insert(key);
+        }
+        assert!(matches!(&r.layout, Layout::Pages(_)));
+        for n in 0..512u64 {
+            let key = (1 << 40) + n * 65536 + u64::from(n % 7 == 0);
+            r.insert(key);
+            expected.insert(key);
+        }
+        assert!(matches!(&r.layout, Layout::Flat(_)));
+        assert_eq!(r.snapshot(), expected);
+        for (lo, hi) in [(0, 4096), (1 << 40, (1 << 40) + 1024), (0, u64::MAX)] {
+            let before = expected.len();
+            expected.retain(|&key| key < lo || key >= hi);
+            assert_eq!(r.forget(lo, hi), before - expected.len());
+            assert_eq!(r.snapshot(), expected);
+        }
+        let mut dispersed = LeanReal::default();
+        for n in 0..1024u64 { dispersed.insert(n << PAGE_SHIFT); }
+        assert!(matches!(&dispersed.layout, Layout::Flat(_)));
     }
 
     #[test]
