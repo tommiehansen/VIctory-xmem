@@ -8396,3 +8396,228 @@ mod tests {
         );
     }
 }
+
+/// Separate slot ownership for a recorded immutable SRV. Not part of
+/// canonical remirroring or State::tables_done's transient tables.
+pub(crate) struct RecordedTextureSrv {
+    heap: &'static HostHeap,
+    slot: u32,
+    _resource: ID3D12Resource,
+}
+
+impl RecordedTextureSrv {
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+}
+
+impl Drop for RecordedTextureSrv {
+    fn drop(&mut self) {
+        self.heap.release(self.slot, 1);
+    }
+}
+
+impl HostHeap {
+    /// Allocation only. The caller must establish the exact final view and
+    /// identity under the canonical admission contract before publishing it.
+    fn reserve_recorded_texture_srv(
+        &'static self,
+        resource: &ID3D12Resource,
+        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    ) -> Option<std::sync::Arc<RecordedTextureSrv>> {
+        let host = host()?;
+        let slot = self.dynamic(1)?;
+        let lease = std::sync::Arc::new(RecordedTextureSrv {
+            heap: self,
+            slot,
+            _resource: resource.clone(),
+        });
+        // Recreate from the exact resource and view, not a visible slot.
+        unsafe {
+            host.device.CreateShaderResourceView(resource, Some(desc), self.at(slot));
+        }
+        self.put(slot);
+        Some(lease)
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit physical descriptor snapshot lifetime proof"]
+fn b10_recorded_texture_srv_lifetime() {
+    use std::sync::Arc;
+    use windows::core::Interface;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let host = host().expect("host");
+    let physical = std::env::var("DEV2_IMMUTABLE_AMD").as_deref() == Ok("1");
+    if physical {
+        assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()),0x1002);
+    }
+    let heap: &'static HostHeap=Box::leak(Box::new(HostHeap::new(false,4).expect("host view heap")));
+    let srv= D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D:D3D12_TEX2D_SRV {MostDetailedMip:0,MipLevels:1,PlaneSlice:0,ResourceMinLODClamp:0.0}
+        },
+    };
+    let create_slot=|resource:&ID3D12Resource| heap.reserve_recorded_texture_srv(resource,&srv).expect("recording slot");
+    let code=crate::host::compile(r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=1)), UAV(u0)"
+Texture2D<uint> input_tex : register(t0);
+RWByteAddressBuffer output_data : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    output_data.Store(0,input_tex.Load(int3(0,0,0)));
+}
+"#,windows::core::s!("main"),windows::core::s!("cs_5_1")).expect("compile");
+    let root:ID3D12RootSignature=unsafe{host.device.CreateRootSignature(0,&code).unwrap()};
+    let pso:ID3D12PipelineState=unsafe{host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature:std::mem::transmute_copy(&root),
+        CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.as_ptr().cast(),BytecodeLength:code.len()},
+        ..Default::default()
+    }).unwrap()};
+    let queue:ID3D12CommandQueue=unsafe{host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()
+    }).unwrap()};
+    let fence:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+    let event=unsafe{CreateEventW(None,false,false,None).unwrap()};
+    let mut tick=0u64;
+    let mut execute=|list:&crate::host::HostList| {
+        tick+=1;
+        unsafe {
+            let cmd:ID3D12CommandList=list.list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&fence,tick).unwrap();
+            fence.SetEventOnCompletion(tick,event).unwrap();
+            assert_eq!(WaitForSingleObject(event,INFINITE).0,0);
+            assert_eq!(fence.GetCompletedValue(),tick);
+            host.device.GetDeviceRemovedReason().unwrap();
+        }
+    };
+    let make_tex=|value:u32,execute:&mut dyn FnMut(&crate::host::HostList)| {
+        let desc=D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:1,Height:1,
+            DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_R32_UINT,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+        };
+        let mut tex:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES {
+            Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()
+        },D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut tex).unwrap();}
+        let tex=tex.unwrap();
+        let mut footprint=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total=0;
+        unsafe {host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),None,None,Some(&mut total));}
+        let (upload,ptr)=host.upload_buffer(total).unwrap();
+        unsafe {ptr.cast::<u32>().write_unaligned(value);}
+        let from=D3D12_TEXTURE_COPY_LOCATION {
+            pResource:unsafe{std::mem::transmute_copy(&upload)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint}
+        };
+        let to=D3D12_TEXTURE_COPY_LOCATION {
+            pResource:unsafe{std::mem::transmute_copy(&tex)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+        };
+        let list=host.new_list().unwrap();
+        unsafe {
+            list.list.CopyTextureRegion(&to,0,0,0,&from,None);
+            list.list.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            list.list.Close().unwrap();
+        }
+        execute(&list);
+        tex
+    };
+    let mut exact=0;
+    for seed in [0x11335577u32,0xc0ffee12] {
+        let a=make_tex(seed,&mut execute);
+        let b=make_tex(!seed,&mut execute);
+        unsafe{host.device.CreateShaderResourceView(&a,Some(&srv),heap.cpu(0));}
+        let old=create_slot(&a);
+        let old_slot=old.slot;
+        let output=host.uav_buffer(4).unwrap();
+        let readback=host.read_back_buffer(4).unwrap();
+        let record=|lease:&std::sync::Arc<RecordedTextureSrv>| {
+            let list=host.new_list().unwrap();
+            list.keep_recorded_texture_srv(lease.clone());
+            let start=unsafe{heap.heap.GetGPUDescriptorHandleForHeapStart().ptr};
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootDescriptorTable(0,D3D12_GPU_DESCRIPTOR_HANDLE{ptr:start+u64::from(lease.slot)*u64::from(heap.step)});
+                list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+                list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.list.Dispatch(1,1,1);
+                list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&readback,0,&output,0,4);
+                list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                list.list.Close().unwrap();
+            }
+            list
+        };
+        let recorded=record(&old);
+        // Canonical slot changed after recording. New work has a distinct
+        // descriptor slot, and the old recording still owns the old one.
+        unsafe{host.device.CreateShaderResourceView(&b,Some(&srv),heap.cpu(0));}
+        let new=create_slot(&b);
+        assert_ne!(old_slot,new.slot);
+        let newer=record(&new);
+        let mut check=|list:&crate::host::HostList,expected:u32| {
+            execute(list);
+            let mut ptr=std::ptr::null_mut();
+            unsafe {
+                readback.Map(0,None,Some(&mut ptr)).unwrap();
+                assert_eq!(ptr.cast::<u32>().read_unaligned(),expected);
+                readback.Unmap(0,None);
+            }
+            exact+=1;
+        };
+        for _ in 0..4 {
+            check(&recorded,seed);
+            check(&newer,!seed);
+        }
+        drop(check);
+        // Keep a flight reference while releasing the recording owner; the
+        // allocator must not reuse that slot until the last owner drops.
+        let flight_list=recorded;
+        let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        let pending_done:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        unsafe {
+            queue.Wait(&gate,1).unwrap();
+            let cmd:ID3D12CommandList=flight_list.list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&pending_done,1).unwrap();
+            assert_eq!(pending_done.GetCompletedValue(),0);
+        }
+        drop(old);
+        heap.next.lock().unwrap().0=old_slot-heap.count;
+        let churn=create_slot(&b);
+        assert_ne!(churn.slot,old_slot);
+        unsafe {
+            gate.Signal(1).unwrap();
+            pending_done.SetEventOnCompletion(1,event).unwrap();
+            assert_eq!(WaitForSingleObject(event,INFINITE).0,0);
+            assert_eq!(pending_done.GetCompletedValue(),1);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut ptr=std::ptr::null_mut();
+            readback.Map(0,None,Some(&mut ptr)).unwrap();
+            assert_eq!(ptr.cast::<u32>().read_unaligned(),seed);
+            readback.Unmap(0,None);
+        }
+        exact+=1;
+        drop(flight_list);
+        heap.next.lock().unwrap().0=old_slot-heap.count;
+        let recycled=create_slot(&b);
+        assert_eq!(recycled.slot,old_slot);
+        drop(newer);
+        drop(new);
+        drop(churn);
+        drop(recycled);
+    }
+    unsafe {windows::Win32::Foundation::CloseHandle(event).unwrap();}
+    println!("B10_RECORDED_SRV_EXACT physical={physical} dispatches={exact} datasets=2 replay=1 remirror=1 pending=1 recycle=1");
+    assert_eq!(exact,18);
+}

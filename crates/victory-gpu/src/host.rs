@@ -2850,6 +2850,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Immutable SRV slots are held until this recording is reset or dropped.
+    recorded_texture_srvs: Vec<std::sync::Arc<crate::descriptor::host::RecordedTextureSrv>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6350,6 +6352,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+            && deferred.recorded_texture_srvs.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -6414,6 +6417,13 @@ impl HostList {
             deferred.kept.push(root.clone().into());
         }
         self.used_pipeline(name);
+    }
+
+    pub(crate) fn keep_recorded_texture_srv(
+        &self,
+        lease: std::sync::Arc<crate::descriptor::host::RecordedTextureSrv>,
+    ) {
+        self.deferred().recorded_texture_srvs.push(lease);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
