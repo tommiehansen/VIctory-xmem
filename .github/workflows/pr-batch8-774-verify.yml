@@ -1,0 +1,18 @@
+name: Stencil footprint delivery verification
+on:
+  push:
+    branches: ['pr/batch8-774-stencil-verify-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked --release -p victory-gpu --lib stencil_twin_copy_exact -- --nocapture --test-threads=1
