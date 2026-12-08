@@ -438,6 +438,30 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if execute && std::env::var("VICTORY_SEMANTIC_MEMORY_DIAGNOSTICS").as_deref() == Ok("1") {
+        use victory_hle::semantic_title as events;
+        let lifecycle = victory_loader::semantic_events::Sinks {
+            create: events::create, locked: events::locked, unlocking: events::unlocking,
+            parts_released: events::parts_released, buffer_releasing: events::buffer_releasing,
+            ring_filling: events::ring, taken_rings_making: events::ring,
+            object_rings_making: events::ring,
+        };
+        let heap = victory_loader::heap_events::Sinks {
+            on: events::active, written: events::written, cards_own: events::cards_own,
+            regions: events::regions, transient_pool: events::transient_pool,
+            flipped: events::flipped,
+        };
+        // This is observation only. Unknown builds or changed code leave
+        // all native memory admission disabled, without any partial hooks.
+        match unsafe { victory_loader::heap_events::install_with_lifecycle(
+            hash.as_str(), image.base(), image.info().size_of_image as usize,
+            lifecycle, heap,
+        ) } {
+            Ok(()) => events::hooked(),
+            Err(why) => tracing::warn!(%why, "semantic memory diagnostic hooks inactive"),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
