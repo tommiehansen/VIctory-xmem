@@ -1,0 +1,15 @@
+name: Current-main HDR and camera input audit
+on:
+  push:
+    branches: ['audit/524-460-input-hdr-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-gpu --lib supports_sdr_and_hdr_swap_formats -- --nocapture
+      - run: cargo test --locked -p victory-hle --lib camera_axes_reach_current_reading_with_or_without_one_pad -- --nocapture
+        env:
+          VICTORY_NATIVE_INPUT: '1'
+      - run: cargo test --locked -p victory-hle --lib frame_sync_motion_integrates_and_coalesces_same_frame_reads -- --nocapture
