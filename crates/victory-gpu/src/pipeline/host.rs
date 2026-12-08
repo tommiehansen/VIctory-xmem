@@ -1936,4 +1936,147 @@ mod tests {
         ];
         let _ = offsets(&inputs);
     }
+
+    #[test]
+    #[ignore = "requires WARP and SDK dxc"]
+    fn b9_sample_mask_rendered_baseline() {
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_6");
+        let ps = compile(&dxc, dir.path(),
+            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }",
+            "ps_6_6");
+        let masked = compile(&dxc, dir.path(), &format!(r#"
+cbuffer Mask : register(b0, space{}) {{ uint bits; }}
+float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Target {{
+    uint2 xy = (uint2)pos.xy & 1;
+    if ((bits & (1u << (xy.x + 2 * xy.y))) == 0) discard;
+    return float(1u << sample_id);
+}}
+"#, USER_DATA_SPACE), "ps_6_6");
+        let translated = |stage, dxil, user_data| Translated {
+            host: victory_shader::emit::HostShader {
+                stage, dxil, user_data, samplers: Vec::new(), static_samplers: Vec::new(),
+                root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            threads: None, used: Vec::new(), tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false, writes_uav: false, stores_by_address: false,
+        };
+        let stage = |name, normal, quad| Arc::new(Shader {
+            stage: name, hash: format!("b9-coverage-{name}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(normal)),
+            quad: std::sync::OnceLock::from(quad),
+        });
+        let shaders = [
+            stage("vertex", translated(victory_shader::HwStage::Vs, vs, Vec::new()), None),
+            stage("pixel", translated(victory_shader::HwStage::Ps, ps, Vec::new()),
+                Some(translated(victory_shader::HwStage::Ps, masked, vec![
+                    victory_shader::emit::UserData {
+                        index: 0, slot: 0,
+                        root: victory_shader::RootType::Other(victory_shader::emit::USER_QUAD_MASK),
+                        dword: 0,
+                    },
+                ]))),
+        ];
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.rasterizer.MultisampleEnable = true.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
+        g.samples = DXGI_SAMPLE_DESC { Count: 4, Quality: 0 };
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.sample_mask = 15;
+        let ordinary = HostPipeline::new(&shaders, Some(&g), false).expect("ordinary PSO");
+        let variant = HostPipeline::new(&shaders, Some(&g), true).expect("quad PSO");
+        let make_texture = |samples, flags, state| {
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
+                        Format: DXGI_FORMAT_R32_FLOAT, SampleDesc: samples, Flags: flags,
+                        ..Default::default()
+                    }, state, None, &mut r).unwrap();
+            }
+            r.unwrap()
+        };
+        let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        let color = make_texture(g.samples, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let resolved = make_texture(one, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let readback = host.read_back_buffer(1024).expect("readback");
+        let render = |field: u64| {
+            let mask = field * 0x0001_0001_0001_0001;
+            let (quad, bits) = crate::draw::b9_quad_class_for_test(mask, &ordinary);
+            let p = if quad { &variant } else { &ordinary };
+            let list = host.new_list().unwrap();
+            let rtv = host.rtv(Some(&color), None);
+            let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 };
+            let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 };
+            unsafe {
+                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.list.RSSetViewports(&[vp]);
+                list.list.RSSetScissorRects(&[rect]);
+                list.list.SetGraphicsRootSignature(&p.root);
+                list.list.SetPipelineState(&p.pso);
+                if quad {
+                    let (param, _) = p.stages[1].user_data.expect("mask root");
+                    list.list.SetGraphicsRoot32BitConstant(param, bits, 0);
+                }
+                list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.DrawInstanced(3, 1, 0, 0);
+                let moved = crate::host::transition;
+                list.list.ResourceBarrier(&[moved(&color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                list.list.ResolveSubresource(&resolved, 0, &color, 0, DXGI_FORMAT_R32_FLOAT);
+                list.list.ResourceBarrier(&[
+                    moved(&color, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    moved(&resolved, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_FLOAT, Width: 4, Height: 4, Depth: 1, RowPitch: 256
+                            }
+                        }
+                    }
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&resolved),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.ResourceBarrier(&[moved(&resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut ptr = std::ptr::null_mut();
+            let pixels: [u32; 16] = unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let pixels = std::array::from_fn(|i| ptr.cast::<f32>().add((i / 4) * 64 + i % 4).read_volatile().mul_add(4.0, 0.0) as u32);
+                readback.Unmap(0, None);
+                pixels
+            };
+            println!("B9_SAMPLE_RENDER field={field} quad={quad} bits={bits} actual={pixels:?}");
+            pixels
+        };
+        assert_eq!(render(15), [15; 16], "full coverage control");
+        assert_eq!(render(0), [0; 16], "zero coverage control");
+        let observed = render(1);
+        assert_eq!(observed, [15; 16], "expected old classifier/PSO defect");
+        assert_ne!(observed, [1; 16], "correct sample coverage");
+        println!("B9_SAMPLE_BASELINE_DEFECT expected=1 actual=15 pixels=16");
+    }
+
 }

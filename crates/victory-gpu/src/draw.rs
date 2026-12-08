@@ -7868,3 +7868,11 @@ fn builder_burst(nanos: u64) {
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
+
+#[cfg(test)]
+pub(crate) fn b9_quad_class_for_test(mask: u64, p: &HostPipeline) -> (bool, u32) {
+    match State::quad_class_of(mask, p) {
+        Quad::Whole => (false, 0),
+        Quad::Pixels(bits) => (true, bits),
+    }
+}
