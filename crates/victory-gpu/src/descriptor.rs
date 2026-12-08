@@ -1996,6 +1996,82 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+
+    // Isolated diagnostic: use the real shape and intern functions, without global publication.
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore = "explicit descriptor cardinality census"]
+    fn batch15_shape_cardinality_profile() {
+        use std::time::Instant;
+        fn table() -> Views {
+            Views {
+                list: Vec::new(), index: ViewMap::default(), by_resource: ViewMap::default(),
+                free: Vec::new(), shapes: Vec::new(), shape_index: ViewMap::default(),
+            }
+        }
+        let count = 20_000u32;
+        // The recognised texture2D SRV shape, with synthetic addresses and words.
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        let mut desc = [0u32; 16];
+        desc[0] = 28;
+        desc[1] = 4;
+        desc[2] = 0x1688;
+        for case in ["address", "normalized_padding", "format", "dimension", "resource_live", "view_live", "tail12", "tail13", "tail14", "tail15", "unordered", "unknown"] {
+            for sample in 0..8 {
+                let mut views = table();
+                let mut fixture = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let mut r = resource;
+                    let mut d = desc;
+                    let address = 0xd_0000_0000u64 + u64::from(i) * 65536;
+                    d[10] = address as u32;
+                    d[11] = (address >> 32) as u32;
+                    let mut unordered = false;
+                    match case {
+                        "address" => {},
+                        "normalized_padding" => { r[1] = i; r[13] = !i; d[3] = i; d[8] = i; d[9] = !i; },
+                        "format" => { d[0] = if i % 2 == 0 { 28 } else { 29 }; },
+                        "dimension" => { d[1] = if i % 2 == 0 { 4 } else { 5 }; },
+                        "resource_live" => { r[2] = i + 1; },
+                        "view_live" => { d[4] = i; },
+                        "tail12" => { d[12] = i; },
+                        "tail13" => { d[13] = i; },
+                        "tail14" => { d[14] = i; },
+                        "tail15" => { d[15] = i; },
+                        "unordered" => { unordered = i % 2 == 0; },
+                        "unknown" => { d[1] = 0xffffffff; d[9] = i; },
+                        _ => unreachable!(),
+                    }
+                    fixture.push((unordered, r, d, address));
+                }
+                let t = Instant::now();
+                let ids: Vec<_> = fixture.iter().map(|(u,r,d,_)| {
+                    let (key, address) = shape_of(*u,r,d);
+                    (views.shape(key).expect("bounded table"), address)
+                }).collect();
+                let ns = t.elapsed().as_nanos();
+                assert_eq!(views.shapes.len(), views.shape_index.len());
+                for ((u,r,d,want), (id,address)) in fixture.iter().zip(ids) {
+                    assert_eq!(*want,address);
+                    let [lo,hi] = placed_words(id,address);
+                    let Some(View::Placed(actual_u,actual_r,actual_d)) = views.placed_of(lo,hi) else { panic!("placed shape missing"); };
+                    assert_eq!(shape_of(actual_u,&actual_r,&actual_d),shape_of(*u,r,d));
+                }
+                let unique = views.shapes.len();
+                match case {
+                    "address" | "normalized_padding" => assert_eq!(unique,1),
+                    "format" | "dimension" | "unordered" => assert_eq!(unique,2),
+                    "resource_live" | "view_live" | "unknown" => assert_eq!(unique,count as usize),
+                    _ => {}, // retained tail words are a census, not proof they are semantically unused
+                }
+                let key_bytes = unique * std::mem::size_of::<Shape>();
+                println!("BATCH15_SHAPE_PROFILE case={case} sample={sample} requests={count} unique={unique} key_bytes={key_bytes} vector_capacity={} map_capacity={} elapsed_ns={ns}",
+                    views.shapes.capacity(),views.shape_index.capacity());
+            }
+        }
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
