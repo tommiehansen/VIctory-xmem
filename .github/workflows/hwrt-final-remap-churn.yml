@@ -1,0 +1,137 @@
+name: HWRT final remap churn admission qualification
+on:
+  push:
+    branches:
+      - hwrt/final-remap-churn-ci-20261208
+permissions:
+  contents: read
+jobs:
+  snapshots:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b2b6117d3c9af7524f43649ea74fd889f1d65675
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact source and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "b2b6117d3c9af7524f43649ea74fd889f1d65675"
+          test "$(git rev-parse HEAD^{tree})" = "bbdd02a201a47f37575b3078b501a31676274a41"
+          cargo test --locked --release -p victory-gpu --lib original_snapshot_standard_six_workloads --no-run
+      - name: Original Standard mirrored blocks and independent A/A
+        shell: bash
+        run: |
+          set -euo pipefail
+          for kind in ab aa; do
+            for b in {0..7}; do
+              if ((b%2==0)); then order=(0 1 1 0); else order=(1 0 0 1); fi
+              for pos in 0 1 2 3; do
+                arm=${order[$pos]}
+                reuse=$arm
+                if [[ $kind == aa ]]; then reuse=0; fi
+                VICTORY_HW_RT_REMAP_SNAPSHOTS=$reuse cargo test --locked --release -p victory-gpu --lib original_snapshot_standard_six_workloads -- --ignored --nocapture --test-threads=1 2>&1 | tee "$kind-$b-$pos-$arm.log"
+                test "$(grep -c 'SNAPSHOT_STANDARD raytracing/' "$kind-$b-$pos-$arm.log")" = 6
+              done
+            done
+          done
+      - name: Verify identical digests and strict paired performance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re, statistics, pathlib
+          med=statistics.median
+          expected={'rt_remap_unchanged','rt_remap_sparse_changes','rt_remap_streaming_invalidations','rt_remap_growth_shrinkage','rt_remap_overlapping_submissions','rt_remap_sustained_streaming'}
+          digests={}
+          values={}
+          for kind in ('ab','aa'):
+              for block in range(8):
+                  order=[0,1,1,0] if block%2==0 else [1,0,0,1]
+                  for pos,arm in enumerate(order):
+                      log=pathlib.Path(f'{kind}-{block}-{pos}-{arm}.log').read_text(errors='replace')
+                      found=set()
+                      for name,reuse,ns,digest in re.findall(r'SNAPSHOT_STANDARD raytracing/(\w+) reuse=(true|false) ns=(\d+) digest=([0-9a-f]{64})',log):
+                          assert name in expected and name not in found
+                          found.add(name)
+                          assert (reuse=='true')==(kind=='ab' and arm==1)
+                          assert int(ns)>0
+                          assert digests.setdefault(name,digest)==digest
+                          values.setdefault((kind,block,name,arm),[]).append(int(ns))
+                      assert found==expected
+          fails=0
+          for name in sorted(expected):
+              for kind in ('ab','aa'):
+                  base=[]; cand=[]; deltas=[]
+                  for b in range(8):
+                      x=values[kind,b,name,0]; y=values[kind,b,name,1]
+                      assert len(x)==len(y)==2
+                      a,c=med(x),med(y)
+                      base.append(a);cand.append(c);deltas.append(100*(c/a-1))
+                  d=med(deltas)
+                  print('SNAPSHOT_GATE' if kind=='ab' else 'SNAPSHOT_AA',name,med(base),med(cand),d,flush=True)
+                  if kind=='ab': fails+=d>0
+          assert fails==0, ('positive timing gates',fails)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: original-snapshot-standard
+          path: "*.log"
+
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ["d1b53438e47f84838404eaa4842f256b5d148e14", "95f3b483a1316d6dcf52b627812426c24a2b186d"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact production module and retained paired gates
+        shell: bash
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          printf '%s\n' '#[path="crates/victory-gpu/src/hwrt/remap.rs"] mod remap;' >remap-test.rs
+          rustc --edition=2024 --test -O remap-test.rs -o remap-test.exe
+          ./remap-test.exe --test-threads=1
+          ./remap-test.exe stable_slots_rebuild_bench --ignored --nocapture --test-threads=1 | tee remap.log
+          python - <<'PY'
+          import re,statistics
+          med=statistics.median
+          rows={}
+          for line in open('remap.log',encoding='utf-8',errors='replace'):
+              m=re.search(r'remap_stable_slots,(\w+),(\d+),(false|true),(\d+)',line)
+              if m:
+                  shape,b,arm,ns=m.groups()
+                  rows.setdefault((shape,int(b),arm),[]).append(int(ns))
+          assert len(rows)==48
+          fails=0
+          for shape in ('stable_1k','stable_32k','churn_32k'):
+              ds=[]
+              for b in range(8):
+                  a,c=rows[shape,b,'false'],rows[shape,b,'true']
+                  assert len(a)==len(c)==2 and med(a)>0
+                  ds.append(100*(med(c)/med(a)-1))
+              d=med(ds)
+              print('REMAP_GATE',shape,d,flush=True)
+              fails+=d>0
+          assert fails==0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: remap-${{ matrix.source }}
+          path: remap.log
