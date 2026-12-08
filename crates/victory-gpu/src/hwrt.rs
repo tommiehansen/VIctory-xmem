@@ -3788,6 +3788,7 @@ struct TitleGeometryKey {
 }
 
 impl TitleGeometryKey {
+    #[inline(always)]
     fn new(g: &OwnedGeometry) -> Self {
         match *g {
             OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
@@ -3852,7 +3853,17 @@ fn title_layout(geometries: &[OwnedGeometry]) -> TitleLayout {
     match geometries {
         [] => TitleLayout::Empty,
         [geometry] => TitleLayout::Single(TitleGeometryKey::new(geometry)),
-        _ => TitleLayout::Many(geometries.iter().map(TitleGeometryKey::new).collect()),
+        many => {
+            // Initialize the exact-sized compact layout in place. Each key
+            // is written once; no intermediate normalized geometry is made.
+            let mut keys = Vec::<TitleGeometryKey>::with_capacity(many.len());
+            for (dst, geometry) in keys.spare_capacity_mut().iter_mut().zip(many) {
+                dst.write(TitleGeometryKey::new(geometry));
+            }
+            // SAFETY: every one of many.len() elements was initialized above.
+            unsafe { keys.set_len(many.len()); }
+            TitleLayout::Many(keys)
+        },
     }
 }
 
