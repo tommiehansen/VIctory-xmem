@@ -547,21 +547,61 @@ pub(crate) fn visit_event_sparse(
 #[cfg(test)]
 pub(crate) static INPLACE_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
+// Large event snapshots are compared in disjoint 1 MiB pieces on the
+// existing shared workers. No registry lock or published snapshot is held.
+const INPLACE_JOB:usize=1<<20;
+const INPLACE_PARALLEL_MIN:usize=4<<20;
+
+#[cfg(test)]
+static INPLACE_PARALLEL_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
 /// Update only a detached exclusive snapshot; any failure discards it.
 pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     if !sparse_event_supported(src,bytes.len()){return None;}
+    let len=bytes.len();
+    let groups=len.div_ceil(64<<10);
     let mut masks=Vec::new();
-    masks.try_reserve_exact(bytes.len().div_ceil(64<<10)).ok()?;
-    for at in (0..bytes.len()).step_by(64<<10){
-        let pages=(bytes.len()-at).min(64<<10)/4096;
-        let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
-        if mask>>63!=0{return None;}
-        masks.push(mask as u16);
+    masks.try_reserve_exact(groups).ok()?;
+    if len>=INPLACE_PARALLEL_MIN && src%4096==0{
+        // Page-aligned source partitions cannot share a faulting page.
+        // Each job owns a disjoint destination and result-mask interval.
+        masks.resize(groups,0u16);
+        let dst=bytes.as_mut_ptr() as usize;
+        let output=masks.as_mut_ptr() as usize;
+        let failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failure=failed.clone();
+        crate::shadow::wide_each(len.div_ceil(INPLACE_JOB),move |job|{
+            let first=job*INPLACE_JOB;
+            let end=(first+INPLACE_JOB).min(len);
+            for at in (first..end).step_by(64<<10){
+                let pages=(end-at).min(64<<10)/4096;
+                // SAFETY: all jobs access disjoint valid snapshot bytes
+                // and mask slots. wide_each joins before either allocation
+                // can be observed or freed. The handler is already installed
+                // and the leaf returns a failure sentinel on any source fault.
+                let mask=unsafe{victory_event_inplace((dst+at) as *mut u8,(src+at) as *const u8,pages)};
+                if mask>>63!=0{
+                    failure.store(true,Ordering::Relaxed);
+                    break;
+                }
+                unsafe{(output as *mut u16).add(at/(64<<10)).write(mask as u16);}
+            }
+        });
+        if failed.load(Ordering::Relaxed){return None;}
+        #[cfg(test)]
+        INPLACE_PARALLEL_BYTES.fetch_add(len as u64,Ordering::Relaxed);
+    }else{
+        for at in (0..len).step_by(64<<10){
+            let pages=(len-at).min(64<<10)/4096;
+            let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
+            if mask>>63!=0{return None;}
+            masks.push(mask as u16);
+        }
     }
     #[cfg(test)]
     {
-        FUSED_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
-        INPLACE_EVENT_BYTES.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+        FUSED_EVENT_BYTES.fetch_add(len as u64,Ordering::Relaxed);
+        INPLACE_EVENT_BYTES.fetch_add(len as u64,Ordering::Relaxed);
     }
     Some(masks)
 }
@@ -1009,6 +1049,37 @@ mod tests {
             assert_eq!(compare_event_inplace(&mut exact,crossing.0.add(256) as usize).unwrap(),[1]);
             assert!(exact.iter().all(|&b|b==9));
         }
+        // Exercise the real worker path across four full partitions and
+        // a partial fifth partition, then a fault in an interior worker.
+        let n=4*INPLACE_JOB+3*4096;
+        let src=Pages::new(n);
+        let prior=vec![0x31u8;n];
+        unsafe{src.0.write_bytes(0x31,n);}
+        let mut expected=prior.clone();
+        for page in [0,15,16,255,256,511,512,767,768,1023,1024,1026]{
+            let at=page*4096+4095;
+            expected[at]=0x92;
+            unsafe{src.0.add(at).write(0x92);}
+        }
+        let count=INPLACE_PARALLEL_BYTES.load(Ordering::Relaxed);
+        let mut actual=prior.clone();
+        let masks=compare_event_inplace(&mut actual,src.0 as usize).unwrap();
+        let oracle:Vec<u16>=expected.chunks(64<<10).zip(prior.chunks(64<<10))
+            .map(|(a,b)|a.chunks(4096).zip(b.chunks(4096)).enumerate()
+                .fold(0u16,|mask,(i,(a,b))|mask|(u16::from(a!=b)<<i))).collect();
+        assert_eq!(masks,oracle);
+        assert_eq!(actual,expected);
+        assert!(INPLACE_PARALLEL_BYTES.load(Ordering::Relaxed)-count>=n as u64);
+        unsafe{
+            assert_ne!(VirtualProtect(src.0.add(2*INPLACE_JOB+4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+            let mut failed=prior.clone();
+            assert!(compare_event_inplace(&mut failed,src.0 as usize).is_none());
+            assert_ne!(VirtualProtect(src.0.add(2*INPLACE_JOB+4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
+        }
+        let mut retry=prior.clone();
+        assert_eq!(compare_event_inplace(&mut retry,src.0 as usize).unwrap(),oracle);
+        assert_eq!(retry,expected);
+        println!("DR15_INPLACE_PARALLEL_EXACT bytes={n} partitions=5 interior_fault=1");
         println!("DR15_INPLACE_DENSE_EXACT cases=4096 fault_retry=1 tail_fault=1");
     }
 
