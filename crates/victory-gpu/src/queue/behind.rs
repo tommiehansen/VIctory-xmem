@@ -1853,7 +1853,7 @@ mod dr23_lane_direct_head {
                     // signals with no waits follow global insertion order.
                     assert_eq!(crate::fence::completed(f),expected);
                     let state=lane.lock();
-                    assert!(state.items.is_empty() && state.running.is_none());
+                    assert!(state.items.is_empty() && state.running.is_empty());
                     assert_eq!((state.runs,state.presents),(0,0));
                 }
                 DR23_LANE_LEGACY.set(false);
@@ -1950,7 +1950,7 @@ mod dr27_lane_causal {
         });
         let elapsed=began.elapsed().as_nanos();
         let state=lane.lock();
-        assert!(state.items.is_empty() && state.running.is_none());
+        assert!(state.items.is_empty() && state.running.is_empty());
         assert_eq!((state.runs,state.presents),(0,0));
         assert!(next.iter().all(|n|n.load(SeqCst)==JOBS));
         let l=latency.lock().unwrap().clone();
@@ -1993,7 +1993,7 @@ mod dr27_lane_causal {
             if pct>0.0 {failures.push((queues,pct));}
             let state=lane.lock();
             assert_eq!(state.items.len(),queues);
-            assert!(state.running.is_none());
+            assert!(state.running.is_empty());
             assert!(state.items.iter().enumerate().all(|(i,e)|e.queue==i+1 && e.number==i as u64));
             assert_eq!(done.load(SeqCst),0);
         }
