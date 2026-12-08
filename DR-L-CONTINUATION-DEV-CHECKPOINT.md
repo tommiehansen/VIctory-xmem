@@ -1,4 +1,4 @@
-# Dev — batch 2 (2026-12-08)
+# Dev — batch 3 (2026-12-08)
 
 **HWRT exclusion — mandatory:** Dev and Dev #2 must skip all HWRT-related historical PRs entirely, including direct HWRT dependencies and mixed candidates requiring HWRT changes. HWRT Stack independently owns selection, implementation, qualification and handoff of HWRT work. Do not assign HWRT entries to either Dev or count them toward their three-candidate batches. Coordinate publication with PR #1; no duplicate work.
 
@@ -6,50 +6,15 @@ Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10
 
 | Old PR | Scope | Historical head | Required NEW tests | Status |
 |---|---|---|---|---|
-| [#580](https://github.com/lobomfz/VIctory-xmem/pull/580) | Placeholder classification cache | `de8eeb5ef7083d6d7dad57755ef435456f927f51` | Actual Windows VirtualQuery/guard path, ordered and fragmented runs, allocation boundaries, failed queries, exact held/absent classifications; paired timing and syscall counts. | PASS; handed off to PR #1 |
-| [#381](https://github.com/lobomfz/VIctory-xmem/pull/381) | Word-mask clean guard predicate | `628694f5f22b78aa0cdebb4342be27452703c955` | Actual guard calls, 2/64/256 blocks, dirty and remapped aliases, empty and word boundaries, unchanged cases, paired CPU timing. Independent from #580. | PASS; handed off to PR #1 |
-| [#565](https://github.com/lobomfz/VIctory-xmem/pull/565) | Packed BMI2 BC7 reconstruction | `11197f46d6d15f407913e741d10f58c41001483c` | Exact BC7 bytes including mode 4/5 rotation, dictionary and no-dictionary, AVX2/BMI2 activation, forced scalar/default-off/ARM64 fallback, paired full decode and packing on supported x86 CPU. Credit ReVIctory #55 and verify license. Extract only bcpack delta. | PASS; handed off to PR #1 |
+| [#754](https://github.com/lobomfz/VIctory-xmem/pull/754) | Immutable shader digest reuse | `bf6003a38f5f8be7a9841f1ccfc19deb6ee25113` | Actual recorder/flush/walk/retry, exact on-disk bytes and key identity, all shader constructors including empty-container quad mask, cold and warm paired timing, memory overhead. | assigned |
+| [#776](https://github.com/lobomfz/VIctory-xmem/pull/776) | Empty command-list omission and inline singleton submission | `400ffc93131442d7f482f498e7c0a521eb15bd5d` | Actual reset/close/submit/fence and native access; singleton, mixed, active, all-empty, partitioned/late/prelude controls. Paired CPU submission timing, physical synthetic GPU timing if GPU-sensitive. Extract only intended delta, never broad historical diff. | assigned |
+| [#751](https://github.com/lobomfz/VIctory-xmem/pull/751) | Serialized root signature cache | `4539dc6edf03ae89af6dd4f66eb8e95f9939dbc4` | Exact serialization, independent root object identity, cache bounds/eviction and fallback, actual cold/warm PSO creation for compute/graphics/mesh/absent PS/rectangles. Paired timing with A/A; earlier compute regression +0.9151% must be independently resolved, no waiver. | assigned |
 
-#580 and #381 share watch.rs; keep separate candidate branches and coordinate PR publication/requalification if either merges first. #565 historical PR diff includes unrelated ancestry: never import it; only extract scoped BC7 source and tests, no HWRT. Do not retry #795. Dev #2 remains on its own batch 1.
+## CI efficiency
+Prioritize hosted Windows/Linux for compilation and CPU-only tests. Reserve Bazzite for necessary physical measurements, not repeated toolchain builds. Reuse verified pinned artifacts, target <=10 minutes per local workload; >15 minutes requires Lead approval. No simultaneous physical benchmarks or other interfering loads. Preserve all gates, separate build and measurement, one active plus one waiting per owner. No HWRT or semantic-memory scope changes. If a candidate requires HWRT, stop and report for reassignment. #754/#751 share pipeline area; separate branches and requalify material overlap before publication.
 
-## Dev batch 1 — complete
-- #703 PASS: CPU preparation -45.94..-61.43%, CI [47956040385](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47956040385), source 3e136910; handed off.
-- #715 PASS: CPU Shadow::take -19.98..-50.70%, CI [47956049091](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47956049091), source bd3e6b44; handed off.
-- #795 REJECT: 59/96 physical timing gates; GPU -13.33..-43.01% but recording/total regressions; Windows correctness CI [47955133750](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47955133750) success. No publication or equivalent retry.
-- Lead verified all three Windows jobs successful and [PR queue](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md) contains both passes. PR final publication review pending. [Frozen detailed Dev batch 1 evidence](https://github.com/tommiehansen/VIctory-xmem/blob/0e00f400ba54946757438fd691753dbc47b02e95/DR-L-CONTINUATION-DEV-CHECKPOINT.md).
-
-## Batch 2 fresh-base extraction and qualification
-Base `56f83d7a82ec77c785d439f53d381813538ea9ae`, no old ancestry. Historical scope absent from base. #580/#381 independent watch.rs branches.
-| PR | Source | Qualification head | Windows/native CI |
-|---|---|---|---|
-| #580 | `3320de53665295bd5a1770e1c861438e91b8db2e` | `63e1214199bdab4e34fc1a287d309c427982bd11` | [47959530036](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47959530036) |
-| #381 | `2700917efb9a32dd7a313b57f0a5b04ab747a923` | `8bd17e9d1fc552fd3490618e673ec5733f127db7` | [47959588791](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47959588791) |
-| #565 | `92b0e1345896a4397e09c1afa5ee805a432849d8` | `edcab042beacaae5fdb0d6c6698fab83f5f5a6cf` | [47959896313](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47959896313) |
-#580 actual protect_mapped baseline/candidate, real ordered 512-block, fragmented 48 windows, singleton, ordinary reservation, mixed private replacement, exact absent/held/protected/clean sets, actual query counts, failed query bound, 80 paired samples plus A/A. #381 original clean 2/64/256 guard calls (96 arms) and additional dirty/remap timing (96 pairs plus A/A), word/empty boundaries. #565 only bcpack.rs and bcpack/bc7_fast.rs (original module blob 49a99314bc8add410c45cc223879a1d128c50761). Attribution SovietBearz0r, [ReVIctory #55](https://github.com/ReTerryDavis/ReVIctory/pull/55), exact 09478adbb0557afeee874a2a79c42b79e7805f42; LICENSE at both pinned refs identical GPLv3 blob f288702d2fa16d3cdf0035b15a9fcbc552cd88e7. Current upstream has scalar lane/reconstruction, no prior AVX2 lanes; only packed reconstruction extracted, conservative AVX2/SSE4.1/SSSE3/BMI2 admission, opt-in and forced-scalar/default/ARM fallback. 96 ABBA/BAAB BC7 blocks across 12 pack/full decode cases with both dictionary modes and 285 controls, exact unchanged BC1 timing/A/A. Native CPU/Windows/ARM64 checks completed; all qualified candidates handed off. No upstream writes.
-
-## #565 completed hosted evidence
-Windows 55 passed/0 failed/9 ignored both default and enabled; ARM64 52/0/8 both modes. Actual public dispatch default/packed/scalar on x86 0/1/0, ARM64 0/0/0, all exact including truncated-stream result. All 96 ABBA/BAAB blocks won (384 timed arms); all 12 target workload medians negative.
-| Windows CPU | Records | Dictionary mode | Before ms | After ms | Paired delta |
-|---|---:|---|---:|---:|---:|
-| Pack | 72960 | false | 14.852 | 2.978 | -80.21% |
-| Pack | 72960 | true | 14.791 | 2.894 | -80.43% |
-| Decode | 16384 | false | 9.651 | 6.874 | -28.81% |
-| Decode | 16384 | true | 9.444 | 6.818 | -27.77% |
-Pack range -79.76..-80.43%; decode -27.77..-29.87%. Unaffected BC1 paired +0.097%, A/A median absolute 4.322%. Actual current-main scalar lane decoder unchanged, not prior SIMD baseline. Source format audit [47960360640](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47960360640) succeeded after rustfmt; exact formatted blob c6148b7bae081c097405c90f399ecf6a276acc41 matches CI diff. Optional formatting-only source `3761ef0cc5532545b02f09bb414ba66aa49e28e6`, clean branch dev/batch2-565-delivery-20261208; timed source remains 92b0e134. Private CPU completed PASS. All three source commits exactly one ahead/zero behind tested base, no old ancestry. Final handoff recorded below.
-
-## #580 final PASS / handoff
-Windows 47959530036 success, debug/release split/private boundary and failed query exact; normal HLE and diagnostics checks. 80 actual protect_mapped paired samples, exact absent/held/protected/clean sets. Pooled median us, paired percentage and query counts:
-- Ordered 512: 170.300→12.700 (-92.43%), 512→1 calls, 16/16 wins.
-- Fragmented 180 blocks/48 reservations: 94.250→61.600 (-33.96%), 180→48, 16/16.
-- Ordinary 64: 18.750→3.450 (-81.55%), 64→1, 16/16.
-- Mixed 25/private replacement: 13.650→6.400 (-53.67%), 24→2, 15/16.
-- Singleton 1.550→1.500 (paired 0.00%), 1→1; no known regression.
-Artifact batch2-580-evidence. Handoff recorded in PR #1 register commit 4bbd0b45dca7863f385482ec302e957c9e37f062. Live main still 56f83d7a; no upstream publication by Dev.
-## #381 initial evidence and remap confirmation
-Windows 47959588791 success: 96 clean arms exact; 24/24 paired blocks won. 2 blocks 42.285→40.894 ns (-3.26%), 64 blocks 72.327→41.626 ns (-42.21%), 256 blocks 167.078→45.654 ns (-72.49%). Boundary/empty and dirty/alias/remap oracles passed. 96 paired dirty/remap tests: dirty 2/64/256 -0.146%, -2.842%, -9.466%; remap +0.159%, -0.255%, +0.584%. 256 remap A/A median absolute variation 0.452%, so positive median not waived. Independent test-only head ba6c691c6acec4f568617ce5a93e8e6752d003c3, [CI 47960915250](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47960915250), 64 ABBA/BAAB and A/A blocks actual 256-remap guard (32 calls per arm) to confirm. Production unchanged. Confirmation completed PASS; #565 private CPU, Windows/ARM64 and format audit completed. No HWRT or #795 retry.
-
-## Batch 2 final disposition — complete
-- #580 PASS, prior handoff 4bbd0b45dca7863f385482ec302e957c9e37f062.
-- #381 PASS: independent Windows confirmation 47960915250 success, 64 exact ABBA/BAAB blocks plus matched A/A. 256-remap guard pooled medians 370965.625→370932.813 ns, paired -0.0935%, A/A abs median 0.5590%, 36/64 wins. First/second halves -0.0524%/-0.1036%, ABBA/BAAB -0.2630%/+0.1339%. Initial +0.584% remains documented; not reproduced. Clean 24/24 wins, -3.26..-72.49%; dirty -0.146..-9.466%. No established regression.
-- #565 PASS: native Ryzen 5 7500F physical CPU, exact tested base/source verified from actual checkout; 12/12 performance gates, 96/96 block wins, 384 exact arms, three dispatch modes exact. Pack 72960 records false/true dictionary: 9.561→2.086 ms (-78.17%), 7.729→1.693 ms (-78.24%); full decode 16384 false/true: 4.989→3.632 ms (-27.54%), 4.998→3.647 ms (-26.58%). All target medians pack -77.25..-78.79%, decode -22.70..-30.83%. Unaffected BC1 +1.11894%, A/A abs median 1.14931%, control PASS. No established regression; retain opt-in. Private mapping and artifacts in linux-ci WORKLOG, never expose private IDs/URLs upstream. Windows/ARM64 pass. Source 92b0e13; formatting-only delivery 3761ef0 not independently timed.
-- All six qualification workflow runs processed (including format audit); no pending Dev CI. #381/#565 handed off in [PR register](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md) commit 4a35b1322d948ed18eb0bd51187764f6480e79d0. Live base still 56f83d7a at handoff; PR verifies final mergeability and overlapping watch.rs changes. No upstream writes; no HWRT or #795 retry. Dev private slot released. Batch 2 complete, await Lead batch 3.
+## Dev batch 2 — complete
+- #580 PASS: -33.96..-92.43% CPU time, source 3320de5; Windows CI 47959530036; handed off.
+- #381 PASS: -3.26..-72.49% clean guard; independent remap confirmation -0.0935% (64 blocks), CI 47960915250 verified successful; source 2700917; handed off.
+- #565 PASS: native Ryzen 5 7500F packing -77.25..-78.79%, full decode -22.70..-30.83%, 96/96 block wins and 12/12 performance gates per verified Dev/PR records; source 92b0e13, formatted delivery 3761ef0. Windows/ARM64 exact, handed off.
+- [Frozen full batch 2 evidence](https://github.com/tommiehansen/VIctory-xmem/blob/fec93bd60b5be288cef7aae24fb5aaabad06d2ae/DR-L-CONTINUATION-DEV-CHECKPOINT.md); [PR handoff register](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md). PR owns publication review; no duplicate testing. Batch 1 replacements #798/#799 verified open. #795 remains rejected.
