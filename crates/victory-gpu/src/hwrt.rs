@@ -3879,6 +3879,8 @@ struct PreparedBlas {
 }
 
 struct ReadyBlas {
+    // Logical writes represented by this one physical build.
+    logical_writes: usize,
     was_update_req: bool,
     is_refit: bool,
     /// Its compacted size is asked for right after its wave, for a ticket
@@ -3916,6 +3918,53 @@ struct BatchOut {
     tickets: Vec<(u64, Arc<Ticket>)>,
     // Pending readbacks within one bounded wave group; emptied before batch return.
     wave_size_storage: Vec<(ID3D12Resource, ID3D12Resource, u64, u64, u64)>,
+}
+
+static DUPLICATE_BLAS_SAVED: AtomicU64 = AtomicU64::new(0);
+
+fn coalesce_identical_blas_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_COALESCE_IDENTICAL_BLAS").is_some_and(|v| v == "1"))
+}
+
+// Strict first subset: identical full builds of unindexed opaque triangles,
+// no transform, no update or retained inputs. Both remain in the SAME pending
+// wave, after all geometry preparation and before either GPU build is emitted.
+// Host AS destinations are manager-owned resources, distinct from guest geometry.
+fn same_pending_blas(a: &ReadyBlas, b: &ReadyBlas) -> bool {
+    if a.was_update_req || b.was_update_req || a.is_refit || b.is_refit
+        || a.source_gpu_va != 0 || b.source_gpu_va != 0
+        || a.source_va != 0 || b.source_va != 0
+        || a.src_as.is_some() || b.src_as.is_some()
+        || a.inputs.is_some() || b.inputs.is_some()
+        || a.base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) != 0
+        || a.base_flags != b.base_flags || a.flags != b.flags
+        || a.self_compact != b.self_compact
+        || a.dest_va != b.dest_va || a.dest_gpu_va != b.dest_gpu_va
+        || !Arc::ptr_eq(&a.dest_as, &b.dest_as)
+        || a.keys != b.keys || a.geoms.is_empty() || a.geoms.len() != b.geoms.len()
+    {
+        return false;
+    }
+    a.geoms.iter().zip(&b.geoms).all(|(g, h)| {
+        if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+            || h.Type != g.Type || g.Flags != D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+            || h.Flags != g.Flags
+        {
+            return false;
+        }
+        let (x, y) = unsafe { (&g.Anonymous.Triangles, &h.Anonymous.Triangles) };
+        x.Transform3x4 == 0 && y.Transform3x4 == 0
+            && x.IndexCount == 0 && y.IndexCount == 0
+            && x.IndexBuffer == 0 && y.IndexBuffer == 0
+            && x.IndexFormat == DXGI_FORMAT_UNKNOWN && y.IndexFormat == DXGI_FORMAT_UNKNOWN
+            && x.VertexFormat == DXGI_FORMAT_R32G32B32_FLOAT && y.VertexFormat == x.VertexFormat
+            && x.VertexCount > 0 && x.VertexCount % 3 == 0 && x.VertexCount == y.VertexCount
+            && x.VertexBuffer.StartAddress != 0
+            && x.VertexBuffer.StartAddress == y.VertexBuffer.StartAddress
+            && x.VertexBuffer.StrideInBytes >= 12
+            && x.VertexBuffer.StrideInBytes == y.VertexBuffer.StrideInBytes
+    })
 }
 
 fn batch_wave_sizes() -> bool {
@@ -6152,6 +6201,10 @@ pub(crate) fn report_line(frames: f64) {
         tracing::error!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
+    if coalesce_identical_blas_on() {
+        tracing::info!(saved = DUPLICATE_BLAS_SAVED.load(Ordering::Relaxed),
+            "hardware RT identical pending BLAS builds eliminated");
+    }
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -8830,6 +8883,11 @@ impl HwRtManager {
                 inputs: r.inputs,
                 ..Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys)
             };
+            // Preserve ledger writes/generations and guest-header observation order.
+            // Only the final compact-size ticket is observable at batch completion.
+            for _ in 1..r.logical_writes {
+                out.events.push(Event::Set { va: r.dest_va, placed: placed.clone() });
+            }
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
         Self::record_wave_postbuild_sizes::<true, true>(&l, &mut sized[wave_start..], batch_sizes, !batch_sizes);
@@ -9332,18 +9390,8 @@ impl HwRtManager {
             let dest_as = pb.dest;
 
             let need_aligned = scratch_need.max(256).next_multiple_of(256);
-            let hazard = wave.iter().any(|w| {
-                w.dest_gpu_va == dest_gpu
-                    || (source_gpu_va != 0 && w.dest_gpu_va == source_gpu_va)
-                    || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
-            });
-            if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, &mut wave, wave_scratch, out);
-                wave_scratch = 0;
-            }
-            let scratch_off = wave_scratch;
-            wave_scratch += need_aligned;
-            wave.push(ReadyBlas {
+            let mut ready = ReadyBlas {
+                logical_writes: 1,
                 was_update_req: pb.was_update_req,
                 is_refit,
                 self_compact: self_compacts(is_refit, base_flags),
@@ -9355,14 +9403,38 @@ impl HwRtManager {
                 src_as,
                 src_buf,
                 source_gpu_va,
-                scratch_off,
+                scratch_off: wave_scratch,
                 dest_va: pb.dest_va,
                 source_va: pb.source_va,
                 base_flags,
                 keys: geom_keys,
-                // (Of a structure written with `ALLOW_UPDATE` only.)
                 inputs: pb.inputs.filter(|_| base_flags & FLAG_ALLOW_UPDATE != 0),
+            };
+            // Only the immediately preceding, still unrecorded operation.
+            // Keep the last build and its original logical write multiplicity.
+            if coalesce_identical_blas_on()
+                && let Some(last) = wave.last_mut()
+                && wave_scratch.checked_sub(last.scratch_off) == Some(need_aligned)
+                && same_pending_blas(last, &ready)
+            {
+                ready.scratch_off = last.scratch_off;
+                ready.logical_writes = last.logical_writes + 1;
+                *last = ready;
+                DUPLICATE_BLAS_SAVED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let hazard = wave.iter().any(|w| {
+                w.dest_gpu_va == dest_gpu
+                    || (source_gpu_va != 0 && w.dest_gpu_va == source_gpu_va)
+                    || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
+            if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
+                self.emit_blas_wave(list, &mut wave, wave_scratch, out);
+                wave_scratch = 0;
+            }
+            ready.scratch_off = wave_scratch;
+            wave_scratch += need_aligned;
+            wave.push(ready);
         }
         self.emit_blas_wave(list, &mut wave, wave_scratch, out);
         if !out.wave_size_storage.is_empty() && let Some(l) = list4(list) {
