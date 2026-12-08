@@ -201,6 +201,9 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        if victory_shader::emit::mesh_lane_count() {
+            bytes.extend_from_slice(b"mesh literal lane count v1\0");
+        }
         if victory_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }

@@ -227,6 +227,36 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// Count translated mesh lane-count instructions, not executed invocations.
+#[cfg(feature = "diagnostics")]
+fn note_mesh_lane_count(eligible: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_LANE_CENSUS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+    if eligible { ELIGIBLE.fetch_add(1, Relaxed); }
+    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    if total.is_power_of_two() {
+        eprintln!("MESH_LANE_CENSUS translated={total} eligible={} enabled={}", ELIGIBLE.load(Relaxed), mesh_lane_count());
+    }
+}
+
+/// Fold the literal all-ones Wave32 mesh lane count.
+pub fn mesh_lane_count() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_LANE_COUNT.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_MESH_LANE_COUNT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_LANE_COUNT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]
@@ -2827,9 +2857,17 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_variant(prim, reach, false, false)
+    }
+
+    fn triangle_mesh_variant(prim: u32, reach: f32, wave64: bool, masked: bool) -> Result<HostShader, ShaderError> {
+        triangle_mesh_extended(prim, reach, wave64, masked, 32, 0)
+    }
+
+    fn triangle_mesh_extended(prim: u32, reach: f32, wave64: bool, masked: bool, threads: u32, extra: u8) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
+        let mut words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
             0x3604_0281, // v_and_b32 v2, 1, v1
@@ -2852,16 +2890,29 @@ mod tests {
             0x0706_0504,
             0xBF81_0000, // s_endpgm
         ];
+        if masked { words[1] = (words[1] & !0x1ff) | 159; } // inline 31, not all ones
+        let mut words = words.to_vec();
+        if extra == 1 {
+            // nonzero constant src1, low two lane bits are unchanged
+            words[1] = (words[1] & !(0x1ff << 9)) | (132 << 9);
+        } else if extra == 2 {
+            // lane-varying src1: add lane bit 2 to the lane count
+            words.splice(2..2, [0x3614_0284, 0xD765_0001, 0x0000_00C1 | (266 << 9)]);
+        } else if extra == 3 {
+            // execute a second count only on the first lane; restore EXEC
+            // before exports so the independently expected image is unchanged
+            words.splice(2..2, [0xBE97_037E, 0x7D84_0280, 0xBE95_3C6A, 0xD765_0001, 0x0001_00C1, 0xBEFE_0317]);
+        }
         let native = NativeProgram {
             stage: HwStage::Ms,
-            wave64: false,
-            vgprs: 10,
+            wave64,
+            vgprs: 11,
             layout: vec![],
             used: vec![],
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: vec![],
                 clip_cntl: 0,
-                threads: 32,
+                threads,
                 max_vertices: 32,
                 max_primitives: 32,
                 topology: 2,
@@ -2889,6 +2940,93 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict mesh lane count export and rendering"]
+    fn mesh_lane_count_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
+        };
+        let out = std::path::PathBuf::from(std::env::var_os("VICTORY_NGG_EXPORT").expect("export path"));
+        std::fs::create_dir_all(&out).unwrap();
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ).expect("strict DXIL validator");
+        let mut ps = constant_color();
+        validator.validate(&mut ps).unwrap();
+        std::fs::write(out.join("pixel.dxil"), &ps).unwrap();
+        let host = Host::new(true).expect("WARP adapter");
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let capable = unsafe { host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options).cast(), size_of_val(&options) as u32
+        ) }.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        for (case, prim) in [("plain", TRIANGLE), ("edge", TRIANGLE | EDGE_FLAGS), ("cull", TRIANGLE | CULL)] {
+            let shaders = [false,true].map(|enabled| {
+                let old = super::TEST_MESH_LANE_COUNT.replace(Some(enabled));
+                let mut ms = triangle_mesh(prim).unwrap();
+                super::TEST_MESH_LANE_COUNT.set(old);
+                validator.validate(&mut ms.dxil).unwrap();
+                std::fs::write(out.join(format!("{case}-{}.dxil", u8::from(enabled))), &ms.dxil).unwrap();
+                ms
+            });
+            assert_ne!(shaders[0].dxil, shaders[1].dxil, "optimization must activate");
+            println!("MESH_LANE_COUNT_DISTINCT case={case}");
+            if !capable { continue; }
+            let mut images = Vec::new();
+            for ms in &shaders {
+                let root = host.root_signature_for(&[(ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps).unwrap();
+                let texels = host.draw(&root,&pso,&Draw {
+                    roots:vec![(0,Root::Constants(vec![0]))],textures:&[],samplers:&[],
+                    vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+                }).unwrap();
+                if case == "cull" { assert!(texels.iter().all(|t|t[3]==0.0)); }
+                else { assert!(texels.iter().all(|t| *t==[1.0,0.5,0.25,1.0])); }
+                images.push(texels);
+            }
+            assert_eq!(images[0],images[1]);
+            println!("MESH_LANE_COUNT_RENDER_EXACT case={case}");
+        }
+        // Distinct live src1 values and EXEC masking, including a second
+        // guest wave. Every visible corner retains its original low lane bits.
+        for (case,threads,extra) in [("constant-add",32,1),("lane-add",32,2),("masked-exec",32,3),("two-guest-waves",64,2)] {
+            let pair = [false,true].map(|enabled| {
+                let old=super::TEST_MESH_LANE_COUNT.replace(Some(enabled));
+                let mut ms=triangle_mesh_extended(TRIANGLE,4.0,false,false,threads,extra).unwrap();
+                super::TEST_MESH_LANE_COUNT.set(old);
+                validator.validate(&mut ms.dxil).unwrap();
+                std::fs::write(out.join(format!("{case}-{}.dxil",u8::from(enabled))),&ms.dxil).unwrap();
+                ms
+            });
+            assert_ne!(pair[0].dxil,pair[1].dxil);
+            assert!(capable,"mesh execution required");
+            let images=pair.iter().map(|ms| {
+                let root=host.root_signature_for(&[(ms,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let pso=host.mesh_pipeline_with(&root,&ms.dxil,&ps).unwrap();
+                let image=host.draw(&root,&pso,&Draw{roots:vec![(0,Root::Constants(vec![0]))],textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1}).unwrap();
+                assert!(image.iter().all(|t| *t==[1.0,0.5,0.25,1.0]));
+                image
+            }).collect::<Vec<_>>();
+            assert_eq!(images[0],images[1]);
+            println!("MESH_LANE_COUNT_EXTENDED_EXACT case={case}");
+        }
+        // Rejected guest-wave and non-all-ones mask cases must be byte-identical.
+        for (wave64, masked) in [(true, false), (false, true)] {
+            let pair = [false,true].map(|enabled| {
+                let old = super::TEST_MESH_LANE_COUNT.replace(Some(enabled));
+                let shader = triangle_mesh_variant(TRIANGLE,4.0,wave64,masked).unwrap();
+                super::TEST_MESH_LANE_COUNT.set(old);
+                shader.dxil
+            });
+            assert_eq!(pair[0],pair[1]);
+            println!("MESH_LANE_COUNT_REJECT_EXACT wave64={wave64} masked={masked}");
+        }
+        println!("MESH_LANE_COUNT_RENDER_CAPABLE {capable}");
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
