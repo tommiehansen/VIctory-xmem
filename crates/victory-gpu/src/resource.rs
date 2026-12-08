@@ -6669,6 +6669,43 @@ mod tests {
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
         unmap(object,0,empty.as_ptr().cast());
         assert_eq!(events::piece_view(address,4096).unwrap().version,prior);
+        // Persistent CPU writes must reach the next GPU consumer without
+        // an Unmap, including on replay of the same closed recording.
+        // An overlapping alias opened after a store must not erase the
+        // prior baseline and thereby hide that store.
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        unsafe{mapped.add(128).write_bytes(0xa6,32);}
+        expected[128..160].fill(0xa6);
+        let mut persistent_alias=null;
+        assert_eq!(create_at_address(null,address+128,&buffer(256),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut persistent_alias),S_OK);
+        let mut alias_ptr=std::ptr::null_mut();
+        let alias_read=[0usize,256];
+        assert_eq!(map(persistent_alias,0,alias_read.as_ptr().cast(),&mut alias_ptr),S_OK);
+        assert_eq!(alias_ptr,unsafe{mapped.add(128)});
+        let current=events::piece_view(address,4096).unwrap();
+        let consumer=host.new_list().unwrap();
+        let persistent_back=host.read_back_buffer(4096).unwrap();
+        current.binding.retain(&consumer);consumer.keep(&persistent_back);
+        unsafe{consumer.list.CopyBufferRegion(&persistent_back,0,current.binding.buffer(),current.offset,4096);}
+        consumer.close();
+        let verify=|expected:&[u8]|unsafe{
+            let mut p=std::ptr::null_mut();
+            persistent_back.Map(0,None,Some(&mut p)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4096),expected);
+            persistent_back.Unmap(0,None);
+        };
+        host.execute(&[&consumer]);verify(&expected);
+        unsafe{alias_ptr.add(64).write_bytes(0xb9,16);}
+        expected[192..208].fill(0xb9);
+        host.execute(&[&consumer]);verify(&expected);
+        let published=events::piece_view(address,4096).unwrap().version;
+        host.execute(&[&consumer]);verify(&expected);
+        assert_eq!(events::piece_view(address,4096).unwrap().version,published,
+            "a clean persistent replay must not publish another generation");
+        unmap(persistent_alias,0,empty.as_ptr().cast());
+        assert_eq!(resource_release(persistent_alias),0);
+        unmap(object,0,empty.as_ptr().cast());
+        println!("DR15_PERSISTENT_MAP_CPU_WRITES_EXACT replays=3 overlap=1 no_unmap=1 clean=1");
         // Keep a read-only CPU mapping open while a later writer is
         // recorded. A new Map must refuse the stale snapshot, not increment
         // nesting or return the old bytes as if they were current.
