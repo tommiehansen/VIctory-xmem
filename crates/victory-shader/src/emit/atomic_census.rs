@@ -14,6 +14,8 @@ struct Report {
     observer_sites: usize,
     ordering_sites: usize,
     local_leads: usize,
+    loop_leads: usize,
+    loop_passes: u32,
     reasons: BTreeMap<&'static str, usize>,
 }
 
@@ -146,6 +148,28 @@ fn analyze(p: &Program, res: &Resources, compute: bool, instrumented: bool) -> R
     }
     if compute && !instrumented && straight && same_key && leads.len()==r.adds &&
         r.observer_sites==0 && r.ordering_sites==0 { r.local_leads=leads.len(); }
+    // Separately screen the smallest closed counted-loop shape. The
+    // existing counted analysis proves the literal trip count including wrap.
+    // Descriptor loads must precede the loop, and every atomic is in its
+    // single latch. This still does not prove external observation or aliasing.
+    if compute && !instrumented && p.blocks.len()==3 && r.adds>0 &&
+        same_key && leads.len()==r.adds && r.observer_sites==0 && r.ordering_sites==0 &&
+        p.blocks[0].exit==Exit::Jump(1) && p.blocks[2].exit==Exit::End &&
+        p.blocks[1].preds.len()==2 && p.blocks[1].preds.contains(&0) &&
+        p.blocks[1].preds.contains(&1) && p.blocks[2].preds.as_slice()==[1] &&
+        matches!(p.blocks[1].exit,Exit::Branch { taken:1,not_taken:2 } |
+            Exit::Branch { taken:2,not_taken:1 }) &&
+        leads.iter().all(|&(b,_)|b==1) &&
+        pure_descriptor_loads.iter().all(|&(b,_)|b==0) &&
+        p.blocks.iter().flat_map(|b|&b.insts).all(|i|
+            !i.writes.iter().any(|&(reg,_)|matches!(reg,Reg::S(126|127)))) &&
+        p.blocks[1].insts.iter().all(|i|!i.name().contains("waitcnt")) {
+        let counted=super::super::counted::Counted::new(p);
+        if let Some(passes)=counted.passes(1,|pred|pred==1).filter(|n|*n>=2) {
+            r.loop_leads=leads.len();
+            r.loop_passes=passes;
+        }
+    }
     r
 }
 
@@ -153,9 +177,9 @@ pub(super) fn note(parts: &Parts, pages: bool, ray_probe: bool, fault: bool) {
     if std::env::var_os("VICTORY_DEV2_ATOMIC_CENSUS").is_none() { return; }
     let compute=parts.native.stage==HwStage::Cs;
     let r=analyze(parts.p,parts.res,compute,pages||ray_probe||fault);
-    println!("DEV2_ATOMIC_CENSUS stage={:?} wave64={} blocks={} adds={} nonreturning={} glc={} coherent={} uniform={} descriptor={} observers={} ordering={} local_leads={} external_proof=0 reasons={:?}",
+    println!("DEV2_ATOMIC_CENSUS stage={:?} wave64={} blocks={} adds={} nonreturning={} glc={} coherent={} uniform={} descriptor={} observers={} ordering={} local_leads={} loop_leads={} loop_passes={} external_proof=0 reasons={:?}",
         parts.native.stage,parts.p.wave64,parts.p.blocks.len(),r.adds,r.nonreturning,r.glc,r.coherent,
-        r.uniform_offset,r.fixed_descriptor,r.observer_sites,r.ordering_sites,r.local_leads,r.reasons);
+        r.uniform_offset,r.fixed_descriptor,r.observer_sites,r.ordering_sites,r.local_leads,r.loop_leads,r.loop_passes,r.reasons);
 }
 
 #[test]
@@ -203,4 +227,46 @@ fn decoded_atomic_screen_controls() {
     assert_eq!(mixed.adds,2);
     assert_eq!(mixed.local_leads,0);
     println!("DEV2_ATOMIC_CONTROL_PASS cases=5 external_proof=0");
+}
+
+#[test]
+fn decoded_atomic_counted_loop_controls() {
+    use crate::{ir,resource,structure,io};
+    use crate::native::{RootParam, RootType, NativeProgram, UsedResource, ResourceType, StageIo, ComputeIo};
+    let run=|extra:&[u32], count:u32| {
+        let mut words=vec![0xBE81_0380u32,0xF408_0200,0xFA00_0000,0x7E02_0287,
+            0xBE82_0300 | (128+count)];
+        let header=words.len();
+        words.extend_from_slice(&[0xE0C8_0000,0x8002_0100]);
+        words.extend_from_slice(extra);
+        // s_sub_u32 s2,s2,1; s_cmp_lg_u32 s2,0; s_cbranch_scc1 header.
+        words.extend_from_slice(&[0x8082_8102,0xBF07_8002]);
+        let back=(header as i32 - (words.len()+1) as i32) as i16 as u16;
+        words.extend_from_slice(&[0xBF85_0000 | u32::from(back),0xBF81_0000]);
+        let native=NativeProgram {
+            stage:HwStage::Cs,wave64:true,vgprs:4,
+            layout:vec![RootParam { root:RootType::Table,table_offset_dwords:0,sgprs:1,base_register:0,user_data:0,slot:0 }],
+            used:vec![UsedResource { kind:ResourceType::Uav,root:RootType::Table,table_offset_dwords:0,
+                lower_bound:0,stride:0,dwords:4,user_data:0,slot:0 }],
+            io:StageIo::Cs(ComputeIo { rsrc2:2,threads:[64,1,1] }),
+            code:words.iter().flat_map(|w|w.to_le_bytes()).collect(),
+        };
+        let p=ir::build(&native.code,true,4).expect("decoded loop");
+        let st=structure::structure(&p).expect("structured loop");
+        let res=resource::track(&p,&native.layout,HwStage::Cs,Some(&st)).expect("tracked resource");
+        let io=io::raise(&p,&native).expect("compute I/O");
+        super::lower(&Parts { native:&native,p:&p,st:&st,io:&io,res:&res,
+            inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0 }).expect("actual loop lowering");
+        analyze(&p,&res,true,false)
+    };
+    let positive=run(&[],4);
+    assert_eq!(positive.loop_leads,1,"{positive:?}");
+    assert_eq!(positive.loop_passes,4);
+    let tiny=run(&[],1);
+    assert_eq!(tiny.loop_leads,0);
+    let observed=run(&[0xE030_0000,0x8002_0200],4);
+    assert_eq!(observed.loop_leads,0);
+    let mixed=run(&[0xE0C8_0004,0x8002_0100],4);
+    assert_eq!(mixed.loop_leads,0);
+    println!("DEV2_ATOMIC_LOOP_CONTROL_PASS cases=4 external_proof=0");
 }
