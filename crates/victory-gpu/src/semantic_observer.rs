@@ -478,10 +478,12 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
     // path as a bounded retry if CPU scope coverage changes in flight.
     let gap=if map{view.binding.map_single_gap(view.system,len,stamp)}else{None};
     for (from,to) in gap.into_iter().chain(std::iter::once((0,len))){
-        let back=host.read_back_buffer(len as u64)?;
+        let captured=to.checked_sub(from)?;
+        if captured==0{return None;}
+        let back=host.read_back_buffer(captured as u64)?;
         let list=host.new_list().ok()?;
         view.binding.retain(&list);list.keep(&back);
-        unsafe{list.list.CopyBufferRegion(&back,from as u64,view.binding.buffer(),view.offset.checked_add(from as u64)?,(to-from) as u64);}
+        unsafe{list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset.checked_add(from as u64)?,captured as u64);}
         list.close();
         host.execute(&[&list]);
         #[cfg(test)]
