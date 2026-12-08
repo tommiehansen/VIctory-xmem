@@ -762,18 +762,23 @@ impl Memory {
             }
             if new.visible {
                 let old_pages=old.filter(|s|s.visible && same_buffer(s,new)).map_or(&[][..],|s|s.writable_pages.as_slice());
-                for &page in old_pages{
-                    if new.writable_pages.binary_search(&page).is_err(){
-                        close(self.entry(page),n,page*PAGE-new.start);
-                        crate::watch::wrote(self.entry(page) as usize,8);
+                // Each changed page is written once; notify the journal
+                // once per contiguous changed run, not once per page.
+                let mut run:Option<(u64,u64)>=None;
+                let notify=|from:u64,to:u64|{
+                    crate::watch::wrote(self.entry(from) as usize,(to-from) as usize*8);
+                };
+                directory_permission_changes(old_pages,&new.writable_pages,|page,writable|{
+                    match run{
+                        Some((from,to)) if to==page=>run=Some((from,page+1)),
+                        Some((from,to))=>{notify(from,to);run=Some((page,page+1));}
+                        None=>run=Some((page,page+1)),
                     }
-                }
-                for &page in &new.writable_pages{
-                    if old_pages.binary_search(&page).is_err(){
-                        fill(self.entry(page),n,page*PAGE-new.start);
-                        crate::watch::wrote(self.entry(page) as usize,8);
-                    }
-                }
+                    let offset=page*PAGE-new.start;
+                    if writable{fill(self.entry(page),n,offset);}
+                    else{close(self.entry(page),n,offset);}
+                });
+                if let Some((from,to))=run{notify(from,to);}
             }
             if old.is_none_or(|s|!same_buffer(s,new)){changes.push((index,Some(new)));}
         }
@@ -1716,6 +1721,35 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
         }
     }
     asked
+}
+
+// Walk sorted, unique page claims in order. Common pages are unchanged.
+fn directory_permission_changes(old:&[u64],new:&[u64],mut change:impl FnMut(u64,bool)){
+    let (mut a,mut b)=(0,0);
+    while a<old.len() || b<new.len(){
+        match (old.get(a),new.get(b)){
+            (Some(&x),Some(&y)) if x==y=>{a+=1;b+=1;}
+            (Some(&x),Some(&y)) if x<y=>{change(x,false);a+=1;}
+            (_,Some(&y))=>{change(y,true);b+=1;}
+            (Some(&x),None)=>{change(x,false);a+=1;}
+            (None,None)=>break,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr15_directory_permission_changes_exact(){
+    for old in 0u32..256{
+        for new in 0u32..256{
+            let pages=|mask:u32|(0u64..8).filter(|&p|mask&(1<<p)!=0).collect::<Vec<_>>();
+            let mut actual=Vec::new();
+            directory_permission_changes(&pages(old),&pages(new),|p,w|actual.push((p,w)));
+            let expected=(0u64..8).filter(|&p|(old^new)&(1<<p)!=0)
+                .map(|p|(p,new&(1<<p)!=0)).collect::<Vec<_>>();
+            assert_eq!(actual,expected);
+        }
+    }
 }
 
 /// [`fill`] of a page stores by address do not reach.
