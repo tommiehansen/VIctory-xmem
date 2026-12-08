@@ -198,6 +198,7 @@ impl Replica {
     }
 
     pub(in crate::host) fn prepare(&mut self, cut: Cut) -> Result<Option<Batch>, ()> {
+        let began = crate::clock::Instant::now();
         if self.poisoned || cut.epoch != self.epoch
             || cut.revision == 0 || cut.revision < self.consumed || cut.revision > self.revision {
             return Err(());
@@ -211,6 +212,7 @@ impl Replica {
             let (_, write) = self.pending.pop_front().expect("counted native capture");
             self.pending_bytes -= write.capture.len;
             self.consumed = cut.revision;
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             return Ok(Some(Batch(BatchData::One(write))));
         }
         let mut writes = Vec::new();
@@ -222,6 +224,7 @@ impl Replica {
         }
         let ranges = resolve_ranges(&writes);
         self.consumed = cut.revision;
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(Some(Batch(BatchData::Many(writes, ranges))))
     }
 }
@@ -385,4 +388,157 @@ fn dr15_bounded_single_native_exact() {
     drop(next);
     bounded.finish();
     println!("DR15_BOUNDED_SINGLE_NATIVE_EXACT bytes={N}");
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+fn read_exact_back(host: &Host, back: &ID3D12Resource, expected: &[u8]) {
+    unsafe {
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+        let mut data = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut data)).unwrap();
+        assert!(!data.is_null());
+        assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(), expected.len()), expected);
+        back.Unmap(0, None);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+fn consumer(host: &Host, replica: &mut Replica, cut: Cut, back: &ID3D12Resource) {
+    let list = host.new_list().expect("native consumer");
+    list.keep(replica.resource());
+    list.keep(back);
+    unsafe {
+        list.list.CopyBufferRegion(back, 0, replica.resource(), 0, replica.width as u64);
+    }
+    list.close();
+    unsafe { host.execute_native(&list, replica, cut); }
+    list.reset();
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+#[ignore = "explicit D3D12 adapter"]
+fn dr15_native_cardplan_exact() {
+    let host = host().expect("native device");
+    let mut expected = vec![0x31u8; 8192];
+    let mut replica = Replica::new(host, &expected).unwrap();
+    let old = replica.cut();
+    let back = host.read_back_buffer(expected.len() as u64).unwrap();
+    let mut source = [0x81u8; 128];
+    assert!(replica.announce(host, 256, &source));
+    source.fill(0x82);
+    assert!(replica.announce(host, 320, &source));
+    source.fill(0x83);
+    assert!(replica.announce(host, 288, &source));
+    source.fill(0xff);
+    let next = replica.cut();
+    // Original older boundary must see only its immutable initial seed.
+    consumer(host, &mut replica, old, &back);
+    read_exact_back(host, &back, &expected);
+    expected[256..288].fill(0x81);
+    expected[288..416].fill(0x83);
+    expected[416..448].fill(0x82);
+    consumer(host, &mut replica, next, &back);
+    read_exact_back(host, &back, &expected);
+    assert!(replica.prepare(old).is_err());
+    // A cut cannot be replayed against a new owner or future revision.
+    let other = Replica::new(host, &[0x11; 64]).unwrap();
+    assert!(replica.prepare(other.cut()).is_err());
+    assert!(replica.prepare(Cut { revision: u64::MAX, epoch: next.epoch }).is_err());
+    assert!(replica.prepare(next).unwrap().is_none());
+    consumer(host, &mut replica, next, &back);
+    read_exact_back(host, &back, &expected);
+    assert!(!replica.announce(host, 8191, &[1, 2]));
+    assert!(replica.prepare(replica.cut()).is_err());
+    assert!(!replica.announce(host, 0, &[1]));
+    println!("DR15_NATIVE_CARDPLAN_EXACT historical=1 overlap=1 foreign_cut=1 future_cut=1 stale_cut=1 poison=1 clean=1");
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+#[ignore = "explicit D3D12 adapter; source-independent replay"]
+fn dr15_native_cardplan_replay_exact() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    let host = host().expect("native device");
+    let n = 1 << 20usize;
+    let stride = n / 16;
+    let dense = (2 * stride).min(1 << 20);
+    const WARM: usize = 16;
+    let frames = 1024usize;
+    let base = unsafe { VirtualAlloc(std::ptr::null(), n, MEM_COMMIT | MEM_RESERVE | 0x20_0000, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    crate::watch::title_memory_allocated(base, n);
+    let mut expected = vec![0x31u8; n];
+    unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), base as *mut u8, n); }
+    let mut replica = Replica::new(host, &expected).expect("exclusive native resource");
+    let back = host.read_back_buffer(n as u64).expect("readback");
+    let list = host.new_list().expect("consumer list");
+    let mut metrics = [[0u64;13];4];
+    let mut samples: [Vec<u64>;4] = std::array::from_fn(|_| Vec::with_capacity(frames / 4));
+    let mut trace = Vec::with_capacity(frames);
+    for frame in 0..WARM + frames {
+        let kind = frame % 4;
+        let ranges: Vec<(usize,usize)> = match kind {
+            0 => Vec::new(),
+            1 => vec![((frame%16)*stride+128,64)],
+            2 => vec![((frame%7)*stride,dense)],
+            _ if frame==3 => (0..32).map(|i|(i*(stride/2)+256,64)).collect(),
+            _ => (0..16).map(|i|(i*stride+256+(frame%8)*64,64)).collect(),
+        };
+        let _ = crate::shadow::card_stats();
+        for v in &STATS { v.store(0, Ordering::Relaxed); }
+        SUBMISSION_US[0].store(0, Ordering::Relaxed);
+        SUBMISSION_US[1].store(0, Ordering::Relaxed);
+        let begin = std::time::Instant::now();
+        let mut announce_calls = 0u64;
+        for (at,len) in ranges {
+            announce_calls += 1;
+            let value = (frame+64) as u8;
+            expected[at..at+len].fill(value);
+            unsafe { std::ptr::write_bytes((base+at) as *mut u8,value,len); }
+            // This fixture owns the mapped memory exclusively. A real title
+            // producer must establish the same stable-byte contract first.
+            let source = unsafe { std::slice::from_raw_parts((base+at) as *const u8,len) };
+            assert!(replica.announce(host,at,source));
+        }
+        let raw_announce_ns = begin.elapsed().as_nanos() as u64;
+        assert_eq!(announce_calls,match kind {0=>0,1|2=>1,3 if frame==3=>32,_=>16});
+        let announce_ns = if announce_calls==0 {0} else {raw_announce_ns};
+        let cut = replica.cut();
+        list.keep(replica.resource());
+        list.keep(&back);
+        unsafe { list.list.CopyBufferRegion(&back,0,replica.resource(),0,n as u64); }
+        list.close();
+        unsafe { host.execute_native(&list,&mut replica,cut); }
+        let wall_ns = begin.elapsed().as_nanos() as u64;
+        let prep_us = SUBMISSION_US[0].swap(0,Ordering::Relaxed);
+        let gpu_interval_us = SUBMISSION_US[1].swap(0,Ordering::Relaxed);
+        let [raw_bytes,raw_runs,scatter_words,pack_us] = STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
+        let [bytes,runs,_,_] = crate::shadow::card_stats();
+        if frame>=WARM {
+            let expected_runs = match kind {0=>0,1|2=>1,_=>16};
+            let expected_bytes = match kind {0=>0,1=>64,2=>dense as u64,_=>16*64};
+            assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(expected_bytes,expected_runs,expected_bytes,expected_runs,0));
+            let m=&mut metrics[kind];
+            m[0]+=1;m[1]+=announce_ns;m[2]+=prep_us;m[3]+=wall_ns;m[4]+=bytes;m[5]+=runs;
+            m[6]+=gpu_interval_us;m[7]+=raw_bytes;m[8]+=raw_runs;m[9]+=scatter_words;m[10]+=pack_us;
+            m[11]+=raw_announce_ns;m[12]+=announce_calls;
+            samples[kind].push(wall_ns);
+            trace.push((kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us,raw_announce_ns,announce_calls));
+        }
+        read_exact_back(host,&back,&expected);
+        list.reset();
+    }
+    for (kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us,raw_announce_ns,announce_calls) in trace {
+        println!("DR15_SAMPLE mode=semantic scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us} raw_announce_ns={raw_announce_ns} announce_calls={announce_calls}");
+    }
+    for (i,(kind,m)) in ["clean","sparse","dense","burst"].iter().zip(metrics).enumerate() {
+        assert_eq!(m[0],(frames/4) as u64);
+        let sample=&mut samples[i]; sample.sort_unstable();
+        let median=(sample[sample.len()/2-1]+sample[sample.len()/2])/2;
+        let p95=sample[(sample.len()*95).div_ceil(100)-1];
+        println!("DR15_REPLAY mode=semantic scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} raw_announce_ns={} announce_calls={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12]);
+    }
+    println!("DR15_NATIVE_CARDPLAN_REPLAY_EXACT scope=exclusive_read_only_synchronous");
+    println!("DR15_REPLAY_EXACT mode=semantic frames={frames} warmup={WARM} bytes={n}");
 }
