@@ -786,8 +786,24 @@ impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
+        let (at, added) = self.intern_shape(shape)?;
+        #[cfg(windows)]
+        if added {
+            if let Some(view) =
+                self.placed_of(0, PLACED << KIND_SHIFT | at << (PLACED_ADDRESS_BITS - 32))
+            {
+                crate::records::shape_made(at, &view);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = added;
+        Some(at)
+    }
+
+    // The local interning core is shared with the isolated diagnostic.
+    fn intern_shape(&mut self, shape: Shape) -> Option<(u32, bool)> {
         if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
+            return Some((at, false));
         }
         if self.shapes.len() >= SHAPES {
             return None;
@@ -795,13 +811,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
-        #[cfg(windows)]
-        if let Some(view) =
-            self.placed_of(0, PLACED << KIND_SHIFT | at << (PLACED_ADDRESS_BITS - 32))
-        {
-            crate::records::shape_made(at, &view);
-        }
-        Some(at)
+        Some((at, true))
     }
 
     /// The view of placed memory [`placed_words`] named.
@@ -1998,7 +2008,6 @@ mod tests {
 
 
     // Isolated diagnostic: use the real shape and intern functions, without global publication.
-    #[cfg(not(windows))]
     #[test]
     #[ignore = "explicit descriptor cardinality census"]
     fn batch15_shape_cardinality_profile() {
@@ -2048,7 +2057,7 @@ mod tests {
                 let t = Instant::now();
                 let ids: Vec<_> = fixture.iter().map(|(u,r,d,_)| {
                     let (key, address) = shape_of(*u,r,d);
-                    (views.shape(key).expect("bounded table"), address)
+                    (views.intern_shape(key).expect("bounded table").0, address)
                 }).collect();
                 let ns = t.elapsed().as_nanos();
                 assert_eq!(views.shapes.len(), views.shape_index.len());
