@@ -1,0 +1,76 @@
+name: DR XV fresh-base upload planning
+
+on:
+  push:
+    branches: [dev/dr15-new-main-20261208]
+    paths:
+      - crates/victory-gpu/src/host/send.rs
+      - .github/workflows/dr15-fresh-upload-plan.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dr15-fresh-upload-plan-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  hosted:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Exact production layout and existing upload pool tests
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --lib host::send::tests -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Paired CPU upload planning benchmark
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --lib dr15_upload_plan_bench -- --ignored --nocapture 2>&1 | Tee-Object -FilePath dr15-layout.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve strict independent paired assessment
+        shell: pwsh
+        run: |
+          @'
+          import collections, math, random, re, statistics
+          from pathlib import Path
+          pattern = re.compile(r"DR15_LAYOUT n=(\d+) kind=(\d+) block=(\d+) baseline_ns=([\d.eE+-]+) candidate_ns=([\d.eE+-]+)")
+          samples = collections.defaultdict(dict)
+          for m in pattern.finditer(Path("dr15-layout.log").read_text(encoding="utf-8-sig")):
+              n, kind, block = map(int, m.groups()[:3])
+              a, b = map(float, m.groups()[3:])
+              assert math.isfinite(a) and math.isfinite(b) and a > 0 and b > 0
+              assert block not in samples[n, kind]
+              samples[n, kind][block] = (a, b)
+          assert set(samples) == {(n, k) for n in (1, 64, 4097, 80000) for k in range(4)}
+          rng = random.Random(15)
+          rows = ["| Ranges | Kind | Baseline ns | Candidate ns | Change | 90% paired CI | Decision |", "|---:|---:|---:|---:|---:|---:|---|"]
+          verdicts = []
+          for (n, kind), blocks in sorted(samples.items()):
+              assert set(blocks) == set(range(12))
+              a, b = zip(*(blocks[i] for i in range(12)))
+              deltas = [100 * (y / x - 1) for x, y in zip(a, b)]
+              bootstrap = sorted(statistics.mean(rng.choices(deltas, k=12)) for _ in range(10000))
+              lo, hi = bootstrap[500], bootstrap[9499]
+              verdict = "regression" if lo > 0 else "non-regressed" if hi <= 0 else "inconclusive"
+              verdicts.append(verdict)
+              rows.append(f"| {n} | {kind} | {statistics.mean(a):.2f} | {statistics.mean(b):.2f} | {statistics.mean(deltas):+.2f}% | {lo:+.2f}% to {hi:+.2f}% | {verdict} |")
+          decision = "BLOCKED" if any(v != "non-regressed" for v in verdicts) else "CPU layout PASS"
+          report = "# DR XV CPU layout assessment: " + decision + "\n\n" + "\n".join(rows) + "\n\nNo GPU, full replay, or architecture qualification is implied. All 12 paired blocks per scenario retained.\n"
+          Path("dr15-layout-assessment.md").write_text(report, encoding="utf-8")
+          print(report)
+          '@ | Set-Content -Encoding utf8 dr15-assess.py
+          python dr15-assess.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dr15-layout-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr15-fresh-layout
+          path: |
+            dr15-layout.log
+            dr15-layout-assessment.md
