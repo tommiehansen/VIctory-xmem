@@ -1,8 +1,8 @@
-name: SGM - alternating dense capture policy qualification
+name: SGM - deferred immutable mapped comparison qualification
 on:
   push:
     branches:
-      - 'dev/dr15-watched-full-streak-20261208'
+      - 'dev/dr15-deferred-mapped-diff-20261208'
 permissions:
   contents: read
 jobs:
@@ -39,6 +39,7 @@ jobs:
             cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Select-String -Path $log -Pattern "DR15_HEAP_DEDUP_EXACT enabled=$($blocks[$i]) frames=16" -Quiet)) { exit 1 }
+            if ($blocks[$i] -eq '1' -and -not (Select-String -Path $log -Pattern 'DR15_DEFERRED_SPARSE_EXACT bytes=[1-9][0-9]*' -Quiet)) { exit 1 }
           }
           Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
       - name: Assess paired HeapFeed dedup regression evidence
@@ -81,7 +82,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-capture-policy
+          name: sgm-deferred-mapped-diff
           path: |
             dr15-*.log
             dr15-*.md

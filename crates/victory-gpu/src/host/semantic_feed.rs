@@ -691,6 +691,7 @@ fn dr15_heap_dedup_warp_exact(){
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
     crate::safecopy::FUSED_EVENT_BYTES.store(0,std::sync::atomic::Ordering::Relaxed);
+    crate::semantic_heap::DEFERRED_COMPARE_BYTES.store(0,std::sync::atomic::Ordering::Relaxed);
     let asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let _=events::dedup_profile::take();
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
@@ -712,6 +713,7 @@ fn dr15_heap_dedup_warp_exact(){
     }
     report_profile("sparse");
     let fused=crate::safecopy::FUSED_EVENT_BYTES.swap(0,std::sync::atomic::Ordering::Relaxed);
+    let deferred=crate::semantic_heap::DEFERRED_COMPARE_BYTES.swap(0,std::sync::atomic::Ordering::Relaxed);
     if watched{
         let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-asks_before;
         if enabled{
@@ -721,8 +723,9 @@ fn dr15_heap_dedup_warp_exact(){
         }else{assert_eq!(asks,0);assert_eq!(fused,0);}
         println!("DR15_WATCHED_HEAP_ACTIVATION enabled={} asks={asks} compared={fused} exact=1",u8::from(enabled));
     }else{
-        assert_eq!(fused,if enabled && std::is_x86_feature_detected!("avx2"){(16*N) as u64}else{0},
-            "the recurring announcement fixture must exercise the actual fused native path when available");
+        assert_eq!(fused+deferred,if enabled && std::is_x86_feature_detected!("avx2"){(16*N) as u64}else{0},
+            "every untracked byte must actually be compared by the immediate or immutable deferred path");
+        println!("DR15_DEFERRED_SPARSE_EXACT bytes={deferred} immediate={fused}");
     }
     expected[32]=0x9a;unsafe{(base as *mut u8).add(32).write(0x9a);}
     events::graphics_written(base+32,1,0);
@@ -753,6 +756,7 @@ fn dr15_heap_dedup_warp_exact(){
     let _=events::dedup_profile::take();
     let staged_before=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let inplace_before=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let deferred_before=crate::semantic_heap::DEFERRED_COMPARE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let dense_asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let parallel_before=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let serial_before=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -784,12 +788,14 @@ fn dr15_heap_dedup_warp_exact(){
         let staged=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed)-staged_before;
         assert_eq!(staged,uploaded,"dense snapshot arena activation");
         let inplace=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-inplace_before;
+        let deferred=crate::semantic_heap::DEFERRED_COMPARE_BYTES.load(std::sync::atomic::Ordering::Relaxed)-deferred_before;
         if std::is_x86_feature_detected!("avx2"){
             // All alternating 100%/50% updates retain exact journal
             // selection. Twelve allocation-equivalents are compared
             // instead of 15.5 after the old half-density bypass.
             let compared=if watched{(12*N) as u64}else{(16*N) as u64};
-            assert_eq!(inplace,compared,"recurring dense events must compare exactly the selected exclusive pages");
+            assert_eq!(inplace+deferred,compared,"recurring dense events must compare exactly the selected exclusive pages");
+            if watched{assert_eq!(deferred,0);}else{println!("DR15_DEFERRED_DENSE_EXACT bytes={deferred} immediate={inplace}");}
             if watched{
                 let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-dense_asks_before;
                 assert_eq!(asks,48,"alternating full and half updates retain exact journal selection");
@@ -854,7 +860,10 @@ fn dr15_heap_dedup_warp_exact(){
         // Check the actual host's WRITE_BACK support and GPU lease
         // after all measured intervals, not a synthetic capability flag.
         let supported=crate::semantic_heap::cached_snapshot_lease_warp_exact();
-        if supported{assert!(mapped_dense>0,"supported cached backing must activate in the measured dense callback");}
+        if supported{
+            assert!(mapped_dense>0,"supported cached backing must activate in the measured dense callback");
+            if !watched{assert!(deferred>0,"supported mapped untracked path must activate deferred comparison");}
+        }
         else{assert_eq!(mapped_dense,0);}
         println!("DR15_CACHED_SNAPSHOT_ACTIVATION supported={} bytes={mapped_dense}",u8::from(supported));
     }

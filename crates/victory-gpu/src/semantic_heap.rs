@@ -164,7 +164,7 @@ impl std::ops::Deref for CaptureBytes {
 struct SnapshotLine([u8;64]);
 
 #[derive(Default)]
-struct SnapshotBytes {
+pub(crate) struct SnapshotBytes {
     lines:Vec<std::mem::MaybeUninit<SnapshotLine>>,
     len:usize,
     // Optional explicit WRITE_BACK mapping is also the immutable GPU
@@ -405,6 +405,8 @@ enum Payload {
         #[cfg(windows)] reserved:Option<crate::host::send::StagedCapture>},
     #[cfg(windows)]
     Staged(crate::host::send::StagedCapture),
+    #[cfg(windows)]
+    Deferred{prior:Arc<SnapshotBytes>,bytes:Arc<SnapshotBytes>},
 }
 
 pub(crate) struct Capture {
@@ -442,6 +444,8 @@ impl Capture {
             Payload::Shared{from,to,..}=>to-from,
             #[cfg(windows)]
             Payload::Staged(s)=>s.len(),
+            #[cfg(windows)]
+            Payload::Deferred{bytes,..}=>bytes.len(),
         }
     }
 
@@ -452,6 +456,8 @@ impl Capture {
             Payload::Shared{bytes,..}=>bytes.capacity(),
             #[cfg(windows)]
             Payload::Staged(s)=>s.retained_bytes(),
+            #[cfg(windows)]
+            Payload::Deferred{prior,bytes}=>prior.capacity()+bytes.capacity(),
             _=>self.len(),
         }
     }
@@ -461,7 +467,7 @@ impl Capture {
             Payload::Cpu(bytes)=>Some(bytes),
             Payload::Shared{bytes,from,to,..}=>Some(&bytes[*from..*to]),
             #[cfg(windows)]
-            Payload::Staged(_)=>None,
+            Payload::Staged(_)|Payload::Deferred{..}=>None,
         }
     }
 
@@ -500,7 +506,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn staged(&self)->Option<&crate::host::send::StagedCapture> {
         match &self.payload {
-            Payload::Cpu(_)|Payload::Shared{..}=>None,
+            Payload::Cpu(_)|Payload::Shared{..}|Payload::Deferred{..}=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -508,7 +514,7 @@ impl Capture {
     #[cfg(windows)]
     pub(crate) fn into_staged(self)->Option<crate::host::send::StagedCapture> {
         match self.payload {
-            Payload::Cpu(_)|Payload::Shared{..}=>None,
+            Payload::Cpu(_)|Payload::Shared{..}|Payload::Deferred{..}=>None,
             Payload::Staged(s)=>Some(s),
         }
     }
@@ -522,6 +528,60 @@ pub(crate) struct Captured {
     // Exact successful reservations, counted during the existing drain.
     #[cfg(windows)]
     pub(crate) reserved: (usize,usize),
+}
+
+// Resolve the exact immutable delta after the registry drain, never by
+// reading title memory a second time. Mapped sources retain their real
+// D3D12 lifetime independently of the snapshot's CPU Arc.
+#[cfg(all(windows,test))]
+pub(crate) static DEFERRED_COMPARE_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+impl Captured{
+    pub(crate) fn resolve_deferred(&mut self)->Option<Vec<SnapshotBytes>>{
+        let work:Vec<_>=self.writes.iter().filter_map(|w|match &w.payload{
+            Payload::Deferred{prior,bytes}=>Some((prior.clone(),bytes.clone(),std::sync::OnceLock::new())),
+            _=>None,
+        }).collect();
+        if work.is_empty(){return Some(Vec::new());}
+        let total=work.iter().map(|(_,b,_)|b.len()).sum::<usize>();
+        let work=Arc::new(work);
+        let compare=|jobs:&Vec<(Arc<SnapshotBytes>,Arc<SnapshotBytes>,std::sync::OnceLock<Vec<(usize,usize)>>)>,i:usize|{
+            let (prior,bytes,runs)=&jobs[i];
+            assert!(runs.set(dedup_changed_runs(prior,bytes)).is_ok());
+        };
+        if work.len()>1 && total>4<<20{
+            let jobs=work.clone();
+            crate::shadow::wide_each(jobs.len(),move |i|compare(&jobs,i));
+        }else{
+            for i in 0..work.len(){compare(&work,i);}
+        }
+        let mut results=Arc::try_unwrap(work).ok()?.into_iter().map(|(_,_,runs)|runs.into_inner().unwrap());
+        let mut out=Vec::new();
+        let mut recycled=Vec::new();
+        for w in std::mem::take(&mut self.writes){
+            match w.payload{
+                Payload::Deferred{prior,bytes}=>{
+                    let runs=results.next()?;
+                    for (from,to) in runs{
+                        let source=bytes.mapped_source(from,to)?;
+                        #[cfg(test)]
+                        crate::host::send::CACHED_SNAPSHOT_BYTES.fetch_add((to-from) as u64,std::sync::atomic::Ordering::Relaxed);
+                        out.push(Capture{revision:w.revision,initial_full:false,offset:w.offset+from,payload:Payload::Staged(source)});
+                    }
+                    if let Ok(old)=Arc::try_unwrap(prior){
+                        if old.writable(){recycled.push(old);}
+                    }
+                }
+                payload=>out.push(Capture{revision:w.revision,initial_full:w.initial_full,offset:w.offset,payload}),
+            }
+        }
+        debug_assert!(results.next().is_none());
+        #[cfg(test)]
+        DEFERRED_COMPARE_BYTES.fetch_add(total as u64,std::sync::atomic::Ordering::Relaxed);
+        self.writes=out;
+        Some(recycled)
+    }
 }
 
 // Only outstanding large captures are tracked. They already own a
@@ -565,6 +625,8 @@ pub(crate) struct DedupTicket {
     detached:bool,
     #[cfg(windows)]
     mapped_candidate:bool,
+    #[cfg(windows)]
+    deferred:bool,
     #[cfg(windows)]
     watch_cut:Option<u64>,
     #[cfg(windows)]
@@ -612,6 +674,27 @@ impl DedupTicket {
     }
 
     fn capture_impl(mut self,mut read:impl FnMut(usize,&mut[u8])->bool,_native:bool)->Option<DedupCapture>{
+        #[cfg(windows)]
+        if self.deferred{
+            let len=self.span.len();
+            let mut bytes=std::mem::take(&mut self.scratch);
+            if !bytes.is_mapped(){
+                if let Some(mapped)=SnapshotBytes::mapped(len){bytes=mapped;}
+            }
+            if bytes.is_mapped(){
+                let src=self.span.start() as *const u8;
+                // Copy the entire live announcement once, before return.
+                // An incomplete copy is discarded, never published.
+                if unsafe{bytes.overwrite_exact(len,|dst,n|crate::safecopy::copy_event(dst,src,n))}{
+                    return Some(DedupCapture{ticket:self,bytes,runs:vec![(0,len)],sparse:false,compact:false});
+                }
+                return None;
+            }
+            // Budget-limited or unsupported mapping: keep the original
+            // exact synchronous comparison and normal fallback.
+            self.deferred=false;
+            self.scratch=bytes;
+        }
         // A fresh kernel cut precedes the snapshot. Writes during a
         // later capture remain dirty for its successor. Unsupported or
         // contended watch queries use the exact full compare; no cut is
@@ -913,6 +996,10 @@ pub(crate) struct Graphics {
     // 8 MiB spare limit. Disjoint producer tickets can take separate
     // scratch without allocating/zeroing a multi-megabyte Vec each time.
     dedup_scratch:[SnapshotBytes;2],
+    // Reuse only retired exclusive mapped buffers, within the existing
+    // global 64 MiB cached-snapshot budget. No GPU-visible reuse.
+    #[cfg(windows)]
+    deferred_spares:Vec<SnapshotBytes>,
     #[cfg(windows)]
     staging: Option<crate::host::send::EventStaging>,
     #[cfg(windows)]
@@ -1253,6 +1340,7 @@ impl Graphics {
         let scratch=self.take_dedup_scratch(span.len());
         Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false,
             #[cfg(windows)] mapped_candidate:self.staging.is_some(),
+            #[cfg(windows)] deferred:false,
             #[cfg(windows)] watch_cut,
             #[cfg(windows)] watch_dense_streak})
     }
@@ -1295,6 +1383,62 @@ impl Graphics {
         }else{Some(ticket)}
     }
 
+    #[cfg(windows)]
+    pub(crate) fn dedup_native_ticket_for_event(&mut self,span:Span,inplace_supported:bool)->Option<DedupTicket>{
+        let mut ticket=self.dedup_ticket(span)?;
+        // An unavailable journal forces an exact full compare. Keep
+        // watched events, unaligned ranges and CPU-only storage on the
+        // original implementation; only a mapped immutable prior can
+        // directly supply the deferred GPU copy path.
+        if inplace_supported && span.len()%4096==0 && ticket.watch_cut.is_none()
+            && ticket.last.as_ref().is_some_and(|b|b.is_mapped() && b.len()==span.len()){
+            ticket.deferred=true;
+            if let Some(i)=self.deferred_spares.iter().position(|b|b.capacity()>=span.len() && b.writable()){
+                let spare=self.deferred_spares.swap_remove(i);
+                let cpu=std::mem::replace(&mut ticket.scratch,spare);
+                self.recycle_dedup_scratch(cpu);
+            }
+            return Some(ticket);
+        }
+        if inplace_supported && span.len()%4096==0{
+            Some(self.detach_dedup_ticket(ticket))
+        }else{Some(ticket)}
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recycle_deferred(&mut self,proof:&HeapProof,buffers:Vec<SnapshotBytes>){
+        if !self.current(proof){return;}
+        for b in buffers{
+            if b.is_mapped() && b.writable() &&
+                self.deferred_spares.iter().map(SnapshotBytes::capacity).sum::<usize>()+b.capacity()<=16<<20{
+                self.deferred_spares.push(b);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn publish_deferred(&mut self,ticket:DedupTicket,bytes:SnapshotBytes)->bool{
+        let Some(proof)=self.proof.as_ref()else{return false;};
+        let base=proof.span.start();
+        let Some(prior)=ticket.last.as_ref()else{return false;};
+        if !bytes.is_mapped() || bytes.len()!=ticket.span.len() || prior.len()!=bytes.len(){return false;}
+        let retained=prior.capacity()+bytes.capacity();
+        if self.pending_bytes.checked_add(retained).is_none_or(|v|v>MAX_PENDING) ||
+            self.pending.len()>=MAX_EVENTS || self.pending.try_reserve(1).is_err(){return false;}
+        let prior=prior.clone();
+        let bytes=Arc::new(bytes);
+        self.changed();
+        self.statements=self.statements.saturating_add(1);
+        self.announced_bytes=self.announced_bytes.saturating_add(ticket.span.len() as u64);
+        self.forget_sent(ticket.span);
+        self.pending.push_back(Capture{revision:self.revision,initial_full:false,offset:ticket.span.start()-base,
+            payload:Payload::Deferred{prior,bytes:bytes.clone()}});
+        self.pending_bytes+=retained;
+        if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes,revision:self.revision,watch_cut:None,watch_dense_streak:0});
+        true
+    }
+
     // An existing exact snapshot is also the proof that no overlapping
     // producer intervened. Every overlapping announcement removes or
     // advances that entry, including unchanged announcements. First
@@ -1327,6 +1471,8 @@ impl Graphics {
         if !self.dedup_current(&ticket){return false;}
         #[cfg(windows)]
         if !self.unlocked.is_empty(){return false;}
+        #[cfg(windows)]
+        if ticket.deferred{return self.publish_deferred(ticket,bytes);}
         let base=proof.span.start();
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
         #[cfg(windows)]

@@ -1568,7 +1568,7 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                 // Install/check the fault handler outside the registry lock.
                 let inplace_supported=std::is_x86_feature_detected!("avx2") && crate::safecopy::on();
                 let ticket=REGISTRY.get().and_then(|registry|{
-                    registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.dedup_native_ticket(span,inplace_supported)
+                    registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.dedup_native_ticket_for_event(span,inplace_supported)
                 });
                 #[cfg(all(test,feature="diagnostics"))]
                 dedup_profile::end(0,timer);
@@ -1704,7 +1704,15 @@ pub(crate) fn take_graphics(proof:&crate::semantic_heap::HeapProof) -> Result<Op
     if result.is_err(){
         GRAPHICS_EPOCH.store(registry.graphics.published_epoch(),Ordering::Release);
     }
-    result
+    drop(registry);
+    let Some(mut captured)=result? else{return Ok(None);};
+    let recycled=captured.resolve_deferred().ok_or(())?;
+    if !recycled.is_empty(){
+        let mut registry=REGISTRY.get().ok_or(())?.lock().unwrap_or_else(|e|e.into_inner());
+        registry.graphics.recycle_deferred(proof,recycled);
+    }
+    if captured.writes.is_empty(){return Ok(None);}
+    Ok(Some(captured))
 }
 
 #[cfg(windows)]
