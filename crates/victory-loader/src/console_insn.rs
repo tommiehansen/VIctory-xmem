@@ -159,6 +159,45 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 // Title code stays mapped for the lifetime of the loader.
 static PATCHING: std::sync::Mutex<Vec<(usize, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 
+// An odd epoch covers every code write and publication of its replacement.
+static PATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Read code without serializing ordinary exceptions with the patch mutex.
+/// The x86-64 loads in asm may see a torn instruction, but it is never
+/// decoded unless the two ordered epoch reads agree. No Rust shared
+/// reference to the concurrently patched executable bytes is formed.
+/// Short reads and overlapping writers use the original locked snapshot.
+///
+/// SAFETY: n <= 16 readable bytes at rip, with the loader's mapped-code lifetime.
+#[inline]
+unsafe fn code_snapshot(rip: usize, n: usize) -> [u8; 16] {
+    use std::sync::atomic::Ordering::Acquire;
+    if n == 16 {
+        let before = PATCH_EPOCH.load(Acquire);
+        if before & 1 == 0 {
+            let bits: std::arch::x86_64::__m128i;
+            // SAFETY: an unaligned 16-byte read is within the checked range.
+            // The asm is a memory clobber and x86 preserves load/load order.
+            unsafe {
+                std::arch::asm!(
+                    "movdqu {bits}, xmmword ptr [{rip}]",
+                    bits = lateout(xmm_reg) bits,
+                    rip = in(reg) rip,
+                    options(nostack, preserves_flags),
+                );
+            }
+            if PATCH_EPOCH.load(Acquire) == before {
+                return unsafe { std::mem::transmute(bits) };
+            }
+        }
+    }
+    let _sites = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut snapshot = [0; 16];
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, snapshot.as_mut_ptr(), n) };
+    snapshot
+}
+
+
 fn replaced(sites: &[(usize, Vec<u8>)], at: usize, code: &[u8]) -> bool {
     sites.iter().any(|(site, bytes)| *site == at && code.starts_with(bytes))
 }
@@ -187,6 +226,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return false;
         }
+        PATCH_EPOCH.fetch_add(1, SeqCst);
         // What is there (zeros are replaced by zeros).
         let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
         let done = loop {
@@ -211,6 +251,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         };
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        PATCH_EPOCH.fetch_add(1, SeqCst);
         done
     }
 }
@@ -401,20 +442,21 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             n
         }
     };
-    // Take a stable snapshot while no handler can replace the instruction.
-    let mut snapshot = [0u8; 16];
-    {
-        let sites = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the title's code stays mapped and n bytes at rip are readable.
-        unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, snapshot.as_mut_ptr(), n) };
-        if replaced(&sites, rip, &snapshot[..n]) {
-            // The CPU faulted before another handler published the replacement.
-            // Resume at the original RIP so the replacement executes normally.
-            return CONTINUE_EXECUTION;
-        }
-    }
+    // SAFETY: the title's code stays mapped and n bytes at rip are readable.
+    let snapshot = unsafe { code_snapshot(rip, n) };
     let code = &snapshot[..n];
     let Some((what, len)) = decode::decode(code) else {
+        // Every published replacement decodes as a non-console instruction.
+        // Consult the registry only for its possible opcode prefixes.
+        if matches!(code.first(), Some(0xeb | 0xe9))
+            || code.starts_with(&[0x0f, 0x1f, 0x00])
+            || code.starts_with(&[0xf3, 0x90, 0x90])
+        {
+            let sites = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+            if replaced(&sites, rip, code) {
+                return CONTINUE_EXECUTION;
+            }
+        }
         return 0;
     };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> =
