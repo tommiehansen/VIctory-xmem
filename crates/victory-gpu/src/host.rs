@@ -4728,7 +4728,14 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if dirty.is_empty() { None } else { send::take(self, &dirty) };
+        // Use the canonical dirty shadow itself. No native title resource
+        // is exposed and no authoritative dirty bytes are discarded.
+        let title_upload = if native.is_none() {
+            send::native_event::snapshot_shadow(self, &dirty)
+        } else { None };
+        let title_native = title_upload.is_some();
+        let native = native.or(title_upload);
+        let own = if dirty.is_empty() || title_native { None } else { send::take(self, &dirty) };
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -4755,12 +4762,13 @@ impl Host {
                     send::STATS[1].fetch_add(ranges, Ordering::Relaxed);
                     crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                     crate::shadow::CARD_STATS[1].fetch_add(ranges, Ordering::Relaxed);
+                    if title_native { crate::semantic_title::native_sent(); }
                 }
                 for (shadow, ranges) in &dirty {
                     let Some(staging) = shadow.card_side() else {
                         continue;
                     };
-                    if own.is_none() {
+                    if own.is_none() && !title_native {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(
                                 &shadow.buffer,
@@ -4772,8 +4780,10 @@ impl Host {
                         }
                     }
                     let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
-                    crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
-                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                    if !title_native {
+                        crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                    }
                     #[cfg(feature = "diagnostics")]
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                 }
@@ -4797,12 +4807,20 @@ impl Host {
     }
 
     /// The plan's submission has run: its list is free for the next plan.
-    fn card_done(&self, plan: CardPlan) {
+    fn card_done(&self, plan: CardPlan, fence: u64) {
+        if plan.native.is_some() {
+            // Both the title's async flight and synchronous test path
+            // retain the immutable source until this exact consumer fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed == u64::MAX || completed < fence {
+                fail(format_args!("native upload retired before consumer completion"));
+            }
+        }
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
         if let Some(native) = plan.native {
-            // Native batches are admitted only by the checked synchronous path.
+            // The exact consumer fence has been observed above.
             unsafe { native.finish(); }
         }
         CARD_LISTS
@@ -4860,7 +4878,7 @@ impl Host {
                         read_backs(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
-                        self.card_done(card);
+                        self.card_done(card, flight.fence);
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
@@ -5565,7 +5583,7 @@ impl Host {
         submitting(3, runs.len());
         stage.next("submit: telling the title");
         if let Some(card) = card {
-            self.card_done(card);
+            self.card_done(card, *submitted);
         }
         // Nothing of this submission goes back to the title: no value
         // written when it is done. The wait for such a one is only for
