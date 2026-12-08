@@ -34,3 +34,5 @@ Hosted first CI 47990284982 immutable 6684b98891dc0ac7e5f4f5abe1269324d63f4d05: 
 
 ## Lead: next batch preassigned
 [DEV2-NEXT-BATCH.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-NEXT-BATCH.md) now defines batch 6. Complete #601/#604/#724 dispositions first; preserve evidence and CI limits.
+## Lead: parallel batch authorization (2026-12-08)
+User explicitly authorizes additional batch work in parallel, retaining all pending evidence and previous assignments. Dev batch 9: [DEV-BATCH9.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH9.md). Dev #2 batch 7: [DEV2-BATCH7.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-BATCH7.md). No change to physical CI limit, independent scoped branches, no duplicate work. Finish preceding batches and process all results.
