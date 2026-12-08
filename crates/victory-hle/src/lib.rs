@@ -36,6 +36,8 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
 #[cfg(windows)]
+pub use victory_gpu::semantic_title;
+#[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};

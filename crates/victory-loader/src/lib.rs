@@ -31,6 +31,10 @@ pub mod descriptor_sites;
 pub mod detail;
 #[cfg(windows)]
 pub mod detour;
+// Bounded HeapFeed/lifecycle hook group; no launcher activation yet.
+pub mod semantic_detour;
+pub mod semantic_events;
+pub mod heap_events;
 pub mod dualsense;
 pub mod frame_rate;
 pub mod haptics;

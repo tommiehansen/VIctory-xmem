@@ -49,6 +49,8 @@ mod framegen;
 mod gpuvm;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub mod semantic_title;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`): host DXR 1.1 structures for the
 /// title's, from its `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` tap).
 #[cfg(windows)]

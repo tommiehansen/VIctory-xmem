@@ -218,6 +218,9 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
             .push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() && size != 0 {
+        victory_gpu::semantic_title::reserved(at as usize, size, flags);
+    }
     at
 }
 
