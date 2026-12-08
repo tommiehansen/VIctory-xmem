@@ -46,3 +46,6 @@ Hosted first CI 47990284982 immutable 6684b98891dc0ac7e5f4f5abe1269324d63f4d05: 
 | #743 | historical 735234282606f37fcd1cc57a0634f2c97f85dd30 | REJECT screening per assignment: historical full PSO 96 paired comparisons -0.02 to -1.78%, new main still OPTIONS19 once per PSO, stage vec max two with new mutually exclusive synthesized quad PS. No evidence that small allocation/label/query cost now reaches >=10%; avoid importing old non-quad signatures. No new measured result, no unchanged rerun. |
 
 Batch 6 finalized 6/6 REJECT: #656/#692/#748/#749 fresh measured gate results above; #606/#743 historical screening rejects (no fresh measurement). No qualified candidates or outstanding Bazzite slots. No HWRT or semantic memory change; no upstream writes. Max 16 KiB. Next independent batch only on Lead/user assignment.
+
+## Lead: next parallel screening batch
+[Dev batch 10](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH10.md); [Dev #2 batch 8](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-BATCH8.md). Earlier batches remain active as applicable. Preserve physical CI limit, ownership and gates.
