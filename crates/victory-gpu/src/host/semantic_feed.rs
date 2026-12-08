@@ -340,8 +340,10 @@ fn dr15_graphics_replica_warp_exact() {
     landing.close();
     assert!(landing.deferred().copies.is_empty());
     super::DR15_IDLE_EFFECTS_SKIPPED.set(0);
+    super::DR15_IDLE_BVH_SKIPPED.set(0);
     host.execute(&[&landing]);
     assert_eq!(super::DR15_IDLE_EFFECTS_SKIPPED.replace(0),0,"nonempty completion work must retain the ordered scan");
+    assert_eq!(super::DR15_IDLE_BVH_SKIPPED.replace(0),0,"nonempty completion work must retain the write scan");
     assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed),1);
     assert_eq!(result.as_slice(),&expected[..16]);
     assert_eq!(written,0x1234);
@@ -993,6 +995,7 @@ fn dr15_submission_replay_exact() {
         // CardPlan/event preparation, queue execution and consumer fence.
         let clock_watch_before=super::DR15_CLOCK_WATCH_STARTS.load(Ordering::Relaxed);
         super::DR15_IDLE_EFFECTS_SKIPPED.set(0);
+        super::DR15_IDLE_BVH_SKIPPED.set(0);
         host.execute(&[&list]);
         let clock_watch_after=super::DR15_CLOCK_WATCH_STARTS.load(Ordering::Relaxed);
         if semantic {
@@ -1002,6 +1005,7 @@ fn dr15_submission_replay_exact() {
             assert_eq!(clock_watch_after,1,"legacy path must retain its clock waiter");
         }
         let wall_ns=begin.elapsed().as_nanos() as u64;
+        assert_eq!(super::DR15_IDLE_BVH_SKIPPED.replace(0),usize::from(semantic && idle_proof),"write scan must follow the same closed idle proof");
         assert_eq!(super::DR15_IDLE_EFFECTS_SKIPPED.replace(0),usize::from(semantic && idle_proof),
             "exact idle proof must activate only on native recordings without publication effects");
         if timed {
