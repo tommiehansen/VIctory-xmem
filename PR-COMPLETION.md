@@ -101,3 +101,6 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 
 **Latest live PR audit:** main `677d43a1`; all 185 open upstream PRs paginated, 29 owned individually checked: 26 Ready, 3 Draft (#898/#899/#900), zero conflicts. Final timestamp hardwired driver CI48167812105 raw console summaries independently reviewed: 8x512 valid D3D12 intervals, zero invalid; affected HWRT workload replay still required. HWRT Memory native CI48168432993 exact 96 uploads/393216 bytes/zero idle charge; cad7816 run, not new Geometry/Build performance clearance. Dev #812 current-main paired CI48170195837: eight workloads, 96/96 paired wins, +50.14..+135.32% throughput, AA medians 3.37..9.45%; physical CI48170619773 in progress; existing #812 clean, no duplicate PR. #898 physical/strict controlled selector pending; SGM current-base candidate b50935d5 awaiting WARP/export/native; #787 no new reporter response. No additional qualified publication or upstream mutation.
+
+
+**#812 current-main qualification PASS:** [Dev handoff](DEV-812-MAIN677-HANDOFF.md), exact c44f6842 on 677d43a; CPU48170195837 96/96 paired wins +50.14..+135.32% throughput, exact hashes; full Mesa compile and physical native correctness48170619773 PASS. Existing #812 clean; PR #1 update existing PR as appropriate, no duplicate or FPS claim.
