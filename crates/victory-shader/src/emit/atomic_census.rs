@@ -160,8 +160,8 @@ pub(super) fn note(parts: &Parts, pages: bool, ray_probe: bool, fault: bool) {
 
 #[test]
 fn decoded_atomic_screen_controls() {
-    use crate::{ir,resource};
-    use crate::native::{RootParam, RootType};
+    use crate::{ir,resource,structure,io};
+    use crate::native::{RootParam, RootType, NativeProgram, UsedResource, ResourceType, StageIo, ComputeIo};
     let layout=[RootParam { root:RootType::Table, table_offset_dwords:0,sgprs:1,base_register:0,user_data:0,slot:0 }];
     let run=|atomic:u32,extra:&[u32]| {
         // table descriptor s[8:11]; v1=7; buffer_atomic_add v1, s[8:11], offset 0.
@@ -169,8 +169,19 @@ fn decoded_atomic_screen_controls() {
         words.extend_from_slice(extra);
         words.push(0xBF81_0000);
         let code:Vec<_>=words.iter().flat_map(|w|w.to_le_bytes()).collect();
-        let p=ir::build(&code,true,4).expect("decoded atomic control");
-        let res=resource::track(&p,&layout,HwStage::Cs,None).expect("tracked resource");
+        let native=NativeProgram {
+            stage:HwStage::Cs, wave64:true, vgprs:4, layout:layout.to_vec(),
+            used:vec![UsedResource { kind:ResourceType::Uav,root:RootType::Table,
+                table_offset_dwords:0,lower_bound:0,stride:0,dwords:4,user_data:0,slot:0 }],
+            io:StageIo::Cs(ComputeIo { rsrc2:2,threads:[64,1,1] }),code,
+        };
+        let p=ir::build(&native.code,true,4).expect("decoded atomic control");
+        let st=structure::structure(&p).expect("structured atomic control");
+        let res=resource::track(&p,&layout,HwStage::Cs,Some(&st)).expect("tracked resource");
+        let io=io::raise(&p,&native).expect("compute I/O");
+        super::lower(&Parts { native:&native,p:&p,st:&st,io:&io,res:&res,
+            inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0 })
+            .expect("actual atomic lowering");
         analyze(&p,&res,true,false)
     };
     let plain=run(0xE0C8_0000,&[]);
