@@ -1,0 +1,30 @@
+name: Batch 4 placed snapshot upstream baseline diagnostic
+on:
+  push:
+    branches: ['dev/batch4-719-baseline-audit-20261208']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        compute: ['0','1']
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_D3D12_DEBUG: '1'
+      VICTORY_PLACE_COMPUTE_COPY: ${{ matrix.compute }}
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib batch4_719_upstream_baseline_submission -- --nocapture --test-threads=1 2>&1 | tee baseline.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: baseline-${{ matrix.compute }}
+          path: baseline.log
