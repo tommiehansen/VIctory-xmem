@@ -2903,6 +2903,8 @@ struct Deferred {
     // Lazily allocated only for direct native piece bindings.
     piece_leases:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::native::Binding>>>,
     piece_directory_reader:Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,
+    // Map landing reads GPU-owned gaps only; live CPU aliases are preserved.
+    map_landing_readback:bool,
     piece_writers:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::PieceWriter>>>,
     native_cpu_copies:Vec<(ID3D12Resource,crate::texback::RawWrite)>,
     native_values:Vec<NativeValueWrite>,
@@ -5233,6 +5235,7 @@ impl Host {
             let mut directory=false;
             for list in runs{
                 let d=list.deferred();
+                if d.map_landing_readback{continue;}
                 directory|=d.piece_directory_reader.is_some();
                 if let Some(leases)=&d.piece_leases{ids.extend(leases.keys().copied());}
             }
@@ -7608,6 +7611,8 @@ impl HostList {
     }
 
     pub(crate) fn has_piece_directory_reader(&self)->bool{self.deferred().piece_directory_reader.is_some()}
+
+    pub(crate) fn mark_map_landing_readback(&self){self.deferred().map_landing_readback=true;}
 
     pub(crate) fn keep_piece_directory_reader(&self,reader:std::sync::Arc<crate::semantic_pieces::DirectoryReader>){
         let mut d=self.deferred();
