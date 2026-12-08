@@ -428,6 +428,7 @@ struct Allocation {
     linear_bytes: u64,
     budget: BudgetLease<'static>,
     idle_since: u64,
+    fresh: bool,
 }
 static IDLE: std::sync::Mutex<Vec<Allocation>> = std::sync::Mutex::new(Vec::new());
 static REUSED: AtomicU64 = AtomicU64::new(0);
@@ -442,7 +443,9 @@ fn take_allocation(source_bytes:u64, linear_bytes:u64) -> Option<Allocation> {
         if let Ok(mut pool)=IDLE.try_lock() {
             if let Some(i)=pool.iter().position(|a|a.source_bytes==source_bytes && a.linear_bytes==linear_bytes) {
                 REUSED.fetch_add(1,Ordering::Relaxed);
-                return Some(pool.swap_remove(i));
+                let mut a=pool.swap_remove(i);
+                a.fresh=false;
+                return Some(a);
             }
         }
     }
@@ -459,7 +462,7 @@ fn take_allocation(source_bytes:u64, linear_bytes:u64) -> Option<Allocation> {
     // Keep shader input GPU-near; host RAM caused a measured PCIe read regression.
     let (source,ptr)=host.upload_buffer(source_bytes)?;
     let linear=host.uav_buffer(linear_bytes)?;
-    Some(Allocation{source,mapped:ptr as usize,linear,source_bytes,linear_bytes,budget,idle_since:0})
+    Some(Allocation{source,mapped:ptr as usize,linear,source_bytes,linear_bytes,budget,idle_since:0,fresh:true})
 }
 
 pub(crate) struct Prepared {
@@ -571,6 +574,51 @@ unsafe fn copy_tiled_snapshot(dst:*mut u8, src:&[u8]) {
     unsafe {std::ptr::copy_nonoverlapping(src.as_ptr(),dst,src.len());}
 }
 
+// Only a new large mapping pays the measured first-write cost. Keep one
+// helper globally; a busy producer, small upload or reused pair stays serial.
+static COLD_COPY_BUSY: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+struct ColdCopyPermit;
+impl Drop for ColdCopyPermit {
+    fn drop(&mut self) {COLD_COPY_BUSY.store(false,Ordering::Release);}
+}
+
+// SAFETY: dst covers src.len() exclusive writable bytes, not yet published.
+unsafe fn copy_fresh_snapshot(dst:*mut u8, src:&[u8], fresh:bool) -> bool {
+    #[cfg(target_arch="x86_64")]
+    if fresh && src.len()>=8<<20 && (dst as usize)&4095==0
+        && std::is_x86_feature_detected!("avx2")
+    {
+        static CORES:OnceLock<bool>=OnceLock::new();
+        if *CORES.get_or_init(||std::thread::available_parallelism().is_ok_and(|n|n.get()>=4))
+            && COLD_COPY_BUSY.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_ok()
+        {
+            let _permit=ColdCopyPermit;
+            // Split on a page boundary so first-touch faults and WC stores
+            // belong to disjoint pages. Join and drain both writers before
+            // the allocation can be named by a recorded GPU command.
+            let half=(src.len()/2)&!4095;
+            let (left,right)=src.split_at(half);
+            let address=dst as usize;
+            let copied=std::thread::scope(|scope| {
+                let worker=std::thread::Builder::new().spawn_scoped(scope,move || {
+                    unsafe {copy_tiled_snapshot(address as *mut u8,left);}
+                });
+                match worker {
+                    Ok(worker)=>{
+                        unsafe {copy_tiled_snapshot((address+half) as *mut u8,right);}
+                        worker.join().expect("cold snapshot copy worker");
+                        true
+                    }
+                    Err(_)=>false,
+                }
+            });
+            if copied {return true;}
+        }
+    }
+    unsafe {copy_tiled_snapshot(dst,src);}
+    false
+}
+
 #[cfg(target_arch="x86_64")]
 #[target_feature(enable="avx2")]
 unsafe fn copy_tiled_stream(dst:*mut u8, src:&[u8]) {
@@ -618,7 +666,12 @@ impl Prepared {
         let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
         let allocation=take_allocation(layout.size,bytes)?;
         // SAFETY: exclusively owned allocation, all previous GPU users retired.
-        unsafe {copy_tiled_snapshot(allocation.mapped as *mut u8,&tiled[..layout.size as usize]);}
+        let parallel=unsafe {copy_fresh_snapshot(allocation.mapped as *mut u8,&tiled[..layout.size as usize],allocation.fresh)};
+        #[cfg(test)]
+        if parallel && std::env::var_os("DEV2_PHASE_DIAGNOSTIC").is_some() {
+            println!("DEV2_PARALLEL_COLD_COPY bytes={}",layout.size);
+        }
+        let _=parallel;
         Some(Self { allocation:Some(allocation), constants, pipeline })
     }
 
@@ -1804,4 +1857,34 @@ fn gpu_detile_snapshot_stream_exact() {
         }
     }
     println!("GPU_DETILE_STREAM_COPY_EXACT cases=16");
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_detile_parallel_cold_copy_exact() {
+    let mut cases=0;
+    let mut activated=0;
+    for len in [(8usize<<20)-1,8<<20,(8<<20)+17,(25<<20)+63] {
+        let src:Vec<u8>=(0..len+3).map(|i|(i.wrapping_mul(131)^(i>>7))as u8).collect();
+        let mut dst=vec![0xA5u8;len+12288];
+        let aligned=(4096-((dst.as_ptr() as usize)&4095))&4095;
+        for (off,fresh) in [(aligned+4096,true),(aligned+4097,true),(aligned+4096,false)] {
+            dst.fill(0xA5);
+            let active=unsafe {copy_fresh_snapshot(dst.as_mut_ptr().add(off),&src[3..],fresh)};
+            if active {
+                assert!(fresh && len>=8<<20 && off==aligned+4096);
+                activated+=1;
+            }
+            assert_eq!(&dst[off..off+len],&src[3..]);
+            assert!(dst[..off].iter().all(|&b|b==0xA5));
+            assert!(dst[off+len..].iter().all(|&b|b==0xA5));
+            cases+=1;
+        }
+    }
+    #[cfg(target_arch="x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::thread::available_parallelism().is_ok_and(|n|n.get()>=4) {
+        assert_eq!(activated,3);
+    }
+    assert!(!COLD_COPY_BUSY.load(Ordering::Acquire));
+    println!("GPU_DETILE_PARALLEL_COPY_EXACT cases={cases} activated={activated}");
 }
