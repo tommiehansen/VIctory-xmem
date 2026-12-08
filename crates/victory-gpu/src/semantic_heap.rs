@@ -644,6 +644,17 @@ impl DedupTicket {
             }else{
                 crate::safecopy::compare_event_inplace(&mut bytes,self.span.start())?
             };
+            // Density must describe actually changed pages, not the
+            // coalesced upload runs (which may bridge clean 64 KiB gaps).
+            // A completely changed capture needs no second expensive
+            // kernel query; mixed partial updates keep the two-cut policy.
+            if self.watch_cut.is_some(){
+                let changed=masks.iter().map(|mask|mask.count_ones() as usize).sum::<usize>();
+                let pages=bytes.len()/4096;
+                self.watch_dense_streak=if changed==pages{2}
+                    else if changed>=pages.div_ceil(2){self.watch_dense_streak.saturating_add(1).min(2)}
+                    else{0};
+            }else{self.watch_dense_streak=0;}
             let runs=dedup_mask_runs(&masks,bytes.len());
             return Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false});
         }
@@ -1315,8 +1326,8 @@ impl Graphics {
         let base=proof.span.start();
         let total:usize=runs.iter().map(|&(a,b)|b-a).sum();
         #[cfg(windows)]
-        let watch_dense_streak=if ticket.watch_cut.is_some() && ticket.last.is_some() && total>=ticket.span.len().div_ceil(2){
-            ticket.watch_dense_streak.saturating_add(1).min(2)
+        let watch_dense_streak=if ticket.watch_cut.is_some() && ticket.detached{
+            ticket.watch_dense_streak
         }else{0};
         debug_assert!(!compact || (sparse && total==bytes.len()));
         // Only a fully materialized, dense, single-run capture is shared.
@@ -2090,6 +2101,46 @@ mod tests {
         assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,0);
         assert!(g.publish_dedup(again));
         println!("DR15_WATCHED_DEDUP_EXACT bytes={n} compared=12288 uploaded=8192 clean_compared=0 journal_reset=1");
+        g.take(&proof).unwrap();
+        // Sparse writes spread over the entire allocation produce a dense
+        // coalesced upload, but must not disable actual write-watch capture.
+        let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
+        for value in [0x81u8,0x82]{
+            let prior=live.to_vec();
+            for at in (0..n).step_by(64<<10){live[at+17]=value;}
+            let capture=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("spread capture")).unwrap();
+            assert_eq!(capture.runs,dedup_changed_runs(&prior,live));
+            assert!(capture.runs.iter().map(|&(a,b)|b-a).sum::<usize>()>=n/2);
+            assert_eq!(capture.bytes.as_slice(),live);
+            assert!(g.publish_dedup(capture));
+            assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,0);
+            g.take(&proof).unwrap();
+        }
+        assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-asks,2);
+        // Full density selects the exact untracked scan immediately.
+        // A later sparse event resets the streak and re-arms write-watch.
+        live.fill(0x91);
+        let full=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("full capture")).unwrap();
+        assert_eq!(full.runs,[(0,n)]);
+        assert_eq!(full.bytes.as_slice(),live);
+        assert!(g.publish_dedup(full));
+        assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,2);
+        g.take(&proof).unwrap();
+        let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
+        live[17]=0x92;
+        let sparse=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("sparse recovery")).unwrap();
+        assert_eq!(sparse.runs,[(0,4096)]);
+        assert_eq!(sparse.bytes.as_slice(),live);
+        assert!(g.publish_dedup(sparse));
+        assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,0);
+        g.take(&proof).unwrap();
+        assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed),asks);
+        let clean=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("rearmed capture")).unwrap();
+        assert!(clean.runs.is_empty());
+        assert_eq!(clean.bytes.as_slice(),live);
+        assert!(g.publish_dedup(clean));
+        assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-asks,1);
+        println!("DR15_WATCH_DENSITY_EXACT spread=1 dense=1 rearmed=1");
         let cut=g.last_sent.back().unwrap().watch_cut.unwrap();
         {
             let _changing=crate::watch::title_memory_remapping();
@@ -2177,7 +2228,7 @@ mod tests {
                     assert!(compared<(24*N/16) as u64);assert_eq!(asks,24);
                 }else if scenario=="dense"{
                     assert_eq!(compared,(24*N) as u64);
-                    assert_eq!(asks,2,"only the first two warm full updates may query the kernel");
+                    assert_eq!(asks,1,"only the first warm full update may query the kernel");
                 }else{
                     assert_eq!(compared,(12*(N/2+4096)) as u64);
                     assert_eq!(asks,24,"partial alternating changes must retain exact dirty-page selection");
