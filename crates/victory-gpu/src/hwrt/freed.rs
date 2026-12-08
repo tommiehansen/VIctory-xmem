@@ -472,39 +472,14 @@ impl<K: AddressKey, V> Partitions<K, V> {
         )
     }
 
-    // Keep partition traversal out of large caller bodies; one call per scan.
-    #[inline(never)]
+    // let the hash table iterator consume its control-byte groups directly
+    #[inline]
     fn visit_partitioned<'a>(&'a self, mut entry: impl FnMut(&'a K, &'a V)) {
-        // Keep direct and overflow traversal separate. No iterator
-        // dispatch for each shard and no scan of empty retained capacity.
         for map in &self.direct {
-            if !map.is_empty() {
-                let mut it = map.iter();
-                while let Some((key, value)) = it.next() {
-                    entry(key, value);
-                    let Some((key, value)) = it.next() else { break; };
-                    entry(key, value);
-                    let Some((key, value)) = it.next() else { break; };
-                    entry(key, value);
-                    let Some((key, value)) = it.next() else { break; };
-                    entry(key, value);
-                    let Some((key, value)) = it.next() else { break; };
-                    entry(key, value);
-                    let Some((key, value)) = it.next() else { break; };
-                    entry(key, value);
-                    let Some((key, value)) = it.next() else { break; };
-                    entry(key, value);
-                    let Some((key, value)) = it.next() else { break; };
-                    entry(key, value);
-                }
-            }
+            map.iter().for_each(|(key, value)| entry(key, value));
         }
         for shard in self.overflow.iter() {
-            if !shard.map.is_empty() {
-                for (key, value) in &shard.map {
-                    entry(key, value);
-                }
-            }
+            shard.map.iter().for_each(|(key, value)| entry(key, value));
         }
     }
 
@@ -754,18 +729,14 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         self.iter().map(|(_, value)| value)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn visit<'a>(&'a self, mut entry: impl FnMut(&'a K, &'a V)) {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => {
-                for (key, value) in map {
-                    entry(key, value);
-                }
+                map.iter().for_each(|(key, value)| entry(key, value));
             }
             Layout::Dispersed(map) => {
-                for (key, value) in map {
-                    entry(key, value);
-                }
+                map.iter().for_each(|(key, value)| entry(key, value));
             }
             Layout::Partitioned(parts) => parts.visit_partitioned(entry),
         }
