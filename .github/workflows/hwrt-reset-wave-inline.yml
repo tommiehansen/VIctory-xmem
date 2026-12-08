@@ -1,0 +1,60 @@
+name: HWRT portable monotonic planner
+on:
+  push:
+    branches:
+      - hwrt/reset-wave-singleton-inline-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        replicate: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a87b55458fb8a9ca174dbff3ee92f0bbf66c4603
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object crates/victory-gpu/src/hwrt.rs)" = 735fc6c1c2ad844c8a48d39ec09063717a6f716c
+          python - <<'PY'
+          from pathlib import Path
+          s=Path("crates/victory-gpu/src/hwrt.rs").read_text()
+          a=s.index("fn wave_size_runs<T>")
+          b=s.index("// saved postbuild queries",a)
+          c=s.index("    #[test]\n    fn wave_monotonic_order_matches_original()")
+          d=s.index("    #[test]\n    fn wave_size_runs_do_not_overwrite_gaps_or_cross_pages()",c)
+          Path("wave_test.rs").write_text(s[a:b]+"\n"+s[c:d])
+          PY
+          rustc --edition=2024 --test -O wave_test.rs -o wave_test.exe
+          ./wave_test.exe --test-threads=1
+          ./wave_test.exe wave_monotonic_plan_bench --ignored --nocapture --test-threads=1 | tee wave.log
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          d=defaultdict(lambda:defaultdict(lambda:[[],[]]))
+          for line in open("wave.log"):
+              m=re.search(r"wave_monotonic,([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  shape,b,a,ns=m.groups()
+                  d[shape][int(b)][int(a=="true")].append(int(ns))
+          assert set(d)=={f"{n}_{m}" for n in (1,8,64,256) for m in range(4)}
+          fails=0
+          for shape,rows in sorted(d.items()):
+              assert set(rows)==set(range(16))
+              assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values())
+              delta=statistics.median(100*(statistics.median(b)/statistics.median(a)-1) for a,b in rows.values())
+              print("WAVE_GATE",shape,delta)
+              fails+=delta>0
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wave-${{ matrix.replicate }}
+          path: wave.log
