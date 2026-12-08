@@ -20982,6 +20982,82 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore="explicit WARP qualification"]
+    fn dr15_native_scope_translated_stores_warp_exact(){
+        use crate::emit::{HostShader,host::{Dispatch,Host,Root,View},native_write_scope,
+            SLOT_MEMORY,SLOT_FAULTS,USER_MEMORY_BASE,MEMORY_FAULTS};
+        assert!(native_write_scope::enabled(),"run with VICTORY_SEMANTIC_NATIVE=1");
+        let _one=crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let base=0x1_0000_0000u64;
+        let base_param=RootParam{sgprs:2,..root(RootType::Constants,0,0)};
+        let words=[
+            0x7E00_0280, // v0 = address offset
+            0x7E02_0287, // v1 = 7
+            0x7E04_0289, // v2 = 9
+            0xDC70_8000,0x0000_0100, // allowed dword at +0
+            0xDCC8_8008,0x0000_0100, // allowed atomic add at +8
+            0xDC74_800C,0x0000_0100, // denied dwordx2 crosses interval
+            0xDC70_8100,0x0000_0100, // denied neighboring piece at +256
+            0xDCC8_8104,0x0000_0100, // denied neighboring atomic
+            S_ENDPGM,
+        ];
+        let lowered=lower_with(&words,vec![base_param],vec![]).expect("translate actual global writes");
+        assert!(lowered.root_srvs.contains(&native_write_scope::SLOT));
+        assert!(lowered.root_srvs.contains(&SLOT_MEMORY));
+        assert!(lowered.root_uavs.contains(&SLOT_FAULTS));
+        assert!(lowered.root_cbvs.is_empty());
+        let shader=HostShader{
+            stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+            samplers:lowered.samplers,static_samplers:Vec::new(),
+            root_cbvs:lowered.root_cbvs,root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+            root_indexed_views:Vec::new(),half_views:lowered.half_views,
+        };
+        let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data{
+            constants[u.index as usize]=match u.root{
+                RootType::Constants if u.slot==0 && u.dword<2=>{
+                    if u.dword==0{base as u32}else{(base>>32) as u32}
+                }
+                RootType::Other(USER_MEMORY_BASE)=>0,
+                _=>panic!("unexpected user data {u:?}"),
+            };
+        }
+        let page=(base/65536) as usize;
+        let mut directory=vec![0u32;(page+1)*2];
+        directory[page*2]=1; // slot 1, writable; slot 0 stands in for null
+        let scope=native_write_scope::encode(Some((base,base+65536)),&[(base,16)]).unwrap();
+        let host=Host::new(true).expect("WARP");
+        let (root,pso)=host.compute_pipeline(&shader).expect("actual store pipeline");
+        // Host's root signature sorts all root views by slot and kind.
+        let mut roots=vec![(0,Root::Constants(constants))];
+        let mut slots:Vec<_>=shader.root_srvs.iter().map(|&s|(s,true))
+            .chain(shader.root_uavs.iter().map(|&s|(s,false))).collect();
+        slots.sort_unstable();
+        for (i,(slot,srv)) in slots.into_iter().enumerate(){
+            let arg=match (slot,srv){
+                (native_write_scope::SLOT,true)=>Root::View{srv:true,data:scope.clone()},
+                (SLOT_MEMORY,true)=>Root::View{srv:true,data:directory.clone()},
+                (SLOT_FAULTS,false)=>Root::RawUav(2),
+                _=>panic!("unexpected root {slot}"),
+            };
+            roots.push((i as u32+1,arg));
+        }
+        let out=host.dispatch(&root,&pso,&Dispatch{
+            roots,views:&[View::RawUav(16384),View::RawUav(16384),View::RawUav(MEMORY_FAULTS)],
+            samplers:&[],groups:[1,1,1],
+        }).expect("actual store dispatch");
+        let mut expected=vec![0u32;16384];
+        expected[0]=7;
+        expected[2]=7;
+        assert_eq!(out[1],expected,"only exact declared bytes may change");
+        assert!(out[2].iter().all(|&x|x==0),"no directory faults expected");
+        assert_eq!((out[0][3],out[0][4],out[0][64],out[0][65]),(7,9,7,7),
+            "denied writes must select the null-slot stand-in");
+        println!("DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1");
+    }
+
     #[test]
     fn global_scalar_base_accepts_signed_immediates_but_refuses_lds() {
         let base = RootParam {

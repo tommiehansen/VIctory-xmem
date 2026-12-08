@@ -21,8 +21,18 @@ jobs:
           cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_shader_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path scope.log -Pattern 'DR15_NATIVE_SCOPE_SHADER_EXACT cases=148 carry=1 neighbors=1 width=1' -Quiet)) { exit 1 }
+      - name: Actual translated global stores and atomics
+        env:
+          VICTORY_SEMANTIC_NATIVE: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_translated_stores_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope-store.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1' -Quiet)) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-scope
-          path: scope.log
+          path: |
+            scope.log
+            scope-store.log
