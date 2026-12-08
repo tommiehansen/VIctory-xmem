@@ -21000,13 +21000,19 @@ mod tests {
     #[test]
     #[ignore="explicit WARP qualification"]
     fn dr15_native_scope_translated_stores_warp_exact(){
+        dr15_native_scope_store_case(false);
+        dr15_native_scope_store_case(true);
+    }
+
+    #[cfg(windows)]
+    fn dr15_native_scope_store_case(spilled:bool){
         use crate::emit::{HostShader,host::{Dispatch,Host,Root,View},native_write_scope,
-            SLOT_MEMORY,SLOT_FAULTS,USER_MEMORY_BASE,MEMORY_FAULTS};
+            SLOT_MEMORY,SLOT_FAULTS,USER_MEMORY_BASE,USER_ROOT_ADDRESS,MEMORY_FAULTS};
         let enabled=native_write_scope::enabled();
         let _one=crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
         let base=0x1_0000_0000u64;
-        let base_param=RootParam{sgprs:2,..root(RootType::Constants,0,0)};
-        let words=[
+        let base_param=RootParam{sgprs:2,..if spilled{root(RootType::Descriptor,16,0)}else{root(RootType::Constants,0,0)}};
+        let global_words=[
             0x7E00_0280, // v0 = address offset
             0x7E02_0287, // v1 = 7
             0x7E04_0289, // v2 = 9
@@ -21017,22 +21023,48 @@ mod tests {
             0xDCC8_8104,0x0000_0100, // denied neighboring atomic
             S_ENDPGM,
         ];
+        // Construct a raw descriptor from a real spilled root UAV, then
+        // exercise both constant and per-lane byte offsets. The scope
+        // must protect the same exact neighboring placement as globals.
+        let spilled_words=[
+            0x8703_FF01,0x0000_00FF, // s_and_b32 s3,s1,0xff
+            0xBE82_0300, // s_mov_b32 s2,s0
+            0xF404_0001,0xFA00_0000, // s_load_dwordx2 s[0:1],s[2:3],0
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0x8801_FF01,0x0010_0000, // s_or_b32 s1,s1,0x100000
+            0xBE82_03C1, // s_mov_b32 s2,-1
+            0xBE83_03FF,0x1101_4FAC, // s_mov_b32 s3,raw descriptor flags
+            0x7E00_0284, // v0 = byte offset 4
+            0x7E02_0287, // v1 = 7
+            0x7E04_0289, // v2 = 9
+            0xE070_0000,0x8000_0100, // allowed dword at 0
+            0xE070_1000,0x8000_0100, // allowed dword at v0
+            0xE074_1008,0x8000_0100, // denied dwordx2 at v0+8
+            0xE070_10FC,0x8000_0100, // denied dword at v0+252
+            S_ENDPGM,
+        ];
         // This fixture uses no LDS or cross-lane instructions. The generic
         // lower_with helper declares 512 bytes of LDS, which unnecessarily
         // requests WaveSize(32) and refuses hosted WARP (four lanes).
         let native=NativeProgram{
-            stage:HwStage::Cs,wave64:false,vgprs:8,layout:vec![base_param],used:vec![],
+            stage:HwStage::Cs,wave64:false,vgprs:8,layout:vec![base_param],
+            used:if spilled{vec![UsedResource{
+                kind:ResourceType::Uav,root:RootType::Descriptor,table_offset_dwords:0,
+                lower_bound:0,stride:1,dwords:2,user_data:16,slot:0,
+            }]}else{vec![]},
             io:StageIo::Cs(ComputeIo{rsrc2:2<<1,threads:[1,1,1]}),
-            code:words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            code:if spilled{spilled_words.as_slice()}else{global_words.as_slice()}
+                .iter().flat_map(|w|w.to_le_bytes()).collect(),
         };
-        let p=ir::build(&native.code,false,native.vgprs).unwrap();
+        assert_eq!(crate::spill::is_spilled(&native),spilled);
+        let p=crate::spill::build(&native).unwrap();
         let st=structure::structure(&p).unwrap();
         let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
         let io=io::raise(&p,&native).unwrap();
         let lowered=lower(&Parts{
             native:&native,p:&p,st:&st,res:&res,io:&io,
             inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0,
-        }).expect("translate actual global writes");
+        }).unwrap_or_else(|e|panic!("translate actual writes spilled={spilled}: {e}"));
         assert_eq!(lowered.wave_size,None,"lane-independent fixture must not require a fixed wave");
         assert_eq!(lowered.root_srvs.contains(&native_write_scope::SLOT),enabled);
         assert!(lowered.root_srvs.contains(&SLOT_MEMORY));
@@ -21051,6 +21083,8 @@ mod tests {
                     if u.dword==0{base as u32}else{(base>>32) as u32}
                 }
                 RootType::Other(USER_MEMORY_BASE)=>0,
+                RootType::Other(x) if spilled && x==USER_ROOT_ADDRESS=>base as u32,
+                RootType::Other(x) if spilled && x==USER_ROOT_ADDRESS+1=>(base>>32) as u32,
                 _=>panic!("unexpected user data {u:?}"),
             };
         }
@@ -21089,21 +21123,30 @@ mod tests {
         }).expect("actual store dispatch");
         let mut expected=vec![0u32;16384];
         expected[0]=7;
-        expected[2]=7;
+        expected[if spilled{1}else{2}]=7;
         if !enabled{
-            expected[3]=7;expected[4]=9;expected[64]=7;expected[65]=7;
+            expected[3]=7;expected[4]=9;expected[64]=7;
+            if !spilled{expected[65]=7;}
         }
         assert_eq!(out[1],expected,"exact directory target readback");
         assert!(out[2][1..].iter().all(|&x|x==0),"no missing-page directory faults expected");
         assert_eq!(out[2][0],if enabled{page as u32+1}else{0},
             "first denied native write must remain observable");
         if enabled{
-            assert_eq!((out[0][3],out[0][4],out[0][64],out[0][65]),(7,9,7,7),
+            assert_eq!((out[0][3],out[0][4],out[0][64],out[0][65]),(7,9,7,if spilled{0}else{7}),
                 "denied writes must select the null-slot stand-in");
-            println!("DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1 denied_marker=1");
+            if spilled{
+                println!("DR15_NATIVE_SCOPE_SPILLED_EXACT stores=4 dynamic_offset=1 neighbors=1 crossing=1 denied_marker=1");
+            }else{
+                println!("DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1 denied_marker=1");
+            }
         }else{
             assert!(out[0].iter().all(|&x|x==0));
-            println!("DR15_NATIVE_SCOPE_LEGACY_EXACT stores=3 atomics=2");
+            if spilled{
+                println!("DR15_NATIVE_SCOPE_SPILLED_LEGACY_EXACT stores=4 dynamic_offset=1");
+            }else{
+                println!("DR15_NATIVE_SCOPE_LEGACY_EXACT stores=3 atomics=2");
+            }
         }
     }
 
