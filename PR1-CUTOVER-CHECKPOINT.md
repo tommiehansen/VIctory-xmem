@@ -1,9 +1,3 @@
-# PR #1 — clean restart (2026-12-08)
+# PR #1 — awaiting qualified Dev handoffs (2026-12-08)
 
-Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
-
-Status: no candidate selected
-Active queue: empty.
-Active candidate: none.
-Active benchmark evidence: none.
-Pending assignments: none.
+Read [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md) and PR-COMPLETION.md. No active publication candidate. Dev and Dev #2 own batch 1. Accept only fresh-base, individually qualified handoffs with NEW synthetic benchmarks. No historical PR reopening. Max 16 KiB.
