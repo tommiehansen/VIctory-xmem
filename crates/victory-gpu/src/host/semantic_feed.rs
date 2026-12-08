@@ -795,11 +795,11 @@ fn dr15_heap_dedup_warp_exact(){
             // instead of 15.5 after the old half-density bypass.
             let compared=if watched{(12*N) as u64}else{(16*N) as u64};
             assert_eq!(inplace+deferred,compared,"recurring dense events must compare exactly the selected exclusive pages");
-            if watched{assert_eq!(deferred,0);}else{println!("DR15_DEFERRED_DENSE_EXACT bytes={deferred} immediate={inplace}");}
+            if watched{println!("DR15_DEFERRED_WATCH_DENSE_EXACT bytes={deferred} immediate={inplace}");}else{println!("DR15_DEFERRED_DENSE_EXACT bytes={deferred} immediate={inplace}");}
             if watched{
                 let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-dense_asks_before;
                 assert_eq!(asks,48,"alternating full and half updates retain exact journal selection");
-                println!("DR15_WATCH_FULL_STREAK_HEAP_EXACT asks={asks} compared={inplace}");
+                println!("DR15_WATCH_FULL_STREAK_HEAP_EXACT asks={asks} compared={}",inplace+deferred);
             }
         }
         let parallel=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-parallel_before;
@@ -862,7 +862,7 @@ fn dr15_heap_dedup_warp_exact(){
         let supported=crate::semantic_heap::cached_snapshot_lease_warp_exact();
         if supported{
             assert!(mapped_dense>0,"supported cached backing must activate in the measured dense callback");
-            if !watched{assert!(deferred>0,"supported mapped untracked path must activate deferred comparison");}
+            assert!(deferred>0,"supported mapped dense path must activate deferred comparison");
         }
         else{assert_eq!(mapped_dense,0);}
         println!("DR15_CACHED_SNAPSHOT_ACTIVATION supported={} bytes={mapped_dense}",u8::from(supported));

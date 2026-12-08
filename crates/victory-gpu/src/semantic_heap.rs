@@ -406,7 +406,7 @@ enum Payload {
     #[cfg(windows)]
     Staged(crate::host::send::StagedCapture),
     #[cfg(windows)]
-    Deferred{prior:Arc<SnapshotBytes>,bytes:Arc<SnapshotBytes>},
+    Deferred{prior:Arc<SnapshotBytes>,bytes:Arc<SnapshotBytes>,dirty:Option<Vec<u16>>},
 }
 
 pub(crate) struct Capture {
@@ -457,7 +457,7 @@ impl Capture {
             #[cfg(windows)]
             Payload::Staged(s)=>s.retained_bytes(),
             #[cfg(windows)]
-            Payload::Deferred{prior,bytes}=>prior.capacity()+bytes.capacity(),
+            Payload::Deferred{prior,bytes,..}=>prior.capacity()+bytes.capacity(),
             _=>self.len(),
         }
     }
@@ -540,15 +540,16 @@ pub(crate) static DEFERRED_COMPARE_BYTES:std::sync::atomic::AtomicU64=std::sync:
 impl Captured{
     pub(crate) fn resolve_deferred(&mut self)->Option<Vec<SnapshotBytes>>{
         let work:Vec<_>=self.writes.iter().filter_map(|w|match &w.payload{
-            Payload::Deferred{prior,bytes}=>Some((prior.clone(),bytes.clone(),std::sync::OnceLock::new())),
+            Payload::Deferred{prior,bytes,dirty}=>Some((prior.clone(),bytes.clone(),dirty.clone(),std::sync::OnceLock::new())),
             _=>None,
         }).collect();
         if work.is_empty(){return Some(Vec::new());}
-        let total=work.iter().map(|(_,b,_)|b.len()).sum::<usize>();
+        let total=work.iter().map(|(_,b,dirty,_)|dirty.as_ref().map_or(b.len(),|m|m.iter().map(|v|v.count_ones() as usize).sum::<usize>()*4096)).sum::<usize>();
         let work=Arc::new(work);
-        let compare=|jobs:&Vec<(Arc<SnapshotBytes>,Arc<SnapshotBytes>,std::sync::OnceLock<Vec<(usize,usize)>>)>,i:usize|{
-            let (prior,bytes,runs)=&jobs[i];
-            assert!(runs.set(dedup_changed_runs(prior,bytes)).is_ok());
+        let compare=|jobs:&Vec<(Arc<SnapshotBytes>,Arc<SnapshotBytes>,Option<Vec<u16>>,std::sync::OnceLock<Vec<(usize,usize)>>)>,i:usize|{
+            let (prior,bytes,dirty,runs)=&jobs[i];
+            let changed=match dirty{Some(m)=>dedup_changed_runs_watched(prior,bytes,m),None=>dedup_changed_runs(prior,bytes)};
+            assert!(runs.set(changed).is_ok());
         };
         if work.len()>1 && total>4<<20{
             let jobs=work.clone();
@@ -556,12 +557,12 @@ impl Captured{
         }else{
             for i in 0..work.len(){compare(&work,i);}
         }
-        let mut results=Arc::try_unwrap(work).ok()?.into_iter().map(|(_,_,runs)|runs.into_inner().unwrap());
+        let mut results=Arc::try_unwrap(work).ok()?.into_iter().map(|(_,_,_,runs)|runs.into_inner().unwrap());
         let mut out=Vec::new();
         let mut recycled=Vec::new();
         for w in std::mem::take(&mut self.writes){
             match w.payload{
-                Payload::Deferred{prior,bytes}=>{
+                Payload::Deferred{prior,bytes,..}=>{
                     let runs=results.next()?;
                     for (from,to) in runs{
                         let source=bytes.mapped_source(from,to)?;
@@ -628,6 +629,8 @@ pub(crate) struct DedupTicket {
     #[cfg(windows)]
     deferred:bool,
     #[cfg(windows)]
+    deferred_dirty:Option<Vec<u16>>,
+    #[cfg(windows)]
     watch_cut:Option<u64>,
     #[cfg(windows)]
     watch_dense_streak:u8,
@@ -683,9 +686,24 @@ impl DedupTicket {
             }
             if bytes.is_mapped(){
                 let src=self.span.start() as *const u8;
-                // Copy the entire live announcement once, before return.
-                // An incomplete copy is discarded, never published.
-                if unsafe{bytes.overwrite_exact(len,|dst,n|crate::safecopy::copy_event_mapped(dst,src,n))}{
+                // A previous dense watched capture predicts cost, not
+                // equality. Ask the same exact journal, and preserve the
+                // prior bytes for unselected pages even if they change
+                // after the cut. The next cut will still see those writes.
+                if let Some(prior)=self.watch_cut{
+                    match crate::watch::semantic_event_cut(self.span.start(),self.span.end(),prior){
+                        Some((cut,dirty))=>{
+                            self.watch_cut=Some(cut);
+                            self.watch_dense_streak=u8::from(dirty.iter().map(|m|m.count_ones() as usize).sum::<usize>()*2>=len/4096);
+                            self.deferred_dirty=Some(dirty);
+                        }
+                        None=>{self.watch_cut=None;self.watch_dense_streak=0;}
+                    }
+                }
+                let prior=self.last.as_ref()?;
+                // Copy only selected live bytes; clean gaps come from the
+                // immutable prior snapshot, not a second title read.
+                if unsafe{bytes.overwrite_exact(len,|dst,n|copy_deferred_snapshot(dst,src,n,prior,self.deferred_dirty.as_deref()))}{
                     return Some(DedupCapture{ticket:self,bytes,runs:vec![(0,len)],sparse:false,compact:false});
                 }
                 return None;
@@ -951,6 +969,48 @@ fn complete_sparse_snapshot(bytes:&mut[u8],last:&[u8],runs:&[(usize,usize)]){
         at=to;
     }
     bytes[at..].copy_from_slice(&last[at..]);
+}
+
+// The caller owns an unpublished aligned destination; prior is immutable.
+// Coalesce successive pages with the same source, avoiding a per-page
+// copy or fence on the dense/full and half-dirty patterns.
+#[cfg(windows)]
+unsafe fn copy_deferred_snapshot(dst:*mut u8,src:*const u8,len:usize,prior:&[u8],dirty:Option<&[u16]>)->bool{
+    let Some(dirty)=dirty else{return unsafe{crate::safecopy::copy_event_mapped(dst,src,len)};};
+    if len%4096!=0 || prior.len()!=len || dirty.len()!=len.div_ceil(64<<10){return false;}
+    let pages=len/4096;
+    let selected=|p:usize|dirty[p/16]&(1u16<<(p%16))!=0;
+    let mut at=0;
+    while at<pages{
+        let live=selected(at);
+        let mut end=at+1;
+        while end<pages && selected(end)==live{end+=1;}
+        let offset=at*4096;
+        let n=(end-at)*4096;
+        let from=if live{unsafe{src.add(offset)}}else{unsafe{prior.as_ptr().add(offset)}};
+        if !unsafe{crate::safecopy::copy_event_mapped(dst.add(offset),from,n)}{return false;}
+        at=end;
+    }
+    true
+}
+
+#[cfg(any(windows,test))]
+fn dedup_changed_runs_watched(prior:&[u8],now:&[u8],dirty:&[u16])->Vec<(usize,usize)>{
+    assert_eq!(prior.len(),now.len());
+    assert_eq!(dirty.len(),now.len().div_ceil(64<<10));
+    let masks:Vec<u16>=dirty.iter().enumerate().map(|(block,&mask)|{
+        if mask==0{return 0;}
+        let mut changed=0u16;
+        let mut remaining=mask;
+        while remaining!=0{
+            let page=remaining.trailing_zeros() as usize;
+            remaining&=remaining-1;
+            let at=(block*16+page)*4096;
+            if at<now.len() && prior[at..(at+4096).min(now.len())]!=now[at..(at+4096).min(now.len())]{changed|=1u16<<page;}
+        }
+        changed
+    }).collect();
+    dedup_mask_runs_counted(&masks,now.len()).0
 }
 
 // Compare larger contiguous blocks first. On the common mostly
@@ -1341,6 +1401,7 @@ impl Graphics {
         Some(DedupTicket{span,revision:self.revision,epoch,last,cached_revision,scratch,detached:false,
             #[cfg(windows)] mapped_candidate:self.staging.is_some(),
             #[cfg(windows)] deferred:false,
+            #[cfg(windows)] deferred_dirty:None,
             #[cfg(windows)] watch_cut,
             #[cfg(windows)] watch_dense_streak})
     }
@@ -1386,11 +1447,11 @@ impl Graphics {
     #[cfg(windows)]
     pub(crate) fn dedup_native_ticket_for_event(&mut self,span:Span,inplace_supported:bool)->Option<DedupTicket>{
         let mut ticket=self.dedup_ticket(span)?;
-        // An unavailable journal forces an exact full compare. Keep
-        // watched events, unaligned ranges and CPU-only storage on the
-        // original implementation; only a mapped immutable prior can
-        // directly supply the deferred GPU copy path.
-        if inplace_supported && span.len()%4096==0 && ticket.watch_cut.is_none()
+        // Untracked or recently dense watched events benefit from the
+        // copy-only producer. The current journal, not this history,
+        // determines exact dirty selection. Sparse watched events retain
+        // the original exclusive in-place path.
+        if inplace_supported && span.len()%4096==0 && (ticket.watch_cut.is_none() || ticket.watch_dense_streak!=0)
             && ticket.last.as_ref().is_some_and(|b|b.is_mapped() && b.len()==span.len()){
             ticket.deferred=true;
             if let Some(i)=self.deferred_spares.iter().position(|b|b.capacity()>=span.len() && b.writable()){
@@ -1432,10 +1493,10 @@ impl Graphics {
         self.announced_bytes=self.announced_bytes.saturating_add(ticket.span.len() as u64);
         self.forget_sent(ticket.span);
         self.pending.push_back(Capture{revision:self.revision,initial_full:false,offset:ticket.span.start()-base,
-            payload:Payload::Deferred{prior,bytes:bytes.clone()}});
+            payload:Payload::Deferred{prior,bytes:bytes.clone(),dirty:ticket.deferred_dirty}});
         self.pending_bytes+=retained;
         if self.last_sent.len()>=DEDUP_ENTRIES{self.last_sent.pop_front();}
-        self.last_sent.push_back(LastSent{span:ticket.span,bytes,revision:self.revision,watch_cut:None,watch_dense_streak:0});
+        self.last_sent.push_back(LastSent{span:ticket.span,bytes,revision:self.revision,watch_cut:ticket.watch_cut,watch_dense_streak:ticket.watch_dense_streak});
         true
     }
 
@@ -1878,6 +1939,31 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn deferred_watched_masks_preserve_clean_history(){
+        let n=19*4096;
+        let prior=vec![0x31u8;n];
+        let mut live=prior.clone();
+        let dirty=[0x8001u16,0x0004];
+        // Unselected live writes belong to a later cut.
+        for page in [0,1,15,18]{live[page*4096+17]=0x92;}
+        let mut captured=prior.clone();
+        for page in [0,15,18]{captured[page*4096..(page+1)*4096].copy_from_slice(&live[page*4096..(page+1)*4096]);}
+        assert_eq!(dedup_changed_runs_watched(&prior,&captured,&dirty),dedup_changed_runs(&prior,&captured));
+        assert_eq!(captured[4096+17],0x31);
+        #[cfg(windows)]
+        {
+            assert!(crate::safecopy::on());
+            let mut actual=vec![0u8;n];
+            assert!(unsafe{copy_deferred_snapshot(actual.as_mut_ptr(),live.as_ptr(),n,&prior,Some(&dirty))});
+            assert_eq!(actual,captured);
+            assert!(unsafe{copy_deferred_snapshot(actual.as_mut_ptr(),live.as_ptr(),n,&captured,None)});
+            assert_eq!(actual,live);
+            assert_eq!(dedup_changed_runs(&captured,&actual),[(4096,8192)]);
+        }
+        println!("DR15_DEFERRED_WATCH_HISTORY_EXACT selected=3 late=1");
     }
 
     #[test]
