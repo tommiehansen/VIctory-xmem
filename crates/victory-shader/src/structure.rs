@@ -1173,15 +1173,12 @@ pub(crate) fn structure_wide(
     program: &Program,
     wide: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
-    let helped = if wide.is_empty() {
-        helped(program)?
+    let mut l = if wide.is_empty() && has_kept_wqm(program) {
+        lanes_with_helped(program)?
     } else {
-        HashSet::new()
+        Lanes::new(program)?
     };
-    let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
-    l.whole = !helped.is_empty();
-    l.helped = helped;
     loop {
         let mut execs = l.masks_in_order();
         let mut cond = l.paths(&mut execs)?;
@@ -1201,15 +1198,17 @@ pub(crate) fn structure_wide(
     }
 }
 
-fn helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
-    let kept = program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+fn has_kept_wqm(program: &Program) -> bool {
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
         matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
             && matches!(&i.fields, Fields::Sop { src, .. }
                 if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
-    });
-    if !kept {
-        return Ok(HashSet::new());
-    }
+    })
+}
+
+// keep the uncommon WQM discovery out of the ordinary construction path
+#[inline(never)]
+fn lanes_with_helped(program: &Program) -> Result<Lanes<'_>, ShaderError> {
     let mut l = Lanes::new(program)?;
     loop {
         let mut execs = l.masks_in_order();
@@ -1224,7 +1223,12 @@ fn helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
             Vec::new()
         };
         if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
-            return Ok(l.helped);
+            // Reuse only immutable program tables; restart all logical state.
+            let Lanes { p, order, index, idom, incoming, defs, phis, helped, .. } = l;
+            let mut fresh = Lanes::with_tables(p, order, index, idom, incoming, defs, phis);
+            fresh.whole = !helped.is_empty();
+            fresh.helped = helped;
+            return Ok(fresh);
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
@@ -1357,7 +1361,20 @@ impl<'a> Lanes<'a> {
             }
         }
         let idom = compute_idoms(&order, &index, &incoming);
-        Ok(Lanes {
+        Ok(Self::with_tables(p, order, index, idom, incoming, defs, phis))
+    }
+
+    fn with_tables(
+        p: &'a Program,
+        order: Vec<usize>,
+        index: Vec<usize>,
+        idom: Vec<Option<usize>>,
+        incoming: Vec<Vec<(usize, bool)>>,
+        defs: Map<Value, (usize, usize)>,
+        phis: Map<Value, (usize, usize)>,
+    ) -> Self {
+        let blocks = &p.blocks;
+        Lanes {
             p,
             order,
             index,
@@ -1386,7 +1403,7 @@ impl<'a> Lanes<'a> {
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
             within: HashSet::new(),
-        })
+        }
     }
 
     fn reset(&mut self) {
@@ -1573,10 +1590,10 @@ impl<'a> Lanes<'a> {
             if self.index[along] <= self.index[b] {
                 continue;
             }
-            let runs = self.runs[along].clone();
-            let kept = runs.iter().any(|&e| {
-                let alone = self.b.alone(e);
-                self.b.and(e, apart) != Bool::FALSE && self.b.and(alone, apart) == Bool::FALSE
+            let bdd = &mut self.b;
+            let kept = self.runs[along].iter().any(|&e| {
+                let alone = bdd.alone(e);
+                bdd.and(e, apart) != Bool::FALSE && bdd.and(alone, apart) == Bool::FALSE
             });
             if kept {
                 found.push(b);
