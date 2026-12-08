@@ -6652,11 +6652,19 @@ mod tests {
         let scope=unsafe{live.binding.map_scope(live.system,2048,stamp,None)}.unwrap();
         let gap=live.binding.map_single_gap(live.system,4096,stamp).unwrap();
         assert_eq!(gap,(2048,4096));
-        drop(scope);
+        // A compact suffix starts at byte zero of its own allocation.
+        // Preserve the live prefix and land only the 2048 captured bytes.
         let unchanged=system.clone();
-        let partial=vec![0x99u8;4096];
+        let partial=unchanged[2048..].to_vec();
+        let landed=unsafe{live.binding.map_scope_captured(live.system,4096,stamp,Some(partial.as_ptr()),gap)}.unwrap();
+        assert_eq!(system,unchanged);
+        drop(landed);
+        drop(scope);
+        let partial=vec![0x99u8;2048];
         assert!(unsafe{live.binding.map_scope_captured(live.system,4096,stamp,Some(partial.as_ptr()),gap)}.is_none());
         assert_eq!(system,unchanged);
+        // Reject stale writer stamps even on the CPU-current scope path.
+        assert!(unsafe{live.binding.map_scope(live.system,4096,stamp.wrapping_add(1),None)}.is_none());
         let prior=live.version;
         assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
         unmap(object,0,empty.as_ptr().cast());
