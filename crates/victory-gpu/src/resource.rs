@@ -708,9 +708,7 @@ impl PlacedFootprint {
     // Other formats, rectangles and small copies keep the original path.
     #[cfg(windows)]
     pub(crate) fn direct_source_profiled(&self) -> bool {
-        self.depth == 1 && self.width == self.height
-            && matches!((self.format, self.width),
-                (28, 1024 | 2048) | (71 | 98, 2048))
+        self.format == 28 && self.width == 2048 && self.height == 2048 && self.depth == 1
     }
 
     #[cfg(windows)]
@@ -7920,8 +7918,7 @@ fn direct_source_profiled_shapes() {
             let footprint = PlacedFootprint {
                 offset: 0, format, width: size, height: size, depth: 1, row_pitch: 256,
             };
-            let expected = (format == 28 && (size == 1024 || size == 2048))
-                || ((format == 71 || format == 98) && size == 2048);
+            let expected = format == 28 && size == 2048;
             assert_eq!(footprint.direct_source_profiled(), expected);
             assert!(!PlacedFootprint { depth: 2, ..footprint }.direct_source_profiled());
             assert!(!PlacedFootprint { height: size + 1, ..footprint }.direct_source_profiled());

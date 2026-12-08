@@ -1235,6 +1235,10 @@ fn b10_direct_source_physical_shapes() {
                 (list.place_source_resolved((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0));
             let prep=start.elapsed().as_nanos();
             assert_eq!(offset,if activated{512}else{0});
+            if activated {
+                let key = std::sync::Arc::as_ptr(&source) as usize;
+                assert!(list.deferred().placed.contains_key(&key), "recording must retain placed source");
+            }
             let from=D3D12_TEXTURE_COPY_LOCATION{
                 pResource:unsafe{std::mem::transmute_copy(&buffer)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:offset,Footprint:fp}}

@@ -1394,8 +1394,8 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let direct = if list.direct_texture_source_enabled()
-                && src.footprint.direct_source_profiled()
+            let direct = if src.footprint.direct_source_profiled()
+                && list.direct_texture_source_enabled()
                 && dst.kind != FOOTPRINT && (x, y, z) == (0, 0, 0) && source_box.is_null()
                 && !crate::texture::title_written(to)
                 && crate::resource::twin(dst.resource).is_none() {
