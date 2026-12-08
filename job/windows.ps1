@@ -43,30 +43,53 @@ assert len(names)>=10,names
 (out/'selected-tests.txt').write_bytes(('\n'.join(names)+'\n').encode('utf-8'))
 print('DEV2_ATOMIC_BROAD_SELECTED',len(names))
 PY
-mkdir -p "$out/corpus"
-while IFS= read -r name; do
-  grep -Fx "$name: test" "$out/test-list.txt"
-  short="${name//::/_}"
-  "$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/corpus/$short.log"
-  grep -F '1 passed; 0 failed' "$out/corpus/$short.log"
-done < "$out/selected-tests.txt"
+git init -q "$RUNNER_TEMP/atomic-census-baseline"
+cd "$RUNNER_TEMP/atomic-census-baseline"
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git cad7816b3b59a0384f4d52e27651b2ad04e09a7a
+git checkout --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = "cad7816b3b59a0384f4d52e27651b2ad04e09a7a"
+git rev-parse HEAD > "$out/baseline.source.txt"
+cargo test --locked --release -p victory-shader --lib --no-run --message-format=json > "$out/baseline.build.json"
+exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_shader"]; assert len(xs)==1,xs; print(xs[0])' "$out/baseline.build.json")"
+cp "$exe" "$out/baseline.exe"
+"$out/baseline.exe" --list | tr -d '\r' > "$out/baseline.test-list.txt"
 python - "$out" <<'PY'
-import json,re,sys
+import json,re,sys,subprocess
 from pathlib import Path
 out=Path(sys.argv[1])
-rows=[]
-for path in sorted((out/'corpus').glob('*.log')):
- for line in path.read_text().splitlines():
-  if 'DEV2_ATOMIC_CENSUS ' not in line: continue
-  row={k:int(v) for k,v in re.findall(r'([a-z_]+)=(\d+)',line)}
-  assert 'adds' in row and 'loop_leads' in row and row['external_proof']==0
-  rows.append(row)
+names=(out/'selected-tests.txt').read_text().splitlines()
+assert len(names)>=10 and len(set(names))==len(names)
+baseline=set((out/'baseline.test-list.txt').read_text().splitlines())
+assert all(n+': test' in baseline for n in names)
+rows=[]; failures={}; mismatches=[]
+for name in names:
+ results={}
+ for arm in ('baseline','candidate'):
+  log=out/'corpus'/arm/(name.replace('::','_')+'.log')
+  log.parent.mkdir(parents=True,exist_ok=True)
+  p=subprocess.run([str((out/(arm+'.exe')).resolve()),'--exact',name,'--nocapture','--test-threads=1'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',timeout=90)
+  log.write_text(p.stdout)
+  counts=re.findall(r'test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed;',p.stdout)
+  assert len(counts)==1 and sum(map(int,counts[0]))==1,(arm,name,p.returncode)
+  passed=counts[0]==('1','0')
+  assert (p.returncode==0)==passed,(arm,name,p.returncode)
+  errors=[line.strip() for line in p.stdout.splitlines() if 'assertion ' in line or 'panicked at' in line or line.strip().startswith(('left:','right:'))]
+  results[arm]=(passed,errors)
+  if arm=='candidate':
+   for line in p.stdout.splitlines():
+    if 'DEV2_ATOMIC_CENSUS ' not in line: continue
+    row={k:int(v) for k,v in re.findall(r'([a-z_]+)=(\d+)',line)}
+    assert 'adds' in row and 'loop_leads' in row and row['external_proof']==0
+    rows.append(row)
+ if not results['baseline'][0]: failures[name]=results['baseline'][1]
+ if results['baseline']!=results['candidate']: mismatches.append(name)
+ print('DEV2_ATOMIC_PAIRED_TEST',name,results['baseline'][0],results['candidate'][0])
 assert rows
-assert len(list((out/'corpus').glob('*.log')))==len((out/'selected-tests.txt').read_text().splitlines())
-summary={'tests':len(list((out/'corpus').glob('*.log'))),'lowerings':len(rows),'atomic_lowerings':sum(r['adds']>0 for r in rows),'adds':sum(r['adds'] for r in rows),'nonreturning':sum(r['nonreturning'] for r in rows),'local_leads':sum(r['local_leads'] for r in rows),'loop_leads':sum(r['loop_leads'] for r in rows),'external_proof':0}
+summary={'tests':len(names),'baseline_failures':failures,'mismatches':mismatches,'lowerings':len(rows),'atomic_lowerings':sum(r['adds']>0 for r in rows),'adds':sum(r['adds'] for r in rows),'nonreturning':sum(r['nonreturning'] for r in rows),'local_leads':sum(r['local_leads'] for r in rows),'loop_leads':sum(r['loop_leads'] for r in rows),'external_proof':0}
 (out/'census.json').write_text(json.dumps(summary,indent=2))
 print('DEV2_ATOMIC_BROAD_RESULT',json.dumps(summary))
+assert not mismatches,mismatches
 PY
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Decoded atomic loop and broad corpus census failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Paired atomic census failed: $LASTEXITCODE" }
