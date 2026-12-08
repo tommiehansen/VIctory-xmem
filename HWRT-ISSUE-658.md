@@ -51,3 +51,6 @@ All four layers published: #825 ready, #833/#834/#842 drafts, all mergeable at p
 
 ## External ownership gate
 [185-PR audit](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/UPSTREAM-OWNERSHIP-AUDIT-20261208.md). LOCKhart07 #262/#274/#306/#323/#328/#342/#374/#468 and #533/#369/#611 already reserve substantial HWRT/memo/geometry scopes. Do not duplicate new work; reconcile existing published Geometry/Build with P0 first, compare actual nextgen duplicate BLAS scope against #374/#533/#369. Preserve historical credits and stable refs.
+
+
+[Latest Lead runtime/dependency decision](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-RUNTIME-DEPENDENCY-DECISION-20261208.md): shared runtime pending; Dev requalifies existing #866 on current main, external #870 not duplicated, HWRT four-layer conflicts require sequential reconciliation; no old-source promotion.
