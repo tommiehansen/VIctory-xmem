@@ -483,8 +483,10 @@ pub(crate) mod native {
             let range=MapRange{start,end,stamp,gpu_stamp};
             let mut baseline=Vec::new();
             baseline.try_reserve_exact(end-start).ok()?;
-            baseline.resize(end-start,0);
-            if !unsafe{crate::safecopy::copy_event(baseline.as_mut_ptr(),start as *const u8,baseline.len())}{return None;}
+            // The fault-safe copy initializes the entire reserved range on
+            // success. Never expose a partially initialized baseline.
+            if !unsafe{crate::safecopy::copy_event(baseline.as_mut_ptr(),start as *const u8,end-start)}{return None;}
+            unsafe{baseline.set_len(end-start);}
             for old in mapped.iter(){
                 let from=start.max(old.start);
                 let to=end.min(old.end);
@@ -518,8 +520,10 @@ pub(crate) mod native {
                 let baseline=&r.baseline[start-r.start..];
                 let mut bytes=Vec::new();
                 bytes.try_reserve_exact(r.end-start).ok()?;
-                bytes.resize(r.end-start,0);
-                if !unsafe{crate::safecopy::copy_event(bytes.as_mut_ptr(),start as *const u8,bytes.len())}{return None;}
+                // Capture directly into reserved storage; a failed copy
+                // leaves the vector empty and cannot publish partial bytes.
+                if !unsafe{crate::safecopy::copy_event(bytes.as_mut_ptr(),start as *const u8,r.end-start)}{return None;}
+                unsafe{bytes.set_len(r.end-start);}
                 if bytes.as_slice()==baseline{continue;}
                 if r.current_gpu_stamp!=gpu_stamp{return None;}
                 let mut at=0;
@@ -536,6 +540,10 @@ pub(crate) mod native {
                     // Coalesce only contiguous dirty chunks within this
                     // exact GPU-current scope. Never fill an unmapped gap.
                     let span=crate::semantic_memory::Span::new(start+first,at-first)?;
+                    if first==0 && at==bytes.len(){
+                        changes.push((span,bytes));
+                        break;
+                    }
                     changes.push((span,bytes[first..at].to_vec()));
                 }
             }
