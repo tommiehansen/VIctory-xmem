@@ -4070,3 +4070,329 @@ mod allocation_costs {
         let _ = &mut single_b;
     }
 }
+
+#[cfg(test)]
+mod dr_mip_refresh_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    struct View(*mut u8, usize);
+    impl Drop for View {
+        fn drop(&mut self) {
+            crate::inplace::views_gone(self.0 as usize, self.1);
+            crate::inplace::title_memory_section_gone(self.0 as usize);
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE); }
+        }
+    }
+
+    fn fixture() -> (View, Staging) {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 512, height: 512,
+            depth: 1, mips: 9, element_bytes: 8, block: 4, samples: 1,
+            swizzle: Swizzle(5),
+        }).unwrap();
+        let size = layout.size as usize;
+        let span = size.next_multiple_of(65536);
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>() };
+        assert!(!memory.is_null());
+        crate::inplace::title_memory_view(memory as usize, span, memory as usize, 0);
+        let view = View(memory, span);
+        let host = host().expect("D3D12 test device");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512, Height: 512, DepthOrArraySize: 1, MipLevels: 9,
+            Format: DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 9];
+        let mut rows = vec![0; 9];
+        let mut total = 0;
+        unsafe { host.device.GetCopyableFootprints(&desc, 0, 9, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total)); }
+        let (buffer, data) = host.upload_buffer(total).expect("staging buffer");
+        STAGED[0].fetch_add(1, Relaxed);
+        STAGED[1].fetch_add(total, Relaxed);
+        let staging = Staging {
+            buffer, data, footprints, rows, layout, mips: 9, first: 0, level0: 0,
+            base: 0, _piece: None, from_recheck: Default::default(),
+            partly_first: Default::default(), valid_first: Default::default(),
+            read: size, serial: 0, holds: Default::default(), once: Default::default(),
+            bytes: total, shape: [0; 4], memory, last: Default::default(),
+            dirty: Default::default(), dirty_levels: Default::default(),
+            uploaded: Default::default(), staged: Default::default(),
+            used: Default::default(), expected: Default::default(),
+        };
+        (view, staging)
+    }
+
+    impl Staging {
+        // Exact pinned upstream implementation, test-only timing/comparison.
+        fn refresh_levels_baseline(
+                &self,
+                last: &mut Last,
+                written: &[(usize, u64)],
+                previous: u64,
+                coming_before: u64,
+            ) -> Levels {
+                use std::sync::atomic::Ordering::Relaxed;
+                if self.layout.slices != 1
+                    || self.layout.desc.dimension != victory_formats::texture::Dimension::Tex2d
+                    || self.layout.desc.samples != 1
+                    || self.footprints.len() > 32
+                    || self.read < 4096
+                {
+                    return Levels::Whole;
+                }
+                let start = self.memory as usize;
+                let frame = crate::frame::current();
+                let mut parts = [(0, 0, 0, false); 32];
+                for (i, dst) in parts.iter_mut().enumerate().take(self.footprints.len()) {
+                    let mip = &self.layout.mips[self.first as usize + i];
+                    let lo = mip.offset as usize;
+                    let bytes = if mip.tail.is_some() {
+                        self.layout.alignment
+                    } else {
+                        u64::from(mip.pitch)
+                            * u64::from(mip.rows)
+                            * u64::from(self.layout.desc.element_bytes)
+                    } as usize;
+                    let Some(hi) = lo
+                        .checked_add(bytes)
+                        .map(|hi| hi.min(self.read))
+                        .filter(|&hi| hi > lo)
+                    else {
+                        return Levels::Whole;
+                    };
+                    let Some((version, sealed)) = crate::inplace::texture_stamp(start + lo, start + hi)
+                    else {
+                        return Levels::Whole;
+                    };
+                    *dst = (lo, hi, version, sealed);
+                }
+                last.levels.resize(self.footprints.len(), Level::default());
+                let mut dirty = 0u32;
+                let mut bytes = 0;
+                let mut cached = None;
+                let mut raced = false;
+                let end_addr = start.saturating_add(self.read);
+                with_read(self.read, |tiled| {
+                    for (i, (&(lo, hi, version, sealed), level)) in
+                        parts.iter().zip(&mut last.levels).enumerate()
+                    {
+                        let first = (start + lo) >> 16;
+                        let end = (start + hi).div_ceil(1 << 16);
+                        let w = written.partition_point(|&(page, _)| page < first);
+                        let clean = previous != 0
+                            && written[w..]
+                                .iter()
+                                .take_while(|&&(page, _)| page < end)
+                                .all(|&(_, at)| at <= previous);
+                        let same = sealed
+                            && clean
+                            && !level.blind
+                            && level.version == version
+                            && level.hash.is_some();
+                        if same && frame.saturating_sub(level.checked) < AUDIT_FRAMES {
+                            VERSION_COUNTS[0].fetch_add((hi - lo) as u64, Relaxed);
+                            continue;
+                        }
+                        if cached != Some((lo, hi)) {
+                            crate::host::copy_mapped(
+                                tiled[lo..hi].as_mut_ptr(),
+                                self.memory.wrapping_add(lo),
+                                hi - lo,
+                                false,
+                            );
+                            if crate::watch::coming_waits()
+                                && crate::watch::coming_since(start, end_addr, coming_before)
+                            {
+                                raced = true;
+                                return;
+                            }
+                            bytes += hi - lo;
+                            cached = Some((lo, hi));
+                        }
+                        let hash = digest(&tiled[lo..hi]);
+                        if level.hash != Some(hash) {
+                            // Skip uploading an all-zero sharpest non-tail mip when
+                            // coarser mips already hold data (newly committed zero pages
+                            // waiting for DirectStorage / CPU streaming).
+                            if i == 0
+                                && self.footprints.len() > 1
+                                && self.layout.mips[self.first as usize].tail.is_none()
+                                && all_zero(&tiled[lo..hi])
+                                && parts[1..self.footprints.len()]
+                                    .iter()
+                                    .any(|&(plo, phi, _, _)| phi > plo && !all_zero(&tiled[plo..phi]))
+                            {
+                                SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
+                                level.hash = None;
+                                continue;
+                            }
+                            if same {
+                                level.blind = true;
+                                VERSION_COUNTS[2].fetch_add(1, Relaxed);
+                            }
+                            if !self.detile_part(tiled, i, &self.footprints[i], self.rows[i]) {
+                                level.hash = None;
+                                continue;
+                            }
+                            level.hash = Some(hash);
+                            dirty |= 1 << i;
+                        }
+                        level.version = if sealed { version } else { 0 };
+                        level.checked = frame;
+                    }
+                });
+                if raced {
+                    crate::watch::note_coming_deferred();
+                    last.asked = 0;
+                    last.levels.clear();
+                    crate::descriptor::host::remapped(start, self.read);
+                    return Levels::Done(0);
+                }
+                last.hash = if self.footprints.len() == 1 && parts[0].0 == 0 && parts[0].1 == self.read {
+                    last.levels[0].hash
+                } else {
+                    None
+                };
+                last.print = 0;
+                last.tail = None;
+                last.partial = None;
+                if dirty != 0 {
+                    if dirty.count_ones() < self.footprints.len() as u32 {
+                        VERSION_COUNTS[1].fetch_add(1, Relaxed);
+                    }
+                    self.dirty_levels
+                        .fetch_or(dirty, std::sync::atomic::Ordering::Release);
+                    self.staged
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.dirty.store(true, std::sync::atomic::Ordering::Release);
+                }
+                VERSION_COUNTS[3].fetch_add(bytes as u64, Relaxed);
+                Levels::Done(bytes)
+            }
+
+        fn dr_reset(&self, poison: u8) {
+            self.dirty_levels.store(0, Relaxed);
+            self.staged.store(false, Relaxed);
+            self.dirty.store(false, Relaxed);
+            unsafe { self.data.write_bytes(0xee, self.bytes as usize); }
+            with_read(self.read, |scratch| scratch.fill(poison));
+        }
+    }
+
+    fn set_current(staging: &Staging, sharp: u8, coarse: u8, tail: u8) {
+        let current = unsafe { std::slice::from_raw_parts_mut(staging.memory as *mut u8, staging.read) };
+        current.fill(0);
+        current[staging.layout.mips[0].offset as usize] = sharp;
+        current[staging.layout.mips[1].offset as usize] = coarse;
+        current[staging.layout.mips[staging.layout.first_tail_mip as usize].offset as usize] = tail;
+    }
+
+    fn actual_floor(staging: &Staging) -> u32 {
+        let current = unsafe { std::slice::from_raw_parts(staging.memory, staging.read) };
+        let clamp = if super::all_zero(current) { staging.first } else { super::first_nonzero_mip(&staging.layout, staging.first, current) };
+        clamp.max(staging.partly_first.load(Relaxed))
+    }
+
+    fn exact_staging(staging: &Staging) {
+        for i in 0..9 {
+            let f = staging.footprints[i];
+            let pitch = f.Footprint.RowPitch as usize;
+            let len = (pitch * staging.rows[i] as usize).min((staging.bytes - f.Offset) as usize);
+            let actual = unsafe { std::slice::from_raw_parts(staging.data.add(f.Offset as usize), len) };
+            let current = unsafe { std::slice::from_raw_parts(staging.memory, staging.read) };
+            let mut expected = vec![0xee; len];
+            staging.layout.detile(current, i as u32, 0, &mut expected, pitch, pitch * staging.rows[i] as usize).unwrap();
+            assert_eq!(actual, expected.as_slice(), "mip {i}");
+        }
+    }
+
+    #[test]
+    fn dr_mip_validated_levels_exact() {
+        let (_view, staging) = fixture();
+        for (sharp, coarse, tail) in [(0,0,0), (0,0x7f,0), (0,0,0x7f), (0x55,0,0)] {
+            set_current(&staging, sharp, coarse, tail);
+            for poison in [0u8, 0xff] {
+                staging.dr_reset(poison);
+                staging.partly_first.store(0, Relaxed);
+                staging.valid_first.store(0, Relaxed);
+                let mut last = Last::default();
+                let result = staging.refresh_levels(&mut last, &[], 0, crate::watch::coming_seq());
+                assert!(matches!(result, Levels::Done(n) if n > 0));
+                assert_eq!(staging.dirty_levels.load(Relaxed), 0x1ff);
+                assert_eq!(staging.valid_first.load(Relaxed), actual_floor(&staging));
+                assert!(staging.staged.load(Relaxed));
+                exact_staging(&staging);
+                // Simulate upload_from resetting the mapping floor, then revisit
+                // identical source data: publication floor is re-derived without detile.
+                staging.valid_first.store(0, Relaxed);
+                staging.dirty_levels.store(0, Relaxed);
+                staging.dirty.store(false, Relaxed);
+                let _ = staging.refresh_levels(&mut last, &[], 0, crate::watch::coming_seq());
+                assert_eq!(staging.valid_first.load(Relaxed), actual_floor(&staging));
+                assert_eq!(staging.dirty_levels.load(Relaxed), 0);
+                assert!(!staging.dirty.load(Relaxed));
+                if sharp == 0 && (coarse != 0 || tail != 0) {
+                    let old_valid = staging.valid_first.load(Relaxed);
+                    set_current(&staging, 0, 0, 0);
+                    let _ = staging.refresh_levels(&mut last, &[], 0, crate::watch::coming_seq());
+                    assert_eq!(staging.valid_first.load(Relaxed), 0);
+                    assert_eq!(staging.dirty_levels.load(Relaxed) & ((1 << old_valid) - 1), (1 << old_valid) - 1);
+                    exact_staging(&staging);
+                }
+                set_current(&staging, sharp, coarse, tail);
+            }
+        }
+        // A mapping floor reduction must republish previously hidden mips even
+        // when their source hash is unchanged.
+        set_current(&staging, 0x55, 0x7f, 0);
+        staging.dr_reset(0xff);
+        staging.partly_first.store(3, Relaxed);
+        let mut last = Last::default();
+        let _ = staging.refresh_levels(&mut last, &[], 0, crate::watch::coming_seq());
+        assert_eq!(staging.valid_first.load(Relaxed), 3);
+        staging.dirty_levels.store(0, Relaxed);
+        staging.partly_first.store(0, Relaxed);
+        let _ = staging.refresh_levels(&mut last, &[], 0, crate::watch::coming_seq());
+        assert_eq!(staging.valid_first.load(Relaxed), 0);
+        assert_eq!(staging.dirty_levels.load(Relaxed), 7);
+        exact_staging(&staging);
+    }
+
+    #[test]
+    fn dr_mip_validated_levels_paired() {
+        let (_view, staging) = fixture();
+        for case in 0..6 {
+            set_current(&staging, if case % 3 == 0 { 0x55 } else { 0 }, if case % 3 == 2 { 0x7f } else { 0 }, 0);
+            let warm = case >= 3;
+            for block in 0..32 {
+                for arm in if block % 2 == 0 { [0,1,1,0,0,0] } else { [1,0,0,1,0,0] } {
+                    staging.dr_reset(if case % 3 == 2 { 0xff } else { 0 });
+                    staging.partly_first.store(0, Relaxed);
+                    staging.valid_first.store(0, Relaxed);
+                    let mut last = Last::default();
+                    let epoch = crate::watch::coming_seq();
+                    if warm {
+                        let _ = if arm == 1 { staging.refresh_levels(&mut last, &[], 0, epoch) } else { staging.refresh_levels_baseline(&mut last, &[], 0, epoch) };
+                        staging.dirty_levels.store(0, Relaxed);
+                        staging.dirty.store(false, Relaxed);
+                        with_read(staging.read, |scratch| scratch.fill(if case % 3 == 2 { 0xff } else { 0 }));
+                    }
+                    let start = std::time::Instant::now();
+                    let result = if arm == 1 { staging.refresh_levels(&mut last, &[], 0, epoch) } else { staging.refresh_levels_baseline(&mut last, &[], 0, epoch) };
+                    let ns = start.elapsed().as_nanos();
+                    assert!(matches!(result, Levels::Done(_)));
+                    if arm == 1 {
+                        assert_eq!(staging.valid_first.load(Relaxed), actual_floor(&staging));
+                    }
+                    println!("DR_MIP_V2 case={case} block={block} arm={arm} ns={ns}");
+                }
+            }
+        }
+    }
+}
