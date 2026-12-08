@@ -218,6 +218,119 @@ fn quad_mask_on() -> bool {
 /// when its bytes are.
 const EARLY_BUDGETS: (u64, u64) = (12, 1500);
 
+#[cfg(test)]
+thread_local! {
+    static PR_CLAIM_OVERRIDE: std::cell::Cell<Option<(bool,u64)>> = const { std::cell::Cell::new(None) };
+    static PR_CLAIM_COUNTS: std::cell::Cell<[u32;2]> = const { std::cell::Cell::new([0;2]) };
+}
+
+#[inline]
+fn recording_frame_claim(last:&AtomicU64, frame:u64, _site:usize)->bool {
+    #[cfg(test)]
+    if let Some((candidate,frame))=PR_CLAIM_OVERRIDE.get() {
+        let won=if candidate { claim_frame_pass(last,frame) } else { last.swap(frame,Ordering::Relaxed)!=frame };
+        if won { let mut counts=PR_CLAIM_COUNTS.get(); counts[_site]+=1; PR_CLAIM_COUNTS.set(counts); }
+        return won;
+    }
+    claim_frame_pass(last,frame)
+}
+
+/// Claim the first pass of a frame without a contended write for every draw.
+#[inline]
+fn claim_frame_pass(last: &AtomicU64, frame: u64) -> bool {
+    last.load(Ordering::Relaxed) != frame && last.swap(frame, Ordering::Relaxed) != frame
+}
+
+#[cfg(test)]
+fn frame_pass_claim_oracle(claim: impl Fn(&AtomicU64, u64) -> bool + Sync) {
+    let last = AtomicU64::new(u64::MAX);
+    for (frame, expected) in [(0, true), (0, false), (1, true), (1, false),
+        (0, true), (0, false), (u64::MAX, true), (0, true)] {
+        assert_eq!(claim(&last, frame), expected);
+    }
+    let last = AtomicU64::new(u64::MAX);
+    let barrier = std::sync::Barrier::new(8);
+    let counts = std::array::from_fn::<_, 32, _>(|_| AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let (last, barrier, counts, claim) = (&last, &barrier, &counts, &claim);
+            scope.spawn(move || {
+                for (frame, count) in counts.iter().enumerate() {
+                    barrier.wait();
+                    if claim(last, frame as u64) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+    });
+    assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+}
+
+#[test]
+fn frame_pass_claim_preserves_single_claim_and_order() {
+    frame_pass_claim_oracle(|last, frame| last.swap(frame, Ordering::Relaxed) != frame);
+    frame_pass_claim_oracle(claim_frame_pass);
+}
+
+#[test]
+#[ignore = "paired warmed recording cost benchmark"]
+fn frame_pass_claim_paired_benchmark() {
+    fn run(candidate: bool, threads: usize, period: u64, n: u64) -> (u128, u64) {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+        let last = AtomicU64::new(u64::MAX);
+        let start = Barrier::new(threads + 1);
+        let go = Barrier::new(threads + 1);
+        let end = Barrier::new(threads + 1);
+        let elapsed = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..threads {
+                let (last, start, go, end) = (&last, &start, &go, &end);
+                workers.push(scope.spawn(move || {
+                    let mut wins = 0;
+                    start.wait();
+                    go.wait();
+                    for i in 0..n {
+                        // Only the single-thread mixed/cold arms change frame.
+                        let frame = black_box(if period == 0 { 0 } else { i / period });
+                        let first = if candidate {
+                            claim_frame_pass(last, frame)
+                        } else {
+                            last.swap(frame, Ordering::Relaxed) != frame
+                        };
+                        wins += u64::from(black_box(first));
+                    }
+                    end.wait();
+                    black_box((worker, wins)).1
+                }));
+            }
+            start.wait();
+            let began = Instant::now();
+            go.wait();
+            end.wait();
+            let elapsed = began.elapsed().as_nanos();
+            let wins = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            (elapsed, wins)
+        });
+        elapsed
+    }
+    for (threads, period) in [(1, 0), (1, 64), (1, 1), (2, 0), (4, 0), (8, 0)] {
+        let n = 250_000;
+        let expected = if period == 0 { 1 } else { (n - 1) / period + 1 };
+        for candidate in [false, true] {
+            assert_eq!(run(candidate, threads, period, n).1, expected);
+        }
+        for block in 0..12 {
+            for candidate in if block % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] } {
+                let (ns, claims) = run(candidate, threads, period, n);
+                assert_eq!(claims, expected);
+                println!("DR14_FRAME_CLAIM threads={threads} period={period} block={block} candidate={candidate} calls={} ns={ns} claims={claims}", n * threads as u64);
+            }
+        }
+    }
+}
+
 /// Frames ahead the pass before a bake takes slots from that are due only
 /// then: those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
@@ -2317,7 +2430,7 @@ impl State {
         {
             static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
             let frame = crate::frame::current();
-            if FRAME.swap(frame, Ordering::Relaxed) != frame {
+            if recording_frame_claim(&FRAME, frame, 0) {
                 crate::texture::pass::wake(None);
             }
         }
@@ -3848,10 +3961,15 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        let first = recording_frame_claim(&FRAME, frame, 1);
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
+        #[cfg(test)]
+        let baseline = PR_CLAIM_OVERRIDE.get().is_some_and(|(candidate,_)|!candidate);
+        #[cfg(not(test))]
+        let baseline = false;
+        if !is_bake && !baseline { return; }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let bake = is_bake && left > 0;
         let budget = if bake {
@@ -7867,4 +7985,86 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual host bind and GPU dispatch"]
+fn pr_frame_claim_production_paired() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let host=crate::host::host().expect("D3D12 host");
+    const HLSL:&str=r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { output.Store(0,0x76543210); }
+"#;
+    let p=unsafe {
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("prc"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        HostPipeline{compute:true,mesh:false,pso,root,stages:Vec::new(),run_stages:crate::waits::COMPUTE,uav_stages:crate::waits::COMPUTE,slots:0,inputs:Vec::new(),
+            rects:false,samples:1,sample_mask:u32::MAX,name:"frame claim fixture".into(),state:String::new()}
+    };
+    const N:usize=256;
+    let mut epoch=1_000_000u64;
+    for period in [0usize,64,1] {
+        let mut measure=|candidate:bool| {
+            let list=host.new_list().expect("list");
+            let out=host.uav_buffer((N*256) as u64).unwrap();
+            let rb=host.read_back_buffer((N*256) as u64).unwrap();
+            let mut state=State::default();
+            let base=epoch;
+            epoch+=N as u64+1;
+            PR_CLAIM_COUNTS.set([0;2]);
+            unsafe {list.list.ResourceBarrier(&[crate::host::transition(&out,
+                D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);}
+            let mut elapsed=0u128;
+            for i in 0..N {
+                let frame=base+if period==0 {0}else{(i/period) as u64};
+                PR_CLAIM_OVERRIDE.set(Some((candidate,frame)));
+                let started=std::time::Instant::now();
+                // Ordinary graphics preparation and actual compute binding share the two claim sites.
+                state.early_textures(&list,&p,false);
+                assert!(state.bind(&list,&p,true));
+                elapsed+=started.elapsed().as_nanos();
+                unsafe {
+                    list.list.SetComputeRootUnorderedAccessView(0,out.GetGPUVirtualAddress()+(i*256) as u64);
+                    list.list.Dispatch(1,1,1);
+                }
+            }
+            PR_CLAIM_OVERRIDE.set(None);
+            let expected=if period==0 {1}else{(N-1)/period+1};
+            assert_eq!(PR_CLAIM_COUNTS.get(),[expected as u32;2]);
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(&out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&rb,0,&out,0,(N*256) as u64);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut ptr=std::ptr::null_mut();
+            unsafe {
+                rb.Map(0,None,Some(&mut ptr)).unwrap();
+                for i in 0..N {assert_eq!(ptr.cast::<u32>().add(i*64).read(),0x76543210);}
+                rb.Unmap(0,None);
+            }
+            elapsed
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..24 {
+            let (baseline,candidate)=if pair%2==0 {(measure(false),measure(true))}
+                else {let c=measure(true);(measure(false),c)};
+            println!("PR_FRAME_BIND period={period} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+        }
+    }
 }
