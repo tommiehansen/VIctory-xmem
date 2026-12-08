@@ -332,6 +332,43 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+// Source CPU address, ranges, byte offset into the immutable upload.
+type PairChunk<'a> = (usize, &'a [(usize, usize)], u64);
+
+/// Lay out raw copies and pair chunks in one traversal of the dirty ranges.
+/// Pair offsets are relative until the end of this copy's raw runs.
+fn plan_copy<'a>(
+    ranges: &'a [(usize, usize)],
+    from: usize,
+    at: &mut u64,
+    work: &mut Vec<PairChunk<'a>>,
+) -> Copy {
+    let mut runs = Vec::new();
+    let mut words = 0usize;
+    let first_work = work.len();
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let before = words;
+        for &(a, b) in chunk {
+            let len = b - a;
+            if short(a, len) {
+                words += len / 4;
+            } else {
+                runs.push((a, *at, len));
+                *at += (len as u64).next_multiple_of(16);
+            }
+        }
+        if words != before {
+            work.push((from, chunk, before as u64 * 8));
+        }
+    }
+    for (_, _, to) in &mut work[first_work..] {
+        *to += *at;
+    }
+    let pairs = (*at, words as u32);
+    *at += (words as u64 * 8).next_multiple_of(16);
+    Copy { runs, pairs }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(
     host: &Host,
@@ -339,58 +376,30 @@ pub(super) fn take(
 ) -> Option<Own> {
     let began = crate::clock::Instant::now();
     pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
-    // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges
-            .iter()
-            .filter(|r| short(r))
-            .map(|r| (r.1 - r.0) / 4)
-            .sum();
-        copies.push(Copy {
-            runs,
-            pairs: (at, words as u32),
-        });
-        at += (words as u64 * 8).next_multiple_of(16);
+    let mut work = Vec::new();
+    for (shadow, ranges) in dirty {
+        copies.push(plan_copy(ranges, shadow.card_data() as usize, &mut at, &mut work));
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
+    let base = memory.data;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(
             copy.runs
                 .iter()
-                .map(|&(a, to, n)| (from + a, memory.data + to as usize, n)),
+                .map(|&(a, to, n)| (from + a, base + to as usize, n)),
         );
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges
-                .iter()
-                .filter(|r| short(r))
-                .map(|r| (r.1 - r.0) / 4)
-                .sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
-        }
     }
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
+        let mut to = (base + to as usize) as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
@@ -482,6 +491,115 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Original new-main planner, including its second scan for pair jobs.
+    fn baseline_plan<'a>(
+        ranges: &'a [(usize, usize)],
+        from: usize,
+        at: &mut u64,
+        work: &mut Vec<PairChunk<'a>>,
+    ) -> Copy {
+        let mut runs = Vec::new();
+        for &(a, b) in ranges.iter().filter(|&&(a, b)| !short(a, b - a)) {
+            runs.push((a, *at, b - a));
+            *at += ((b - a) as u64).next_multiple_of(16);
+        }
+        let words: usize = ranges.iter().filter(|&&(a, b)| short(a, b - a))
+            .map(|&(a, b)| (b - a) / 4).sum();
+        let pairs = (*at, words as u32);
+        *at += (words as u64 * 8).next_multiple_of(16);
+        let mut to = pairs.0;
+        for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+            let words: usize = chunk.iter().filter(|&&(a, b)| short(a, b - a))
+                .map(|&(a, b)| (b - a) / 4).sum();
+            if words > 0 {
+                work.push((from, chunk, to));
+                to += words as u64 * 8;
+            }
+        }
+        Copy { runs, pairs }
+    }
+
+    fn fixture(kind: usize, n: usize) -> Vec<(usize, usize)> {
+        (0..n).map(|i| {
+            let a = i * 1024 + usize::from(kind == 4 && i % 3 == 0);
+            let len = match kind {
+                0 => 4 * (1 + i % 64),
+                1 => 512,
+                2 => if i % 3 == 0 { 512 } else { 4 * (1 + i % 64) },
+                3 => if i % (RUNS_AT_A_TIME + 1) == 0 { 4 } else { 512 },
+                _ => if i % 2 == 0 { 0 } else { 7 },
+            };
+            (a, a + len)
+        }).collect()
+    }
+
+    #[test]
+    fn dr15_upload_plan_exact() {
+        for kind in 0..5 {
+            for n in [0, 1, 31, RUNS_AT_A_TIME - 1, RUNS_AT_A_TIME,
+                      RUNS_AT_A_TIME + 1, 3 * RUNS_AT_A_TIME + 19, 80_000] {
+                let ranges = fixture(kind, n);
+                let mut a = 0;
+                let mut b = 0;
+                let mut wa = Vec::new();
+                let mut wb = Vec::new();
+                for from in [0x1000, 0x2000, 0x3000] {
+                    let old = baseline_plan(&ranges, from, &mut a, &mut wa);
+                    let new = plan_copy(&ranges, from, &mut b, &mut wb);
+                    assert_eq!(old.runs, new.runs);
+                    assert_eq!(old.pairs, new.pairs);
+                    assert_eq!(a, b);
+                    assert_eq!(wa, wb);
+                }
+            }
+        }
+    }
+
+    // CPU-only paired layout benchmark. GPU commands and upload bytes are
+    // asserted identical above; timings are not whole-frame results.
+    #[test]
+    #[ignore]
+    fn dr15_upload_plan_bench() {
+        use std::{hint::black_box, time::Instant};
+        for n in [1, 64, 4097, 80_000] {
+            for kind in 0..4 {
+                let ranges = fixture(kind, n);
+                let repeats = (400_000 / n).max(5);
+                let run = |candidate: bool| {
+                    let start = Instant::now();
+                    for _ in 0..repeats {
+                        let mut at = 0;
+                        let mut work = Vec::new();
+                        let ranges = black_box(ranges.as_slice());
+                        let copy = if candidate {
+                            plan_copy(ranges, 0x1000, &mut at, &mut work)
+                        } else {
+                            baseline_plan(ranges, 0x1000, &mut at, &mut work)
+                        };
+                        black_box((copy, work, at));
+                    }
+                    start.elapsed().as_nanos() as f64 / repeats as f64
+                };
+                black_box(run(false));
+                black_box(run(true));
+                for block in 0..12 {
+                    let order = if block % 2 == 0 {
+                        [false, true, true, false]
+                    } else {
+                        [true, false, false, true]
+                    };
+                    let mut a = 0.0;
+                    let mut b = 0.0;
+                    for candidate in order {
+                        let elapsed = run(candidate);
+                        if candidate { b += elapsed; } else { a += elapsed; }
+                    }
+                    println!("DR15_LAYOUT n={n} kind={kind} block={block} baseline_ns={} candidate_ns={}", a / 2.0, b / 2.0);
+                }
+            }
+        }
+    }
 
     fn sizes<T>(things: &[(T, u64)]) -> Vec<u64> {
         let mut sizes: Vec<u64> = things.iter().map(|(_, s)| *s).collect();
