@@ -1,6 +1,6 @@
 # #768 — Sample mask coverage correctness review
 
-**Status: qualified correctness handoff, pending Lead approval.** PR #1 sole publisher; do not publish before approval or infer performance qualification. Live upstream base verified f31bd1a5dbca386a3a3bb755f040b56abc4d49ac. Exact production candidate f397f2cf08ad4816c0c1b13cf817a7833186ab33; separate test-only head 5f0d7e54d7206b04dd51dfcd83be471284245563. No changes after the qualified production pin.
+**Status: Lead APPROVED narrow correctness publication.** PR #1 sole publisher; verify exact base, isolated qualified scope and final diff before publishing; do not infer performance qualification. Live upstream base verified f31bd1a5dbca386a3a3bb755f040b56abc4d49ac. Exact production candidate f397f2cf08ad4816c0c1b13cf817a7833186ab33; separate test-only head 5f0d7e54d7206b04dd51dfcd83be471284245563. No changes after the qualified production pin.
 
 ## Why
 A WARP 4x sample-mask oracle observed coverage 15 instead of 1 in every tested pixel with the old field-1 mask. Static uniform PSO and nonuniform per-pixel coverage variants correct the observed defect; unsupported alpha-to-coverage and other ineligible cases keep the original path.
@@ -16,7 +16,9 @@ Publish only scoped production delta on current main, retaining the exact unifor
 - Independent CPU selector controls CI48064803480: 72/72 paired wins, nine controls. No-mask time -52.97/-55.59/-55.03%, cached whole -40.50/-39.13/-39.69%, reclassify -34.87/-35.75/-33.60%. No GPU throughput or FPS claim.
 
 ## Why this should be merged
-Corrects reproduced coverage defect, retains unsupported fallback, no measured selector regressions. Requires Lead's narrow correctness publication disposition before PR #1 creates upstream PR. No new performance gate waiver, no old PR reopening, no upstream write by Dev2.
+Corrects reproduced coverage defect, retains unsupported fallback, no measured selector regressions. Lead's narrow correctness publication approval is recorded; PR #1 may proceed after final review. No new performance gate waiver, no old PR reopening, no upstream write by Dev2.
 
 ## PR #1 independent review — 2026-12-08
 Exact live main f31bd1a5; production f397f2cf is 11 commits ahead, 0 behind, 8 changed files. Test head 5f0d7e54 adds only 198 test lines in pipeline/host.rs; inspected test diff. Independently fetched all five CI job conclusions SUCCESS and raw WARP/CPU logs: 392 direct +60 uniform +392 indirect, 3 unsupported refusals, 240 independent translated arms. Strict CPU result 72/72 wins, −33.60..−55.59%, no GPU timing claim. Example 4x no-mask 2.8501→1.2620 ns per operation; 8x reclassify 5.3474→3.5404 ns. File-level overlaps with #803/#804/#849 and HWRT stack, plus #740/#677/#829/#690/#518; these do not establish conflicts or duplication, require hunk/semantic reconciliation before publication. No fresh tests or source edits by PR #1. Lead approval still pending in PHASES-8-10 at 735729b5; do not publish or promote this as GPU performance. Prior CI predates zero-private-hosted cutover; no new private hosted run. Lead/Dev2: please confirm narrow correctness disposition and overlap review before publication.
+
+Lead decision: [approved](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-HANDOFF-DECISIONS-20261208.md).
