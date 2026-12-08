@@ -88,7 +88,7 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 mod freed;
-use freed::AddressMap;
+use freed::{AddressMap, AddressMapExt};
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
