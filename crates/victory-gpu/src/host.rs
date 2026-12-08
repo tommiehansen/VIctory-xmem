@@ -1487,6 +1487,8 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    // Bounded reservation counter for fixed 256-byte readbacks only.
+    readback_small_seen: AtomicU32,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3158,6 +3160,9 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    // Keep the ordinary tuple unchanged; only arena copies have side offsets.
+    readback_arena: OnceLock<Option<ID3D12Resource>>,
+    readback_offsets: Vec<(usize, usize)>,
     after_gpu: Vec<Box<dyn Fn() + Send>>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
@@ -4431,6 +4436,10 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+    if !deferred.readback_offsets.is_empty() {
+        read_small_arena(&deferred);
+        return;
+    }
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -4465,6 +4474,66 @@ fn read_backs(list: &HostList) {
                 }
                 buffer.Unmap(0, None);
             }
+        }
+    }
+}
+
+/// Landing of mixed ordinary and fixed-footprint arena copies, in recorded order.
+fn read_small_arena(deferred: &Deferred) {
+    let arena = deferred.readback_arena.get().and_then(Option::as_ref)
+        .expect("recorded readback arena");
+    let mut offsets = deferred.readback_offsets.iter().peekable();
+    let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+    for (i, (buffer, at, layout)) in deferred.backs.iter().enumerate() {
+        let offset = if offsets.peek().is_some_and(|entry| entry.0 == i) {
+            offsets.next().map(|entry| entry.1)
+        } else { None };
+        // SAFETY: all buffers and offsets are recording-owned through completion.
+        unsafe {
+            if let Some(offset) = offset {
+                debug_assert_eq!(buffer.as_raw(), arena.as_raw());
+                if mapped.is_null() {
+                    let mut data = std::ptr::null_mut();
+                    if arena.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                        continue;
+                    }
+                    mapped = data;
+                }
+                land_small_readback(mapped.cast(), offset, *at, *layout);
+            } else {
+                if !mapped.is_null() {
+                    arena.Unmap(0, None);
+                    mapped = std::ptr::null_mut();
+                }
+                let mut data = std::ptr::null_mut();
+                if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                    land_small_readback(data.cast(), 0, *at, *layout);
+                    buffer.Unmap(0, None);
+                }
+            }
+        }
+    }
+    if !mapped.is_null() {
+        unsafe { arena.Unmap(0, None); }
+    }
+}
+
+#[inline]
+unsafe fn land_small_readback(data: *const u8, offset: usize, at: usize, [row, rows, pitch]: [usize; 3]) {
+    unsafe {
+        let from = data.add(offset);
+        for line in 0..rows {
+            std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)),
+                (at as *mut u8).add(line * pitch), row);
+        }
+        if walls_trace() && rows == 1 && row <= 96 {
+            let mut values = [0f32; 24];
+            std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), row & !3);
+            tracing::info!(
+                frame = crate::frame::current(), to = format_args!("{:#x}", at),
+                bytes = row, values = ?&values[..row / 4],
+                "walls trace: a read-back lands in title memory"
+            );
         }
     }
 }
@@ -4618,6 +4687,7 @@ impl Host {
                 allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
+                readback_small_seen: AtomicU32::new(0),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -5894,6 +5964,7 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        self.readback_small_seen.store(0, Ordering::Relaxed);
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6925,6 +6996,40 @@ impl HostList {
             deferred.bvh_writes.push((addr, addr + write_len));
         }
         write_len as u64
+    }
+
+    /// Only the fixed, small footprint participates. First two requests and
+    /// exhaustion take the ordinary path without a second deferred lock.
+    pub(crate) fn read_back_slice(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64)> {
+        if size == 256 {
+            if let Ok(slot) = self.readback_small_seen.fetch_update(
+                Ordering::Relaxed, Ordering::Relaxed, |n| (n < 129).then_some(n + 1))
+            {
+                if slot >= 2 {
+                    let deferred = self.deferred();
+                    let arena = deferred.readback_arena.get_or_init(|| host.read_back_buffer(65536));
+                    if let Some(buffer) = arena {
+                        return Some((buffer.clone(), u64::from(slot - 1) * 512));
+                    }
+                }
+            }
+        }
+        host.read_back_buffer(size).map(|buffer| (buffer, 0))
+    }
+
+    pub(crate) fn defer_read_back_at(&self, buffer: ID3D12Resource, offset: usize,
+        dst: *mut u8, layout: [usize; 3]) {
+        if offset == 0 {
+            self.defer_read_back(buffer, dst, layout);
+            return;
+        }
+        let mut deferred = self.deferred();
+        let index = deferred.backs.len();
+        if deferred.readback_offsets.is_empty() {
+            deferred.readback_offsets.reserve(127);
+        }
+        deferred.readback_offsets.push((index, offset));
+        deferred.backs.push((buffer, dst as usize, layout));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
