@@ -1,7 +1,6 @@
-//! Lean builder ownership uses one seeded set. Aligned sparse frees probe
-//! keys directly; mixed-address frees preserve exact half-open semantics.
+//! Partition ownership by address to bound sparse and dense invalidation work.
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 #[derive(Clone, Copy)]
 struct DirectHashBuilder(u64);
@@ -60,18 +59,22 @@ impl Hasher for DirectHash {
 
 
 const STRIDE: u64 = 256;
+const PAGE_SHIFT: u32 = 16;
 type Set = HashSet<u64, DirectHashBuilder>;
 
 pub(crate) struct LeanReal {
-    keys: Set,
-    unaligned: usize,
+    pages: HashMap<u64, Set, DirectHashBuilder>,
+    len: usize,
+    seed: DirectHashBuilder,
 }
 
 impl Default for LeanReal {
     fn default() -> Self {
+        let seed = DirectHashBuilder::seeded();
         Self {
-            keys: HashSet::with_hasher(DirectHashBuilder::seeded()),
-            unaligned: 0,
+            pages: HashMap::with_hasher(seed),
+            len: 0,
+            seed,
         }
     }
 }
@@ -79,63 +82,79 @@ impl Default for LeanReal {
 impl LeanReal {
     #[inline]
     pub(crate) fn contains(&self, key: &u64) -> bool {
-        self.keys.contains(key)
+        self.pages.get(&(key >> PAGE_SHIFT)).is_some_and(|page| page.contains(key))
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, key: u64) -> bool {
-        let added = self.keys.insert(key);
-        self.unaligned += usize::from(added && key & (STRIDE - 1) != 0);
+        let seed = self.seed;
+        let added = self.pages.entry(key >> PAGE_SHIFT)
+            .or_insert_with(|| HashSet::with_hasher(seed))
+            .insert(key);
+        self.len += usize::from(added);
         added
     }
 
     #[inline]
     pub(crate) fn remove(&mut self, key: &u64) -> bool {
-        let removed = self.keys.remove(key);
-        self.unaligned -= usize::from(removed && key & (STRIDE - 1) != 0);
+        let Entry::Occupied(mut entry) = self.pages.entry(key >> PAGE_SHIFT) else {
+            return false;
+        };
+        let removed = entry.get_mut().remove(key);
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        self.len -= usize::from(removed);
         removed
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.keys.len()
+        self.len
     }
 
     pub(crate) fn forget(&mut self, lo: u64, hi: u64) -> usize {
-        if lo >= hi || self.keys.is_empty() {
+        if lo >= hi || self.len == 0 {
             return 0;
         }
-        let before = self.keys.len();
-        if self.unaligned == 0 {
-            let Some(first) = lo.checked_next_multiple_of(STRIDE).filter(|first| *first < hi) else {
-                return 0;
-            };
-            let count = (hi - 1 - first) / STRIDE + 1;
-            if count <= (before as u64 / 2).max(16) {
-                for i in 0..count {
-                    self.keys.remove(&(first + i * STRIDE));
-                }
-                return before - self.keys.len();
-            }
-        }
+        let first = lo >> PAGE_SHIFT;
+        let last = (hi - 1) >> PAGE_SHIFT;
         let width = hi - lo;
-        let mut removed_unaligned = 0;
-        self.keys.retain(|v| {
-            let keep = v.wrapping_sub(lo) >= width;
-            removed_unaligned += usize::from(!keep && v & (STRIDE - 1) != 0);
-            keep
-        });
-        self.unaligned -= removed_unaligned;
-        before - self.keys.len()
+        let mut removed = 0;
+        let mut prune = |band: u64, page: &mut Set| {
+            let begin = band << PAGE_SHIFT;
+            let end = begin | ((1u64 << PAGE_SHIFT) - 1);
+            let before = page.len();
+            if lo <= begin && end < hi {
+                removed += before;
+                return false;
+            }
+            page.retain(|v| v.wrapping_sub(lo) >= width);
+            removed += before - page.len();
+            !page.is_empty()
+        };
+        if last - first + 1 <= self.pages.len() as u64 {
+            for band in first..=last {
+                if let Entry::Occupied(mut entry) = self.pages.entry(band) {
+                    if !prune(band, entry.get_mut()) {
+                        entry.remove();
+                    }
+                }
+            }
+        } else {
+            self.pages.retain(|&band, page| band < first || band > last || prune(band, page));
+        }
+        self.len -= removed;
+        removed
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.len == 0
     }
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> std::collections::BTreeSet<u64> {
-        self.keys.iter().copied().collect()
+        self.pages.values().flat_map(|page| page.iter().copied()).collect()
     }
 }
 
@@ -180,22 +199,34 @@ mod tests {
         assert_eq!(r.snapshot(),oracle);
     }
     #[test]
-    fn unaligned_count_tracks_unique_live_keys() {
+    fn page_count_tracks_unique_live_keys() {
         let mut r = LeanReal::default();
         for key in [0, 1, 257, 512, u64::MAX] {
             assert!(r.insert(key));
             assert!(!r.insert(key));
         }
-        assert_eq!(r.unaligned, 3);
+        assert_eq!(r.len(), 5);
         assert!(r.remove(&1));
         assert!(!r.remove(&1));
-        assert_eq!(r.unaligned, 2);
+        assert_eq!(r.len(), 4);
         assert_eq!(r.forget(256, 512), 1);
-        assert_eq!(r.unaligned, 1);
+        assert_eq!(r.len(), 3);
         assert!(r.remove(&u64::MAX));
-        assert_eq!(r.unaligned, 0);
+        assert_eq!(r.pages.len(), 1);
         assert_eq!(r.forget(0, 513), 2);
         assert!(r.is_empty());
+        assert!(r.pages.is_empty());
+    }
+
+    #[test]
+    fn page_range_edges_and_distant_bands_are_exact() {
+        let mut r = LeanReal::default();
+        let keys = [0, 65535, 65536, 65537, 131071, 131072, 1 << 40, u64::MAX - 1, u64::MAX];
+        for key in keys { r.insert(key); }
+        assert_eq!(r.forget(65536, 131072), 3);
+        assert_eq!(r.forget(131072, u64::MAX), 3);
+        assert_eq!(r.snapshot(), BTreeSet::from([0, 65535, u64::MAX]));
+        assert_eq!(r.len(), 3);
     }
 
     #[test]
