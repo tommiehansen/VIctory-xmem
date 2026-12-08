@@ -1,0 +1,55 @@
+name: Batch 2 packed BC7 production qualification
+on:
+  push:
+    branches: ['dev/batch2-565-20261208']
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production build and exact suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --release -p victory-formats
+          VICTORY_BCPACK_FAST_BC7=0 VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats
+          VICTORY_BCPACK_FAST_BC7=1 VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats
+      - name: Actual production switch and scalar fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in default packed scalar; do
+            case "$mode" in
+              default) fast=0; scalar=0; expected=0;;
+              packed) fast=1; scalar=0; expected=1;;
+              scalar) fast=1; scalar=1; expected=0;;
+            esac
+            if [[ "${{ matrix.os }}" == macos-latest ]]; then
+              test "$(uname -m)" = arm64
+              expected=0
+            fi
+            VICTORY_BCPACK_FAST_BC7="$fast" VICTORY_BCPACK_SCALAR="$scalar" PRC_BC7_EXPECT_PACKED="$expected" cargo test --locked --release -p victory-formats --lib batch2_bc7_activation -- --ignored --nocapture --test-threads=1 | tee "activation-$mode.log"
+            test "$(grep -c "BATCH2_BC7_ACTIVATION packed=$expected oracle=exact" "activation-$mode.log")" -eq 1
+          done
+      - name: Paired packing and full decode on x86
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VICTORY_BCPACK_SCALAR=0 cargo test --locked --release -p victory-formats --lib batch2_bc7_paired -- --ignored --nocapture --test-threads=1 | tee paired.log
+          test "$(grep -c 'BATCH2_BC7_PAIRED .*oracle=exact' paired.log)" -eq 96
+          test "$(grep -c 'BATCH2_BC7_UNAFFECTED .*oracle=exact' paired.log)" -eq 16
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bc7-${{ matrix.os }}
+          path: |
+            activation-*.log
+            paired.log
