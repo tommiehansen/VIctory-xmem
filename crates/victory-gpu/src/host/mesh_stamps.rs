@@ -312,6 +312,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "explicit production submit-hook and replay oracle"]
+    fn b9_mesh_host_occurrence_hooks() {
+        assert!(enabled(),"enable mesh diagnostics before process start");
+        let host=crate::host::host().expect("native host");
+        let record=|| {
+            let list=host.new_list().unwrap();
+            let stamp=list.mesh_begin(Some([2,3,4]),0);
+            assert!(stamp.is_some());
+            list.mesh_end(stamp);
+            list.close();
+            list
+        };
+        let pool=|| ACTIVE.get().unwrap().as_ref().unwrap();
+        let same=record();
+        // One queue signal target, two recorded occurrences: ambiguous samples are lost.
+        host.execute(&[&same,&same]);
+        {
+            let s=pool().state.lock().unwrap();
+            assert_eq!(s.counts.samples,0);
+            assert_eq!(s.counts.replayed,1);
+            assert_eq!(s.counts.lost,1);
+            assert_eq!(s.free.len(),CAPACITY-1);
+        }
+        same.reset();
+        collect_host(host);
+        assert_eq!(pool().state.lock().unwrap().free.len(),CAPACITY);
+        let one=record();
+        host.execute(&[&one]);
+        {
+            let s=pool().state.lock().unwrap();
+            assert_eq!(s.counts.samples,1);
+            assert_eq!(s.counts.direct_groups,24);
+        }
+        // Replay after collection: never double-count the already attributed sample.
+        host.execute(&[&one]);
+        one.reset();
+        collect_host(host);
+        {
+            let s=pool().state.lock().unwrap();
+            assert_eq!(s.counts.samples,1);
+            assert_eq!(s.counts.replayed,2);
+            assert_eq!(s.counts.lost,1);
+            assert_eq!(s.free.len(),CAPACITY);
+            assert!(!s.poisoned);
+        }
+        // A bad occurrence registration quarantines the independent test pool.
+        let other=MeshTimestampPool::new(host).unwrap();
+        let abandoned=host.new_list().unwrap();
+        let mut stamp=other.begin(&abandoned,None,1).unwrap();
+        stamp.end(&abandoned);
+        assert!(!stamp.note_submit(0));
+        drop(stamp);
+        other.collect(u64::MAX,0).unwrap();
+        assert!(other.state.lock().unwrap().poisoned);
+        assert!(other.begin(&abandoned,None,1).is_none());
+        abandoned.close();
+        abandoned.reset();
+        println!("B9_MESH_HOST_HOOKS_EXACT same_target=2 replay_after_collection=1 quarantine=1");
+    }
+
+    #[test]
+    #[ignore = "explicit disabled diagnostic path"]
+    fn b9_mesh_host_disabled_hooks() {
+        assert!(!enabled());
+        let host=crate::host::host().expect("native host");
+        let list=host.new_list().unwrap();
+        let start=std::time::Instant::now();
+        for _ in 0..4096 {
+            let stamp=list.mesh_begin(Some([1,1,1]),0);
+            assert!(stamp.is_none());
+            list.mesh_end(stamp);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        assert!(ACTIVE.get().is_none(),"disabled path must not initialize query storage");
+        println!("B9_MESH_DISABLED_EXACT attempts=4096 elapsed_ns={}",start.elapsed().as_nanos());
+    }
+
+    #[test]
     #[ignore = "explicit native direct and indirect mesh timestamp oracle"]
     fn b9_mesh_query_actual_dispatches() {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_SAMPLE_DESC};
