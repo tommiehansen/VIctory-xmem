@@ -27,6 +27,7 @@ jobs:
           for arm in base candidate; do
             sha=f31bd1a5dbca386a3a3bb755f040b56abc4d49ac; if [[ "$arm" == candidate ]]; then sha="$GITHUB_SHA"; fi
             git -C mesa reset --hard fec8830e9c94b1d67f3d8469467d5529fb2978cd
+            git -C mesa clean -fd
             git show "$sha:patches/mesa.patch" > "$PWD/$arm.patch"
             git -C mesa apply --check "$PWD/$arm.patch"
             git -C mesa apply "$PWD/$arm.patch"
