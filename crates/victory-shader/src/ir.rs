@@ -18,6 +18,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+mod relative;
+
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
@@ -239,7 +241,10 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
     }
     split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    let unresolved = crate::emit::bounded_relative_vgprs()
+        && relative::narrow_local(&mut blocks, wave64, vgprs);
+    let p = rename(blocks, wave64, vgprs);
+    Ok(if unresolved { relative::narrow(p) } else { p })
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -1623,7 +1628,13 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
         .ok()
         .flatten()
-        .map_or_else(Vec::new, |e| e.0)
+        .map_or_else(Vec::new, |e| {
+            let mut r = e.0;
+            if relative::supported(inst.name()) {
+                r.retain(|&reg| inst.read(reg).is_some());
+            }
+            r
+        })
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
@@ -1634,6 +1645,17 @@ fn effects(
     name: &'static str,
     lanes: u8,
     vgprs: u16,
+) -> Result<Option<Effects>, ShaderError> {
+    effects_bounded(inst, fields, name, lanes, vgprs, None)
+}
+
+fn effects_bounded(
+    inst: &Instruction,
+    fields: &Fields,
+    name: &'static str,
+    lanes: u8,
+    vgprs: u16,
+    m0_max: Option<u32>,
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
@@ -1741,7 +1763,11 @@ fn effects(
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
                 Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                    let end = m0_max.map_or(vgprs, |max| {
+                        u32::from(reg).saturating_add(max).saturating_add(1)
+                            .min(u32::from(vgprs)) as u16
+                    });
+                    out.extend((u16::from(reg)..end).map(|r| Reg::V(r as u8)));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
