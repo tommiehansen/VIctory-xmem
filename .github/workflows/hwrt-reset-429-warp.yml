@@ -1,0 +1,75 @@
+name: HWRT fresh foundation and invalidation correctness
+on:
+  push:
+    branches:
+      - hwrt/reset-429-warp-56f83d7a
+permissions:
+  contents: read
+jobs:
+  qualify:
+    name: Exact ${{ matrix.arm }} Windows/WARP
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - arm: upstream
+            ref: 56f83d7a82ec77c785d439f53d381813538ea9ae
+          - arm: foundation
+            ref: da04bcd2fa5154f16f801b3c6b84ec31261ca9b5
+          - arm: invalidation
+            ref: 64e5045ddff8cafa134d588d12fbe3bddfe57760
+    env:
+      VICTORY_D3D12_WARP: "1"
+      PIN: ${{ matrix.ref }}
+      BASE_PIN: 56f83d7a82ec77c785d439f53d381813538ea9ae
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PIN"
+          git merge-base --is-ancestor "$BASE_PIN" HEAD
+          git diff "$BASE_PIN" HEAD --check
+          git rev-parse HEAD HEAD^{tree}
+          test -z "$(git status --porcelain)"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Production compilation
+        run: cargo check --locked --release --workspace --all-targets
+      - name: HWRT and HLE production runtime tests
+        if: always() && matrix.arm != 'upstream'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib hwrt -- --test-threads=1 2>&1 | tee hwrt.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed' hwrt.log
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --test-threads=1 2>&1 | tee hle.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed' hle.log
+          cargo test --locked --release -p victory-shader --lib rayquery -- --test-threads=1 2>&1 | tee rayquery.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed' rayquery.log
+      - name: Invalidation exact production module
+        if: always() && matrix.arm == 'invalidation'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib freed -- --test-threads=1 2>&1 | tee freed.log
+          grep -F 'test result: ok. 19 passed; 0 failed' freed.log
+      - name: Full shader qualification
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --lib -- --test-threads=1 2>&1 | tee shader.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-${{ matrix.arm }}-logs
+          path: '*.log'
+          if-no-files-found: warn
