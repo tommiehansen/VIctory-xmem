@@ -109,6 +109,42 @@ fn rebuild_entries_fast(
     named.reserve(live.len());
     let mask = n - 1;
     let base = entries.as_mut_ptr();
+    // Large, irregular tables benefit from issuing independent first-slot
+    // reads ahead of the ordered insertion loop. Never reorder insertions.
+    #[cfg(target_arch = "x86_64")]
+    if live.len() >= 8192 {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        for (group, chunk) in live.chunks(16).enumerate() {
+            let mut slots = [0usize; 16];
+            for (slot, &(key, _)) in slots.iter_mut().zip(chunk) {
+                *slot = (hash_u64(key) as usize) & mask;
+                // SAFETY: every masked index lies in the live allocation.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(base.add(*slot).cast::<i8>()); }
+            }
+            for (j, (&(key, host), &slot)) in chunk.iter().zip(&slots).enumerate() {
+                if key == 0 { continue; }
+                // SAFETY: masked positions remain in bounds. Insertion and
+                // named-index order exactly match the scalar path.
+                unsafe {
+                    let first = base.add(slot);
+                    if (*first)[0] == 0 {
+                        first.write([key, host]);
+                        named.push(group * 16 + j);
+                        continue;
+                    }
+                    for step in 1..PROBES {
+                        let entry = base.add((slot + step) & mask);
+                        if (*entry)[0] == 0 {
+                            entry.write([key, host]);
+                            named.push(group * 16 + j);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (i, &(key, host)) in live.iter().enumerate() {
         if key == 0 { continue; }
         let slot = (hash_u64(key) as usize) & mask;
@@ -137,7 +173,7 @@ fn rebuild_entries_fast(
 fn fast_rebuild_preserves_all_slots_and_named_order() {
     let mut entries = Vec::new();
     let mut named = Vec::new();
-    for n in [0, 1, 63, 64, 65, 4096, 32768] {
+    for n in [0, 1, 63, 64, 65, 4096, 8191, 8192, 8193, 32768] {
         for mode in 0..5 {
             let live: Vec<_> = (0..n).map(|i| {
                 let k = match mode {
