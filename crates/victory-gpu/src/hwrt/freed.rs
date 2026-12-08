@@ -694,6 +694,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         self.iter().map(|(_, value)| value)
     }
 
+    #[inline(always)]
     pub(super) fn visit<'a>(&'a self, mut entry: impl FnMut(&'a K, &'a V)) {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => {
@@ -702,18 +703,25 @@ impl<K: AddressKey, V> AddressMap<K, V> {
                 }
             }
             Layout::Dispersed(map) => {
-                map.iter().for_each(|(key, value)| entry(key, value));
+                for (key, value) in map {
+                    entry(key, value);
+                }
             }
             Layout::Partitioned(parts) => {
-                // Use the table iterator's internal traversal for each nonempty shard.
+                // Keep direct and overflow traversal separate. No iterator
+                // dispatch for each shard and no scan of empty retained capacity.
                 for map in &parts.direct {
                     if !map.is_empty() {
-                        map.iter().for_each(|(key, value)| entry(key, value));
+                        for (key, value) in map {
+                            entry(key, value);
+                        }
                     }
                 }
                 for shard in parts.overflow.iter() {
                     if !shard.map.is_empty() {
-                        shard.map.iter().for_each(|(key, value)| entry(key, value));
+                        for (key, value) in &shard.map {
+                            entry(key, value);
+                        }
                     }
                 }
             }
