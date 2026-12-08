@@ -19,6 +19,7 @@ on:
       - 'dev/dr15-semantic-final-join-20261208'
       - 'dev/dr15-semantic-coherent-map-20261208'
       - 'dev/dr15-semantic-map-flight-20261208'
+      - 'dev/dr15-semantic-map-ranges-20261208'
   workflow_dispatch:
 permissions:
   contents: read
@@ -116,6 +117,8 @@ jobs:
           if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_MAP_OVERLAP_PRESERVED_EXACT dirty=32 uncovered=3840' -Quiet)) { exit 1 }
           if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_PERSISTENT_MAP_CPU_WRITES_EXACT replays=3 overlap=1 no_unmap=1 clean=1' -Quiet)) { exit 1 }
           if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_PERSISTENT_MAP_BIDIRECTIONAL_EXACT synchronous=1 late=1 replay=1 cpu_after_gpu=1 nested=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_PERSISTENT_MAP_FLIGHT_DEPENDENCY_EXACT writer_then_consumer=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_PERSISTENT_MAP_DISJOINT_WRITES_EXACT gpu_ranges=2 cpu_gap=1' -Quiet)) { exit 1 }
       - name: Direct linear texture readback at producer submission
         env:
           VICTORY_D3D12_WARP: '1'
