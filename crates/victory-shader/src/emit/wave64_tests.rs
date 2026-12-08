@@ -2178,6 +2178,9 @@ fn dev2_s4_closed_lds_xor_exact() {
             vop2(0x25, 2, 0, 0), // seed plus thread index
         ];
         body.extend(ds(DS_WRITE_B32, 0, 9, 2));
+        // an out-of-range write must stay in the private sink, never alias a tile cell
+        body.extend([vop1(1, 10, LIT), 4096]);
+        body.extend(ds(DS_WRITE_B32, 0, 10, 2));
         body.extend([0xBF8C_0000, 0xBF8A_0000]);
         if atomic {
             body.push(vop1(1, 6, k(0)));
