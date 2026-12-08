@@ -4308,7 +4308,7 @@ struct Ledger<T> {
 impl<T: Clone> Ledger<T> {
     fn new() -> Self {
         Self {
-            map: AddressMap::new(freed_index_on()),
+            map: AddressMap::new(),
             version: 1,
             frees: Vec::new(),
             out_of_order: 0,
@@ -6473,11 +6473,11 @@ impl HwRtManager {
             remap_sig,
             zero_table,
             tables: Mutex::new(LeasePool::aging(demote_on())),
-            registry: RwLock::new(AddressMap::new(freed_index_on())),
+            registry: RwLock::new(AddressMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(AddressMap::new(freed_index_on())),
-            validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
+            decoded_ibs: RwLock::new(AddressMap::new()),
+            validated_ibs: RwLock::new(AddressMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
             heads: Mutex::new(Vec::new()),
@@ -9698,11 +9698,6 @@ fn gathered_on() -> bool {
     *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_GATHERED").as_deref()))
 }
 
-fn freed_index_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_INDEX").as_deref()))
-}
-
 static FREES: freed::Gate = freed::Gate::new();
 thread_local! {
     static GATHERING_FREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -10486,8 +10481,8 @@ mod tests {
     /// it, not its own address, nor what starts at its end or before it.
     #[test]
     fn a_build_takes_what_is_kept_inside_its_bytes_but_its_own_address() {
-        for indexed in [false, true] {
-            let mut live = AddressMap::new(indexed);
+        for _ in 0..2 {
+            let mut live = AddressMap::new();
             for va in [0x0f00, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000, u64::MAX] {
                 live.insert(va, ());
             }
@@ -10800,7 +10795,7 @@ mod tests {
     fn a_copy_out_of_a_slot_is_sized_from_what_was_built_there() {
         const SLOT: u64 = 0x10_0000;
         const FINAL: u64 = 0x20_0000;
-        let registry = RwLock::new(AddressMap::new(false));
+        let registry = RwLock::new(AddressMap::new());
         let large = take_blas(&registry, SLOT, 1 << 20, None);
         let small = take_blas(&registry, SLOT, 64 << 10, None);
         assert!(!Arc::ptr_eq(&large, &small), "an identity holds writes of one content size");
@@ -10826,7 +10821,7 @@ mod tests {
     /// planned before it is made, at the most they may need.
     #[test]
     fn a_blas_buffer_is_made_at_the_real_size_unless_a_reader_comes_first() {
-        let registry = RwLock::new(AddressMap::new(false));
+        let registry = RwLock::new(AddressMap::new());
         let blas = take_blas(&registry, 0x1000, 1 << 20, None);
         assert_eq!(blas.sizing(Want::Write(600 << 10)), (600 << 10, Sizing::Real));
         assert_eq!(blas.sizing(Want::Read), (1 << 20, Sizing::Bound));
@@ -10892,7 +10887,7 @@ mod tests {
 
     #[test]
     fn ledger_span_specialization_matches_original_bounds_and_layouts() {
-        for indexed in [false, true] {
+        for _ in 0..2 {
             for n in [64, 512] {
                 for spans in [
                     freed::Spans::One((0, 0)),
@@ -10901,8 +10896,8 @@ mod tests {
                     freed::Spans::joined(vec![(0x10000, 0x10400), (0x11000, 0x11800)]),
                     freed::Spans::One((u64::MAX - 256, u64::MAX)),
                 ] {
-                    let mut a = AddressMap::new(indexed);
-                    let mut b = AddressMap::new(indexed);
+                    let mut a = AddressMap::new();
+                    let mut b = AddressMap::new();
                     for i in 0..n {
                         let key = 0x10000 + i * 256;
                         a.insert(key, i % 2 == 0);
@@ -11039,7 +11034,7 @@ mod tests {
         ledger.apply(3, &[built(VA, 5, 500, FLAG_ALLOW_COMPACT)]);
         assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
 
-        let registry = RwLock::new(AddressMap::new(false));
+        let registry = RwLock::new(AddressMap::new());
         let last = |r: &RwLock<AddressMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(7), &make).expect("taken");
         assert_eq!(last(&registry), 7);
@@ -12113,8 +12108,8 @@ mod tests {
         // Both ways: the new one's range holds no kept address, the kept
         // one's bytes hold the new address.
         assert_eq!(book.starts_inside(OLD + 0x200), Inside::Known(OLD));
-        for indexed in [false, true] {
-            let mut live = AddressMap::new(indexed);
+        for _ in 0..2 {
+            let mut live = AddressMap::new();
             live.insert(OLD, ());
             assert!(inside_build(&live, OLD + 0x200, 0x400).is_empty());
             live.insert(OLD + 0x200, ());
