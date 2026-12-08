@@ -417,6 +417,11 @@ pub(super) fn take(
     Some(Own { memory, copies })
 }
 
+#[cfg(test)]
+static CENSUS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static CENSUS: Mutex<Vec<(usize, usize, u64, usize, u64, usize, u128)>> = Mutex::new(Vec::new());
+
 impl Own {
     /// Records the sends into `list`; the copies start in the common state.
     ///
@@ -428,6 +433,8 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
     ) {
+        #[cfg(test)]
+        let census_started = CENSUS_ACTIVE.load(Ordering::Relaxed).then(std::time::Instant::now);
         let source = &self.memory.buffer;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -471,6 +478,29 @@ impl Own {
                 }
             }
         }
+        #[cfg(test)]
+        if let Some(started) = census_started {
+            let record_ns = started.elapsed().as_nanos();
+            let mut spans = Vec::new();
+            let mut words = 0u64;
+            let mut runs = 0usize;
+            let mut run_bytes = 0u64;
+            let mut dispatches = 0usize;
+            for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+                runs += copy.runs.len();
+                run_bytes += copy.runs.iter().map(|r| r.2 as u64).sum::<u64>();
+                if copy.pairs.1 == 0 { continue; }
+                words += u64::from(copy.pairs.1);
+                dispatches += copy.pairs.1.div_ceil(64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) as usize;
+                let start = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+                let end = start.checked_add(shadow.width()).expect("buffer span");
+                spans.push((start,end));
+            }
+            spans.sort_unstable();
+            let overlaps = spans.windows(2).filter(|w| w[0].1 > w[1].0).count()
+                + spans.iter().filter(|s| s.0 == 0 || s.0 >= s.1).count();
+            CENSUS.lock().unwrap().push((spans.len(), overlaps, words, runs, run_bytes, dispatches, record_ns));
+        }
     }
 
     /// The memory, to be kept until the submission has run.
@@ -482,6 +512,93 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the real card_before -> take -> record path; not a claim about title activation.
+    #[test]
+    #[ignore = "explicit physical scatter eligibility census"]
+    fn batch17_scatter_eligibility_census() {
+        use std::time::Instant;
+        const BYTES: usize = 4096;
+        let gpu = crate::host::host().expect("D3D12 adapter");
+        for destinations in [1usize, 8, 32, 128, 256] {
+            let mut title: Vec<Vec<u8>> = (0..destinations).map(|_| vec![0xA5; BYTES]).collect();
+            let shadows: Vec<_> = title.iter().map(|bytes| {
+                let shadow = crate::shadow::by_address(bytes.as_ptr() as u64, BYTES as u64).expect("two-sided shadow");
+                assert!(unsafe { shadow.buffer.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+                assert!(shadow.width() >= BYTES as u64);
+                shadow
+            }).collect();
+            let back = gpu.read_back_buffer((destinations * BYTES) as u64).expect("readback");
+            let list = gpu.new_list().expect("host consumer");
+            let mut execute = || {
+                list.keep(&back);
+                for (i,shadow) in shadows.iter().enumerate() {
+                    list.keep(&shadow.buffer);
+                    unsafe { list.list.CopyBufferRegion(&back, (i*BYTES) as u64, &shadow.buffer, 0, BYTES as u64); }
+                }
+                list.close();
+                gpu.execute(&[&list]);
+                list.reset();
+            };
+            for (shadow,bytes) in shadows.iter().zip(&title) {
+                shadow.placed_copy(bytes.as_ptr() as usize, bytes);
+                shadow.resend(0,BYTES);
+            }
+            execute();
+            for variant in [0u32,1] {
+                for words in [1usize,4,16,64] {
+                    for sample in 0..4 {
+                        CENSUS.lock().unwrap().clear();
+                        CENSUS_ACTIVE.store(true,Ordering::Relaxed);
+                        let begin = Instant::now();
+                        for (i,(shadow,bytes)) in shadows.iter().zip(title.iter_mut()).enumerate() {
+                            let at = bytes.as_ptr() as usize;
+                            // Sparse dword writes are separated so the actual path cannot merge into a long run.
+                            for j in 0..words {
+                                let off = j*16;
+                                let val = (0x1234_5678u32 ^ ((i as u32)<<16) ^ (j as u32) ^ ((sample as u32)<<8) ^ (variant<<24)).to_le_bytes();
+                                bytes[off..off+4].copy_from_slice(&val);
+                                shadow.placed_copy(at+off,&val);
+                                shadow.resend(off,off+4);
+                            }
+                            if variant == 1 {
+                                // A separate long copy must stay ordered with the scatter.
+                                let off = 2048;
+                                bytes[off..off+512].fill(0x20 + sample as u8);
+                                shadow.placed_copy(at+off,&bytes[off..off+512]);
+                                shadow.resend(off,off+512);
+                            }
+                        }
+                        let prep_ns = begin.elapsed().as_nanos();
+                        let start = Instant::now();
+                        execute();
+                        let submit_ns = start.elapsed().as_nanos();
+                        let wall_ns = begin.elapsed().as_nanos();
+                        CENSUS_ACTIVE.store(false,Ordering::Relaxed);
+                        let rows = CENSUS.lock().unwrap();
+                        assert_eq!(rows.len(),1,"expected one actual legacy send");
+                        let (d,overlap,pairs,runs,run_bytes,dispatches,record_ns)=rows[0];
+                        assert_eq!((d,overlap,pairs,dispatches),(destinations,0,(destinations*words) as u64,destinations));
+                        assert_eq!(runs,if variant==1 { destinations } else { 0 });
+                        assert_eq!(run_bytes,if variant==1 { (destinations*512) as u64 } else { 0 });
+                        drop(rows);
+                        unsafe {
+                            assert!(gpu.device.GetDeviceRemovedReason().is_ok());
+                            let mut ptr = std::ptr::null_mut();
+                            back.Map(0,None,Some(&mut ptr)).unwrap();
+                            assert!(!ptr.is_null());
+                            let actual=std::slice::from_raw_parts(ptr.cast::<u8>(),destinations*BYTES);
+                            for (i,bytes) in title.iter().enumerate() {
+                                assert_eq!(&actual[i*BYTES..(i+1)*BYTES],bytes.as_slice(),"destination {i}");
+                            }
+                            back.Unmap(0,None);
+                        }
+                        println!("BATCH17_SCATTER_CENSUS destinations={destinations} words={words} variant={variant} sample={sample} pairs={pairs} long_runs={runs} long_bytes={run_bytes} dispatches={dispatches} overlap={overlap} bytes={} prep_ns={prep_ns} record_ns={record_ns} submit_ns={submit_ns} wall_ns={wall_ns}",destinations*BYTES);
+                    }
+                }
+            }
+        }
+    }
 
     fn sizes<T>(things: &[(T, u64)]) -> Vec<u64> {
         let mut sizes: Vec<u64> = things.iter().map(|(_, s)| *s).collect();
