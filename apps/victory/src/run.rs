@@ -438,8 +438,10 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if execute && std::env::var("VICTORY_SEMANTIC_MEMORY_DIAGNOSTICS").as_deref() == Ok("1") {
+    #[cfg(windows)]
+    if execute && (std::env::var("VICTORY_SEMANTIC_MEMORY").as_deref() == Ok("1")
+        || (cfg!(feature = "diagnostics")
+            && std::env::var("VICTORY_SEMANTIC_MEMORY_DIAGNOSTICS").as_deref() == Ok("1"))) {
         use victory_hle::semantic_title as events;
         let lifecycle = victory_loader::semantic_events::Sinks {
             create: events::create, locked: events::locked, unlocking: events::unlocking,
@@ -452,13 +454,17 @@ pub fn run(
             regions: events::regions, transient_pool: events::transient_pool,
             flipped: events::flipped,
         };
-        // This is observation only. Unknown builds or changed code leave
-        // all native memory admission disabled, without any partial hooks.
+        // Unknown builds or changed code retain the original refresh/send
+        // path. Native mode changes only exact dirty-interval transfers.
         match unsafe { victory_loader::heap_events::install_with_lifecycle(
             hash.as_str(), image.base(), image.info().size_of_image as usize,
             lifecycle, heap,
         ) } {
-            Ok(()) => events::hooked(),
+            Ok(()) => {
+                if std::env::var("VICTORY_SEMANTIC_MEMORY").as_deref() == Ok("1") {
+                    events::hooked_native();
+                } else { events::hooked(); }
+            }
             Err(why) => tracing::warn!(%why, "semantic memory diagnostic hooks inactive"),
         }
     }
