@@ -3975,6 +3975,33 @@ fn wave_size_runs<T>(
     runs
 }
 
+// Walk contiguous ranges without allocating a temporary run vector.
+#[inline]
+fn wave_size_runs_iter<T>(
+    slots: &[T],
+    key: impl Fn(&T) -> (usize, usize, u64, u64),
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let first = slots.get(start)?;
+        let (page, rb, mut off, mut at) = key(first);
+        let mut end = start + 1;
+        while let Some(next) = slots.get(end) {
+            let (np, nr, no, na) = key(next);
+            if np != page || nr != rb || off.checked_add(8) != Some(no)
+                || at.checked_add(8) != Some(na) {
+                break;
+            }
+            off = no;
+            at = na;
+            end += 1;
+        }
+        let range = start..end;
+        start = end;
+        Some(range)
+    })
+}
+
 // A duplicated output slot must keep its original write order. Never sort
 // such a set, even if a future allocator or aliased view produces it.
 #[cfg(test)]
@@ -8840,7 +8867,11 @@ impl HwRtManager {
         }
         // Both planner variants share precisely the same singleton recorder.
         if FAST_SINGLE && batch_sizes && let [slot] = &*sized {
-            Self::record_one_wave_size(l, slot);
+            if FAST_RUN {
+                Self::record_one_wave_size_inline(l, slot);
+            } else {
+                Self::record_one_wave_size(l, slot);
+            }
             return;
         }
         Self::record_wave_postbuild_sizes_bulk::<FAST_RUN>(l, sized, batch_sizes);
@@ -8848,6 +8879,14 @@ impl HwRtManager {
 
     #[inline(never)]
     fn record_one_wave_size(
+        l: &ID3D12GraphicsCommandList4,
+        slot: &(ID3D12Resource, ID3D12Resource, u64, u64, u64),
+    ) {
+        Self::record_one_wave_size_inline(l, slot);
+    }
+
+    #[inline(always)]
+    fn record_one_wave_size_inline(
         l: &ID3D12GraphicsCommandList4,
         slot: &(ID3D12Resource, ID3D12Resource, u64, u64, u64),
     ) {
@@ -8901,7 +8940,11 @@ impl HwRtManager {
                 }
             }
         }
-        let runs = if can_batch {
+        let key = |slot: &(ID3D12Resource, ID3D12Resource, u64, u64, u64)| {
+            (slot.0.as_raw() as usize, slot.1.as_raw() as usize, slot.2, slot.3)
+        };
+        let mut runs = Vec::new();
+        if can_batch {
             // Ticket and ledger order are unchanged. Only independent
             // postbuild writes are sorted; no intervening build or copy.
             if !already_sorted {
@@ -8909,11 +8952,8 @@ impl HwRtManager {
                     (buffer.as_raw() as usize, readback.as_raw() as usize, *off)
                 });
             }
-            let runs = wave_size_runs(sized, |(buffer, readback, off, at, _)| {
-                (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
-            });
             let sources: Vec<u64> = sized.iter().map(|slot| slot.4).collect();
-            for run in &runs {
+            let emit = |run: std::ops::Range<usize>| {
                 // SAFETY: every source build ended at the wave barrier,
                 // all sources and size pages are held; one 8-byte compacted
                 // size per address, in order, within the same page.
@@ -8923,15 +8963,24 @@ impl HwRtManager {
                             DestBuffer: sized[run.start].3,
                             InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                         },
-                        &sources[run.clone()],
+                        &sources[run],
                     );
                 }
-            }
-            WAVE_SIZE_SAVED.fetch_add((sized.len() - runs.len()) as u64, Ordering::Relaxed);
-            runs
-        } else {
-            Vec::new()
-        };
+            };
+            let count = if FAST_RUN {
+                let mut count = 0;
+                for run in wave_size_runs_iter(sized, key) {
+                    emit(run);
+                    count += 1;
+                }
+                count
+            } else {
+                runs = wave_size_runs(sized, key);
+                for run in &runs { emit(run.clone()); }
+                runs.len()
+            };
+            WAVE_SIZE_SAVED.fetch_add((sized.len() - count) as u64, Ordering::Relaxed);
+        }
 
         // The sizes copied back (the transitions wait for their writes):
         // each page once, whatever number of its slots was written.
@@ -8949,9 +8998,14 @@ impl HwRtManager {
         unsafe {
             l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             if can_batch {
-                for run in &runs {
+                let copy = |run: std::ops::Range<usize>| {
                     let (buffer, readback, off, ..) = &sized[run.start];
                     l.CopyBufferRegion(readback, *off, buffer, *off, run.len() as u64 * 8);
+                };
+                if FAST_RUN {
+                    for run in wave_size_runs_iter(sized, key) { copy(run); }
+                } else {
+                    for run in &runs { copy(run.clone()); }
                 }
             } else {
                 for (buffer, readback, off, ..) in sized.iter() {
@@ -10907,6 +10961,7 @@ mod tests {
                 if unique&&!sorted {slots.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
                 assert_eq!(slots,old);
                 assert_eq!(wave_size_runs(&slots,|v|*v),wave_size_runs(&old,|v|*v));
+                assert_eq!(wave_size_runs_iter(&slots,|v|*v).collect::<Vec<_>>(),wave_size_runs(&old,|v|*v));
             }
         }
     }
@@ -10930,8 +10985,14 @@ mod tests {
                             else {(wave_sizes_unique(&slots,|v|*v),false)};
                         if unique {
                             if !sorted {slots.sort_unstable_by_key(|v|(v.0,v.1,v.2));}
-                            for r in wave_size_runs(&slots,|v|*v) {
-                                digest=digest.wrapping_add(slots[r.start].3+r.len() as u64);
+                            if new {
+                                for r in wave_size_runs_iter(&slots,|v|*v) {
+                                    digest=digest.wrapping_add(slots[r.start].3+r.len() as u64);
+                                }
+                            } else {
+                                for r in wave_size_runs(&slots,|v|*v) {
+                                    digest=digest.wrapping_add(slots[r.start].3+r.len() as u64);
+                                }
                             }
                         } else {digest=digest.wrapping_add(1);}
                         black_box(&slots);
