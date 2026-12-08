@@ -780,7 +780,10 @@ impl Registry {
     pub(crate) fn queue_persistent_map_writes(&mut self,
         writes:Vec<(crate::semantic_pieces::native::View,u64,Span,Vec<u8>,crate::host::send::StagedCapture)>)->bool{
         for (view,stamp,span,bytes,source) in &writes{
-            if !self.current(view.version) || !view.binding.mapped_stamp_current(*stamp) ||
+            let exact=self.pieces.as_ref().and_then(|book|book.existing_default(view.version))
+                .and_then(|address|self.piece_view(address,view.len))
+                .is_some_and(|current|current.same_view(view) && current.version==view.version);
+            if !exact || !self.current(view.version) || !view.binding.mapped_stamp_current(*stamp) ||
                 self.native_cpu_copy_targets(*span).as_deref()!=Some(&[(view.version,*span)][..]) ||
                 bytes.len()!=span.len() || source.len()!=span.len(){return false;}
         }
