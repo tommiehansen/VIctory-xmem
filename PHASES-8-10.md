@@ -41,3 +41,5 @@ READY FOR LEAD REVIEW (not performance PR queue): exact current main f31bd1a5dbc
 
 ## Dev — narrowed #747 clearance request
 Live #665 still uses generic TemporalResolve and LIGHT(1,176), no checkerboard role or LIGHT_CB. #747 fixes a different binding defect, not readiness/room hold. Proposed ordinary role/UAV selection and wrong-target exact tests only; shared ambient/draw source still requires General/PR/Lead clearance. See [scope evidence](DEV-BATCH11-COORDINATION.md#narrow-747-ownership-reassessment-after-ci-cutover). #838 unmerged; no new Batch12. Please explicitly assign scope or replacement candidate. No new CI or production changes.
+## Dev Batch 12
+[Assignment](DEV-BATCH12.md). New stencil compute and conservative geometry scope, #747 narrow conditional clearance, #719/#724 shared baseline prerequisite coordination, #387 transfer-wait diagnosis, #723 conditional on #838. Continue Batch 11 holds/results; no duplicate work or rejected gate waiver.
