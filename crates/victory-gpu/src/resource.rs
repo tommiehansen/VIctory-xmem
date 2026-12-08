@@ -1151,7 +1151,6 @@ enum Backing {
 #[cfg(windows)]
 struct PieceMap {
     view:crate::semantic_pieces::native::View,
-    stamp:u64,
     depth:u32,
     _lease:crate::semantic_pieces::native::MapLease,
 }
@@ -5665,18 +5664,19 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
         let len=view.len;
         let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
         if let Some(active)=state.as_mut(){
-            if !crate::semantic_observer::mapped_piece_current(*address,len,&active.view,active.stamp){
+            let Some(stamp)=active._lease.stamp()else{return E_INVALIDARG;};
+            if !crate::semantic_observer::mapped_piece_current(*address,len,&active.view,stamp){
                 return E_INVALIDARG;
             }
             let Some(depth)=active.depth.checked_add(1)else{return E_INVALIDARG;};
             active.depth=depth;
             unsafe{out.write(active.view.system as *mut u8);}
         }else{
-            let Some((snapshot,stamp,lease))=(unsafe{
+            let Some((snapshot,_stamp,lease))=(unsafe{
                 crate::semantic_observer::map_piece_snapshot(*address,len,view)
             })else{return E_INVALIDARG;};
             let data=snapshot.system as *mut u8;
-            *state=Some(Box::new(PieceMap{view:snapshot,stamp,depth:1,_lease:lease}));
+            *state=Some(Box::new(PieceMap{view:snapshot,depth:1,_lease:lease}));
             unsafe{out.write(data);}
         }
         return S_OK;
@@ -5706,8 +5706,9 @@ extern "system" fn unmap(_this: This, _sub: u32, _written: *const c_void) {
             crate::host::fail(format_args!("invalid native Piece Unmap range"));
         };
         if from!=to{
+            let Some(stamp)=active._lease.stamp()else{crate::host::fail(format_args!("native Piece Map lease expired"));};
             let Some(next)=crate::semantic_observer::unmap_piece_written(
-                *address,view.len,&active.view,active.stamp,from,to
+                *address,view.len,&active.view,stamp,from,to
             )else{crate::host::fail(format_args!("native Piece Unmap lost its mapped generation"));};
             active.view=next;
         }
