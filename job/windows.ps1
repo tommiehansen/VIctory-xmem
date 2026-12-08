@@ -5,9 +5,9 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/guest-um-source-baseline"
 cd "$RUNNER_TEMP/guest-um-source-baseline"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git cfd5adbfb49247e5f3bdfd5f5c66b55363c88caa
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 9d3777045aa730ab42870c0e531582d7d7fe8cb5
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "cfd5adbfb49247e5f3bdfd5f5c66b55363c88caa"
+test "$(git rev-parse HEAD)" = "9d3777045aa730ab42870c0e531582d7d7fe8cb5"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-gpu/src/{resource.rs,host.rs,host/place.rs,list.rs,um.rs,shadow.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
@@ -23,4 +23,4 @@ test "$(grep -c 'DEV2_724_GUEST_UM_EXACT physical=false placed=false' "$out/leas
 grep -F '1 passed; 0 failed' "$out/lease.warp.log"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Windows immutable descriptor lease proof failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Windows guest UM common-baseline proof failed: $LASTEXITCODE" }
