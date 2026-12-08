@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "df89ec2e6872a684b0a4b0f7cdd2a4daf0b384ff",
+  "inputs": {
+    "job/export.py": "c414e762bd8997d4a83294faa06de976f4bcb4bb",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch12-checkerboard-ordinary-and-cb-exact-target-readback"
+}
