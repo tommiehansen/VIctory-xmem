@@ -5,9 +5,9 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/atomic-census"
 cd "$RUNNER_TEMP/atomic-census"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git de88c685ce260529a1bab62437ec63cd0be8a7b5
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 423c9264daf338b563aaf2f25e7889140e4c3c83
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "de88c685ce260529a1bab62437ec63cd0be8a7b5"
+test "$(git rev-parse HEAD)" = "423c9264daf338b563aaf2f25e7889140e4c3c83"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-shader/src/emit/{lower.rs,atomic_census.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
@@ -21,24 +21,50 @@ grep -Fx "$name: test" "$out/test-list.txt"
 "$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/controls.log"
 grep -F 'DEV2_ATOMIC_CONTROL_PASS cases=5 external_proof=0' "$out/controls.log"
 grep -F '1 passed; 0 failed' "$out/controls.log"
-"$out/candidate.exe" 'emit::lower::tests::' --nocapture --test-threads=1 2>&1 | tee "$out/lower-corpus.log"
-grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$out/lower-corpus.log"
-grep -F 'DEV2_ATOMIC_CENSUS ' "$out/lower-corpus.log"
+name=emit::lower::atomic_census::decoded_atomic_counted_loop_controls
+grep -Fx "$name: test" "$out/test-list.txt"
+"$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/loop-controls.log"
+grep -F 'DEV2_ATOMIC_LOOP_CONTROL_PASS cases=4 external_proof=0' "$out/loop-controls.log"
+grep -F '1 passed; 0 failed' "$out/loop-controls.log"
+"$out/candidate.exe" --list --ignored | tr -d '\r' > "$out/ignored-list.txt"
+python - "$out" <<'PY'
+import re,sys
+from pathlib import Path
+out=Path(sys.argv[1])
+ignored=set((out/'ignored-list.txt').read_text().splitlines())
+names=[]
+for line in (out/'test-list.txt').read_text().splitlines():
+ if not line.startswith('emit::') or not line.endswith(': test') or line in ignored: continue
+ name=line.removesuffix(': test')
+ if name.startswith(('emit::lower::','emit::bitcode::','emit::intersect_tests::','emit::probe_tests::')): continue
+ if re.search(r'atomic|counter|buffer|store|memory|uav|wave64|waterfall|loop|reduce',name,re.I):
+  names.append(name)
+assert len(names)>=10,names
+(out/'selected-tests.txt').write_text('\n'.join(names)+'\n')
+print('DEV2_ATOMIC_BROAD_SELECTED',len(names))
+PY
+mkdir -p "$out/corpus"
+while IFS= read -r name; do
+  short="${name//::/_}"
+  "$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/corpus/$short.log"
+  grep -F '1 passed; 0 failed' "$out/corpus/$short.log"
+done < "$out/selected-tests.txt"
 python - "$out" <<'PY'
 import json,re,sys
 from pathlib import Path
 out=Path(sys.argv[1])
 rows=[]
-for line in (out/'lower-corpus.log').read_text().splitlines():
- if 'DEV2_ATOMIC_CENSUS ' not in line: continue
- row={k:int(v) for k,v in re.findall(r'([a-z_]+)=(\d+)',line)}
- assert 'adds' in row and 'local_leads' in row and row['external_proof']==0
- rows.append(row)
+for path in sorted((out/'corpus').glob('*.log')):
+ for line in path.read_text().splitlines():
+  if 'DEV2_ATOMIC_CENSUS ' not in line: continue
+  row={k:int(v) for k,v in re.findall(r'([a-z_]+)=(\d+)',line)}
+  assert 'adds' in row and 'loop_leads' in row and row['external_proof']==0
+  rows.append(row)
 assert rows
-summary={'lowerings':len(rows),'atomic_lowerings':sum(r['adds']>0 for r in rows),'adds':sum(r['adds'] for r in rows),'nonreturning':sum(r['nonreturning'] for r in rows),'local_leads':sum(r['local_leads'] for r in rows),'external_proof':0}
+summary={'tests':len(list((out/'corpus').glob('*.log'))),'lowerings':len(rows),'atomic_lowerings':sum(r['adds']>0 for r in rows),'adds':sum(r['adds'] for r in rows),'nonreturning':sum(r['nonreturning'] for r in rows),'local_leads':sum(r['local_leads'] for r in rows),'loop_leads':sum(r['loop_leads'] for r in rows),'external_proof':0}
 (out/'census.json').write_text(json.dumps(summary,indent=2))
-print('DEV2_ATOMIC_SCREEN_RESULT',json.dumps(summary))
+print('DEV2_ATOMIC_BROAD_RESULT',json.dumps(summary))
 PY
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Decoded atomic census failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Decoded atomic loop and broad corpus census failed: $LASTEXITCODE" }
