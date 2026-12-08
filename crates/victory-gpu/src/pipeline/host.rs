@@ -1549,9 +1549,12 @@ mod tests {
     pub(crate) fn b9_mesh_query_fixture() -> (ID3D12RootSignature, ID3D12PipelineState) {
         let host=host().expect("native host");
         assert!(host.mesh_shaders(), "required mesh shader support");
-        let dxc=dxc().expect("SDK dxc");
-        let dir=tempfile::tempdir().unwrap();
-        let ms=compile(&dxc,dir.path(),r#"
+        let (ms,ps)=match (std::env::var_os("DEV2_MESH_MS_DXIL"),std::env::var_os("DEV2_MESH_PS_DXIL")) {
+            (Some(ms),Some(ps))=>(std::fs::read(ms).expect("precompiled mesh fixture"),std::fs::read(ps).expect("precompiled pixel fixture")),
+            (None,None)=>{
+                let dxc=dxc().expect("SDK dxc");
+                let dir=tempfile::tempdir().unwrap();
+                (compile(&dxc,dir.path(),r#"
 struct V { float4 p : SV_Position; };
 [outputtopology("triangle")] [numthreads(1,1,1)]
 void main(out vertices V v[3],out indices uint3 t[1]) {
@@ -1561,8 +1564,10 @@ void main(out vertices V v[3],out indices uint3 t[1]) {
     v[2].p=float4(3,-1,0.5,1);
     t[0]=uint3(0,1,2);
 }
-"#,"ms_6_5");
-        let ps=compile(&dxc,dir.path(),PS,"ps_6_5");
+"#,"ms_6_5"),compile(&dxc,dir.path(),PS,"ps_6_5"))
+            }
+            _=>panic!("both precompiled fixture paths required"),
+        };
         let (root,blob)=root_signature(&host.device,&[],&[],false).unwrap();
         let mut g=GraphicsState::default();
         g.depth.DepthEnable=false.into();
