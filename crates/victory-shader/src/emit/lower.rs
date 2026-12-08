@@ -30,6 +30,16 @@ mod halves;
 
 type Why = &'static str;
 
+/// The unadjusted address and the entire adjusted load must lie in the
+/// same fixed-low-bit cell (at most one guest page). Unlike the cluster
+/// proof, do not wrap the residue: crossing a cell would change the key.
+fn same_guest_page_key(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
+    let alignment = 1u32 << bits.min(16);
+    let at = i64::from(residue & (alignment - 1)) + i64::from(offset);
+    at >= 0 && at % 4 == 0
+        && at + i64::from(words) * 4 <= i64::from(alignment)
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -4965,6 +4975,19 @@ impl<'a> Lower<'a> {
         nonuniform: bool,
         notes: usize,
     ) -> (V, V) {
+        self.memory_view_key(lo, hi, guard, store, nonuniform, notes, None)
+    }
+
+    fn memory_view_key(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
+        nonuniform: bool,
+        notes: usize,
+        key: Option<(V, V)>,
+    ) -> (V, V) {
         use super::shader::{
             MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY,
             USER_MEMORY_BASE,
@@ -4973,8 +4996,9 @@ impl<'a> Lower<'a> {
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
-        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
-        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let (key_lo, key_hi) = key.unwrap_or((lo, hi));
+        let low = self.s.m.bin(c, Bin::LShr, key_lo, k16);
+        let high = self.s.m.bin(c, Bin::And, key_hi, k8);
         let high = self.s.m.bin(c, Bin::Shl, high, k16);
         let page = self.s.m.bin(c, Bin::Or, low, high);
         // Inside the directory whatever the address (lanes that do not run
@@ -5325,6 +5349,7 @@ impl<'a> Lower<'a> {
             None | Some(Operand::Scalar { .. }) => (word(self, 0)?, word(self, 1)?),
             Some(_) => return Err("a global address with a scalar base"),
         };
+        let base = (lo, hi);
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.memory_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
@@ -5343,7 +5368,21 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            // Keep the effective address (including carry/borrow) for the
+            // actual payload and fault semantics. Only the immutable
+            // directory lookup key may be canonicalized to the base.
+            let key = if *offset != 0 && *cache == Default::default()
+                && !self.s.pixel && !self.sick && !self.loop_probe
+                && self.fault_tag.is_none() && !crate::spill::is_spilled(self.x.native)
+                && !self.idx.sections.contains_key(&b)
+            {
+                let (bits, residue) = self.s.m.low_bits_of(base.0, 8);
+                same_guest_page_key(bits, residue, i32::from(*offset), u32::from(n))
+                    .then_some(base)
+            } else {
+                None
+            };
+            let (h, byte) = self.memory_view_key(lo, hi, guard, false, true, 1, key);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -19970,6 +20009,35 @@ mod tests {
         assert!(!one_guest_page(4, 0, 4, 4));
         assert!(!one_guest_page(16, 65532, 0, 2));
         assert!(!one_guest_page(16, 1, 0, 2));
+    }
+
+    #[test]
+    fn guest_directory_base_key_requires_same_page_and_full_payload() {
+        use super::same_guest_page_key;
+        for bits in 0..=32 {
+            let stride = 1u64 << bits.min(16);
+            for residue in [0, (stride - 1).min(4), stride / 2, stride - 1] {
+                for off in [-2048,-64,-8,-4,0,4,8,24,64,2047] {
+                    for words in 1..=4 {
+                        if !same_guest_page_key(bits,residue as u32,off,words) { continue; }
+                        for base in [0x3_0000_0000u64,0x3_FFFF_0000,0x4_0000_0000,0x4_FFFF_0000] {
+                            for high in (0..65536).step_by(stride as usize) {
+                                let original=base+high+residue;
+                                let effective=original.checked_add_signed(i64::from(off)).unwrap();
+                                assert_eq!(original>>16,effective>>16);
+                                assert_eq!(original>>16,(effective+4*u64::from(words)-1)>>16);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(same_guest_page_key(6,0,24,4));
+        assert!(same_guest_page_key(6,32,-8,2));
+        assert!(!same_guest_page_key(6,0,-4,1));
+        assert!(!same_guest_page_key(16,65532,4,1));
+        assert!(!same_guest_page_key(16,65532,0,2));
+        assert!(!same_guest_page_key(6,0,64,1));
     }
 
     #[test]
