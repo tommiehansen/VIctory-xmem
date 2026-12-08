@@ -5751,29 +5751,27 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         use windows::core::Interface;
-        use victory_shader::native::{header, primitive_header as prim};
+        use victory_shader::native::header;
         victory_core::logging::init("warn");
         let cache = tempfile::tempdir().unwrap();
         crate::pipeline::use_pipeline_cache(cache.path().into());
         let host = crate::host::host().expect("a D3D12 device");
         let mut regs = [0u32; 128];
-        regs[prim::VS_OUT_CONFIG / 4] = 0x80;
-        regs[prim::POS_FORMAT / 4] = 4;
-        regs[prim::COL_FORMAT / 4] = 9;
-        regs[(header::SHADER_MASK + prim::STATE_SHIFT) / 4] = 15;
-        regs[(header::CB_COLOR_CONTROL + prim::STATE_SHIFT) / 4] = 0xcc0010;
-        regs[(header::CB_TARGET_MASK + prim::STATE_SHIFT) / 4] = 15;
-        // GFX10 merged-stage procedural triangle, one primitive indexing
-        // vertices 0,1,2. Derive a full-screen triangle from the vertex ID.
-        let primitive: &[u32] = &[
-            0xbefc03ff, 0x1003, 0xbf900009, // m0 = 3 vertices + 1 primitive, alloc
-            0x36040a81, 0x36060a82, // v2 = v5 & 1, v3 = v5 & 2
+        regs[header::VS_RSRC1 / 4] = 1;
+        regs[header::VS_OUT_CONFIG / 4] = 0;
+        regs[header::POS_FORMAT / 4] = 4;
+        regs[header::COL_FORMAT / 4] = 9;
+        regs[(header::SHADER_MASK) / 4] = 15;
+        regs[(header::CB_COLOR_CONTROL) / 4] = 0xcc0010;
+        regs[(header::CB_TARGET_MASK) / 4] = 15;
+        // traditional VS: full-screen triangle from v0 (vertex ID)
+        let vertex: &[u32] = &[
+            0x36040081, 0x36060082, // v2 = v0 & 1, v3 = v0 & 2
             0x7e040d02, 0x7e060d03, // convert to float
             0x100804ff, 0x40800000, 0x060808f3, // x = 4 * x - 1
             0x100a06ff, 0x40000000, 0x060a0af3, // y = 2 * y - 1
             0x7e0c02f0, 0x7e0e02f2, // z = .5, w = 1
-            0x7e1202ff, 0x00200400, // v9 = triangle indices
-            0xf8000941, 9, 0xf80008cf, 0x07060504, 0xbf810000,
+            0xf80008cf, 0x07060504, 0xbf810000,
         ];
         let pixel: &[u32] = &[0x7e0002f2, 0xf800180f, 0, 0xbf810000]; // white
         let meta = |n: usize| {
@@ -5781,7 +5779,7 @@ mod tests {
             words[..5].copy_from_slice(&[2, 36, n as u32, 0x440, 0x43]);
             words
         };
-        let (vs_meta, ps_meta) = (meta(primitive.len()), meta(pixel.len()));
+        let (vs_meta, ps_meta) = (meta(vertex.len()), meta(pixel.len()));
         let mut desc = [0usize; 17];
         desc[1..3].copy_from_slice(&[regs.as_ptr() as usize, size_of_val(&regs)]);
         desc[5..9].copy_from_slice(&[
@@ -5790,9 +5788,9 @@ mod tests {
             ps_meta.as_ptr() as usize,
             size_of_val(&ps_meta),
         ]);
-        desc[13..17].copy_from_slice(&[
-            primitive.as_ptr() as usize,
-            size_of_val(primitive),
+        desc[9..13].copy_from_slice(&[
+            vertex.as_ptr() as usize,
+            size_of_val(vertex),
             vs_meta.as_ptr() as usize,
             size_of_val(&vs_meta),
         ]);
