@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_RANGES: usize = 16384;
+pub(crate) const MAX_NATIVE_RANGES: usize = 32;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -43,7 +44,13 @@ struct Registry {
     reservations: BTreeMap<usize, Span>,
     gpu: Vec<Span>,
     ownership_known: bool,
-    last_write: Option<(Span, Boundary)>,
+    events: [Span; MAX_NATIVE_RANGES],
+    event_count: usize,
+    event_cut: Option<Boundary>,
+    event_sealed: bool,
+    event_overflow: bool,
+    event_consumed: bool,
+    event_ordered: bool,
     regions: Vec<Span>,
     transient: Option<Span>,
     creating: BTreeSet<usize>,
@@ -62,7 +69,10 @@ impl Default for Registry {
         Self {
             boundary: Boundary { revision: 1, epoch: 1 },
             reservations: BTreeMap::new(), gpu: Vec::new(), ownership_known: false,
-            last_write: None, regions: Vec::new(),
+            events: [Span { start: 0, end: 0 }; MAX_NATIVE_RANGES],
+            event_count: 0, event_cut: None, event_sealed: false,
+            event_overflow: false, event_consumed: false, event_ordered: true,
+            regions: Vec::new(),
             transient: None, creating: BTreeSet::new(), objects: BTreeSet::new(),
             locks: BTreeSet::new(), writes: [0; 9], bytes: 0,
             flips: 0, observed: 0, invalid_cuts: 0, poisoned: false,
@@ -79,6 +89,19 @@ impl Registry {
             self.poisoned = true; return;
         };
         self.boundary = Boundary { revision, epoch };
+        if invalidate { self.clear_events(); }
+    }
+    fn clear_events(&mut self) {
+        self.event_count = 0;
+        self.event_cut = None;
+        self.event_sealed = false;
+        self.event_overflow = false;
+        self.event_consumed = false;
+        self.event_ordered = true;
+    }
+    fn seal(&mut self) -> Boundary {
+        if self.event_cut == Some(self.boundary) { self.event_sealed = true; }
+        self.cut()
     }
     fn cut(&self) -> Boundary {
         if self.poisoned { Boundary::default() } else { self.boundary }
@@ -120,16 +143,56 @@ impl Registry {
         };
         *count = count.saturating_add(1);
         self.bytes = self.bytes.saturating_add((span.end - span.start) as u64);
+        // A new announcement after the original queue boundary starts a
+        // new group. An unrelated revision or ownership change invalidates
+        // the old group; no historical dirty authority is reused.
+        if self.event_sealed || self.event_cut != Some(self.boundary) {
+            self.clear_events();
+        }
         self.advance(false);
-        self.last_write = Some((span, self.boundary));
+        if self.event_count == MAX_NATIVE_RANGES {
+            self.event_overflow = true;
+        } else {
+            if self.event_count != 0 && self.events[self.event_count - 1].end > span.start {
+                self.event_ordered = false;
+            }
+            self.events[self.event_count] = span;
+            self.event_count += 1;
+        }
+        self.event_cut = Some(self.boundary);
     }
-    // Require the original current producer cut and one exact finalized
-    // CPU-owned range. This never authorizes skipping legacy refresh;
-    // only the already refreshed dirty bytes may be sent directly.
-    fn native_range(&self, cut: Boundary, span: Span) -> bool {
-        self.ownership_known && self.valid(cut) && cut == self.boundary
-            && self.covered_cpu_range(span)
-            && self.last_write.is_some_and(|(written, at)| at == cut && written.contains(span))
+    // Prove the whole enclosing CPU-owned interval once, then every
+    // authoritative dirty range. The ordered case is a linear merge;
+    // unordered/overlapping events are bounded and checked individually.
+    // No coverage may be inferred across gaps or a GPU-owned byte.
+    fn native_ranges(&self, cut: Boundary, base: usize, ranges: &[(usize,usize)]) -> bool {
+        if !self.ownership_known || !self.valid(cut) || cut != self.boundary
+            || self.event_cut != Some(cut) || !self.event_sealed
+            || self.event_overflow || self.event_consumed
+            || ranges.is_empty() || ranges.len() > MAX_NATIVE_RANGES {
+            return false;
+        }
+        let Some(first) = base.checked_add(ranges[0].0) else { return false; };
+        let Some(last) = base.checked_add(ranges[ranges.len()-1].1) else { return false; };
+        let Some(outer) = Span::bounds(first,last) else { return false; };
+        if !self.covered_cpu_range(outer) { return false; }
+        let events = &self.events[..self.event_count];
+        let mut i = 0;
+        let mut previous_end = first;
+        for &(at,end) in ranges {
+            let Some(a) = base.checked_add(at) else { return false; };
+            let Some(b) = base.checked_add(end) else { return false; };
+            let Some(span) = Span::bounds(a,b) else { return false; };
+            if a < previous_end || !outer.contains(span) { return false; }
+            previous_end = b;
+            if self.event_ordered {
+                while i < events.len() && events[i].end <= a { i += 1; }
+                if !events.get(i).is_some_and(|event| event.contains(span)) { return false; }
+            } else if !events.iter().any(|event| event.contains(span)) {
+                return false;
+            }
+        }
+        true
     }
     fn cards(&mut self, ranges: &[(usize, usize)]) {
         if ranges.len() > MAX_RANGES { self.poisoned = true; return; }
@@ -156,12 +219,22 @@ pub fn hooked_native() {
 
 pub(crate) fn native_enabled() -> bool { NATIVE.load(Ordering::Acquire) }
 
-pub(crate) fn native_range(at: usize, len: usize) -> bool {
+pub(crate) fn native_ranges(base: usize, ranges: &[(usize,usize)]) -> bool {
     if !native_enabled() { return false; }
-    let Some(span) = Span::new(at, len) else { return false; };
     let cut = CURRENT.with(Cell::get);
     if cut.revision == 0 { return false; }
-    REGISTRY.get().is_some_and(|r| r.lock().unwrap_or_else(|e| e.into_inner()).native_range(cut, span))
+    // Do not wait on a producer. The original dirty send remains available.
+    REGISTRY.get().and_then(|r| r.try_lock().ok())
+        .is_some_and(|r| r.native_ranges(cut,base,ranges))
+}
+
+pub(crate) fn confirm_native(base: usize, ranges: &[(usize,usize)]) -> bool {
+    let cut = CURRENT.with(Cell::get);
+    REGISTRY.get().and_then(|r| r.try_lock().ok()).is_some_and(|mut r| {
+        if !r.native_ranges(cut,base,ranges) { return false; }
+        r.event_consumed = true;
+        true
+    })
 }
 
 pub(crate) fn native_sent() { NATIVE_SENDS.fetch_add(1, Ordering::Relaxed); }
@@ -263,7 +336,7 @@ pub fn flipped() {
 
 pub(crate) fn submission_boundary() -> Boundary {
     if !active() { return Boundary::default(); }
-    REGISTRY.get().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).cut()).unwrap_or_default()
+    REGISTRY.get().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).seal()).unwrap_or_default()
 }
 
 thread_local! {
@@ -323,27 +396,60 @@ mod tests {
         let mut r = Registry::default();
         let whole = Span::new(0x1000,0x4000).unwrap();
         let dirty = Span::new(0x1200,64).unwrap();
+        let ranges = [(0x200,0x240)];
         r.reserve(whole,true);
         r.regions.push(whole);
         r.written(dirty,0);
-        assert!(!r.native_range(r.cut(),dirty),"unknown GPU ownership");
+        let cut=r.seal();
+        assert!(!r.native_ranges(cut,whole.start,&ranges),"unknown GPU ownership");
         r.cards(&[]);
-        assert!(!r.native_range(r.cut(),dirty),"ownership change invalidates event");
+        let cut=r.seal();
+        assert!(!r.native_ranges(cut,whole.start,&ranges),"ownership change invalidates event");
         r.written(dirty,0);
-        let old=r.cut();
-        assert!(r.native_range(old,dirty));
-        assert!(!r.native_range(old,whole),"unannounced bytes");
+        let old=r.seal();
+        assert!(r.native_ranges(old,whole.start,&ranges));
+        assert!(!r.native_ranges(old,whole.start,&[(0,0x4000)]),"unannounced bytes");
         r.written(Span::new(0x1300,64).unwrap(),0);
-        assert!(!r.native_range(old,dirty),"stale submission boundary");
-        assert!(!r.native_range(r.cut(),dirty),"different latest event");
+        let cut=r.seal();
+        assert!(!r.native_ranges(old,whole.start,&ranges),"stale submission boundary");
+        assert!(!r.native_ranges(cut,whole.start,&ranges),"different event group");
         r.cards(&[(0x1200,0x1240)]);
         r.written(dirty,0);
-        assert!(!r.native_range(r.cut(),dirty),"GPU-owned bytes");
+        let cut=r.seal();
+        assert!(!r.native_ranges(cut,whole.start,&ranges),"GPU-owned bytes");
         r.cards(&[]);
         r.written(dirty,0);
-        assert!(r.native_range(r.cut(),dirty));
+        let cut=r.seal();
+        assert!(r.native_ranges(cut,whole.start,&ranges));
         r.invalidate(Some(whole));
-        assert!(!r.native_range(r.cut(),dirty),"remapped reservation");
+        assert!(!r.native_ranges(cut,whole.start,&ranges),"remapped reservation");
+    }
+    #[test]
+    fn bounded_ordered_event_group_exact() {
+        let mut r=Registry::default();
+        let whole=Span::new(0x1000,0x8000).unwrap();
+        r.reserve(whole,true);
+        r.regions.push(whole);
+        r.cards(&[]);
+        let ranges:Vec<_>=(0..MAX_NATIVE_RANGES).map(|i|(i*128,i*128+64)).collect();
+        for &(a,b) in &ranges { r.written(Span::new(whole.start+a,b-a).unwrap(),0); }
+        let cut=r.seal();
+        assert!(r.native_ranges(cut,whole.start,&ranges));
+        assert!(!r.native_ranges(cut,whole.start,&[(0,192)]),"unannounced gap");
+        assert!(!r.native_ranges(cut,whole.start,&[(128,192),(0,64)]),"unordered dirty plan");
+        r.event_consumed=true;
+        assert!(!r.native_ranges(cut,whole.start,&ranges),"one-shot proof");
+        for &(a,b) in &ranges { r.written(Span::new(whole.start+a,b-a).unwrap(),0); }
+        r.written(Span::new(whole.start+4096,64).unwrap(),0);
+        let overflow=r.seal();
+        assert!(!r.native_ranges(overflow,whole.start,&ranges),"overflow falls back");
+        for &(a,b) in ranges.iter().rev() { r.written(Span::new(whole.start+a,b-a).unwrap(),0); }
+        let reversed=r.seal();
+        assert!(r.native_ranges(reversed,whole.start,&ranges),"bounded unordered events");
+        r.cards(&[(whole.start+80,whole.start+96)]);
+        for &(a,b) in &ranges { r.written(Span::new(whole.start+a,b-a).unwrap(),0); }
+        let mixed=r.seal();
+        assert!(!r.native_ranges(mixed,whole.start,&ranges),"GPU gap conservatively falls back");
     }
     #[test]
     fn malformed_event_and_overflow_fail_closed() {
