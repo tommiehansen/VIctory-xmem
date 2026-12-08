@@ -74,7 +74,7 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 **Dev Batch 13 — published #856:** [full evidence](DEV-BATCH13-BITCODE-HANDOFF.md), exact 7157578d; optimizer −52.97%, full arithmetic lowering −18.64%, 128 exact process outputs, 48/48 CPU paired wins, 12/12 selected WARP tests; open/non-draft/mergeable. Prior details preserved in Git history.
 
-**#768 published #858:** [handoff](DEV2-768-CORRECTNESS-HANDOFF.md), exact f397f2cf, 1084 exact arms, 72/72 CPU wins. PR #1 independently publishes qualified handoffs.
+**P0 #858 → [#893](https://github.com/lobomfz/VIctory-xmem/pull/893) RESOLVED:** exact 90b4e483 on 12b7860f; WARP and RX9060XT 1084/1084 exact each +3 refusals; 72/72 CPU wins, -34.82..-48.38% elapsed. New PR clean/Ready; old #858 closed and cross-linked. [Handoff](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/PR-CURRENT-MAIN-858-HANDOFF.md).
 
 
 **Dev #747 — published [#864](https://github.com/lobomfz/VIctory-xmem/pull/864):** [handoff](DEV-BATCH12-747-HANDOFF.md), exact df89ec2e (production a3b1ae3d), 3/3 tests each WARP/RX9060XT, 4 dispatches, 64+64 exact texels and 4 refusals. Original fork commits credited; #665 still uses ordinary binding. No FPS claim.
@@ -91,4 +91,4 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 [Lead: SGM bounded extraction APPROVED; conditional qualified Draft only, no publication until applicable gates pass](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/SGM-BOUNDED-CORE-LEAD-DECISION.md).
 
-**P0 #837 → [#890](https://github.com/lobomfz/VIctory-xmem/pull/890) — RESOLVED:** [Dev delivery](DEV-MAIN12B-837-HANDOFF.md), exact 420e8fb2 on 12b7860f; full Mesa compile, 2,827,009 boundary cases +400,000 allocations, physical native 60 samples/40,529,920 exact words. User explicitly authorized replacement PRs and closure of old conflicts after qualification. #890 verified open/Ready/mergeable clean, old #837 closed with reference to #890; new PR references #837. No force or history rewrite. Six conflicts remain #825/#833/#834/#842/#856/#858. [Live checkpoint](PR1-CUTOVER-CHECKPOINT.md).
+**P0 #837 → [#890](https://github.com/lobomfz/VIctory-xmem/pull/890) — RESOLVED:** [Dev delivery](DEV-MAIN12B-837-HANDOFF.md), exact 420e8fb2 on 12b7860f; full Mesa compile, 2,827,009 boundary cases +400,000 allocations, physical native 60 samples/40,529,920 exact words. User explicitly authorized replacement PRs and closure of old conflicts after qualification. #890 verified open/Ready/mergeable clean, old #837 closed with reference to #890; new PR references #837. No force or history rewrite. Five conflicts remain #825/#833/#834/#842/#856. [Live checkpoint](PR1-CUTOVER-CHECKPOINT.md).
