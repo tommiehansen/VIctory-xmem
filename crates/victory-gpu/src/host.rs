@@ -6612,11 +6612,13 @@ impl HostList {
             }
         }
         let capacity = size.next_multiple_of(64 << 10);
-        drop(d);
+        // The native allocation does not enter Deferred. Keep this recording's
+        // existing lock so another reservation cannot replace the cursor.
         let Some(buffer) = host.read_back_buffer(capacity) else {
+            drop(d);
             return host.read_back_buffer(size).map(|buffer| (buffer, 0));
         };
-        self.deferred().back_cursor = Some((buffer.clone(), size, capacity));
+        d.back_cursor = Some((buffer.clone(), size, capacity));
         Some((buffer, 0))
     }
 
