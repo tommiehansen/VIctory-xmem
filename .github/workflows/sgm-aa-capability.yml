@@ -1,0 +1,52 @@
+name: SGM - offline A/A measurement capability audit
+on:
+  push:
+    branches:
+      - 'ci/sgm-measurement-capability-20261209'
+    paths:
+      - 'validation/sgm-aa-capability.py'
+      - '.github/workflows/sgm-aa-capability.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  placebo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify immutable original assessment artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/runs/48185514752 > run.json
+          python - <<'PY'
+          import json
+          r=json.load(open('run.json'))
+          assert r['head_sha']=='550c8fa7514c24984d0e3a18c335b62268861a57'
+          assert r['status']=='completed' and r['conclusion']=='failure'
+          PY
+          gh api repos/${{ github.repository }}/actions/artifacts/16229388515 > artifact.json
+          python - <<'PY'
+          import json
+          a=json.load(open('artifact.json'))
+          assert a['name']=='sgm-precision-assessment' and not a['expired']
+          assert a['workflow_run']['id']==48185514752
+          assert a['digest']=='sha256:1668f2df343062c37876154fd95af59cdda9af412586cb0c9dcc3e9e1d176f18'
+          PY
+          gh api repos/${{ github.repository }}/actions/artifacts/16229388515/zip > evidence.zip
+          echo '1668f2df343062c37876154fd95af59cdda9af412586cb0c9dcc3e9e1d176f18  evidence.zip' | sha256sum -c -
+          unzip -q evidence.zip -d evidence
+          git fetch --no-tags --depth=1 origin 4145b13e4a7ef5497e282f0fa4681170a3437eb8
+          git show FETCH_HEAD:validation/dr15-replay-assess.py > assessor.py
+          test "$(git hash-object assessor.py)" = eb38af9e453fefd7ad858c21ff74edd5d39f15ec
+          python assessor.py --self-test
+      - name: Enumerate fixed balanced placebo labels on identical baseline
+        shell: bash
+        run: python validation/sgm-aa-capability.py --assessor assessor.py --logs evidence --output capability.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sgm-aa-capability
+          path: capability.json
