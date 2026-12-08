@@ -549,23 +549,30 @@ enum Arg {
 
 // Attach preparation proof to the current driver publication cache.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct RootPrepared { epoch:u64, heap:usize, address:u64, access:u8 }
+struct RootPrepared { epoch:u64, heap:usize, address:u64, generation:u32, access:u8 }
 impl RootPrepared {
-    fn covers(&self,epoch:u64,heap:usize,address:u64,access:u8)->bool {
-        self.epoch==epoch && self.heap==heap && self.address==address
+    fn covers(&self,epoch:u64,heap:usize,address:u64,generation:u32,access:u8)->bool {
+        self.generation==generation && self.heap==heap && self.address==address && self.epoch==epoch
             && (self.access==access || (self.access==3 && access==2))
     }
 }
 #[cfg(test)]
 #[test]
 fn pr_root_table_empty_proof() {
-    let p=RootPrepared{epoch:1,heap:5,address:16,access:3};
-    assert!(p.covers(1,5,16,2));
-    assert!(p.covers(1,5,16,3));
+    let p=RootPrepared{epoch:1,heap:5,address:16,generation:7,access:3};
+    assert!(p.covers(1,5,16,7,2));
+    assert!(p.covers(1,5,16,7,3));
+    assert!(!p.covers(1,5,16,8,3));
     for (epoch,heap,address,access) in [(2,5,16,3),(1,6,16,3),(1,5,17,3),(1,5,16,1),(1,5,16,4)] {
-        assert!(!p.covers(epoch,heap,address,access));
+        assert!(!p.covers(epoch,heap,address,7,access));
     }
-    assert!(!RootPrepared{access:2,..p}.covers(1,5,16,3));
+    assert!(!RootPrepared{access:2,..p}.covers(1,5,16,7,3));
+    let mut sent=Sent::default();
+    sent.root_generation=u32::MAX;
+    sent.at(false,0).root_prepared=Some(p);
+    sent.clear_root_proofs();
+    assert_eq!(sent.root_generation,0);
+    assert!(sent.at(false,0).root_prepared.is_none());
 }
 #[cfg(test)]
 thread_local! {
@@ -596,18 +603,23 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    root_generation:u32,
 }
 
 impl Sent {
     fn root_prepared(&self,list:&HostList,compute:bool,param:u32,heap:usize,address:u64,access:u8)->bool {
         self.had[usize::from(compute)].get(param as usize).is_some_and(|h|
-            h.kind==Arg::Table as u8 && h.root_prepared.is_some_and(|p|p.covers(list.epoch(),heap,address,access)))
+            h.kind==Arg::Table as u8 && h.root_prepared.is_some_and(|p|p.generation==self.root_generation && p.heap==heap && p.address==address && p.covers(list.epoch(),heap,address,self.root_generation,access)))
     }
     fn root_publish(&mut self,list:&HostList,compute:bool,param:u32,heap:usize,address:u64,access:u8) {
-        self.at(compute,param).root_prepared=Some(RootPrepared{epoch:list.epoch(),heap,address,access});
+        let proof=RootPrepared{epoch:list.epoch(),heap,address,generation:self.root_generation,access};
+        self.at(compute,param).root_prepared=Some(proof);
     }
     fn clear_root_proofs(&mut self) {
-        for h in self.had.iter_mut().flatten() {h.root_prepared=None;}
+        self.root_generation=self.root_generation.wrapping_add(1);
+        if self.root_generation==0 {
+            for h in self.had.iter_mut().flatten() {h.root_prepared=None;}
+        }
     }
     fn begin(&mut self, compute: bool) {
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
