@@ -3,6 +3,7 @@
 //! No title/registry activation until the new-main ownership audit passes.
 use super::*;
 use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
 
 struct Arena {
     memory: Arc<Memory>,
@@ -100,6 +101,179 @@ impl Single {
     // Only after consumer completion, not after recording or queue submission.
     unsafe fn finish(self) {
         if let Ok(memory) = Arc::try_unwrap(self.capture.memory) { give_back(memory); }
+    }
+}
+
+// A narrow explicit native consumer contract. This is not a second title
+// memory registry: the resource is allocated here, never a legacy shadow.
+// No GPU write, address-directory, alias, or title-hook admission is enabled.
+const MAX_PENDING: usize = 16 << 20;
+const MAX_EVENTS: usize = 16384;
+
+pub(in crate::host) struct Replica {
+    destination: ID3D12Resource,
+    width: usize,
+    arena: Arena,
+    pending: VecDeque<(u64, Single)>,
+    pending_bytes: usize,
+    revision: u64,
+    consumed: u64,
+    poisoned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::host) struct Cut {
+    revision: u64,
+    identity: usize,
+}
+
+pub(in crate::host) struct Batch {
+    writes: Vec<Single>,
+    ranges: Vec<(usize, usize, usize, usize)>,
+}
+
+impl Replica {
+    // The destination is private to this owner. An explicit initial seed
+    // must succeed before the replica can be used, with no excluded bytes.
+    pub(in crate::host) fn new(host: &Host, initial: &[u8]) -> Option<Self> {
+        if initial.is_empty() || initial.len() > MAX_PENDING { return None; }
+        let mut arena = Arena::new(host, MAX_PENDING)?;
+        let destination = host.uav_buffer(initial.len() as u64)?;
+        let seed = Single::new(arena.capture(initial)?, destination.clone(), initial.len(), &[], 0, true)?;
+        let mut pending = VecDeque::new();
+        pending.try_reserve(1).ok()?;
+        pending.push_back((1, seed));
+        Some(Self { destination, width: initial.len(), arena, pending,
+            pending_bytes: initial.len(), revision: 1, consumed: 0, poisoned: false })
+    }
+
+    pub(in crate::host) fn resource(&self) -> &ID3D12Resource { &self.destination }
+
+    // One exclusive owner; the producer supplies stable bytes at the event.
+    // Once a private replica has been exposed, failed capture cannot silently
+    // revert to a different resource. Poison and reject subsequent consumers.
+    pub(in crate::host) fn announce(&mut self, host: &Host, at: usize, bytes: &[u8]) -> bool {
+        if self.poisoned { return false; }
+        let result = self.announce_inner(host, at, bytes);
+        if result.is_none() { self.poisoned = true; }
+        result.is_some()
+    }
+
+    fn announce_inner(&mut self, host: &Host, at: usize, bytes: &[u8]) -> Option<()> {
+        let n = bytes.len();
+        if n == 0 || at.checked_add(n)? > self.width
+            || self.pending_bytes.checked_add(n)? > MAX_PENDING || self.pending.len() >= MAX_EVENTS {
+            return None;
+        }
+        let revision = self.revision.checked_add(1)?;
+        self.pending.try_reserve(1).ok()?;
+        if self.pending.is_empty() { self.arena.rewind_if_idle(); }
+        let capture = match self.arena.capture(bytes) {
+            Some(capture) => capture,
+            None => {
+                // Allocation is outside any title/ownership lock. A detached
+                // batch keeps its old arena alive through the consumer fence.
+                let mut next = Arena::new(host, MAX_PENDING)?;
+                let capture = next.capture(bytes)?;
+                let previous = std::mem::replace(&mut self.arena, next);
+                previous.finish();
+                capture
+            }
+        };
+        let single = Single::new(capture, self.destination.clone(), self.width, &[], at, false)?;
+        self.pending.push_back((revision, single));
+        self.pending_bytes += n;
+        self.revision = revision;
+        Some(())
+    }
+
+    pub(in crate::host) fn cut(&self) -> Cut {
+        Cut { revision: self.revision, identity: self.destination.as_raw() as usize }
+    }
+
+    pub(in crate::host) fn prepare(&mut self, cut: Cut) -> Result<Option<Batch>, ()> {
+        if self.poisoned || cut.identity != self.destination.as_raw() as usize
+            || cut.revision == 0 || cut.revision < self.consumed || cut.revision > self.revision {
+            return Err(());
+        }
+        let count = self.pending.partition_point(|(revision, _)| *revision <= cut.revision);
+        if count == 0 {
+            self.consumed = cut.revision;
+            return Ok(None);
+        }
+        let mut writes = Vec::new();
+        writes.try_reserve_exact(count).map_err(|_| ())?;
+        for _ in 0..count {
+            let (_, write) = self.pending.pop_front().expect("counted native capture");
+            self.pending_bytes -= write.capture.len;
+            writes.push(write);
+        }
+        let ranges = resolve_ranges(&writes);
+        self.consumed = cut.revision;
+        Ok(Some(Batch { writes, ranges }))
+    }
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        // Pending events were never submitted. Submitted ones are held by
+        // CardPlan, not this owner. Only an unshared allocation can recycle.
+        self.pending.clear();
+    }
+}
+
+// Last event wins on overlap. The singleton and ordered-disjoint cases
+// require no interval tree; only conflicting writes use the overlay.
+fn resolve_ranges(writes: &[Single]) -> Vec<(usize, usize, usize, usize)> {
+    let mut previous_end = 0;
+    if writes.iter().all(|w| {
+        let ordered = w.at >= previous_end;
+        previous_end = w.at + w.capture.len;
+        ordered
+    }) {
+        return writes.iter().enumerate().map(|(i, w)| (w.at, w.at + w.capture.len, i, 0)).collect();
+    }
+    let mut map: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
+    for (i, w) in writes.iter().enumerate() {
+        let a = w.at;
+        let b = a + w.capture.len;
+        let first = map.range(..=a).next_back().filter(|(_, (end, _, _))| *end > a)
+            .map_or(a, |(&start, _)| start);
+        let keys: Vec<_> = map.range(first..b).map(|(&start, _)| start).collect();
+        for start in keys {
+            let (end, source, offset) = map.remove(&start).expect("existing native interval");
+            if start < a { map.insert(start, (a, source, offset)); }
+            if end > b { map.insert(b, (end, source, offset + b - start)); }
+        }
+        map.insert(a, (b, i, 0));
+    }
+    map.into_iter().map(|(a, (b, source, offset))| (a, b, source, offset)).collect()
+}
+
+impl Batch {
+    pub(in crate::host) fn destination(&self) -> &ID3D12Resource {
+        &self.writes[0].destination
+    }
+
+    pub(in crate::host) fn counts(&self) -> (u64, u64) {
+        (self.ranges.iter().map(|(a, b, _, _)| (b - a) as u64).sum(), self.ranges.len() as u64)
+    }
+
+    // The unchanged host CardPlan owns this batch through the consumer fence.
+    pub(in crate::host) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+        if let [write] = self.writes.as_slice() {
+            unsafe { write.record(list); }
+            return;
+        }
+        for &(a, b, i, offset) in &self.ranges {
+            let write = &self.writes[i];
+            unsafe { list.CopyBufferRegion(&write.destination, a as u64,
+                &write.capture.memory.buffer, (write.capture.offset + offset) as u64, (b - a) as u64); }
+        }
+    }
+
+    pub(in crate::host) unsafe fn finish(self) {
+        for write in self.writes { unsafe { write.finish(); } }
     }
 }
 
