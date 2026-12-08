@@ -656,58 +656,6 @@ fn same_scissors(a: &[RECT], b: &[RECT]) -> bool {
     }
 }
 
-// Raster state is usually one viewport/rect. Store up to four directly,
-// retaining the ordinary dynamically sized fallback for larger guest arrays.
-struct RasterValues<T: Copy + Default> {
-    inline: [T;4],
-    len: usize,
-    overflow: Vec<T>,
-}
-impl<T: Copy + Default> Default for RasterValues<T> {
-    fn default()->Self { Self {inline:[T::default();4],len:0,overflow:Vec::new()} }
-}
-impl<T: Copy + Default> std::ops::Deref for RasterValues<T> {
-    type Target=[T];
-    fn deref(&self)->&[T] {
-        if self.len<=4 { &self.inline[..self.len] } else { &self.overflow }
-    }
-}
-impl<T: Copy + Default> RasterValues<T> {
-    fn clear(&mut self) { self.len=0; self.overflow.clear(); }
-    #[inline]
-    fn replace(&mut self, values:&[T], same:impl Fn(&[T],&[T])->bool)->bool {
-        let n=values.len();
-        if n==1 && self.len==1 {
-            if same(&self.inline[..1], values) { return false; }
-            self.inline[0]=values[0];
-            return true;
-        }
-        if n==4 && self.len==4 {
-            // Fixed width lets the compiler fuse the common four-value
-            // comparison and the inline update without slice dispatch.
-            if same(&self.inline,values) { return false; }
-            self.inline.copy_from_slice(values);
-            return true;
-        }
-        if n>1 && self.len==n {
-            let old:&[T]=self;
-            // Last element first avoids a complete equality scan when the
-            // final viewport/scissor changes, a common multi-view case.
-            if same(&old[n-1..],&values[n-1..]) &&
-                (n==1 || same(&old[..n-1],&values[..n-1])) { return false; }
-        }
-        if n<=4 {
-            self.inline[..n].copy_from_slice(values);
-            if self.len>4 { self.overflow.clear(); }
-        } else {
-            self.overflow.clear();
-            self.overflow.extend_from_slice(values);
-        }
-        self.len=n;
-        true
-    }
-}
-
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -744,8 +692,8 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
-    viewports: RasterValues<D3D12_VIEWPORT>,
-    scissors: RasterValues<RECT>,
+    viewports: Vec<D3D12_VIEWPORT>,
+    scissors: Vec<RECT>,
     #[cfg(test)]
     prc_baseline_viewports: Vec<D3D12_VIEWPORT>,
     #[cfg(test)]
@@ -1839,14 +1787,18 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
-        if !self.viewports.replace(viewports,same_viewports) {return;}
+        if same_viewports(&self.viewports, viewports) { return; }
+        self.viewports.clear();
+        self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
         #[cfg(test)]
         { self.raster_publications[1] += 1; }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if !self.scissors.replace(rects,same_scissors) {return;}
+        if same_scissors(&self.scissors, rects) { return; }
+        self.scissors.clear();
+        self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
         #[cfg(test)]
         { self.raster_publications[2] += 1; }
@@ -8096,28 +8048,36 @@ fn prc_raster_actual_recording_paired() {
 #[cfg(test)]
 #[test]
 fn pr_raster_inline_overflow_exact() {
-    let v=D3D12_VIEWPORT{TopLeftX:0.0,Width:128.0,Height:64.0,MaxDepth:1.0,..Default::default()};
-    let mut values=RasterValues::<D3D12_VIEWPORT>::default();
+    let host=crate::host::host().expect("D3D12 host");
+    let list=host.new_list().expect("recording");
+    let mut state=State::default();
+    let v=D3D12_VIEWPORT{Width:128.0,Height:64.0,MaxDepth:1.0,..Default::default()};
+    let r=RECT{left:0,top:0,right:128,bottom:64};
     for n in [1,4,16,2,0,5,4,1] {
         let mut next=vec![v;n];
-        assert!(values.replace(&next,same_viewports));
-        assert_eq!(values.len(),n);
-        if n!=0 {
-            assert!(same_viewports(&values,&next));
-            assert!(!values.replace(&next,same_viewports));
+        let rects=vec![r;n];
+        state.set_viewports(&list,&next);
+        state.set_scissors(&list,&rects);
+        assert_eq!(state.viewports.len(),n);
+        assert_eq!(state.scissors.len(),n);
+        let before=state.raster_publications;
+        if n>0 {
+            state.set_viewports(&list,&next);
+            state.set_scissors(&list,&rects);
+            assert_eq!(state.raster_publications,before);
             next[n-1].TopLeftX=-0.0;
-            assert!(values.replace(&next,same_viewports));
-            assert!(same_viewports(&values,&next));
-        } else { assert!(values.replace(&[],same_viewports)); }
+            state.set_viewports(&list,&next);
+            assert_eq!(state.raster_publications[1],before[1]+1);
+            assert!(same_viewports(&state.viewports,&next));
+        } else {
+            state.set_viewports(&list,&[]);
+            state.set_scissors(&list,&[]);
+            assert_eq!(state.raster_publications[1],before[1]+1);
+            assert_eq!(state.raster_publications[2],before[2]+1);
+        }
     }
-    values.clear();
-    assert!(values.is_empty());
-    assert!(values.replace(&[v],same_viewports));
-    let r=RECT{left:0,top:0,right:128,bottom:64};
-    let mut rects=RasterValues::<RECT>::default();
-    for n in [4,16,1,0,5,4] {
-        let next=vec![r;n];
-        assert!(rects.replace(&next,same_scissors));
-        if n!=0 { assert!(same_scissors(&rects,&next)); assert!(!rects.replace(&next,same_scissors)); }
-    }
+    state.reset(std::ptr::null_mut());
+    assert!(state.viewports.is_empty());
+    assert!(state.scissors.is_empty());
+    unsafe {list.list.Close().unwrap();}
 }
