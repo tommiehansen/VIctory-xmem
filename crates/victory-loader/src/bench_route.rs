@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use victory_core::bench::{self, Route, RouteState};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, EXCEPTION_RECORD, FlushInstructionCache, RtlUnwindEx,
+    CONTEXT, EXCEPTION_RECORD, FlushInstructionCache, ReadProcessMemory, RtlUnwindEx,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
@@ -112,8 +112,10 @@ const LOST_FRAMES: i64 = 90;
 const HOLD_Z: f32 = 300.0;
 /// The time constant of the flight's ground-follow smoothing, in seconds.
 const GROUND_SMOOTH: f32 = 0.33;
-/// From the player's first appearance to the route's start.
+/// Sustained player-control evidence before changing the world.
 const SETTLE: Duration = Duration::from_secs(15);
+const READY_POLL: Duration = Duration::from_millis(250);
+const READY_MAX_GAP: Duration = Duration::from_secs(1);
 /// The drive: a waypoint is reached within this many metres; a leg not
 /// done in [`LEG_LIMIT`] stops the route, so its figures are not reported
 /// as a completed route. The limit is well above the 31-155 s legs seen in
@@ -766,13 +768,104 @@ impl Spawning {
 // The routes
 // ---------------------------------------------------------------------------
 
+// The action IDs and table layout are already used by native keyboard input.
+// A valid player handle alone is not evidence that the player can be controlled.
+const ACTION_STRIDE: usize = 0x160;
+const MAX_ACTIONS: usize = 4096;
+
+fn control_actions_ready(actions: &[u8]) -> bool {
+    use crate::keyboard_events::{MENU_ACTIONS, PLAY_ACTION, VEH_ACCEL_ACTION};
+    if actions.is_empty() || actions.len() % ACTION_STRIDE != 0 {
+        return false;
+    }
+    let mut movement = false;
+    for action in actions.chunks_exact(ACTION_STRIDE) {
+        let id = u32::from_le_bytes(action[0x128..0x12c].try_into().unwrap());
+        let flags = u32::from_le_bytes(action[0x158..0x15c].try_into().unwrap());
+        if flags & 2 == 0 {
+            continue;
+        }
+        if MENU_ACTIONS.contains(&id) || id == joaat(b"INPUT_SKIP_CUTSCENE") {
+            return false;
+        }
+        movement |= id == PLAY_ACTION || id == VEH_ACCEL_ACTION;
+    }
+    movement
+}
+
+/// Snapshot the input table without dereferencing a potentially stale pointer.
+/// An unreadable or changing table is not ready. This is only used before setup.
+fn control_ready(base: usize) -> bool {
+    use crate::keyboard_events::{ACTION_ARRAY, ACTION_COUNT};
+    let read = |address: usize, out: &mut [u8]| {
+        let mut got = 0;
+        // SAFETY: the destination is our live slice; Windows checks the source.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                address as *const _,
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut got,
+            )
+        };
+        ok != 0 && got == out.len()
+    };
+    let (Some(count_at), Some(array_at)) = (
+        base.checked_add(ACTION_COUNT),
+        base.checked_add(ACTION_ARRAY),
+    ) else {
+        return false;
+    };
+    let header = || {
+        let mut count = [0; 4];
+        let mut array = [0; size_of::<usize>()];
+        if !read(count_at, &mut count) || !read(array_at, &mut array) {
+            return None;
+        }
+        Some((u32::from_le_bytes(count) as usize, usize::from_le_bytes(array)))
+    };
+    let Some((count, array)) = header() else {
+        return false;
+    };
+    if !(1..=MAX_ACTIONS).contains(&count) || array == 0 {
+        return false;
+    }
+    let mut actions = vec![0; count * ACTION_STRIDE];
+    read(array, &mut actions)
+        && header() == Some((count, array))
+        && control_actions_ready(&actions)
+}
+
+#[derive(Default)]
+struct PlayerReady {
+    since: Option<(Entity, Instant)>,
+    last_probe: Option<Instant>,
+}
+
+impl PlayerReady {
+    fn observe(&mut self, now: Instant, player: Option<Entity>) -> bool {
+        if self.last_probe.is_some_and(|last| now.duration_since(last) > READY_MAX_GAP) {
+            self.since = None;
+        }
+        self.last_probe = Some(now);
+        let Some(player) = player.filter(|p| p.valid()) else {
+            self.since = None;
+            return false;
+        };
+        if let Some((previous, since)) = self.since
+            && previous == player
+        {
+            return now.duration_since(since) >= SETTLE;
+        }
+        self.since = Some((player, now));
+        false
+    }
+}
+
 enum Phase {
-    /// Until the player is in the world.
+    /// Until the same player has sustained control and the settle time elapsed.
     WaitPlayer,
-    /// The settling time after it.
-    Settle(Instant),
-    /// The route's first steps.
-    Setup,
     /// downtown: the player held at the corner until the ground loads
     /// (`(since, last_step, hold_z)`).
     FlyGround(Instant, Instant, f32),
@@ -816,6 +909,7 @@ struct Drive {
 struct Driver {
     route: Route,
     phase: Phase,
+    ready: PlayerReady,
     /// The elected game script thread, and the frame it was last seen.
     chosen: Option<(i64, i64)>,
     election: Option<(i64, Vec<(i64, i64, i64)>)>,
@@ -830,6 +924,7 @@ impl Driver {
         Driver {
             route,
             phase: Phase::WaitPlayer,
+            ready: PlayerReady::default(),
             chosen: None,
             election: None,
             started: false,
@@ -857,6 +952,7 @@ impl Driver {
                 "bench route: the game script thread stopped; electing another"
             );
             self.chosen = None;
+            self.ready = PlayerReady::default();
         }
         let (start, seen) = self.election.get_or_insert_with(|| (frame, Vec::new()));
         match seen.iter_mut().find(|s| s.0 == thread) {
@@ -895,20 +991,36 @@ impl Driver {
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
             Phase::WaitPlayer => {
-                if player()?.valid() {
-                    tracing::info!(
-                        route = self.route.name(),
-                        "bench route: the player is in the world; setup starts in {} s",
-                        SETTLE.as_secs()
-                    );
-                    Phase::Settle(Instant::now())
-                } else {
+                let now = Instant::now();
+                if self.ready.last_probe.is_some_and(|last| now.duration_since(last) < READY_POLL) {
                     Phase::WaitPlayer
+                } else {
+                    let me = player()?;
+                    let observed = if me.valid()
+                        && !victory_core::menu::is_open()
+                        && control_ready(BASE.load(Ordering::Relaxed))
+                        && call(DOES_ENTITY_EXIST, &me.0)?[0] & 0xff != 0
+                    {
+                        Some(me)
+                    } else {
+                        None
+                    };
+                    let prior = self.ready.since;
+                    if self.ready.observe(now, observed) {
+                        tracing::info!(route = self.route.name(), "bench route: sustained player control; beginning setup");
+                        self.setup(me)?
+                    } else {
+                        if self.ready.since != prior {
+                            tracing::info!(
+                                route = self.route.name(),
+                                ready = self.ready.since.is_some(),
+                                "bench route: player-control readiness changed"
+                            );
+                        }
+                        Phase::WaitPlayer
+                    }
                 }
             }
-            Phase::Settle(since) if since.elapsed() < SETTLE => Phase::Settle(since),
-            Phase::Settle(_) => Phase::Setup,
-            Phase::Setup => self.setup()?,
             Phase::FlyGround(since, mut stepped, mut hold_z) => {
                 let (x, y) = bench::DOWNTOWN_CORNER;
                 let probe_z = (hold_z - 100.0).max(bench::DOWNTOWN_GROUND);
@@ -1057,7 +1169,7 @@ impl Driver {
         Ok(())
     }
 
-    fn setup(&mut self) -> Step<Phase> {
+    fn setup(&mut self, me: Entity) -> Step<Phase> {
         if bench::route_state() != RouteState::Pending {
             return Err(RouteError::Failed(
                 "the benchmark route state changed before setup".into(),
@@ -1065,7 +1177,6 @@ impl Driver {
         }
         SETUP_BEGAN.store(true, Ordering::Relaxed);
         fix_time_and_weather()?;
-        let me = player()?;
         set_invincible(me)?;
         Ok(match self.route {
             Route::Downtown => {
@@ -1496,6 +1607,48 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cutscene_and_menu_actions_do_not_admit_routes() {
+        use crate::keyboard_events::{MENU_ACTIONS, PLAY_ACTION, VEH_ACCEL_ACTION};
+        let table = |entries: &[(u32, u32)]| {
+            let mut data = vec![0; entries.len() * ACTION_STRIDE];
+            for (record, &(id, flags)) in data.chunks_exact_mut(ACTION_STRIDE).zip(entries) {
+                record[0x128..0x12c].copy_from_slice(&id.to_le_bytes());
+                record[0x158..0x15c].copy_from_slice(&flags.to_le_bytes());
+            }
+            data
+        };
+        assert!(!control_actions_ready(&[]));
+        assert!(!control_actions_ready(&[0; 10]));
+        assert!(!control_actions_ready(&table(&[(PLAY_ACTION, 8)])));
+        assert!(control_actions_ready(&table(&[(PLAY_ACTION, 10)])));
+        assert!(control_actions_ready(&table(&[(VEH_ACCEL_ACTION, 2)])));
+        assert!(!control_actions_ready(&table(&[(PLAY_ACTION, 2), (MENU_ACTIONS[0], 2)])));
+        assert!(!control_actions_ready(&table(&[(PLAY_ACTION, 2), (joaat(b"INPUT_SKIP_CUTSCENE"), 2)])));
+        assert!(control_actions_ready(&table(&[(PLAY_ACTION, 2), (joaat(b"INPUT_SKIP_CUTSCENE"), 0)])));
+    }
+
+    #[test]
+    fn route_waits_for_continuous_control_of_same_player() {
+        let start = Instant::now();
+        let player = Entity([1, 2]);
+        let changed = Entity([3, 4]);
+        let mut ready = PlayerReady::default();
+        for sec in 0..15 {
+            assert!(!ready.observe(start + Duration::from_secs(sec), Some(player)));
+        }
+        assert!(ready.observe(start + SETTLE, Some(player)));
+        assert!(!ready.observe(start + Duration::from_secs(16), None));
+        assert!(!ready.observe(start + Duration::from_secs(17), Some(player)));
+        assert!(!ready.observe(start + Duration::from_secs(18), Some(changed)));
+        for sec in 19..33 {
+            assert!(!ready.observe(start + Duration::from_secs(sec), Some(changed)));
+        }
+        assert!(ready.observe(start + Duration::from_secs(33), Some(changed)));
+        assert!(!ready.observe(start + Duration::from_secs(35), Some(changed)));
+        assert!(!ready.observe(start + Duration::from_secs(36), Some(Entity::default())));
+    }
 
     #[test]
     fn vectors_take_two_cells() {

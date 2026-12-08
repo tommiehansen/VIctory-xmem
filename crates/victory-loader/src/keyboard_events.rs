@@ -98,8 +98,8 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
 }
 
 /// The input system's actions (count, array), as offsets in the image.
-const ACTION_COUNT: usize = 0xab7_7bd4;
-const ACTION_ARRAY: usize = 0xab7_7bd8;
+pub(crate) const ACTION_COUNT: usize = 0xab7_7bd4;
+pub(crate) const ACTION_ARRAY: usize = 0xab7_7bd8;
 /// The first pad's index in the device registry: the low byte of its events' source.
 const PAD_INDEX: u32 = 1;
 
@@ -156,7 +156,7 @@ impl KeyMap {
 
 /// The action whose activity tells play from a menu: on foot and in vehicles it is active (+0x158
 /// bit 2); the pause menu and the like turn it off (seen 2026-11-27: 0x0a in play, 0x08 in a menu).
-const PLAY_ACTION: u32 = 0x8fd0_15d8; // INPUT_MOVE_UP_ONLY
+pub(crate) const PLAY_ACTION: u32 = 0x8fd0_15d8; // INPUT_MOVE_UP_ONLY
 /// Actions active only on the Map screen (inactive on foot; bit 2 set when map is open).
 const MAP_MOVE_ACTION: u32 = 0x6140_af6c; // INPUT_FRONTEND_MAP_MOVE_LR
 const MAP_ACCEPT_ACTION: u32 = 0x8ddd_c16e; // INPUT_MAP_MENU_ACCEPT
@@ -165,7 +165,7 @@ const MAP_ACCEPT_ACTION: u32 = 0x8ddd_c16e; // INPUT_MAP_MENU_ACCEPT
 /// walking is off. In the first mission's boat, looking through the binoculars (run
 /// play-1201-1845), the keys found `INPUT_AIM`, `INPUT_SKIP_CUTSCENE` and `INPUT_SCRIPT_PAD_*`
 /// active and every one of these not.
-const MENU_ACTIONS: [u32; 14] = [
+pub(crate) const MENU_ACTIONS: [u32; 14] = [
     joaat("INPUT_FRONTEND_ACCEPT"),
     joaat("INPUT_FRONTEND_CANCEL"),
     joaat("INPUT_FRONTEND_UP"),
@@ -202,7 +202,7 @@ pub fn arrows_are_dpad() -> bool {
 static DOWN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 /// Action active only in vehicles (used to seamlessly re-translate held keys when entering/exiting).
-const VEH_ACCEL_ACTION: u32 = 0x5b9f_d4e2; // INPUT_VEH_ACCELERATE
+pub(crate) const VEH_ACCEL_ACTION: u32 = 0x5b9f_d4e2; // INPUT_VEH_ACCELERATE
 /// Actions active only while a radial wheel (Weapon / Item / Emote Wheel) is open.
 const RADIAL_SLOT_NEXT: u32 = 0xe71f_89b8; // INPUT_RADIAL_MENU_SLOT_NAV_NEXT
 const RADIAL_SLOT_PREV: u32 = 0x93d6_723f; // INPUT_RADIAL_MENU_SLOT_NAV_PREV
