@@ -4,6 +4,8 @@ Read [P0 reset](DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](PR-FORMAT.md). Use
 
 **CI naming — user directive:** identify initiating agent/chat in every new CI run name: `HWRT`, `DEV`, `DEV2`, `SGM`, `DR`, or `Other`. This agent uses `HWRT` (including physical queue branch/run names).
 
+**Bazzite efficiency cutover acknowledged:** read private linux-ci `AGENT-CI-REQUIREMENTS.md` before each new submission/review. Use current linux-ci main, ready-first admission, HWRT metadata, shared pinned runtime, fresh prefix, persistent wineserver + regular-file logging only after timing parity; retain fresh-process AB/AA semantics. Parallelize independent untimed prep (4×3 threads), exact caches/approved exports, batch independent correctness only; stop workers before exclusive GPU timing. Target <10 min; >15 min needs Lead approval. Existing immutable 48062724243 may finish unchanged; do not duplicate. Migration not yet evidenced for HWRT; report adopted/exception/blocker at handoff.
+
 ## Delivery structure (at most four PRs)
 1. feat(hwrt): consolidate native ray tracing foundation (#691; credit LOCKhart07 and dyshay, necessary original stages).
 2. perf(hwrt): optimize HWRT memory lifetime and allocation accounting (#429 narrowed, #714; #452/#713 excluded).
