@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "9ffc43ccf7c1d24bbf2c9742e9a723d1f60b9470",
+  "candidate": "0042fc8923a8d6c2dbacda43d3e5d7de31d8b53b",
+  "inputs": {
+    "job/export.py": "3fd5052f53e5176379ebc80aabd7d777e3c185b0",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch16-recording-readback-arena-paired"
+}
