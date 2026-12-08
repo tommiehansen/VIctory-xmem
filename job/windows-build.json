@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f0e71590bf19688f0a4ffbd6355eaf9187b0d843",
+  "candidate": "0788d41f0c145467919d0c31eb4d241261630831",
+  "inputs": {
+    "job/export.py": "770534e3eae28b2bf665aae6a92eb0109e97877b",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch16-recording-readback-lazy-map-paired"
+}
