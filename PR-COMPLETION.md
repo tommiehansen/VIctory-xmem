@@ -4,7 +4,7 @@
 
 Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Max 16 KiB per active register. Sole PR publication owner; PR #2 stays stopped. Dev and Dev #2 each own 6 historical unmerged PRs at a time; they qualify separately against live new main using NEW synthetic benchmarks and hand off only qualified candidates. Do not duplicate their tests or start old work independently. Verify exact base/head, source scope, new synthetic benchmark evidence, correctness, activation, fallback and no known regressions; refresh base if needed and requalify material changes. Publish one new upstream PR at a time, never reopen old PRs. Verify actual mergeability. Use upstream conventional-commit title and four required headings. No game benchmarks, force pushes or upstream merges.
 
-**Crash audit:** [3 qualified/2 conditional candidates](CRASH-AUDIT-20261208.md) — #817, #470, #515/#377, #357, #140. Review in sequence; CI and scope in handoff.
+**Crash audit:** [ALL FIVE qualified](CRASH-AUDIT-20261208.md) — #817 published; prioritize #470, #515/#377, #140, #357 sequentially now. CI passed; comment after publication.
 
 Active publication queue: #720 published #838; #817 published #837; HWRT Foundation #825 published; HWRT Memory #833 and Geometry #834 published as dependency-blocked drafts; promote only after preceding layers integrated; #767 published #830; #547 published #831; #787 conditional, title activation unverified; #729/#774/#805/#582/#217/#786/#779/#791/#806 published.
 
