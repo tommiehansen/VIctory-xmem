@@ -1,0 +1,14 @@
+# Dev — Batch 12
+
+Continue outstanding Batch 11 ownership/results. Fresh independent branches from live upstream main (observed f31bd1a5dbca386a3a3bb755f040b56abc4d49ac, recheck). Follow current CI policy, verified cache-first builds, exact source and actual GPU timings. No private hosted compute. No HWRT or Semantic GPU Memory duplication; check Dev2, General, Profiler and PR ownership first.
+
+| Task | Scope and admission |
+|---|---|
+| Direct stencil-aspect compute transfer | Highest GPU priority. Existing independent physical oracle demonstrated GPU -36.14..-58.40%; not production qualification. Establish real ordinary D32S8-to-R8_UINT production capability and exact output, transitions, binding restore, lifetime and fallback. Separate from #774 CPU footprints and #720 depth clear. |
+| #293 — Exact conservative mesh-group work elimination | Fresh ordinary raster host-side admission mechanism, only when entire group is provably irrelevant, no visibility/side-effect/query/order changes; coordinate Dev2 and Profiler, no shader compiler duplication or rejected #664/#670/#795 revival. Use existing research workloads rather than repeat proxy screens. |
+| #747 — Checkerboard ambient UAV correction | Lead clears distinct ordinary non-RT role/slot correctness scope subject to General/PR overlap check. #665 does not contain checkerboard slot selection per Dev audit. No readiness/RT changes. Exact wrong-target/fallback and unaffected timing. |
+| #719/#724 — Enhanced barrier correctness prerequisite | Coordinate Dev2 and Semantic owner first; Dev owns only independent baseline wait_before_copy access/sync legality correction if cleared, Dev2 retains transfer optimization. Prior exact Close defect and common control evidence, not a revival of rejected performance patch. No competing shared changes. |
+| #387 — Copy wait phase isolation | New targeted diagnosis of actual ordinary transfer wait, not old queue-priority or memory architecture experiments. Isolate real fence/queue dependency from transfer volume; derive independent work-elimination candidate only if actual bottleneck and exact semantics proved. Otherwise report audit. |
+| #723 — Full depth-copy destination twin elimination | Conditional dependency follow-up only after #838 integrated in live main or independent extraction proved; no reopening/retry of rejected parent. Prior-read/same-list producer/source/destination/partial and fallback controls. No duplication of #720. |
+
+Require actual production-path synthetic RX 9060 XT timing for performance, >=10% meaningful GPU improvement, exact correctness and no regressions. Independent paired ABBA/BAAB and A/A, unchanged gates. Correctness/audit to Lead; qualified performance to sole PR #1. Max 16 KiB. No gameplay or upstream writes. Respect existing owner limits and current approved CI routing. No blind retries; #760/#761 failed timing gates remain separate Lead decisions.
