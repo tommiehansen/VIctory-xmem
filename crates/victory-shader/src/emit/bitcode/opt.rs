@@ -103,18 +103,185 @@ pub(crate) struct Usage {
     pub atomic64: bool,
 }
 
-/// What makes two instructions without an effect the same value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
-    BufferRead(usize, u32, Vec<V>),
-    Bin(u8, bool, V, V),
-    Cast(u8, Ty, V),
-    Cmp(u8, V, V),
-    Select(V, V, V),
-    Extract(V, u32),
-    Call(u32, bool, Vec<V>),
-    Gep(Ty, V, Vec<V>),
-    Load(V),
+#[inline]
+fn fx_mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+#[inline]
+fn fx_val(h: u64, v: V) -> u64 {
+    let packed = match v {
+        V::Global(i) => u64::from(i),
+        V::Func(i) => (1u64 << 32) | u64::from(i),
+        V::Const(i) => (2u64 << 32) | u64::from(i),
+        V::Inst(i) => (3u64 << 32) | u64::from(i),
+    };
+    fx_mix(h, packed)
+}
+
+#[inline]
+fn slot_home(hash: u64, mask: usize) -> usize {
+    ((hash ^ (hash >> 32)) as usize) & mask
+}
+
+#[derive(Clone, Copy)]
+struct ExprSlot {
+    hash: u64,
+    inst: u32,
+    raw_srv: bool,
+    region: usize,
+}
+
+impl ExprSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        inst: u32::MAX,
+        raw_srv: false,
+        region: 0,
+    };
+}
+
+/// Power-of-two linear-probing expression table referencing `Module::insts`
+/// without cloning `Key`s or per-call operand `Vec`s.
+#[derive(Default)]
+struct ExprTable<const TRACK_USED: bool> {
+    slots: Vec<ExprSlot>,
+    len: usize,
+    used: Vec<u32>,
+}
+
+impl<const TRACK_USED: bool> ExprTable<TRACK_USED> {
+    fn reset_for_reuse(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        if TRACK_USED {
+            self.clear_fast();
+        } else {
+            self.slots.fill(ExprSlot::EMPTY);
+            self.len = 0;
+        }
+    }
+
+    fn clear_fast(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        debug_assert!(TRACK_USED);
+        for &idx in &self.used {
+            self.slots[idx as usize].inst = u32::MAX;
+        }
+        self.used.clear();
+        self.len = 0;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut new_slots = vec![ExprSlot::EMPTY; new_cap];
+        if TRACK_USED {
+            self.used.clear();
+        }
+        for s in self.slots.iter().copied().filter(|s| s.inst != u32::MAX) {
+            let mut idx = slot_home(s.hash, mask);
+            while new_slots[idx].inst != u32::MAX {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = s;
+            if TRACK_USED {
+                self.used.push(idx as u32);
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    fn lookup_or_insert(
+        &mut self,
+        m: &Module,
+        hash: u64,
+        inst: u32,
+        raw_srv: bool,
+        region: usize,
+    ) -> Option<V> {
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = slot_home(hash, mask);
+        loop {
+            let s = self.slots[idx];
+            if s.inst == u32::MAX {
+                self.slots[idx] = ExprSlot {
+                    hash,
+                    inst,
+                    raw_srv,
+                    region,
+                };
+                self.len += 1;
+                if TRACK_USED {
+                    self.used.push(idx as u32);
+                }
+                return None;
+            }
+            if s.hash == hash && m.key_eq(s.inst, s.raw_srv, s.region, inst, raw_srv, region) {
+                return Some(V::Inst(s.inst));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Removes the exact entry `(hash, inst, raw_srv, region)` using backward-shift deletion.
+    fn remove(&mut self, hash: u64, inst: u32, raw_srv: bool, region: usize) {
+        debug_assert!(!TRACK_USED);
+        if self.slots.is_empty() {
+            debug_assert!(false, "removing an expression from an empty table");
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = slot_home(hash, mask);
+        loop {
+            let s = self.slots[i];
+            if s.inst == u32::MAX {
+                debug_assert!(false, "expression trail entry missing from table");
+                return;
+            }
+            if s.hash == hash
+                && s.inst == inst
+                && s.raw_srv == raw_srv
+                && (!raw_srv || s.region == region)
+            {
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        self.len -= 1;
+        let mut hole = i;
+        let mut j = (i + 1) & mask;
+        loop {
+            let s = self.slots[j];
+            if s.inst == u32::MAX {
+                self.slots[hole] = ExprSlot::EMPTY;
+                break;
+            }
+            let home = slot_home(s.hash, mask);
+            if ((hole.wrapping_sub(home)) & mask) < ((j.wrapping_sub(home)) & mask) {
+                self.slots[hole] = s;
+                hole = j;
+            }
+            j = (j + 1) & mask;
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExprScratch {
+    known: ExprTable<false>,
+    read: ExprTable<true>,
+    trail: Vec<(u64, u32, bool, usize)>,
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -251,8 +418,9 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            let mut expr = ExprScratch::default();
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = self.merge(passes, &mut expr);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -1362,8 +1530,21 @@ impl Module {
         binding().unwrap_or(false)
     }
 
-    fn key(&self, i: u32) -> Option<Key> {
+    fn key_hash(&self, i: u32, raw_srv: bool, region: usize) -> Option<u64> {
         let inst = &self.insts[i as usize];
+        // Region participates only for raw SRVs; remove() and key_eq() ignore it otherwise.
+        if raw_srv {
+            let Op::Call(f, args) = &inst.op else {
+                return None;
+            };
+            let mut h = fx_mix(7, region as u64);
+            h = fx_mix(h, u64::from(*f));
+            h = fx_mix(h, args.len() as u64);
+            for &a in args {
+                h = fx_val(h, a);
+            }
+            return Some(h);
+        }
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
@@ -1376,23 +1557,86 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, self.fast.contains(&i), a, b)
+                fx_val(fx_val(fx_mix(fx_mix(0, *op as u64), u64::from(self.fast.contains(&i))), a), b)
             }
-            Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
-            Op::Select(c, t, f) => Key::Select(*c, *t, *f),
-            Op::Extract(a, n) => Key::Extract(*a, *n),
+            Op::Cast(op, v) => fx_val(fx_mix(fx_mix(1, *op as u64), u64::from(inst.ty.0)), *v),
+            Op::Cmp(p, a, b) => fx_val(fx_val(fx_mix(2, u64::from(*p)), *a), *b),
+            Op::Select(c, t, f) => fx_val(fx_val(fx_val(3, *c), *t), *f),
+            Op::Extract(a, n) => fx_mix(fx_val(4, *a), u64::from(*n)),
             // A size query stays where the lowering put it: AMD's D3D12
             // compiler (amdxc64 32.0.32029.2010, RDNA4) crashes making the
             // pipeline of some compute programs when one `getDimensions`
             // serves the uses of another below it (29 of the title's
             // `CS_RaytracingResolve` programs; RDNA2 makes them either way).
-            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
-            Op::Call(f, args) => Key::Call(*f, self.precise.contains(&i), args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
-            Op::Load(p) => Key::Load(*p),
+            Op::Call(f, args) => {
+                if self.funcs[*f as usize].name == "dx.op.getDimensions" {
+                    return None;
+                }
+                let mut h = fx_mix(fx_mix(5, u64::from(*f)), u64::from(self.precise.contains(&i)));
+                h = fx_mix(h, args.len() as u64);
+                for &a in args {
+                    h = fx_val(h, a);
+                }
+                h
+            }
+            Op::Gep(ty, p, idx) => {
+                let mut h = fx_val(fx_mix(6, u64::from(ty.0)), *p);
+                h = fx_mix(h, idx.len() as u64);
+                for &ix in idx {
+                    h = fx_val(h, ix);
+                }
+                h
+            }
+            Op::Load(p) => fx_val(8, *p),
             _ => return None,
         })
+    }
+
+    fn key_eq(
+        &self,
+        a_inst: u32,
+        a_raw: bool,
+        a_reg: usize,
+        b_inst: u32,
+        b_raw: bool,
+        b_reg: usize,
+    ) -> bool {
+        if a_raw != b_raw {
+            return false;
+        }
+        let ia = &self.insts[a_inst as usize];
+        let ib = &self.insts[b_inst as usize];
+        if a_raw {
+            return a_reg == b_reg
+                && match (&ia.op, &ib.op) {
+                    (Op::Call(fa, aa), Op::Call(fb, ab)) => fa == fb && aa == ab,
+                    _ => false,
+                };
+        }
+        match (&ia.op, &ib.op) {
+            (Op::Bin(op1, a1, b1), Op::Bin(op2, a2, b2)) => {
+                if op1 != op2 || self.fast.contains(&a_inst) != self.fast.contains(&b_inst) {
+                    return false;
+                }
+                if a1 == a2 && b1 == b2 {
+                    return true;
+                }
+                a1 == b2
+                    && b1 == a2
+                    && matches!(op1, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && self.int_bits(ia.ty).is_some()
+                    && self.int_bits(ib.ty).is_some()
+            }
+            (Op::Cast(op1, v1), Op::Cast(op2, v2)) => op1 == op2 && ia.ty == ib.ty && v1 == v2,
+            (Op::Cmp(p1, a1, b1), Op::Cmp(p2, a2, b2)) => p1 == p2 && a1 == a2 && b1 == b2,
+            (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
+            (Op::Extract(a1, n1), Op::Extract(a2, n2)) => a1 == a2 && n1 == n2,
+            (Op::Call(f1, aa), Op::Call(f2, ab)) => f1 == f2 && aa == ab
+                && self.precise.contains(&a_inst) == self.precise.contains(&b_inst),
+            (Op::Gep(ty1, p1, i1), Op::Gep(ty2, p2, i2)) => ty1 == ty2 && p1 == p2 && i1 == i2,
+            (Op::Load(p1), Op::Load(p2)) => p1 == p2,
+            _ => false,
+        }
     }
 
     // A block inherits its predecessors' last memory definition only when
@@ -1423,7 +1667,7 @@ impl Module {
         entry
     }
 
-    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+    fn raw_srv_eligible(&self, i: u32) -> Option<()> {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
@@ -1451,12 +1695,12 @@ impl Module {
         // RawBuffer SRV, no UAV/coherent/ROV flags. Handle, offset, mask
         // and alignment must all be identical to the dominating operation.
         (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
-            .then(|| Key::BufferRead(region, *f, args.clone()))
+            .then_some(())
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`DOM_LOADS`] and [`FIXED`]:
     /// one walk over the dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, expr: &mut ExprScratch) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -1504,22 +1748,23 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        expr.known.reset_for_reuse();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        expr.read.clear_fast();
+        expr.trail.clear();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(usize, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
-                        known.remove(&k);
+                Step::Leave(mark, learned) => {
+                    for (hash, inst, raw, region) in expr.trail.drain(mark..).rev() {
+                        expr.known.remove(hash, inst, raw, region);
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -1540,7 +1785,7 @@ impl Module {
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let mark = expr.trail.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -1557,7 +1802,7 @@ impl Module {
                 None => v,
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
-            read.clear();
+            expr.read.clear_fast();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -1588,9 +1833,10 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = 0usize;
+            for index in 0..body.len() {
+                let i = body[index];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -1613,54 +1859,56 @@ impl Module {
                 }
                 let class = self.class(&effects, i);
                 let across = if passes & REUSE != 0 && class == Effect::Pure {
-                    self.key(i)
+                    self.key_hash(i, false, 0).map(|h| (h, false, 0))
                 } else if class == Effect::Reads
                     && fixed.is_some_and(|every| self.fixed_read(i, every))
                 {
-                    self.key(i)
-                } else if regions.is_some() && class == Effect::Reads {
-                    self.raw_srv_key(i, region)
+                    self.key_hash(i, false, 0).map(|h| (h, false, 0))
+                } else if regions.is_some() && class == Effect::Reads
+                    && self.raw_srv_eligible(i).is_some()
+                {
+                    self.key_hash(i, true, region).map(|h| (h, true, region))
                 } else {
                     None
                 };
-                if let Some(key) = across {
-                    if let Some(&first) = known.get(&key) {
+                if let Some((hash, raw, key_region)) = across {
+                    if let Some(first) = expr.known.lookup_or_insert(self, hash, i, raw, key_region) {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    expr.trail.push((hash, i, raw, key_region));
                 }
-                // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
+                // Reads and wave operations remain block-local until a write.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i)
+                    && let Some(hash) = self.key_hash(i, false, 0)
+                    && let Some(first) = expr.read.lookup_or_insert(self, hash, i, false, 0)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
-                    }
-                    read.insert(key, V::Inst(i));
+                    repl[i as usize] = Some(first);
+                    changed = true;
+                    continue;
                 }
                 if class == Effect::Writes {
                     region = self.blocks.len() + i as usize;
-                    read.clear();
+                    expr.read.clear_fast();
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(mark, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
         }
+        debug_assert_eq!(expr.known.len, 0);
+        debug_assert!(expr.trail.is_empty());
         if !changed {
             return false;
         }
@@ -3213,4 +3461,119 @@ mod tests {
         assert_eq!(umin_in, 1, "in-bounds 2592 clamp must elide; 1600 clamp must stay");
         assert_eq!(umin_out, 1, "b_out without v2 < 3 fact must keep 2592 clamp");
     }
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "removing an expression from an empty table")]
+    fn expr_table_rejects_empty_trail_removal() {
+        ExprTable::<false>::default().remove(0, 0, false, 0);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "expression trail entry missing from table")]
+    fn expr_table_rejects_missing_trail_removal() {
+        let mut table = ExprTable::<false>::default();
+        table.grow();
+        table.remove(0, 0, false, 0);
+    }
+
+    #[test]
+    fn expr_table_handles_collisions_lifo_removal_and_fast_clear() {
+        let Kit { mut m, b, pure, .. } = kit();
+        let x = m.i32(7);
+        let y = m.i32(11);
+        let z = m.i32(13);
+        let a0 = m.call(b, pure, vec![x, y]);
+        let a1 = m.call(b, pure, vec![x, z]);
+        let a2 = m.call(b, pure, vec![y, z]);
+        let a0_dup = m.call(b, pure, vec![x, y]);
+        let (V::Inst(i0), V::Inst(i1), V::Inst(i2), V::Inst(i0_dup)) = (a0, a1, a2, a0_dup) else {
+            unreachable!()
+        };
+
+        // Force all entries onto the same hash chain so backward-shift removal
+        // and duplicate matching are exercised across adjacent probe slots.
+        let mut table = ExprTable::<false>::default();
+        let forced_hash = 0x1234_5678_9abc_def0;
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i0, false, 0), None);
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i1, false, 0), None);
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i2, false, 0), None);
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i0_dup, false, 0),
+            Some(a0)
+        );
+        // raw_srv flag and region keep distinct namespaces even on identical hashes.
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i0, true, 1), None);
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i0, true, 2), None);
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i0, true, 1),
+            Some(a0)
+        );
+
+        // Remove middle chain items; remaining chain entries must still be found.
+        table.remove(forced_hash, i1, false, 0);
+        table.remove(forced_hash, i0, true, 1);
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i2, false, 0),
+            Some(a2)
+        );
+        assert_eq!(
+            table.lookup_or_insert(&m, forced_hash, i0, true, 2),
+            Some(a0)
+        );
+        table.remove(forced_hash, i0, true, 2);
+        table.remove(forced_hash, i2, false, 0);
+        // Non-raw entries ignore the region in lookup and deletion.
+        assert_eq!(table.lookup_or_insert(&m, forced_hash, i0_dup, false, 99), Some(a0));
+        table.remove(forced_hash, i0, false, 99);
+        assert_eq!(table.len, 0);
+
+        // Verify tracked table clear_fast() across automatic capacity growth.
+        let mut tracked = ExprTable::<true>::default();
+        let mut inserted = Vec::new();
+        for n in 0..80u32 {
+            let v = m.i32(100 + n);
+            let call = m.call(b, pure, vec![x, v]);
+            let V::Inst(inst) = call else { unreachable!() };
+            inserted.push((n, inst, call));
+            assert_eq!(
+                tracked.lookup_or_insert(&m, u64::from(n), inst, false, 0),
+                None
+            );
+        }
+        assert!(tracked.slots.len() > 64);
+        assert_eq!(tracked.len, 80);
+        assert_eq!(
+            tracked.lookup_or_insert(&m, 42, inserted[42].1, false, 0),
+            Some(inserted[42].2)
+        );
+        tracked.clear_fast();
+        assert_eq!(tracked.len, 0);
+        assert_eq!(
+            tracked.lookup_or_insert(&m, 42, inserted[42].1, false, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn expression_table_preserves_current_fast_and_precise_flags() {
+        let Kit { mut m, b, pure, .. } = kit();
+        let x = m.i32(7);
+        let y = m.i32(9);
+        let V::Inst(a) = m.bin(b, Bin::Add, x, y) else { unreachable!() };
+        let V::Inst(c) = m.bin(b, Bin::Add, y, x) else { unreachable!() };
+        assert_eq!(m.key_hash(a, false, 0), m.key_hash(c, false, 0));
+        assert!(m.key_eq(a, false, 0, c, false, 0));
+        m.fast.insert(c);
+        assert!(!m.key_eq(a, false, 0, c, false, 0));
+        let V::Inst(a) = m.call(b, pure, vec![x, y]) else { unreachable!() };
+        let V::Inst(c) = m.call(b, pure, vec![x, y]) else { unreachable!() };
+        assert!(m.key_eq(a, false, 0, c, false, 0));
+        m.precise.insert(c);
+        assert!(!m.key_eq(a, false, 0, c, false, 0));
+        let mut table = ExprTable::<false>::default();
+        assert_eq!(table.lookup_or_insert(&m, 1, a, false, 0), None);
+        assert_eq!(table.lookup_or_insert(&m, 1, c, false, 0), None);
+    }
+
 }
