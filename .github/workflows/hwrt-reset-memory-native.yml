@@ -14,20 +14,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4c51cc51c1835ad8cf12065eb0767ec54b0e68bc
+          ref: b2c0d097163cffef0b6414d48f870f4fe260265f
           fetch-depth: 0
           persist-credentials: false
       - name: Verify source provenance
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "4c51cc51c1835ad8cf12065eb0767ec54b0e68bc"
+          test "$(git rev-parse HEAD)" = "b2c0d097163cffef0b6414d48f870f4fe260265f"
           git merge-base --is-ancestor b35855a434d5463f0cc194856e39b43f34f3f709 HEAD
           git diff "305dfcb828b253566b99edf4a9022ff6b87c5271" HEAD --check
           test "$(git hash-object crates/victory-hle/src/modules/xmem.rs)" = 34edcf49115fb47309bc1aed7b38b60a71eee6b1
           grep -F 'registry: RwLock<HashMap<u64, TapEntry>>' crates/victory-gpu/src/hwrt.rs
           grep -F 'map: HashMap<u64, Placed<T>>' crates/victory-gpu/src/hwrt.rs
           ! grep -E 'rt_activity\(|freed_gathered\(' crates/victory-gpu/src/hwrt.rs
+          test "$(git rev-parse HEAD^)" = 4c51cc51c1835ad8cf12065eb0767ec54b0e68bc
+          test "$(git hash-object crates/victory-gpu/src/hwrt/meshlet_upload.rs)" = 42c4cb2c0dbaa7811ec72550d7edf71b77f6a2dc
           git rev-parse HEAD HEAD^{tree}
           test -z "$(git status --porcelain)"
       - uses: dtolnay/rust-toolchain@stable
