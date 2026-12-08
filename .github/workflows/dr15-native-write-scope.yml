@@ -1,4 +1,4 @@
-name: DR XV dispatch-local native write scope
+name: SGM - DR XV dispatch-local native write scope
 on:
   push:
     branches:
@@ -30,6 +30,7 @@ jobs:
           cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_translated_stores_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope-legacy.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path scope-legacy.log -Pattern 'DR15_NATIVE_SCOPE_LEGACY_EXACT stores=3 atomics=2' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path scope-legacy.log -Pattern 'DR15_NATIVE_SCOPE_SPILLED_LEGACY_EXACT stores=4 dynamic_offset=1' -Quiet)) { exit 1 }
       - name: Actual translated global stores and atomics
         if: always()
         env:
@@ -40,6 +41,7 @@ jobs:
           cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_translated_stores_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope-store.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1 denied_marker=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_SPILLED_EXACT stores=4 dynamic_offset=1 neighbors=1 crossing=1 denied_marker=1' -Quiet)) { exit 1 }
       - name: Native directory eager CPU return and replay
         if: always()
         env:
