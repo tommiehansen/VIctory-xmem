@@ -11713,7 +11713,7 @@ fn dr15_title_native_fallback_and_flight_exact() {
     events::hooked_native();
     events::reserved(base,n,0x27);
     events::regions(&[("synthetic title region",base,base+n)]);
-    events::cards_own(&[(base+4096,base+8192)]);
+    events::cards_own(&[(base+4096,base+4160)]);
     let mutate=|at:usize, len:usize, value:u8, expected:&mut [u8]|{
         expected[at..at+len].fill(value);
         unsafe{std::ptr::write_bytes((base+at) as *mut u8,value,len);}
@@ -11742,7 +11742,7 @@ fn dr15_title_native_fallback_and_flight_exact() {
     assert_eq!(events::native_sends(),3);
     // Explicitly GPU-owned, stale and invalidated structural proofs never
     // change the legacy transport; every byte must still match.
-    mutate(4352,64,0x76,&mut expected);
+    mutate(4096,64,0x76,&mut expected);
     read(events::submission_boundary(),false,&expected);
     assert_eq!(events::native_sends(),3);
     mutate(512,64,0x74,&mut expected);
