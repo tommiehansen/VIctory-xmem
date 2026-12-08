@@ -472,6 +472,42 @@ impl<K: AddressKey, V> Partitions<K, V> {
         )
     }
 
+    // Keep partition traversal out of large caller bodies; one call per scan.
+    #[inline(never)]
+    fn visit_partitioned<'a>(&'a self, mut entry: impl FnMut(&'a K, &'a V)) {
+        // Keep direct and overflow traversal separate. No iterator
+        // dispatch for each shard and no scan of empty retained capacity.
+        for map in &self.direct {
+            if !map.is_empty() {
+                let mut it = map.iter();
+                while let Some((key, value)) = it.next() {
+                    entry(key, value);
+                    let Some((key, value)) = it.next() else { break; };
+                    entry(key, value);
+                    let Some((key, value)) = it.next() else { break; };
+                    entry(key, value);
+                    let Some((key, value)) = it.next() else { break; };
+                    entry(key, value);
+                    let Some((key, value)) = it.next() else { break; };
+                    entry(key, value);
+                    let Some((key, value)) = it.next() else { break; };
+                    entry(key, value);
+                    let Some((key, value)) = it.next() else { break; };
+                    entry(key, value);
+                    let Some((key, value)) = it.next() else { break; };
+                    entry(key, value);
+                }
+            }
+        }
+        for shard in self.overflow.iter() {
+            if !shard.map.is_empty() {
+                for (key, value) in &shard.map {
+                    entry(key, value);
+                }
+            }
+        }
+    }
+
     fn keys_in(&self, (lo, hi): Span) -> Vec<K> {
         let inside = |key: &K| lo <= key.address() && key.address() < hi;
         if lo >> BLOCK_SHIFT == (hi - 1) >> BLOCK_SHIFT {
@@ -731,39 +767,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
                     entry(key, value);
                 }
             }
-            Layout::Partitioned(parts) => {
-                // Keep direct and overflow traversal separate. No iterator
-                // dispatch for each shard and no scan of empty retained capacity.
-                for map in &parts.direct {
-                    if !map.is_empty() {
-                        let mut it = map.iter();
-                        while let Some((key, value)) = it.next() {
-                            entry(key, value);
-                            let Some((key, value)) = it.next() else { break; };
-                            entry(key, value);
-                            let Some((key, value)) = it.next() else { break; };
-                            entry(key, value);
-                            let Some((key, value)) = it.next() else { break; };
-                            entry(key, value);
-                            let Some((key, value)) = it.next() else { break; };
-                            entry(key, value);
-                            let Some((key, value)) = it.next() else { break; };
-                            entry(key, value);
-                            let Some((key, value)) = it.next() else { break; };
-                            entry(key, value);
-                            let Some((key, value)) = it.next() else { break; };
-                            entry(key, value);
-                        }
-                    }
-                }
-                for shard in parts.overflow.iter() {
-                    if !shard.map.is_empty() {
-                        for (key, value) in &shard.map {
-                            entry(key, value);
-                        }
-                    }
-                }
-            }
+            Layout::Partitioned(parts) => parts.visit_partitioned(entry),
         }
     }
 
