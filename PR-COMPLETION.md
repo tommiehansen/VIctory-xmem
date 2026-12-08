@@ -1,3 +1,9 @@
-# PR — sole sequential owner (P0 2026-12-08)
+# PR #1 / PRC — clean restart (2026-12-08)
 
-Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md). All old upstream PRs are closed. PR #1 is the only active PR agent, PR #2 stopped; all previous parallel queues retired. Review historical inventory one PR at a time; first #795, see PR1-CUTOVER-CHECKPOINT.md. No old PR reopening, branch deletion, force push, old-main merge or upstream merge. New branch on exact live main; skip existing/obsolete changes with evidence, strict correctness, activation, paired no-regression qualification and physical RX 9060 XT synthetic tests where GPU-sensitive. No game tests. Coordinate exclusive HWRT/semantic owners and private CI. Use existing template with **Synthetic benchmark**. [Frozen prior register](https://github.com/tommiehansen/VIctory-xmem/blob/f6f6bb401359ab4d09bf21070c4d087857781a01/PR-COMPLETION.md); all old CI and candidate pins remain historical evidence. Acknowledge new assignment.
+Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+
+Status: sole PR owner; awaiting fresh task
+Active queue: empty.
+Active candidate: none.
+Active benchmark evidence: none.
+Pending assignments: none.

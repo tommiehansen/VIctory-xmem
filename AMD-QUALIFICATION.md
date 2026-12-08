@@ -1,3 +1,0 @@
-# AMD qualification — reference only
-Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md); fetch targeted sections only. Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, keep active registers <=8 KiB. No regression waivers or hardware-only blockers.
-Physical AMD/title testing is follow-up validation, not a standalone promotion blocker. [Historical AMD protocols and exact commands](archive/2026-12-07/AMD-QUALIFICATION.md). HWRT-owned paths remain read-only; verify latest commands with owner before execution. Separate actual title FPS, GPU elapsed, CPU prep and static compiler estimates.

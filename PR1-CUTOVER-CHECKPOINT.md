@@ -1,3 +1,9 @@
-# PR #1 — sequential reset (P0 2026-12-08)
+# PR #1 — clean restart (2026-12-08)
 
-Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md). Sole active PR agent; all previous queues cleared. First candidate #795 certified depth draw elimination, historical head a6bba2af604f3a1bc2529982e2c669d923fc9024; review whether current main already has it, use narrowly scoped delta only. Historical planner/scanner 96/96 physical timing gates and guest correctness are evidence, not fresh qualification. Requalify on exact live main, physical RX 9060 XT synthetic and relevant Windows/WARP production activation/correctness, strict no-regression, then one new PR if qualified. No gameplay or reopening old PR. Record disposition and move to next ranked candidate only after this review. #773 permanently excluded. Coordinate exclusive HWRT and semantic owners. [Frozen prior checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/f6f6bb401359ab4d09bf21070c4d087857781a01/PR1-CUTOVER-CHECKPOINT.md), [prior delivery evidence](https://github.com/tommiehansen/VIctory-xmem/blob/f6f6bb401359ab4d09bf21070c4d087857781a01/DR51-CUTOVER-DELIVERY.md). Acknowledge reset.
+Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+
+Status: no candidate selected
+Active queue: empty.
+Active candidate: none.
+Active benchmark evidence: none.
+Pending assignments: none.

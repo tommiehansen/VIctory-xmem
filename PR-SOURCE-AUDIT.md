@@ -1,3 +1,0 @@
-# PR source audit — reference only
-Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. Historical evidence: [old_archive.md](archive/old_archive.md); fetch targeted sections only. Re-read live SHA before writes, replace superseded rows, archive old evidence verbatim, keep active registers <=8 KiB. No regression waivers or hardware-only blockers.
-[Full historical source audit with pinned heads and changed paths](archive/2026-12-07/PR-SOURCE-AUDIT.md). Live PR metadata and current owner ledger supersede historic status; do not repeat completed audits without a concrete change. Keep source identity checks for new publications.
