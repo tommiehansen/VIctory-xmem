@@ -109,6 +109,42 @@ fn rebuild_entries_fast(
     named.reserve(live.len());
     let mask = n - 1;
     let base = entries.as_mut_ptr();
+    // Large, irregular tables benefit from issuing independent first-slot
+    // reads ahead of the ordered insertion loop. Never reorder insertions.
+    #[cfg(target_arch = "x86_64")]
+    if live.len() >= 8192 {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        for (group, chunk) in live.chunks(16).enumerate() {
+            let mut slots = [0usize; 16];
+            for (slot, &(key, _)) in slots.iter_mut().zip(chunk) {
+                *slot = (hash_u64(key) as usize) & mask;
+                // SAFETY: every masked index lies in the live allocation.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(base.add(*slot).cast::<i8>()); }
+            }
+            for (j, (&(key, host), &slot)) in chunk.iter().zip(&slots).enumerate() {
+                if key == 0 { continue; }
+                // SAFETY: masked positions remain in bounds. Insertion and
+                // named-index order exactly match the scalar path.
+                unsafe {
+                    let first = base.add(slot);
+                    if (*first)[0] == 0 {
+                        first.write([key, host]);
+                        named.push(group * 16 + j);
+                        continue;
+                    }
+                    for step in 1..PROBES {
+                        let entry = base.add((slot + step) & mask);
+                        if (*entry)[0] == 0 {
+                            entry.write([key, host]);
+                            named.push(group * 16 + j);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (i, &(key, host)) in live.iter().enumerate() {
         if key == 0 { continue; }
         let slot = (hash_u64(key) as usize) & mask;
@@ -137,7 +173,7 @@ fn rebuild_entries_fast(
 fn fast_rebuild_preserves_all_slots_and_named_order() {
     let mut entries = Vec::new();
     let mut named = Vec::new();
-    for n in [0, 1, 63, 64, 65, 4096, 32768] {
+    for n in [0, 1, 63, 64, 65, 4096, 8191, 8192, 8193, 32768] {
         for mode in 0..5 {
             let live: Vec<_> = (0..n).map(|i| {
                 let k = match mode {
@@ -287,6 +323,8 @@ pub(super) struct TableCache<P, R> {
     scratch_slots: Vec<u32>,
     slot_cooldown: u32,
     cooldown_edges: Option<(u64, u64)>,
+    // consecutive changing versions without a snapshot hit
+    snapshot_churn: u8,
     pub(super) left_out: usize,
     pub(super) stats: RemapStats,
 }
@@ -305,6 +343,7 @@ impl<P, R> Default for TableCache<P, R> {
             scratch_slots: Vec::new(),
             slot_cooldown: 0,
             cooldown_edges: None,
+            snapshot_churn: 0,
             left_out: 0,
             stats: RemapStats::default(),
         }
@@ -324,6 +363,7 @@ impl<P, R> TableCache<P, R> {
             && let Some(snap) = &self.snapshot
             && snap.version == version
         {
+            self.snapshot_churn = 0;
             self.stats.snapshot_hits += 1;
             return Some(RemapUse::Shared(Arc::clone(snap)));
         }
@@ -409,6 +449,19 @@ impl<P, R> TableCache<P, R> {
         mut retire_refs: impl FnMut(Arc<R>),
         mut retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
     ) -> Option<RemapUse<P, R>> {
+        // Once two consecutive version changes have yielded no reuse,
+        // use the ordinary owned upload until a version repeats. All
+        // resources still enter the original fence retirement paths.
+        if reuse_snapshots && self.complete {
+            if self.refs.is_some() && self.version != version {
+                self.snapshot_churn = self.snapshot_churn.saturating_add(1).min(2);
+            } else {
+                self.snapshot_churn = 0;
+            }
+        } else {
+            self.snapshot_churn = 0;
+        }
+        let admit_snapshot = reuse_snapshots && self.snapshot_churn < 2;
         if let Some(refs) = new_refs {
             self.version = version;
             if let Some(old_refs) = self.refs.replace(refs) {
@@ -433,7 +486,7 @@ impl<P, R> TableCache<P, R> {
         self.stats.upload_allocs += 1;
 
         let refs = Arc::clone(self.refs.as_ref()?);
-        if reuse_snapshots {
+        if admit_snapshot {
             let snap = Arc::new(Snapshot {
                 version,
                 cap,
@@ -743,14 +796,15 @@ impl<P, R> RemapRun<P, R> {
                 if let Some(old_piece) = self.piece.take() {
                     retire_piece(old_piece);
                 }
-                if let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap)) {
+                let refs = Arc::clone(&snap.refs);
+                if let Some(old_snap) = self.snapshot.replace(snap) {
                     retire_snapshot(old_snap);
                 }
                 if let Some(old_refs) = self.refs.take() {
                     retire_refs(old_refs);
                 }
                 BindOutcome {
-                    refs: Arc::clone(&snap.refs),
+                    refs,
                     args_written: true,
                     waited_prior,
                     same_sub_conflict: false,
@@ -1095,6 +1149,39 @@ mod tests {
         assert_eq!(cache.stats.upload_allocs, 1);
         assert_eq!(cache.stats.copied_bytes, u64::from(MIN_CAP) * 16);
         assert!(runs[0].has_snapshot() && runs[1].has_snapshot());
+    }
+
+    #[test]
+    fn snapshot_churn_uses_owned_uploads_then_recovers_with_exact_lifetime() {
+        let pool = MockPool::new();
+        let mut cache = TableCache::default();
+        let mut runs = [RemapRun::default(), RemapRun::default()];
+        for (i, version) in [1u64,2,3,4,5,5,5,6,6].into_iter().enumerate() {
+            let sub = i as u64 + 1;
+            let live = [(0x1000, 0xA000 + version * 0x100)];
+            let used = cache.prepare_remap(
+                version, true,
+                |out| { out.extend_from_slice(&live); (vec![live[0].1],0) },
+                |named, src| MockRefs { held_blases: named.iter().map(|&j|src[j]).collect() },
+                |entries| Some(pool.alloc_and_write(entries)),
+                |r| pool.retire_refs(sub,r), |s| pool.retire_snap(sub,s),
+            ).unwrap();
+            assert_eq!(read_piece(&used,table_cap(1)),table_entries(table_cap(1),&live).0);
+            assert_eq!(matches!(&used,RemapUse::Owned {..}), (2..=4).contains(&i));
+            let out = runs[i%2].bind(
+                used,sub,sub.saturating_sub(2), |_| unreachable!("no wait"),
+                |_,_|{}, |p|pool.retire_piece(sub,p), |s|pool.retire_snap(sub,s), |r|pool.retire_refs(sub,r)
+            );
+            assert_eq!(out.refs.held_blases, [live[0].1]);
+            assert!(!out.prior_in_flight && !out.same_sub_conflict);
+        }
+        assert_eq!(cache.stats.snapshot_hits,2);
+        drop(runs);
+        drop(cache);
+        pool.bury(10_000);
+        let inner=pool.inner.lock().unwrap();
+        assert!(inner.retired.is_empty());
+        assert_eq!(inner.spare.len(),inner.live_buffers);
     }
 
     #[test]

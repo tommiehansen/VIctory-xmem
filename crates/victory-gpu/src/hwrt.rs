@@ -3922,9 +3922,10 @@ struct BatchOut {
     wave_scratch: Option<(u64, u64)>,
 }
 
+// scratch reuse is qualified only together with postbuild batching.
 fn reuse_wave_scratch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WAVE_SCRATCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| batch_wave_sizes() && std::env::var_os("VICTORY_HW_RT_WAVE_SCRATCH").is_some_and(|v| v == "1"))
 }
 
 // (address, capacity); allocation owns a list-held lease, not this cache.
