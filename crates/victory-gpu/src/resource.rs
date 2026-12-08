@@ -6762,6 +6762,28 @@ mod tests {
         assert_eq!(system,expected);
         verify(&expected);
         println!("DR15_PERSISTENT_MAP_FLIGHT_DEPENDENCY_EXACT writer_then_consumer=1");
+
+        // Two declared GPU ranges with a gap, and a CPU write in that
+        // gap after submission but before GPU completion. Neither writer
+        // deduplication nor CPU landing may erase the independent store.
+        let held=host.new_list().unwrap();
+        let a=events::declare_piece_writer(&held,address+512,64).unwrap();
+        let b=events::declare_piece_writer(&held,address+1536,64).unwrap();
+        held.keep(&source);
+        unsafe{
+            ptr.write_bytes(0x5d,64);
+            held.list.CopyBufferRegion(a.binding.buffer(),a.offset,&source,0,64);
+            held.list.CopyBufferRegion(b.binding.buffer(),b.offset,&source,0,64);
+        }
+        held.close();
+        expected[512..576].fill(0x5d);
+        expected[1536..1600].fill(0x5d);
+        expected[1400..1416].fill(0x7b);
+        host.test_map_execute_held(&held,||unsafe{mapped.add(1400).write_bytes(0x7b,16);});
+        assert_eq!(system,expected,"GPU landing must preserve the disjoint CPU store");
+        host.execute(&[&consumer]);verify(&expected);
+        println!("DR15_PERSISTENT_MAP_DISJOINT_WRITES_EXACT gpu_ranges=2 cpu_gap=1");
+
         unsafe{mapped.add(1200).write_bytes(0x6a,16);}
         expected[1200..1216].fill(0x6a);
         host.execute(&[&consumer]);verify(&expected);
