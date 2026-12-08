@@ -1,0 +1,19 @@
+name: Depth clear delivery verification
+on:
+  push:
+    branches: ['pr/batch8-720-depth-clear-verify-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked --release -p victory-gpu --lib full_depth_clear_eliminates_dead_twin_copy -- --nocapture --test-threads=1
+      - run: cargo test --locked --release -p victory-gpu --lib a_depth_texture_and_its_twin_copy_into_each_other -- --nocapture --test-threads=1
