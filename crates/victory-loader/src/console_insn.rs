@@ -861,25 +861,29 @@ mod pr805_qualification {
         page.protect();
         // Eight handlers race on each fresh site, then all report delayed faults.
         let barrier=Arc::new(Barrier::new(8));
+        let errors=std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 let barrier=Arc::clone(&barrier);
                 let at=page.0;
+                let errors=&errors;
                 scope.spawn(move || {
                     for i in 0..64 {
                         for (off,len) in [(i*32+4,3),(i*32+12,4)] {
                             let rip=at+off;
                             barrier.wait();
                             let (result,next)=fault(rip);
-                            assert_eq!(result, CONTINUE_EXECUTION);
-                            assert!(next==rip as u64 || next==(rip+len) as u64);
+                            if result!=CONTINUE_EXECUTION || (next!=rip as u64 && next!=(rip+len) as u64) {
+                                errors.fetch_add(1,Relaxed);
+                            }
                             barrier.wait();
-                            assert_eq!(fault(rip),(CONTINUE_EXECUTION,rip as u64));
+                            if fault(rip)!=(CONTINUE_EXECUTION,rip as u64) {errors.fetch_add(1,Relaxed);}
                         }
                     }
                 });
             }
         });
+        assert_eq!(errors.load(Relaxed),0);
         for i in 0..64 {
             assert_eq!(page.bytes(i*32+4,3),[0x0f,0x1f,0x00]);
             assert_eq!(page.bytes(i*32+12,4),[0xeb,2,0xae,0x30]);
