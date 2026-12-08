@@ -1,16 +1,13 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "a397416ef8b13af19c9239e8f672de618d826d75",
-  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
-  "test_family": "SGM non-reset dense admission and producer-inclusive exact physical replay, diagnostic pending Windows timing",
+  "candidate": "f6695acb1ec93c8af5d255490880a2eab084e637",
+  "baseline": "d1416efbb16102d1ad25e2d7a2b38ae10648a642",
+  "test_family": "Source-independent exact native core replay and upstream A/A controls, adapter assertion only",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host/semantic_feed.rs": "9a504e00006e88525f548bb7320bbe9f6ebae4aa",
-    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "validation/dr15-journal-assess.py": "7d7fed80dea3d22876196ee30fdc9f5a00260750",
-    "crates/victory-gpu/src/semantic_heap.rs": "8f2395e7712151510e372bab5cfe5500c1ae4b1d",
-    "crates/victory-gpu/src/watch.rs": "461f11b4a6a502e1c73db6e8e72fa37d0c097c79"
+    "crates/victory-gpu/src/host/semantic_feed.rs": "36a47bd22ff97c7dee0d39fb6f4bdd58b75c9fac",
+    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
   },
   "inputs": {
-    "job/windows.ps1": "eca187327c58441b82d50d0608600c4384938169"
+    "job/windows.ps1": "374e75d7aadc98c4fd6d3dc56d52e604394dbc7f"
   }
 }
