@@ -88,7 +88,7 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 mod freed;
-use freed::{AddressMap, AddressMapExt};
+use freed::AddressMapExt;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -1740,8 +1740,9 @@ pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
 /// The addresses of `live` inside the `size` bytes a build at `dest` was
 /// given, but for `dest` itself (its own structure, kept or made anew by
 /// the build).
-fn inside_build<V>(live: &AddressMap<u64, V>, dest: u64, size: u64) -> Vec<u64> {
-    live.keys_in((dest.saturating_add(1), dest.saturating_add(size)))
+fn inside_build(live: impl Iterator<Item = u64>, dest: u64, size: u64) -> Vec<u64> {
+    let end = dest.saturating_add(size);
+    live.filter(|&va| dest < va && va < end).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -4093,7 +4094,7 @@ fn copy_need(src: &HostAs) -> u64 {
 /// there before (`Some(kind)` or `Some(None)`).
 #[allow(clippy::too_many_arguments)]
 fn tap_take(
-    registry: &RwLock<AddressMap<u64, TapEntry>>,
+    registry: &RwLock<HashMap<u64, TapEntry>>,
     va: u64,
     kind: AsKind,
     need: u64,
@@ -4283,7 +4284,7 @@ enum Event<T> {
 /// lists were translated in. `T` is the host structure (a plain number in
 /// the tests).
 struct Ledger<T> {
-    map: AddressMap<u64, Placed<T>>,
+    map: HashMap<u64, Placed<T>>,
     /// Raised whenever the host BLAS of a console BLAS changes or goes.
     version: u64,
     /// Frees of title memory not applied yet, in their order: their place
@@ -4308,7 +4309,7 @@ struct Ledger<T> {
 impl<T: Clone> Ledger<T> {
     fn new() -> Self {
         Self {
-            map: AddressMap::new(),
+            map: HashMap::new(),
             version: 1,
             frees: Vec::new(),
             out_of_order: 0,
@@ -5330,19 +5331,19 @@ struct HwRtManager {
     tables: Mutex<LeasePool<(ID3D12Resource, u64, usize)>>,
     /// The tap's map: console address to host structure, as the title's
     /// calls come ([`TapEntry`]).
-    registry: RwLock<AddressMap<u64, TapEntry>>,
+    registry: RwLock<HashMap<u64, TapEntry>>,
     /// The card's map ([`Ledger`]), changed by the lists' steps only.
     ledger: Mutex<Ledger<Arc<HostAs>>>,
     blas_table: Mutex<CachedBlasTable>,
     /// Decoded title meshlet indices (`(ib, icount, flip)`): a skinned BLAS
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
-    decoded_ibs: RwLock<AddressMap<(u64, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<HashMap<(u64, u32, bool), Arc<DecodedIb>>>,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
     /// as a loss).
-    validated_ibs: RwLock<AddressMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     /// The armed compaction of each console address ([`Ticket`]: a
     /// `COMPACT` copy's or a rehydrate's), decided at the next card point
@@ -6035,7 +6036,7 @@ pub(crate) fn report_line(frames: f64) {
                 Some(e.host.mem().map_or(0, |m| m.size))
             };
             let (mut known, mut unknown) = ((0u64, 0u64), (0u64, 0u64));
-            for (va, _) in registry.iter() {
+            for va in registry.keys() {
                 let Some(bytes) = bytes(va) else { continue };
                 let by = if book_known.contains(va) { &mut known } else { &mut unknown };
                 by.0 += 1;
@@ -6473,11 +6474,11 @@ impl HwRtManager {
             remap_sig,
             zero_table,
             tables: Mutex::new(LeasePool::aging(demote_on())),
-            registry: RwLock::new(AddressMap::new()),
+            registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(AddressMap::new()),
-            validated_ibs: RwLock::new(AddressMap::new()),
+            decoded_ibs: RwLock::new(HashMap::new()),
+            validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
             heads: Mutex::new(Vec::new()),
@@ -6927,7 +6928,7 @@ impl HwRtManager {
             };
             count(2, 1);
             let mut map = self.registry.write().unwrap_or_else(|e| e.into_inner());
-            let inside = inside_build(&map, b.dest_va, size);
+            let inside = inside_build(map.keys().copied(), b.dest_va, size);
             if inside.is_empty() {
                 continue;
             }
@@ -7274,7 +7275,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -7282,18 +7283,18 @@ impl HwRtManager {
         DEMOTE_SCANNED.store(now, Ordering::Relaxed);
         let mut left = [(0u64, 0u64); UNCAPTURED + 1];
         let mut idle = Vec::new();
-        registry.visit(|&va, e| {
+        for (&va, e) in registry.iter() {
             let host = &e.host;
             let updatable = e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0);
-            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { return };
+            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { continue };
             let used = host.used();
             if now.saturating_sub(used) < demote_after(host.demotions.load(Ordering::Relaxed)) {
-                return;
+                continue;
             }
             let i = match demote_verdict(host.serial, e.last_seq, ledger.map.get(&va)) {
                 Demote::Go => {
                     idle.push((va, mem.size, used));
-                    return;
+                    continue;
                 }
                 Demote::Postpone => 0,
                 Demote::NotThere => 1,
@@ -7301,7 +7302,7 @@ impl HwRtManager {
             };
             left[i].0 += 1;
             left[i].1 += mem.size;
-        });
+        }
         let (due, due_bytes) = (idle.len() as u64, idle.iter().map(|i| i.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
         for va in demote_pick(idle, DEMOTE_BYTES) {
@@ -7341,7 +7342,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
     ) -> Option<u64> {
@@ -7478,7 +7479,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &HashMap<u64, Arc<Ticket>>,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -7488,13 +7489,13 @@ impl HwRtManager {
         let mut left = [(0u64, 0u64); MOVE_LEFT];
         let mut due = Vec::new();
         if !marked.is_empty() {
-            registry.visit(|&va, e| {
+            for (&va, e) in registry.iter() {
                 let host = &e.host;
-                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { return };
+                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { continue };
                 let Some(piece) = mem.kept.piece.as_ref().filter(|p| p.lived() == crate::pool::Lived::Long) else {
-                    return;
+                    continue;
                 };
-                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { return };
+                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { continue };
                 // (Updatable as the tap knows its last build, or as the
                 // ledger holds it.)
                 let verdict = if e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0) {
@@ -7516,7 +7517,7 @@ impl HwRtManager {
                     left[verdict as usize - 1].0 += 1;
                     left[verdict as usize - 1].1 += mem.size;
                 }
-            });
+            }
         }
         let (all, all_bytes) = (due.len() as u64, due.iter().map(|d| d.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
@@ -7550,7 +7551,7 @@ impl HwRtManager {
     fn move_one(
         &self,
         l: &ID3D12GraphicsCommandList4,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
         now: u64,
@@ -10482,17 +10483,17 @@ mod tests {
     #[test]
     fn a_build_takes_what_is_kept_inside_its_bytes_but_its_own_address() {
         for _ in 0..2 {
-            let mut live = AddressMap::new();
+            let mut live = HashMap::new();
             for va in [0x0f00, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000, u64::MAX] {
                 live.insert(va, ());
             }
-            let mut inside = inside_build(&live, 0x1000, 0x1000);
+            let mut inside = inside_build(live.keys().copied(), 0x1000, 0x1000);
             inside.sort_unstable();
             assert_eq!(inside, [0x1100, 0x1fff]);
-            assert!(inside_build(&live, 0x1000, 0x100).is_empty());
+            assert!(inside_build(live.keys().copied(), 0x1000, 0x100).is_empty());
             // A size past the end of the address space takes what is above.
-            assert_eq!(inside_build(&live, 0x2000, u64::MAX), [0x3000]);
-            assert!(inside_build(&live, u64::MAX, u64::MAX).is_empty());
+            assert_eq!(inside_build(live.keys().copied(), 0x2000, u64::MAX), [0x3000]);
+            assert!(inside_build(live.keys().copied(), u64::MAX, u64::MAX).is_empty());
         }
     }
 
@@ -10779,7 +10780,7 @@ mod tests {
 
     /// The tap's BLAS identity at `va` for a write of `need` bytes.
     fn take_blas(
-        registry: &RwLock<AddressMap<u64, TapEntry>>,
+        registry: &RwLock<HashMap<u64, TapEntry>>,
         va: u64,
         need: u64,
         avoid: Option<&Arc<HostAs>>,
@@ -10795,7 +10796,7 @@ mod tests {
     fn a_copy_out_of_a_slot_is_sized_from_what_was_built_there() {
         const SLOT: u64 = 0x10_0000;
         const FINAL: u64 = 0x20_0000;
-        let registry = RwLock::new(AddressMap::new());
+        let registry = RwLock::new(HashMap::new());
         let large = take_blas(&registry, SLOT, 1 << 20, None);
         let small = take_blas(&registry, SLOT, 64 << 10, None);
         assert!(!Arc::ptr_eq(&large, &small), "an identity holds writes of one content size");
@@ -10821,7 +10822,7 @@ mod tests {
     /// planned before it is made, at the most they may need.
     #[test]
     fn a_blas_buffer_is_made_at_the_real_size_unless_a_reader_comes_first() {
-        let registry = RwLock::new(AddressMap::new());
+        let registry = RwLock::new(HashMap::new());
         let blas = take_blas(&registry, 0x1000, 1 << 20, None);
         assert_eq!(blas.sizing(Want::Write(600 << 10)), (600 << 10, Sizing::Real));
         assert_eq!(blas.sizing(Want::Read), (1 << 20, Sizing::Bound));
@@ -10896,8 +10897,8 @@ mod tests {
                     freed::Spans::joined(vec![(0x10000, 0x10400), (0x11000, 0x11800)]),
                     freed::Spans::One((u64::MAX - 256, u64::MAX)),
                 ] {
-                    let mut a = AddressMap::new();
-                    let mut b = AddressMap::new();
+                    let mut a = HashMap::new();
+                    let mut b = HashMap::new();
                     for i in 0..n {
                         let key = 0x10000 + i * 256;
                         a.insert(key, i % 2 == 0);
@@ -11034,8 +11035,8 @@ mod tests {
         ledger.apply(3, &[built(VA, 5, 500, FLAG_ALLOW_COMPACT)]);
         assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
 
-        let registry = RwLock::new(AddressMap::new());
-        let last = |r: &RwLock<AddressMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
+        let registry = RwLock::new(HashMap::new());
+        let last = |r: &RwLock<HashMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(7), &make).expect("taken");
         assert_eq!(last(&registry), 7);
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(9), &make).expect("the same one");
@@ -12109,11 +12110,11 @@ mod tests {
         // one's bytes hold the new address.
         assert_eq!(book.starts_inside(OLD + 0x200), Inside::Known(OLD));
         for _ in 0..2 {
-            let mut live = AddressMap::new();
+            let mut live = HashMap::new();
             live.insert(OLD, ());
-            assert!(inside_build(&live, OLD + 0x200, 0x400).is_empty());
+            assert!(inside_build(live.keys().copied(), OLD + 0x200, 0x400).is_empty());
             live.insert(OLD + 0x200, ());
-            assert_eq!(inside_build(&live, OLD, 0x400), [OLD + 0x200]);
+            assert_eq!(inside_build(live.keys().copied(), OLD, 0x400), [OLD + 0x200]);
         }
         // Its last byte, the byte past it, its own address, one below it.
         assert_eq!(book.starts_inside(OLD + 0x3FF), Inside::Known(OLD));
