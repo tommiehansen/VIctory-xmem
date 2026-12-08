@@ -5918,12 +5918,7 @@ impl HostList {
         depth: f32,
         count: u32,
     ) -> bool {
-        let overwrite = if flags == 1 && count == 0 && (0.0..=1.0).contains(&depth) {
-            view.map(|v| (texture, v))
-        } else {
-            None
-        };
-        self.twin_use_inner::<true>(resource, false, true, overwrite)
+        self.twin_use_inner::<true>(resource, false, true, Some((texture, view, flags, depth, count)))
     }
 
     fn twin_use_inner<const CLEAR: bool>(
@@ -5931,7 +5926,7 @@ impl HostList {
         resource: crate::object::This,
         colour: bool,
         write: bool,
-        overwrite: Option<(&ID3D12Resource, &D3D12_DEPTH_STENCIL_VIEW_DESC)>,
+        overwrite: Option<(&ID3D12Resource, Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>, u32, f32, u32)>,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
@@ -5965,9 +5960,11 @@ impl HostList {
         let was = (u.needs, u.behind, u.writing);
         // Preserve the already-current path without evaluating clear
         // admission. Only a stale or unknown side can avoid a copy.
-        let overwrites = || CLEAR && overwrite.is_some_and(|(texture, view)| {
-            texture.as_raw() == depth.texture.as_raw() && twin.plane.is_none() && twin.through.is_none()
-                && full_depth_view(&unsafe { texture.GetDesc() }, view)
+        let overwrites = || CLEAR && overwrite.is_some_and(|(texture, view, flags, z, count)| {
+            flags == 1 && count == 0 && (0.0..=1.0).contains(&z)
+                && view.is_some_and(|view| texture.as_raw() == depth.texture.as_raw()
+                    && twin.plane.is_none() && twin.through.is_none()
+                    && full_depth_view(&unsafe { texture.GetDesc() }, view))
         });
         let copy = match u.behind[side] {
             Some(false) => false,
