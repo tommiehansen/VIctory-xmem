@@ -7,6 +7,7 @@ use std::sync::Arc;
 struct Arena {
     memory: Arc<Memory>,
     used: usize,
+    limit: usize,
 }
 
 struct Capture {
@@ -41,14 +42,14 @@ fn valid_interval(width: usize, excluded: &[(usize, usize)], at: usize, len: usi
 impl Arena {
     fn new(host: &Host, size: usize) -> Option<Self> {
         if size == 0 || size > 16 << 20 { return None; }
-        Some(Self { memory: Arc::new(memory(host, size as u64)?), used: 0 })
+        Some(Self { memory: Arc::new(memory(host, size as u64)?), used: 0, limit: size })
     }
 
     fn capture(&mut self, bytes: &[u8]) -> Option<Capture> {
         if bytes.is_empty() { return None; }
         let mut offset = self.used.checked_add(15)? & !15;
-        if offset.checked_add(bytes.len())? as u64 > self.memory.size {
-            if bytes.len() as u64 > self.memory.size || Arc::get_mut(&mut self.memory).is_none() {
+        if offset.checked_add(bytes.len())? > self.limit {
+            if bytes.len() > self.limit || Arc::get_mut(&mut self.memory).is_none() {
                 return None;
             }
             offset = 0;
@@ -176,5 +177,14 @@ fn dr15_bounded_single_native_exact() {
     assert_eq!(reused.offset, 0);
     drop(reused);
     arena.finish();
+    let mut bounded = Arena::new(host, 256).unwrap();
+    let full = bounded.capture(&[0x11; 256]).unwrap();
+    assert!(bounded.capture(&[0x22; 1]).is_none());
+    assert!(!bounded.rewind_if_idle());
+    drop(full);
+    let next = bounded.capture(&[0x33; 16]).unwrap();
+    assert_eq!(next.offset, 0);
+    drop(next);
+    bounded.finish();
     println!("DR15_BOUNDED_SINGLE_NATIVE_EXACT bytes={N}");
 }
