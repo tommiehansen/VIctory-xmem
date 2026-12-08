@@ -89,10 +89,32 @@ pub(crate) struct Piece {
 pub(crate) struct PieceWriter{
     piece:Arc<Piece>,
     pending:std::sync::atomic::AtomicBool,
+    range:(usize,usize),
+    extra:Vec<(usize,usize)>,
 }
 
 impl PieceWriter{
     pub(crate) fn identity(&self)->usize{Arc::as_ptr(&self.piece) as usize}
+
+    fn add_range(&mut self,range:(usize,usize)){
+        if range.0>=self.range.0 && range.1<=self.range.1{return;}
+        if range.0<=self.range.1 && self.range.0<=range.1{
+            self.range=(self.range.0.min(range.0),self.range.1.max(range.1));
+        }else if !self.extra.iter().any(|&(from,to)|from<=range.0 && range.1<=to){
+            self.extra.push(range);
+        }
+    }
+
+    pub(crate) fn merge_ranges(&mut self,other:&Self){
+        self.add_range(other.range);
+        for &range in &other.extra{self.add_range(range);}
+    }
+
+    pub(crate) fn append_ranges(&self,out:&mut Vec<(usize,usize)>){
+        out.push(self.range);
+        out.extend_from_slice(&self.extra);
+    }
+
     pub(crate) fn submitted(&self){
         self.piece.submitted_writers.fetch_add(1,Ordering::AcqRel);
         self.piece.write_stamp.fetch_add(1,Ordering::AcqRel);
@@ -370,10 +392,12 @@ pub(crate) mod native {
         pub(crate) fn same_placement(&self,other:&Self)->bool {Arc::ptr_eq(&self.piece,&other.piece)}
         pub(crate) fn buffer(&self)->&ID3D12Resource {&self.buffer}
         pub(crate) fn retain(&self,list:&HostList){list.keep_piece(&self.piece,&self.buffer);}
-        pub(crate) fn writer(&self)->PieceWriter{
+        pub(crate) fn writer(&self,start:usize,len:usize)->PieceWriter{
+            let end=start.checked_add(len).expect("exact native writer range");
             self.piece.pending_writers.fetch_add(1,Ordering::AcqRel);
             self.piece.write_stamp.fetch_add(1,Ordering::AcqRel);
-            PieceWriter{piece:self.piece.clone(),pending:std::sync::atomic::AtomicBool::new(true)}
+            PieceWriter{piece:self.piece.clone(),pending:std::sync::atomic::AtomicBool::new(true),
+                range:(start,end),extra:Vec::new()}
         }
         pub(crate) fn append_mapped_ranges(&self,out:&mut Vec<(usize,usize)>){
             let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
@@ -560,39 +584,54 @@ pub(crate) mod native {
         // Snapshot the union of open scopes after the writer's actual
         // submission stamp has advanced. Each interval is GPU-readable
         // in this retained DEFAULT placement; gaps are not read back.
-        pub(crate) fn mapped_readback_plan(&self)->Option<(u64,u64,Vec<crate::semantic_memory::Span>)>{
+        pub(crate) fn mapped_readback_plan(&self,writes:&[(usize,usize)])
+            ->Option<(u64,u64,Vec<crate::semantic_memory::Span>,Vec<(usize,usize)>)>{
             let gpu_stamp=self.piece.submitted_writers.load(Ordering::Acquire);
             let stamp=self.piece.write_stamp.load(Ordering::Acquire);
             let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
-            let mut merged:Vec<(usize,usize)>=Vec::new();
+            let mut selected=Vec::new();
+            let mut waiting=Vec::new();
             for r in mapped.iter(){
                 if r.current_gpu_stamp>=gpu_stamp{continue;}
+                waiting.push((r.start,r.end));
+                for &(from,to) in writes{
+                    let a=r.start.max(from);
+                    let b=r.end.min(to);
+                    if a<b{selected.push((a,b));}
+                }
+            }
+            selected.sort_unstable();
+            let mut merged:Vec<(usize,usize)>=Vec::new();
+            for (a,b) in selected{
                 match merged.last_mut(){
-                    Some(last) if r.start<=last.1=>last.1=last.1.max(r.end),
-                    _=>merged.push((r.start,r.end)),
+                    Some(last) if a<=last.1=>last.1=last.1.max(b),
+                    _=>merged.push((a,b)),
                 }
             }
             let spans=merged.into_iter().map(|(a,b)|crate::semantic_memory::Span::new(a,b-a))
                 .collect::<Option<Vec<_>>>()?;
-            Some((gpu_stamp,stamp,spans))
+            Some((gpu_stamp,stamp,spans,waiting))
         }
 
-        // Land only scopes that are still live and have not already seen
-        // this writer. A later mapped generation must never be overwritten.
-        // Called with the live registry and mapping proofs held, after the
-        // fence that follows the separate readback command list.
+        // Land only intersections of declared GPU writes and still-open
+        // scopes. A CPU store to a disjoint interval may have happened
+        // during the flight and must survive the GPU readback.
         pub(crate) unsafe fn land_mapped_readback(&self,gpu_stamp:u64,stamp:u64,
             spans:&[(crate::semantic_memory::Span,usize)],src:*const u8)->bool{
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
             for r in mapped.iter_mut(){
                 if r.current_gpu_stamp>=gpu_stamp{continue;}
-                let Some((span,offset))=spans.iter().find(|(span,_)|span.start()<=r.start && r.end<=span.end())else{continue;};
-                let start=r.start;
-                let len=r.end-start;
-                let Some(offset)=offset.checked_add(start-span.start())else{return false;};
-                let data=unsafe{src.add(offset)};
-                if !unsafe{crate::safecopy::copy_event(start as *mut u8,data,len)}{return false;}
-                r.baseline.copy_from_slice(unsafe{std::slice::from_raw_parts(data,len)});
+                for (span,offset) in spans{
+                    let from=span.start().max(r.start);
+                    let to=span.end().min(r.end);
+                    if from>=to{continue;}
+                    let len=to-from;
+                    let Some(offset)=offset.checked_add(from-span.start())else{return false;};
+                    let data=unsafe{src.add(offset)};
+                    if !unsafe{crate::safecopy::copy_event(from as *mut u8,data,len)}{return false;}
+                    let start=r.start;
+                    r.baseline[from-start..to-start].copy_from_slice(unsafe{std::slice::from_raw_parts(data,len)});
+                }
                 r.current_gpu_stamp=gpu_stamp;
                 r.current_stamp=stamp;
             }
