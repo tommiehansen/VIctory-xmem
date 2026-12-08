@@ -5185,7 +5185,7 @@ impl<'a> Lower<'a> {
             Some(([inst.read(Reg::V(src))?, inst.read(Reg::V(src.checked_add(1)?))?],
                   i32::from(offset), dst, n))
         };
-        let Some((base, offset, ..)) = info(i) else {
+        let Some((base, offset, first_dst, first_width)) = info(i) else {
             return 0;
         };
         let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
@@ -5199,12 +5199,16 @@ impl<'a> Lower<'a> {
         }) {
             return 0;
         }
-        let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+        // A singleton or structurally incompatible pair cannot form a cluster.
+        // Defer the address proof until the first eligible second load.
+        let mut proof = None;
         let mut loads = [(0, 0, 0); MOST];
-        let mut count = 0;
-        let mut end = offset;
+        loads[0] = (0, first_dst, first_width);
+        let mut count = 1;
+        let mut end = offset + 4 * i32::from(first_width);
         let mut written = [false; 256];
-        for j in i..i + MOST {
+        written[usize::from(first_dst)..usize::from(first_dst) + usize::from(first_width)].fill(true);
+        for j in i + 1..i + MOST {
             let Some((next, start, dst, width)) = info(j) else {
                 break;
             };
@@ -5213,9 +5217,13 @@ impl<'a> Lower<'a> {
             let destinations = usize::from(dst)..usize::from(dst) + usize::from(width);
             if next != base || self.x.st.guards[b][j] != mask || start < end
                 || (start - offset) % 4 != 0 || span > 256
-                || !one_guest_page(bits, residue, offset, span as u32 / 4)
                 || written[destinations.clone()].iter().any(|&v| v)
             {
+                break;
+            }
+            let (bits, residue) = *proof.get_or_insert_with(|| self.s.m.low_bits_of(lo, 8));
+            // The proven span includes the complete first load as well.
+            if !one_guest_page(bits, residue, offset, span as u32 / 4) {
                 break;
             }
             written[destinations].fill(true);
@@ -20013,13 +20021,19 @@ mod tests {
             0x7E06_0284,    // v_mov_b32 v3, 4
             0x4A04_0504,    // v_add_nc_u32 v2, v4, v2
         ];
+        let mut descending_words = shifted_words.clone();
         for k in 0..4u32 {
             shifted_words.extend([0xDC30_8000 | (4 * k), ((8 + k) << 24) | 0x007D_0002]);
+            descending_words.extend([0xDC30_8000 | (4 * (3 - k)), ((8 + k) << 24) | 0x007D_0002]);
         }
         shifted_words.push(S_ENDPGM);
         let [old, grouped] = run_words(shifted_words, 4);
         assert_eq!((old.0, grouped.0), (4, 1));
         assert!(grouped.1.len() < old.1.len());
+        descending_words.push(S_ENDPGM);
+        let [old, grouped] = run_words(descending_words, 4);
+        assert_eq!(old.0, 4);
+        assert_eq!(old, grouped, "descending vector loads must preserve the fallback");
 
         // 2. Strided multiply index (v_mul_lo_u32 v2, v0, 16)
         let mut mul_words = vec![
