@@ -3998,14 +3998,14 @@ fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64
 // The normal single-page run also proves that sorting is unnecessary.
 // For other layouts, monotonic offsets and GPU addresses prove uniqueness
 // across pages too, but do not necessarily establish the page sort order.
+#[inline(always)]
 fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool,bool) {
-    let Some(first)=slots.first() else {return (true,true)};
+    let Some((first, rest)) = slots.split_first() else { return (true,true); };
     let (page,rb,mut off,mut at)=key(first);
-    if off%8!=0 || at%8!=0 {return (false,false);}
-    if slots.len() == 1 { return (true,true); }
-    for slot in &slots[1..] {
+    if (off | at) & 7 != 0 { return (false,false); }
+    for slot in rest {
         let (np,nr,no,na)=key(slot);
-        if no%8!=0 || na%8!=0 {return (false,false);}
+        if (no | na) & 7 != 0 {return (false,false);}
         if na==at || (no==off && (np==page || nr==rb)) {return (false,false);}
         if np!=page || nr!=rb || no<=off || na<=at {
             return (wave_sizes_unique_monotonic_or_hash(slots,&key),false);
