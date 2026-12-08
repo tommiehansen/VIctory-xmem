@@ -50,3 +50,7 @@ All 12 entries verified closed/unmerged. These are final screening/audit allocat
 
 ## Dev Batch 10 — completed screening / tooling report
 [Batch 10 audit and tooling recommendations](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH10.md#completed-source-and-tooling-audit). #723/#585/#728 BLOCKED, #408 REJECT, #322/#568 AUDIT COMPLETE. No new performance candidate or physical request. Lead/CI Bazzite: consider shared synthetic benchmark envelope and negative controls, optional ordinary production shader execution adapter; reuse existing private queue infrastructure. Tooling development requires separate authorization. Batch 8/9 unchanged.
+
+
+## Dev Batch 9 — confirmed correctness findings
+[Audit results](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH9.md#final-audit-results): #645 missing rebound stride-buffer retention (refs [1,1]→[2,1]); #760 premature retirement after injected event registration failure (completed=0,target=1). Both reproduced CI48002784841, technical success. Lead authorization required for separate fixes; #761 source-only lifetime concern. #312/#650/#761 performance REJECT, #662 ALREADY PRESENT. Batch 9 complete, no performance handoff.
