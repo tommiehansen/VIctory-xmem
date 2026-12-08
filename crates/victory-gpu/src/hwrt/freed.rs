@@ -87,16 +87,34 @@ pub(super) fn invalidate<K, V, S>(
     mut removed: impl FnMut(u64, &V, Span),
 ) -> usize {
     let before = map.len();
-    map.retain(|key, value| {
-        let va = address(key);
-        if let Some(span) = spans.containing(va) {
-            removed(va, value, span);
-            false
-        } else {
-            true
+    if before==0 {return 0;}
+    match spans {
+        &Spans::One(span @ (lo,hi))=>{
+            let width=hi.saturating_sub(lo);
+            if width==0 {return 0;}
+            map.retain(|key,value|{
+                let va=address(key);
+                if va.wrapping_sub(lo)<width {
+                    removed(va,value,span);
+                    false
+                } else {true}
+            });
         }
-    });
-    before - map.len()
+        Spans::Joined(ranges)=>{
+            let Some((first,last))=ranges.first().zip(ranges.last()) else{return 0;};
+            let lo=first.0;
+            let width=last.1.saturating_sub(lo);
+            map.retain(|key,value|{
+                let va=address(key);
+                if va.wrapping_sub(lo)>=width {return true;}
+                if let Some(span)=ranges.get(ranges.partition_point(|&(_,hi)|hi<=va)).copied().filter(|&(lo,_)|lo<=va){
+                    removed(va,value,span);
+                    false
+                } else {true}
+            });
+        }
+    }
+    before-map.len()
 }
 
 /// The ordered index sorts by address first, then any additional key fields.
@@ -122,75 +140,31 @@ impl AddressKey for (u64, u32, i32) {
     }
 }
 
-/// Keep original flat ownership. Free batching is independent of indexing.
-#[repr(transparent)]
-pub(super) struct AddressMap<K, V>(HashMap<K, V>);
+/// Original hash-map ownership, with no layout or dispatch wrapper.
+pub(super) type AddressMap<K,V> = HashMap<K,V>;
 
-impl<K: AddressKey, V> AddressMap<K, V> {
-    pub(super) fn new() -> Self {
-        Self(HashMap::new())
+pub(super) trait AddressMapExt<K:AddressKey,V> {
+    fn visit<'a>(&'a self,entry:impl FnMut(&'a K,&'a V)) where K:'a,V:'a;
+    fn keys_in(&self,span:Span)->Vec<K>;
+    fn invalidate_ledger(&mut self,spans:&Spans,is_blas:impl FnMut(&V)->bool)->bool;
+    fn invalidate(&mut self,spans:&Spans,removed:impl FnMut(u64,&V,Span))->usize;
+}
+impl<K:AddressKey,V,S:BuildHasher> AddressMapExt<K,V> for HashMap<K,V,S> {
+    #[inline]
+    fn visit<'a>(&'a self,mut entry:impl FnMut(&'a K,&'a V)) where K:'a,V:'a {
+        for (key,value) in self {entry(key,value);}
     }
-
-    #[inline]
-    pub(super) fn get(&self, key: &K) -> Option<&V> { self.0.get(key) }
-
-    #[inline]
-    pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> { self.0.get_mut(key) }
-
-    #[inline]
-    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> { self.0.insert(key,value) }
-
-    #[inline]
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> { self.0.remove(key) }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub(super) fn len(&self) -> usize { self.0.len() }
-
-    #[inline]
-    pub(super) fn iter(&self) -> impl Iterator<Item=(&K,&V)> { self.0.iter() }
-
-    #[inline]
-    pub(super) fn values(&self) -> impl Iterator<Item=&V> { self.0.values() }
-
-    #[inline]
-    pub(super) fn visit<'a>(&'a self, mut entry: impl FnMut(&'a K,&'a V)) {
-        for (key,value) in &self.0 { entry(key,value); }
+    fn keys_in(&self,(lo,hi):Span)->Vec<K> {
+        if lo>=hi {return Vec::new();}
+        self.keys().copied().filter(|key|lo<=key.address() && key.address()<hi).collect()
     }
-
-    pub(super) fn keys_in(&self,(lo,hi):Span)->Vec<K> {
-        if lo>=hi { return Vec::new(); }
-        self.0.keys().copied().filter(|key|lo<=key.address() && key.address()<hi).collect()
-    }
-
-    pub(super) fn invalidate_ledger(&mut self, spans:&Spans, mut is_blas:impl FnMut(&V)->bool)->bool {
+    fn invalidate_ledger(&mut self,spans:&Spans,mut is_blas:impl FnMut(&V)->bool)->bool {
         let mut blas=false;
-        if let &Spans::One((lo,hi))=spans {
-            let width=hi.saturating_sub(lo);
-            if width==0 || self.0.is_empty() {return false;}
-            self.0.retain(|key,value| {
-                if key.address().wrapping_sub(lo)<width {
-                    blas |= is_blas(value);
-                    false
-                } else { true }
-            });
-        } else {
-            self.invalidate(spans,|_,value,_| blas |= is_blas(value));
-        }
+        self.invalidate(spans,|_,value,_| blas |= is_blas(value));
         blas
     }
-
-    pub(super) fn invalidate(&mut self,spans:&Spans,removed:impl FnMut(u64,&V,Span))->usize {
-        invalidate(&mut self.0,spans,|key|key.address(),removed)
-    }
-}
-
-#[cfg(test)]
-impl<K: AddressKey, V> std::ops::Index<&K> for AddressMap<K, V> {
-    type Output = V;
-
-    fn index(&self, key: &K) -> &V {
-        self.get(key).expect("no entry found for key")
+    fn invalidate(&mut self,spans:&Spans,removed:impl FnMut(u64,&V,Span))->usize {
+        invalidate(self,spans,|key|key.address(),removed)
     }
 }
 
