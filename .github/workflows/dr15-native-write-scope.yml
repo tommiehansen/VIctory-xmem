@@ -15,6 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo check --locked -p victory --features diagnostics
       - run: cargo test --locked -p victory-shader --lib dr15_native_scope_encoding -- --nocapture
+      - run: cargo test --locked -p victory-shader --lib dr15_spilled_integer_store_formats -- --nocapture
       - name: Actual emitted DXIL range membership
         shell: pwsh
         run: |
@@ -31,6 +32,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path scope-legacy.log -Pattern 'DR15_NATIVE_SCOPE_LEGACY_EXACT stores=3 atomics=2' -Quiet)) { exit 1 }
           if (-not (Select-String -Path scope-legacy.log -Pattern 'DR15_NATIVE_SCOPE_SPILLED_LEGACY_EXACT stores=4 dynamic_offset=1' -Quiet)) { exit 1 }
+          if (@(Select-String -Path scope-legacy.log -Pattern 'DR15_NATIVE_SCOPE_TYPED32_EXACT.*denied=0 mode=0').Count -ne 8) { exit 1 }
       - name: Actual translated global stores and atomics
         if: always()
         env:
@@ -42,6 +44,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1 denied_marker=1' -Quiet)) { exit 1 }
           if (-not (Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_SPILLED_EXACT stores=4 dynamic_offset=1 neighbors=1 crossing=1 denied_marker=1' -Quiet)) { exit 1 }
+          if (@(Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_TYPED32_EXACT.*denied=0 mode=1').Count -ne 8) { exit 1 }
+          if (@(Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_TYPED32_EXACT.*denied=1 mode=1').Count -ne 8) { exit 1 }
       - name: Native directory eager CPU return and replay
         if: always()
         env:

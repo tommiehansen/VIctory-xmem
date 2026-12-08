@@ -640,6 +640,19 @@ fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
     None
 }
 
+// A canonical compiler-built spilled UAV with identity selectors and
+// an unbounded record count. Full-width integer channels need no format
+// conversion; the raw directory can represent their exact byte extent.
+// Refuse packed, normalized, floating, partial and noncanonical formats.
+fn spilled_integer_store(bits:u32,words:[u32;2],count:usize)->bool{
+    const FORMAT:u32=0x7f<<12;
+    if bits!=0x0010_0000 || words[0]!=u32::MAX ||
+        words[1]&!FORMAT!=0x1100_0fac{return false;}
+    buffer_format(((words[1]&FORMAT)>>12) as u8).is_some_and(|(widths,numeric)|
+        matches!(numeric,Numeric::Uint|Numeric::Sint) && widths.len()==count &&
+        widths.iter().all(|&width|width==32))
+}
+
 /// How far a float channel of `width` bits (16, or the unsigned 11- and
 /// 10-bit floats of the packed formats) shifts up to be a half:
 /// the small floats are a half's exponent (5 bits, biased 15) and the top
@@ -18172,7 +18185,7 @@ impl<'a> Lower<'a> {
         // tbuffer formats alike).
         let d16 = name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
-        let (typed, count) = match plain
+        let (mut typed, count) = match plain
             .strip_prefix("buffer_load_")
             .or(plain.strip_prefix("buffer_store_"))
             .or(plain.strip_prefix("tbuffer_load_"))
@@ -18356,10 +18369,18 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            // Typed stores through a spilled pointer have no proven byte
-            // extent in this ABI. Do not silently authorize an approximation.
-            if typed && store && super::native_write_scope::enabled(){
-                return Err("unproved typed store through a native address directory");
+            // Exact full-width integer formats can use the existing raw
+            // address-directory store. No guessed format size or conversion.
+            if typed && store {
+                let exact=!d16 && !*idxen && !*offen && *offset==0 &&
+                    matches!(soffset,Operand::Scalar{code:NULL,..}|Operand::Const(128)) &&
+                    matches!(src,Source::Built{address,bits,words}
+                        if address.dynamic.is_none() && address.dynamic2.is_none() &&
+                        address.offset%4==0 && spilled_integer_store(*bits,*words,count as usize));
+                if exact{typed=false;}
+                else if super::native_write_scope::enabled(){
+                    return Err("unproved typed store through a native address directory");
+                }
             }
             let write_bytes=if atomic.is_some(){4}
                 else if store{narrow.map_or(u32::from(count)*4,|(bits,_)|u32::from(bits)/8)}
@@ -21000,12 +21021,33 @@ mod tests {
     #[test]
     #[ignore="explicit WARP qualification"]
     fn dr15_native_scope_translated_stores_warp_exact(){
-        dr15_native_scope_store_case(false);
-        dr15_native_scope_store_case(true);
+        dr15_native_scope_store_case(false,None,false);
+        dr15_native_scope_store_case(true,None,false);
+        for format in [20,21,62,63,72,73,75,76]{
+            dr15_native_scope_store_case(true,Some(format),false);
+            if crate::emit::native_write_scope::enabled(){
+                dr15_native_scope_store_case(true,Some(format),true);
+            }
+        }
+    }
+
+    #[test]
+    fn dr15_spilled_integer_store_formats(){
+        for format in 0..=127u8{
+            for count in 1..=4usize{
+                let expected=matches!((format,count),
+                    (20|21,1)|(62|63,2)|(72|73,3)|(75|76,4));
+                let words=[u32::MAX,0x1100_0fac|u32::from(format)<<12];
+                assert_eq!(spilled_integer_store(0x0010_0000,words,count),expected);
+                assert!(!spilled_integer_store(0x0011_0000,words,count));
+                assert!(!spilled_integer_store(0x0010_0000,[16,words[1]],count));
+                assert!(!spilled_integer_store(0x0010_0000,[words[0],words[1]^1],count));
+            }
+        }
     }
 
     #[cfg(windows)]
-    fn dr15_native_scope_store_case(spilled:bool){
+    fn dr15_native_scope_store_case(spilled:bool,typed_format:Option<u8>,deny:bool){
         use crate::emit::{HostShader,host::{Dispatch,Host,Root,View},native_write_scope,
             SLOT_MEMORY,SLOT_FAULTS,USER_MEMORY_BASE,USER_ROOT_ADDRESS,MEMORY_FAULTS};
         let enabled=native_write_scope::enabled();
@@ -21026,7 +21068,7 @@ mod tests {
         // Construct a raw descriptor from a real spilled root UAV, then
         // exercise both constant and per-lane byte offsets. The scope
         // must protect the same exact neighboring placement as globals.
-        let spilled_words=[
+        let mut spilled_words=vec![
             0x8703_FF01,0x0000_00FF, // s_and_b32 s3,s1,0xff
             0xBE82_0300, // s_mov_b32 s2,s0
             0xF404_0001,0xFA00_0000, // s_load_dwordx2 s[0:1],s[2:3],0
@@ -21043,6 +21085,21 @@ mod tests {
             0xE070_10FC,0x8000_0100, // denied dword at v0+252
             S_ENDPGM,
         ];
+        let typed_values=[0xffff_fffbu32,0x8000_0000,0x7fff_ffff,0xdead_beef];
+        let typed_count=typed_format.map(|format|{
+            let (widths,_)=buffer_format(format).unwrap();
+            let count=widths.len();
+            assert!(spilled && (1..=4).contains(&count));
+            // Keep the original root load and descriptor construction.
+            // Replace the raw writes with a real formatted integer store.
+            spilled_words.truncate(11);
+            spilled_words[10]=0x1100_0fac|u32::from(format)<<12;
+            for (i,&word) in typed_values.iter().enumerate(){
+                spilled_words.extend([0x7e02_02ff+(i as u32)*0x20000,word]);
+            }
+            spilled_words.extend([0xe010_0000+((count-1) as u32)*0x40000,0x8000_0100,S_ENDPGM]);
+            count
+        });
         // This fixture uses no LDS or cross-lane instructions. The generic
         // lower_with helper declares 512 bytes of LDS, which unnecessarily
         // requests WaveSize(32) and refuses hosted WARP (four lanes).
@@ -21091,7 +21148,8 @@ mod tests {
         let page=(base/65536) as usize;
         let mut directory=vec![0u32;(page+1)*2];
         directory[page*2]=1; // slot 1, writable; slot 0 stands in for null
-        let scope=native_write_scope::encode(Some((base,base+65536)),&[(base,16)]).unwrap();
+        let scope_len=if deny{typed_count.unwrap()*4-1}else{16};
+        let scope=native_write_scope::encode(Some((base,base+65536)),&[(base,scope_len)]).unwrap();
         let host=Host::new(true).expect("WARP");
         println!("scope={enabled} user_data={:?} srvs={:?} uavs={:?} root_dwords={}",
             shader.user_data,shader.root_srvs,shader.root_uavs,shader.user_data_dwords());
@@ -21121,6 +21179,20 @@ mod tests {
             roots,views:&[View::RawUav(16384),View::RawUav(16384),View::RawUav(MEMORY_FAULTS)],
             samplers:&[],groups:[1,1,1],
         }).expect("actual store dispatch");
+        if let Some(count)=typed_count{
+            let mut expected=vec![0u32;16384];
+            expected[..count].copy_from_slice(&typed_values[..count]);
+            let empty=vec![0u32;16384];
+            assert_eq!(out[1],if deny{&empty}else{&expected}.as_slice(),
+                "exact formatted destination");
+            assert_eq!(out[0],if deny{&expected}else{&empty}.as_slice(),
+                "formatted store must not cross its scope");
+            assert_eq!(out[2][0],if deny{page as u32+1}else{0});
+            assert!(out[2][1..].iter().all(|&x|x==0));
+            println!("DR15_NATIVE_SCOPE_TYPED32_EXACT format={} count={count} denied={} mode={}",
+                typed_format.unwrap(),u8::from(deny),u8::from(enabled));
+            return;
+        }
         let mut expected=vec![0u32;16384];
         expected[0]=7;
         expected[if spilled{1}else{2}]=7;
