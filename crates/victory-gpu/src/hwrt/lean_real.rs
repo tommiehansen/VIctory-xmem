@@ -245,6 +245,40 @@ type Flat = HashSet<u64, DirectHashBuilder>;
 const LEARN: usize = 256;
 const MAX_SAMPLE_PAGES: usize = 16;
 
+// Reuse existing capacity when almost all entries are removed. A bounded
+// stack buffer avoids allocating a second table; abort without mutation if
+// the sample or exact survivor count does not justify rebuilding.
+#[inline(never)]
+fn forget_flat_dense(set: &mut Flat, lo: u64, width: u64) {
+    const MAX_SURVIVORS: usize = 2048;
+    let len = set.len();
+    if len >= 512 {
+        let sample = set.iter().take(32).filter(|&&key| key.wrapping_sub(lo) >= width).count();
+        if sample <= 10 {
+            let mut survivors = [0u64; MAX_SURVIVORS];
+            let limit = (len / 3).min(MAX_SURVIVORS);
+            let mut kept = 0;
+            let mut fits = true;
+            for &key in set.iter() {
+                if key.wrapping_sub(lo) >= width {
+                    if kept == limit {
+                        fits = false;
+                        break;
+                    }
+                    survivors[kept] = key;
+                    kept += 1;
+                }
+            }
+            if fits {
+                set.clear();
+                set.extend(survivors[..kept].iter().copied());
+                return;
+            }
+        }
+    }
+    set.retain(|v| v.wrapping_sub(lo) >= width);
+}
+
 enum Layout {
     Learning(Flat),
     Flat(Flat),
@@ -348,7 +382,7 @@ impl LeanReal {
                 if width <= (before as u64 / 4).max(16) {
                     for key in lo..hi { set.remove(&key); }
                 } else {
-                    set.retain(|v| v.wrapping_sub(lo) >= width);
+                    forget_flat_dense(set, lo, width);
                 }
                 before - set.len()
             }
@@ -494,6 +528,24 @@ mod tests {
         let mut dispersed = LeanReal::default();
         for n in 0..1024u64 { dispersed.insert(n << PAGE_SHIFT); }
         assert!(matches!(&dispersed.layout, Layout::Flat(_)));
+    }
+
+    #[test]
+    fn dense_flat_rebuild_and_fallback_are_exact() {
+        let mut r = LeanReal::default();
+        let mut oracle = BTreeSet::new();
+        for n in 0..8192u64 {
+            let key = n * PAGE + u64::from(n % 7 == 0);
+            r.insert(key);
+            oracle.insert(key);
+        }
+        assert!(matches!(&r.layout, Layout::Flat(_)));
+        for (lo, hi) in [(0, 0), (1, 200 * PAGE), (200 * PAGE, 7500 * PAGE), (0, u64::MAX)] {
+            let before = oracle.len();
+            oracle.retain(|&key| key < lo || key >= hi);
+            assert_eq!(r.forget(lo, hi), before - oracle.len());
+            assert_eq!(r.snapshot(), oracle);
+        }
     }
 
     #[test]
