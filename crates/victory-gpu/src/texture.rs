@@ -4364,12 +4364,14 @@ mod dr_mip_refresh_tests {
     #[test]
     fn dr_mip_refresh_actual_staging_and_paired() {
         let (_view, staging) = fixture();
-        let current = unsafe { std::slice::from_raw_parts_mut(staging.memory as *mut u8, staging.read) };
-        let sharp = staging.layout.mips[0].offset as usize;
-        let coarse = staging.layout.mips[1].offset as usize;
-        for nonzero in [false, true] {
+        let set_current = |sharp_value: u8, coarse_value: u8| {
+            let current = unsafe { std::slice::from_raw_parts_mut(staging.memory as *mut u8, staging.read) };
             current.fill(0);
-            current[coarse] = if nonzero { 0x7f } else { 0 };
+            current[staging.layout.mips[0].offset as usize] = sharp_value;
+            current[staging.layout.mips[1].offset as usize] = coarse_value;
+        };
+        for nonzero in [false, true] {
+            set_current(0, if nonzero { 0x7f } else { 0 });
             for poison in [0u8, 0xff] {
                 for candidate in [false, true] {
                     staging.dr_reset(poison);
@@ -4392,6 +4394,7 @@ mod dr_mip_refresh_tests {
                         let actual = unsafe { std::slice::from_raw_parts(staging.data.add(f.Offset as usize), len) };
                         let mut expected = vec![0xee; len];
                         if mask & (1 << i) != 0 {
+                            let current = unsafe { std::slice::from_raw_parts(staging.memory, staging.read) };
                             staging.layout.detile(current, i as u32, 0, &mut expected, pitch, pitch * staging.rows[i] as usize).unwrap();
                         }
                         assert_eq!(actual, expected.as_slice(), "mip {i}");
@@ -4403,9 +4406,7 @@ mod dr_mip_refresh_tests {
         // Scratch priming is outside timing. Reset Last outside timing; exercise real production
         // physical stamp lookup, mapped copy, digest and detile into a D3D12 upload resource.
         for case in 0..3 {
-            current.fill(0);
-            if case == 0 { current[sharp] = 0x55; }
-            if case == 2 { current[coarse] = 0x7f; }
+            set_current(if case == 0 { 0x55 } else { 0 }, if case == 2 { 0x7f } else { 0 });
             for block in 0..32 {
                 for arm in if block % 2 == 0 { [0,1,1,0,0,0] } else { [1,0,0,1,0,0] } {
                     staging.dr_reset(if case == 2 { 0xff } else { 0 });
