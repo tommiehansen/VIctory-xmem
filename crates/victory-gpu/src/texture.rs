@@ -106,6 +106,8 @@ struct Last {
     /// Small coarsest-mip / tail content key for stand-in identity verification.
     tail: Option<crate::resource::TailKey>,
     asked: u64,
+    /// The previous kernel-watched refresh completed every mip of this staging.
+    watched_complete: bool,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     levels: Vec<Level>,
@@ -2132,6 +2134,18 @@ impl Staging {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
+            let previous = last.asked;
+            static WATCHED_MIPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let can_select = *WATCHED_MIPS.get_or_init(|| std::env::var_os("VICTORY_WATCHED_MIPS").is_some_and(|v| v == "1"))
+                && last.watched_complete
+                && previous != 0
+                && self.first == 0
+                && self.read >= (4 << 20)
+                && self.footprints.len() == self.layout.mips.len()
+                && self.valid_first.load(std::sync::atomic::Ordering::Acquire) == self.first
+                && self.partly_first.load(std::sync::atomic::Ordering::Acquire) == self.first
+                && !self.dirty.load(std::sync::atomic::Ordering::Acquire);
+            last.watched_complete = false;
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
@@ -2146,7 +2160,27 @@ impl Staging {
                     crate::descriptor::host::remapped(start, size);
                     return false;
                 }
-                self.detile_nonblank(read, watch_blank);
+                let mask = if can_select && !watch_blank
+                    && first_nonzero_mip(&self.layout, self.first, read) == self.first
+                {
+                    self.layout.watched_mip_mask(start, size, previous, &written)
+                } else {
+                    None
+                };
+                let complete = match mask {
+                    Some(mask) => self.detile_selected(read, self.first, mask, true),
+                    None => self.detile_nonblank(read, watch_blank),
+                };
+                if !complete || raced_coming(last) {
+                    // Do not publish a partially updated staging image.
+                    last.asked = 0;
+                    self.staged.store(false, std::sync::atomic::Ordering::Release);
+                    self.dirty.store(false, std::sync::atomic::Ordering::Release);
+                    return false;
+                }
+                last.watched_complete = self.first == 0
+                    && self.valid_first.load(std::sync::atomic::Ordering::Acquire) == self.first
+                    && self.partly_first.load(std::sync::atomic::Ordering::Acquire) == self.first;
                 self.staged
                     .store(true, std::sync::atomic::Ordering::Release);
                 true
@@ -2158,6 +2192,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
         }
+        last.watched_complete = false;
         // View memory has no write-watch, and a texture there was hashed whole
         // at every check: 229 MB and 51 ms a frame in a gameplay view where two
         // textures change (run 58). It is guarded now, as buffers in view
@@ -2337,7 +2372,7 @@ impl Staging {
     /// `valid_first` past any all-zero sharper non-tail mips when coarser mips
     /// already hold non-zero pixels (newly committed zero pages waiting for
     /// DirectStorage / CPU streaming).
-    fn detile_nonblank(&self, tiled: &[u8], whole_blank: bool) {
+    fn detile_nonblank(&self, tiled: &[u8], whole_blank: bool) -> bool {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         let nonzero = if whole_blank {
             self.first
@@ -2351,12 +2386,12 @@ impl Staging {
         let floor = self.partly_first.load(Acquire).max(self.first);
         let valid = floor.max(nonzero);
         self.valid_first.store(valid, Release);
-        self.detile_from(tiled, valid);
+        self.detile_selected(tiled, valid, u32::MAX, false)
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer for all
     /// subresources whose mip level is at least `from_mip`.
-    fn detile_from(&self, tiled: &[u8], from_mip: u32) {
+    fn detile_selected(&self, tiled: &[u8], from_mip: u32, selected: u32, partial: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -2367,21 +2402,26 @@ impl Staging {
         }
         let mut mask = 0u32;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
-            if self.part(i).0 < from_mip {
+            if self.part(i).0 < from_mip || (partial && (i >= 32 || selected & (1 << i) == 0)) {
                 continue;
             }
             if !self.detile_part(tiled, i, footprint, rows) {
-                return;
+                return false;
             }
             if i < 32 {
                 mask |= 1u32 << i;
             }
         }
-        self.dirty_levels.store(
-            if mask == 0 { u32::MAX } else { mask },
-            std::sync::atomic::Ordering::Release,
-        );
+        if partial {
+            self.dirty_levels.fetch_or(mask, std::sync::atomic::Ordering::Release);
+        } else {
+            self.dirty_levels.store(
+                if mask == 0 { u32::MAX } else { mask },
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        true
     }
 
     fn detile_part(

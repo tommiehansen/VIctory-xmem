@@ -693,6 +693,70 @@ impl Layout {
             .min(self.size)
     }
 
+    /// A conservative write-watch mask for a complete, single-slice 2D
+    /// chain. Every touched physical 64 KiB page dirties all overlapping mips,
+    /// including every member of a shared tail. None means full refresh.
+    /// The caller must establish that its previous staging image is complete
+    /// and that the page journal covers this same allocation.
+    pub fn watched_mip_mask(
+        &self,
+        start: usize,
+        read: usize,
+        previous: u64,
+        written: &[(usize, u64)],
+    ) -> Option<u32> {
+        const PAGE: usize = 64 << 10;
+        if previous == 0
+            || self.desc.dimension != Dimension::Tex2d
+            || self.desc.samples != 1
+            || self.slices != 1
+            || self.thick
+            || !self.addressable()
+            || self.mips.len() < 2
+            || self.mips.len() > 32
+            || read as u64 != self.size
+            || written.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
+            return None;
+        }
+        let end = start.checked_add(read)?;
+        if written.iter().any(|&(page, _)| page < start / PAGE || page >= end.div_ceil(PAGE)) {
+            return None;
+        }
+        let mut mask = 0u32;
+        let mut dirty_bytes = 0u64;
+        for (i, mip) in self.mips.iter().enumerate() {
+            let bytes = if mip.tail.is_some() {
+                self.alignment
+            } else {
+                u64::from(mip.pitch)
+                    .checked_mul(u64::from(mip.rows))?
+                    .checked_mul(u64::from(self.desc.element_bytes))?
+            };
+            let lo = usize::try_from(mip.offset).ok()?;
+            let hi = lo.checked_add(usize::try_from(bytes).ok()?)?;
+            if hi > read || hi <= lo {
+                return None;
+            }
+            let first = start.checked_add(lo)? / PAGE;
+            let last = start.checked_add(hi)?.div_ceil(PAGE);
+            let at = written.partition_point(|&(page, _)| page < first);
+            if written[at..].iter().take_while(|&&(page, _)| page < last)
+                .any(|&(_, epoch)| epoch > previous)
+            {
+                mask |= 1 << i;
+                dirty_bytes = dirty_bytes.saturating_add(bytes);
+            }
+        }
+        // A conservative admission threshold: save at least half the tiled
+        // bytes and 2 MiB. Counting the shared tail more than once can only
+        // make admission more restrictive.
+        if mask == 0 || dirty_bytes > self.size / 2 || self.size.saturating_sub(dirty_bytes) < (2 << 20) {
+            return None;
+        }
+        Some(mask)
+    }
+
     /// Copies one subresource out of tiled memory (the whole texture,
     /// [`Layout::size`] bytes, or the [`Layout::bytes_from`] of the mip)
     /// into linear rows: mip `mip` of array slice
@@ -1053,6 +1117,54 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
+        }
+    }
+
+    #[test]
+    fn watched_mips_preserve_exact_linear_contents() {
+        for swizzle in [Swizzle::SW_64KB_S_X, Swizzle::SW_64KB_R_X, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D] {
+            for (block, bpe) in [(1, 4), (4, 16)] {
+                let mut d = desc(2048, 2048, 9, bpe, swizzle);
+                d.block = block;
+                let layout = Layout::new(&d).unwrap();
+                let start = 0x1000_0123usize;
+                let old: Vec<u8> = (0..layout.size).map(|i| (i.wrapping_mul(17) ^ (i >> 7)) as u8).collect();
+                for mip_idx in [1usize, 2, layout.mips.len()-1] {
+                    let mip = &layout.mips[mip_idx];
+                    let page = (start + mip.offset as usize) >> 16;
+                    let lo = (page << 16).saturating_sub(start);
+                    let hi = (((page + 1) << 16) - start).min(old.len());
+                    let mut new = old.clone();
+                    for byte in &mut new[lo..hi] { *byte ^= 0xa5; }
+                    let mut selected = Vec::new();
+                    let mut expected = Vec::new();
+                    let mask = layout.watched_mip_mask(start, old.len(), 10, &[(page,11)]);
+                    for (i,m) in layout.mips.iter().enumerate() {
+                        let row = m.width as usize * bpe as usize;
+                        let len = row*m.height as usize;
+                        let mut out = vec![0;len];
+                        let mut exact = vec![0;len];
+                        layout.detile(&old,i as u32,0,&mut out,row,len).unwrap();
+                        layout.detile(&new,i as u32,0,&mut exact,row,len).unwrap();
+                        if mask.is_none_or(|bits| bits & (1<<i)!=0) {
+                            layout.detile(&new,i as u32,0,&mut out,row,len).unwrap();
+                        }
+                        selected.push(out);
+                        expected.push(exact);
+                    }
+                    assert_eq!(selected,expected,"{swizzle:?} block={block} mip={mip_idx}");
+                }
+                let page = start >> 16;
+                assert_eq!(layout.watched_mip_mask(start,old.len(),0,&[(page,11)]),None);
+                assert_eq!(layout.watched_mip_mask(start,old.len()-1,10,&[(page,11)]),None);
+                assert_eq!(layout.watched_mip_mask(start,old.len(),10,&[(page,11),(page,12)]),None);
+                assert_eq!(layout.watched_mip_mask(start,old.len(),10,&[(page,9)]),None);
+            }
+        }
+        let layout=Layout::new(&desc(2048,2048,9,4,Swizzle::SW_64KB_S_X)).unwrap();
+        let mask=layout.watched_mip_mask(0,layout.size as usize,10,&[(0,11)]).expect("tail admission");
+        for (i,mip) in layout.mips.iter().enumerate() {
+            if mip.tail.is_some() { assert_ne!(mask & (1<<i),0); }
         }
     }
 
