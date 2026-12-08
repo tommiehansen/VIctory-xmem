@@ -713,7 +713,12 @@ impl PlacedFootprint {
 
     #[cfg(all(windows, test))]
     pub(crate) fn direct_source_test_footprint(height: u32) -> Self {
-        Self { offset: 0, format: 28, width: 64, height, depth: 1, row_pitch: 256 }
+        Self::direct_source_test_shape(64,height)
+    }
+
+    #[cfg(all(windows,test))]
+    pub(crate) fn direct_source_test_shape(width:u32,height:u32) -> Self {
+        Self { offset: 0, format: 28, width, height, depth: 1, row_pitch: width*4 }
     }
 
     /// The bytes it spans in a buffer: every row pitched but the last.
