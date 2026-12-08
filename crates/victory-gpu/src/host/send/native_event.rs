@@ -109,6 +109,7 @@ impl Single {
 // No GPU write, address-directory, alias, or title-hook admission is enabled.
 const MAX_PENDING: usize = 16 << 20;
 const MAX_EVENTS: usize = 16384;
+static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(in crate::host) struct Replica {
     destination: ID3D12Resource,
@@ -117,6 +118,7 @@ pub(in crate::host) struct Replica {
     pending: VecDeque<(u64, Single)>,
     pending_bytes: usize,
     revision: u64,
+    epoch: u64,
     consumed: u64,
     poisoned: bool,
 }
@@ -124,12 +126,14 @@ pub(in crate::host) struct Replica {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::host) struct Cut {
     revision: u64,
-    identity: usize,
+    epoch: u64,
 }
 
-pub(in crate::host) struct Batch {
-    writes: Vec<Single>,
-    ranges: Vec<(usize, usize, usize, usize)>,
+pub(in crate::host) struct Batch(BatchData);
+
+enum BatchData {
+    One(Single),
+    Many(Vec<Single>, Vec<(usize, usize, usize, usize)>),
 }
 
 impl Replica {
@@ -137,6 +141,7 @@ impl Replica {
     // must succeed before the replica can be used, with no excluded bytes.
     pub(in crate::host) fn new(host: &Host, initial: &[u8]) -> Option<Self> {
         if initial.is_empty() || initial.len() > MAX_PENDING { return None; }
+        let epoch = NEXT_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)).ok()?;
         let mut arena = Arena::new(host, MAX_PENDING)?;
         let destination = host.uav_buffer(initial.len() as u64)?;
         let seed = Single::new(arena.capture(initial)?, destination.clone(), initial.len(), &[], 0, true)?;
@@ -144,7 +149,7 @@ impl Replica {
         pending.try_reserve(1).ok()?;
         pending.push_back((1, seed));
         Some(Self { destination, width: initial.len(), arena, pending,
-            pending_bytes: initial.len(), revision: 1, consumed: 0, poisoned: false })
+            pending_bytes: initial.len(), revision: 1, epoch, consumed: 0, poisoned: false })
     }
 
     pub(in crate::host) fn resource(&self) -> &ID3D12Resource { &self.destination }
@@ -180,7 +185,8 @@ impl Replica {
                 capture
             }
         };
-        let single = Single::new(capture, self.destination.clone(), self.width, &[], at, false)?;
+        // The private destination and its extent were validated at admission.
+        let single = Single { capture, destination: self.destination.clone(), at };
         self.pending.push_back((revision, single));
         self.pending_bytes += n;
         self.revision = revision;
@@ -188,11 +194,11 @@ impl Replica {
     }
 
     pub(in crate::host) fn cut(&self) -> Cut {
-        Cut { revision: self.revision, identity: self.destination.as_raw() as usize }
+        Cut { revision: self.revision, epoch: self.epoch }
     }
 
     pub(in crate::host) fn prepare(&mut self, cut: Cut) -> Result<Option<Batch>, ()> {
-        if self.poisoned || cut.identity != self.destination.as_raw() as usize
+        if self.poisoned || cut.epoch != self.epoch
             || cut.revision == 0 || cut.revision < self.consumed || cut.revision > self.revision {
             return Err(());
         }
@@ -200,6 +206,12 @@ impl Replica {
         if count == 0 {
             self.consumed = cut.revision;
             return Ok(None);
+        }
+        if count == 1 {
+            let (_, write) = self.pending.pop_front().expect("counted native capture");
+            self.pending_bytes -= write.capture.len;
+            self.consumed = cut.revision;
+            return Ok(Some(Batch(BatchData::One(write))));
         }
         let mut writes = Vec::new();
         writes.try_reserve_exact(count).map_err(|_| ())?;
@@ -210,7 +222,7 @@ impl Replica {
         }
         let ranges = resolve_ranges(&writes);
         self.consumed = cut.revision;
-        Ok(Some(Batch { writes, ranges }))
+        Ok(Some(Batch(BatchData::Many(writes, ranges))))
     }
 }
 
@@ -252,28 +264,40 @@ fn resolve_ranges(writes: &[Single]) -> Vec<(usize, usize, usize, usize)> {
 
 impl Batch {
     pub(in crate::host) fn destination(&self) -> &ID3D12Resource {
-        &self.writes[0].destination
+        match &self.0 {
+            BatchData::One(write) => &write.destination,
+            BatchData::Many(writes, _) => &writes[0].destination,
+        }
     }
 
     pub(in crate::host) fn counts(&self) -> (u64, u64) {
-        (self.ranges.iter().map(|(a, b, _, _)| (b - a) as u64).sum(), self.ranges.len() as u64)
+        match &self.0 {
+            BatchData::One(write) => (write.capture.len as u64, 1),
+            BatchData::Many(_, ranges) => (ranges.iter().map(|(a, b, _, _)| (b - a) as u64).sum(), ranges.len() as u64),
+        }
     }
 
     // The unchanged host CardPlan owns this batch through the consumer fence.
     pub(in crate::host) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
-        if let [write] = self.writes.as_slice() {
-            unsafe { write.record(list); }
-            return;
-        }
-        for &(a, b, i, offset) in &self.ranges {
-            let write = &self.writes[i];
-            unsafe { list.CopyBufferRegion(&write.destination, a as u64,
-                &write.capture.memory.buffer, (write.capture.offset + offset) as u64, (b - a) as u64); }
+        match &self.0 {
+            BatchData::One(write) => unsafe { write.record(list); },
+            BatchData::Many(writes, ranges) => {
+                for &(a, b, i, offset) in ranges {
+                    let write = &writes[i];
+                    unsafe { list.CopyBufferRegion(&write.destination, a as u64,
+                        &write.capture.memory.buffer, (write.capture.offset + offset) as u64, (b - a) as u64); }
+                }
+            }
         }
     }
 
     pub(in crate::host) unsafe fn finish(self) {
-        for write in self.writes { unsafe { write.finish(); } }
+        match self.0 {
+            BatchData::One(write) => unsafe { write.finish(); },
+            BatchData::Many(writes, _) => {
+                for write in writes { unsafe { write.finish(); } }
+            }
+        }
     }
 }
 
