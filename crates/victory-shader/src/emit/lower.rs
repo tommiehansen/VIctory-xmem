@@ -3954,7 +3954,7 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
-            self.exit(b, sample_coverage)?;
+            self.exit_with_sample_coverage(b, sample_coverage)?;
         }
         self.fill_phis()?;
         if sample_coverage.is_some() && (self.s.flags & flags::WAVE_OPS != 0 || !self.s.root_uavs.is_empty() || self.abort.is_some()) {
@@ -20065,7 +20065,11 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn exit(&mut self, b: usize, sample_coverage: Option<V>) -> Result<(), Stop> {
+    fn exit(&mut self, b: usize) -> Result<(), Stop> {
+        self.exit_with_sample_coverage(b, None)
+    }
+
+    fn exit_with_sample_coverage(&mut self, b: usize, sample_coverage: Option<V>) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
             .last()
