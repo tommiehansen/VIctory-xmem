@@ -475,6 +475,62 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
     lower_mode(parts, counted, false, false, false, false, false, false, None)
 }
 
+
+// Read-only test census: identify DS address provenance, never remap LDS.
+#[cfg(test)]
+fn note_lds_layout(p: &Program) {
+    if std::env::var_os("VICTORY_DEV2_LDS_CENSUS").is_none() {
+        return;
+    }
+    let mut defs = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, inst);
+            }
+        }
+    }
+    let mut reads = 0;
+    let mut writes = 0;
+    let mut other = 0;
+    let mut constant = 0;
+    let mut unresolved = 0;
+    let mut roots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut barriers = 0;
+    for block in &p.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            if name == "s_barrier" { barriers += 1; }
+            let Fields::Ds { addr, gds, .. } = &inst.fields else { continue; };
+            if name.starts_with("ds_swizzle") || name.contains("permute") { continue; }
+            match name {
+                "ds_read_b32" if !*gds => reads += 1,
+                "ds_write_b32" if !*gds => writes += 1,
+                _ => { other += 1; continue; }
+            }
+            let Some(Operand::Vector { reg, .. }) = *addr else {
+                unresolved += 1; continue;
+            };
+            let Some(def) = inst.read(Reg::V(reg)).and_then(|v| defs.get(&v).copied()) else {
+                unresolved += 1; continue;
+            };
+            let k = def.name();
+            *roots.entry(k).or_default() += 1;
+            if k == "v_mov_b32" {
+                if let Fields::Valu(v) = &def.fields {
+                    if v.dpp.is_none() && v.sdwa.is_none() &&
+                        matches!(v.src.first(), Some(Operand::Const(128..=208) | Operand::Literal(_))) {
+                        constant += 1;
+                    }
+                }
+            }
+        }
+    }
+    if reads + writes + other == 0 { return; }
+    // A nonconstant dword address is only a lead, not a lane/alias proof.
+    println!("DEV2_LDS_CENSUS reads={reads} writes={writes} other={other} constant={constant} unresolved={unresolved} barriers={barriers} roots={roots:?}");
+}
+
 fn lower_mode(
     parts: &Parts,
     counted: bool,
@@ -486,6 +542,8 @@ fn lower_mode(
     loop_probe: bool,
     fault_tag: Option<u32>,
 ) -> Result<Lowered, ShaderError> {
+    #[cfg(test)]
+    note_lds_layout(parts.p);
     let idx = LowerIndex::build(parts);
     let mut bad = HashMap::new();
     loop {
