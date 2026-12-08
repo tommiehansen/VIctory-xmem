@@ -67,3 +67,67 @@ jobs:
           retention-days: 7
           compression-level: 0
           include-hidden-files: true
+  screen:
+    needs: windows_export
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-input
+          path: windows-output
+      - name: Exact activation, default-off, large burst and negative screen
+        run: python validation/sgm-precision.py screen
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-precision-screen
+          path: evidence/
+  block:
+    needs: screen
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        block: [0, 1]
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-input
+          path: windows-output
+      - name: Fixed paired independent source replay
+        run: python validation/sgm-precision.py block --block ${{ matrix.block }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-precision-block-${{ matrix.block }}
+          path: evidence/
+  assess:
+    needs: block
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-input
+          path: windows-output
+      - uses: actions/download-artifact@v4
+        with:
+          name: sgm-precision-block-0
+          path: block0
+      - uses: actions/download-artifact@v4
+        with:
+          name: sgm-precision-block-1
+          path: block1
+      - name: Original strict gate and raw nanosecond evidence
+        run: python validation/sgm-precision.py assess --inputs block0 block1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-precision-assessment
+          path: evidence/
