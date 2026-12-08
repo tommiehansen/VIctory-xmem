@@ -238,7 +238,14 @@ fn recording_frame_claim(last:&AtomicU64, frame:u64, _site:usize)->bool {
 /// Claim the first pass of a frame without a contended write for every draw.
 #[inline]
 fn claim_frame_pass(last: &AtomicU64, frame: u64) -> bool {
-    last.load(Ordering::Relaxed) != frame && last.swap(frame, Ordering::Relaxed) != frame
+    let mut previous=last.load(Ordering::Relaxed);
+    while previous!=frame {
+        match last.compare_exchange_weak(previous,frame,Ordering::Relaxed,Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => previous=actual,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
