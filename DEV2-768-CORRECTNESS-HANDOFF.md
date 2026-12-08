@@ -24,3 +24,6 @@ Exact live main f31bd1a5; production f397f2cf is 11 commits ahead, 0 behind, 8 c
 Lead decision: [approved](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-HANDOFF-DECISIONS-20261208.md).
 ## Publication — user-authorized
 PR #858 verified open/non-draft/mergeable, exact f397f2cf08ad4816c0c1b13cf817a7833186ab33 on f31bd1a5dbca386a3a3bb755f040b56abc4d49ac, 11 commits/8 files. Separate indirect fixture excluded. Raw absolute CPU medians and paired deltas in public description; no private CI references, GPU/FPS claims or new CI. User directive supersedes prior approval hold: PR #1 finalizes and publishes qualified handoffs without redundant Lead confirmation, retaining correctness, scope, dependency and regression gates.
+
+## Current-main conflict remediation — in qualification, not publication approval
+Lead assigned #858 conflict repair. New exact base12b7860f, production 90b4e483a64cd683b3fd75444a6688d912113d6a, separate fixture 09e00ed8571e1e8d80880c86080c678e7e422c91. All 8 previous scoped PR files retained; 2 context overlaps reconciled preserving new quad_key and direct V#/T# exports. Public Windows run48154814916 verifies prior exact gates and diagnostics compilation. Native/current-main CPU regression qualification still needed; existing published #858 remains untouched. Do not update upstream from this in-progress pin.
