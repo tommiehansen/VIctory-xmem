@@ -110,7 +110,7 @@ jobs:
           VICTORY_D3D12_WARP: '1'
         shell: pwsh
         run: |
-          cargo test --locked -p victory-gpu --lib dr15_directory_claims_follow_retirement -- --nocapture
+          cargo test --locked -p victory-gpu --lib dr15_directory_ -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_directory_permission_retirement_warp_exact -- --ignored --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
