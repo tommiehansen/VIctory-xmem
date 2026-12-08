@@ -1586,8 +1586,25 @@ impl Host {
                     }
                 }
             }
+            // Test-only GPU timestamp interval: excludes readback and host setup.
+            let stamp=if std::env::var_os("VICTORY_TEST_DISPATCH_TIMESTAMPS").is_some() {
+                let mut heap:Option<ID3D12QueryHeap>=None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+                },&mut heap).map_err(err)?;
+                let heap=heap.ok_or_else(||"no timestamp heap".to_string())?;
+                let back=make(D3D12_HEAP_TYPE_READBACK,&buffer(16,D3D12_RESOURCE_FLAG_NONE),D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let hz=queue.GetTimestampFrequency().map_err(err)?;
+                if hz==0 {return Err("zero timestamp frequency".into());}
+                list.EndQuery(&heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
+                Some((heap,back,hz))
+            } else {None};
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
+            if let Some((heap,back,_))=&stamp {
+                list.EndQuery(heap,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                list.ResolveQueryData(heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,back,0);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1616,6 +1633,15 @@ impl Host {
                     return Err(format!("device removed: {}", err(e)));
                 }
                 std::thread::yield_now();
+            }
+            if let Some((_,back,hz))=&stamp {
+                let mut ptr=std::ptr::null_mut();
+                back.Map(0,None,Some(&mut ptr)).map_err(err)?;
+                let a=ptr.cast::<u64>().read();
+                let b=ptr.cast::<u64>().add(1).read();
+                back.Unmap(0,None);
+                let ticks=b.checked_sub(a).ok_or_else(||"reversed GPU timestamps".to_string())?;
+                println!("B11_SHADER_GPU ticks={ticks} hz={hz} ns={}",u128::from(ticks)*1_000_000_000/u128::from(*hz));
             }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {

@@ -103,6 +103,8 @@ mod permlane_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
+#[cfg(all(test, windows))]
+mod scalar_pressure_tests;
 pub mod loop_probe;
 pub mod ray_probe;
 mod rect;
