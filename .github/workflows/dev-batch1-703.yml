@@ -1,0 +1,34 @@
+name: Batch 1 independent direct scratch upload
+on:
+  push:
+    branches: ['dev/batch1-703-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Exact scratch and paired release preparation
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euxo pipefail
+          cargo test --locked --release -p victory-gpu --lib placed_upload_only_exact -- --ignored --nocapture --test-threads=1 | tee prep.log
+          test "$(grep -c DR14_PLACED_UPLOAD_EXACT prep.log)" -eq 2
+          test "$(grep -c PRC_PLACED_PREP prep.log)" -eq 16
+      - name: Placement regressions
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: cargo test --locked -p victory-gpu --lib what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier -- --nocapture --test-threads=1
+
+      - name: Upload qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch1-703-evidence
+          path: prep.log
